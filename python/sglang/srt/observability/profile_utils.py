@@ -116,6 +116,10 @@ class ProfileManager:
             if self.active_stage == stage and (not limit or self.stage_steps < limit):
                 self.stage_steps += 1
                 return
+            # Keep a bounded decode capture open across intervening prefills.
+            # Only decode forwards count toward its step budget.
+            if self.active_stage == "decode" and limit and self.stage_steps < limit:
+                return
             self._stop()
 
         if stage not in self.pending_stages:

@@ -10,8 +10,9 @@ import json
 import os
 import time
 from argparse import ArgumentParser
+from collections.abc import Sequence
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
 import requests
 
@@ -23,7 +24,7 @@ PROFILER_DIR = envs.SGLANG_TORCH_PROFILER_DIR.get()
 def run_profile(
     url: Optional[str],
     num_steps: int,
-    activities: List[str],
+    activities: Optional[Sequence[str]] = None,
     output_dir: Optional[str] = None,
     profile_by_stage: bool = False,
     merge_profiles: bool = False,
@@ -57,11 +58,12 @@ def run_profile(
     json_data = {
         "output_dir": str(output_dir),
         "num_steps": str(num_steps),
-        "activities": activities,
         "profile_by_stage": profile_by_stage,
         "merge_profiles": merge_profiles,
         "profile_prefix": profile_prefix,
     }
+    if activities is not None:
+        json_data["activities"] = list(activities)
     if start_step is not None:
         json_data["start_step"] = str(start_step)
 
@@ -112,13 +114,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--cpu",
         action=argparse.BooleanOptionalAction,
-        default=True,
         help="Whether to profile CPU activity",
     )
     parser.add_argument(
         "--gpu",
         action=argparse.BooleanOptionalAction,
-        default=True,
         help="Whether to profile GPU activity",
     )
     parser.add_argument(
@@ -147,15 +147,18 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
-    activities = []
-    if args.cpu:
-        activities.append("CPU")
-    if args.gpu:
-        activities.append("GPU")
-    if args.mem:
-        activities.append("MEM")
-    if args.rpd:
-        activities.append("RPD")
+    activities = None
+    if args.cpu is not None or args.gpu is not None or args.mem or args.rpd:
+        activities = [
+            name
+            for name, enabled in (
+                ("CPU", args.cpu is not False),
+                ("GPU", args.gpu is not False),
+                ("MEM", args.mem),
+                ("RPD", args.rpd),
+            )
+            if enabled
+        ]
 
     run_profile(
         url=args.url,

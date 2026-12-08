@@ -99,6 +99,41 @@ def serving_session(directory, activities):
 
 
 class TestProfilingSession(CustomTestCase):
+    def test_partial_torch_start_is_rolled_back_without_export(self):
+        """A collector that activates then raises must release its resources."""
+        active = False
+        start_error = RuntimeError("collector start failed")
+
+        def start():
+            nonlocal active
+            active = True
+            raise start_error
+
+        def stop():
+            nonlocal active
+            active = False
+            raise OSError("collector cleanup failed")
+
+        collector = SimpleNamespace(start=start, stop=stop)
+        with (
+            tempfile.TemporaryDirectory() as output,
+            patch.object(platforms, "_current_platform", ActivityOnlyPlatform()),
+            patch.object(torch.profiler, "profile", return_value=collector),
+            patch.object(torch.distributed, "barrier") as barrier,
+            get_parallel().override(
+                tp_rank=0, num_dp_ranks=1, pp_size=1, moe_ep_size=1
+            ),
+            self.assertLogs("sglang.srt.observability.profiling_session", "ERROR"),
+        ):
+            try:
+                with serving_session(output, ["CPU"]):
+                    self.fail("partially started collector entered the session")
+            except RuntimeError as error:
+                self.assertIs(error, start_error)
+            self.assertFalse(active)
+            self.assertEqual(list(Path(output).iterdir()), [])
+            barrier.assert_not_called()
+
     def test_activity_only_plugin_has_one_serving_profiler(self):
         with (
             tempfile.TemporaryDirectory() as output,
@@ -333,6 +368,28 @@ class TestServingProfileManager(CustomTestCase):
         self.assertTrue(self.stop_profile().success)
         self.step(ForwardMode.DECODE)
         self.assertEqual(self.platform.events, ["start", "stop"])
+
+    def test_intervening_prefill_does_not_end_decode_capture(self):
+        """An interleaved prefill must leave the remaining decode budget intact."""
+        result = self.start_profile(
+            profile_by_stage=True, profile_stages=["decode"], num_steps=3
+        )
+        self.assertTrue(result.success, result.message)
+        for mode in (
+            ForwardMode.DECODE,
+            ForwardMode.EXTEND,
+            ForwardMode.DECODE,
+            ForwardMode.DECODE,
+        ):
+            self.step(mode)
+            self.assertEqual(self.platform.events, ["start"])
+
+        self.step(ForwardMode.DECODE)
+        self.assertEqual(self.platform.events, ["start", "stop"])
+        self.assertEqual(
+            [path.name for path in self.directory.iterdir()],
+            ["test-TP-0-decode.trace.json.gz"],
+        )
 
 
 if __name__ == "__main__":

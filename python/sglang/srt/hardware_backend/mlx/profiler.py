@@ -119,19 +119,16 @@ class MetalTorchProfiler:
         if not result.success:
             raise RuntimeError(result.message)
         if self.torch_profiler is not None:
-            try:
-                self.torch_profiler.start()
-            except Exception:
-                self.metal_profiler.stop()
-                raise
+            self.torch_profiler.start()
 
     def stop(self):
+        if self.metal_profiler is None:
+            return
         try:
             if self.torch_profiler is not None:
                 self.torch_profiler.stop()
         finally:
-            if self.metal_profiler is not None:
-                self.metal_profiler.stop()
+            self.metal_profiler.stop()
 
     def export_chrome_trace(self, path: str):
         if self.torch_profiler is not None:

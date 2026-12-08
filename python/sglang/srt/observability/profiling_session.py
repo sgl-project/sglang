@@ -107,7 +107,18 @@ class TorchProfile:
             graph_capture=self.graph_capture,
             **options,
         )
-        self.torch_profiler.start()
+        try:
+            self.torch_profiler.start()
+        except BaseException:
+            try:
+                self.stop(export=False)
+            except BaseException:
+                logger.exception(
+                    "Failed to clean up a partially started Torch profiler"
+                )
+            finally:
+                self.torch_profiler = None
+            raise
 
     def stop(self, *, export):
         self._export_trace = export

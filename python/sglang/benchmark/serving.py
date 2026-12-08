@@ -891,13 +891,16 @@ async def async_request_profile(api_url: str) -> RequestFuncOutput:
                 output_dir = str(output_dir)
 
                 body = {
-                    "activities": getattr(args, "profile_activities", []),
                     "num_steps": num_steps,
                     "profile_by_stage": profile_by_stage,
                     "profile_stages": getattr(args, "profile_stages", None),
                     "output_dir": output_dir,
                     "profile_prefix": getattr(args, "profile_prefix", None),
                 }
+                if (
+                    activities := getattr(args, "profile_activities", None)
+                ) is not None:
+                    body["activities"] = activities
             else:
                 # stop_profile doesn't need any parameters
                 body = {}
@@ -2627,10 +2630,9 @@ def cli_main():
         "--profile-activities",
         type=str,
         nargs="+",
-        default=["CPU", "GPU"],
         choices=["CPU", "GPU", "CUDA_PROFILER", "XPU", "MLU", "MEM"],
         help="Profiler activities to capture: CPU, GPU, XPU, MLU, CUDA_PROFILER, MEM "
-        "(MEM dumps a torch.cuda.memory snapshot, viewable at https://pytorch.org/memory_viz).",
+        "(MEM dumps an allocator snapshot). By default, the server chooses.",
     )
     parser.add_argument(
         "--profile-start-step",

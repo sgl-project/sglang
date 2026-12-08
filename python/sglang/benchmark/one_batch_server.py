@@ -165,7 +165,7 @@ class BenchArgs:
     skip_token_capacity_check: bool = False
     show_report: bool = False
     profile: bool = False
-    profile_activities: Tuple[str] = ("CPU", "GPU")
+    profile_activities: Optional[Tuple[str, ...]] = None
     profile_start_step: Optional[int] = None
     profile_steps: int = 5
     profile_by_stage: bool = False
@@ -266,9 +266,8 @@ class BenchArgs:
             "--profile-activities",
             type=str,
             nargs="+",
-            default=("CPU", "GPU"),
             choices=["CPU", "GPU", "XPU", "MLU"],
-            help="Profiler activities: CPU, GPU, XPU, MLU. use torch profiler.",
+            help="Profiler activities: CPU, GPU, XPU, MLU. By default, the server chooses.",
         )
         parser.add_argument(
             "--profile-start-step",
@@ -801,7 +800,7 @@ def run_one_case(
     result_filename: str,
     tokenizer: PreTrainedTokenizer | AutoProcessor,
     profile: bool = False,
-    profile_activities: Tuple[str] = ("CPU", "GPU"),
+    profile_activities: Optional[Tuple[str, ...]] = None,
     profile_start_step: Optional[int] = None,
     profile_steps: int = BenchArgs.profile_steps,
     profile_by_stage: bool = False,
