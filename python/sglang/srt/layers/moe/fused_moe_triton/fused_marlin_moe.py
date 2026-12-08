@@ -7,6 +7,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.activation.minimax_m3_swiglu import swiglu_oai_split
 from sglang.srt.layers import zero_copy_context
+from sglang.srt.layers.moe.utils import select_marlin_block_size_m
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.custom_op import register_custom_op
@@ -275,14 +276,16 @@ def fused_marlin_moe(
     topk = topk_ids.shape[1]
     gemm1_n = 2 * N if is_gated else N
 
-    # M block size selection logic
-    # TODO: tune this further for specific models
-    for block_size_m in [8, 16, 32, 48, 64]:
-        if M * topk / E / block_size_m < 0.9:
-            break
-
     if global_num_experts == -1:
         global_num_experts = E
+
+    # M block size selection logic
+    # TODO: tune this further for specific models
+    block_size_m = select_marlin_block_size_m(
+        M,
+        topk,
+        global_num_experts if expert_map is not None else E,
+    )
     if (
         M == 1
         and topk <= 32

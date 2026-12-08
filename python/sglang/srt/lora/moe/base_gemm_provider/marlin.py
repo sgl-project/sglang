@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from sglang.srt.layers.moe.utils import select_marlin_block_size_m
 from sglang.srt.lora.moe.base_gemm_provider.base import (
     MoeBaseProviderContract,
     prepare_buffer,
@@ -51,11 +52,7 @@ class MarlinPairProvider(PairRowDomainProvider):
 
     def _block_size_m(self, num_tokens: int, top_k: int, num_experts: int) -> int:
         # fused_marlin_moe's M block size rule.
-        pairs_per_expert = num_tokens * top_k / num_experts
-        for block_size_m in (8, 16, 32, 48, 64):
-            if pairs_per_expert / block_size_m < 0.9:
-                break
-        return block_size_m
+        return select_marlin_block_size_m(num_tokens, top_k, num_experts)
 
     def prepare(
         self,
@@ -66,9 +63,13 @@ class MarlinPairProvider(PairRowDomainProvider):
     ) -> MarlinRowState:
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
-        block_size_m = self._block_size_m(
-            hidden_states.shape[0], top_k, self.quant_info.num_local_experts
+        num_experts = (
+            self.quant_info.num_experts
+            if self.quant_info.num_experts is not None
+            and self.quant_info.num_experts > 0
+            else self.quant_info.num_local_experts
         )
+        block_size_m = self._block_size_m(hidden_states.shape[0], top_k, num_experts)
         rows = self._sorted_rows(
             hidden_states, topk_ids, top_k, block_size_m, workspace
         )
