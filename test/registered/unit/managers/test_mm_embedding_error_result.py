@@ -810,7 +810,9 @@ def test_mm_abort_restores_real_kv_and_mamba_pools(path, device):
             req_to_token_pool=pool,
             token_to_kv_pool_allocator=allocator,
             page_size=1,
-            tree_slots=tree_slots_of((ComponentType.FULL, ComponentType.MAMBA)),
+            tree_slots=tree_slots_of(
+                (ComponentType.FULL, ComponentType.MAMBA), checkpoint_interval=8
+            ),
         )
     )
     processor = _make_result_processor(cache, Mock())
