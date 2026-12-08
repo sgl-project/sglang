@@ -153,6 +153,8 @@ def _start_checkpoint_warmup(model_path: str) -> bool:
     if any(_is_shared_filesystem(_filesystem_type(p, mounts)) for p in shards):
         return False
     total = sum(os.path.getsize(path) for path in shards)
+    # TODO(yz-wqf): warm the first shards that fit (loader order) and mlock them,
+    # or pin a shared workspace for copy-engine loads; today it is all or nothing.
     if total > host_memory_headroom_bytes() * _MAX_FRACTION_OF_AVAILABLE_MEMORY:
         return False
 
