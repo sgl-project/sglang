@@ -2407,7 +2407,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                 if self._kv_shard_pool is None
                 else getattr(metadata, "kv_shard_slot_table", None)
             )
-        if save_kv_cache and slot_table is not None and slot_table.is_cuda:
+        if (
+            save_kv_cache
+            and is_sm100_supported()
+            and slot_table is not None
+            and slot_table.is_cuda
+        ):
             # Every selected token, prefix or new, is in the pool now, so read
             # K/V in place instead of packing each request's whole context per layer.
             output = sparse_gqa_paged_prefill_triton(

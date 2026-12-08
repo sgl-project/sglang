@@ -457,6 +457,59 @@ class TestQSAFlashInferGvr2TopKCuda(CustomTestCase):
             for r, l in enumerate(rl):
                 self._assert_row(sout[r], cg_lg[r], l)
 
+    def test_non_cp_paged_prefill_gated_to_sm100(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        dev = torch.device("cuda")
+        kv = torch.zeros((8, 2, 16), dtype=BF16, device=dev)
+        r2t = torch.zeros((2, 8), dtype=I32, device=dev)
+        router = NS(
+            read=lambda _i: NS(key=lambda: kv, value=lambda: kv),
+            layer=lambda _i: NS(store=lambda *a, **kw: None),
+        )
+        be = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+        be.__dict__.update(
+            _fused_kv_pool_eligible=False,
+            _kv_shard_pool=None,
+            qsa_profile=None,
+            req_to_token_pool=NS(req_to_token=r2t),
+            token_to_kv_pool=NS(layer_router=router),
+            forward_metadata=NS(
+                sequence_lengths=_i32([6], dev),
+                token_slot_table=torch.arange(8, dtype=I32, device=dev)[None],
+                indexer_metadata=NS(prefill_tp_layout=None),
+            ),
+        )
+        layer = NS(layer_id=0, tp_q_head_num=4, head_dim=16, scaling=1.0)
+        q, k = torch.zeros((2, 64), dtype=BF16, device=dev), kv[:2]
+        fb = NS(
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens=_i32([2], dev),
+            extend_seq_lens_cpu=[2],
+            seq_lens_cpu=[6],
+            req_pool_indices=_i32([0], dev),
+            out_cache_loc=_i32([4, 5], dev),
+        )
+        idx = torch.zeros((2, 4), dtype=I32, device=dev)
+        fake = torch.zeros((2, 4, 16), dtype=BF16, device=dev)
+        for sm100 in (True, False):
+            calls = []
+            with patch.multiple(
+                qsa_mod,
+                is_sm100_supported=lambda: sm100,
+                sparse_gqa_paged_prefill_triton=lambda *a, **kw: (
+                    calls.append("paged") or fake
+                ),
+                pack_qsa_prefill_kv=lambda *a, **kw: calls.append("pack") or (kv, kv),
+                sparse_gqa_fwd_interface_triton_ck=lambda *a, **kw: (
+                    calls.append("ck") or fake
+                ),
+            ):
+                out = be.forward_extend(q, k, k, layer, fb, topk_indices=idx)
+            self.assertEqual(
+                (out.shape, calls), ((2, 64), ["paged"] if sm100 else ["pack", "ck"])
+            )
+
 
 class TestQSAFlashInferPrefillCacheCPU(CustomTestCase):
     def test_qo_indptr_and_wrapper_cache_lru_growth_eviction(self):
