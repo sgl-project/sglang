@@ -4,6 +4,9 @@ from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkabl
 
 import torch
 
+from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
+    make_rejection_noise,
+)
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
@@ -145,9 +148,16 @@ def _configure_target_hidden_projection(
     )
 
 
+def _uncut_accept_lens(accept: BlockAccept) -> torch.Tensor:
+    # Both truncations added back: the cutoff's cap_trim_lens, and the
+    # first-row-only cut, which shortens accept_lens but not num_correct_drafts.
+    return accept.num_correct_drafts + 1 + accept.cap_trim_lens
+
+
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
+    _rejection_noise = None
     _prepare_inputs_once = False
     num_folded_verify_ids_steps = 0
     _runtime = None
@@ -428,6 +438,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             acceptance_estimator=self._acceptance_estimator,
         )
         self._verify_epilogue = None
+        # Counter-based draws from the server seed: every TP rank draws the same coins,
+        # so no accept broadcast is needed.
+        self._rejection_noise = (
+            make_rejection_noise(self.target_worker.random_seed, self.device)
+            if is_cuda() and envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION.get()
+            else None
+        )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
         static_mode = (
             self._verify_planner.mode_value == "static"
@@ -503,6 +520,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             simulate_acc_len=self._simulate_acc_len,
             simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             block_verification=get_spec().speculative_use_block_verification,
+            rejection_noise=self._rejection_noise,
         )
 
         self._need_mamba_verify_commit = False
@@ -1276,7 +1294,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             logits_output=logits_output,
             next_token_ids=accept.tokens.reshape(-1),
             accept_lens=accept.accept_lens,
-            block_accept_lens=accept.num_correct_drafts + 1 + accept.cap_trim_lens,
+            block_accept_lens=_uncut_accept_lens(accept),
             cap_lens=(
                 layout.verify_lens.to(torch.int32) if layout is not None else None
             ),

@@ -656,6 +656,11 @@ class Envs:
     SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:
+    # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel.
+    SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+    )
 
     # ===================================================================
     # Memory pools and KV-cache sizing
@@ -2933,43 +2938,52 @@ class _DeprecatedEnv:
 # deprecation period ends, move the entry to REMOVED_ENVS.
 _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_DSPARK_FUSED_ACCEPT_TAIL": _DeprecatedEnv(
-        note="The NVIDIA megakernel plugin owns this path now; unset it."
+        note="Only the NVIDIA megakernel plugin runs this path now; the "
+        "variable has no effect."
     ),
     "SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS": _DeprecatedEnv(
-        note="The NVIDIA megakernel plugin owns this path now; unset it."
+        note="Only the NVIDIA megakernel plugin runs this path now; the "
+        "variable has no effect."
     ),
     "SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS": _DeprecatedEnv(
-        note="The NVIDIA megakernel plugin owns this path now; unset it."
+        note="Only the NVIDIA megakernel plugin runs this path now; the "
+        "variable has no effect."
     ),
     "SGLANG_DSPARK_DEFER_CONTEXT_KV": _DeprecatedEnv(
-        note="The NVIDIA megakernel plugin owns this path now; unset it."
+        note="Only the NVIDIA megakernel plugin runs this path now; the "
+        "variable has no effect."
     ),
     "SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK": _DeprecatedEnv(
-        note="The NVIDIA megakernel plugin owns this path now; unset it."
+        note="Only the NVIDIA megakernel plugin runs this path now; the "
+        "variable has no effect."
     ),
     "SGLANG_OPT_DSV41_DSPARK_POST_FOLD": _DeprecatedEnv(
-        note="The NVIDIA megakernel plugin owns this path now; unset it."
+        note="Only the NVIDIA megakernel plugin runs this path now; the "
+        "variable has no effect."
     ),
     "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD": _DeprecatedEnv(
-        note="The NVIDIA megakernel plugin owns this path now; unset it."
-    ),
-    "SGLANG_OPT_DSV41_BLOCKWISE_REJECTION": _DeprecatedEnv(
-        note="The NVIDIA megakernel plugin owns this path now; unset it."
+        note="Only the NVIDIA megakernel plugin runs this path now; the "
+        "variable has no effect."
     ),
     "SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE": _DeprecatedEnv(
-        note="The NVIDIA megakernel plugin owns this path now; unset it."
+        note="Only the NVIDIA megakernel plugin runs this path now; the "
+        "variable has no effect."
     ),
     "SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE": _DeprecatedEnv(
-        note="The NVIDIA megakernel plugin owns this path now; unset it."
+        note="Only the NVIDIA megakernel plugin runs this path now; the "
+        "variable has no effect."
     ),
     "SGLANG_OPT_DSV41_TARGET_METADATA_EARLY": _DeprecatedEnv(
-        note="The NVIDIA megakernel plugin owns this path now; unset it."
+        note="Only the NVIDIA megakernel plugin runs this path now; the "
+        "variable has no effect."
     ),
     "SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH": _DeprecatedEnv(
-        note="The NVIDIA megakernel plugin owns this path now; unset it."
+        note="Only the NVIDIA megakernel plugin runs this path now; the "
+        "variable has no effect."
     ),
     "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH": _DeprecatedEnv(
-        note="The NVIDIA megakernel plugin owns this path now; unset it."
+        note="Only the NVIDIA megakernel plugin runs this path now; the "
+        "variable has no effect."
     ),
     "SGLANG_GRPC_WORKER_THREADS": _DeprecatedEnv(
         note="The Python gRPC bridge was removed; the Rust server sizes its own "

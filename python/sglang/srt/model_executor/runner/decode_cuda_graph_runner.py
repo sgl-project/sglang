@@ -1850,7 +1850,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 bs=bs,
                 num_tokens=num_tokens,
                 glue_key=glue_key if glue_route else None,
-                attention_variant=attention_variant,
             )
 
     def _init_replay_attn_metadata_from_view(
@@ -1861,7 +1860,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         bs: int,
         num_tokens: int,
         glue_key: Optional[tuple],
-        attention_variant,
     ) -> None:
         """The replay metadata prep through the replay ForwardBatch view: the glue
         graph's warm-ups and capture (``glue_key``), or the eager prep (None)."""
@@ -1986,8 +1984,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if steps >= self._draft_glue_logged + DRAFT_GLUE_LOG_EVERY:
             self._draft_glue_logged = steps
             logger.debug(
-                "%s glue: %d graph replays, %d eager (since warm-up)",
-                "draft",
+                "draft glue: %d graph replays, %d eager (since warm-up)",
                 glue.replays,
                 glue.eager,
             )

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import msgspec
 import torch
 
+from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
+    BlockwiseRejection,
+    RejectionNoise,
+)
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
     AcceptSampling,
@@ -51,6 +56,8 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
+
+logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 
@@ -116,6 +123,8 @@ def candidate_request_length_bound(
 
 
 class TargetVerifyExecutor:
+    _rejection_noise = None
+
     def __init__(
         self,
         *,
@@ -129,6 +138,7 @@ class TargetVerifyExecutor:
         simulate_acc_len: float = 0.0,
         simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         block_verification: bool = False,
+        rejection_noise: Optional[RejectionNoise] = None,
     ) -> None:
         self.target_worker = target_worker
         # candidate_max_seq_len_upper_bound only feeds the V4.1 candidate graphs.
@@ -142,6 +152,8 @@ class TargetVerifyExecutor:
         self._verify_backend_self_adds_seq_lens_cache: Optional[bool] = None
         self._simulate_acc_len = float(simulate_acc_len)
         self._block_verification = block_verification
+        # Block-wise rejection draws (blockwise_rejection.py); None keeps the classic kernel.
+        self._rejection_noise = rejection_noise
         self._simulated_num_correct_drafts = simulated_num_correct_drafts
         # SGLANG_SIMULATE_ACC_LEN: every TP rank draws the same correct length and
         # bonus seed from the server seed, whatever else reads the process RNG.
@@ -187,6 +199,7 @@ class TargetVerifyExecutor:
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             cutoff_layout=layout,
             block_verification=self._block_verification,
+            rejection_noise=self._rejection_noise,
         )
         greedy_bonus = (
             simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
@@ -1037,6 +1050,27 @@ def _whole_vocab_logits(draft_block: DraftBlockResult, vocab_size: int) -> torch
     return whole.contiguous().view(bs, gamma_rows, vocab_size)
 
 
+_blockwise_rejection_noted = False
+
+
+def _note_blockwise_rejection() -> None:
+    global _blockwise_rejection_noted
+    if not _blockwise_rejection_noted:
+        _blockwise_rejection_noted = True
+        logger.info("DSpark: sampled verify accepts use block-wise rejection")
+
+
+def _blockwise_rejection_applies(
+    *,
+    facts: SamplingFacts,
+    rejection_noise: Optional[RejectionNoise],
+    block_verification: bool,
+) -> bool:
+    return (
+        rejection_noise is not None and not block_verification and not facts.truncates
+    )
+
+
 def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Tensor:
     if draft_block.greedy_draft:
         # An argmax draft is one-hot: rejection accepts at the target probability.
@@ -1068,6 +1102,7 @@ def accept_draft_tokens(
     verify_num_draft_tokens: int,
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
+    rejection_noise: Optional[RejectionNoise] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
@@ -1079,7 +1114,8 @@ def accept_draft_tokens(
             cutoff_verify_lens=cutoff_verify_lens,
         )
     if _accepts_on_shards(draft_block, sampling_info.facts, block_verification):
-        # The chain rule reads the draft logits on the local shard.
+        # Block-wise rejection scans the whole draft vocab. This kernel is the
+        # same chain rule and reads the draft logits on the local shard.
         shard = draft_block.vocab_shard
         sampled = accept_sampling_sharded(
             candidates=candidates,
@@ -1092,6 +1128,23 @@ def accept_draft_tokens(
             key=draft_block.noise.key,
             offset=draft_block.noise.offset,
             verify_lens=cutoff_verify_lens,
+        )
+    elif _blockwise_rejection_applies(
+        facts=sampling_info.facts,
+        rejection_noise=rejection_noise,
+        block_verification=block_verification,
+    ):
+        _note_blockwise_rejection()
+        sampled = BlockwiseRejection.execute(
+            candidates=candidates,
+            target_logits=target_logits,
+            draft_logits=(
+                None if draft_block.greedy_draft else draft_block.corrected_logits
+            ),
+            target_temperatures=sampling_info.temperatures,
+            draft_temperatures=draft_block.temperatures,
+            noise=rejection_noise,
+            cutoff_verify_lens=cutoff_verify_lens,
         )
     else:
         sampled = AcceptSampling.execute(

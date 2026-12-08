@@ -22,6 +22,7 @@ register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 NV_MEGA_RUNTIME_CHILDREN = (
     "SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS",
+    "SGLANG_OPT_DSV41_BLOCKWISE_REJECTION",
     "SGLANG_OPT_MXFP4_DEFERRED_FINALIZED_SHAPE",
     "SGLANG_OPT_CUTEDSL_EP_DEFERRED_FINALIZE",
     "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH",
@@ -53,7 +54,6 @@ DSPARK_MOVED_ENVS = (
     "SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK",
     "SGLANG_OPT_DSV41_DSPARK_POST_FOLD",
     "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD",
-    "SGLANG_OPT_DSV41_BLOCKWISE_REJECTION",
     "SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE",
     "SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE",
     "SGLANG_OPT_DSV41_TARGET_METADATA_EARLY",
@@ -188,7 +188,8 @@ class TestDeprecatedEnvRegistry(unittest.TestCase):
                     self.assertEqual(len(caught), 1)
                     self.assertIn(name, str(caught[0].message))
                     self.assertIn(
-                        "The NVIDIA megakernel plugin owns this path now; unset it.",
+                        "Only the NVIDIA megakernel plugin runs this path now; the "
+                        "variable has no effect.",
                         str(caught[0].message),
                     )
 
