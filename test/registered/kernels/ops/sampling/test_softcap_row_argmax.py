@@ -83,7 +83,7 @@ def test_empty_padding_ranks_lose_to_real_negative_infinity(world):
     _check(x, None, 4096)
 
 
-def test_repeated_replay_keeps_partial_rows_and_padding_masked():
+def test_repeated_eager_calls_keep_partial_rows_and_padding_masked():
     shards = torch.randn(2, 8, 8193, dtype=torch.bfloat16, device="cuda")
     for _ in range(20):
         _check(shards[:, ::2], None, 16379)
