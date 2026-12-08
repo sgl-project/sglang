@@ -95,23 +95,26 @@ def request_demand(
     host_hit_lengths: Optional[Mapping[str, int]] = None,
     extra_tokens: int = 0,
     cached_tokens: int = 0,
+    held_window_tokens: Optional[Mapping[str, int]] = None,
 ) -> KVDemand:
     """What one request still needs to place ``input_tokens`` prompt tokens in
     chunks of at most ``chunk_size`` and then decode ``max_new_tokens``.
 
     The token sub-pool takes the page-ceiled prompt, the decode, the rows a
-    decode step allocates ahead (``decode_retire_lag``: the overlap scheduler's
-    next step or a speculative reserve) and one rounding page, plus
+    decode step allocates ahead (``decode_retire_lag``, the decode-ahead) and
+    one rounding page, plus
     ``extra_tokens``. Each window of ``windows`` (name to retained window) takes
     one bound over every phase: the request's own rows, capped by the retained
     window plus the larger of a prefill chunk with what retirement keeps beside
     it and what decode keeps past the window, less the rows ``cached_tokens``
-    already hold; plus a rounding page and the pages a host hit restores.
+    already hold and the window's rows ``held_window_tokens`` names (by window);
+    plus a rounding page and the pages a host hit restores.
 
     The bound never falls as the chunk grows. Every site that prices a request
     (the ceiling clip, admission, a chunked request's commitment) calls this,
     so a request the clip lets through is one its chunks can finish."""
     hits = host_hit_lengths or {}
+    own_rows = held_window_tokens or {}
 
     if (
         prefill_retire_lag < 0
@@ -141,17 +144,18 @@ def request_demand(
             # scheduler-side rules keyed on the processed length (maybe_evict_swa,
             # retire_window_rows); once retirement moves into the memory layer
             # and keys on the allocated frontier, derive this from that policy.
-            # TODO(ch-wan): assumes a checkpoint every checkpoint_interval rows
-            # that the prefix-sharing cache takes, retiring the window behind it.
-            # Two stalls keep an older floor (or none), more rows than counted:
-            # (A) lazy Mamba tracking skips a checkpoint when no second tracking
-            # slot is free after eviction (`mamba_lazy_prealloc_at_boundary`);
-            # (B) with no replacement state slot free after eviction,
-            # `MambaComponent.prepare_for_caching_req` returns 0 and
-            # `checkpoint_into_tree` retires no row. (Sub-grid chunks are cut on
-            # the grid by `mamba_prefill_chunk_grid`.) Admission over this bound
-            # is an estimate: it does not guarantee an admitted request finishes
-            # when a checkpoint stalls.
+            # Assumes a checkpoint every checkpoint_interval rows that the
+            # prefix-sharing cache takes, retiring the window behind it. A
+            # checkpoint no free state slot can take is dropped rather than kept
+            # as an older floor: a decode boundary that wrote no snapshot (no
+            # second lazy slot, or a decode row of a mixed chunked-prefill step)
+            # drops it once it has run (`SchedulerBatchResultProcessor`), and a
+            # publication with no replacement slot inserts nothing and retires
+            # behind the request's frontier (`checkpoint_into_tree`).
+            # (Sub-grid chunks are cut on the grid by `mamba_prefill_chunk_grid`.)
+            # TODO(ch-wan): in decode, what the request's last prefill checkpoint
+            # locks stays beside its decode window; only the prefill terms below
+            # count it, and not always fully.
             retained = retained_window_tokens(window, page_size)
             in_prefix = min(retained, cached_tokens)
             # Past its latest checkpoint a chunk keeps up to an interval less a
@@ -159,9 +163,28 @@ def request_demand(
             # branch (`branch_checkpoint`) or a window-only cache's branch window.
             tail = max(checkpoint_interval - 1, last_chunk)
             beside = max(prefill_retire_lag + last_chunk + tail, retention - 1)
+            if checkpoint_interval:
+                # A publication with no replacement slot moves no tree lock, so
+                # what the last published checkpoint locks stays beside the
+                # request's retained window and a page while the next chunk is
+                # written. The lock takes whole nodes until they span the window
+                # (`SWAComponent.acquire_component_lock`): those before the last
+                # span less than the window, and each was published as a leaf of
+                # at most a retained window (`_maybe_split_leaf_for_swa_lock`), so
+                # it keeps at most two retained windows less a page. All of these
+                # are rows of the input.
+                beside = max(
+                    beside,
+                    min(last_chunk + 2 * retained - page_size, input_tokens),
+                )
             # The last chunk is still live when the first decode allocates
-            # ahead, so they add up; the cached prefix's rows are held already.
-            held = min(held, retained + beside + ahead - in_prefix)
+            # ahead, so they add up; the cached prefix's rows are held already,
+            # as are the rows the request holds itself, uncapped: retirement
+            # lets those run past the retained window.
+            held = min(
+                held,
+                max(0, retained + beside + ahead - in_prefix - own_rows.get(name, 0)),
+            )
         return held + page_size + hit_pages
 
     return KVDemand(
@@ -189,6 +212,9 @@ class DemandPurpose(enum.Enum):
     LOAD_BACK = "load_back"
     # A decode node's preallocation of a transferred request.
     DECODE_PREALLOC = "decode_prealloc"
+    # What a running request may still add as it decodes, which each
+    # admission pass commits beside the requests it admits.
+    RUNNING = "running"
 
 
 class StateSlots(enum.Enum):
@@ -208,6 +234,9 @@ class DemandRule(msgspec.Struct, frozen=True, kw_only=True):
     # Whether evictable cached entries count as room. A load-back reclaims
     # first and asks what is free then; a ceiling asks an empty pool.
     credits_evictable: bool
+    # Whether the request still has a prompt to place, whose chunks window
+    # retirement lags (``prefill_retire_lag``); a running request has none.
+    prefills: bool = True
 
 
 DEMAND_RULES: Mapping[DemandPurpose, DemandRule] = {
@@ -230,6 +259,12 @@ DEMAND_RULES: Mapping[DemandPurpose, DemandRule] = {
         estimates_decode=True,
         state_slots=StateSlots.PENDING,
         credits_evictable=True,
+    ),
+    DemandPurpose.RUNNING: DemandRule(
+        estimates_decode=True,
+        state_slots=StateSlots.PENDING,
+        credits_evictable=True,
+        prefills=False,
     ),
 }
 
@@ -269,20 +304,17 @@ def window_retirement(*, shares_prefixes: bool) -> WindowRetirement:
     (`ScheduleBatch.maybe_evict_swa`). Without prefix sharing, the overlap
     scheduler retires a prefill's rows a chunk behind its frontier; decode
     retires once SGLANG_SWA_EVICTION_INTERVAL rows fell out of the window,
-    behind the processed length, while each step allocates ahead of it (the
-    overlap lag, or the speculative reserve `get_alloc_reserve_per_decode`)."""
+    behind the processed length, while each step allocates ahead of it by the
+    decode-ahead (`get_decode_ahead`)."""
     from sglang.srt.environ import envs
-    from sglang.srt.mem_cache.allocation_sizing import get_alloc_reserve_per_decode
+    from sglang.srt.mem_cache.allocation_sizing import get_decode_ahead
     from sglang.srt.runtime_context import get_schedule, get_spec
 
     schedule = get_schedule()
     chunk = schedule.chunked_prefill_size or 0
     overlap = not schedule.disable_overlap_schedule
     prefill_lag = chunk if overlap and not shares_prefixes and chunk > 0 else 0
-    if get_spec().speculative_algorithm:
-        decode_lag = get_alloc_reserve_per_decode()
-    else:
-        decode_lag = 1 if overlap else 0
+    decode_lag = get_decode_ahead()
     interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
     if windows_retire_by_forward():
         # Between two retirements every forward but the retiring one commits
@@ -316,6 +348,7 @@ class DemandInputs(msgspec.Struct, frozen=True, kw_only=True):
     host_hit_lengths: Mapping[str, int]
     extra_tokens: int
     cached_tokens: int
+    held_window_tokens: Mapping[str, int]
 
     @property
     def rule(self) -> DemandRule:
@@ -337,6 +370,7 @@ class DemandInputs(msgspec.Struct, frozen=True, kw_only=True):
             host_hit_lengths=self.host_hit_lengths,
             extra_tokens=self.extra_tokens,
             cached_tokens=self.cached_tokens,
+            held_window_tokens=self.held_window_tokens,
         )
 
 
@@ -357,14 +391,21 @@ def demand_inputs(
     cached_tokens: int = 0,
     host_hit_lengths: Optional[Mapping[str, int]] = None,
     extra_tokens: int = 0,
+    held_window_tokens: Optional[Mapping[str, int]] = None,
 ) -> DemandInputs:
     """The `request_demand` inputs every pricing site builds alike; the
     purpose's `DEMAND_RULES` row sets what differs. ``chunk_limit`` is the
     chunk the caller admitted, so a request's admission, shape check and
     commitment price the same chunk."""
     rule = DEMAND_RULES[purpose]
-    if purpose is DemandPurpose.CEILING and (cached_tokens or host_hit_lengths):
+    if purpose is DemandPurpose.CEILING and (
+        cached_tokens or host_hit_lengths or held_window_tokens
+    ):
         raise ValueError("a ceiling prices a request with nothing cached")
+    if not rule.prefills:
+        if input_tokens:
+            raise ValueError(f"a {purpose.value} request has no prompt left to place")
+        prefill_retire_lag = 0
     if rule.estimates_decode:
         max_new_tokens = decode_estimate_tokens(max_new_tokens)
     return DemandInputs(
@@ -383,6 +424,7 @@ def demand_inputs(
         host_hit_lengths=dict(host_hit_lengths or {}),
         extra_tokens=extra_tokens,
         cached_tokens=cached_tokens,
+        held_window_tokens=dict(held_window_tokens or {}),
     )
 
 

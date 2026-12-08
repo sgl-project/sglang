@@ -21,12 +21,12 @@ if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
         UocrSchedulerRuntime,
     )
-    from sglang.srt.sampling.penalties import PenaltyStatusPool
+    from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 
 
 class RequestRetirer:
@@ -43,7 +43,7 @@ class RequestRetirer:
         beam_coordinator: BeamCoordinator,
         hisparse_coordinator: Optional[HiSparseCoordinator],
         uocr_runtime: Optional[UocrSchedulerRuntime],
-        penalty_status_pool: PenaltyStatusPool,
+        sampling_params_pool: SamplingParamsPool,
         send_abort_output: Callable[[AbortReq, Req], None],
         stream_output: Callable[..., None],
     ):
@@ -51,7 +51,7 @@ class RequestRetirer:
         self.beam_coordinator = beam_coordinator
         self.hisparse_coordinator = hisparse_coordinator
         self.uocr_runtime = uocr_runtime
-        self.penalty_status_pool = penalty_status_pool
+        self.sampling_params_pool = sampling_params_pool
         self.send_abort_output = send_abort_output
         self.stream_output = stream_output
         # Called once per ended request; gamma-Ada records its latency.
@@ -97,7 +97,7 @@ class RequestRetirer:
         record_exit(req, "release")
         if self.release_observer is not None:
             self.release_observer(req)
-        self.penalty_status_pool.free(req)
+        self.sampling_params_pool.release(req)
         if isinstance(req.finished_reason, FINISH_ABORT):
             self._detach(req)
             # A checkpoint hands the KV to the cache, whose store settles the attempt.
@@ -144,7 +144,7 @@ class RequestRetirer:
         _leave_owner_list(req)
         record_exit(req, "abort_retracted")
         # retract kept the penalty index for the re-admission.
-        self.penalty_status_pool.free(req)
+        self.sampling_params_pool.release(req)
         self._detach(req)
         # retract released the KV without a checkpoint.
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
@@ -180,8 +180,11 @@ class RequestRetirer:
         # Counted before the media goes: the output sent after still reports it.
         req.get_mm_token_counts()
         req.release_mm_inputs_on_abort()
-        if req.session is not None and req.session.streaming:
-            req.session.abort_req()
+        if req.session is not None:
+            if req.session.streaming:
+                req.session.abort_req()
+            elif req.dllm_config is not None and req.session.turns.get(req.rid) is req:
+                req.session.turns.pop(req.rid, None)
         if self.uocr_runtime is not None:
             self.uocr_runtime.on_req_dropped(req)
 

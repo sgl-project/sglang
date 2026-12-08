@@ -16,6 +16,7 @@ async function check({
   snapshot = [], live = [], lint = 'success', event = 'pull_request',
   failedJobNames = ['model-test'], jobs, independentTestJobPrefix = '',
   lintErrors = [], jobErrors = [], quotaWait = () => assert.fail('unexpected quota wait'),
+  maxQuotaWaitMinutes = '2', pageSizes = [], warnings = [],
 } = {}) {
   const failures = [];
   let labelReads = 0;
@@ -40,7 +41,9 @@ async function check({
       } },
       actions: { listJobsForWorkflowRun: () => {} },
     },
-    paginate: async () => {
+    paginate: async (endpoint, params) => {
+      assert.equal(endpoint, github.rest.actions.listJobsForWorkflowRun);
+      pageSizes.push(params.per_page);
       jobReads++;
       if (jobErrors.length) throw jobErrors.shift();
       return jobs || failedJobNames.map(name => ({
@@ -54,8 +57,10 @@ async function check({
     payload: event === 'pull_request'
       ? { pull_request: { number: 42, head: { sha: 'head' }, labels: labels(snapshot) } }
       : {},
-  }, { info: () => {}, setFailed: message => failures.push(message) },
-     { env: { GITHUB_WORKSPACE: WORKSPACE, INDEPENDENT_TEST_JOB_PREFIX: independentTestJobPrefix } }, name => name === 'node:timers/promises' ? { setTimeout: quotaWait } : require(name));
+  }, { info: () => {}, warning: message => warnings.push(message),
+       setFailed: message => failures.push(message) },
+     { env: { GITHUB_WORKSPACE: WORKSPACE, INDEPENDENT_TEST_JOB_PREFIX: independentTestJobPrefix,
+       MAX_QUOTA_WAIT_MINUTES: maxQuotaWaitMinutes } }, name => name === 'node:timers/promises' ? { setTimeout: quotaWait } : require(name));
   return { failures, labelReads, jobReads };
 }
 
@@ -221,11 +226,63 @@ test('a jobs read retries once and still blocks on a failed job', async () => {
   assert.deepEqual(result.failures, ['Fail-fast: skipping — root cause job(s): model-test']);
 });
 
-test('another quota failure, a long reset or a permission error still fails the check', async () => {
-  const repeated = quotaError();
-  await assert.rejects(check({ lintErrors: [quotaError()], jobErrors: [repeated],
-    quotaWait: () => {} }), err => err === repeated);
-  for (const error of [quotaError(600), quotaError(100, '24'), quotaError(NaN)]) {
-    await assert.rejects(check({ lintErrors: [error] }), err => err === error);
+test('a gateway error retries the full jobs listing with smaller pages', async () => {
+  const pageSizes = [];
+  const result = await check({ jobErrors: [{ status: 502 }], pageSizes });
+  assert.deepEqual(pageSizes, [100, 30]);
+  assert.deepEqual(result.failures, ['Fail-fast: skipping — root cause job(s): model-test']);
+});
+
+test('a second gateway error fails the check', async () => {
+  const error = Object.assign(new Error('Gateway timeout'), { status: 504 });
+  const pageSizes = [];
+  await assert.rejects(check({ jobErrors: [error, error], pageSizes }), err => err === error);
+  assert.deepEqual(pageSizes, [100, 30]);
+});
+
+test('diffusion can wait for a ten-minute reset and still enforces lint', async () => {
+  const waits = [];
+  const result = await check({ lintErrors: [quotaError(603)], lint: 'failure',
+    maxQuotaWaitMinutes: '12', quotaWait: ms => waits.push(ms) });
+  assert.equal(waits.length, 1);
+  assert.ok(waits[0] >= 602_000 && waits[0] <= 604_000);
+  assert.deepEqual(result.failures, ['Fail-fast: lint check failed']);
+});
+
+const quotaSkip = /installation quota exhausted/;
+
+test('an exhausted quota past the one short wait skips the check instead of failing', async () => {
+  for (const options of [
+    { lintErrors: [quotaError(600)] },
+    { lintErrors: [quotaError(730)], maxQuotaWaitMinutes: '12' },
+    { lintErrors: [quotaError(NaN)] },
+    { lintErrors: [quotaError()], jobErrors: [quotaError()], quotaWait: () => {} },
+    { lintErrors: [Object.assign(quotaError(600), { status: 429 })] },
+  ]) {
+    const warnings = [];
+    const result = await check({ ...options, warnings });
+    assert.deepEqual(result.failures, []);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], quotaSkip);
+  }
+});
+
+test('a lint failure read before the quota ran out still fails', async () => {
+  const warnings = [];
+  const result = await check({ lint: 'failure', jobErrors: [quotaError(600)], warnings });
+  assert.deepEqual(result.failures, ['Fail-fast: lint check failed']);
+  assert.deepEqual(warnings, []);
+});
+
+test('a permission error or other API failure still fails the check', async () => {
+  const errors = [
+    quotaError(100, '24'),
+    Object.assign(new Error('Not found'), { status: 404 }),
+    Object.assign(new Error('Server error'), { status: 500 }),
+  ];
+  for (const error of errors) {
+    const warnings = [];
+    await assert.rejects(check({ lintErrors: [error], warnings }), err => err === error);
+    assert.deepEqual(warnings, []);
   }
 });
