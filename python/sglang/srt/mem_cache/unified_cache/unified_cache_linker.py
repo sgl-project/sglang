@@ -785,11 +785,12 @@ class UnifiedCacheLinkerWrapper:
         submit: PrefetchSubmitFn | None = None
         if self.prefetch_async_lookup:
             try:
-                params = getattr(req, "sampling_params", None)
-                peer_hint = (getattr(params, "custom_params", None) or {}).get(
-                    "supernode_peer"
+                peer_hint = (
+                    (req.sampling_params.custom_params or {}).get("supernode_peer")
+                    if self.cache_linker.supports_peer_hint
+                    else None
                 )
-                if self.cache_linker.supports_peer_hint and isinstance(peer_hint, str):
+                if isinstance(peer_hint, str):
                     lookup_future = self.cache_linker.submit_lookup(
                         req.rid, lookups, peer_hint=peer_hint
                     )
