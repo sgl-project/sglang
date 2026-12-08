@@ -16,4 +16,5 @@ Each module below is an interface that the roadmap part next to it implements:
     swap.py         3.1  replace code objects in place, keep an undo list
     stages.py       3.3  release the CUDA graphs, reset memos, re-run capture
     kernels.py      4    build kernels aside at prepare, switch them in at commit
+    cuda_graph/     3.3, 4  patch, reinstantiate or recapture the captured CUDA graphs after a commit
 """
