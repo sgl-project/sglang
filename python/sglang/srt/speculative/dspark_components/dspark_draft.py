@@ -750,7 +750,7 @@ class DraftBlockProposer:
             )
         with torch.inference_mode():
             draft_out = self.draft_model_runner.forward(draft_forward_batch)
-        # The callback used this graph decision to prepare the forward.
+        # before_forward took runs_graph as whether the graph writes the staging.
         assert before_forward is None or draft_out.can_run_graph == runs_graph
         logits_output = draft_out.logits_output
         raw_hidden = logits_output.hidden_states

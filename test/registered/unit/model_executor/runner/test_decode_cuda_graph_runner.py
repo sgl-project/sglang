@@ -26,7 +26,6 @@ server is constructed.
 import os
 import tempfile
 import unittest
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
@@ -294,90 +293,6 @@ class TestPrePlannedReplayRestage(CustomTestCase):
         runner._restage_skip, runner._staged_inputs = True, None
         return runner
 
-    def test_full_load_metadata_reads_the_fresh_registry_inputs(self):
-        from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import (
-            GraphMetadataPhaseAdapter,
-            GraphOwner,
-            GraphOwnerRegistry,
-            GraphReplayPreparation,
-        )
-        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
-            CudaGraphBufferRegistry,
-            GraphSlot,
-        )
-        from sglang.srt.model_executor.forward_mode import ForwardMode
-
-        for plugin in (False, True):
-            with self.subTest(plugin=plugin):
-                runner = self._runner(["forward"])
-                runner.capture_bs = [2]
-                runner._restage_skip = False
-                runner.enable_two_batch_overlap = False
-                runner.model_runner.hisparse_coordinator = None
-                runner._validate_capture_hidden_mode = lambda fb: None
-                runner._glue_key = lambda *key: key
-                runner._resolve_logits_variant = lambda *a, **kw: None
-                runner._replay_pads_rows = lambda **kw: False
-                registry = CudaGraphBufferRegistry(
-                    device=torch.device("cpu"), max_bs=2, max_num_tokens=4
-                )
-                slot = registry.register_slot(
-                    GraphSlot("input_ids", lambda bs, tokens: (tokens,), torch.int64),
-                    bind=runner.buffers.input_ids,
-                )
-                runner.buffer_registry = registry
-                seen = []
-
-                def prepare():
-                    seen.append(slot.buffer.clone())
-
-                runner._init_replay_attn_metadata = lambda *a, **kw: prepare()
-                if plugin:
-
-                    class Adapter(GraphMetadataPhaseAdapter):
-                        def replay_prepare(self, phase, stock):
-                            return GraphReplayPreparation(prepare_metadata=prepare)
-
-                    owners = runner._dspark_graph_owners = GraphOwnerRegistry()
-                    shape_key = runner._make_graph_key(2, None, None)
-                    key = runner._dspark_graph_key(shape_key)
-                    owners.register(key, GraphOwner("plugin", None, Adapter()))
-                    owners.select(key)
-                    hidden = torch.zeros(4, 2)
-                    owners.captured(key, hidden)
-                    owners.active_owner = "plugin"
-                    runner.backend = SimpleNamespace(
-                        captured_output=lambda key: SimpleNamespace(
-                            hidden_states=hidden
-                        )
-                    )
-                    runner._dspark_metadata_phases = {
-                        shape_key: runner._graph_metadata_phase(key, object(), None)
-                    }
-                batch = SimpleNamespace(
-                    needs_forward_metadata_init=lambda: True,
-                    batch_size=2,
-                    input_ids=torch.arange(4),
-                    positions=torch.arange(4),
-                    input_embeds=None,
-                    forward_mode=ForwardMode.DECODE,
-                )
-                # A stock replay must not enter plugin preparation machinery.
-                guard = (
-                    nullcontext()
-                    if plugin
-                    else mock.patch.object(
-                        mod,
-                        "GraphReplayPreparation",
-                        side_effect=AssertionError("plugin prep"),
-                    )
-                )
-                with guard:
-                    for value in (7, 31):
-                        batch.input_ids.fill_(value)
-                        runner.load_batch(batch)
-                        self.assertEqual(seen[-1].tolist(), [value] * 4)
-
     def test_replay_copies_unless_the_full_load_staged_the_same_inputs(self):
         import torch
 
@@ -483,6 +398,66 @@ class TestSkipPrefilledInputs(CustomTestCase):
         r._prefilled_inputs = (other.input_ids, other.positions)
         r._copy_replay_inputs(self._batch())
         self.assertEqual(self._copied(r), ([10, 11, 12], [100, 101, 102]))
+
+
+class TestSubclassSeams(CustomTestCase):
+    """The capture and replay steps a subclass overrides keep the stock work in the
+    base runner."""
+
+    def _runner(self, **attrs):
+        r = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        r.__dict__.update(attrs)
+        return r
+
+    def test_the_base_runner_keeps_no_private_or_staged_slots(self):
+        r = self._runner()
+        self.assertEqual(r._private_input_slots(), frozenset())
+        staged = r._take_staged_inputs(
+            SimpleNamespace(), raw_bs=2, bs=4, is_ragged=False, glue_key=("k",)
+        )
+        self.assertEqual(staged, frozenset())
+
+    def test_capture_metadata_and_tail_hooks(self):
+        calls = []
+        backend = SimpleNamespace(
+            init_forward_metadata_out_graph=lambda fb, in_capture: calls.append(
+                ("metadata", fb, in_capture)
+            )
+        )
+        r = self._runner(
+            model_runner=SimpleNamespace(
+                capture_tail_hooks=[lambda *args: calls.append(("tail", *args))]
+            )
+        )
+        r._init_capture_attn_metadata(backend, "fb")
+        r._run_capture_tail_hooks("out", "fb", 6)
+        self.assertEqual(
+            calls, [("metadata", "fb", True), ("tail", r, "out", "fb", 6)]
+        )
+
+
+class TestInstalledRunnerClass(CustomTestCase):
+    def test_an_installed_runner_class_wins(self):
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        class Installed(DecodeCudaGraphRunner):
+            pass
+
+        runner = SimpleNamespace(
+            decode_graph_runner_cls=None,
+            spec_algorithm=SimpleNamespace(is_uno=lambda: False),
+        )
+        with mock.patch(
+            "sglang.srt.beam_search.beam_decode_cuda_graph_runner."
+            "BeamDecodeCudaGraphRunner.enabled",
+            return_value=False,
+        ):
+            self.assertIs(
+                ModelRunner._decode_cuda_graph_runner_cls(runner),
+                DecodeCudaGraphRunner,
+            )
+        runner.decode_graph_runner_cls = Installed
+        self.assertIs(ModelRunner._decode_cuda_graph_runner_cls(runner), Installed)
 
 
 if __name__ == "__main__":

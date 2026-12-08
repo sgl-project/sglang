@@ -101,7 +101,7 @@ def _assert_nonneg_and_invalidate(
 
 class FutureRelayBuffers:
     """Seq-lens / bonus buffers a static verify graph scatters into; captured before
-    the FutureMap exists, which explicitly adopts the host-owned lease."""
+    the FutureMap exists, which adopts them (a megakernel's DSpark runtime offers them)."""
 
     def __init__(self, *, req_pool_size: int, device) -> None:
         self.new_seq_lens = torch.empty(
@@ -115,6 +115,14 @@ class FutureRelayBuffers:
         # these very tensors skip their scatter (strong refs, so ids never recycle).
         self.published_seq_lens: Optional[torch.Tensor] = None
         self.published_bonus: Optional[torch.Tensor] = None
+
+
+_offered_relay: Optional[FutureRelayBuffers] = None
+
+
+def offer_future_relay_buffers(relay: FutureRelayBuffers) -> None:
+    global _offered_relay
+    _offered_relay = relay
 
 
 def resolve_forward_inputs(
@@ -387,10 +395,13 @@ class FutureMap:
             tuple[torch.Tensor, RelayPayload, EagleDraftInput]
         ] = None
         self._relay: Optional[FutureRelayBuffers] = None
+        if (
+            _offered_relay is not None
+            and _offered_relay.new_seq_lens.shape[0] == self.req_pool_size
+        ):
+            self._adopt_relay(_offered_relay)
 
     def _adopt_relay(self, relay: FutureRelayBuffers) -> None:
-        if self._relay is not None:
-            self._relay.adopted = False
         if _DEBUG_ASSERT:
             relay.new_seq_lens.fill_(-1)
             relay.output_tokens.fill_(-1)

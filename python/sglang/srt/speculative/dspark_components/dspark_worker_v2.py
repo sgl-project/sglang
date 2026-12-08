@@ -150,7 +150,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     _prepare_inputs_once = False
     num_folded_verify_ids_steps = 0
-    _dspark_runtime = None
+    _runtime = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -520,20 +520,33 @@ class DSparkWorkerV2(BaseSpecWorker):
             with draft_model_scope():
                 self.draft_model.prune_to_ctx_kv_injection()
 
-        self._dspark_runtime = bind_dspark_runtime(self, self.model_runner.model)
-        if self._dspark_runtime is not None:
-            owners = self._dspark_runtime.graph_owners
-            self.model_runner.dspark_graph_owners = owners
-            self.draft_model_runner.dspark_graph_owners = owners
-            if self._verify_epilogue is not None:
-                owners.set_stock_tail("target", self._verify_epilogue.capture_hook)
-        elif self._verify_epilogue is not None:
+        self._bind_runtime()
+
+    def _bind_runtime(self) -> None:
+        """Before either graph captures: a megakernel runtime's graph runners replace
+        SGLang's, and its target runner records its own epilogue."""
+        self._runtime = bind_dspark_runtime(self, self.model_runner.model)
+        if self._runtime is not None:
+            self.model_runner.decode_graph_runner_cls = (
+                self._runtime.target_graph_runner
+            )
+            self.draft_model_runner.decode_graph_runner_cls = (
+                self._runtime.draft_graph_runner
+            )
+        if (
+            self._verify_epilogue is not None
+            and self.model_runner.decode_graph_runner_cls is None
+        ):
             self.model_runner.capture_tail_hooks.append(
                 self._verify_epilogue.capture_hook
             )
 
     def _build_verify_executor(self, **kwargs):
         return TargetVerifyExecutor(**kwargs)
+
+    @property
+    def _simulated_acc_len_rng(self) -> Optional[torch.Generator]:
+        return self._verify_executor._simulated_acc_len_rng
 
     def _on_prefill_target_hidden(self, batch, target_hidden):
         pass
@@ -664,14 +677,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                     "memory is available after target backend initialization.",
                     available_mem,
                 )
-        if self._dspark_runtime is not None:
-            return self._dspark_runtime.capture_draft_graphs(
-                self._capture_draft_graphs,
-                capture_decode_cuda_graph=capture_decode_cuda_graph,
-            )
-        self._capture_draft_graphs(capture_decode_cuda_graph=capture_decode_cuda_graph)
-
-    def _capture_draft_graphs(self, *, capture_decode_cuda_graph):
         with draft_pp_context(), self._draft_context():
             if capture_decode_cuda_graph:
                 # Keep the draft model graph enabled when folded proposal is
@@ -683,13 +688,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 if envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get():
                     self._draft_sampler = self._maybe_build_draft_sampler()
                     if self._draft_sampler is not None:
-                        tail = make_draft_sampler_capture_hook(self._draft_sampler)
-                        if self._dspark_runtime is not None:
-                            self._dspark_runtime.graph_owners.set_stock_tail(
-                                "draft", tail
-                            )
-                        else:
-                            self.draft_model_runner.capture_tail_hooks.append(tail)
+                        self.draft_model_runner.capture_tail_hooks.append(
+                            make_draft_sampler_capture_hook(self._draft_sampler)
+                        )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
@@ -718,20 +719,8 @@ class DSparkWorkerV2(BaseSpecWorker):
     def clear_cache_pool(self):
         if not self._hosts_draft:
             return
-        if self._dspark_runtime is not None:
-            self._dspark_runtime.reset_cache()
-
-    @property
-    def before_kv_release(self):
-        if self._dspark_runtime is not None:
-            return self._dspark_runtime.finish_previous_round
-        return None
-
-    @property
-    def future_relay(self):
-        if self._dspark_runtime is not None:
-            return self._dspark_runtime.binding.future_relay
-        return None
+        if self._runtime is not None:
+            self._runtime.reset_cache()
 
     def set_dspark_forced_budget_frac(self, frac: Optional[float]) -> None:
         if not self._hosts_draft:
@@ -775,8 +764,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
             return batch_output
-        if self._dspark_runtime is not None:
-            self._dspark_runtime.finish_previous_round()
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             if batch.is_extend_in_batch and self.enable_dp_spec_prefill_coordination:
                 plan = DPSpecPrefillCoordinationPlan(
@@ -792,6 +779,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._observers.note_prefill_step()
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
+        if self._runtime is not None:
+            # The bound runtime runs the whole round, or returns None for the stock one.
+            result = self._runtime.decode_round(batch, on_publish=on_publish)
+            if result is not None:
+                return result
         return self._forward_decode(batch, on_publish)
 
     def _forward_dp_spec_prefill_coordination(
@@ -958,15 +950,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         on_publish,
         coordination_plan=None,
     ) -> GenerationBatchResult:
-        if self._dspark_runtime is not None:
-            result = self._dspark_runtime.decode_round(
-                batch,
-                on_publish=on_publish,
-                grammar_barrier=self.target_worker.sampling_barrier,
-                coordination_plan=coordination_plan,
-            )
-            if result is not None:
-                return result
         if batch.spec_info is None:
             batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
         draft_input = batch.spec_info
@@ -1067,11 +1050,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                 target_model=target_model,
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
-                before_forward=(
-                    self._dspark_runtime.before_draft_forward
-                    if self._dspark_runtime is not None
-                    else None
-                ),
             )
         draft_block_ids = proposal.draft_block_ids
         draft_block = proposal.draft_block

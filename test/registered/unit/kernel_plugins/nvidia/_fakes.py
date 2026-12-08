@@ -138,51 +138,11 @@ class FakeDFlashRuntime:
 
 
 class FakeDSparkRuntime:
-    """A CPU round owner with a deferred write and a side-effect-free decline."""
+    """A DSPARK runtime (dspark_runtime_binding.py) recording what it was built with."""
 
-    bindings = frozenset({"graph_owners", "gamma"})
-    guards = {}
+    bindings = frozenset({"gamma", "draft_sampler"})
+    target_graph_runner = None
+    draft_graph_runner = None
 
     def __init__(self, binding, built):
-        from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import (
-            DSparkAdmission,
-            GraphMetadataPhaseAdapter,
-            GraphOwner,
-        )
-
         self.binding, self.built = binding, built
-        self.admission = DSparkAdmission(
-            batch_sizes=frozenset({2}), features=frozenset({"coordination"})
-        )
-        self.graphs = binding.pull("graph_owners")
-        self.events = []
-        self.pending = False
-        self.metadata = GraphMetadataPhaseAdapter()
-        for key in getattr(built, "graph_keys", ()):
-            self.graphs.register(key, GraphOwner("plugin", self.tail, self.metadata))
-
-    def tail(self, *args):
-        self.events.append("tail")
-
-    def capture_draft_graphs(self, capture_stock, *, capture_decode_cuda_graph):
-        self.events.append("attach")
-        try:
-            return capture_stock(capture_decode_cuda_graph=capture_decode_cuda_graph)
-        finally:
-            self.events.append("disarm")
-
-    def decode_round(self, batch, **kwargs):
-        if not batch.serve:
-            return None
-        self.binding.start_round()
-        self.graphs.replay(batch.graph_key, batch.hidden)
-        self.pending = True
-        return batch.result
-
-    def finish_previous_round(self):
-        if self.pending:
-            self.events.append("join")
-            self.pending = False
-
-    def reset_cache(self):
-        self.events.append("reset")
