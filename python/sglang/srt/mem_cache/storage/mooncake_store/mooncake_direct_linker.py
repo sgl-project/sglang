@@ -27,7 +27,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
 )
 from sglang.srt.mem_cache.unified_cache.draft_store_tail import (
     DraftStoreTail,
-    draft_sliding_window,
+    check_draft_tail_tokens,
 )
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
@@ -315,14 +315,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 raise ValueError("draft_tail_tokens requires load_mode 'owned'.")
             if PoolName.DRAFT not in self.pools:
                 raise ValueError("draft_tail_tokens requires a sidecar draft KV pool.")
-            window = draft_sliding_window(
-                getattr(server_args, "speculative_draft_model_path", None)
-            )
-            if window is not None and draft_tail_tokens < window:
-                raise ValueError(
-                    f"draft_tail_tokens={draft_tail_tokens} is below the draft "
-                    f"model's sliding window of {window} tokens."
-                )
+            window = check_draft_tail_tokens(draft_tail_tokens)
             self.draft_tail = DraftStoreTail(draft_tail_tokens, self.page_size)
             logger.info(
                 "Mooncake direct linker draft tail: draft KV stored for the last "

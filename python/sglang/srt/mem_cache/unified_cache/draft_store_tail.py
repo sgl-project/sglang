@@ -19,9 +19,12 @@ its device prefix capped there.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections import Counter
 from typing import Iterable, Optional
+
+logger = logging.getLogger(__name__)
 
 
 class DraftStoreTail:
@@ -84,3 +87,24 @@ def draft_sliding_window(model_path: Optional[str]) -> Optional[int]:
         if isinstance(window, int) and window > 0:
             return window
     return None
+
+
+def check_draft_tail_tokens(draft_tail_tokens: int) -> Optional[int]:
+    """Reject a tail shorter than the configured draft model's sliding window,
+    which would drop draft KV the draft still reads. Returns the window, or
+    None (with a warning) when the draft's config does not give one."""
+    from sglang.srt.runtime_context import get_spec
+
+    window = draft_sliding_window(get_spec().speculative_draft_model_path)
+    if window is None:
+        logger.warning(
+            "draft_tail_tokens=%d is not checked against the draft model: no "
+            "sliding window found in its config.",
+            draft_tail_tokens,
+        )
+    elif draft_tail_tokens < window:
+        raise ValueError(
+            f"draft_tail_tokens={draft_tail_tokens} is below the draft "
+            f"model's sliding window of {window} tokens."
+        )
+    return window
