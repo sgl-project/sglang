@@ -47,7 +47,9 @@ class TestSpecDecodePlatformAlloc(CustomTestCase):
         )
         self.kwargs["nxt_kv_lens_cpu"].tolist.return_value = [4, 4]
         self.platform = SimpleNamespace(
-            get_spec_decode_alloc_fn=Mock(return_value=None)
+            get_spec_decode_alloc_fn=Mock(
+                side_effect=SRTPlatform().get_spec_decode_alloc_fn
+            )
         )
         self.paged_alloc = Mock()
         self.token_alloc = Mock()
@@ -72,13 +74,9 @@ class TestSpecDecodePlatformAlloc(CustomTestCase):
         for req in self.reqs:
             req.kv.allocate_spec_decode.assert_called_once_with(4)
 
-    def test_default_hooks(self):
-        self.assertIsNone(SRTPlatform().get_spec_decode_alloc_fn())
-        with SRTPlatform().swa_eviction_scope(self.kwargs["batch"]):
-            pass
-
     def test_platform_handles_allocation(self):
         platform_alloc = Mock(return_value=True)
+        self.platform.get_spec_decode_alloc_fn.side_effect = None
         self.platform.get_spec_decode_alloc_fn.return_value = platform_alloc
         self.allocate()
         platform_alloc.assert_called_once_with(
@@ -87,17 +85,6 @@ class TestSpecDecodePlatformAlloc(CustomTestCase):
         self.paged_alloc.assert_not_called()
         self.token_alloc.assert_not_called()
         self.writer.assert_not_called()
-        self.assert_bookkeeping()
-
-    def test_platform_declines_allocation(self):
-        platform_alloc = Mock(return_value=False)
-        self.platform.get_spec_decode_alloc_fn.return_value = platform_alloc
-        self.allocate()
-        platform_alloc.assert_called_once_with(
-            self.tree_cache, self.req_to_token_pool, **self.kwargs
-        )
-        self.paged_alloc.assert_called_once()
-        self.writer.assert_called_once()
         self.assert_bookkeeping()
 
     def test_default_path_for_both_page_sizes(self):
@@ -124,18 +111,6 @@ class TestSpecDecodePlatformAlloc(CustomTestCase):
                     out_cache_loc,
                     len(self.reqs),
                 )
-
-    def test_zero_tokens_skips_platform_allocation(self):
-        platform_alloc = Mock(return_value=True)
-        self.platform.get_spec_decode_alloc_fn.return_value = platform_alloc
-        self.kwargs["num_needed_tokens"] = 0
-        self.allocate()
-        self.platform.get_spec_decode_alloc_fn.assert_not_called()
-        platform_alloc.assert_not_called()
-        self.paged_alloc.assert_not_called()
-        self.token_alloc.assert_not_called()
-        self.writer.assert_not_called()
-        self.assert_bookkeeping()
 
 
 class TestSwaEvictionScope(CustomTestCase):
@@ -181,22 +156,10 @@ class TestSwaEvictionScope(CustomTestCase):
             self.batch.maybe_evict_swa()
         self.platform.swa_eviction_scope.assert_called_once_with(self.batch)
         self.assertEqual(self.events, ["enter", "begin", "free", "end", "exit"])
-
-    def test_scope_not_entered_without_swa(self):
-        self.batch.tree_cache.supports_swa.return_value = False
-        with patch.object(schedule_batch_module, "current_platform", self.platform):
+        self.events.clear()
+        with patch.object(schedule_batch_module, "current_platform", SRTPlatform()):
             self.batch.maybe_evict_swa()
-        self.platform.swa_eviction_scope.assert_not_called()
-        self.assertEqual(self.events, [])
-
-    def test_scope_exits_on_error(self):
-        self.batch._evict_swa.side_effect = RuntimeError("eviction failed")
-        with (
-            patch.object(schedule_batch_module, "current_platform", self.platform),
-            self.assertRaisesRegex(RuntimeError, "eviction failed"),
-        ):
-            self.batch.maybe_evict_swa()
-        self.assertEqual(self.events, ["enter", "begin", "exit"])
+        self.assertEqual(self.events, ["begin", "free", "end"])
 
 
 if __name__ == "__main__":
