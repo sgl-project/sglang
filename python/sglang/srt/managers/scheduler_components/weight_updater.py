@@ -1194,7 +1194,8 @@ class SchedulerWeightUpdaterManager:
                     if hasattr(self, "_locally_resumed_tags"):
                         self._locally_resumed_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
                 if need_kv_flush:
-                    self.flush_cache()
+                    if not self.flush_cache():
+                        raise RuntimeError("KV cache flush refused during release")
                     self._kv_flush_needed = False
             except BaseException as exc:
                 vmm_suspend_error = f"KV cache release failed: {exc}"
@@ -1627,6 +1628,10 @@ class SchedulerWeightUpdaterManager:
         if not keep_offload_tag:
             self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
             locally_resumed.discard(GPU_MEMORY_TYPE_KV_CACHE)
+        if getattr(self, "_kv_flush_needed", False):
+            if not self.flush_cache(pp_all_idle=True):
+                raise RuntimeError("KV cache flush refused during resume")
+            self._kv_flush_needed = False
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
         # Enforce static topology gates BEFORE any collective or memory op,
