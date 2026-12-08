@@ -47,7 +47,9 @@ pub use message::types::TokenIds;
 pub use multi_modality::encoded::{
     MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue, MmModality, MmTokenIds, feature_digest,
 };
-pub use multi_modality::payload::{ResolvedMediaWork, resolve_media_work};
+pub use multi_modality::payload::{
+    ResolvedMediaWork, resolve_media_work, resolve_media_work_with_budget,
+};
 pub use multi_modality::worker::{MediaError, MmProcessOutput, MmProcessor, MmRequestInfo};
 pub use sglang_mm::common::fetch::ByteBudget as MediaByteBudget;
 pub use sglang_mm::pipeline::{Tensor, TensorData};
@@ -68,8 +70,8 @@ const DETACHED_FRAME_BYTES: usize = 1 << 20;
 /// One drained request handed to Python by [`Server::recv_requests`]: the
 /// msgpack scalar header plus every non-scalar payload as a named buffer --
 /// `input_ids`, `token_ids_logprob`, and for a multimodal request the
-/// `mm.*` set (`mm.feature.{i}` per item, `mm.mrope`, and the `mm.meta`
-/// msgpack sidecar) that `RustMmProcessor.wrap_encoded` or an external
+/// `mm.*` set (`mm.feature.{i}` per item, `mm.aux.{i}.{j}` per auxiliary tensor,
+/// `mm.mrope`, and the `mm.meta` msgpack sidecar) that `RustMmProcessor.wrap_encoded` or an external
 /// package's wrapper consumes. An inline buffer is a numpy array, shaped, that
 /// **owns** the Rust vector (no copy); a shm buffer is a [`ShmBuffer`] naming
 /// the segment to map; an external buffer is the object its processor's
@@ -234,6 +236,7 @@ impl MmProcessor for PythonMmProcessor {
             identity: None,
             offsets: Vec::new(),
             model_specific_data: Default::default(),
+            auxiliary_tensors: Default::default(),
         };
         Ok(MmProcessOutput {
             input_ids,
@@ -393,11 +396,11 @@ impl Server {
         );
     }
 
-    /// Block, without the GIL, until the startup warmup fails (its error) or
-    /// the server shuts down (`None`, whether the warmup succeeded, was
-    /// skipped, or never finished).
-    pub fn wait_startup_failure(&self, py: Python<'_>) -> Option<String> {
-        py.detach(|| self.rt.wait_startup_failure())
+    /// Block, without the GIL, until the server fails fatally (the error: a
+    /// failed startup warmup, or the panic of a stage it cannot serve
+    /// without) or shuts down (`None`).
+    pub fn wait_fatal_failure(&self, py: Python<'_>) -> Option<String> {
+        py.detach(|| self.rt.wait_fatal_failure())
     }
 
     /// The requests a crash dump writes, as JSON: the finished requests of the
