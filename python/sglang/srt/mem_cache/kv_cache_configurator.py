@@ -14,6 +14,7 @@ from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_wid
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.attention_execution import attention_dcp_size
+from sglang.srt.configs.deepseek_v4 import COMPRESS_RATIO_NEXTN_LAYER
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.hybrid_arch import (
     hybrid_gdn_config,
@@ -23,6 +24,7 @@ from sglang.srt.configs.hybrid_arch import (
 from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
+    dsa_layer_reads_shared_kv,
     dsa_layer_skips_topk,
     get_dsa_index_head_dim,
     get_dsa_index_kpool,
@@ -43,6 +45,9 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.linear.utils import (
+    pp_spec_stable_rows_enabled,
+)
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
@@ -162,6 +167,49 @@ def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
     )
 
 
+def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
+    # HiSparse, MLA host backup, and PD transfer copy every latent layer, so
+    # they keep the consumers' latent buffers even where index keys are elided.
+    memory_config = get_memory()
+    return (
+        _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
+        and not memory_config.enable_hisparse
+        and not memory_config.enable_hierarchical_cache
+        and get_disagg().disaggregation_mode == "null"
+    )
+
+
+def selects_dsa_kv_pool(kvc: KVCacheConfigurator) -> bool:
+    hf_config = kvc.model_config.hf_config
+    return bool(
+        kvc.use_mla_backend
+        and is_deepseek_dsa(hf_config)
+        and not is_deepseek_v4(hf_config)
+        and not kvc.is_hybrid_swa
+        and not kvc.mambaish_config
+        and get_exec().kernel.attention_backend != "ascend"
+    )
+
+
+def dsa_shared_kv_layer_flags(kvc: KVCacheConfigurator) -> Optional[list[bool]]:
+    """Return None when no local latent buffer can be elided.
+    Share this allocation decision with sizing so both count the same layers."""
+    from sglang.srt.layers.cp.utils import get_glm_dsa_cp_layer_shard_info
+
+    hf_config = kvc.model_config.hf_config
+    if (
+        not _should_elide_dsa_shared_kv(is_draft_worker=kvc.is_draft_worker)
+        or not selects_dsa_kv_pool(kvc)
+        or get_glm_dsa_cp_layer_shard_info(kvc)[0] is not None
+    ):
+        return None
+    flags = [
+        dsa_layer_reads_shared_kv(hf_config, layer_id)
+        for layer_id in range(kvc.layer_info.start_layer, kvc.layer_info.end_layer)
+    ]
+    return flags if any(flags) else None
+
+
 _is_hip = is_hip()
 
 
@@ -192,15 +240,19 @@ def replayssm_ring_memory_charge(
     request_scoped: bool,
     max_running_requests: int,
     attn_dp_size: int,
+    pre_alloc_rows: int = 0,
 ) -> tuple[int, int]:
     """Return ``(fixed_bytes, per_slot_bytes)`` for the ReplaySSM ring.
 
     GDN replay is request scratch. KDA replay stays on every mamba slot unless
     host-only checkpoints are on, in which case the ring follows live requests:
-    ``max(1, max_running_requests // attn_dp_size) + 1`` (the pool's padding slot).
+    ``max(1, max_running_requests // attn_dp_size) + pre_alloc_rows + 1`` (the
+    pool's padding slot). On PD decode the request-scoped ring is allocated over
+    the decode pre-allocation slots too, so ``pre_alloc_rows`` charges them with
+    the rest of the ring instead of leaving them out of the budget.
     """
     if request_scoped and per_req_bytes:
-        slots = max(1, max_running_requests // attn_dp_size) + 1
+        slots = max(1, max_running_requests // attn_dp_size) + pre_alloc_rows + 1
         return per_req_bytes * slots, 0
     return 0, per_req_bytes
 
@@ -265,6 +317,10 @@ MAMBA_CACHE_V2_ADDITIONAL_RATIO_NO_BUFFER = 1
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
+    from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
+        BudgetPlan,
+        SparseKVHBMSizing,
+    )
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.model_executor.model_runner_components.layer_setup import (
@@ -420,6 +476,8 @@ class KVCacheConfigurator:
     dflash_draft_cell_size_per_token: int | None = field(init=False, default=None)
     dflash_draft_loc_space_scale: int = field(init=False, default=1)
     draft_model_idx: Optional[int] = None
+    # Published by the pool configurator after sizing succeeds.
+    sparse_kv_budget_plan: Optional[BudgetPlan] = field(default=None, init=False)
     kv_cache_dtype_str: Optional[str] = None
     extra_mamba_cache_bytes_per_req: int = 0
     extra_mamba_cache_bytes_per_request_row: int = 0
@@ -450,6 +508,13 @@ class KVCacheConfigurator:
         if self.draft_parallel_layout is not None:
             return self.draft_parallel_layout.attn_tp_size
         return legacy_draft_attn_tp_size(self.spec_algorithm)
+
+    @property
+    def memory_pool_config_cls(self) -> type[MemoryPoolConfig]:
+        """The class ``config_from_budget`` returns."""
+        from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
+
+        return MemoryPoolConfig
 
     def __post_init__(self) -> None:
         aux = self.spec_aux_config
@@ -592,13 +657,16 @@ class KVCacheConfigurator:
             if reason is not None:
                 raise ValueError(reason)
 
+        sparse_kv_hbm_sizing = None
         if not self.spec_algorithm.is_none() and self.is_draft_worker:
             assert self.memory_pool_config is not None, (
                 "Draft worker requires memory_pool_config"
             )
             config = self.memory_pool_config
         else:
-            config = self._resolve_memory_pool_config(pre_model_load_memory)
+            config, sparse_kv_hbm_sizing = self._resolve_memory_pool_config(
+                pre_model_load_memory
+            )
 
         sizes = self._derive_pool_sizes(config=config)
 
@@ -606,6 +674,7 @@ class KVCacheConfigurator:
             sizes=sizes,
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+            sparse_kv_hbm_sizing=sparse_kv_hbm_sizing,
         )
         state = pools.state
         if state is not None:
@@ -756,6 +825,7 @@ class KVCacheConfigurator:
         sizes: _PoolSizes,
         req_to_token_pool: Optional[ReqToTokenPool],
         token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator],
+        sparse_kv_hbm_sizing: Optional[SparseKVHBMSizing] = None,
     ) -> _InitializedPools:
         """Initialize the memory pools."""
         token_to_kv_pool = None
@@ -940,6 +1010,34 @@ class KVCacheConfigurator:
             req_to_token_pool=req_to_token_pool,
             state=state,
         )
+
+        budget = self.sparse_kv_budget_plan
+        if budget is not None and not self.is_draft_worker:
+            budget.bind_index_k_pool(token_to_kv_pool)
+            token_to_kv_pool.sparse_kv_budget_plan = budget
+            if sparse_kv_hbm_sizing is not None:
+                logger.info(
+                    "Fused sparse KV pool allocated (per attention DP rank): "
+                    "available_hbm_bytes=%d, planned_hbm_bytes=%d, remaining_hbm_bytes=%d, "
+                    "bs=%d, resident_bs=%d, index_k_and_draft_bytes=%d, resident_kv_bytes=%d, "
+                    "indexer_k_tokens=%d, indexer_k_physical_tokens=%d, indexer_k_hbm=%.3f GiB, "
+                    "C=%d, context_len=%d, model_context_len=%d, full_context_bytes_per_request=%d",
+                    sparse_kv_hbm_sizing.available_bytes,
+                    sparse_kv_hbm_sizing.planned_bytes,
+                    sparse_kv_hbm_sizing.available_bytes
+                    - sparse_kv_hbm_sizing.planned_bytes,
+                    sizes.max_running_requests,
+                    budget.resident_rows - 1,
+                    sparse_kv_hbm_sizing.index_k_and_draft_bytes,
+                    budget.device_kv_bytes,
+                    sizes.max_total_num_tokens,
+                    budget.host_token_capacity,
+                    token_to_kv_pool.mem_usage,
+                    budget.cache_tokens,
+                    budget.context_len,
+                    self.model_config.context_len,
+                    sparse_kv_hbm_sizing.full_context_bytes_per_request,
+                )
 
         if self.kv_shard_rank is not None:
             # Hybrid pools stripe their inner full-attention pool.
@@ -1928,7 +2026,7 @@ class KVCacheConfigurator:
                 mla_pool_class=mla_pool_class,
                 dsa_pool_class=dsa_pool_class,
             )
-        elif self.use_mla_backend and is_dsa_model and not self.mambaish_config:
+        elif selects_dsa_kv_pool(self):
             token_to_kv_pool = self._build_dsa_kv_pool(
                 max_total_num_tokens=sizes.max_total_num_tokens,
                 max_running_requests=req_to_token_pool.req_to_token.shape[0],
@@ -2165,10 +2263,6 @@ class KVCacheConfigurator:
             assert swa_page_size == 256, "In paged swa mode, page_size must be 256."
 
         if self.is_draft_worker:
-            from sglang.srt.models.deepseek_v4_nextn import (
-                COMPRESS_RATIO_NEXTN_LAYER,
-            )
-
             compression_ratios = [
                 COMPRESS_RATIO_NEXTN_LAYER
             ] * self.layer_info.num_effective_layers
@@ -2181,6 +2275,7 @@ class KVCacheConfigurator:
         # follows the same fixed ring ownership as GPU. Do not replace the
         # configurator's C4-SWA/C128-request budgets with a paged allocator
         # estimate: arch22 cache_mode=2 consumes explicit flat state_locs.
+        layer_shard_kwargs = {}
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
                 DSV4NPUTokenToKVPool,
@@ -2193,6 +2288,18 @@ class KVCacheConfigurator:
                 # pool generation instead of relying on ``compression_ratios``
                 # having been emptied to ``[0] * layers`` above.
                 kv_layout_kwargs = {"npu_window_generation": "v4"}
+            from sglang.srt.layers.cp.utils import get_dsv4_cp_layer_shard_info
+
+            shard_rank, shard_size = get_dsv4_cp_layer_shard_info(self)
+            if shard_rank is not None:
+                from sglang.srt.hardware_backend.npu.dsv4.dsv4_cache_layer_split import (
+                    LayerSplitDSV4NPUTokenToKVPool,
+                )
+
+                pool_cls = LayerSplitDSV4NPUTokenToKVPool
+                layer_shard_kwargs = dict(
+                    layer_shard_rank=shard_rank, layer_shard_size=shard_size
+                )
         else:
             pool_cls = DeepSeekV4TokenToKVPool
             kv_layout, compressed_kv_layout = select_dsv4_kv_layout()
@@ -2250,6 +2357,7 @@ class KVCacheConfigurator:
             full_size=full_max_total_num_tokens,
             **({"is_draft_worker": self.is_draft_worker} if not _is_npu else {}),
             **kv_layout_kwargs,
+            **layer_shard_kwargs,
         )
         if not self.is_draft_worker:
             # Fresh rows include beam slots and PD preallocation. Reused rows
@@ -2608,6 +2716,9 @@ class KVCacheConfigurator:
                     self.layer_info.start_layer, self.layer_info.end_layer
                 )
             ]
+        skip_kv_layers = dsa_shared_kv_layer_flags(self)
+        if skip_kv_layers is not None:
+            pool_kwargs["skip_kv_layers"] = skip_kv_layers
         token_to_kv_pool = PoolCls(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -3417,12 +3528,17 @@ class KVCacheConfigurator:
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
-        rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
+        draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
+        rest_memory -= draft_kv_ring_gb
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
+            # The multimodal reservation and the draft KV ring come out of the
+            # budget at any fraction, so the fraction has to leave room for them
+            # as well as for the weights.
+            reserved_gb = mm_reservation_gb + draft_kv_ring_gb
             minimum_mem_fraction_static = (
-                1 - available_gpu_memory / pre_model_load_memory
+                1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
             )
             suggested_mem_fraction_static = (
                 math.ceil(minimum_mem_fraction_static * 1000) / 1000
@@ -3432,9 +3548,10 @@ class KVCacheConfigurator:
                 f"--mem-fraction-static={get_schedule().mem_fraction_static}. "
                 f"Raise --mem-fraction-static above "
                 f"{suggested_mem_fraction_static:.3f} "
-                f"(minimum viable = 1 - available/pre = "
-                f"{minimum_mem_fraction_static:.4f}). If using speculative "
-                f"decoding, draft weights are now counted."
+                f"(minimum viable = 1 - (available - reserved)/pre = "
+                f"{minimum_mem_fraction_static:.4f}, with {reserved_gb:.2f} GB "
+                f"reserved for multimodal allocations and the draft KV ring). "
+                f"If using speculative decoding, draft weights are now counted."
             )
 
         return int(rest_memory * (1 << 30))  # return in bytes
@@ -3566,9 +3683,10 @@ class KVCacheConfigurator:
 
     def _resolve_memory_pool_config(
         self, pre_model_load_memory: int
-    ) -> MemoryPoolConfig:
-        """Profile GPU memory and resolve all pool parameters into a config."""
+    ) -> tuple[MemoryPoolConfig, Optional[SparseKVHBMSizing]]:
+        """Resolve the pool configuration and the fused sparse allocation budget."""
         from sglang.srt.model_executor.pool_configurator import (
+            DefaultPoolConfigurator,
             create_memory_pool_configurator,
         )
 
@@ -3576,22 +3694,33 @@ class KVCacheConfigurator:
         # the free-memory profile the pool sizes come from differs between the two.
         replayed = get_foundry_adapter().replay_saved_memory_pool_config()
         if replayed is not None:
-            return replayed
+            return replayed, None
         available_bytes = self._profile_available_bytes(pre_model_load_memory)
         config = self.config_from_budget(available_bytes)
         if get_memory().enable_unified_memory and not self.is_draft_worker:
             config.mem_fraction_static = get_schedule().mem_fraction_static
             get_foundry_adapter().record_memory_pool_config(config)
-            return config
+            return config, None
         config.max_running_requests = self.resolve_max_num_reqs(
             config.max_total_num_tokens
         )
+        budget = self.sparse_kv_budget_plan
+        if budget is not None:
+            prealloc_rows = self._req_pool_pre_alloc_size() or 0
+            config.max_running_requests = min(
+                config.max_running_requests, budget.request_rows - prealloc_rows - 1
+            )
         configurator = create_memory_pool_configurator(self)
         config = configurator.finalize_with_max_running_requests(config)
+        sparse_kv_hbm_sizing = None
+        if isinstance(configurator, DefaultPoolConfigurator):
+            sparse_kv_hbm_sizing = configurator.get_sparse_kv_hbm_sizing(
+                available_bytes, config.max_total_num_tokens
+            )
         config.mem_fraction_static = get_schedule().mem_fraction_static
         # Foundry SAVE records the resolved config for LOAD.
         get_foundry_adapter().record_memory_pool_config(config)
-        return config
+        return config, sparse_kv_hbm_sizing
 
     def config_from_budget(
         self, budget_bytes: int, *, cap_tokens: Optional[int] = None
@@ -3656,10 +3785,14 @@ class KVCacheConfigurator:
             get_spec().speculative_eagle_topk == 1
             and not mamba.enable_linear_replayssm
             and not mamba.enable_linear_replayssm_spec
-            # Only the Triton verify kernel writes the tuples.
-            and model_execution_config(
-                ModelRole.TARGET
-            ).linear_attn_backends.verify.is_triton()
+            # Triton writes tuples only when explicitly chosen; a substituted
+            # verify keeps the snapshots.
+            and (
+                backends := model_execution_config(
+                    ModelRole.TARGET
+                ).linear_attn_backends
+            ).verify.is_triton()
+            and not backends.verify_substituted
             and not get_memory().enable_unified_memory
             # The verify reshapes the batch to a fixed draft width.
             and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
@@ -3681,7 +3814,17 @@ class KVCacheConfigurator:
         owns the allocation, for the real size.
         """
         if not self._linear_lossless_verify_enabled():
-            return stage_per_req * n_slots * get_spec().speculative_num_draft_tokens
+            # Charge the same adaptive-aware maximum draft width the pool
+            # builders use, so the budget stays exact when a published draft
+            # width exceeds the initial --speculative-num-draft-tokens.
+            return (
+                stage_per_req
+                * n_slots
+                * (
+                    max_speculative_num_draft_tokens()
+                    or get_spec().speculative_num_draft_tokens
+                )
+            )
         per_req = spec_intermediate_bytes_per_req(
             self.mambaish_config.mamba2_cache_params,
             # Same draft count the pool is built with (adaptive-aware maximum).
@@ -3889,11 +4032,39 @@ class KVCacheConfigurator:
         request_scoped = replayssm_active and (
             self.hybrid_kda_config is None or host_only_mamba_checkpoint()
         )
+        disagg = get_disagg()
+        is_pd_decode = (
+            disagg.disaggregation_mode == "decode" or disagg.enable_pd_role_switch
+        )
+        # Same accessor the req-pool builders use (0 outside PD decode /
+        # role-switch); keeps this budget and the pools on one definition.
+        decode_pre_alloc_size = self._req_pool_pre_alloc_size()
+        # Since upstream #44015 the decode pool sizes the speculative scratch
+        # from the verify batch alone: HybridMambaDecodeReqToTokenPool widens
+        # mamba_spec_state_size by pre_alloc_size only for the linear
+        # ReplaySSM-spec rings or PP-spec stable rows, with the same
+        # conjunction the req-pool builder passes. Mirror that condition here
+        # so the budget only charges intermediate rows the pools actually
+        # allocate, and only rows charged here can be freed into extra slots
+        # in the joint solve below.
+        spec_pre_alloc_rows = (
+            decode_pre_alloc_size
+            if (
+                get_exec().mamba.enable_linear_replayssm_spec
+                and (
+                    self.hybrid_gdn_config is not None
+                    or self.hybrid_kda_config is not None
+                )
+                or pp_spec_stable_rows_enabled()
+            )
+            else 0
+        )
         replayssm_fixed_bytes, replayssm_ring_per_slot = replayssm_ring_memory_charge(
             replayssm_ring_per_req,
             request_scoped=request_scoped,
             max_running_requests=get_schedule().max_running_requests,
             attn_dp_size=self.attn_dp_size,
+            pre_alloc_rows=decode_pre_alloc_size,
         )
         extra_per_slot = replayssm_ring_per_slot + int(
             self.extra_mamba_cache_bytes_per_req * pp_layer_scale
@@ -3919,6 +4090,33 @@ class KVCacheConfigurator:
             assert get_spec().speculative_num_draft_tokens is not None
             assert get_schedule().max_running_requests is not None
 
+        # A PD decode (or a role-switch launch that builds the decode pool shape)
+        # sizes the mamba pools from the decode-side demand, not from K alone:
+        # HybridMambaDecodeReqToTokenPool raises the main pool to
+        # (num_reqs + pre_alloc) * slots_per_req unconditionally, where num_reqs
+        # is the request count later capped by resolve_max_num_reqs (min of the
+        # per-worker max_running_requests and K // ratio). Charge the same
+        # numbers here; otherwise the KV pool is sized against a budget the
+        # pools later exceed and the server dies with a CUDA OOM while building
+        # them. Since #44015 the pool only widens the intermediate scratch by
+        # the pre-allocation rows under its own guard (spec_pre_alloc_rows
+        # above), so the branches below charge those rows exactly when the
+        # pools allocate them.
+        # (disagg / is_pd_decode / decode_pre_alloc_size are computed above,
+        # where the ReplaySSM ring charge needs the pre-allocation rows.)
+        if is_pd_decode:
+            from sglang.srt.mem_cache.allocation_sizing import (
+                get_mamba_tracking_slots,
+            )
+
+            decode_slots_per_req = 1 + get_mamba_tracking_slots(
+                extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
+                overlap=not get_schedule().disable_overlap_schedule,
+                lazy=False,
+            )
+        else:
+            decode_slots_per_req = 1
+
         if get_schedule().max_mamba_cache_size is not None:
             # Use explicitly set max_mamba_cache_size
             get_context().override(
@@ -3936,7 +4134,9 @@ class KVCacheConfigurator:
                     get_schedule().max_mamba_cache_size // ratio,
                 )
                 intermediate_size = self._spec_intermediate_bytes(
-                    capped_reqs + 1, stage_per_req, pp_layer_scale
+                    capped_reqs + spec_pre_alloc_rows + 1,
+                    stage_per_req,
+                    pp_layer_scale,
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
         elif (
@@ -3952,7 +4152,7 @@ class KVCacheConfigurator:
             # pool's padding slot). Skipped under replayssm and on PD prefill.
             if reserves_spec_state:
                 intermediate_size = self._spec_intermediate_bytes(
-                    get_schedule().max_mamba_cache_size + 1,
+                    get_schedule().max_mamba_cache_size + spec_pre_alloc_rows + 1,
                     stage_per_req,
                     pp_layer_scale,
                 )
@@ -3973,13 +4173,21 @@ class KVCacheConfigurator:
 
             if reserves_spec_state:
                 ratio = self._calculate_mamba_ratio()
-                D = get_spec().speculative_num_draft_tokens
+                D = max_speculative_num_draft_tokens()
                 max_reqs = max(
                     1, get_schedule().max_running_requests // self.attn_dp_size
                 )
-                # Joint solve: main_state + intermediate = mamba_budget
+                # Joint solve: main_state + intermediate = mamba_budget.
+                # When the pool guard above is on, price the pre-allocation
+                # scratch rows into the budget first (at the snapshot cost the
+                # freed block below gives back); it is zero whenever the pools
+                # do not allocate those rows, so the common PD decode solve
+                # is unchanged.
+                budget_for_solve = (
+                    mamba_budget_bytes - spec_pre_alloc_rows * per_req * D
+                )
                 max_mamba_cache_size = int(
-                    (mamba_budget_bytes - per_req * (1 + D) - extra_per_slot)
+                    (budget_for_solve - per_req * (1 + D) - extra_per_slot)
                     // (per_req * (1 + D / ratio) + extra_per_slot)
                 )
                 if self._linear_lossless_verify_enabled():
@@ -3992,7 +4200,12 @@ class KVCacheConfigurator:
                     tuple_row = self._spec_intermediate_bytes(
                         1, per_req, pp_layer_scale
                     )
-                    freed = (capped_reqs + 1) * (per_req * D - tuple_row)
+                    # Only rows the solve priced above can free budget: the
+                    # guarded pre-allocation rows count here exactly when the
+                    # pools allocate (and the budget now carries) them.
+                    freed = (capped_reqs + spec_pre_alloc_rows + 1) * (
+                        per_req * D - tuple_row
+                    )
                     extra_reqs = min(
                         max_reqs - capped_reqs,
                         freed // (ratio * (per_req + extra_per_slot) + tuple_row),
@@ -4010,7 +4223,9 @@ class KVCacheConfigurator:
                     max_reqs, get_schedule().max_mamba_cache_size // ratio
                 )
                 intermediate_size = self._spec_intermediate_bytes(
-                    capped_reqs + 1, per_req, pp_layer_scale
+                    capped_reqs + spec_pre_alloc_rows + 1,
+                    per_req,
+                    pp_layer_scale,
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
             else:
@@ -4038,10 +4253,27 @@ class KVCacheConfigurator:
                 f"(4) use GPUs with more memory."
             )
 
-        # +1 accounts for each pool's padding slot.
+        # +1 accounts for each pool's padding slot. On PD decode the pool
+        # builder raises the main pool to (num_reqs + pre_alloc) * slots_per_req
+        # (HybridMambaDecodeReqToTokenPool); bound num_reqs by the same caps
+        # resolve_max_num_reqs applies (per-worker max_running_requests and
+        # K // ratio) so the charge covers the raise without treating K itself
+        # as the request count, which would overcharge whenever num_reqs < K.
+        main_slots = get_schedule().max_mamba_cache_size
+        if is_pd_decode:
+            decode_req_bound = main_slots // self._calculate_mamba_ratio()
+            if get_schedule().max_running_requests is not None:
+                decode_req_bound = min(
+                    decode_req_bound,
+                    max(1, get_schedule().max_running_requests // self.attn_dp_size),
+                )
+            main_slots = max(
+                main_slots,
+                (max(1, decode_req_bound) + decode_pre_alloc_size)
+                * decode_slots_per_req,
+            )
         mamba_state_memory = (
-            (get_schedule().max_mamba_cache_size + 1) * (stage_per_req + extra_per_slot)
-            + fixed_state_bytes
+            (main_slots + 1) * (stage_per_req + extra_per_slot) + fixed_state_bytes
         ) / (1 << 30)
         return total_rest_memory - mamba_state_memory
 
