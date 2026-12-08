@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+from itertools import islice
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
@@ -539,9 +540,12 @@ class SchedulePolicy:
             return
         if not self._bounded_next_selected:
             members = {id(r) for r in self._bounded_members}
-            self._bounded_next_members = [r for r in waiting if id(r) not in members][
-                :BOUNDED_LPM_WINDOW_SIZE
-            ]
+            self._bounded_next_members = list(
+                islice(
+                    (r for r in waiting if id(r) not in members),
+                    BOUNDED_LPM_WINDOW_SIZE,
+                )
+            )
             self._bounded_next_selected = True
         if self._bounded_next_members:
             deprioritized = self._compute_prefix_matches(
