@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, List, Optional
 
 import torch
@@ -80,6 +80,12 @@ def _topk_ids_may_be_nonlocal(config: MoeRunnerConfig) -> bool:
     return config.num_experts is None or config.num_experts != config.num_local_experts
 
 
+def _effective_inplace(inplace: bool) -> bool:
+    return inplace and not (
+        (is_cuda() or is_hip()) and torch.cuda.is_current_stream_capturing()
+    )
+
+
 class TritonRunnerCore(MoeRunnerCore):
     def __init__(self, config: MoeRunnerConfig):
         super().__init__(config)
@@ -109,7 +115,7 @@ class TritonRunnerCore(MoeRunnerCore):
                 activation=self.config.activation,
                 is_gated=self.config.is_gated,
                 no_combine=self.config.no_combine,
-                inplace=self.config.inplace,
+                inplace=_effective_inplace(self.config.inplace),
                 apply_router_weight_on_input=self.config.apply_router_weight_on_input,
                 routed_scaling_factor=self.config.routed_scaling_factor,
                 gemm1_alpha=self.config.gemm1_alpha,
@@ -166,7 +172,7 @@ class TritonRunnerCore(MoeRunnerCore):
             is_gated=self.config.is_gated,
             no_combine=self.config.no_combine,
             no_combine_keep_router_weight=self.config.no_combine_keep_router_weight,
-            inplace=self.config.inplace,
+            inplace=_effective_inplace(self.config.inplace),
             apply_router_weight_on_input=self.config.apply_router_weight_on_input,
             routed_scaling_factor=self.config.routed_scaling_factor,
             gemm1_alpha=self.config.gemm1_alpha,
@@ -212,7 +218,7 @@ def fused_experts_none_to_triton(
             activation=runner_config.activation,
             is_gated=runner_config.is_gated,
             no_combine=runner_config.no_combine,
-            inplace=runner_config.inplace,
+            inplace=_effective_inplace(runner_config.inplace),
             apply_router_weight_on_input=runner_config.apply_router_weight_on_input,
             routed_scaling_factor=runner_config.routed_scaling_factor,
             gemm1_alpha=runner_config.gemm1_alpha,
@@ -240,12 +246,18 @@ def fused_experts_none_to_triton(
         else:
             a1_q, a1_scale = None, quant_info.a13_scale
 
+        effective_config = (
+            runner_config
+            if _effective_inplace(runner_config.inplace) == runner_config.inplace
+            else replace(runner_config, inplace=False)
+        )
+
         output = fused_experts(
             hidden_states=dispatch_output.hidden_states,
             w1=quant_info.w13_weight,
             w2=quant_info.w2_weight,
             topk_output=dispatch_output.topk_output,
-            moe_runner_config=runner_config,
+            moe_runner_config=effective_config,
             b1=quant_info.b13,
             b2=quant_info.b2,
             use_fp8_w8a8=quant_info.use_fp8_w8a8,
