@@ -13,19 +13,13 @@ const spec = [
   "--speculative-num-draft-tokens 4",
 ];
 
-const match = (hw, strategy) => ({
-  hw, variant: "default", quant: "bf16", strategy, nodes: "single",
-});
-
 export const config = {
   modelName: "Hy3 preview",
   supportedHardware: [...nvidia.map(({ hw }) => hw), "xeon", "a3"],
   hardware: [{ id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" }],
-  variants: [{ id: "default", label: "Default" }],
-  quantizations: [{ id: "bf16", label: "BF16" }],
-  strategies: [{ id: "balanced", label: "Balanced" }],
-  nodesOptions: [{ id: "single", label: "Single Node" }],
-  modelNames: { "default|bf16": model },
+  groupHardware: false,
+  matchDims: [],
+  modelNames: { default: model },
 
   placeholders: {
     MODEL_PATH: {
@@ -65,11 +59,16 @@ export const config = {
     },
     {
       id: "speculative", title: "Speculative Decoding (MTP)", default: "disabled",
-      showWhen: (sel) => sel.hw !== "a3",
       options: [
         { id: "disabled", label: "Disabled" },
         {
-          id: "enabled", label: "Enabled", subtitle: "Low Latency", flags: spec,
+          id: "enabled", label: "Enabled", subtitle: "Low Latency",
+          flags: (sel) => sel.hw === "a3" ? [
+            "--speculative-algorithm EAGLE",
+            "--speculative-num-steps 2",
+            "--speculative-eagle-topk 1",
+            "--speculative-num-draft-tokens 3",
+          ] : spec,
           disabled: (sel) => sel.hw === "xeon",
           disabledReason: "Speculative decoding (MTP) is not supported on Intel Xeon CPUs",
         },
@@ -79,7 +78,7 @@ export const config = {
 
   cells: [
     ...nvidia.map(({ hw, tp, blackwell }) => ({
-      match: match(hw, "balanced"),
+      match: { hw },
       verified: false,
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -92,7 +91,7 @@ export const config = {
       ],
     })),
     {
-      match: match("xeon", "balanced"),
+      match: { hw: "xeon" },
       verified: false,
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -105,7 +104,7 @@ export const config = {
       ],
     },
     {
-      match: { hw: "a3", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
+      match: { hw: "a3" },
       verified: false,
       warn: "One Atlas 800I A3 server: 8 cards, 16 devices, 64 GB per device. Set MODEL_PATH to your local Hy3 preview directory. Runtime validation for Hy3 preview is pending. See [Ascend setup](#ascend-setup).",
       env: [
@@ -132,10 +131,6 @@ export const config = {
         "--prefill-max-requests 40",
         "--max-running-requests 40",
         "--cuda-graph-bs-decode 4 8 16 20 24 28 32 36 40",
-        "--speculative-algorithm EAGLE",
-        "--speculative-num-steps 2",
-        "--speculative-eagle-topk 1",
-        "--speculative-num-draft-tokens 3",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
