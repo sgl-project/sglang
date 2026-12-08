@@ -15,6 +15,10 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.post_training import RLRolloutArgs
+from sglang.multimodal_gen.configs.sample.lora import (
+    LoRAAdapterRequest,
+    normalize_request_lora,
+)
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.utils.argparse import StoreBoolean
@@ -508,6 +512,10 @@ class SamplingParams:
     # Valid keys: CACHE_DIT_REQUEST_PARAM_KEYS in cache_dit_integration.py.
     cache_dit_params: dict[str, Any] | None = None
 
+    # LoRA adapters for this request (see configs/sample/lora.py). None uses
+    # the server's LoRA state; a list replaces it for this request only.
+    lora: tuple[LoRAAdapterRequest, ...] | None = None
+
     # Per-request DiT attention backend ("fa", "torch_sdpa", "sage_attn",
     # "sage_attn_3", "fp8_fa_sm120"; the last three are lossy). Incompatible
     # server settings reject the request; see
@@ -523,6 +531,11 @@ class SamplingParams:
     # last steps on 16-bit attention and the rest on a quantized backend. None
     # takes the model's pipeline_config.high_quality_step_precision.
     step_precision: dict[str, Any] | None = None
+
+    # "fp8": carry the Ulysses all-to-alls of dense 16-bit attention in E4M3,
+    # one FP32 scale per token and head (about half the bytes). An explicit
+    # lossy opt-in for PCIe and multi-node groups; not with quality="exact".
+    ulysses_comm_quantization: str | None = None
 
     # Spectrum parameters
     enable_spectrum: bool = False
@@ -810,6 +823,7 @@ class SamplingParams:
             )
 
         self.quality = normalize_quality(self.quality)
+        self.lora = normalize_request_lora(self.lora)
 
         if self.allow_dynamic_batching is not None and not isinstance(
             self.allow_dynamic_batching, bool
@@ -820,6 +834,15 @@ class SamplingParams:
         if resolve_step_precision(self.step_precision) and self.quality != "high":
             raise ValueError(
                 "step_precision changes precision per step and needs quality='high'"
+            )
+        if self.ulysses_comm_quantization not in (None, "fp8"):
+            raise ValueError(
+                "ulysses_comm_quantization must be None or 'fp8', got "
+                f"{self.ulysses_comm_quantization!r}"
+            )
+        if self.ulysses_comm_quantization is not None and self.quality == "exact":
+            raise ValueError(
+                "ulysses_comm_quantization is lossy and cannot run with quality='exact'"
             )
 
         # These are always required to be sane regardless of pipeline.
@@ -1343,6 +1366,11 @@ class SamplingParams:
         add_argument(
             "--step-precision",
             type=json.loads,
+        )
+        add_argument(
+            "--ulysses-comm-quantization",
+            type=str,
+            choices=["fp8"],
         )
         add_argument(
             "--enable-spectrum",
