@@ -53,6 +53,12 @@ http-body = "1"
 tower = { version = "0.5", features = ["full"] }
 tower-http = { version = "0.6", features = ["trace", "compression-gzip", "cors", "timeout", "request-id", "catch-panic"] }
 reqwest = { version = "0.12", features = ["stream", "json", "rustls-tls", "http2"], default-features = false }
+# HTTPS on the inbound listener (`--tls-cert-path`): `tls::TlsListener` hands
+# `axum::serve` handshaken streams. Both crates are already in the graph through
+# reqwest's rustls-tls; `ring` is the provider reqwest falls back to as well, and
+# `--features fips` installs aws-lc-rs's FIPS module ahead of it.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false }
 # Named directly for `Error::is_incomplete_message`, which reqwest does not expose.
 hyper = "1"
 sgl-kv-indexer = { path = "sgl-kv-indexer" }
@@ -105,13 +111,13 @@ zeromq = { version = "0.6", default-features = false, features = ["tokio-runtime
 
 # FIPS 140-3 builds only (`--features fips`): aws-lc-rs's FIPS module becomes the
 # process-wide rustls provider, which reqwest and kube use for every TLS
-# connection. Both are optional, so default builds compile neither.
+# connection, the router's own HTTPS listener included. aws-lc-rs is optional, so
+# default builds do not compile it.
 aws-lc-rs = { version = "1.18.2", optional = true, features = ["fips"] }
-rustls = { version = "0.23", optional = true, default-features = false, features = ["fips", "std"] }
 
 [features]
 default = []
-fips = ["dep:aws-lc-rs", "dep:rustls"]
+fips = ["dep:aws-lc-rs", "rustls/fips"]
 
 [dev-dependencies]
 dirs = "5"
