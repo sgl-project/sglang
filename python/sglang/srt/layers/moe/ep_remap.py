@@ -52,6 +52,8 @@ def resolve_ep_remap_policy(
         return EpRemapPolicy(allow_padded_row_mask=allow_padded_row_mask)
     parallel = get_parallel()
     ep_size = parallel.moe_ep_size
+    if ep_size <= 1:
+        return EpRemapPolicy(allow_padded_row_mask=allow_padded_row_mask)
     ep_rank = parallel.moe_ep_rank
     runner_backend = topk_config.runner_backend or get_moe_runner_backend()
 
