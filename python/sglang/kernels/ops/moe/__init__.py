@@ -479,3 +479,12 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
         )
     )
 del _name
+
+register_kernel(
+    KernelSpec(
+        op="moe.sm120_fp8_block128_moe",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.sm120_fp8_block128_moe:sm120_fp8_block128_moe",
+        capabilities=_SM12X,
+    )
+)

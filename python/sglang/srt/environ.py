@@ -1481,6 +1481,11 @@ class Envs:
     # (kernels/ops/gemm/fused_a_gemm.py). An explicit --fp8-gemm-backend also
     # keeps every layer on that backend.
     SGLANG_ENABLE_FP8_SMALL_M_W8A16 = EnvBool(True)
+    # On by default on SM120 (RTX Blackwell); set SGLANG_ENABLE_SM120_FP8_BLOCK128_MOE=0
+    # as a kill switch. Enables the small-M (M <= 8) W8A16 CUDA GEMV for 128x128
+    # block-FP8 MoE under the Triton runner (bypassed on explicit --moe-runner-backend
+    # triton or Triton config overrides).
+    SGLANG_ENABLE_SM120_FP8_BLOCK128_MOE = EnvBool(True)
     SGLANG_NVFP4_ONLINE_DENSE_LINEAR = EnvBool(False)
 
     # ===================================================================

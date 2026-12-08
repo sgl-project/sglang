@@ -24,18 +24,25 @@ from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     moe_sum_reduce_triton,
     support_tensor_descriptor,
 )
+from sglang.kernels.ops.moe.sm120_fp8_block128_moe import (
+    sm120_fp8_block128_moe,
+    use_sm120_fp8_block128_moe,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.utils import (
+    MoeRunnerBackend,
     get_moe_padding_size,
     get_moe_runner_backend,
+    is_moe_runner_backend_explicit,
     route_dropped_experts_to_local,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cpu,
@@ -46,6 +53,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import is_sm120
 
 from .fused_moe_triton_config import get_config_dtype_str, try_get_optimal_moe_config
 from .moe_align_block_size import moe_align_block_size
@@ -1141,6 +1149,172 @@ def moe_combine_topk(
     return out_hidden_states
 
 
+def _deterministic_inference_enabled() -> bool:
+    return (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    )
+
+
+def _fused_moe_sum_all_reduce_enabled() -> bool:
+    return (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().moe.enable_fused_moe_sum_all_reduce
+    )
+
+
+def _moe_runner_backend_is_explicit_triton() -> bool:
+    # Check both conditions: in non-draft models is_moe_runner_backend_explicit
+    # returns True for any explicit backend (e.g. flashinfer_cutlass), not only triton.
+    return get_moe_runner_backend().is_triton() and is_moe_runner_backend_explicit(
+        MoeRunnerBackend.TRITON
+    )
+
+
+def _use_sm120_fp8_block128_moe(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    b1: Optional[torch.Tensor],
+    b2: Optional[torch.Tensor],
+    activation: str,
+    is_gated: bool,
+    apply_router_weight_on_input: bool,
+    use_fp8_w8a8: bool,
+    use_int8_w8a8: bool,
+    use_int8_w8a16: bool,
+    use_int4_w4a16: bool,
+    per_channel_quant: bool,
+    w1_scale: Optional[torch.Tensor],
+    w2_scale: Optional[torch.Tensor],
+    w1_zp: Optional[torch.Tensor],
+    w2_zp: Optional[torch.Tensor],
+    a1_scale: Optional[torch.Tensor],
+    a2_scale: Optional[torch.Tensor],
+    block_shape: Optional[List[int]],
+    no_combine: bool,
+    gemm1_alpha: Optional[float],
+    gemm1_limit: Optional[float],
+    swiglu_limit: Optional[float],
+    a1_q: Optional[torch.Tensor],
+    fuse_swiglu_interleaved: bool,
+    defer_sum: bool,
+    no_combine_keep_router_weight: bool,
+    w2_block_shape: Optional[List[int]],
+) -> bool:
+    if (
+        torch.compiler.is_compiling()
+        or not is_sm120()
+        or not envs.SGLANG_ENABLE_SM120_FP8_BLOCK128_MOE.get()
+        or is_batch_invariant_mode_enabled()
+        or _deterministic_inference_enabled()
+        or _fused_moe_sum_all_reduce_enabled()
+        or _moe_runner_backend_is_explicit_triton()
+    ):
+        return False
+    if not (
+        use_fp8_w8a8
+        and not use_int8_w8a8
+        and not use_int8_w8a16
+        and not use_int4_w4a16
+        and not per_channel_quant
+        and b1 is None
+        and b2 is None
+        and w1_zp is None
+        and w2_zp is None
+        and a1_q is None
+        and a1_scale is None
+        and a2_scale is None
+        and w1_scale is not None
+        and w2_scale is not None
+        and activation == "silu"
+        and is_gated
+        and not apply_router_weight_on_input
+        and gemm1_alpha is None
+        and gemm1_limit is None
+        and swiglu_limit is None
+        and not no_combine
+        and not defer_sum
+        and not fuse_swiglu_interleaved
+        and not no_combine_keep_router_weight
+    ):
+        return False
+
+    # Lazy import avoids circular dependency with triton_utils/__init__.py.
+    from sglang.srt.layers.moe.moe_runner.triton_utils import (
+        get_config,
+        get_config_lookup,
+    )
+
+    if get_config() is not None or get_config_lookup() is not None:
+        return False
+
+    if not (
+        hidden_states.ndim == 2
+        and w1.ndim == 3
+        and w2.ndim == 3
+        and w1_scale.ndim == 3
+        and w2_scale.ndim == 3
+        and topk_ids.ndim == 2
+        and topk_weights.ndim == 2
+        and hidden_states.is_cuda
+        and w1.device == hidden_states.device
+        and w2.device == hidden_states.device
+        and w1_scale.device == hidden_states.device
+        and w2_scale.device == hidden_states.device
+        and topk_ids.device == hidden_states.device
+        and topk_weights.device == hidden_states.device
+        and hidden_states.is_contiguous()
+        and w1.is_contiguous()
+        and w2.is_contiguous()
+        and w1_scale.is_contiguous()
+        and w2_scale.is_contiguous()
+        and topk_ids.is_contiguous()
+        and topk_weights.is_contiguous()
+        and hidden_states.dtype == torch.bfloat16
+        and w1.dtype == torch.float8_e4m3fn
+        and w2.dtype == torch.float8_e4m3fn
+        and w1_scale.dtype == torch.float32
+        and w2_scale.dtype == torch.float32
+        and topk_weights.dtype == torch.float32
+        and topk_ids.dtype in (torch.int32, torch.int64)
+        and hidden_states.data_ptr() % 16 == 0
+        and w1.data_ptr() % 16 == 0
+        and w2.data_ptr() % 16 == 0
+        and w1_scale.data_ptr() % 4 == 0
+        and w2_scale.data_ptr() % 4 == 0
+        and topk_weights.data_ptr() % 4 == 0
+        and topk_ids.data_ptr() % topk_ids.element_size() == 0
+    ):
+        return False
+
+    m, h = hidden_states.shape
+    e, two_i, h1 = w1.shape
+    e2, h2, i = w2.shape
+    if (
+        two_i != 2 * i
+        or h1 != h
+        or e2 != e
+        or h2 != h
+        or topk_ids.shape[0] != m
+        or topk_weights.shape != topk_ids.shape
+    ):
+        return False
+
+    k_top = topk_ids.shape[1]
+    if not use_sm120_fp8_block128_moe(m, e, i, h, k_top, block_shape, w2_block_shape):
+        return False
+
+    return w1_scale.shape == (e, (2 * i) // 128, h // 128) and w2_scale.shape == (
+        e,
+        h // 128,
+        i // 128,
+    )
+
+
 def fused_experts_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1194,6 +1368,69 @@ def fused_experts_impl(
     assert w1.is_contiguous(), "Expert weights1 must be contiguous"
     assert w2.is_contiguous(), "Expert weights2 must be contiguous"
     assert hidden_states.dtype in [torch.float32, torch.float16, torch.bfloat16]
+
+    if _use_sm120_fp8_block128_moe(
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        b1=b1,
+        b2=b2,
+        activation=activation,
+        is_gated=is_gated,
+        apply_router_weight_on_input=apply_router_weight_on_input,
+        use_fp8_w8a8=use_fp8_w8a8,
+        use_int8_w8a8=use_int8_w8a8,
+        use_int8_w8a16=use_int8_w8a16,
+        use_int4_w4a16=use_int4_w4a16,
+        per_channel_quant=per_channel_quant,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_zp=w1_zp,
+        w2_zp=w2_zp,
+        a1_scale=a1_scale,
+        a2_scale=a2_scale,
+        block_shape=block_shape,
+        no_combine=no_combine,
+        gemm1_alpha=gemm1_alpha,
+        gemm1_limit=gemm1_limit,
+        swiglu_limit=swiglu_limit,
+        a1_q=a1_q,
+        fuse_swiglu_interleaved=fuse_swiglu_interleaved,
+        defer_sum=defer_sum,
+        no_combine_keep_router_weight=no_combine_keep_router_weight,
+        w2_block_shape=w2_block_shape,
+    ):
+        if inplace:
+            sm120_fp8_block128_moe(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_ids,
+                topk_weights,
+                routed_scaling_factor=routed_scaling_factor,
+                inplace=True,
+            )
+            return hidden_states
+        with use_symmetric_memory(
+            get_parallel().tp_group, disabled=not is_allocation_symmetric()
+        ):
+            out_hidden_states = torch.empty_like(hidden_states)
+        return sm120_fp8_block128_moe(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_ids,
+            topk_weights,
+            routed_scaling_factor=routed_scaling_factor,
+            inplace=False,
+            out=out_hidden_states,
+        )
 
     (
         config,
