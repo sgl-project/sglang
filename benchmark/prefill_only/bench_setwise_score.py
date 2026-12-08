@@ -107,20 +107,21 @@ def parse_args():
     return parser.parse_args()
 
 
-def _random_content(num_tokens: int, anchor_id: int, lo: int = 10, hi: int = 30000):
-    """Random content token ids that never collide with the anchor id."""
-    ids = [random.randint(lo, hi) for _ in range(num_tokens)]
-    return [t + 1 if t == anchor_id else t for t in ids]
+def _content_token_ids(tokenizer, anchor_id: int) -> list[int]:
+    excluded_ids = set(tokenizer.all_special_ids)
+    excluded_ids.add(anchor_id)
+    vocab_ids = set(tokenizer.get_vocab().values())
+    return sorted(vocab_ids - excluded_ids)
 
 
-def _build_setwise_request(args, anchor_id: int, n_candidates: int):
+def _build_setwise_request(
+    args, anchor_id: int, n_candidates: int, content_token_ids: list[int]
+):
     """One setwise request: shared query prefix + ONE item with N anchors."""
-    query_ids = (
-        _random_content(args.query_tokens, anchor_id) if args.query_tokens else []
-    )
+    query_ids = random.choices(content_token_ids, k=args.query_tokens)
     item_ids: List[int] = []
     for _ in range(n_candidates):
-        item_ids.extend(_random_content(args.item_tokens, anchor_id))
+        item_ids.extend(random.choices(content_token_ids, k=args.item_tokens))
         item_ids.append(anchor_id)
     return query_ids, [item_ids]
 
@@ -132,10 +133,12 @@ def _percentile(sorted_vals: List[float], pct: float) -> float:
     return sorted_vals[k]
 
 
-async def _run_set_size(engine, args, anchor_id: int, n: int) -> Optional[dict]:
+async def _run_set_size(
+    engine, args, anchor_id: int, n: int, content_token_ids: list[int]
+) -> Optional[dict]:
     # Pre-build requests so generation cost is outside the timed section.
     requests = [
-        _build_setwise_request(args, anchor_id, n)
+        _build_setwise_request(args, anchor_id, n, content_token_ids)
         for _ in range(args.num_requests + args.warmup)
     ]
     prompt_tokens = len(requests[0][0]) + len(requests[0][1][0])
@@ -221,6 +224,9 @@ async def main():
             f"score_extraction_token {args.score_extraction_token!r} did not resolve "
             f"to a dedicated token id."
         )
+    content_token_ids = _content_token_ids(tokenizer, anchor_id)
+    if not content_token_ids and (args.query_tokens > 0 or args.item_tokens > 0):
+        raise ValueError("The tokenizer has no non-special content tokens available.")
 
     from sglang.srt.entrypoints.engine import Engine
 
@@ -246,7 +252,7 @@ async def main():
     rows = []
     try:
         for n in args.set_sizes:
-            row = await _run_set_size(engine, args, anchor_id, n)
+            row = await _run_set_size(engine, args, anchor_id, n, content_token_ids)
             if row is not None:
                 rows.append(row)
                 print(
