@@ -355,6 +355,10 @@ def _ensure_flashinfer_megamoe_layer(
                 if with_decode_workspace
                 else 0
             ),
+            share_scratch=(
+                envs.SGLANG_FLASHINFER_MEGAMOE_SHARE_SCRATCH.get()
+                and not layer.is_draft
+            ),
         )
     else:
         layer._flashinfer_megamoe_forward = forward_megamoe

@@ -154,6 +154,16 @@ def _valid_knobs(knobs) -> bool:
     return isinstance(knobs, dict) and bool(knobs)
 
 
+def _create_workspace_group(mega, profiles):
+    create_group = getattr(mega, "create_workspace_group", None)
+    if create_group is None:
+        raise RuntimeError(
+            "SGLANG_FLASHINFER_MEGAMOE_SHARE_SCRATCH requires "
+            "FlashInfer with MoEEpMegaLayer.create_workspace_group support"
+        )
+    return create_group(profiles)
+
+
 class MegaMoeTunedForward:
     """Own public workspace handles; FlashInfer pools their storage across layers.
 
@@ -162,7 +172,13 @@ class MegaMoeTunedForward:
     """
 
     def __init__(
-        self, bootstrap, fleet_params, backend, *, decode_max_tokens_per_rank=0
+        self,
+        bootstrap,
+        fleet_params,
+        backend,
+        *,
+        decode_max_tokens_per_rank=0,
+        share_scratch=False,
     ):
         if backend.megakernel.knobs is not None:
             raise ValueError("MegaMoE startup tuning requires knobs=None")
@@ -178,6 +194,8 @@ class MegaMoeTunedForward:
         # does not run; 0 means none.
         self._decode_max_tokens_per_rank = decode_max_tokens_per_rank
         self._decode_workspace = None
+        self._main_workspace = None
+        self._share_scratch = share_scratch
 
     def _common_tokens(self, tensors) -> int:
         if self.bootstrap.world_size == 1:
@@ -202,15 +220,24 @@ class MegaMoeTunedForward:
         if self._decode_workspace is None:
             # Creation is an EP collective: every rank runs this first untuned
             # forward eagerly, and startup tuning refuses to follow it.
-            self._decode_workspace = mega.create_workspace(
-                self._decode_max_tokens_per_rank
-            )
+            if self._share_scratch:
+                profiles = [
+                    {"max_tokens_per_rank": self._decode_max_tokens_per_rank},
+                    {"max_tokens_per_rank": self.fleet_params.max_tokens_per_rank},
+                ]
+                self._decode_workspace, self._main_workspace = _create_workspace_group(
+                    mega, profiles
+                )
+            else:
+                self._decode_workspace = mega.create_workspace(
+                    self._decode_max_tokens_per_rank
+                )
         from sglang.srt.layers.dp_attention import get_is_extend_in_batch
 
         if get_is_extend_in_batch():
-            return None
+            return self._main_workspace
         if self._common_tokens(tensors) > self._decode_max_tokens_per_rank:
-            return None
+            return self._main_workspace
         return self._decode_workspace
 
     @cached_property
@@ -314,16 +341,25 @@ class MegaMoeTunedForward:
 
     def _prepare_profiles(self, mega, tensors, capacities: list[int]) -> None:
         workspaces = {}
+        profiles = []
         num_experts = self.fleet_params.num_experts
         warmup_inputs = _profile_inputs(tensors, 1, num_experts)
+        share_scratch = self._share_scratch and len(capacities) > 1
         try:
             for capacity in capacities:
                 inputs = _profile_inputs(tensors, capacity, num_experts)
-                workspace = mega.create_workspace(
-                    capacity, **self._profile_options(mega, inputs, capacity)
-                )
-                workspaces[capacity] = workspace
-                mega.warmup(warmup_inputs, workspace=workspace)
+                options = self._profile_options(mega, inputs, capacity)
+                if share_scratch:
+                    profiles.append({"max_tokens_per_rank": capacity, **options})
+                else:
+                    workspace = mega.create_workspace(capacity, **options)
+                    workspaces[capacity] = workspace
+                    mega.warmup(warmup_inputs, workspace=workspace)
+            if share_scratch:
+                handles = _create_workspace_group(mega, profiles)
+                workspaces.update(zip(capacities, handles, strict=True))
+                for workspace in workspaces.values():
+                    mega.warmup(warmup_inputs, workspace=workspace)
         except Exception:
             for workspace in reversed(workspaces.values()):
                 workspace.destroy()
