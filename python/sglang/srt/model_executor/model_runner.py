@@ -1291,10 +1291,6 @@ class ModelRunner:
                 self.req_to_token_pool, sparse_topk, index_k_pool=pool
             )
             pool.pd_host_pool = manager.host_pool
-            if pool.sparse_kv_budget_plan.uses_fp8_kv:
-                pool.invalidate_fp8_kv_request = (
-                    manager.resident_pool.invalidate_request
-                )
             self.fused_sparse_kv_manager = manager
         return self.fused_sparse_kv_manager
 

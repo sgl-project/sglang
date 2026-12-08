@@ -1,5 +1,5 @@
 import logging
-from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -759,7 +759,6 @@ class NPUMiniMaxSparseKVPool(MiniMaxSparseKVPool):
 class NPUMLATokenToKVPool(MLATokenToKVPool):
     rows_are_dcp_collapsed = False
     pd_host_pool: Optional["HostKVPool"] = None
-    invalidate_fp8_kv_request: Callable[[int], None]
 
     # Quantization tile of the packed one-byte DSA record, under the name the
     # CUDA DSATokenToKVPool exposes (pool wrappers forward it). The packer,
@@ -1803,12 +1802,6 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 buf.copy_(saved)  # H2D copy once
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
-        if self.pd_host_pool is not None and self.dsa_kv_cache_store_c8:
-            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_state import (
-                snapshot_fp8_kv,
-            )
-
-            return snapshot_fp8_kv(self, indices)
         torch.npu.synchronize()
         snapshot = {
             "kv": self._get_kv_cache_cpu_copy(indices),
@@ -1822,15 +1815,6 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
     def load_cpu_copy(
         self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
     ):
-        if self.pd_host_pool is not None and self.dsa_kv_cache_store_c8:
-            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_state import (
-                restore_fp8_kv,
-            )
-
-            restore_fp8_kv(self, kv_cache_cpu, indices)
-            if req_pool_index is not None:
-                self.invalidate_fp8_kv_request(int(req_pool_index))
-            return
         torch.npu.synchronize()
         self._load_kv_cache_cpu_copy(kv_cache_cpu["kv"], indices)
         self._load_index_cache_cpu_copy(kv_cache_cpu["index"], indices)

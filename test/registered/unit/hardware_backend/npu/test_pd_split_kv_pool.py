@@ -212,7 +212,7 @@ class TestPDSplitKVPool(CustomTestCase):
         self.assertEqual(prefill.get_kv_layer_ids(), [4, 5] * 3)
         self.assertEqual(decode.get_kv_layer_ids(), prefill.get_kv_layer_ids())
 
-    def test_fp8_kv_move_and_retract_preserve_payload_and_local_scales(self):
+    def test_fp8_kv_move_preserves_payload_and_local_scales(self):
         pool = _make_pool()
         pool.dsa_kv_cache_store_c8 = True
         pool.size = 4
@@ -236,24 +236,13 @@ class TestPDSplitKVPool(CustomTestCase):
         pool.pd_host_pool = SimpleNamespace(
             rank=0, buffers=(payloads,), copy_rows=copy_rows, publish=Mock()
         )
-        pool.invalidate_fp8_kv_request = Mock()
         source, target = torch.tensor([0, 1, 2]), torch.tensor([1, 2, 3])
         state = [p.view(4, -1) for p in (*payloads, key, scale)]
         original = [s.clone() for s in state]
-        with patch.object(
-            torch, "npu", SimpleNamespace(synchronize=Mock()), create=True
-        ):
-            saved = pool.get_cpu_copy(source)
-            self.assertEqual([len(chunks[0]) for chunks in saved], [1, 3])
-            pool.move_kv_cache(target, source)
-            for actual, before in zip(state, original, strict=True):
-                torch.testing.assert_close(actual[target], before[source])
-                actual.zero_()
-            pool.load_cpu_copy(saved, source, req_pool_index=7)
-            for actual, before in zip(state, original, strict=True):
-                torch.testing.assert_close(actual[source], before[source])
-        pool.invalidate_fp8_kv_request.assert_called_once_with(7)
-        self.assertEqual(pool.pd_host_pool.publish.call_count, 2)
+        pool.move_kv_cache(target, source)
+        for actual, before in zip(state, original, strict=True):
+            torch.testing.assert_close(actual[target], before[source])
+        pool.pd_host_pool.publish.assert_called_once_with()
 
     def test_host_group_partitions_by_shared_memory(self):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.host_pool import (
