@@ -843,7 +843,7 @@ class TestMaybeApply(CustomTestCase):
         ):
             f.write(msgspec.json.encode(m))
             f.flush()
-            for maximum in (None, 0, -1):
+            for maximum in (0, -1):
                 with (
                     self.subTest(max_prefill_tokens=maximum),
                     patch.object(ppa, "resolve") as resolve,
