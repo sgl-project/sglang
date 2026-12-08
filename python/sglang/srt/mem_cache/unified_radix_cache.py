@@ -1899,9 +1899,13 @@ class UnifiedRadixCache(BasePrefixCache):
         if reuse_existing_mamba:
             insert_params.allow_missing_mamba = True
         try:
+            if self.linker is not None:
+                self.linker.begin_insert(req, values)
             with self._linker_offload_skip_prefix(req, token_ids):
                 result = self.insert(insert_params)
         finally:
+            if self.linker is not None:
+                self.linker.end_insert()
             if reuse_existing_mamba:
                 insert_params.allow_missing_mamba = False
 
