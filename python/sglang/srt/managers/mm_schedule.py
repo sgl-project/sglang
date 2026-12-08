@@ -427,9 +427,10 @@ def _batch_encode_per_image_misses(
         chunk_end = chunk_start + req_info.extend_seq_len  # exclusive
         overlapping = []
         if req_info.extend_seq_len > 0:
+            clipped = req_info.has_clipped_spans
             for idx, item in enumerate(req_info.items):
                 token_count = _item_overlap(
-                    item, chunk_start, chunk_end, clipped=req_info.has_clipped_spans
+                    item, chunk_start, chunk_end, clipped=clipped
                 )
                 if token_count is not None:
                     overlapping.append((idx, item, token_count))

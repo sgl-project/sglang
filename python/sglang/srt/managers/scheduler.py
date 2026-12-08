@@ -3876,7 +3876,9 @@ class Scheduler(
             # TODO: set trace context
             if self.metrics_reporter.enable_metrics:
                 req.time_stats.set_metrics_collector(self.metrics_collector)
-            if isinstance(req.finished_reason, FINISH_ABORT):
+            if isinstance(req.to_finish, FINISH_ABORT) or isinstance(
+                req.finished_reason, FINISH_ABORT
+            ):
                 self.init_req_max_new_tokens(req)
                 self._add_request_to_queue(req)
                 return

@@ -80,7 +80,9 @@ class TestMultimodalTokensPadding(CustomTestCase):
         partial = Session._trim_llava_inputs(parent, 5)
         self.assertEqual(partial.image_pad_len, [2])
         self.assertEqual(partial.mm_items[0].offsets, [(3, 4)])
+        self.assertTrue(partial.has_clipped_embedding_spans)
         branch = Session._trim_llava_inputs(parent, 10)
+        self.assertFalse(branch.has_clipped_embedding_spans)
         addition = MultimodalInputs(
             mm_items=[items[1]], image_offsets=[12], image_pad_len=[5]
         )

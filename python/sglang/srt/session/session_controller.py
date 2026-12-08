@@ -390,7 +390,11 @@ class Session:
         return replace(
             inputs,
             mm_items=items,
-            has_clipped_embedding_spans=True,
+            has_clipped_embedding_spans=any(
+                item.offsets
+                and "session_full_embedding_tokens" in item.model_specific_data
+                for item in items
+            ),
             image_offsets=[min(start, kept) for start in starts],
             image_pad_len=[
                 max(0, min(length, kept - start))
