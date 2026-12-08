@@ -1,31 +1,102 @@
-"""A block-bidirectional state-only prefill may match its whole state block."""
+"""Unit tests for finishing fully cached block-bidirectional state prefills."""
 
 import unittest
 from array import array
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    move,
+)
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome, MatchResult
+from sglang.srt.mem_cache.common import match_bidir_state_on_device
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 STATE = list(range(10, 74))
+STATE_OTHER = list(range(200, 264))
 
 
-def _req(prompt, bidir_prefix_len, *, max_new_tokens=0, return_logprob=False):
+def _req(
+    prompt,
+    bidir_prefix_len,
+    *,
+    rid="r",
+    max_new_tokens=0,
+    return_logprob=False,
+    return_hidden_states=False,
+    return_pooled_hidden_states=False,
+    token_indices_to_pool=None,
+    return_routed_experts=False,
+    return_indexer_topk=False,
+    return_sampling_mask=False,
+    session=None,
+    input_embeds=None,
+    positional_embed_overrides=None,
+):
     sampling_params = SamplingParams(max_new_tokens=max_new_tokens)
     sampling_params.normalize(None)
-    return Req(
-        rid="r",
+    req = Req(
+        rid=rid,
         origin_input_text="",
         origin_input_ids=array("q", prompt),
         sampling_params=sampling_params,
         return_logprob=return_logprob,
+        return_hidden_states=return_hidden_states,
+        return_pooled_hidden_states=return_pooled_hidden_states,
+        token_indices_to_pool=token_indices_to_pool,
+        return_routed_experts=return_routed_experts,
+        return_indexer_topk=return_indexer_topk,
+        return_sampling_mask=return_sampling_mask,
+        session=session,
+        input_embeds=input_embeds,
+        positional_embed_overrides=positional_embed_overrides,
         bidir_prefix_len=bidir_prefix_len,
     )
+    req.time_stats.set_wait_queue_entry_time()
+    return req
+
+
+class _StubTreeCache:
+    def __init__(self, cached_by_extra_key, *, disable=False):
+        self.disable = disable
+        self._cached = cached_by_extra_key
+        self.calls = []
+        self.finished = []
+
+    def window_reprefill_tail_tokens(self, req) -> int:
+        return 0
+
+    def match_prefix(self, params) -> MatchResult:
+        self.calls.append(params)
+        device_len, host_len = self._cached.get(params.key.extra_key, (0, 0))
+        device_len = min(device_len, len(params.key))
+        host_len = min(host_len, max(0, len(params.key) - device_len))
+        return MatchResult(
+            device_prefix_len=device_len,
+            last_device_node=None,
+            last_host_node=None,
+            best_match_node=None,
+            host_hit_length=host_len,
+            full_kv_hit_length=device_len + host_len,
+        )
+
+    def finish(self, handle, outcome) -> None:
+        self.finished.append((handle, outcome))
 
 
 class TestBidirStatePrefill(CustomTestCase):
@@ -34,46 +105,173 @@ class TestBidirStatePrefill(CustomTestCase):
         publish(ServerArgs(model_path="dummy"), role="test")
         self.addCleanup(reset_context)
 
-    def test_state_prefill_may_match_the_whole_state(self):
-        req = _req(STATE, len(STATE))
-        self.assertTrue(req.is_bidir_state_prefill())
-        limit = req._compute_max_prefix_len(len(STATE), match_whole_state=True)
-        self.assertEqual(limit, len(STATE))
+    def test_state_prefill_detection_accepts_only_pure_state_prefills(self):
+        self.assertTrue(_req(STATE, len(STATE)).is_bidir_state_prefill())
 
-    def test_whole_state_match_is_opt_in(self):
-        req = _req(STATE, len(STATE))
-        self.assertEqual(req._compute_max_prefix_len(len(STATE)), len(STATE) - 1)
+        with_output = _req(STATE, len(STATE))
+        with_output.output_ids.append(1)
+        with_beam = _req(STATE, len(STATE))
+        with_beam.beam_group = object()
+        with_grammar = _req(STATE, len(STATE))
+        with_grammar.grammar = object()
+        with_grammar_key = _req(STATE, len(STATE))
+        with_grammar_key.grammar_key = ("json", "{}")
 
-    def test_requests_that_need_a_forward_keep_the_cap(self):
-        question = STATE + [5, 6, 7]
-        cases = {
-            "question": _req(question, len(STATE)),
+        rejected = {
+            "question": _req(STATE + [5, 6, 7], len(STATE)),
             "generates": _req(STATE, len(STATE), max_new_tokens=1),
             "logprobs": _req(STATE, len(STATE), return_logprob=True),
+            "hidden_states_bool": _req(STATE, len(STATE), return_hidden_states=True),
+            "hidden_states_last": _req(STATE, len(STATE), return_hidden_states="last"),
+            "pooled_hidden_states": _req(
+                STATE, len(STATE), return_pooled_hidden_states=True
+            ),
+            "token_indices_to_pool": _req(STATE, len(STATE), token_indices_to_pool=[0]),
+            "routed_experts": _req(STATE, len(STATE), return_routed_experts=True),
+            "indexer_topk": _req(STATE, len(STATE), return_indexer_topk=True),
+            "sampling_mask": _req(STATE, len(STATE), return_sampling_mask=True),
+            "session": _req(STATE, len(STATE), session=SimpleNamespace(streaming=True)),
+            "input_embeds": _req(STATE, len(STATE), input_embeds=[[0.1]]),
+            "positional_embed_overrides": _req(
+                STATE, len(STATE), positional_embed_overrides=object()
+            ),
+            "zero_boundary": _req([], 0),
             "causal": _req(STATE, -1),
+            "output_ids": with_output,
+            "beam_group": with_beam,
+            "grammar": with_grammar,
+            "grammar_key": with_grammar_key,
         }
-        for name, req in cases.items():
+        for name, req in rejected.items():
             with self.subTest(name):
                 self.assertFalse(req.is_bidir_state_prefill())
-                limit = req._compute_max_prefix_len(
-                    len(req.origin_input_ids), match_whole_state=True
-                )
-                self.assertLess(limit, len(req.origin_input_ids))
-        # A question request still reuses exactly the state block.
-        limit = cases["question"]._compute_max_prefix_len(
-            len(question), match_whole_state=True
-        )
-        self.assertEqual(limit, len(STATE))
 
-    def test_fully_cached_needs_the_whole_state(self):
+    def test_match_bidir_state_on_device_checks_full_device_hit_without_mutating_req(
+        self,
+    ):
         req = _req(STATE, len(STATE))
-        req.prefix_len = len(STATE) - 1
-        self.assertFalse(req.bidir_state_fully_cached())
-        req.prefix_len = len(STATE)
-        self.assertTrue(req.bidir_state_fully_cached())
-        question = _req(STATE + [5], len(STATE))
-        question.prefix_len = len(STATE)
-        self.assertFalse(question.bidir_state_fully_cached())
+        cache = _StubTreeCache({req.extra_key: (len(STATE), 0)})
+        self.assertTrue(match_bidir_state_on_device(req, cache))
+        self.assertEqual(len(cache.calls), 1)
+        params = cache.calls[0]
+        self.assertEqual(len(params.key), len(STATE))
+        self.assertEqual(params.key.extra_key, req.extra_key)
+        self.assertFalse(params.cow_mamba)
+        self.assertFalse(params.probe_external)
+        self.assertIsNone(params.req)
+        self.assertEqual(req.prefix_len, 0)
+
+    def test_match_bidir_state_on_device_rejects_partial_host_disabled_and_forced_miss(
+        self,
+    ):
+        req = _req(STATE, len(STATE))
+        for name, cache in (
+            ("partial_device", _StubTreeCache({req.extra_key: (len(STATE) - 1, 0)})),
+            ("host_only", _StubTreeCache({req.extra_key: (0, len(STATE))})),
+            (
+                "split_device_and_host",
+                _StubTreeCache({req.extra_key: (len(STATE) // 2, len(STATE) // 2)}),
+            ),
+            (
+                "disabled",
+                _StubTreeCache({req.extra_key: (len(STATE), 0)}, disable=True),
+            ),
+        ):
+            with self.subTest(name):
+                self.assertFalse(match_bidir_state_on_device(req, cache))
+                self.assertEqual(req.prefix_len, 0)
+                if name == "disabled":
+                    self.assertEqual(cache.calls, [])
+
+        cache = _StubTreeCache({req.extra_key: (len(STATE), 0)})
+        with patch(
+            "sglang.srt.mem_cache.common.envs.SGLANG_RADIX_FORCE_MISS.get",
+            return_value=True,
+        ):
+            self.assertFalse(match_bidir_state_on_device(req, cache))
+        self.assertEqual(cache.calls, [])
+
+    def _scheduler(self, tree_cache):
+        s = Scheduler.__new__(Scheduler)
+        s.tree_cache = tree_cache
+        s.waiting_queue = IndexedReqList(ListKind.WAITING)
+        s.released = []
+        s.streamed = []
+
+        def release(req, *, checkpoint):
+            s.released.append((req, checkpoint))
+            if req.owner_list is not None:
+                req.owner_list._leave([req])
+
+        s.request_retirer = SimpleNamespace(release=release)
+        s.output_streamer = SimpleNamespace(
+            stream_output=lambda reqs, return_logprob: s.streamed.append(
+                (list(reqs), return_logprob)
+            )
+        )
+        return s
+
+    def test_scheduler_finishes_only_cached_state_prefills(self):
+        cached = _req(STATE, len(STATE), rid="cached")
+        cold = _req(STATE_OTHER, len(STATE_OTHER), rid="cold")
+        question = _req(STATE + [5, 6], len(STATE), rid="question")
+        cache = _StubTreeCache({cached.extra_key: (len(STATE), 0)})
+        s = self._scheduler(cache)
+        move([cached, cold, question], s.waiting_queue)
+
+        s._finish_cached_bidir_state_prefills()
+
+        self.assertEqual(list(s.waiting_queue), [cold, question])
+        self.assertEqual(cached.cached_tokens, len(STATE))
+        self.assertEqual(cached.cached_tokens_device, len(STATE))
+        self.assertEqual(cached.cached_tokens_host, 0)
+        self.assertEqual(cached.cached_tokens_storage, 0)
+        self.assertEqual(cached.prefix_len, len(STATE))
+        self.assertEqual(cached.num_matched_prefix_tokens, len(STATE))
+        self.assertIsInstance(cached.finished_reason, FINISH_LENGTH)
+        self.assertEqual(cached.finished_reason.length, 0)
+        self.assertGreater(cached.time_stats.forward_entry_time, 0.0)
+        self.assertEqual(
+            cached.time_stats.prefill_finished_time,
+            cached.time_stats.forward_entry_time,
+        )
+        self.assertEqual(
+            cached.time_stats.completion_time, cached.time_stats.forward_entry_time
+        )
+        self.assertEqual(
+            cache.finished,
+            [(cached.cache_request_handle, CacheRequestOutcome.ABORT)],
+        )
+        self.assertEqual(s.released, [(cached, False)])
+        self.assertEqual(s.streamed, [([cached], False)])
+        self.assertIsNone(cold.finished_reason)
+        self.assertIsNone(question.finished_reason)
+
+    def test_scheduler_skips_under_pd_or_pp(self):
+        for name, disagg, pp_size in (
+            ("pd_prefill", DisaggregationMode.PREFILL, 1),
+            ("pd_decode", DisaggregationMode.DECODE, 1),
+            ("pp", DisaggregationMode.NULL, 2),
+        ):
+            with self.subTest(name):
+                req = _req(STATE, len(STATE), rid=name)
+                cache = _StubTreeCache({req.extra_key: (len(STATE), 0)})
+                s = self._scheduler(cache)
+                move([req], s.waiting_queue)
+                with (
+                    patch(
+                        "sglang.srt.managers.scheduler.current_disaggregation_mode",
+                        return_value=disagg,
+                    ),
+                    patch(
+                        "sglang.srt.managers.scheduler.get_parallel",
+                        return_value=SimpleNamespace(pp_size=pp_size),
+                    ),
+                ):
+                    s._finish_cached_bidir_state_prefills()
+                self.assertEqual(list(s.waiting_queue), [req])
+                self.assertEqual(cache.calls, [])
+                self.assertEqual(s.streamed, [])
 
 
 if __name__ == "__main__":

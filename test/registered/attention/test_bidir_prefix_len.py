@@ -143,6 +143,8 @@ class TestBidirPrefixLen(DefaultServerBase):
         self.assertEqual(cold["cached_tokens"], 0)
         # The repeat matches the whole state block and computes nothing.
         self.assertEqual(repeat["cached_tokens"], len(state_ids))
+        self.assertEqual(repeat["prompt_tokens"], len(state_ids))
+        self.assertEqual(repeat["completion_tokens"], 0)
         self.assertEqual(repeat["finish_reason"]["type"], "length")
         # The state the prefill cached serves the question as a question-built one does.
         self.assertEqual(question_cached, len(state_ids))

@@ -375,8 +375,13 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    match_bidir_state_on_device,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -5151,15 +5156,48 @@ class Scheduler(
             f"picked-rids={picked_rids}{more}"
         )
 
-    def _finish_cached_state_prefill(self, req: Req) -> None:
-        """Finish a state-only prefill whose whole state block is cached. It has
-        nothing to compute: its only effect is the cache entry, which the match
-        has already refreshed."""
-        req.cached_tokens = req.prefix_len
-        req.cached_tokens_device = req.prefix_len
+    def _finish_cached_bidir_state_prefills(self) -> None:
+        """Finish queued state-only prefills whose whole state block is cached on device."""
+        if (
+            self.disaggregation_mode != DisaggregationMode.NULL
+            or get_parallel().pp_size > 1
+            or getattr(self.tree_cache, "disable", False)
+        ):
+            return
+        candidates = [
+            req
+            for req in self.waiting_queue
+            if isinstance(req, Req) and req.is_bidir_state_prefill()
+        ]
+        if not candidates:
+            return
+        finished: List[Req] = []
+        now = time.perf_counter()
+        for req in candidates:
+            if not match_bidir_state_on_device(req, self.tree_cache):
+                continue
+            self._finish_cached_state_prefill(req, now)
+            finished.append(req)
+        if finished:
+            self.output_streamer.stream_output(finished, False)
+
+    def _finish_cached_state_prefill(self, req: Req, now: float) -> None:
+        """Finish a state-only prefill whose whole state block is cached on device.
+        It has nothing to compute: its only effect is the cache entry, which
+        the match has already refreshed."""
+        self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+        req.prefix_len = req.bidir_prefix_len
+        req.num_matched_prefix_tokens = req.bidir_prefix_len
+        req.cached_tokens = req.bidir_prefix_len
+        req.cached_tokens_device = req.bidir_prefix_len
+        req.cached_tokens_host = 0
+        req.cached_tokens_storage = 0
+        req._cache_breakdown_computed = True
+        req.time_stats.set_forward_entry_time(now)
+        req.time_stats.set_prefill_finished_time(now)
+        req.time_stats.set_completion_time(now)
         req.finish_outside_step(FINISH_LENGTH(length=0))
         self.request_retirer.release(req, checkpoint=False)
-        self.output_streamer.stream_output([req], req.return_logprob)
 
     def _drop_unadmitted_match(self, req: Req) -> None:
         """Undo what the prefix match staged for a request this pass does not admit."""
@@ -5263,6 +5301,9 @@ class Scheduler(
 
         # After the early returns, so a full-batch pass does not scan the queue.
         self._ack_waiting_health_checks()
+        self._finish_cached_bidir_state_prefills()
+        if len(self.waiting_queue) == 0 and self.chunked_req is None:
+            return None, running_batch
         # Get priority queue
         self.policy.poll_storage_prefetches(self.waiting_queue)
         self.waiting_queue.reorder(
@@ -5409,13 +5450,6 @@ class Scheduler(
             self.prefill_admission_no_token = True
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
-        # State-only prefills whose whole state block is cached; finished after the loop.
-        cached_state_prefills: List[Req] = []
-        # Other ranks and PD prefill servers still need a prefill row per request.
-        match_whole_state = (
-            self.disaggregation_mode == DisaggregationMode.NULL
-            and get_parallel().pp_size == 1
-        )
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.policy._bounded_active
         candidates = (
@@ -5510,15 +5544,7 @@ class Scheduler(
             defer_cow_slot = state_aware_admission or shares_memory(
                 self.token_to_kv_pool_allocator
             )
-            req.init_next_round_input(
-                self.tree_cache,
-                defer_cow_slot=defer_cow_slot,
-                match_whole_state=match_whole_state,
-            )
-            if req.bidir_state_fully_cached():
-                self._drop_unadmitted_match(req)
-                cached_state_prefills.append(req)
-                continue
+            req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
             if adder.should_defer(req):
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
@@ -5575,9 +5601,6 @@ class Scheduler(
                     unschedulable.append(req)
                     continue
                 break
-
-        for req in cached_state_prefills:
-            self._finish_cached_state_prefill(req)
 
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
