@@ -1,7 +1,9 @@
-"""Static-Q prefill agrees with unified attention using the same prepared Q.
+"""Static-Q prefill wiring, independent FP32 accuracy bounds and graph replay.
 
-CPU tests cover dispatch; these HIP tests exercise the actual static quantizer,
-calibrated KV scales, attention sinks, and full/sliding-window prefill kernels.
+The precision fixtures bound max output error by 8% of calibrated max |V| plus
+0.005 for BF16 output rounding. Saturation fixtures use small K descales to keep
+score perturbations bounded; this is a controlled numerical envelope, not a
+model accuracy guarantee. The FP32 reference reads the original BF16 Q directly.
 """
 
 import sys
@@ -15,35 +17,36 @@ from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=150, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 @pytest.fixture
-def hip_device():
+def hip_device(monkeypatch):
     if not torch.cuda.is_available() or torch.version.hip is None:
         pytest.skip("requires HIP with AITER unified attention")
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("window", [-1, 2047])
-@pytest.mark.parametrize("lengths", [(2, 3), (64, 65)])
-def test_static_prefill_q_reference(hip_device, enabled, window, lengths):
-    from aiter.ops.triton.attention.unified_attention import unified_attention
-
-    torch.manual_seed(sum(lengths))
-    device, hq, hk, d, page = "cuda", 32, 4, 64, 64
+def _case(
+    monkeypatch, enabled, window, lengths, d=64, cap=0.0, mode=ForwardMode.EXTEND
+):
+    torch.manual_seed(sum(lengths) + d)
+    device, hq, hk, page = "cuda", 32, 4, 64
     total = sum(lengths)
     backend = object.__new__(AiterAttnBackend)
-    backend._fp8_prefill_q_enabled = enabled
+    backend.use_mla = False
+    backend.kv_cache_is_vectorized_5d = False
+    backend.use_triton_unified_attention = True
     backend.page_size = page
     backend.input_dtype = torch.bfloat16
     backend.kv_cache_dtype = fp8_dtype
+    monkeypatch.setenv("SGLANG_ENABLE_AITER_FP8_PREFILL_Q", "1" if enabled else "0")
+    backend._configure_fp8_prefill_q("gpt_oss")
     backend.q_scale = torch.ones(1, device=device)
     backend.k_scale = torch.tensor([0.2], device=device)
     backend.v_scale = torch.tensor([0.3], device=device)
     backend.muse_reuse_extend_metadata = True
     backend.muse_extend_gluon = False
-    # Other Muse flags have False class defaults; keep generic attention here.
     block_table = torch.arange(8, device=device, dtype=torch.int32).view(2, 4)
     cu_q = torch.tensor([0, lengths[0], total], device=device, dtype=torch.int32)
     seq_lens = torch.tensor(
@@ -54,6 +57,7 @@ def test_static_prefill_q_reference(hip_device, enabled, window, lengths):
         swa_page_table=None,
         qo_indptr=cu_q,
         max_q_len=max(lengths),
+        paged_kv_view=None,
     )
     k = torch.randn(8, page, hk, d, device=device).clamp(-10, 10).to(fp8_dtype)
     v = torch.randn(8, page, hk, d, device=device).clamp(-10, 10).to(fp8_dtype)
@@ -62,7 +66,6 @@ def test_static_prefill_q_reference(hip_device, enabled, window, lengths):
     )
     qkv = torch.randn(total, (hq + 2 * hk) * d, device=device, dtype=torch.bfloat16)
     q = qkv[:, : hq * d]
-    before = qkv.clone()
     layer = SimpleNamespace(
         layer_id=0,
         tp_q_head_num=hq,
@@ -72,45 +75,203 @@ def test_static_prefill_q_reference(hip_device, enabled, window, lengths):
         v_head_dim=d,
         scaling=d**-0.5,
         sliding_window_size=window,
-        logit_cap=0.0,
+        logit_cap=cap,
         is_cross_attention=False,
+        k_scale=None,
+        v_scale=None,
     )
     batch = SimpleNamespace(
-        forward_mode=ForwardMode.EXTEND,
+        forward_mode=mode,
+        attn_attend_prefix_cache=False,
+        out_cache_loc=None,
+        extend_prefix_lens_cpu=[64, 128],
         spec_info=None,
         batch_size=2,
         seq_lens=seq_lens,
         _attn_output=torch.empty(total, hq * d, device=device, dtype=torch.bfloat16),
     )
-    sinks = torch.randn(hq, device=device, dtype=torch.float32)
-    actual = backend._forward_extend_unified(
-        q, layer, batch, 2, (-1, -1), sinks, backend.k_scale, backend.v_scale
+    return backend, layer, batch, q, k, v, qkv
+
+
+def _run(case, sinks=None):
+    backend, layer, batch, q, *_ = case
+    return backend.forward_extend(
+        q, None, None, layer, batch, save_kv_cache=False, sinks=sinks
     )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("window", [-1, 2047])
+@pytest.mark.parametrize("lengths", [(2, 3), (64, 65)])
+def test_static_prefill_q_reference(hip_device, monkeypatch, enabled, window, lengths):
+    """Keep the exact prepared-Q check as a scale/output wiring regression."""
+    from aiter.ops.triton.attention.unified_attention import unified_attention
+
+    case = _case(monkeypatch, enabled, window, lengths)
+    backend, layer, batch, q, k, v, qkv = case
+    before = qkv.clone()
+    sinks = torch.randn(layer.tp_q_head_num, device="cuda", dtype=torch.float32)
+    actual = _run(case, sinks)
     q_ref, q_descale = backend._quantize_q_fp8(q) if enabled else (q, None)
-    reference = torch.empty(total, hq, d, device=device, dtype=torch.bfloat16)
+    reference = torch.empty(
+        sum(lengths),
+        layer.tp_q_head_num,
+        layer.qk_head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
     unified_attention(
-        q=q_ref.view(total, hq, d),
+        q=q_ref.view_as(reference),
         k=k,
         v=v,
         out=reference,
-        cu_seqlens_q=cu_q,
-        seqused_k=seq_lens,
+        cu_seqlens_q=backend.forward_metadata.qo_indptr,
+        seqused_k=batch.seq_lens,
         max_seqlen_q=max(lengths),
-        max_seqlen_k=4 * page,
+        max_seqlen_k=4 * backend.page_size,
         softmax_scale=layer.scaling,
         causal=True,
         window_size=((window - 1, 0) if window > 0 else (-1, -1)),
-        block_table=block_table,
-        softcap=0.0,
+        block_table=backend.forward_metadata.kv_indices,
+        softcap=layer.logit_cap,
         sinks=sinks,
         q_descale=q_descale,
         k_descale=backend.k_scale,
         v_descale=backend.v_scale,
     )
-    torch.cuda.synchronize()
     assert actual.data_ptr() == batch._attn_output.data_ptr()
     assert torch.equal(qkv.view(torch.int16), before.view(torch.int16))
     torch.testing.assert_close(actual.view_as(reference), reference, rtol=0, atol=0)
+
+
+def _fp32_reference(case, lengths):
+    """Causal GQA from original Q and dequantized KV; no native attention/quantizer."""
+    backend, layer, _, q, k, v, _ = case
+    hq, hk, d = layer.tp_q_head_num, layer.tp_k_head_num, layer.qk_head_dim
+    result, offset = [], 0
+    # Page table is sequential with four pages reserved for each request.
+    for request, q_len in enumerate(lengths):
+        kv_len = (64, 128)[request] + q_len
+        keys = (
+            k[request * 4 : (request + 1) * 4].float().reshape(-1, hk, d)[:kv_len]
+            * backend.k_scale
+        )
+        values = (
+            v[request * 4 : (request + 1) * 4].float().reshape(-1, hk, d)[:kv_len]
+            * backend.v_scale
+        )
+        keys = keys.repeat_interleave(hq // hk, dim=1)
+        values = values.repeat_interleave(hq // hk, dim=1)
+        queries = q[offset : offset + q_len].float().reshape(q_len, hq, d)
+        scores = torch.einsum("qhd,khd->hqk", queries, keys) * layer.scaling
+        if layer.logit_cap:
+            scores = layer.logit_cap * torch.tanh(scores / layer.logit_cap)
+        q_positions = kv_len - q_len + torch.arange(q_len, device=q.device)
+        k_positions = torch.arange(kv_len, device=q.device)
+        allowed = k_positions[None, :] <= q_positions[:, None]
+        if layer.sliding_window_size > 0:
+            allowed &= (
+                k_positions[None, :]
+                >= q_positions[:, None] - layer.sliding_window_size + 1
+            )
+        scores.masked_fill_(~allowed[None, :, :], float("-inf"))
+        result.append(torch.einsum("hqk,khd->qhd", scores.softmax(-1), values))
+        offset += q_len
+    return torch.cat(result).reshape_as(q)
+
+
+def _precision_input(case, profile):
+    backend, layer, _, q, *_ = case
+    shaped = q.view(q.shape[0], layer.tp_q_head_num, layer.qk_head_dim)
+    if profile == "boundary":
+        # BF16-representable values on both sides of e4m3 midpoints.
+        values = torch.tensor(
+            [1.0546875, 1.0625, 1.0703125, -1.0546875, -1.0625, -1.0703125],
+            device=q.device,
+        )
+        shaped.copy_(
+            values.repeat((shaped.numel() + 5) // 6)[: shaped.numel()].reshape_as(
+                shaped
+            )
+        )
+    elif profile == "saturation":
+        shaped.zero_()
+        maximum = torch.finfo(fp8_dtype).max
+        shaped[..., :4] = torch.tensor(
+            [2 * maximum, -2 * maximum, maximum, -maximum], device=q.device
+        )
+        # Large Q is deliberate; small K keeps score changes inside the stated
+        # error envelope instead of asserting universal saturation accuracy.
+        backend.k_scale.fill_(0.002)
+    elif profile == "small":
+        shaped.copy_(torch.randn_like(shaped) * 0.0005)
+    else:
+        raise AssertionError(profile)
+
+
+def _assert_precision(case, actual, lengths):
+    reference = _fp32_reference(case, lengths)
+    backend, _, _, _, _, v, _ = case
+    value_bound = (v.float() * backend.v_scale).abs().amax()
+    error = (actual.float() - reference).abs().amax()
+    assert torch.isfinite(actual).all()
+    assert error <= 0.08 * value_bound + 0.005, (error, value_bound)
+
+
+@pytest.mark.parametrize(
+    "d,cap,window,mode,profile",
+    [
+        (64, 0.0, -1, ForwardMode.EXTEND, "boundary"),
+        (512, 2.0, -1, ForwardMode.MIXED, "boundary"),
+        (64, 2.0, 33, ForwardMode.EXTEND, "saturation"),
+        (512, 2.0, 33, ForwardMode.MIXED, "small"),
+    ],
+)
+def test_static_q_bounded_against_original_q_fp32(
+    hip_device, monkeypatch, d, cap, window, mode, profile
+):
+    lengths = (2, 3)
+    case = _case(monkeypatch, True, window, lengths, d, cap, mode)
+    _precision_input(case, profile)
+    before = case[-1].clone()
+    actual = _run(case)
+    assert actual.data_ptr() == case[2]._attn_output.data_ptr()
+    assert torch.equal(case[-1].view(torch.int16), before.view(torch.int16))
+    _assert_precision(case, actual, lengths)
+
+
+def test_static_q_graph_replays_changed_q_and_ragged_lengths(hip_device, monkeypatch):
+    case = _case(monkeypatch, True, 33, (2, 3), cap=2.0)
+    _precision_input(case, "boundary")
+    backend, _, batch, q, *_ = case
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            _run(case)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = _run(case)
+    assert captured.data_ptr() == batch._attn_output.data_ptr()
+    for lengths, profile in (
+        ((2, 3), "boundary"),
+        ((3, 2), "small"),
+        ((2, 3), "saturation"),
+    ):
+        _precision_input(case, profile)
+        backend.forward_metadata.qo_indptr.copy_(
+            torch.tensor([0, lengths[0], 5], device="cuda", dtype=torch.int32)
+        )
+        batch.seq_lens.copy_(
+            torch.tensor(
+                [64 + lengths[0], 128 + lengths[1]], device="cuda", dtype=torch.int32
+            )
+        )
+        before = q.clone()
+        graph.replay()
+        torch.testing.assert_close(q, before, rtol=0, atol=0)
+        _assert_precision(case, captured, lengths)
 
 
 if __name__ == "__main__":
