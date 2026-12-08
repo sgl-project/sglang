@@ -183,47 +183,71 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
         if seq_lens_cpu is None:
             num_padding = 0
         else:
-            num_padding = torch.count_nonzero(
-                seq_lens_cpu == self.get_cuda_graph_seq_len_fill_value()
+            num_padding = int(
+                torch.count_nonzero(
+                    seq_lens_cpu == self.get_cuda_graph_seq_len_fill_value()
+                )
             )
         # Make sure forward metadata is correctly handled for padding reqs
-        req_pool_indices[bs - num_padding :] = 0
+        if num_padding > 0:
+            req_pool_indices[bs - num_padding :] = 0
         mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
-        mamba_indices[bs - num_padding :] = 0
+        if num_padding > 0:
+            mamba_indices[bs - num_padding :] = 0
         self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
         track_buf = None
         if mamba_track_indices is not None:
             track_buf = mamba_track_indices
+        capturing = in_capture or torch.npu.is_current_stream_capturing()
+        qsl_cache = getattr(self, "_qsl_last_state", None)
+        if qsl_cache is None:
+            qsl_cache = {}
+            self._qsl_last_state = qsl_cache
         if forward_mode.is_decode_or_idle():
-            if num_padding == 0:
-                self.query_start_loc_list[bs - 1].copy_(
-                    self.cached_cuda_graph_decode_query_start_loc[: bs + 1]
-                )
-            else:
-                self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
-                    self.cached_cuda_graph_decode_query_start_loc[: bs - num_padding]
-                )
-                self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
-                    bs - num_padding
-                )
+            st_key = ("decode", num_padding)
+            if capturing or qsl_cache.get(bs) != st_key:
+                if num_padding == 0:
+                    self.query_start_loc_list[bs - 1].copy_(
+                        self.cached_cuda_graph_decode_query_start_loc[: bs + 1]
+                    )
+                else:
+                    self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
+                        self.cached_cuda_graph_decode_query_start_loc[: bs - num_padding]
+                    )
+                    self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
+                        bs - num_padding
+                    )
+                qsl_cache[bs] = st_key
         elif forward_mode.is_target_verify():
-            ssm_state_indices = torch.arange(
-                bs * spec_info.draft_token_num,
-                dtype=torch.int32,
-                device=mamba_indices.device,
-            )
-            self.state_indices_list_gdn[bs - 1].copy_(ssm_state_indices)
-            if num_padding == 0:
-                self.query_start_loc_list[bs - 1].copy_(
-                    self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
+            # state_indices_list_gdn[bs - 1] is constant arange(bs * draft_token_num),
+            # initialized once during capture; only refresh if draft_token_num changes.
+            gdn_key = (bs, spec_info.draft_token_num)
+            gdn_inited = getattr(self, "_gdn_idx_inited", None)
+            if gdn_inited is None:
+                gdn_inited = set()
+                self._gdn_idx_inited = gdn_inited
+            if capturing or gdn_key not in gdn_inited:
+                ssm_state_indices = torch.arange(
+                    bs * spec_info.draft_token_num,
+                    dtype=torch.int32,
+                    device=mamba_indices.device,
                 )
-            else:
-                self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
-                    self.cached_cuda_graph_verify_query_start_loc[: bs - num_padding]
-                )
-                self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
-                    (bs - num_padding) * spec_info.draft_token_num
-                )
+                self.state_indices_list_gdn[bs - 1].copy_(ssm_state_indices)
+                gdn_inited.add(gdn_key)
+            st_key = ("verify", num_padding, spec_info.draft_token_num)
+            if capturing or qsl_cache.get(bs) != st_key:
+                if num_padding == 0:
+                    self.query_start_loc_list[bs - 1].copy_(
+                        self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
+                    )
+                else:
+                    self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
+                        self.cached_cuda_graph_verify_query_start_loc[: bs - num_padding]
+                    )
+                    self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
+                        (bs - num_padding) * spec_info.draft_token_num
+                    )
+                qsl_cache[bs] = st_key
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
 

@@ -42,6 +42,13 @@ except ImportError:
     _tilelang_available = None
 
 try:
+    from sgl_kernel_npu.operators.utils.tilelang_utils import (
+        tilelang_npuir_available as _tilelang_npuir_available,
+    )
+except ImportError:
+    _tilelang_npuir_available = None
+
+try:
     from sgl_kernel_npu.operators.attention.gdn import (
         build_gdn_prefill_chunk_meta as _build_gdn_prefill_chunk_meta,
     )
@@ -93,14 +100,18 @@ def _is_env_disabled(env_var, legacy_name: str) -> bool:
     return bool(env_var.get()) or os.environ.get(legacy_name, "0") == "1"
 
 
+def _has_tilelang_for_current_npu() -> bool:
+    if is_npu_arch35():
+        return _tilelang_available is not None and _tilelang_available()
+    return _tilelang_npuir_available is not None and _tilelang_npuir_available()
+
+
 def tilelang_fused_gdn_decode_enabled() -> bool:
-    """Return True when TileLang-Ascend fused 3-in-1 GDN decode is available and enabled."""
+    """Return True when TileLang fused 3-in-1 GDN decode is available and enabled (arch35 / arch22 NPUIR)."""
     return (
         _sgl_fused_gdn_decode_rmsnorm is not None
         and _can_run_fused_gdn_decode_rmsnorm is not None
-        and _tilelang_available is not None
-        and _tilelang_available()
-        and is_npu_arch35()
+        and _has_tilelang_for_current_npu()
         and not _is_env_disabled(
             envs.SGLANG_NPU_DISABLE_TILELANG, "SGL_NPU_DISABLE_TILELANG"
         )
@@ -116,14 +127,12 @@ def tilelang_fused_gdn_decode_enabled() -> bool:
 
 
 def tilelang_fused_gdn_verify_enabled() -> bool:
-    """Return True when TileLang-Ascend fused 3-in-1 GDN verify+RMSNorm is available and enabled."""
+    """Return True when TileLang fused 3-in-1 GDN verify+RMSNorm is available and enabled (arch35 / arch22 NPUIR)."""
     return (
         _sgl_fused_gdn_verify_rmsnorm is not None
         and _can_run_fused_gdn_verify_rmsnorm is not None
         and _create_gdn_verify_workspace is not None
-        and _tilelang_available is not None
-        and _tilelang_available()
-        and is_npu_arch35()
+        and _has_tilelang_for_current_npu()
         and not _is_env_disabled(
             envs.SGLANG_NPU_DISABLE_TILELANG, "SGL_NPU_DISABLE_TILELANG"
         )
@@ -135,14 +144,12 @@ def tilelang_fused_gdn_verify_enabled() -> bool:
 
 
 def tilelang_fused_gdn_prefill_enabled() -> bool:
-    """Return True when TileLang-Ascend fused GDN prefill (+ optional gated RMSNorm) is enabled."""
+    """Return True when TileLang fused GDN prefill (+ optional gated RMSNorm) is enabled (arch35 / arch22 NPUIR)."""
     return (
         _sgl_fused_gdn_prefill is not None
         and _can_run_fused_gdn_prefill is not None
         and _build_gdn_prefill_chunk_meta is not None
-        and _tilelang_available is not None
-        and _tilelang_available()
-        and is_npu_arch35()
+        and _has_tilelang_for_current_npu()
         and not _is_env_disabled(
             envs.SGLANG_NPU_DISABLE_TILELANG, "SGL_NPU_DISABLE_TILELANG"
         )
@@ -249,22 +256,36 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         spec_info: Optional[Union[EagleDraftInput, EagleVerifyInput]],
     ):
         cache_indices = self.forward_metadata.mamba_cache_indices
-        self.num_accept_tokens = torch.ones(
-            [bs], dtype=torch.int32, device=cache_indices.device
-        )
-        self.actual_seq_lengths = torch.ones(
-            [bs], dtype=torch.int32, device=cache_indices.device
-        )
+        dev = cache_indices.device
+        gdn_cache = getattr(self, "_gdn_const_cache", None)
+        if gdn_cache is None:
+            gdn_cache = {}
+            self._gdn_const_cache = gdn_cache
+        ones_key = ("ones", bs, dev)
+        ones_t = gdn_cache.get(ones_key)
+        if ones_t is None:
+            ones_t = torch.ones([bs], dtype=torch.int32, device=dev)
+            if not torch.npu.is_current_stream_capturing():
+                gdn_cache[ones_key] = ones_t
+        self.num_accept_tokens = ones_t
         if forward_mode.is_target_verify():
             seq_len = spec_info.draft_token_num
-            self.actual_seq_lengths = self.actual_seq_lengths * seq_len
-            # indices
-            self.ssm_state_indices = torch.arange(
-                cache_indices.shape[0] * seq_len,
-                dtype=torch.int32,
-                device=cache_indices.device,
-            )
+            v_key = ("verify", bs, cache_indices.shape[0], seq_len, dev)
+            v_pair = gdn_cache.get(v_key)
+            if v_pair is None:
+                v_pair = (
+                    torch.full([bs], seq_len, dtype=torch.int32, device=dev),
+                    torch.arange(
+                        cache_indices.shape[0] * seq_len,
+                        dtype=torch.int32,
+                        device=dev,
+                    ),
+                )
+                if not torch.npu.is_current_stream_capturing():
+                    gdn_cache[v_key] = v_pair
+            self.actual_seq_lengths, self.ssm_state_indices = v_pair
         else:
+            self.actual_seq_lengths = ones_t
             self.ssm_state_indices = cache_indices
         if forward_mode.is_prefill():
             self.actual_seq_lengths = torch.diff(

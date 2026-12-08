@@ -309,6 +309,184 @@ class TestNpuTileLangGdnWiring(unittest.TestCase):
         mock_commit.assert_called_once()
         self.assertEqual(mock_rollback.call_count, 2)
 
+    def test_arch22_tilelang_npuir_enable_flags(self):
+        from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as mod
+
+        with (
+            patch.object(mod, "_sgl_fused_gdn_decode_rmsnorm", object()),
+            patch.object(mod, "_can_run_fused_gdn_decode_rmsnorm", object()),
+            patch.object(mod, "_sgl_fused_gdn_verify_rmsnorm", object()),
+            patch.object(mod, "_can_run_fused_gdn_verify_rmsnorm", object()),
+            patch.object(mod, "_create_gdn_verify_workspace", object()),
+            patch.object(mod, "_sgl_fused_gdn_prefill", object()),
+            patch.object(mod, "_can_run_fused_gdn_prefill", object()),
+            patch.object(mod, "_build_gdn_prefill_chunk_meta", object()),
+            patch.object(mod, "_tilelang_available", return_value=False),
+            patch.object(mod, "is_npu_arch35", return_value=False),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            for k in (
+                "SGL_NPU_DISABLE_TILELANG",
+                "SGL_NPU_DISABLE_FUSED_GDN_DECODE",
+                "SGL_NPU_DISABLE_FUSED_GDN_DECODE_TILELANG",
+                "SGL_NPU_DISABLE_FUSED_GDN_VERIFY_TILELANG",
+                "SGL_NPU_DISABLE_FUSED_GDN_PREFILL_TILELANG",
+            ):
+                os.environ.pop(k, None)
+
+            with patch.object(mod, "_tilelang_npuir_available", return_value=True):
+                self.assertTrue(mod.tilelang_fused_gdn_decode_enabled())
+                self.assertTrue(mod.tilelang_fused_gdn_verify_enabled())
+                self.assertTrue(mod.tilelang_fused_gdn_prefill_enabled())
+
+                os.environ["SGL_NPU_DISABLE_TILELANG"] = "1"
+                self.assertFalse(mod.tilelang_fused_gdn_decode_enabled())
+                self.assertFalse(mod.tilelang_fused_gdn_verify_enabled())
+                self.assertFalse(mod.tilelang_fused_gdn_prefill_enabled())
+                os.environ.pop("SGL_NPU_DISABLE_TILELANG")
+
+            with patch.object(mod, "_tilelang_npuir_available", return_value=False):
+                self.assertFalse(mod.tilelang_fused_gdn_decode_enabled())
+                self.assertFalse(mod.tilelang_fused_gdn_verify_enabled())
+                self.assertFalse(mod.tilelang_fused_gdn_prefill_enabled())
+
+    def test_prepare_gdn_inputs_caches_constant_tensors(self):
+        from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as mod
+
+        backend = mod.AscendGDNAttnBackend.__new__(mod.AscendGDNAttnBackend)
+        backend.forward_metadata = SimpleNamespace(
+            mamba_cache_indices=torch.tensor([1, 2, 3, 4], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32),
+        )
+        spec_info = SimpleNamespace(draft_token_num=3)
+
+        npu_mod = getattr(torch, "npu", None)
+        with patch.object(
+            npu_mod, "is_current_stream_capturing", return_value=False
+        ) if npu_mod is not None else patch.object(
+            torch,
+            "npu",
+            SimpleNamespace(is_current_stream_capturing=lambda: False),
+            create=True,
+        ):
+            backend.prepare_gdn_inputs(4, ForwardMode.DECODE, None)
+            first_accept = backend.num_accept_tokens
+            first_seq = backend.actual_seq_lengths
+            self.assertIs(first_accept, first_seq)
+
+            backend.prepare_gdn_inputs(4, ForwardMode.DECODE, None)
+            self.assertIs(backend.num_accept_tokens, first_accept)
+            self.assertIs(backend.actual_seq_lengths, first_seq)
+
+            backend.forward_metadata.query_start_loc = torch.tensor(
+                [0, 3, 6, 9, 12], dtype=torch.int32
+            )
+            backend.prepare_gdn_inputs(4, ForwardMode.TARGET_VERIFY, spec_info)
+            v_seq, v_idx = backend.actual_seq_lengths, backend.ssm_state_indices
+            self.assertEqual(v_seq.tolist(), [3, 3, 3, 3])
+            self.assertEqual(v_idx.tolist(), list(range(12)))
+
+            backend.prepare_gdn_inputs(4, ForwardMode.TARGET_VERIFY, spec_info)
+            self.assertEqual(backend.actual_seq_lengths.tolist(), [3, 3, 3, 3])
+            self.assertIs(backend.ssm_state_indices, v_idx)
+
+    def test_replay_cuda_graph_skips_redundant_qsl_and_gdn_idx_copies(self):
+        from sglang.srt.hardware_backend.npu.attention import (
+            ascend_hybrid_linear_attn_backend as mod,
+        )
+
+        backend = mod.AscendMambaAttnBackendBase.__new__(mod.AscendMambaAttnBackendBase)
+        backend.get_cuda_graph_seq_len_fill_value = lambda: 0
+        backend.req_to_token_pool = SimpleNamespace(
+            get_mamba_indices=lambda req: req.to(torch.int32)
+        )
+        backend.state_indices_list = [None, torch.zeros(2, dtype=torch.int32)]
+        qsl_buf = torch.zeros(3, dtype=torch.int32)
+        gdn_buf = torch.zeros(6, dtype=torch.int32)
+        backend.query_start_loc_list = [None, qsl_buf]
+        backend.state_indices_list_gdn = [None, gdn_buf]
+        backend.cached_cuda_graph_decode_query_start_loc = torch.arange(
+            4, dtype=torch.int32
+        )
+        backend.cached_cuda_graph_verify_query_start_loc = (
+            torch.arange(4, dtype=torch.int32) * 3
+        )
+        backend.forward_metadata = SimpleNamespace(
+            mamba_cache_indices=None,
+            query_start_loc=None,
+            mamba_track_indices=None,
+            mamba_track_mask=None,
+            mamba_track_seqlens=None,
+        )
+
+        copy_counts = {"qsl": 0, "gdn": 0}
+        orig_qsl_copy = qsl_buf.copy_
+        orig_gdn_copy = gdn_buf.copy_
+
+        class _TrackingBuf:
+            def __init__(self, t, key):
+                self._t = t
+                self._key = key
+
+            def copy_(self, src):
+                copy_counts[self._key] += 1
+                return self._t.copy_(src)
+
+            def __getitem__(self, sl):
+                return self._t[sl]
+
+        backend.query_start_loc_list[1] = _TrackingBuf(qsl_buf, "qsl")
+        backend.state_indices_list_gdn[1] = _TrackingBuf(gdn_buf, "gdn")
+
+        spec = SimpleNamespace(draft_token_num=3, topk=1)
+        req_ids = torch.tensor([1, 2], dtype=torch.int32)
+        seq_cpu = torch.tensor([10, 20], dtype=torch.int32)
+
+        npu_mod = getattr(torch, "npu", None)
+        with patch.object(
+            npu_mod, "is_current_stream_capturing", return_value=False
+        ) if npu_mod is not None else patch.object(
+            torch,
+            "npu",
+            SimpleNamespace(is_current_stream_capturing=lambda: False),
+            create=True,
+        ):
+            backend._replay_metadata(
+                bs=2,
+                req_pool_indices=req_ids.clone(),
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                spec_info=spec,
+                seq_lens_cpu=seq_cpu,
+                in_capture=False,
+            )
+            self.assertEqual(copy_counts, {"qsl": 1, "gdn": 1})
+            self.assertEqual(qsl_buf.tolist(), [0, 3, 6])
+            self.assertEqual(gdn_buf.tolist(), [0, 1, 2, 3, 4, 5])
+
+            # Second identical replay skips both constant copies.
+            backend._replay_metadata(
+                bs=2,
+                req_pool_indices=req_ids.clone(),
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                spec_info=spec,
+                seq_lens_cpu=seq_cpu,
+                in_capture=False,
+            )
+            self.assertEqual(copy_counts, {"qsl": 1, "gdn": 1})
+
+            # Changing num_padding refreshes query_start_loc while keeping gdn_idx cached.
+            seq_pad = torch.tensor([10, 0], dtype=torch.int32)
+            backend._replay_metadata(
+                bs=2,
+                req_pool_indices=req_ids.clone(),
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                spec_info=spec,
+                seq_lens_cpu=seq_pad,
+                in_capture=False,
+            )
+            self.assertEqual(qsl_buf.tolist(), [0, 3, 3])
+            self.assertEqual(copy_counts["gdn"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
