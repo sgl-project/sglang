@@ -98,6 +98,12 @@ def _server_args(mode: str, index: int):
         # against it); the simulator swaps in a FakeKVSender at construction.
         disaggregation_transfer_backend="mooncake",
         disaggregation_bootstrap_port=18998 + index,
+        # No request is retracted here. A host_pool backup would size a HiCache
+        # pool per decode instance, and the CPU runner has too little host
+        # memory for that once several instances are up.
+        disaggregation_decode_retraction_backup=(
+            "cpu_tensor" if mode == "decode" else None
+        ),
     )
 
 
