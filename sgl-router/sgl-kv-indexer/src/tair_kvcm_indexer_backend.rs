@@ -155,8 +155,8 @@ impl KvcmBackendConfig {
     /// `KV_INDEXER_KVCM_INSTANCE_ID` are required.
     pub fn from_env() -> Result<Self, KvcmConfigError> {
         let endpoint = env_nonempty(ENV_ENDPOINT).ok_or(KvcmConfigError::Missing(ENV_ENDPOINT))?;
-        let instance_id = env_nonempty(ENV_INSTANCE_ID)
-            .ok_or(KvcmConfigError::Missing(ENV_INSTANCE_ID))?;
+        let instance_id =
+            env_nonempty(ENV_INSTANCE_ID).ok_or(KvcmConfigError::Missing(ENV_INSTANCE_ID))?;
         let mut config = Self::new(endpoint, instance_id);
         config.storage_type = parse_storage_type(env_nonempty(ENV_STORAGE_TYPE).as_deref())?;
         config.report_tiers = parse_report_tiers(env_nonempty(ENV_REPORT_TIERS).as_deref())?;
@@ -256,7 +256,10 @@ fn parse_report_tiers(raw: Option<&str>) -> Result<Vec<TierType>, KvcmConfigErro
         }
     }
     if tiers.is_empty() {
-        return Err(KvcmConfigError::invalid(ENV_REPORT_TIERS, "at least one tier is required"));
+        return Err(KvcmConfigError::invalid(
+            ENV_REPORT_TIERS,
+            "at least one tier is required",
+        ));
     }
     Ok(tiers)
 }
@@ -820,7 +823,10 @@ impl Inner {
                     "KVCM has no committed snapshot for this reporter; it stays delta-only"
                 );
             } else {
-                tracing::debug!(host, "KVCM still has no committed snapshot for this reporter");
+                tracing::debug!(
+                    host,
+                    "KVCM still has no committed snapshot for this reporter"
+                );
             }
         }
         // Header first, then items: one failure, one classification.

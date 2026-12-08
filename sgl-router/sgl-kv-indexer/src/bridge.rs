@@ -29,6 +29,7 @@ use crate::pb::{
     ApplyExternalKvBatchRequest, ExternalKvAction, ExternalKvActionType, TierType, WorkerCacheSpec,
 };
 use crate::service::{component_bit, COMPONENT_SWA, MAX_ACTIONS_PER_BATCH, MAX_HASHES_PER_REQUEST};
+pub use mooncake_events::MooncakeEventConfig;
 use mooncake_events::MooncakeEvents;
 
 /// Backoff bounds for the reconnect supervisor loop.
@@ -50,6 +51,8 @@ pub struct BridgeConfig {
     /// The worker's component cache spec, forwarded on every apply batch. `None`
     /// for a legacy / full-only worker that reports no component metadata.
     pub cache_spec: Option<WorkerCacheSpec>,
+    /// Optional Mooncake Store object-event projection settings.
+    pub mooncake: Option<MooncakeEventConfig>,
 }
 
 impl BridgeConfig {
@@ -68,8 +71,9 @@ impl BridgeConfig {
             &std::env::var("KV_INDEXER_CLEAR_TIERS").unwrap_or_else(|_| "HBM,DRAM,SSD".to_string()),
         )?;
         let cache_spec = cache_spec_from_env()?;
+        let mooncake = MooncakeEventConfig::from_env()?;
 
-        Ok(Self {
+        let config = Self {
             worker_id,
             worker_address,
             event_endpoint,
@@ -77,7 +81,10 @@ impl BridgeConfig {
             indexer_endpoint,
             clear_tiers,
             cache_spec,
-        })
+            mooncake,
+        };
+        MooncakeEvents::from_config(&config)?;
+        Ok(config)
     }
 }
 
@@ -343,7 +350,7 @@ async fn run_session(
     lora: &mut LoraIndex,
 ) -> Result<(), BridgeError> {
     let mut last_seq: Option<u64> = None;
-    let mut store = MooncakeEvents::from_env(config)?;
+    let mut store = MooncakeEvents::from_config(config)?;
 
     loop {
         let message = tokio::select! {
@@ -1247,6 +1254,7 @@ mod tests {
             indexer_endpoint: "http://[::1]:50051".to_string(),
             clear_tiers,
             cache_spec: None,
+            mooncake: None,
         }
     }
 

@@ -31,9 +31,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let max_concurrent_streams = max_concurrent_streams_from_env()?;
 
     let backend: Arc<dyn KvIndexerBackend> = match env::var("KV_INDEXER_BACKEND").as_deref() {
-        Ok("tair_kvcm_indexer_backend") => Arc::new(KvcmIndexerBackend::new(
-            KvcmBackendConfig::from_env()?,
-        )?),
+        Ok("tair_kvcm_indexer_backend") => {
+            Arc::new(KvcmIndexerBackend::new(KvcmBackendConfig::from_env()?)?)
+        }
         Ok("memory") | Err(env::VarError::NotPresent) => Arc::new(InMemoryKvIndexerBackend::new()),
         _ => return Err(io::Error::other("invalid KV_INDEXER_BACKEND").into()),
     };
