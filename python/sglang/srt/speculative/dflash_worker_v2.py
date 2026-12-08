@@ -61,7 +61,6 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_borrow_enabled,
 )
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
-from sglang.srt.models.dflash import DFlashMLAAttention
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -2629,7 +2628,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     layer_ctx_hidden = self.draft_model.prepare_context_hidden_for_kv(
                         layer, ctx_hidden
                     )
-                    if isinstance(attn, DFlashMLAAttention):
+                    if hasattr(attn, "write_context_kv"):
                         attn.write_context_kv(
                             pool=self.draft_model_runner.token_to_kv_pool,
                             positions=positions,
@@ -2805,7 +2804,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             layer_ctx_hidden = self.draft_model.prepare_context_hidden_for_kv(
                 layer, ctx_hidden
             )
-            if isinstance(attn, DFlashMLAAttention):
+            if hasattr(attn, "write_context_kv"):
                 attn.write_context_kv(
                     pool=self.draft_model_runner.token_to_kv_pool,
                     positions=ctx_positions,
