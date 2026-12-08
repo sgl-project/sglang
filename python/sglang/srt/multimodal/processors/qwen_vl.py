@@ -201,11 +201,6 @@ async def preprocess_video(
 
 # Compatible with Qwen-VL & Qwen-Omni Series
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
-    _native_image_regex = re.compile(
-        r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>"
-    )
-    _generate_image_regex = re.compile(_native_image_regex.pattern + r"|<image>")
-
     supports_transformers_backend = True
     generates_input_ids_from_raw_prompt = True
     artifact_modality = Modality.IMAGE
@@ -226,6 +221,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         Cosmos3ForConditionalGeneration,
         Qwen4ExpForConditionalGeneration,
     ]
+
+    _native_image_regex = re.compile(
+        r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>"
+    )
+    _generate_image_regex = re.compile(_native_image_regex.pattern + r"|<image>")
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         self.model_type = hf_config.model_type
