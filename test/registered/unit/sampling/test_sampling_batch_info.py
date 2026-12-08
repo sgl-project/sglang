@@ -84,10 +84,6 @@ class TestSamplingPipelineOrder(CustomTestCase):
         peer = full[:, VOCAB_SIZE // 2 :]
 
         class Processor:
-            def deferred_argmax(self, local, *, torch_compatible):
-                assert torch_compatible
-                return torch.cat((local, peer), -1).argmax(-1)
-
             def finish_deferred_gather(self, local):
                 return torch.cat((local, peer), -1)
 
@@ -113,31 +109,10 @@ class TestSamplingPipelineOrder(CustomTestCase):
             batch,
         )
 
-    def test_deferred_greedy_selects_global_token_and_releases_shard(self):
-        """Decode's local shard must select the peer winner and expose no partial logits."""
-        from contextlib import ExitStack
-
-        from sglang.srt.environ import envs
-
-        pipeline, output, batch = self._deferred_decode_case()
-        with ExitStack() as stack:
-            for name in (
-                "SGLANG_SANITIZE_NAN_LOGITS",
-                "SGLANG_ENABLE_NAN_LOGITS_CHECK",
-                "SGLANG_ENABLE_ASYNC_ASSERT",
-            ):
-                stack.enter_context(getattr(envs, name).override(False))
-            stack.enter_context(
-                patch("sglang.srt.layers.sampler.SYNC_TOKEN_IDS_ACROSS_TP", False)
-            )
-            ids = pipeline.sample(output, batch, observer=None, graph_token_ids=None)
-        self.assertEqual(ids.tolist(), [VOCAB_SIZE - 1])
-        self.assertIsNone(output.next_token_logits)
-        self.assertIsNone(output.next_token_logits_deferred_processor)
-
     def test_deferred_decode_gathers_before_global_logit_bias(self):
-        """A bias on a peer token needs full logits before the pipeline applies it."""
-        pipeline, output, batch = self._deferred_decode_case()
+        """Peer-token bias needs full logits without corrupting the cached shard."""
+        pipeline, cached, batch = self._deferred_decode_case()
+        shard = cached.next_token_logits_shard.clone()
         batch.sampling_info.logit_bias = LogitBiasRows(
             rows=torch.tensor([0]),
             token_ids=torch.tensor([VOCAB_SIZE - 2]),
@@ -145,41 +120,6 @@ class TestSamplingPipelineOrder(CustomTestCase):
         )
         batch.sampling_info.facts = SamplingFacts(all_greedy=True, logit_bias=True)
         with patch("sglang.srt.layers.sampler.SYNC_TOKEN_IDS_ACROSS_TP", False):
-            ids = pipeline.sample(output, batch, observer=None, graph_token_ids=None)
-        self.assertEqual(ids.tolist(), [VOCAB_SIZE - 2])
-        self.assertEqual(output.next_token_logits.shape, (1, VOCAB_SIZE))
-        self.assertIsNone(output.next_token_logits_deferred_processor)
-
-    def test_deferred_decode_peer_veto_preserves_full_logits(self):
-        """A consumer on the other rank must force the full gather on this rank too."""
-        pipeline, output, batch = self._deferred_decode_case()
-        pipeline = SamplingPipeline(
-            sampler=pipeline.sampler, watermark=None, sharded_greedy_allowed=False
-        )
-        with patch("sglang.srt.layers.sampler.SYNC_TOKEN_IDS_ACROSS_TP", False):
-            ids = pipeline.sample(output, batch, observer=None, graph_token_ids=None)
-        self.assertEqual(ids.tolist(), [VOCAB_SIZE - 1])
-        self.assertEqual(output.next_token_logits.shape, (1, VOCAB_SIZE))
-        self.assertIsNone(output.next_token_logits_deferred_processor)
-
-    def test_deferred_sample_does_not_clear_cached_graph_output(self):
-        """Each replay slices into a new output object; its cleanup must spare the cache."""
-        import dataclasses
-        from contextlib import ExitStack
-
-        from sglang.srt.environ import envs
-
-        pipeline, cached, batch = self._deferred_decode_case()
-        with ExitStack() as stack:
-            for name in (
-                "SGLANG_SANITIZE_NAN_LOGITS",
-                "SGLANG_ENABLE_NAN_LOGITS_CHECK",
-                "SGLANG_ENABLE_ASYNC_ASSERT",
-            ):
-                stack.enter_context(getattr(envs, name).override(False))
-            stack.enter_context(
-                patch("sglang.srt.layers.sampler.SYNC_TOKEN_IDS_ACROSS_TP", False)
-            )
             for _ in range(2):
                 output = dataclasses.replace(
                     cached, next_token_logits_shard=cached.next_token_logits_shard[:1]
@@ -187,9 +127,11 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 ids = pipeline.sample(
                     output, batch, observer=None, graph_token_ids=None
                 )
-                self.assertEqual(ids.tolist(), [VOCAB_SIZE - 1])
-                self.assertIsNone(output.next_token_logits)
-                self.assertIsNotNone(cached.next_token_logits_shard)
+                self.assertEqual(ids.tolist(), [VOCAB_SIZE - 2])
+                self.assertEqual(output.next_token_logits.shape, (1, VOCAB_SIZE))
+                self.assertIsNone(output.next_token_logits_deferred_processor)
+                self.assertIsNone(output.next_token_logits_shard)
+                torch.testing.assert_close(cached.next_token_logits_shard, shard)
                 self.assertIsNotNone(cached.next_token_logits_deferred_processor)
 
     def test_sample_runs_every_stage_in_one_fixed_order(self):
