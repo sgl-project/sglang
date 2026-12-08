@@ -28,7 +28,6 @@ from sglang.srt.layers.rotary_embedding.yarn import (
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_device,
-    is_cuda,
     is_gfx1250_supported,
     is_hip,
     is_npu,
@@ -36,7 +35,6 @@ from sglang.srt.utils import (
 from sglang.srt.utils.aiter import use_aiter
 
 _use_aiter = use_aiter()
-_is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _use_aiter_rope_gfx1250 = _use_aiter and is_gfx1250_supported()
