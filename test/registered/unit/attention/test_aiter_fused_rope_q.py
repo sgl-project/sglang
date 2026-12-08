@@ -115,18 +115,32 @@ def test_unsupported_batches_keep_original_q(case, target, field, value):
         backend.forward_decode(q, None, None, layer, batch, save_kv_cache=False)
 
 
-def test_mla_fp8_q_is_not_rejected(case):
+@pytest.mark.parametrize(
+    "enabled,is_gfx1250", [(False, False), (False, True), (True, False), (True, True)]
+)
+def test_mla_fp8_q_is_not_rejected(case, monkeypatch, enabled, is_gfx1250):
     # DeepSeek-V2-style MLA (e.g. Kimi-K2.5) passes its own FP8 absorbed Q to
     # forward_decode; the fused-RoPE FP8-Q authorization must not reject it.
     backend, layer, batch, _, _ = case
     backend.use_mla = True
+    backend._rope_fp8_q_enabled = enabled
+    monkeypatch.setattr(aiter_backend, "_is_gfx1250_device", lambda: is_gfx1250)
     q = torch.empty(2, 256, dtype=aiter_backend.fp8_dtype)
-    try:
-        backend.forward_decode(q, None, None, layer, batch, save_kv_cache=False)
-    except AssertionError as e:
-        assert "requested" not in str(e), e
-    except Exception:
-        pass  # the MLA kernels themselves are not mocked here
+    expected = torch.randn(
+        2, layer.tp_q_head_num, layer.v_head_dim, dtype=torch.bfloat16
+    )
+    mla = Mock(return_value=expected)
+    backend._forward_mla_decode = mla
+    output = backend.forward_decode(q, None, None, layer, batch, save_kv_cache=False)
+    mla.assert_called_once()
+    observed_q, observed_layer, observed_batch, descale = mla.call_args.args
+    assert observed_q.data_ptr() == q.data_ptr()
+    assert observed_q.dtype == q.dtype
+    assert observed_q.shape == q.shape
+    assert observed_layer is layer and observed_batch is batch
+    assert descale is layer.k_scale
+    assert output.data_ptr() == expected.data_ptr()
+    torch.testing.assert_close(output, expected.flatten(1))
 
 
 def test_unsupported_device_arena_and_layout(case, monkeypatch):
