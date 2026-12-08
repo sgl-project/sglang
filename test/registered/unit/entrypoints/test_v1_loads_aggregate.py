@@ -28,6 +28,7 @@ from sglang.srt.managers.load_snapshot import (
     pushed_counts_path,
     slot_offset,
 )
+from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -279,6 +280,7 @@ class TestGetLoads(CustomTestCase):
             router.pushed_to_ranks = PushedToRanks.shared(
                 counts_path, num_dp_ranks=2, create=True
             )
+            router.pending_aborts = PendingAbortTable()
             scheduler = context.socket(zmq.PULL)
             scheduler.connect("inproc://scheduler")
             relay = asyncio.create_task(router.router_worker_obj())

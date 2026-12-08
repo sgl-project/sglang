@@ -71,9 +71,9 @@ class TestChunkedRun(CustomTestCase):
         self.assertEqual(len(calls), 3)
         self.assertTrue(all(d == "cpu" for _, d in calls))
         self.assertEqual(g.shape, (3, 3))
-        self.assertEqual(f.shape[0], 12)
+        self.assertEqual([feature.shape[0] for feature in f], [4, 4, 4])
 
-    def test_multi_chunk_on_gpu_joined_on_cpu(self):
+    def test_multi_chunk_on_gpu_returns_a_cpu_feature_per_image(self):
         proc, calls = self._make()
         per = qwen_vl._estimate_preprocess_bytes(
             Image.new("RGB", (64, 64)),
@@ -87,7 +87,8 @@ class TestChunkedRun(CustomTestCase):
             )
         self.assertEqual([n for n, _ in calls], [2, 2, 1])
         self.assertEqual(g.shape, (5, 3))
-        self.assertEqual(f.device.type, "cpu")
+        self.assertEqual([feature.device.type for feature in f], ["cpu"] * 5)
+        self.assertEqual([feature[0, 0].item() for feature in f], [0, 1, 0, 1, 0])
 
     def test_oom_falls_back_to_cpu(self):
         proc, calls = self._make(fail_on_gpu=True)

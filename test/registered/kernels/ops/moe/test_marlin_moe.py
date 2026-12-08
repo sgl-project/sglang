@@ -162,7 +162,7 @@ class TestFusedMarlinMoe(CustomTestCase):
         from types import SimpleNamespace
 
         from sglang.srt.layers.quantization.marlin_utils_fp8 import (
-            prepare_moe_fp8_layer_for_lora_marlin,
+            prepare_moe_fp8_layer_for_marlin,
         )
         from sglang.srt.lora.moe.base_gemm_provider.marlin import (
             MarlinFp8PairProvider,
@@ -179,6 +179,8 @@ class TestFusedMarlinMoe(CustomTestCase):
         layer = SimpleNamespace(
             w13_weight=w13,
             w2_weight=w2,
+            w13_weight_scale=torch.full((experts, 2 * dim, 1), 0.125),
+            w2_weight_scale=torch.full((experts, dim, 1), 0.0625),
             hidden_size=dim,
             intermediate_size_per_partition=dim,
             num_local_experts=experts,
@@ -186,10 +188,8 @@ class TestFusedMarlinMoe(CustomTestCase):
                 is_gated=True, activation="silu", apply_router_weight_on_input=False
             ),
         )
-        prepare_moe_fp8_layer_for_lora_marlin(
-            layer,
-            w13_scales=torch.full((experts, 1, 2 * dim), 0.125, dtype=torch.float32),
-            w2_scales=torch.full((experts, 1, dim), 0.0625, dtype=torch.float32),
+        prepare_moe_fp8_layer_for_marlin(
+            layer, [1, 128], torch.bfloat16, scales="weight_scale"
         )
         provider = MarlinFp8PairProvider(MoeLoraFp8MarlinQuantInfo.from_layer(layer))
         x = torch.randn(3, dim, generator=rng, dtype=torch.bfloat16)
