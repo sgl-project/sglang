@@ -610,5 +610,7 @@ POSITIONAL_FIELD_ORDER = (
     "pd_role_switch_config",
     "pd_role_switch_local",
     "pd_role_switch_controller_config",
+    "disaggregation_decode_radix_cache_prompt_only",
+    "checkpoint_prepare_on_startup",
 )
 # fmt: on
