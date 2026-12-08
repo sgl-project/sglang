@@ -68,7 +68,6 @@ GLM-5.1 also runs on **Atlas 800I A3** with the msModelSlim W4A8 checkpoint. One
   sgl-router \
       --model-id Eco-Tech/GLM-5.1-w4a8 \
       --no-tokenizer \
-      --policy round_robin \
       --worker-urls http://<prefill-node0-ip>:30000 http://<decode-node0-ip>:30100 \
       --host 0.0.0.0 \
       --port 30000
