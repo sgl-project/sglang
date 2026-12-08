@@ -111,7 +111,10 @@ from sglang.srt.managers.tokenizer_manager import (
     TokenizerManager,
     get_tokenizer_worker_class,
 )
-from sglang.srt.mem_cache.hicache_storage import merge_scheduler_info_layouts
+from sglang.srt.mem_cache.hicache_storage import (
+    merge_scheduler_info_layouts,
+    scheduler_info_with_live_layout,
+)
 from sglang.srt.observability import metrics_collector
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_TOKENIZER,
@@ -1612,7 +1615,9 @@ class Engine(EngineScoreMixin, EngineBase):
                         self.tokenizer_manager.server_args.resolved_dict()
                     ),
                     "launch_command": self.tokenizer_manager.server_args.launch_command,
-                    **self._scheduler_init_result.scheduler_infos[0],
+                    **scheduler_info_with_live_layout(
+                        self._scheduler_init_result.scheduler_infos[0], internal_states
+                    ),
                     "startup_time": self.tokenizer_manager.startup_time,
                     "internal_states": internal_states,
                     "version": __version__,

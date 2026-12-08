@@ -652,8 +652,7 @@ class SpFlags(_FlagGroupBase):
 class StorageFlags(_FlagGroupBase):
     """Storage-key state, written by the scheduler's weight updater."""
 
-    # Update count and weight version of the served weights; None until the
-    # first update, so storage keys stay as they were.
+    # None keeps the original page keys until the first weight update.
     weight_epoch: Optional[str] = None
 
 

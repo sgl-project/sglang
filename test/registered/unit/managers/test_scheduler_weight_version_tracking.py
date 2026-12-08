@@ -262,6 +262,7 @@ def _request(**fields):
     return SimpleNamespace(
         **{
             "weight_version": "v2",
+            "rid": "update-request",
             "flush_cache": True,
             "torch_empty_cache": False,
             "model_path": "m",
@@ -359,6 +360,20 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertNotIn(None, epochs)
         self.assertEqual(len(set(epochs)), 2)
 
+    def test_unversioned_updates_separate_restarted_workers(self):
+        """Two workers can both perform update number one against the same L3."""
+        epochs = []
+        for rid in ("first-update", "other-update", "first-update"):
+            manager = self._manager(_runner(), session=False)
+            self.assertTrue(
+                manager.update_weights_from_disk(
+                    _request(rid=rid, weight_version=None)
+                ).success
+            )
+            epochs.append(get_flags().storage.weight_epoch)
+        self.assertNotEqual(epochs[0], epochs[1])
+        self.assertEqual(epochs[0], epochs[2])
+
     def test_failed_update_keeps_the_storage_epoch(self):
         """A failed weight update must keep the current storage keys readable."""
         manager = self._manager(_runner((False, "boom")), session=False)
@@ -375,7 +390,9 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
     def test_session_without_loads_moves_the_storage_epoch(self):
         """Storage written before a P2P weight write must not be read back after it."""
         manager = self._manager(_runner())
-        self.assertTrue(manager.end_weight_update(EndWeightUpdateReqInput()).success)
+        self.assertTrue(
+            manager.end_weight_update(EndWeightUpdateReqInput(rid="end")).success
+        )
         self.assertIsNotNone(get_flags().storage.weight_epoch)
 
     def test_failed_update_does_not_record_the_version(self):
@@ -447,7 +464,7 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         target, draft = _runner(), _runner()
         manager = self._manager(target, draft)
 
-        output = manager.end_weight_update(EndWeightUpdateReqInput())
+        output = manager.end_weight_update(EndWeightUpdateReqInput(rid="end"))
 
         self.assertTrue(output.success)
         for runner in (target, draft):
@@ -489,7 +506,7 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         manager = self._manager(target, draft, session=False)
 
         manager.begin_weight_update(BeginWeightUpdateReqInput(selector="draft"))
-        manager.end_weight_update(EndWeightUpdateReqInput())
+        manager.end_weight_update(EndWeightUpdateReqInput(rid="end"))
 
         target.weight_updater.begin_weight_update.assert_not_called()
         target.weight_updater.end_weight_update.assert_not_called()
@@ -568,9 +585,13 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
                 manager = self._manager_serving(
                     {"ici": lambda *, context, payload: received}, target=target
                 )
-                manager.plugin_weight_update(PluginWeightUpdateReqInput(handler="ici"))
+                manager.plugin_weight_update(
+                    PluginWeightUpdateReqInput(handler="ici", weight_version="v2")
+                )
+                published_epoch = get_flags().storage.weight_epoch
                 manager.end_weight_update(EndWeightUpdateReqInput())
 
+                self.assertEqual(get_flags().storage.weight_epoch, published_epoch)
                 target.weight_updater.end_weight_update.assert_called_once_with(
                     run_post_load=run_post_load
                 )
@@ -650,8 +671,10 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
             return []
 
         manager = self._manager_serving({"ici": receive})
-        for _ in range(2):
-            manager.plugin_weight_update(PluginWeightUpdateReqInput(handler="ici"))
+        for rid in ("first", "second"):
+            manager.plugin_weight_update(
+                PluginWeightUpdateReqInput(handler="ici", rid=rid)
+            )
 
         self.assertEqual(manager._plugin_state["calls"], 2)
 
@@ -828,7 +851,10 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
                 False,
                 lambda m: m.begin_weight_update(BeginWeightUpdateReqInput()),
             ),
-            "end": (True, lambda m: m.end_weight_update(EndWeightUpdateReqInput())),
+            "end": (
+                True,
+                lambda m: m.end_weight_update(EndWeightUpdateReqInput(rid="end")),
+            ),
             "disk": (False, lambda m: m.update_weights_from_disk(_request())),
             "ipc": (False, lambda m: m.update_weights_from_ipc(_request())),
             "tensor": (True, lambda m: m.update_weights_from_tensor(_request())),
@@ -839,7 +865,7 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
             "plugin": (
                 True,
                 lambda m: m.plugin_weight_update(
-                    PluginWeightUpdateReqInput(handler="ici")
+                    PluginWeightUpdateReqInput(handler="ici", rid="plugin")
                 ),
             ),
         }

@@ -128,6 +128,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     NodeId,
     uses_joint_lru,
 )
+from sglang.srt.mem_cache.utils import storage_uses_event_hashes
 from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.observability.metrics_collector import (
     StorageMetrics,
@@ -2844,7 +2845,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if not self.forwards_kv_hint_actions(kv_hints):
             return None
         metadata: dict[str, Any] = {"kv_hints": kv_hints}
-        if key.extra_key is not None or key.cache_salt is not None:
+        if not storage_uses_event_hashes(key):
             metadata["storage_key_to_event_hash"] = storage_key_to_event_hashes(
                 key,
                 self.page_size,

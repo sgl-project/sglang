@@ -102,6 +102,14 @@ def get_hash_str(
     return get_native_hash(token_ids, prior_digest, page_size)
 
 
+def storage_uses_event_hashes(key: Any) -> bool:
+    return (
+        key.extra_key is None
+        and key.cache_salt is None
+        and get_flags().storage.weight_epoch is None
+    )
+
+
 def storage_namespace_seed(
     extra_key: Optional[str], cache_salt: Optional[str]
 ) -> Optional[str]:
@@ -176,7 +184,7 @@ def compute_node_hash_values(node: Any, page_size: int) -> List[str]:
 def compute_node_event_hash_values(node: Any, page_size: int) -> List[str]:
     """Hash tokens with the legacy salt seed; omit extra_key."""
     namespace = (node.key.extra_key, node.key.cache_salt)
-    if namespace == (None, None):
+    if storage_uses_event_hashes(node.key):
         return compute_node_hash_values(node, page_size)
 
     if node.event_hash_value is not None:

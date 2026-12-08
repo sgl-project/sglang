@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.utils import (
     compute_node_hash_values,
     get_event_hash_str,
     hash_str_to_int64,
+    storage_uses_event_hashes,
 )
 
 if TYPE_CHECKING:
@@ -380,7 +381,7 @@ class KVCacheEventRecorder:
         """Hash values to publish for ``node``, computing them if not yet set."""
         if node.hash_value is None:
             node.hash_value = compute_node_hash_values(node, self.page_size)
-        if node.key.extra_key is None and node.key.cache_salt is None:
+        if storage_uses_event_hashes(node.key):
             return node.hash_value
         return compute_node_event_hash_values(node, self.page_size)
 
@@ -394,7 +395,7 @@ class KVCacheEventRecorder:
         parent = node.parent
         if parent is None or parent.parent is None:
             return None
-        if node.key.extra_key is not None or node.key.cache_salt is not None:
+        if not storage_uses_event_hashes(node.key):
             parent_hash_values = parent.event_hash_value
             assert parent_hash_values is not None
         else:
@@ -553,17 +554,13 @@ class KVCacheEventRecorder:
     ) -> dict:
         """Describe the pages a prefetch of ``key`` may read.
 
-        Un-namespaced spans extend ``last_hash`` directly, as the controller
-        keys its reads, with ``storage_keys`` (the hit query's keys for
-        ``key``) as their page keys. Namespaced spans derive their own keys:
-        they replay and verify the prefix, ignore ``storage_keys``, and are
-        empty when the prefix does not reproduce ``last_hash``. Either way
-        only the span's own pages are built. The backend still proves actual
-        residency before it publishes a page.
+        When storage and event hashes coincide, extend the parent's digest
+        using the hit query's storage keys. Otherwise verify the prefix against
+        the storage chain and replay its tokens to recover the parent event ID.
+        The backend verifies residency before publishing any page.
         """
-        if key.extra_key is None and key.cache_salt is None:
-            # Un-namespaced event IDs are the storage chain itself, so a page's
-            # identity follows from last_hash and its own tokens alone.
+        if storage_uses_event_hashes(key):
+            # The event and storage chains share their parent digest.
             prefix = matched_prefix_tokens or ()
             if len(prefix) % self.page_size or (last_hash is None) != (not prefix):
                 return {}

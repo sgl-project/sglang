@@ -202,6 +202,7 @@ from sglang.srt.managers.tokenizer_manager import (
     get_tokenizer_worker_class,
     wait_for_schedulers_to_exit,
 )
+from sglang.srt.mem_cache.hicache_storage import scheduler_info_with_live_layout
 from sglang.srt.observability.func_timer import enable_func_timer
 from sglang.srt.observability.http_request_metrics import (
     add_http_request_metrics_middleware,
@@ -914,7 +915,12 @@ async def server_info(request: Request):
     return msgspec_to_builtins(
         redact_watermark_secrets(
             {
-                **build_server_info(server_args, _global_state.scheduler_info),
+                **build_server_info(
+                    server_args,
+                    scheduler_info_with_live_layout(
+                        _global_state.scheduler_info, internal_states
+                    ),
+                ),
                 "startup_time": _global_state.tokenizer_manager.startup_time,
                 "internal_states": internal_states,
                 "version": __version__,

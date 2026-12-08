@@ -156,6 +156,7 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
             )
         manager._session = _WeightUpdateSession(selector=selector)
         request = SimpleNamespace(
+            rid="tensor-update",
             serialized_named_tensors=[b""],
             load_format=load_format,
             selector=selector,

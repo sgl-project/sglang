@@ -1591,6 +1591,10 @@ impl<K: ChildKeyType> NodeArena<K> {
         self.storage_weight_epoch = epoch;
     }
 
+    pub(crate) fn storage_uses_event_hashes(&self, namespace: &KeyNamespace) -> bool {
+        self.storage_weight_epoch.is_none() && *namespace == KeyNamespace::default()
+    }
+
     /// Drop all nodes, then reinstall the root.
     pub fn reset(&mut self) {
         self.nodes.clear();

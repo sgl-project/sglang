@@ -125,6 +125,7 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
     # recorded at begin so end finalizes the same runners
     selector: str
     loaded_weights: bool = False
+    initial_update_count: int = 0
 
 
 @dataclass(kw_only=True, slots=True)
@@ -177,17 +178,25 @@ class SchedulerWeightUpdaterManager:
             )
         return success, message
 
-    def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
+    def record_weight_version_after_update(
+        self, weight_version: Optional[str], update_id: Optional[str]
+    ) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
-        self.move_storage_keys(weight_version)
+        self.move_storage_keys(weight_version, update_id)
 
-    def move_storage_keys(self, weight_version: Optional[str]) -> None:
+    def move_storage_keys(
+        self, weight_version: Optional[str], update_id: Optional[str]
+    ) -> None:
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
-        # Storage keys follow the weights: an update without a new version
-        # string still moves them, and servers updated alike still share them.
         self._weight_updates += 1
-        get_flags().storage.weight_epoch = f"{self._weight_updates}:{weight_version}"
+        if weight_version is None:
+            # The frontend mints one ID before fanning the update out to ranks.
+            assert update_id
+            epoch = f"update:{update_id}"
+        else:
+            epoch = f"{self._weight_updates}:{weight_version}"
+        get_flags().storage.weight_epoch = epoch
         if isinstance(self.scheduler.tree_cache, UnifiedRadixCache):
             self.scheduler.tree_cache.sync_storage_weight_epoch()
 
@@ -207,9 +216,11 @@ class SchedulerWeightUpdaterManager:
                     break
                 target_updated |= role == "target"
             if success:
-                self.record_weight_version_after_update(recv_req.weight_version)
+                self.record_weight_version_after_update(
+                    recv_req.weight_version, recv_req.rid
+                )
             elif target_updated:
-                self.move_storage_keys(recv_req.weight_version)
+                self.move_storage_keys(recv_req.weight_version, recv_req.rid)
             # the served weights changed even if a draft runner failed afterwards
             if target_updated:
                 success, message = self.flush_cache_after_weight_update(
@@ -277,7 +288,9 @@ class SchedulerWeightUpdaterManager:
                 self._session = msgspec.structs.replace(
                     self._session, loaded_weights=True
                 )
-                self.record_weight_version_after_update(recv_req.weight_version)
+                self.record_weight_version_after_update(
+                    recv_req.weight_version, recv_req.rid
+                )
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
                 )
@@ -331,7 +344,9 @@ class SchedulerWeightUpdaterManager:
                 self._session = msgspec.structs.replace(
                     self._session, loaded_weights=True
                 )
-                self.record_weight_version_after_update(recv_req.weight_version)
+                self.record_weight_version_after_update(
+                    recv_req.weight_version, recv_req.rid
+                )
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
                 )
@@ -354,9 +369,11 @@ class SchedulerWeightUpdaterManager:
                     break
                 target_updated |= role == "target"
             if success:
-                self.record_weight_version_after_update(recv_req.weight_version)
+                self.record_weight_version_after_update(
+                    recv_req.weight_version, recv_req.rid
+                )
             elif target_updated:
-                self.move_storage_keys(recv_req.weight_version)
+                self.move_storage_keys(recv_req.weight_version, recv_req.rid)
             # the served weights changed even if a draft runner failed afterwards
             if target_updated:
                 success, message = self.flush_cache_after_weight_update(
@@ -412,7 +429,9 @@ class SchedulerWeightUpdaterManager:
         self.scheduler.wait_for_launched_forward()
         for _, runner in runners:
             runner.weight_updater.begin_weight_update()
-        self._session = _WeightUpdateSession(selector=recv_req.selector)
+        self._session = _WeightUpdateSession(
+            selector=recv_req.selector, initial_update_count=self._weight_updates
+        )
         control_request_barrier()
         return BeginWeightUpdateReqOutput(success=True, message="Success")
 
@@ -423,6 +442,7 @@ class SchedulerWeightUpdaterManager:
                 success=False,
                 message="no weight-update session is open; call begin_weight_update() first",
             )
+        needs_storage_epoch = self._weight_updates == self._session.initial_update_count
         run_post_load = not self._session.loaded_weights
         self.scheduler.wait_for_launched_forward()
         errors = []
@@ -438,9 +458,9 @@ class SchedulerWeightUpdaterManager:
         group_errors = [
             e for e in control_request_all_gather_object(error) if e is not None
         ]
-        if run_post_load and not group_errors:
+        if needs_storage_epoch and not group_errors:
             # P2P/RDMA writers changed the weights without a load call.
-            self.move_storage_keys(None)
+            self.move_storage_keys(None, recv_req.rid)
         return EndWeightUpdateReqOutput(
             success=not group_errors,
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
@@ -496,7 +516,9 @@ class SchedulerWeightUpdaterManager:
                     self._session = msgspec.structs.replace(
                         self._session, loaded_weights=True
                     )
-                self.record_weight_version_after_update(recv_req.weight_version)
+                self.record_weight_version_after_update(
+                    recv_req.weight_version, recv_req.rid
+                )
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
                 )

@@ -2254,6 +2254,35 @@ def test_weight_epoch_seeds_storage_chains(backend, namespace):
     assert not set(expected) & set(plain)
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_weight_epoch_preserves_router_block_ids(backend):
+    """A refit changes the physical keys for new KV, but routers hash only tokens."""
+    key = _key([1, 2, 3, 4, 5, 6, 7, 8])
+    with get_flags().storage.override(weight_epoch="update:test"):
+        core = _tree_core(backend, page_size=4, enable_kv_cache_events=True)
+        core.set_storage_weight_epoch("update:test")
+        parent = _pump_insert(core, InsertParams(key=key[:4], value=torch.arange(4)))
+        (first,) = core.take_events()
+        assert first.block_hashes == [-3488128144981237669]
+        leaf = _pump_insert(core, InsertParams(key=key, value=torch.arange(8)))
+        (second,) = core.take_events()
+        assert second.parent_block_hash == first.block_hashes[0]
+        tail_id = hash_str_to_int64(mem_cache.get_hash_str(key.token_ids, None, 4)[1])
+        assert second.block_hashes == [tail_id]
+
+        storage_keys = get_storage_hash_str(key, page_size=4)
+        assert core.get_last_hash_value(parent.last_device_node) == storage_keys[0]
+        backup = core.storage_event_metadata(leaf.last_device_node)
+        prefetch = core.kv_events.prefetch_storage_metadata(
+            key[4:], [1, 2, 3, 4], storage_keys[0], storage_keys=storage_keys[1:]
+        )
+        assert prefetch == backup
+        assert backup[storage_keys[1]].block_hashes == [tail_id]
+        core.evict_device_leaf(leaf.last_device_node, is_write_back=False)
+        (removed,) = core.take_events()
+        assert removed == BlockRemoved(block_hashes=[tail_id], medium=StorageMedium.GPU)
+
+
 def _canary_rows(core, *, unlocked_only=False, swa_resident_only=False):
     walk = core.walk_for_kv_canary(
         unlocked_only=unlocked_only, swa_resident_only=swa_resident_only
