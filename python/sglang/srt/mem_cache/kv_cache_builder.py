@@ -413,6 +413,35 @@ def validate_decode_radix_cache(
         )
 
 
+def _peek_lpm_tree_core_backend() -> Optional[str]:
+    """The Python tree core where peek-lpm's / peek's mirror can walk, else None.
+
+    The mirror needs the Python core's change hooks; an explicit backend wins.
+    A cache linker that probes the store per match (layer_wise load mode, not
+    under PD decode) makes every pass lpm's, so that deployment keeps the
+    default core: it would pay for the Python core and never walk.
+    """
+    if (
+        get_schedule().schedule_policy not in ("peek-lpm", "peek")
+        or envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.is_set()
+    ):
+        return None
+    memory = get_memory()
+    if (
+        memory.enable_unified_cache_external_linker
+        and (memory.unified_cache_external_linker_config or {}).get(
+            "load_mode", "layer_wise"
+        )
+        != "prefetch"
+        and get_disagg().disaggregation_mode != "decode"
+    ):
+        return None
+    if get_disagg().disaggregation_mode == "decode":
+        # A decode server never ranks a prefill queue.
+        return None
+    return "python"
+
+
 def _enable_media_prefix_tree(model_config, model_impl, disable_radix_cache) -> bool:
     # The native media-aware token representation is larger even for text.
     # Only select it for deployments that can actually publish causal media keys.
@@ -538,6 +567,7 @@ def build_kv_cache(
         dynamo_kv_event_format=dynamo_kv_event_format,
         kv_event_lora_names=kv_event_lora_names,
         enable_session_radix_cache=get_memory().enable_session_radix_cache,
+        tree_core_backend=_peek_lpm_tree_core_backend(),
         enable_mamba_extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
         enable_mamba_extra_buffer_lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
         decoder_swa_bounded_replay=get_exec().features.enable_decoder_swa_bounded_replay,
