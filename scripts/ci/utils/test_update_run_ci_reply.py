@@ -57,10 +57,18 @@ class FakeGitHub:
         return self.jobs if key == "jobs" else self.comments
 
 
-def run_main(fake, run):
+def run_main(fake, run=None, dispatch_pr=None):
+    if dispatch_pr is None:
+        event_name, event = "workflow_run", {"workflow_run": run}
+    else:
+        event_name, event = "workflow_dispatch", {"inputs": {"pr": str(dispatch_pr)}}
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump({"workflow_run": run}, f)
-    env = {"GITHUB_TOKEN": "t", "GITHUB_EVENT_PATH": f.name}
+        json.dump(event, f)
+    env = {
+        "GITHUB_TOKEN": "t",
+        "GITHUB_EVENT_PATH": f.name,
+        "GITHUB_EVENT_NAME": event_name,
+    }
     with (
         patch.dict(os.environ, env),
         patch.object(sys, "argv", ["update_run_ci_reply.py", "--repo", "o/r"]),
@@ -171,6 +179,17 @@ class TestUpdateRunCiReply(unittest.TestCase):
         fake = FakeGitHub([REPLY], {(11, 2): ("completed", "success"), (22, 2): 502})
         run_main(fake, mlu_run())
         self.assertEqual(reply.waiting_attempts(fake.comments[0]["body"]), {(22, 2)})
+
+    def test_a_dispatch_finishes_the_completed_lines_on_its_pr(self):
+        # The handler dispatches this after posting, for runs that completed
+        # before the reply existed.
+        fake = FakeGitHub(
+            [REPLY],
+            {(11, 2): ("completed", "success"), (22, 2): ("in_progress", None)},
+        )
+        self.assertEqual(run_main(fake, dispatch_pr=5), 0)
+        self.assertEqual(reply.waiting_attempts(fake.comments[0]["body"]), {(22, 2)})
+        self.assertIn("<!--run-ci-reply:11:2:done-->", fake.comments[0]["body"])
 
     def test_main_ignores_a_reply_someone_else_wrote(self):
         fake = FakeGitHub([REPLY], {}, author="someone")

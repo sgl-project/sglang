@@ -23,6 +23,19 @@ on:
       - "PR Test (Arm64)"
       - "PR Test (MLX)"
     types: [completed]
+  # The slash-command handler dispatches this after posting a reply, for runs
+  # that completed before the reply existed.
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number whose replies to fill in
+        required: true
+      head_repo:
+        description: The PR's head repository (owner/name), for the concurrency group
+        required: true
+      head_branch:
+        description: The PR's head branch, for the concurrency group
+        required: true
 
 permissions:
   actions: read
@@ -33,12 +46,12 @@ permissions:
 jobs:
   write-back:
     # The handler's re-runs are attempt 2 or later; a first attempt has no reply waiting.
-    if: github.event.workflow_run.run_attempt > 1
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.run_attempt > 1
     # One writer at a time per PR branch, so two writers never overwrite each
     # other's edit of a reply. GitHub drops all but the newest pending writer;
     # that one finishes every completed line, the dropped writers' included.
     concurrency:
-      group: run-ci-reply-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+      group: run-ci-reply-${{ github.event.workflow_run.head_repository.full_name || inputs.head_repo }}-${{ github.event.workflow_run.head_branch || inputs.head_branch }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:

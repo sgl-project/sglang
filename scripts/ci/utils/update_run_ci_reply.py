@@ -13,11 +13,12 @@ attempt has completed, reading each attempt's own result, and marks the line
 `:done`. So two commands waiting on one attempt both get the result, and a
 late event for an older attempt never fills a newer attempt's line.
 
-The handler also runs finish_replies on its own reply right after posting it,
-since a run can complete after the handler read its status but before the
-reply exists, when that run's writer has already looked for it.
+The handler also dispatches run-ci-reply.yml for the PR right after posting a
+reply, since a run can complete after the handler read its status but before
+the reply exists, when that run's writer has already looked for it.
 
-run-ci-reply.yml lets one writer run at a time per PR branch. GitHub keeps
+run-ci-reply.yml lets one writer run at a time per PR branch, dispatched
+writers included. GitHub keeps
 only the newest pending writer, and dropping the others loses nothing, since
 the newest one finishes every line the dropped ones would have.
 """
@@ -177,30 +178,41 @@ def main():
     args = ap.parse_args()
     token = os.environ["GITHUB_TOKEN"]
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
-        run = json.load(f)["workflow_run"]
-    trigger = (run["id"], run["run_attempt"])
+        event = json.load(f)
 
-    prs = _pr_numbers(run=run, repo=args.repo, token=token)
-    if not prs:
-        print(f"Run {trigger[0]} belongs to no open PR; nothing to update.")
-        return 0
-
-    # Wait for the reply that holds the triggering run's line, then finish
-    # every line whose attempt has completed.
-    for delay in FIND_DELAYS_SEC:
-        time.sleep(delay)
+    if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+        prs = [int(event["inputs"]["pr"])]
         replies = _waiting_replies(repo=args.repo, prs=prs, token=token)
-        if any(trigger in waiting_attempts(c["body"]) for c in replies):
-            break
+    else:
+        prs, replies = _replies_for_run(
+            run=event["workflow_run"], repo=args.repo, token=token
+        )
     if not replies:
         print(f"No reply on {prs} has a line waiting; nothing to update.")
         return 0
-
-    finish_replies(repo=args.repo, replies=replies, token=token)
+    _finish_replies(repo=args.repo, replies=replies, token=token)
     return 0
 
 
-def finish_replies(repo, replies, token):
+def _replies_for_run(run, repo, token):
+    """
+    The PRs of a completed run and their waiting replies, after waiting for
+    the reply that holds the run's own line.
+    """
+    trigger = (run["id"], run["run_attempt"])
+    prs = _pr_numbers(run=run, repo=repo, token=token)
+    replies = []
+    if not prs:
+        return prs, replies
+    for delay in FIND_DELAYS_SEC:
+        time.sleep(delay)
+        replies = _waiting_replies(repo=repo, prs=prs, token=token)
+        if any(trigger in waiting_attempts(c["body"]) for c in replies):
+            break
+    return prs, replies
+
+
+def _finish_replies(repo, replies, token):
     """
     Finish each waiting line in replies whose attempt has completed. replies
     are issue comments as the REST API returns them: url, html_url and body.

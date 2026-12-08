@@ -668,6 +668,9 @@ def _rerun_workflow_run(run):
     return True, f"🚀 Re-running [`{run.name}`]({run.html_url})."
 
 
+RUN_CI_REPLY_WORKFLOW = "run-ci-reply.yml"
+
+
 def _awaiting_result(line, run, attempt):
     """
     line ending in an hourglass and the marker run-ci-reply.yml writes the
@@ -821,26 +824,31 @@ def handle_run_hardware_ci(gh_repo, pr, comment, user_perms, selected_tiers):
     )
     _refresh_pr_states(gh_repo, pr)
     reply = pr.create_issue_comment(message)
-    _finish_reply(gh_repo, reply)
+    _dispatch_reply_writer(gh_repo, pr, reply)
     comment.create_reaction("+1" if acted else "confused")
     return acted
 
 
-def _finish_reply(gh_repo, reply):
+def _dispatch_reply_writer(gh_repo, pr, reply):
     """
-    Fill in the lines of runs that completed before the reply was posted: their
-    run-ci-reply.yml writers may have looked for the reply before it existed.
+    Dispatch run-ci-reply.yml for runs that completed before the reply was
+    posted: their writers may have looked for the reply before it existed.
     """
-    if not _run_ci_reply.waiting_attempts(reply.body):
+    if not _run_ci_reply.waiting_attempts(reply.body) or pr.head.repo is None:
         return
     try:
-        _run_ci_reply.finish_replies(
-            repo=gh_repo.full_name,
-            replies=[reply.raw_data],
-            token=get_env_var("GITHUB_TOKEN"),
+        # Dispatched with the PR's head so it queues behind the completion
+        # writers in the workflow's concurrency group.
+        gh_repo.get_workflow(RUN_CI_REPLY_WORKFLOW).create_dispatch(
+            ref=gh_repo.default_branch,
+            inputs={
+                "pr": str(pr.number),
+                "head_repo": pr.head.repo.full_name,
+                "head_branch": pr.head.ref,
+            },
         )
     except Exception as e:
-        print(f"WARNING: could not fill in finished runs in the reply: {e}")
+        print(f"WARNING: could not dispatch {RUN_CI_REPLY_WORKFLOW}: {e}")
 
 
 MULTIMODAL_TEST_DIR = "python/sglang/multimodal_gen/test"
