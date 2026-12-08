@@ -2149,7 +2149,7 @@ def _dllm_page_size(view: Any) -> dict:
         # The page size must not exceed the DLLM block size.
         logger.warning(
             "WARNING: "
-            f"The page size {view.page_size} should not be larger than dllm block size {config.block_size}."
+            f"The page size {view.page_size} should not be larger than dllm block size {config.block_size}. "
             f"Page size now falls back to {config.block_size}"
         )
         return {"page_size": config.block_size}

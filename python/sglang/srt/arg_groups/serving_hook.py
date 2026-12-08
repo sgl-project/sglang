@@ -513,7 +513,7 @@ def handle_other_validations(server_args: Any):
             for modality in cfg.limit_mm_data_per_request.keys():
                 if modality not in allowed_modalities:
                     raise ValueError(
-                        f"Invalid modality '{modality}' in --limit-mm-data-per-request."
+                        f"Invalid modality '{modality}' in --limit-mm-data-per-request. "
                         f"Allowed modalities are: {list(allowed_modalities)}"
                     )
 
