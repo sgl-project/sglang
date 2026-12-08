@@ -150,6 +150,62 @@ class TestMultiItemScoringOptimization(CustomTestCase):
             self.assertEqual(len(score_list), len(label_token_ids))
             self.assertAlmostEqual(sum(score_list), 1.0, places=5)
 
+    def test_mis_mixed_token_embeddings_match_per_item_scores(self):
+        placeholder = 50
+        hidden_size = self.engine.tokenizer_manager.model_config.hidden_size
+        generator = torch.Generator().manual_seed(0)
+        query_embed, first_embed, last_embed = 0.02 * torch.randn(
+            (3, hidden_size), generator=generator
+        )
+        # Identical token IDs in the outer items isolate the effect of their
+        # embeddings. The longer middle item has no item override.
+        items = [
+            [placeholder, 2000, 2001],
+            [2002, 2003, 2004, 2005, 2006],
+            [placeholder, 2000, 2001],
+        ]
+        item_overrides = [[first_embed], None, [last_embed]]
+        request = dict(
+            query=[1000, placeholder, 1001],
+            label_token_ids=[9454, 2753],
+            return_token_logprobs=True,
+        )
+        mixed_request = dict(
+            **request,
+            embed_override_token_id=placeholder,
+            query_embed_overrides=[query_embed],
+        )
+
+        packed = self.engine.score(
+            items=items, item_embed_overrides=item_overrides, **mixed_request
+        )
+        individual_logprobs = []
+        for item, overrides in zip(items, item_overrides, strict=True):
+            individual = self.engine.score(
+                items=[item], item_embed_overrides=[overrides], **mixed_request
+            )
+            individual_logprobs.append(individual.token_logprobs[0])
+
+        packed_logprobs = torch.tensor(packed.token_logprobs)
+        self.assertTrue(torch.isfinite(packed_logprobs).all())
+        torch.testing.assert_close(
+            packed_logprobs, torch.tensor(individual_logprobs), atol=0.1, rtol=0
+        )
+        self.assertFalse(
+            torch.allclose(packed_logprobs[0], packed_logprobs[2], atol=0.01, rtol=0),
+            "Distinct item embeddings should change scores for identical tokens",
+        )
+        plain = self.engine.score(items=[items[1]], **request)
+        self.assertFalse(
+            torch.allclose(
+                packed_logprobs[1],
+                torch.tensor(plain.token_logprobs[0]),
+                atol=0.01,
+                rtol=0,
+            ),
+            "The middle item should still use the shared query embedding",
+        )
+
 
 class TestMultiItemScoringClassification(CustomTestCase):
     """MIS on a classification model: basics, MIS-vs-single-item parity, score
