@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
@@ -17,12 +18,21 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_fp4
 from sglang.kernels.ops.quantization.fp4_indexer_quant import (
     quantize_fp4_indexer_tensor,
 )
-from sglang.srt.layers.attention.dsv4.v41_indexer import dense_blocks, scoring
+from sglang.kernels.ops.quantization.fp4_to_fp8 import widen_fp4_to_fp8
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+from sglang.srt.layers.attention.dsv4.v41_indexer import (
+    TopKSelector,
+    dense_blocks,
+    scoring,
+    sparse_table,
+)
+from sglang.srt.layers.attention.dsv4.v41_indexer.types import PrefillInputs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 
 def make_inputs(request_lengths, ratio=1, zero_queries=False, seed=17):
@@ -62,10 +72,8 @@ def make_inputs(request_lengths, ratio=1, zero_queries=False, seed=17):
     )
 
 
-def run_dense(inputs, *, publish_candidates, candidates):
-    """The plain top-k, or the CP source's own top-k plus its candidate blocks
-    (`publish_candidates`), or a CP consumer's top-k among `candidates`."""
-    data = scoring.DeepGEMMPrefillData(
+def prefill_data(inputs):
+    return scoring.DeepGEMMPrefillData(
         k_slots=torch.arange(inputs["kv"][0].shape[0], device="cuda"),
         request_starts=inputs["starts"],
         lens_per_request=[n for _, n in inputs["request_lengths"]],
@@ -75,6 +83,14 @@ def run_dense(inputs, *, publish_candidates, candidates):
         q_sf=inputs["q"][1],
         weights=inputs["weights"],
     )
+
+
+def run_dense(inputs, *, publish_candidates, candidates, selector=None):
+    """The plain top-k, or the CP source's own top-k plus its candidate blocks
+    (`publish_candidates`), or a CP consumer's top-k among `candidates`."""
+    if selector is None:
+        selector = TopKSelector(DSATopKBackend.SGL_KERNEL)
+    data = prefill_data(inputs)
     if publish_candidates:
         selected, blocks = dense_blocks._publish_prefill_blocks(
             data=data,
@@ -82,6 +98,7 @@ def run_dense(inputs, *, publish_candidates, candidates):
             topk=inputs["topk"],
             topk_blocks=inputs["candidate_topk_blocks"],
             block_size=inputs["candidate_block_size"],
+            selector=selector,
         )
         return selected, dense_blocks.BlockIds(
             blocks=blocks, rows_per_request=data.rows_per_request
@@ -93,6 +110,7 @@ def run_dense(inputs, *, publish_candidates, candidates):
             topk=inputs["topk"],
             blocks=candidates.blocks,
             block_size=inputs["candidate_block_size"],
+            topk_op=selector.dense,
         )
         return selected, None
     # The plain top-k writes request-local positions into a -1 filled buffer;
@@ -103,7 +121,7 @@ def run_dense(inputs, *, publish_candidates, candidates):
         dtype=torch.int32,
         device="cuda",
     )
-    scoring.dense_prefill_topk(data, inputs["kv"], out=local)
+    scoring.dense_prefill_topk(data, inputs["kv"], out=local, selector=selector)
     starts = data.request_starts[:, None]
     return torch.where(local >= 0, local + starts, local), None
 
@@ -120,8 +138,12 @@ def request_blocks(inputs, candidates):
     return out
 
 
+def is_hopper():
+    return torch.cuda.get_device_capability()[0] == 9
+
+
 def dense_scores(inputs):
-    from deep_gemm import fp8_fp4_mqa_logits
+    from deep_gemm import fp8_fp4_mqa_logits, fp8_mqa_logits
 
     from sglang.kernels.ops.attention.dsv4.index_logits import (
         index_logits_dtype,
@@ -129,26 +151,90 @@ def dense_scores(inputs):
     )
 
     width = (max(n for _, n in inputs["request_lengths"]) + 3) // 4 * 4
-    # Score in the dtypes the indexer uses on this GPU, so the reference matches.
-    scores = fp8_fp4_mqa_logits(
-        inputs["q"],
-        inputs["kv"],
-        inputs["weights"].to(index_weights_dtype()),
-        inputs["starts"],
-        inputs["starts"] + inputs["lengths"],
-        False,
-        width,
-        logits_dtype=index_logits_dtype(),
-    ).float()
+    ends = inputs["starts"] + inputs["lengths"]
+    if is_hopper():
+        q, q_scale = widen_fp4_to_fp8(*inputs["q"])
+        kv = widen_fp4_to_fp8(*inputs["kv"])
+        scores = fp8_mqa_logits(
+            q, kv, inputs["weights"] * q_scale, inputs["starts"], ends, False, width
+        )
+    else:
+        # Score in the dtypes the indexer uses on this GPU, so the reference matches.
+        scores = fp8_fp4_mqa_logits(
+            inputs["q"],
+            inputs["kv"],
+            inputs["weights"].to(index_weights_dtype()),
+            inputs["starts"],
+            ends,
+            False,
+            width,
+            logits_dtype=index_logits_dtype(),
+        ).float()
     return scores.masked_fill_(
         torch.arange(width, device="cuda")[None, :] >= inputs["lengths"][:, None],
         -torch.inf,
     )
 
 
+def dequant_fp4(payload, scales):
+    from sglang.srt.layers.quantization.fp8 import DSV4_DEQUANT_FP4_TABLE
+
+    u = payload.view(torch.uint8)
+    codes = torch.stack([u & 15, u >> 4], dim=-1).flatten(-2).long()
+    exponents = scales.unsqueeze(-1).view(torch.uint8).double() - 127
+    table = DSV4_DEQUANT_FP4_TABLE.to(payload.device).double()
+    return table[codes] * torch.exp2(exponents).repeat_interleave(32, dim=-1)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestFp4ToFp8(CustomTestCase):
+    def test_exact_within_14_binades_of_the_largest_block(self):
+        # e4m3 holds every fp4 value scaled into [2**-9, 384]: a vector whose
+        # blocks span 15 binades loses its smallest nonzero codes.
+        gen = torch.Generator(device="cuda").manual_seed(0)
+        payload = torch.randint(
+            -128, 128, (512, 64), dtype=torch.int8, device="cuda", generator=gen
+        )
+        for spread in (0, 1, 7, 14, 15, 19, 40):
+            with self.subTest(spread=spread):
+                top = torch.randint(100, 140, (512, 1), device="cuda", generator=gen)
+                offsets = torch.randint(
+                    0, spread + 1, (512, 4), device="cuda", generator=gen
+                )
+                offsets[:, 0], offsets[:, 1] = 0, spread
+                scales = (top - offsets).to(torch.uint8).view(torch.int32)[:, 0]
+                fp8, scale = widen_fp4_to_fp8(payload, scales)
+                widened = fp8.double() * scale.double()[:, None]
+                expected = dequant_fp4(payload, scales)
+                self.assertEqual(torch.equal(widened, expected), spread <= 14)
+                torch.testing.assert_close(
+                    widened, expected, rtol=0, atol=expected.abs().max().item() * 2**-17
+                )
+
+    def test_exact_at_the_smallest_and_largest_block_exponents(self):
+        # Exponent bytes down to 1, the smallest the format holds (the quantizers
+        # floor block amax well above that), so the fp32 scale 2**(top - 133) is
+        # subnormal below top = 7.
+        gen = torch.Generator(device="cuda").manual_seed(1)
+        payload = torch.randint(
+            -128, 128, (64, 64), dtype=torch.int8, device="cuda", generator=gen
+        )
+        for top in (1, 2, 5, 6, 7, 8, 30, 254):
+            with self.subTest(top=top):
+                scales = torch.full((64, 4), top, dtype=torch.uint8, device="cuda")
+                scales = scales.view(torch.int32)[:, 0]
+                fp8, scale = widen_fp4_to_fp8(payload, scales)
+                self.assertTrue(
+                    torch.equal(
+                        fp8.double() * scale.double()[:, None],
+                        dequant_fp4(payload, scales),
+                    )
+                )
+
+
 @unittest.skipUnless(
-    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
-    "requires SM100",
+    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (9, 10),
+    "requires SM90 or SM100",
 )
 class TestDensePrefillIndexer(CustomTestCase):
     def assert_topk(self, inputs, selected, scores):
@@ -179,114 +265,161 @@ class TestDensePrefillIndexer(CustomTestCase):
             ).all()
         )
 
+    def assert_first_positions(self, inputs, selected):
+        """With every score tied, a small tie-break keeps each row's first positions."""
+        rows = zip(
+            selected.tolist(), inputs["lengths"].tolist(), inputs["starts"].tolist()
+        )
+        for r, (picked, length, start) in enumerate(rows):
+            want = {start + p for p in range(min(inputs["topk"], length))}
+            self.assertEqual(set(picked) - {-1}, want, f"row {r}")
+
+    def assert_first_blocks(self, inputs, candidates):
+        """With every score tied, a small tie-break keeps the newest block and the
+        lowest-numbered others."""
+        block, topk_blocks = (
+            inputs["candidate_block_size"],
+            inputs["candidate_topk_blocks"],
+        )
+        rows = zip(candidates.blocks.tolist(), inputs["lengths"].tolist())
+        for r, (picked, length) in enumerate(rows):
+            nblocks = -(-length // block)
+            kept = min(topk_blocks, nblocks)
+            want = set(range(kept - 1)) | {nblocks - 1} if kept else set()
+            self.assertEqual(set(picked) - {-1}, want, f"row {r}")
+
+    def check_source_consumer_and_replay(
+        self, *, ratio, zero_queries, selector, ties_keep_first=False
+    ):
+        inputs = make_inputs(
+            [(0, 0), (1, 1), (33, 511), (257, 4097)],
+            ratio=ratio,
+            zero_queries=zero_queries,
+        )
+        inputs["candidate_topk_blocks"] = 128
+        scores = dense_scores(inputs)
+        consumer_inputs = make_inputs(
+            inputs["request_lengths"],
+            ratio=ratio,
+            zero_queries=zero_queries,
+            seed=29,
+        )
+        consumer_inputs["kv"] = inputs["kv"]
+        consumer_inputs["candidate_topk_blocks"] = 128
+        consumer_scores = dense_scores(consumer_inputs)
+        with patch.object(scoring, "_DEEP_GEMM_SCORE_BUDGET_BYTES", 128 << 10):
+            selected, candidates = run_dense(
+                inputs, publish_candidates=True, candidates=None, selector=selector
+            )
+            self.assert_topk(inputs, selected, scores)
+            if ties_keep_first:
+                self.assert_first_positions(inputs, selected)
+                self.assert_first_blocks(inputs, candidates)
+            row = 0
+            for (queries, context), blocks in zip(
+                inputs["request_lengths"],
+                request_blocks(inputs, candidates),
+            ):
+                local = scores[row : row + queries, :context]
+                if queries and context:
+                    padded = torch.nn.functional.pad(
+                        local, (0, -context % 8), value=-torch.inf
+                    )
+                    block_scores = padded.unflatten(-1, (-1, 8)).amax(-1)
+                    last = (inputs["lengths"][row : row + queries] - 1) // 8
+                    block_scores.masked_fill_(
+                        torch.arange(block_scores.shape[1], device="cuda")[None, :]
+                        == last[:, None],
+                        torch.inf,
+                    )
+                    chosen_scores = block_scores.gather(
+                        1, blocks.long().clamp_min(0)
+                    ).masked_fill(blocks < 0, -torch.inf)
+                    torch.testing.assert_close(
+                        chosen_scores.sort(descending=True).values,
+                        block_scores.topk(blocks.shape[1]).values,
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                    columns = torch.arange(context, device="cuda")
+                    member = (columns[None, :, None] // 8 == blocks[:, None, :]).any(-1)
+                    consumer_scores[row : row + queries, :context].masked_fill_(
+                        ~member,
+                        -torch.inf,
+                    )
+                row += queries
+            self.assertGreater(
+                torch.isfinite(consumer_scores[-1]).sum().item(),
+                inputs["topk"],
+            )
+            self.assertLess(
+                torch.isfinite(consumer_scores[-1]).sum().item(),
+                inputs["lengths"][-1].item(),
+            )
+            selected, published = run_dense(
+                consumer_inputs,
+                publish_candidates=False,
+                candidates=candidates,
+                selector=selector,
+            )
+            self.assertIsNone(published)
+            self.assert_topk(consumer_inputs, selected, consumer_scores)
+            if ties_keep_first:
+                self.assert_first_positions(consumer_inputs, selected)
+            tail_lengths = [0, 0, 7, 31]
+            rows, row = [], 0
+            for (queries, _), tail in zip(inputs["request_lengths"], tail_lengths):
+                rows.extend(range(row + queries - tail, row + queries))
+                row += queries
+            rows = torch.tensor(rows, dtype=torch.int64, device="cuda")
+            tail_inputs = dict(
+                consumer_inputs,
+                q=tuple(t[rows] for t in consumer_inputs["q"]),
+                weights=consumer_inputs["weights"][rows],
+                starts=inputs["starts"][rows],
+                lengths=inputs["lengths"][rows],
+                request_lengths=list(
+                    zip(
+                        tail_lengths,
+                        [n for _, n in inputs["request_lengths"]],
+                    )
+                ),
+            )
+            selected, _ = run_dense(
+                tail_inputs,
+                publish_candidates=False,
+                candidates=candidates.tail(tail_lengths),
+                selector=selector,
+            )
+            self.assert_topk(tail_inputs, selected, consumer_scores[rows])
+            if ties_keep_first:
+                self.assert_first_positions(tail_inputs, selected)
+
     def test_ragged_source_consumer_and_replay(self):
         for ratio in (1, 2):
             for zero_queries in (False, True):
                 with self.subTest(ratio=ratio, zero_queries=zero_queries):
-                    inputs = make_inputs(
-                        [(0, 0), (1, 1), (33, 511), (257, 4097)],
+                    self.check_source_consumer_and_replay(
                         ratio=ratio,
                         zero_queries=zero_queries,
+                        selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
                     )
-                    inputs["candidate_topk_blocks"] = 128
-                    scores = dense_scores(inputs)
-                    consumer_inputs = make_inputs(
-                        inputs["request_lengths"],
-                        ratio=ratio,
-                        zero_queries=zero_queries,
-                        seed=29,
-                    )
-                    consumer_inputs["kv"] = inputs["kv"]
-                    consumer_inputs["candidate_topk_blocks"] = 128
-                    consumer_scores = dense_scores(consumer_inputs)
-                    with patch.object(
-                        scoring, "_DEEP_GEMM_SCORE_BUDGET_BYTES", 128 << 10
-                    ):
-                        selected, candidates = run_dense(
-                            inputs, publish_candidates=True, candidates=None
-                        )
-                        self.assert_topk(inputs, selected, scores)
-                        row = 0
-                        for (queries, context), blocks in zip(
-                            inputs["request_lengths"],
-                            request_blocks(inputs, candidates),
-                        ):
-                            local = scores[row : row + queries, :context]
-                            if queries and context:
-                                padded = torch.nn.functional.pad(
-                                    local, (0, -context % 8), value=-torch.inf
-                                )
-                                block_scores = padded.unflatten(-1, (-1, 8)).amax(-1)
-                                last = (inputs["lengths"][row : row + queries] - 1) // 8
-                                block_scores.masked_fill_(
-                                    torch.arange(block_scores.shape[1], device="cuda")[
-                                        None, :
-                                    ]
-                                    == last[:, None],
-                                    torch.inf,
-                                )
-                                chosen_scores = block_scores.gather(
-                                    1, blocks.long().clamp_min(0)
-                                ).masked_fill(blocks < 0, -torch.inf)
-                                torch.testing.assert_close(
-                                    chosen_scores.sort(descending=True).values,
-                                    block_scores.topk(blocks.shape[1]).values,
-                                    rtol=1e-5,
-                                    atol=1e-5,
-                                )
-                                columns = torch.arange(context, device="cuda")
-                                member = (
-                                    columns[None, :, None] // 8 == blocks[:, None, :]
-                                ).any(-1)
-                                consumer_scores[
-                                    row : row + queries, :context
-                                ].masked_fill_(
-                                    ~member,
-                                    -torch.inf,
-                                )
-                            row += queries
-                        self.assertGreater(
-                            torch.isfinite(consumer_scores[-1]).sum().item(),
-                            inputs["topk"],
-                        )
-                        self.assertLess(
-                            torch.isfinite(consumer_scores[-1]).sum().item(),
-                            inputs["lengths"][-1].item(),
-                        )
-                        selected, published = run_dense(
-                            consumer_inputs,
-                            publish_candidates=False,
-                            candidates=candidates,
-                        )
-                        self.assertIsNone(published)
-                        self.assert_topk(consumer_inputs, selected, consumer_scores)
-                        tail_lengths = [0, 0, 7, 31]
-                        rows, row = [], 0
-                        for (queries, _), tail in zip(
-                            inputs["request_lengths"], tail_lengths
-                        ):
-                            rows.extend(range(row + queries - tail, row + queries))
-                            row += queries
-                        rows = torch.tensor(rows, dtype=torch.int64, device="cuda")
-                        tail_inputs = dict(
-                            consumer_inputs,
-                            q=tuple(t[rows] for t in consumer_inputs["q"]),
-                            weights=consumer_inputs["weights"][rows],
-                            starts=inputs["starts"][rows],
-                            lengths=inputs["lengths"][rows],
-                            request_lengths=list(
-                                zip(
-                                    tail_lengths,
-                                    [n for _, n in inputs["request_lengths"]],
-                                )
-                            ),
-                        )
-                        selected, _ = run_dense(
-                            tail_inputs,
-                            publish_candidates=False,
-                            candidates=candidates.tail(tail_lengths),
-                        )
-                        self.assert_topk(tail_inputs, selected, consumer_scores[rows])
+
+    def test_flashinfer_source_consumer_and_replay(self):
+        """The same protocol under FlashInfer's top-k with a small index tie-break;
+        zero queries tie every score, so the source's blocks and every top-k must be
+        the lowest logical ones."""
+        for zero_queries in (False, True):
+            with (
+                self.subTest(zero_queries=zero_queries),
+                envs.SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK.override("small"),
+            ):
+                self.check_source_consumer_and_replay(
+                    ratio=1,
+                    zero_queries=zero_queries,
+                    selector=TopKSelector(DSATopKBackend.FLASHINFER),
+                    ties_keep_first=zero_queries,
+                )
 
     def test_unfiltered_and_zero_length_requests(self):
         for request_lengths in ([(257, 8192)], [(1, 0), (1, 1), (0, 7)]):
@@ -321,8 +454,174 @@ class TestDensePrefillIndexer(CustomTestCase):
                 )
                 self.assertEqual(tuple(candidates.blocks.shape), block_shape)
 
+    def test_sparse_publish_reuses_batch_offsets_across_tiles(self):
+        inputs = make_inputs([(33, 511), (65, 4097)])
+        data = prefill_data(inputs)
+        lens = data.compress_lens
+        nblocks = (lens + 7) // 8
+        positions = data.empty_selection(inputs["topk"])
+        blocks = data.empty_selection(8)
+        zeros_like = torch.zeros_like
+
+        def reject_block_offset_allocation(value, *args, **kwargs):
+            if (
+                value.untyped_storage().data_ptr()
+                == nblocks.untyped_storage().data_ptr()
+            ):
+                raise AssertionError("block selection allocated per-tile offsets")
+            return zeros_like(value, *args, **kwargs)
+
+        scores = dense_scores(inputs)
+        with (
+            patch.object(scoring, "_DEEP_GEMM_SCORE_BUDGET_BYTES", 128 << 10),
+            patch.object(
+                torch, "zeros_like", side_effect=reject_block_offset_allocation
+            ),
+        ):
+            sparse_table.select_prefill_rows(
+                data=data,
+                kv=inputs["kv"],
+                nblocks=nblocks,
+                out_positions=positions,
+                out_blocks=blocks,
+                selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
+            )
+        selected = torch.where(
+            positions >= 0, positions + data.request_starts[:, None], -1
+        )
+        self.assert_topk(inputs, selected, scores)
+        expected = (
+            torch.nn.functional.pad(scores, (0, -scores.shape[1] % 8), value=-torch.inf)
+            .unflatten(1, (-1, 8))
+            .amax(-1)
+        )
+        newest = (lens - 1) // 8
+        expected.scatter_(1, newest[:, None].long(), torch.inf)
+        picked = expected.gather(1, blocks.long().clamp_min(0))
+        picked.masked_fill_(blocks < 0, -torch.inf)
+        torch.testing.assert_close(
+            picked.sort(descending=True).values, expected.topk(blocks.shape[1]).values
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available() and is_hopper(), "Hopper scores")
+    def test_hopper_consumer_selects_published_blocks(self):
+        # Cover the all-block, wide-candidate and physically compact paths.
+        # An invalid trailing candidate or wrong request offset must never be selected.
+        for context in (16, 25, 65):
+            with self.subTest(context=context):
+                cases = [(2, 3), (2, context)]
+                source = make_inputs(cases)
+                consumer = make_inputs(cases, seed=29)
+                consumer["kv"] = source["kv"]
+                source["topk"] = consumer["topk"] = 8
+                data = prefill_data(source)
+                rows = data.num_rows
+                positions = data.compress_lens.long() - 1
+                raw = torch.empty((rows, 8), device="cuda", dtype=torch.int32)
+                inputs = PrefillInputs(
+                    indexer=SimpleNamespace(index_topk=8),
+                    layer_id=0,
+                    compress_ratio=1,
+                    freqs_cis=torch.empty(0, device="cuda"),
+                    x=torch.empty((rows, 0), device="cuda"),
+                    q_lora=torch.empty((rows, 0), device="cuda"),
+                    positions=positions,
+                    req_rows=None,
+                    req_pool_indices=torch.arange(len(cases), device="cuda"),
+                    k_slots=data.k_slots,
+                    index_plans=None,
+                    kv_page_table=torch.empty(0, device="cuda"),
+                    seq_lens_cpu=data.lens_per_request,
+                    rows_per_request=data.rows_per_request,
+                    rows_per_request_device=torch.tensor(
+                        data.rows_per_request, device="cuda"
+                    ),
+                    out_raw_indices=raw,
+                    out_page_indices=torch.empty_like(raw),
+                )
+
+                gathers = []
+
+                def get_fp4_rows(_layer, slots):
+                    gathers.append(slots.numel())
+                    return tuple(value[slots] for value in source["kv"])
+
+                backend = dense_blocks.DenseBlocksBackend(
+                    token_to_kv_pool=SimpleNamespace(
+                        get_low_ratio_index_k_fp4=get_fp4_rows
+                    ),
+                    req_to_token=torch.empty(0, device="cuda"),
+                    candidate_topk_blocks=2,
+                    candidate_block_size=8,
+                    use_deep_gemm_publish=True,
+                    use_deep_gemm_consume=False,
+                    use_sm90_deep_gemm_consume=True,
+                    selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
+                )
+                with patch.object(
+                    scoring,
+                    "index_q_and_weights",
+                    return_value=(*source["q"], source["weights"]),
+                ):
+                    published = backend.publish_prefill(inputs)
+                self.assert_topk(
+                    source,
+                    torch.where(raw >= 0, raw + data.request_starts[:, None], -1),
+                    dense_scores(source),
+                )
+                with patch.object(
+                    scoring,
+                    "index_q_and_weights",
+                    return_value=(*consumer["q"], consumer["weights"]),
+                ):
+                    backend.consume_prefill(inputs, published)
+                scores = dense_scores(consumer)
+                columns = torch.arange(scores.shape[1], device="cuda")
+                member = (
+                    columns[None, :, None] // 8 == published.blocks[:, None, :]
+                ).any(-1)
+                selected = torch.where(raw >= 0, raw + data.request_starts[:, None], -1)
+                self.assert_topk(
+                    consumer, selected, scores.masked_fill(~member, -torch.inf)
+                )
+                torch.testing.assert_close(inputs.out_page_indices, selected)
+                self.assertEqual(
+                    gathers,
+                    [3 + context, rows * 16 if context >= 32 else 3 + context],
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available() and is_hopper(), "Hopper scores")
+    def test_hopper_scores_match_the_fp4_operands(self):
+        # Exact fp4 products with fp32 sums, about 1e-7 of the row's largest score
+        # on H200; the torch path rounds each head's score to bf16.
+        inputs = make_inputs([(33, 511), (257, 4097)])
+        q = dequant_fp4(*inputs["q"])
+        k = dequant_fp4(*inputs["kv"])
+        expected = (
+            (torch.einsum("rhd,nd->rhn", q, k).relu() * inputs["weights"][..., None])
+            .sum(1)
+            .float()
+        )
+        visible = (
+            torch.arange(k.shape[0], device="cuda")[None, :] - inputs["starts"][:, None]
+        )
+        visible = (visible >= 0) & (visible < inputs["lengths"][:, None])
+        tiles = scoring.score_tiles(prefill_data(inputs), inputs["kv"])
+        scores = torch.cat([logits for _, logits in tiles])
+        for row in range(q.shape[0]):
+            n = inputs["lengths"][row].item()
+            torch.testing.assert_close(
+                scores[row, :n],
+                expected[row, visible[row]],
+                rtol=0,
+                atol=expected[row].abs().max().item() * 2**-18,
+            )
+
     def test_score_budget_includes_allocation_padding(self):
-        from deep_gemm import fp8_fp4_mqa_logits
+        import deep_gemm
+
+        name = "fp8_mqa_logits" if is_hopper() else "fp8_fp4_mqa_logits"
+        kernel = getattr(deep_gemm, name)
 
         inputs = make_inputs([(13, 257)])
         expected = dense_scores(inputs)
@@ -332,13 +631,13 @@ class TestDensePrefillIndexer(CustomTestCase):
 
                 def checked_logits(*args, **kwargs):
                     before = torch.cuda.memory_allocated()
-                    logits = fp8_fp4_mqa_logits(*args, **kwargs)
+                    logits = kernel(*args, **kwargs)
                     allocations.append(torch.cuda.memory_allocated() - before)
                     return logits
 
                 with (
                     patch.object(scoring, "_DEEP_GEMM_SCORE_BUDGET_BYTES", budget),
-                    patch("deep_gemm.fp8_fp4_mqa_logits", new=checked_logits),
+                    patch(f"deep_gemm.{name}", new=checked_logits),
                 ):
                     selected, _ = run_dense(
                         inputs, publish_candidates=True, candidates=None

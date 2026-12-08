@@ -10,7 +10,7 @@ import msgspec
 from sglang.srt.mem_cache.kv.alloc.demand import retained_window_tokens
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 
