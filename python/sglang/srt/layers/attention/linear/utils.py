@@ -105,9 +105,8 @@ def select_verify_intermediate_state_indices(
     if callable(valid):
         valid = valid()
     req_rows = req_pool_indices[: valid.shape[0]]
-    return torch.where(valid, req_rows, torch.full_like(req_rows, pool_size)).to(
-        torch.int32
-    )
+    # padded entries still write a scratch row; row 0 is the one no request holds
+    return torch.where(valid, req_rows, torch.zeros_like(req_rows)).to(torch.int32)
 
 
 def max_verify_batch_size(pool_size: int) -> int:
