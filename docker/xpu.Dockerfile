@@ -98,8 +98,30 @@ RUN echo "Cloning ${SG_LANG_BRANCH} from ${SG_LANG_REPO}" && \
         echo "Invalid SG_LANG_KERNEL_SOURCE=${SG_LANG_KERNEL_SOURCE} (expected wheel or source)" && exit 1; \
     fi && \
     cp pyproject_xpu.toml pyproject.toml && \
-    uv pip install --no-cache ".[dev,diffusion]" && \
+    # Editable, as in the CUDA image: the Rust extension loader expects the rust/
+    # workspace next to the package. The cargo target dir (~2.4 GB) stays out of the tree.
+    CARGO_TARGET_DIR=/tmp/sglang-cargo-target uv pip install --no-cache -e ".[dev,diffusion]" && \
+    rm -rf /tmp/sglang-cargo-target && \
     uv pip install --no-cache --no-deps xgrammar==0.1.33
+
+# Load the Rust extensions built in-tree above; under auto, a source checkout
+# rebuilds every extension with cargo on first import.
+ENV SGLANG_RUST_BUILD_MODE=never
+
+# Test-only assets for the Rust extension tests, which upstream's rust-ext-build
+# supplies to the CPU lane: the TreeCore inspection build of the radix-tree
+# extension, and the sglang-mm golden fixtures (gitignored). RUSTUP_TOOLCHAIN keeps
+# the image's toolchain instead of downloading rust/rust-toolchain.toml's pin.
+RUN cd /sgl-workspace/sglang && \
+    RUSTUP_TOOLCHAIN=stable SGLANG_CACHE_DIR=/tmp/sglang-rust-cache python3 -c "\
+import shutil, sysconfig; from pathlib import Path; \
+from sglang.srt.environ import envs; \
+from sglang.srt.mem_cache.rust_tree_core import extension; \
+envs.SGLANG_RUST_BUILD_MODE.set('auto'); \
+built = extension.load_tree_core_extension(inspection=True); \
+shutil.copy2(built.__file__, Path(extension.__file__).with_name('mem_cache_inspection' + sysconfig.get_config_var('EXT_SUFFIX')))" && \
+    rm -rf /tmp/sglang-rust-cache && \
+    python3 rust/sglang-mm/tests/generate_golden.py
 
 # Install torch_memory_saver for release/resume_memory_occupation ("memory saver").
 # XPU ships no prebuilt wheel: it is built from source against the local oneAPI +

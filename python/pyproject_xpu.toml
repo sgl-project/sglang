@@ -39,6 +39,7 @@ dependencies = [
   "modelscope",
   "msgspec",
   "ninja",
+  "numba==0.65.1",
   "numpy",
   "openai==2.6.1",
   "openai-harmony==0.0.4",
