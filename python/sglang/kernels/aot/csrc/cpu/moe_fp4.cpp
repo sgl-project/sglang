@@ -293,9 +293,7 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
   const int64_t stride_e1 = 2 * N * packed_K;
   const int64_t stride_n1 = packed_K;
   const int64_t shift_stride_e1 = 2 * N * G1;
-  const int64_t cache_blocks_1 = std::min<int64_t>(MAX_CACHE_BLOCK_SIZE, get_cache_blocks<int8_t>(2 * BLOCK_N * K));
-  const int64_t cache_blocks_2 = std::min<int64_t>(2 * MAX_CACHE_BLOCK_SIZE, get_cache_blocks<int8_t>(BLOCK_N * N));
-  const int64_t B_tmp_size_per_thread = MAX_CACHE_BLOCK_SIZE * 2 * BLOCK_N * std::max(K, N);
+  const int64_t B_tmp_size_per_thread = moe_btmp_elems_per_thread<int8_t>(N, K);
 
   AT_DISPATCH_BOOL(with_bias, has_bias, [&] {
     parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
@@ -307,64 +305,47 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
       alignas(64) float C0[BLOCK_M * BLOCK_N];
       alignas(64) float C1[BLOCK_M * BLOCK_N];
       bool is_brgemm_used = false;
-      int32_t cached_expert[MAX_CACHE_BLOCK_SIZE];
-      int64_t cached_nb[MAX_CACHE_BLOCK_SIZE];
-      for (int i = 0; i < MAX_CACHE_BLOCK_SIZE; ++i) {
-        cached_expert[i] = -1;
-        cached_nb[i] = -1;
-      }
 
-      for (int64_t nbb = nb0; nbb < nb1; nbb += cache_blocks_1) {
-        for (int64_t mb = mb0; mb < mb1; ++mb) {
-          for (int64_t nb = nbb; nb < std::min(nbb + cache_blocks_1, nb1); ++nb) {
-            int64_t nb_offset = nb - nbb;
-            int64_t nb_upper = nb;
-            int64_t nb_lower = nb + NB;
-            int64_t n_size = std::min(N - nb * BLOCK_N, BLOCK_N);
-            int32_t expert_id = expert_ids[mb];
-            int64_t m_size = offsets[mb + 1] - offsets[mb];
-            const bool use_brgemm = can_use_brgemm<int8_t>(m_size);
-            is_brgemm_used = is_brgemm_used || use_brgemm;
+      loop_2d<int8_t>(mb0, mb1, nb0, nb1, 2 * BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+        int64_t nb_upper = nb;
+        int64_t nb_lower = nb + NB;
+        int64_t n_size = std::min(N - nb * BLOCK_N, BLOCK_N);
+        int32_t expert_id = expert_ids[mb];
+        int64_t m_size = offsets[mb + 1] - offsets[mb];
+        const bool use_brgemm = can_use_brgemm<int8_t>(m_size);
+        is_brgemm_used = is_brgemm_used || use_brgemm;
 
-            if (nb_offset == 0) {
-              const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
-              for (int64_t m = 0; m < m_size; ++m) {
-                int32_t index = A_ids[m] / topk;
-                copy_stub(A + m * K, Aq_tmp + index * K, K);
-                As[m] = As_tmp[index];
-              }
-            }
-
-            const uint8_t* __restrict__ B0 = packed_w1 + expert_id * stride_e1 + nb_upper * BLOCK_N * stride_n1;
-            const uint8_t* __restrict__ B1 = packed_w1 + expert_id * stride_e1 + nb_lower * BLOCK_N * stride_n1;
-            const float* __restrict__ Bs0 = w1s + expert_id * 2 * N + nb_upper * BLOCK_N;
-            const float* __restrict__ Bs1 = w1s + expert_id * 2 * N + nb_lower * BLOCK_N;
-            const uint8_t* __restrict__ Bshift0 = w1_shifts + expert_id * shift_stride_e1 + nb_upper * G1 * BLOCK_N;
-            const uint8_t* __restrict__ Bshift1 = w1_shifts + expert_id * shift_stride_e1 + nb_lower * G1 * BLOCK_N;
-            const float* __restrict__ B0_bias = has_bias ? w1_bias + expert_id * 2 * N + nb_upper * BLOCK_N : nullptr;
-            const float* __restrict__ B1_bias = has_bias ? w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N : nullptr;
-
-            bool do_unpack = false;
-            if (use_brgemm) {
-              do_unpack = (cached_expert[nb_offset] != expert_id) || (cached_nb[nb_offset] != nb);
-              if (do_unpack) {
-                cached_expert[nb_offset] = expert_id;
-                cached_nb[nb_offset] = nb;
-              }
-            }
-
-            int8_t* Btmp0 = B_thread + nb_offset * 2 * BLOCK_N * K;
-            int8_t* Btmp1 = Btmp0 + BLOCK_N * K;
-
-            tinygemm_kernel_mxfp4_w4a8<float, has_bias>(
-                A, B0, C0, Btmp0, C32, As, Bs0, Bshift0, B0_bias, m_size, n_size, K, K, BLOCK_N, use_brgemm, do_unpack);
-            tinygemm_kernel_mxfp4_w4a8<float, has_bias>(
-                A, B1, C1, Btmp1, C32, As, Bs1, Bshift1, B1_bias, m_size, n_size, K, K, BLOCK_N, use_brgemm, do_unpack);
-
-            apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, act_func, alpha, limit);
+        if (nb_offset == 0) {
+          const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+          for (int64_t m = 0; m < m_size; ++m) {
+            int32_t index = A_ids[m] / topk;
+            copy_stub(A + m * K, Aq_tmp + index * K, K);
+            As[m] = As_tmp[index];
           }
         }
-      }
+
+        const uint8_t* __restrict__ B0 = packed_w1 + expert_id * stride_e1 + nb_upper * BLOCK_N * stride_n1;
+        const uint8_t* __restrict__ B1 = packed_w1 + expert_id * stride_e1 + nb_lower * BLOCK_N * stride_n1;
+        const float* __restrict__ Bs0 = w1s + expert_id * 2 * N + nb_upper * BLOCK_N;
+        const float* __restrict__ Bs1 = w1s + expert_id * 2 * N + nb_lower * BLOCK_N;
+        const uint8_t* __restrict__ Bshift0 = w1_shifts + expert_id * shift_stride_e1 + nb_upper * G1 * BLOCK_N;
+        const uint8_t* __restrict__ Bshift1 = w1_shifts + expert_id * shift_stride_e1 + nb_lower * G1 * BLOCK_N;
+        const float* __restrict__ B0_bias = has_bias ? w1_bias + expert_id * 2 * N + nb_upper * BLOCK_N : nullptr;
+        const float* __restrict__ B1_bias = has_bias ? w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N : nullptr;
+
+        // Non-last blocks of an expert always have m_size == BLOCK_M (> 4), so prior mb of the same expert unpacked B.
+        const bool do_unpack = use_brgemm && (mb == mb0 || expert_id != expert_ids[mb - 1]);
+
+        int8_t* Btmp0 = B_thread + nb_offset * 2 * BLOCK_N * K;
+        int8_t* Btmp1 = Btmp0 + BLOCK_N * K;
+
+        tinygemm_kernel_mxfp4_w4a8<float, has_bias>(
+            A, B0, C0, Btmp0, C32, As, Bs0, Bshift0, B0_bias, m_size, n_size, K, K, BLOCK_N, use_brgemm, do_unpack);
+        tinygemm_kernel_mxfp4_w4a8<float, has_bias>(
+            A, B1, C1, Btmp1, C32, As, Bs1, Bshift1, B1_bias, m_size, n_size, K, K, BLOCK_N, use_brgemm, do_unpack);
+
+        apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, act_func, alpha, limit);
+      });
 
       if (is_brgemm_used) {
         at::native::cpublas::brgemm_release();
@@ -397,67 +378,49 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
       alignas(64) int32_t C32[BLOCK_M * BLOCK_N];
       alignas(64) float C[BLOCK_M * BLOCK_N];
       bool is_brgemm_used = false;
-      int32_t cached_expert[2 * MAX_CACHE_BLOCK_SIZE];
-      int64_t cached_nb[2 * MAX_CACHE_BLOCK_SIZE];
-      for (int i = 0; i < 2 * MAX_CACHE_BLOCK_SIZE; ++i) {
-        cached_expert[i] = -1;
-        cached_nb[i] = -1;
-      }
 
-      for (int64_t nbb = nb0; nbb < nb1; nbb += cache_blocks_2) {
-        for (int64_t mb = mb0; mb < mb1; ++mb) {
-          for (int64_t nb = nbb; nb < std::min(nbb + cache_blocks_2, nb1); ++nb) {
-            int64_t nb_offset = nb - nbb;
-            int64_t m_size = offsets[mb + 1] - offsets[mb];
-            int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
-            const bool use_brgemm = can_use_brgemm<int8_t>(m_size);
-            is_brgemm_used = is_brgemm_used || use_brgemm;
+      loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+        int64_t m_size = offsets[mb + 1] - offsets[mb];
+        int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
+        const bool use_brgemm = can_use_brgemm<int8_t>(m_size);
+        is_brgemm_used = is_brgemm_used || use_brgemm;
 
-            const uint8_t* __restrict__ A = Aq_tmp + offsets[mb] * IC;
-            const float* __restrict__ As = As_tmp + offsets[mb];
-            const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+        const uint8_t* __restrict__ A = Aq_tmp + offsets[mb] * IC;
+        const float* __restrict__ As = As_tmp + offsets[mb];
+        const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
 
-            int32_t expert_id = expert_ids[mb];
-            const uint8_t* __restrict__ B = packed_w2 + expert_id * stride_e2 + nb * BLOCK_N * stride_oc;
-            const float* __restrict__ Bs = w2s + expert_id * OC + nb * BLOCK_N;
-            const uint8_t* __restrict__ Bshift = w2_shifts + expert_id * shift_stride_e2 + nb * G2 * BLOCK_N;
-            const float* __restrict__ B_bias = has_bias ? w2_bias + expert_id * OC + nb * BLOCK_N : nullptr;
+        int32_t expert_id = expert_ids[mb];
+        const uint8_t* __restrict__ B = packed_w2 + expert_id * stride_e2 + nb * BLOCK_N * stride_oc;
+        const float* __restrict__ Bs = w2s + expert_id * OC + nb * BLOCK_N;
+        const uint8_t* __restrict__ Bshift = w2_shifts + expert_id * shift_stride_e2 + nb * G2 * BLOCK_N;
+        const float* __restrict__ B_bias = has_bias ? w2_bias + expert_id * OC + nb * BLOCK_N : nullptr;
 
-            bool do_unpack = false;
-            if (use_brgemm) {
-              do_unpack = (cached_expert[nb_offset] != expert_id) || (cached_nb[nb_offset] != nb);
-              if (do_unpack) {
-                cached_expert[nb_offset] = expert_id;
-                cached_nb[nb_offset] = nb;
-              }
-            }
+        const bool do_unpack = use_brgemm && (mb == mb0 || expert_id != expert_ids[mb - 1]);
 
-            tinygemm_kernel_mxfp4_w4a8<float, has_bias>(
-                A,
-                B,
-                C,
-                B_thread + nb_offset * BLOCK_N * IC,
-                C32,
-                As,
-                Bs,
-                Bshift,
-                B_bias,
-                m_size,
-                n_size,
-                IC,
-                IC,
-                BLOCK_N,
-                use_brgemm,
-                do_unpack);
+        tinygemm_kernel_mxfp4_w4a8<float, has_bias>(
+            A,
+            B,
+            C,
+            B_thread + nb_offset * BLOCK_N * IC,
+            C32,
+            As,
+            Bs,
+            Bshift,
+            B_bias,
+            m_size,
+            n_size,
+            IC,
+            IC,
+            BLOCK_N,
+            use_brgemm,
+            do_unpack);
 
-            for (int64_t m = 0; m < m_size; ++m) {
-              int32_t index = A_ids[m];
-              float weight = topk_weights[index];
-              copy_mul_stub(ic2 + index * K + nb * BLOCK_N, C + m * BLOCK_N, weight, n_size);
-            }
-          }
+        for (int64_t m = 0; m < m_size; ++m) {
+          int32_t index = A_ids[m];
+          float weight = topk_weights[index];
+          copy_mul_stub(ic2 + index * K + nb * BLOCK_N, C + m * BLOCK_N, weight, n_size);
         }
-      }
+      });
 
       if (is_brgemm_used) {
         at::native::cpublas::brgemm_release();

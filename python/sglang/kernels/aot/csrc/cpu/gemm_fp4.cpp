@@ -472,7 +472,7 @@ at::Tensor mxfp4_scaled_mm_cpu(
 
   constexpr int64_t BLOCK_N = block_size_n();
   int num_threads = at::get_num_threads();
-  int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K;
+  int64_t size_per_thread = static_cast<int64_t>(get_cache_blocks<uint8_t>(BLOCK_N * K)) * BLOCK_N * K;
   const float* bias_ptr = nullptr;
   if (bias.has_value()) {
     CHECK_EQ(bias.value().size(0), N);

@@ -695,14 +695,12 @@ void shared_expert_kernel_impl(
 }
 
 int64_t btmp_size_per_thread(CPUQuantMethod quant, int64_t N, int64_t K) {
-  constexpr int64_t BLOCK_N = block_size_n();
   switch (quant) {
     case CPUQuantMethod::FP8_W8A16:
       return moe_btmp_elems_per_thread<at::Float8_e4m3fn>(N, K) * static_cast<int64_t>(sizeof(uint16_t));
     case CPUQuantMethod::MXFP4_W4A16:
       return moe_btmp_elems_per_thread<uint8_t>(N, K) * static_cast<int64_t>(sizeof(uint16_t));
     case CPUQuantMethod::MXFP4_W4A8_INT8:
-      return MAX_CACHE_BLOCK_SIZE * 2 * BLOCK_N * std::max(K, N);
     case CPUQuantMethod::INT4_W4A8:
       return moe_btmp_elems_per_thread<int8_t>(N, K);
     default:

@@ -364,7 +364,7 @@ inline void parallel_2d(int m, int n, const func_t& f, int n_scale = 1) {
 
 // limit max cache blocks
 // when we need to do pre-unpack for weights, e.g. fp8
-#define MAX_CACHE_BLOCK_SIZE 4
+#define MAX_CACHE_BLOCK_SIZE 32
 
 template <typename T>
 inline int get_cache_blocks(int chunk_size) {
@@ -376,15 +376,15 @@ inline int get_cache_blocks(int chunk_size) {
 template <>
 inline int get_cache_blocks<at::Float8_e4m3fn>(int chunk_size) {
   // fp8 uses bf16 as accumulate type
-  int cache_block_size = get_cache_blocks<at::BFloat16>(chunk_size);
-  return std::min(MAX_CACHE_BLOCK_SIZE, cache_block_size);
+  int cache_block_size = std::min(MAX_CACHE_BLOCK_SIZE, get_cache_blocks<at::BFloat16>(chunk_size));
+  return cache_block_size > 4 ? (cache_block_size & ~1) : cache_block_size;
 }
 
 template <>
 inline int get_cache_blocks<uint8_t>(int chunk_size) {
-  // mxfp4 uses bf16 as accumulate type
-  int cache_block_size = get_cache_blocks<at::BFloat16>(chunk_size);
-  return std::min(MAX_CACHE_BLOCK_SIZE, cache_block_size);
+  // mxfp4 w4a16 unpacks to bf16; w4a8_int8 uses get_cache_blocks<int8_t> (1B/elem)
+  int cache_block_size = std::min(MAX_CACHE_BLOCK_SIZE, get_cache_blocks<at::BFloat16>(chunk_size));
+  return cache_block_size > 4 ? (cache_block_size & ~1) : cache_block_size;
 }
 
 // 2d sequential loop in range : [mb0, mb1), [nb0, nb1)
