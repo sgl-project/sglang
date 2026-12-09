@@ -3164,6 +3164,32 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             alt.wait_stream(torch.cuda.current_stream())
             self._gate_pending_stream = alt
 
+    def take_output_gate_for_dcp_combine(
+        self, rows: int, width: int
+    ) -> Optional[torch.Tensor]:
+        """The [rows, width] output gate for dcp_ll_push_combine to apply in its
+        epilogue; the o_proj wrapper then skips it."""
+        hidden_states = self._gate_hidden_states
+        # checked before g_proj runs, so a refused gate is computed once, by o_proj
+        if (
+            not self.use_output_gate
+            or hidden_states is None
+            or hidden_states.shape[0] != rows
+            or hidden_states.dtype != torch.bfloat16
+            or self.g_proj.output_size_per_partition != width
+        ):
+            return None
+        self._gate_hidden_states = None
+        gate = self._compute_output_gate(hidden_states)
+        assert (
+            gate.dtype == torch.bfloat16
+            and tuple(gate.shape) == (rows, width)
+            and gate.stride(-1) == 1
+        ), (
+            f"output gate {tuple(gate.shape)} {gate.dtype} is not a dense bf16 [{rows}, {width}]"
+        )
+        return gate
+
     def _compute_output_gate(self, hidden_states: torch.Tensor) -> torch.Tensor:
         alt = self._gate_pending_stream
         self._gate_pending_stream = None
