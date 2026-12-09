@@ -6,6 +6,7 @@ the received outputs follow it), and a prebuilt step's inner idle forward.
 """
 
 import contextlib
+import functools
 import unittest
 from collections import deque
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.environ import envs
 from sglang.srt.managers import scheduler_pp_mixin
 from sglang.srt.managers.scheduler import Scheduler
@@ -440,10 +442,13 @@ class TestLocalResult(CustomTestCase):
             spec_relay=False,
             routed_experts=False,
             observer=None,
-            draft_entries=0,
+            # Five layers over two stages: the first holds two, the last three.
+            pp_rank=0,
+            pp_size=2,
+            mla=False,
+            kv_entries=2 * 2,
             layer_ids=[],
             npu=False,
-            pp_size=2,
         )
 
         def vote(**overrides):
@@ -451,11 +456,19 @@ class TestLocalResult(CustomTestCase):
             stage = _Stage()
             stage.kv_checksum_computer = case["checksum"]
             stage._pp_spec_relay = case["spec_relay"]
-            kv_args = SimpleNamespace(
-                num_draft_entries=case["draft_entries"], kv_layer_ids=case["layer_ids"]
+            stage.model_config = SimpleNamespace(num_hidden_layers=5)
+            kv_manager = SimpleNamespace(
+                is_mla_backend=case["mla"],
+                kv_args=SimpleNamespace(
+                    kv_data_ptrs=[0] * case["kv_entries"],
+                    kv_layer_ids=case["layer_ids"],
+                ),
+            )
+            kv_manager.kv_layout_shows_pulled_layers = functools.partial(
+                MooncakeKVManager.kv_layout_shows_pulled_layers, kv_manager
             )
             stage.disagg_prefill_bootstrap_queue = SimpleNamespace(
-                kv_manager=SimpleNamespace(kv_args=kv_args)
+                kv_manager=kv_manager
             )
             stage.tp_worker = SimpleNamespace(
                 model_runner=SimpleNamespace(sampling_observer=case["observer"])
@@ -473,7 +486,9 @@ class TestLocalResult(CustomTestCase):
                 mock.patch.object(
                     scheduler_pp_mixin,
                     "get_parallel",
-                    return_value=SimpleNamespace(pp_size=case["pp_size"]),
+                    return_value=SimpleNamespace(
+                        pp_rank=case["pp_rank"], pp_size=case["pp_size"]
+                    ),
                 ),
                 mock.patch.object(
                     scheduler_pp_mixin, "get_disagg", return_value=disagg
@@ -489,14 +504,20 @@ class TestLocalResult(CustomTestCase):
         self.assertTrue(vote())
         # A request parked on its bootstrap leaves the aux to the last stage too.
         self.assertTrue(vote(policy="prefill_complete"))
-        # Draft entries paired by layer id still show which stages decode pulls.
-        self.assertTrue(vote(draft_entries=2, layer_ids=[0, 1, 2, 3]))
+        # Each stage counts its own layers' entries.
+        self.assertTrue(vote(pp_rank=1, kv_entries=2 * 3))
+        self.assertTrue(vote(mla=True, kv_entries=2))
+        # Entries paired by layer id show which stages decode pulls, draft or not.
+        self.assertTrue(vote(kv_entries=2 * 2 + 2, layer_ids=[0, 1, 0, 1, 5, 5]))
         for override in (
             dict(env=False),
             dict(pp_size=1),
             dict(npu=True),
-            # By position, a decode with draft pointers reads like one that runs PP.
-            dict(draft_entries=2),
+            # By position, a decode with draft pointers reads like one that runs PP,
+            dict(kv_entries=2 * 2 + 2),
+            # and so does one with compressed MLA's buffer groups or a page envelope.
+            dict(mla=True, kv_entries=2 * 2),
+            dict(kv_entries=1),
             # Only the Mooncake sender can leave the aux to another stage.
             dict(backend="nixl"),
             dict(checksum=object()),
