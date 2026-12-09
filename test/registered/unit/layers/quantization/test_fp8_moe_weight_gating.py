@@ -240,12 +240,10 @@ class TestFallbackWeightPadding(CustomTestCase):
                 a2a_backend=MoeA2ABackend.NONE,
             )
         )
-        # CPU's always-padded loader would hide a GPU fallback's uninitialized tail.
+        # CPU's always-padded loader would hide a GPU fallback's uninitialized tail;
+        # this path leaves `weight_padded` unset, so no padded window is selected.
         self.enterContext(
             patch("sglang.srt.layers.moe.fused_moe_triton.layer._is_cpu", False)
-        )
-        self.enterContext(
-            patch("sglang.srt.layers.moe.fused_moe_triton.layer._use_aiter", False)
         )
         self.enterContext(
             patch(
@@ -361,6 +359,7 @@ class TestFallbackWeightPadding(CustomTestCase):
                 ]
                 for layer in layers:
                     self.assertEqual(layer.runner_backend, MoeRunnerBackend.TRITON)
+                    self.assertFalse(getattr(layer.w2_weight, "weight_padded", False))
                     self.assertFalse(layer.use_padded_loading)
 
                 for multiplier in (1, 2):
