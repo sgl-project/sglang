@@ -3674,9 +3674,7 @@ class KVCacheConfigurator:
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
-            # The raised slack sized the physical mamba pool; the post-capture KV
-            # pool is only a virtual reservation here and is backed from measured
-            # free memory after capture, so its upper bound keeps that slack.
+            # The KV pool is backed after capture; keep the slack in its bound.
             rest_memory += mamba_slack_raise_gb
         draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
         rest_memory -= draft_kv_ring_gb
