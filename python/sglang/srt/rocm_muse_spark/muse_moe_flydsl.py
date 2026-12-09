@@ -50,9 +50,9 @@ def _require_flydsl():
     return fx, _run_compiled
 
 
-# Widest BF16 batch that keeps the verify tile. Above it the prefill tile stays: at 136-512 rows the verify tile is
-# 1.04-2.05x slower when routing concentrates on 0-20 experts per EP4 rank (MI355X), though faster on spread routing.
-_BF16_VERIFY_MAX_M = 128
+# Widest BF16 batch that keeps the verify tile: the most rows a verify step reached in an hour of AgentX TP4 c40 on
+# MI355X, where routing hit a median 42-54 of 64 experts per EP4 rank and the verify tile took 0.68-0.86x the time.
+_BF16_VERIFY_MAX_M = 320
 
 
 def _pick_flydsl_config(M: int, topk: int, E: int, mxfp4: bool) -> dict:
