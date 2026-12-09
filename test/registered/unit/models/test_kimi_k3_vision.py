@@ -123,9 +123,11 @@ def test_flashinfer_cudnn_metadata_uses_bucketed_element_indptrs():
         "expected",
     ),
     [
-        ("cuda", (10, 0), False, 256, 256, True, "fa4"),
-        ("cuda", (10, 7), False, 256, 256, True, "fa4"),
-        ("cuda", (10, 0), False, 256, 256, False, "sdpa"),
+        ("cuda", (10, 0), False, 256, 1024, True, "fa4"),
+        ("cuda", (10, 7), False, 256, 1024, True, "fa4"),
+        ("cuda", (10, 0), False, 256, 1024, False, "sdpa"),
+        ("cuda", (10, 0), False, 16384, 16384, True, "sdpa"),
+        ("cuda", (10, 7), False, 256, 256, True, "sdpa"),
         ("cuda", (10, 3), False, 256, 256, True, "triton_attn"),
         ("cuda", (10, 3), False, 2048, 2048, True, "fa4"),
         ("cuda", (10, 3), True, 2048, 2048, True, "sdpa"),
@@ -143,7 +145,7 @@ def test_resolve_mm_attention_backend_sm10x(
     fa4_available,
     expected,
 ):
-    """Auto backend selects FA4 on SM10x (keeping SM103 small-workload Triton) and SDPA on HIP/CPU/non-SM10x."""
+    """SM100/SM107 take FA4 only for several images, SM103 keeps its small-workload Triton, HIP/CPU/others SDPA."""
     monkeypatch.setattr(kimi_k3_vl, "_is_hip", is_hip)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: capability)
     actual = _resolve_mm_attention_backend(
@@ -165,7 +167,7 @@ def test_fp32_vision_tower_stays_on_sdpa(monkeypatch, capability):
     actual = _resolve_mm_attention_backend(
         "auto",
         max_seqlen=2048,
-        total_tokens=2048,
+        total_tokens=8192,
         device=torch.device("cuda"),
         dtype=torch.float32,
         fa4_available=True,

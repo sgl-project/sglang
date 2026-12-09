@@ -93,19 +93,22 @@ def _resolve_mm_attention_backend(
     if major != 10:
         return "sdpa"
 
-    use_fa4 = (
-        minor != 3
-        or max_seqlen > _SM103_TRITON_MAX_SEQLEN
-        or max_seqlen * total_tokens >= _SM103_FA4_MIN_ATTENTION_WORK
-    )
-    if use_fa4:
-        # FA4 takes fp16 and bf16 only; an fp32 tower stays on SDPA.
-        if dtype not in (torch.float16, torch.bfloat16):
-            return "sdpa"
-        if fa4_available is None:
-            fa4_available = _is_fa4_available()
-        return "fa4" if fa4_available else "sdpa"
-    return "triton_attn"
+    if minor == 3:
+        if (
+            max_seqlen <= _SM103_TRITON_MAX_SEQLEN
+            and max_seqlen * total_tokens < _SM103_FA4_MIN_ATTENTION_WORK
+        ):
+            return "triton_attn"
+    elif total_tokens <= max_seqlen:
+        # One image: SDPA's kernel beats FA4 (B300, 256 to 16k tokens); over several
+        # images SDPA loops on the host and FA4 is faster.
+        return "sdpa"
+    # FA4 takes fp16 and bf16 only; an fp32 tower stays on SDPA.
+    if dtype not in (torch.float16, torch.bfloat16):
+        return "sdpa"
+    if fa4_available is None:
+        fa4_available = _is_fa4_available()
+    return "fa4" if fa4_available else "sdpa"
 
 
 def apply_rope(
@@ -544,8 +547,8 @@ class MoonViT3dEncoder(nn.Module):
         self.attention_backend = attention_backend
         if attention_backend == "auto":
             print_info_once(
-                "Kimi-K3 vision attention prefers FA4 on SM10x, with Triton "
-                "for small workloads on SM103."
+                "Kimi-K3 vision attention uses FA4 on SM10x for multi-image batches "
+                "(SM103: all but small workloads, which use Triton) and SDPA otherwise."
             )
         self.attention_width = qkv_hidden_size
         self.rope_2d = Rope2DPosEmbRepeated(
