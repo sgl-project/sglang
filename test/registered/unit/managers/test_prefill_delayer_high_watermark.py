@@ -85,7 +85,7 @@ class TestPrefillDelayerClockSkew(CustomTestCase):
                 ):
                     delayer._gather_info = MagicMock(
                         return_value=torch.tensor(
-                            [[1, 0, 8, 4, 1, int(gathered_expired)]]
+                            [[1, 0, 8, 4, 1, int(gathered_expired), 0]]
                         )
                     )
                     start_time = float("-inf") if local_expired else time.perf_counter()
@@ -101,6 +101,189 @@ class TestPrefillDelayerClockSkew(CustomTestCase):
                     self.assertEqual(out.output_allow, gathered_expired)
                     kwargs = delayer._gather_info.call_args.kwargs
                     self.assertEqual(kwargs["queue_timeout_expired"], local_expired)
+
+
+class TestPrefillDelayerChunkedContinuation(CustomTestCase):
+    """Chunked continuations only override mixed-mode delay verdicts; wait
+    timeouts, token watermarks, and all-prefillable triggers remain intact."""
+
+    def _make_delayer(self, *, queue_min_ratio=None, skip_first_delayer=False):
+        delayer = PrefillDelayer.__new__(PrefillDelayer)
+        delayer.__dict__.update(
+            _max_delay_passes=6,
+            _token_usage_low_watermark=None,
+            _queue_min_ratio=queue_min_ratio,
+            _max_delay_ms=5000.0,
+            _queue_trigger_enabled=queue_min_ratio is not None,
+            _prefill_max_requests=4,
+            attn_dp_enabled=True,
+            num_dp_ranks=2,
+            skip_first_delayer=skip_first_delayer,
+        )
+        return delayer
+
+    def test_mixed_chunked_continuation_overrides_delay_only(self):
+        cases = (
+            (
+                "overrides_delay",
+                [[1, 0, 0, 0, 0, 0, 1], [1, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0]],
+                _State(delayed_count=2),
+                True,
+                "chunked_continuation",
+                None,
+                2,
+            ),
+            (
+                "ordinary_still_delays",
+                [[1, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0]],
+                _State(delayed_count=2),
+                False,
+                "delay",
+                3,
+                0,
+            ),
+            (
+                "preserves_wait_timeout",
+                [[1, 0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0]],
+                _State(delayed_count=5),
+                True,
+                "wait_timeout",
+                None,
+                5,
+            ),
+            (
+                "preserves_token_watermark",
+                [[1, 1, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0]],
+                _State(delayed_count=1),
+                True,
+                "token_watermark",
+                None,
+                1,
+            ),
+        )
+        for (
+            name,
+            rows,
+            prev_state,
+            exp_allow,
+            exp_reason,
+            exp_next_delayed,
+            exp_wait_passes,
+        ) in cases:
+            with self.subTest(name=name):
+                delayer = self._make_delayer()
+                delayer._gather_info = MagicMock(return_value=torch.tensor(rows))
+                out = delayer._negotiate_should_allow_prefill_pure(
+                    prev_state=prev_state,
+                    local_prefillable=True,
+                    token_usage=0.8,
+                    is_chunked_continuation=bool(rows[0][6]),
+                )
+                self.assertEqual(out.output_allow, exp_allow)
+                self.assertEqual(out.output_reason, exp_reason)
+                self.assertEqual(out.wait_forward_passes, exp_wait_passes)
+                if exp_next_delayed is None:
+                    self.assertIsNone(out.next_state)
+                else:
+                    self.assertEqual(out.next_state.delayed_count, exp_next_delayed)
+
+    def test_all_prefillable_is_not_bypassed_by_chunked_continuation(self):
+        cases = (
+            (
+                "no_wait",
+                None,
+                False,
+                [[1, 0, 2, 2, 4, 0, 1], [1, 0, 2, 2, 4, 0, 0]],
+                None,
+                64,
+                True,
+                "no_wait",
+                None,
+                False,
+            ),
+            (
+                "wait_success",
+                None,
+                False,
+                [[1, 0, 2, 2, 4, 0, 1], [1, 0, 2, 2, 4, 0, 0]],
+                _State(delayed_count=2),
+                64,
+                True,
+                "wait_success",
+                None,
+                False,
+            ),
+            (
+                "slot_condition_delays",
+                None,
+                False,
+                [[1, 0, 7, 4, 2, 0, 1], [1, 0, 7, 4, 2, 0, 0]],
+                None,
+                8,
+                False,
+                "delay",
+                1,
+                False,
+            ),
+            (
+                "queue_condition_delays",
+                0.5,
+                False,
+                [[1, 0, 8, 4, 1, 0, 1], [1, 0, 8, 4, 1, 0, 0]],
+                None,
+                64,
+                False,
+                "delay",
+                1,
+                False,
+            ),
+            (
+                "skip_first_delayer_consumed",
+                None,
+                True,
+                [[1, 0, 7, 4, 2, 0, 1], [1, 0, 7, 4, 2, 0, 0]],
+                None,
+                8,
+                True,
+                "no_wait",
+                None,
+                False,
+            ),
+        )
+        for (
+            name,
+            queue_ratio,
+            initial_skip,
+            rows,
+            prev_state,
+            max_running,
+            exp_allow,
+            exp_reason,
+            exp_next_delayed,
+            exp_skip_after,
+        ) in cases:
+            with self.subTest(name=name):
+                delayer = self._make_delayer(
+                    queue_min_ratio=queue_ratio, skip_first_delayer=initial_skip
+                )
+                delayer._gather_info = MagicMock(return_value=torch.tensor(rows))
+                out = delayer._negotiate_should_allow_prefill_pure(
+                    prev_state=prev_state,
+                    local_prefillable=True,
+                    token_usage=0.8,
+                    running_batch=rows[0][2],
+                    max_prefill_bs=rows[0][3],
+                    max_running_requests=max_running,
+                    waiting_queue_len=rows[0][4],
+                    is_chunked_continuation=True,
+                )
+                self.assertEqual(out.output_allow, exp_allow)
+                self.assertEqual(out.output_reason, exp_reason)
+                self.assertEqual(delayer.skip_first_delayer, exp_skip_after)
+                if exp_next_delayed is None:
+                    self.assertIsNone(out.next_state)
+                else:
+                    self.assertEqual(out.next_state.delayed_count, exp_next_delayed)
 
 
 if __name__ == "__main__":

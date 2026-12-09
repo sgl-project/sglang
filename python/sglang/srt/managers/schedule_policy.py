@@ -1790,17 +1790,6 @@ class PrefillAdder:
                 # Otherwise the chunk itself is shorter than one aligned step;
                 # take it unaligned to make progress.
 
-        # A mid-chunk rank prefills this pass regardless of the delayer
-        # verdict, so report prefillable=True and ignore the result.
-        if self.prefill_delayer_single_pass is not None:
-            self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
-                local_prefillable=True,
-                running_batch=self.running_batch.batch_size(),
-                max_prefill_bs=self.max_prefill_bs,
-                max_running_requests=self.max_running_requests,
-                waiting_queue_len=self.waiting_queue_len,
-            )
-
         if self.chunked_req_limit is not None:
             assert self.chunked_req_limit > 0
             limit = self.chunked_req_limit
@@ -1854,6 +1843,17 @@ class PrefillAdder:
             cached_tokens=req.prefix_len,
         ):
             return req
+        # A continuing chunk runs this pass unconditionally;
+        # signal peers to piggyback instead of delaying.
+        if self.prefill_delayer_single_pass is not None:
+            self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
+                local_prefillable=True,
+                running_batch=self.running_batch.batch_size(),
+                max_prefill_bs=self.max_prefill_bs,
+                max_running_requests=self.max_running_requests,
+                waiting_queue_len=self.waiting_queue_len,
+                is_chunked_continuation=True,
+            )
         # The continuing chunk must fit. Keep reservation outside assert for -O.
         reserved = self._kv_shard_reserve_scratch(
             prefix_len=req.prefix_len, extend_len=new_len
