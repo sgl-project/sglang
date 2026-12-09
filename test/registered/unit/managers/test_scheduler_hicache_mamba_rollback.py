@@ -1,0 +1,314 @@
+"""Rollback deferred Mamba COW state and slot when admission defers."""
+
+import unittest
+from array import array
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import torch
+
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.schedule_policy import AddReqResult
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.mem_cache.base_prefix_cache import (
+    CacheRequestHandle,
+    MatchPrefixParams,
+    MatchResult,
+)
+from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+from sglang.srt.mem_cache.unified_cache.components.base import ComponentType
+from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
+from sglang.srt.runtime_context import get_context
+from sglang.srt.session.session_controller import Session
+from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestSchedulerHiCacheMambaRollback(CustomTestCase):
+    def setUp(self):
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+
+    def _build_fixture(
+        self,
+        *,
+        trigger: str,
+        session: Session | None = None,
+        active_session_slot: SessionSlot | None = None,
+    ):
+        free_mamba_slots = [10, 11, 12]
+
+        class _FakeMambaAlloc:
+            def alloc(self, n):
+                if len(free_mamba_slots) < n:
+                    return None
+                slots = free_mamba_slots[:n]
+                del free_mamba_slots[:n]
+                return torch.tensor(slots, dtype=torch.int64)
+
+            def free(self, idxs):
+                free_mamba_slots.extend(idxs.reshape(-1).tolist())
+
+            def alloc_group_begin(self, count=0):
+                pass
+
+            def alloc_group_end(self):
+                pass
+
+        mamba_alloc = _FakeMambaAlloc()
+        req_to_token_pool = SimpleNamespace(
+            available_size=lambda: 16,
+            mamba_allocator=mamba_alloc,
+        )
+        token_to_kv_pool_allocator = SimpleNamespace(
+            available_size=lambda: 10000,
+            state_slots=mamba_alloc,
+            storage=None,
+            pools_share_memory=False,
+        )
+        storage = StaticKVStorage(req_to_token_pool, token_to_kv_pool_allocator)
+        token_to_kv_pool_allocator.storage = storage
+
+        node_mamba_values = {1: torch.tensor([7], dtype=torch.int64), 0: None}
+        mamba_comp = MambaComponent.__new__(MambaComponent)
+        mamba_comp.component_type = ComponentType.MAMBA
+        mamba_comp.tree_core = SimpleNamespace(
+            get_component_device_value=lambda node, ct: node_mamba_values[node]
+        )
+        mamba_comp._state = lambda: (storage, "mamba")
+
+        current_match_node = [1]
+        req = SimpleNamespace(
+            rid="req_mamba_defer",
+            cache_request_handle=CacheRequestHandle("req_mamba_defer", 0),
+            kv=ReqKvInfo(),
+            session=session,
+            to_finish=None,
+            prefix_len=128,
+            host_hit_length=0,
+            storage_prefetch_last_match_len=512,
+            storage_prefetch_retry_attempts=0,
+            staged_prefetch_plan=None,
+            time_stats=SimpleNamespace(
+                observe_storage_prefetch_ready=Mock(),
+                observe_storage_staging_ready=Mock(),
+            ),
+            finished=lambda: False,
+            lora_id=None,
+            token_indices_to_pool=None,
+            beam_group=None,
+            bidir_prefix_len=-1,
+            input_embeds=None,
+            storage_hit_length=0,
+            storage_hit_start=0,
+            host_hit_is_storage=False,
+        )
+
+        fake_adder = SimpleNamespace(
+            can_run_list=[],
+            preempt_list=[],
+            memory_budget=SimpleNamespace(has_state_slots=False),
+            budget_state=lambda: AddReqResult.CONTINUE,
+            should_defer=Mock(return_value=(trigger == "should_defer")),
+            batch_is_full_after_rejection=Mock(return_value=True),
+            add_one_req=Mock(
+                return_value=(
+                    AddReqResult.NO_TOKEN
+                    if trigger == "no_token"
+                    else AddReqResult.CONTINUE
+                )
+            ),
+        )
+
+        class _WaitingQueue(list):
+            def reorder(self, order=None):
+                if order is not None:
+                    self[:] = list(order)
+
+        sched = Scheduler.__new__(Scheduler)
+        sched.running_batch = SimpleNamespace(
+            is_empty=lambda: True,
+            reqs=[],
+            batch_is_full=False,
+        )
+        sched.waiting_queue = _WaitingQueue([req])
+        sched.chunked_reqs = []
+        sched.disagg_prefill_bootstrap_queue = None
+        sched.disagg_prefill_transfer_queue = []
+        sched._ack_waiting_health_checks = Mock()
+        sched._maybe_log_schedule_decision = Mock()
+        sched.page_size = 128
+        sched.enable_hierarchical_cache = True
+        sched.enable_hicache_storage = True
+        sched.enable_lmcache = False
+        sched.enable_unified_cache_external_linker = False
+        sched.enable_lora = False
+        sched.enable_overlap = False
+        sched.enable_priority_preemption = False
+        sched.priority_scheduling_preemption_threshold = 10
+        sched.max_running_requests = 16
+        sched.max_prefill_bs = 16
+        sched.max_prefill_tokens = 16384
+        sched.chunked_prefill_size = 8192
+        sched.truncation_align_size = 1
+        sched.is_mixed_chunk = False
+        sched.is_hybrid = True
+        sched.is_hybrid_swa = False
+        sched.is_hybrid_gdn = False
+        sched.prefill_delayer = None
+        sched.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
+        sched.enable_kv_cache_events = False
+        sched.enable_metrics = False
+        sched.min_free_slots_delayer = None
+        sched.dynamic_chunk_sizer = None
+        sched.processed_tokens_counter = 0
+        sched.dllm_config = None
+        sched.lora_drainer = None
+        sched.prefill_admission_no_token = False
+        sched.new_token_ratio_tracker = SimpleNamespace(current=0.7)
+        sched.tp_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
+        )
+        sched.policy = SimpleNamespace(
+            calc_priority=Mock(return_value=None),
+            poll_storage_prefetches=Mock(),
+            _bounded_active=False,
+            mark_admission_skipped=Mock(),
+        )
+        sched.req_to_token_pool = req_to_token_pool
+        sched.token_to_kv_pool_allocator = token_to_kv_pool_allocator
+        sched.get_num_allocatable_reqs = lambda *a, **kw: 16
+        sched.get_prefill_adder_class = lambda: lambda *a, **kw: fake_adder
+
+        buffer_pipeline = SimpleNamespace(
+            prepare_staged_prefetch=Mock(
+                return_value=(False if trigger == "staged_shrunk" else True)
+            ),
+            has_staged=Mock(return_value=False),
+        )
+        tree_cache = SimpleNamespace(
+            page_size=128,
+            req_to_token_pool=req_to_token_pool,
+            buffer_pipeline=buffer_pipeline,
+            storage_prefetch_retries=None,
+            check_prefetch_progress=Mock(return_value=True),
+            pop_prefetch_loaded_span=Mock(return_value=(0, 0)),
+            free_kv_row=Mock(),
+        )
+        streaming_session = StreamingSession(tree_cache)
+        if session is not None and active_session_slot is not None:
+            streaming_session.slots[session.session_id] = active_session_slot
+        tree_cache.session = streaming_session
+        sched.tree_cache = tree_cache
+        sched._prefetch_after_device_hit_loss = Mock(
+            return_value=(trigger == "device_hit_loss")
+        )
+
+        def init_next_round_input(tc, *, defer_cow_slot: bool = False):
+            params = MatchPrefixParams(
+                key=RadixKey(array("q", [1] * 256)),
+                cow_mamba=True,
+                req=req,
+                defer_cow_slot=defer_cow_slot,
+            )
+            session_res = tc.session.try_match_prefix(params)
+            if session_res is not None:
+                req.prefix_len = session_res.device_prefix_len
+                return
+            node = current_match_node[0]
+            req.prefix_len = 128 if node == 1 else 0
+            res = MatchResult(
+                device_prefix_len=req.prefix_len,
+                last_device_node=node,
+                last_host_node=node,
+                best_match_node=node,
+            )
+            mamba_comp.finalize_match_result_in_cache(params, res)
+
+        req.init_next_round_input = init_next_round_input
+        return sched, req, free_mamba_slots, current_match_node
+
+    def _run_admission_defer_case(
+        self, trigger: str, *, session: Session | None = None
+    ):
+        sched, req, free_mamba_slots, _ = self._build_fixture(
+            trigger=trigger, session=session
+        )
+
+        plan = sched.get_new_batch_prefill(sched.running_batch)
+
+        self.assertIsNone(plan.batch_to_run)
+        self.assertIsNone(req.kv.mamba_pool_idx)
+        self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
+        self.assertIsNone(req.kv.mamba_cow_src_index)
+        self.assertFalse(req.kv.mamba_needs_clear)
+
+    def test_rollback_on_should_defer_with_defer_cow_slot_false(self):
+        self._run_admission_defer_case("should_defer")
+
+    def test_rollback_on_device_hit_loss_refetch(self):
+        self._run_admission_defer_case("device_hit_loss")
+
+    def test_rollback_on_staged_prefetch_shrunk(self):
+        self._run_admission_defer_case("staged_shrunk")
+
+    def test_non_streaming_session_rollback_frees_fresh_slot(self):
+        session = Session(
+            capacity_of_str_len=1024, session_id="sess-plain", streaming=False
+        )
+        self._run_admission_defer_case("staged_shrunk", session=session)
+
+    def test_streaming_session_first_turn_rollback_frees_new_slot(self):
+        session = Session(
+            capacity_of_str_len=1024, session_id="sess-stream-turn1", streaming=True
+        )
+        self._run_admission_defer_case("staged_shrunk", session=session)
+
+    def test_streaming_session_borrowed_slot_preserved_on_rejection(self):
+        session = Session(
+            capacity_of_str_len=1024, session_id="sess-stream-turn2", streaming=True
+        )
+        borrowed_slot_idx = torch.tensor(99, dtype=torch.int64)
+        active_slot = SessionSlot(
+            kv=ReqKvInfo(
+                req_pool_idx=1,
+                kv_allocated_len=128,
+                kv_committed_len=128,
+                cache_protected_len=128,
+                mamba_pool_idx=borrowed_slot_idx,
+            )
+        )
+        sched, req, free_mamba_slots, _ = self._build_fixture(
+            trigger="no_token",
+            session=session,
+            active_session_slot=active_slot,
+        )
+
+        # First attempt: req.kv starts fresh (holds_mamba=False), borrows
+        # active_slot.kv inside init_next_round_input(), then gets rejected.
+        plan1 = sched.get_new_batch_prefill(sched.running_batch)
+
+        self.assertIsNone(plan1.batch_to_run)
+        self.assertIs(req.kv, active_slot.kv)
+        self.assertEqual(int(active_slot.kv.mamba_pool_idx.item()), 99)
+        self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
+
+        # Second attempt (retry): req.kv is already active_slot.kv before match.
+        plan2 = sched.get_new_batch_prefill(sched.running_batch)
+
+        self.assertIsNone(plan2.batch_to_run)
+        self.assertIs(req.kv, active_slot.kv)
+        self.assertEqual(int(active_slot.kv.mamba_pool_idx.item()), 99)
+        self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
+
+
+if __name__ == "__main__":
+    unittest.main()

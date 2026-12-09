@@ -5173,13 +5173,30 @@ class Scheduler(
             f"picked-rids={picked_rids}{more}"
         )
 
-    def _drop_unadmitted_match(self, req: Req) -> None:
+    def _drop_unadmitted_match(
+        self,
+        req: Req,
+        *,
+        had_mamba_before: bool = False,
+        kv_before: Optional[object] = None,
+    ) -> None:
         """Undo what the prefix match staged for a request this pass does not admit."""
-        # init_next_round_input() may stage deferred Mamba COW/clear metadata,
-        # and take a state slot a session does not own.
+        # init_next_round_input() may stage deferred Mamba COW/clear metadata
+        # and allocate a fresh device state slot before admission defers or
+        # rejects the request. Only roll back slots allocated in this round;
+        # preserve pre-existing slots and slots borrowed from a streaming
+        # session.
+        tree_session = getattr(self.tree_cache, "session", None)
+        borrowed_session_slot = (
+            tree_session.borrowed_slot(req) is not None
+            if tree_session is not None
+            else False
+        )
+        if borrowed_session_slot or (kv_before is not None and req.kv is not kv_before):
+            return
         req.kv.mamba_cow_src_index = None
         req.kv.mamba_needs_clear = False
-        if req.kv.holds_mamba and req.session is None:
+        if req.kv.holds_mamba and not had_mamba_before:
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).release_state_slot(req)
@@ -5493,22 +5510,27 @@ class Scheduler(
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
 
+            kv_before = req.kv
+            had_mamba_before = bool(getattr(kv_before, "holds_mamba", False))
             # On a shared memory or state-aware pool, the match takes no state
             # slot: admission prices it, and the slot is bound with the row. A
-            # request this pass leaves queued drops the copy its match staged.
+            # request this pass leaves queued drops the copy (and any state slot
+            # taken when defer_cow_slot is False) its match staged.
             defer_cow_slot = state_aware_admission or shares_memory(
                 self.token_to_kv_pool_allocator
             )
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
             if adder.should_defer(req):
-                if defer_cow_slot:
-                    self._drop_unadmitted_match(req)
+                self._drop_unadmitted_match(
+                    req, had_mamba_before=had_mamba_before, kv_before=kv_before
+                )
                 break
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):
-                if defer_cow_slot:
-                    self._drop_unadmitted_match(req)
+                self._drop_unadmitted_match(
+                    req, had_mamba_before=had_mamba_before, kv_before=kv_before
+                )
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
                 continue
@@ -5516,8 +5538,9 @@ class Scheduler(
                 staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
-                    if defer_cow_slot:
-                        self._drop_unadmitted_match(req)
+                    self._drop_unadmitted_match(
+                        req, had_mamba_before=had_mamba_before, kv_before=kv_before
+                    )
                     if bounded_active:
                         self.policy.mark_admission_skipped(req)
                     continue
@@ -5547,7 +5570,9 @@ class Scheduler(
                 # lifecycle and freeing them here causes double-free.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
-                    self._drop_unadmitted_match(req)
+                    self._drop_unadmitted_match(
+                        req, had_mamba_before=had_mamba_before, kv_before=kv_before
+                    )
                     if res == AddReqResult.NO_TOKEN:
                         self.prefill_admission_no_token = True
                 if res == AddReqResult.UNSCHEDULABLE and not added:
