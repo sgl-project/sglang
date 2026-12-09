@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
         UocrSchedulerRuntime,
@@ -180,10 +180,35 @@ class RequestRetirer:
         # Counted before the media goes: the output sent after still reports it.
         req.get_mm_token_counts()
         req.release_mm_inputs_on_abort()
-        if req.session is not None and req.session.streaming:
-            req.session.abort_req()
+        if req.session is not None:
+            if req.session.streaming:
+                req.session.abort_req()
+            elif req.dllm_config is not None and req.session.turns.get(req.rid) is req:
+                req.session.turns.pop(req.rid, None)
         if self.uocr_runtime is not None:
             self.uocr_runtime.on_req_dropped(req)
+
+
+def stream_then_release(
+    stream: Callable[[], None],
+    reqs: Sequence[Req],
+    release_ops: List[Callable[[], None]],
+) -> None:
+    """Send reqs, then run release_ops with each req's pre-send finished_len."""
+    lens_before = [req.finished_len for req in reqs]
+    stream()
+    lens_sent = [req.finished_len for req in reqs]
+    for req, finished_len in zip(reqs, lens_before):
+        req.finished_len = finished_len
+    run_release_ops(release_ops)
+    for req, finished_len in zip(reqs, lens_sent):
+        req.finished_len = finished_len
+
+
+def run_release_ops(release_ops: List[Callable[[], None]]) -> None:
+    for op in release_ops:
+        op()
+    release_ops.clear()
 
 
 def _leave_owner_list(req: Req) -> None:

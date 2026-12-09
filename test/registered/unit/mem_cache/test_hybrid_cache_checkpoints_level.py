@@ -8,8 +8,9 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -35,7 +36,7 @@ from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 PROMPT = list(range(1, 17))
 
@@ -157,6 +158,17 @@ class TestRequestEndCheckpoints(CustomTestCase):
         cache.unlock(req.lock)
         cache.sanity_check()
 
+    def test_level2_checkpoints_a_streaming_turn_that_shares_its_history(self):
+        """A streaming turn's finish inserts nothing, so a deferred checkpoint
+        would never reach the tree."""
+        cache, allocator, pool = _build(2)
+        req = _running_req(cache, allocator, pool, up_to=8)
+        req.shares_history = True
+        cache.checkpoint(req, up_to=8)
+        self.assertEqual(_cached_len(cache, PROMPT), 8)
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
     def test_level2_keeps_every_chunk_with_sliding_window(self):
         cache, allocator, pool = _build(
             2,
@@ -237,7 +249,6 @@ class _SpecRequest:
         self.req = req
         self.processor = SchedulerBatchResultProcessor(
             is_generation=True,
-            disaggregation_mode=None,
             model_config=SimpleNamespace(
                 think_end_ids=None, self_opened_think_start_ids=None
             ),
@@ -345,7 +356,6 @@ class _SpecRequest:
         )
         result.num_correct_drafts_per_req_cpu = [accept_len - 1]
         result.num_non_draft_tokens_per_req = 1
-        result.grammar_retained_tokens = None
         self.processor._handle_finish_state_updated_req(
             req, batch, result, 0, None, accept_len
         )

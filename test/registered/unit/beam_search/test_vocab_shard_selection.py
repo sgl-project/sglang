@@ -46,14 +46,22 @@ def _check_shards(rank, store):
                 )
                 local.copy_(reference)
             scores, tokens = _select_vocab_shards(
-                local[:groups], local[groups:], width, vocab_size, group, workspace
+                local[:groups],
+                local[groups:],
+                width,
+                vocab_size,
+                group,
+                workspace,
+                use_row_logsumexp_kernel=False,
             )
             torch.testing.assert_close(local, reference, rtol=0, atol=0)
             full = logits[:, :vocab_size].float()
             for i in range(groups):
                 tail = groups + i * (width - 1)
                 expected_scores, expected_tokens = _rows_topk_logprobs(
-                    (full[i : i + 1], full[tail : tail + width - 1]), 2 * width
+                    (full[i : i + 1], full[tail : tail + width - 1]),
+                    2 * width,
+                    use_row_logsumexp_kernel=False,
                 )
                 torch.testing.assert_close(scores[i], expected_scores, rtol=0, atol=0)
                 torch.testing.assert_close(tokens[i], expected_tokens)

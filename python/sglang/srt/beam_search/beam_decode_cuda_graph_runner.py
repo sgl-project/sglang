@@ -30,6 +30,7 @@ import torch
 from sglang.srt.beam_search import shared_context_attention
 from sglang.srt.beam_search.forward_inputs import (
     BeamForwardInputs,
+    asks_logits_in_lm_head_dtype,
     beam_vocab_shards_enabled,
 )
 from sglang.srt.beam_search.shared_context_attention import (
@@ -48,6 +49,9 @@ from sglang.srt.model_executor.runner_utils.capture_mode import (
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.shared_context_attention_variable_width import (
+        VariableWidthSharedContextInput,
+    )
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -247,18 +251,23 @@ class FixedWidthSharedContextInput:
 
 
 class BeamGraphInputs:
-    """The buffers the beam graphs read: one input per BeamForwardInputs field,
-    None when no graph reads its field."""
+    """What the beam graphs are captured with: one buffer per BeamForwardInputs
+    tensor field, None when no graph reads its field, and whether the graphs
+    return their logits in the LM head's dtype."""
 
     def __init__(
         self,
         *,
         trie_levels_input: Optional[TrieLevelsInput],
-        shared_context_input: Optional[FixedWidthSharedContextInput],
+        shared_context_input: Optional[
+            FixedWidthSharedContextInput | VariableWidthSharedContextInput
+        ],
+        logits_in_lm_head_dtype: bool,
         vocab_shards: bool = False,
     ):
         self.trie_levels_input = trie_levels_input
         self.shared_context_input = shared_context_input
+        self._logits_in_lm_head_dtype = logits_in_lm_head_dtype
         self.vocab_shards = vocab_shards
 
     def _inputs_with_batch_values(self, beam: BeamForwardInputs):
@@ -288,6 +297,7 @@ class BeamGraphInputs:
                 if self.shared_context_input is None
                 else self.shared_context_input.prepare_capture_inputs(graph_size)
             ),
+            logits_in_lm_head_dtype=self._logits_in_lm_head_dtype,
         )
 
     def can_replay(self, beam: BeamForwardInputs, *, graph_size: int) -> bool:
@@ -314,9 +324,14 @@ class BeamGraphInputs:
         if shared_context_attention.enabled() and (
             shared_context_attention.supports_shared_context(model_runner)
         ):
-            shared_context_input = FixedWidthSharedContextInput.create(
-                model_runner, max_rows=max_rows
-            )
+            input_class = FixedWidthSharedContextInput
+            if shared_context_attention.selected_kernel().variable_width:
+                from sglang.srt.beam_search import (
+                    shared_context_attention_variable_width as variable_width,
+                )
+
+                input_class = variable_width.VariableWidthSharedContextInput
+            shared_context_input = input_class.create(model_runner, max_rows=max_rows)
             if shared_context_input is None:
                 # Every all-beam batch carries shared-context metadata here, so a
                 # graph without that input would never replay.
@@ -342,6 +357,10 @@ class BeamGraphInputs:
             trie_levels_input=trie_levels_input,
             shared_context_input=shared_context_input,
             vocab_shards=vocab_shards,
+            logits_in_lm_head_dtype=asks_logits_in_lm_head_dtype(
+                model_runner.model_config,
+                runs_shared_context_attention=shared_context_input is not None,
+            ),
         )
 
 
@@ -350,8 +369,9 @@ class BeamDecodeCudaGraphRunner(DecodeCudaGraphRunner):
 
     With shared-context attention, a beam graph replays only a batch whose
     requests all have SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH and whose rows equal a
-    captured size. With the compact trie head alone, requests may differ in width
-    and the batch pads like any decode batch. Other batches run as on the parent.
+    captured size. With a variable-width kernel (SGLANG_BEAM_SHARED_CONTEXT_KERNEL)
+    or the compact trie head alone, requests may differ in width and the batch pads
+    like any decode batch. Other batches run as on the parent.
     """
 
     @staticmethod

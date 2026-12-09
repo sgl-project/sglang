@@ -305,12 +305,16 @@ sglang generate \
 
 **48-step (V4_QUALITY_48 preset)**
 
+Ideogram 4 derives the step count from the preset, so select the preset instead of passing `--num-inference-steps`. `sglang generate` reads it from a config file:
+
 ```bash
+echo "preset: V4_QUALITY_48" > ideogram_quality.yaml
+
 sglang generate \
     --model-path ideogram-ai/ideogram-4-fp8 \
     --prompt "A serene mountain lake at golden hour, photorealistic" \
     --height 1024 --width 1024 \
-    --num-inference-steps 48 \
+    --config ideogram_quality.yaml \
     --dit-cpu-offload false \
     --progressive-mode dct_rewind \
     --progressive-levels 1 \
@@ -350,7 +354,7 @@ gen = DiffGenerator.from_pretrained(
 )
 result = gen.generate(sampling_params_kwargs={
     "prompt": "A serene mountain lake at golden hour, photorealistic",
-    "num_inference_steps": 48,
+    "preset": "V4_QUALITY_48",
     "height": 1024,
     "width": 1024,
     "progressive_mode": "dct_rewind",

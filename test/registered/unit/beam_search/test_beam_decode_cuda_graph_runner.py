@@ -46,6 +46,7 @@ def _inputs(max_rows, *, trie_head=True) -> BeamGraphInputs:
         shared_context_input=FixedWidthSharedContextInput(
             max_rows=max_rows, device="cpu", config=CONFIG
         ),
+        logits_in_lm_head_dtype=False,
     )
 
 
@@ -76,7 +77,10 @@ def _metadata(prompt_lens, decode_lens, width=2) -> BeamAttentionMetadata:
 class TestBeamGraphInputs(CustomTestCase):
     def test_vocab_shard_graph_only_replays_its_own_output_format(self):
         graph = BeamGraphInputs(
-            trie_levels_input=None, shared_context_input=None, vocab_shards=True
+            trie_levels_input=None,
+            shared_context_input=None,
+            logits_in_lm_head_dtype=False,
+            vocab_shards=True,
         )
         self.assertTrue(graph.prepare_capture_inputs(8).vocab_shards)
         self.assertTrue(

@@ -2,6 +2,7 @@
 title: MiMo-V2.6
 description: "Deploy MiMo-V2.6-Flash and Pro with SGLang on NVIDIA H200 and B300 GPUs, using MXFP4 MoE weights, BF16 routing, DFlash decoding, and a 1M-token context window."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment
