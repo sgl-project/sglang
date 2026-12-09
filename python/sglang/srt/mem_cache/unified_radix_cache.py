@@ -4281,8 +4281,8 @@ class UnifiedRadixCache(BasePrefixCache):
             request = operation.handle
             info = self.ongoing_prefetch.get(request)
             hit_tokens = operation.storage_hit_count
-            if info is None:
-                return True  # aborted/cleaned; nothing to retry
+            if info is None or info.operation is not operation:
+                return True  # aborted/cleaned or superseded by retry; nothing to retry
             if operation.is_terminated():
                 if operation.deadline_expired:
                     # Cut by the tick vote while parked: same reason as the poll.
@@ -4415,8 +4415,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 request = operation.handle
                 hit_tokens = operation.storage_hit_count
                 info = self.ongoing_prefetch.get(request)
-                if info is None:
-                    if hit_tokens > 0:
+                if info is None or info.operation is not operation:
+                    if info is None and hit_tokens > 0:
                         self.discard_storage_prefetch_accounting(request)
                     continue
                 self._record_storage_swa_gap(operation)
