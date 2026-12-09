@@ -85,6 +85,18 @@ class TestQsaCudaSplitkDecode(CustomTestCase):
     def test_large_batch(self):
         self._check(64, 8, 1, 256, 512, [300 + 37 * i for i in range(64)])
 
+    def test_fixed_splits_are_batch_invariant(self):
+        # Deterministic inference pins the split count: row 0 alone and inside
+        # a 64-row batch must give the same bits.
+        args = _case(64, 8, 1, 256, 2048, [1500 + 11 * i for i in range(64)])
+        splits = backend._DETERMINISTIC_DECODE_SPLITS
+        full = sparse_gqa_decode_splitk_triton(*args, num_splits=splits)
+        one = sparse_gqa_decode_splitk_triton(
+            *(a[:1] if torch.is_tensor(a) and a.shape[0] == 64 else a for a in args),
+            num_splits=splits,
+        )
+        self.assertTrue(torch.equal(full[:1], one))
+
 
 class TestQsaSplitkDecodeGate(CustomTestCase):
     def _gate(
@@ -123,6 +135,13 @@ class TestQsaSplitkDecodeGate(CustomTestCase):
 
     def test_non_cuda_device(self):
         self.assertFalse(self._gate(device="cpu"))
+
+    def test_deterministic_inference_pins_the_split_count(self):
+        for det, want in ((True, backend._DETERMINISTIC_DECODE_SPLITS), (False, None)):
+            with mock.patch.object(
+                backend, "is_batch_invariant_mode_enabled", return_value=det
+            ):
+                self.assertEqual(backend._splitk_decode_num_splits(), want)
 
     def test_hip_follows_its_own_switch(self):
         self.assertTrue(self._gate(hip=True, capability=(9, 4), cuda_env=False))

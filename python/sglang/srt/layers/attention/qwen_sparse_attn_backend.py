@@ -200,6 +200,17 @@ def _use_splitk_decode(device: torch.device, kv_dtype: torch.dtype) -> bool:
     return kv_dtype != torch.float8_e4m3fn or capability >= (8, 9)
 
 
+# The default split count follows the batch size; a fixed one keeps every row's
+# reduction order, so under deterministic inference a row has the same bits in any batch.
+_DETERMINISTIC_DECODE_SPLITS = 16
+
+
+def _splitk_decode_num_splits() -> Optional[int]:
+    if is_batch_invariant_mode_enabled():
+        return _DETERMINISTIC_DECODE_SPLITS
+    return None
+
+
 @lru_cache(maxsize=1)
 def _resolve_flydsl_sparse_decode():
     """The fused gfx950 FlyDSL decode module, or None when off or unavailable."""
@@ -2416,6 +2427,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 metadata.sequence_lengths,
                 layer.scaling,
+                num_splits=_splitk_decode_num_splits(),
             )
             return output.reshape(q.shape[0], -1)
 
