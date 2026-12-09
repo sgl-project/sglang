@@ -149,8 +149,20 @@ class PostLoad:
                 f"Paged experts: {type(self.base_method).__name__} leaves no per-expert "
                 "tensors after loading"
             )
+        return self.repacked_rows(names, len(experts), out)
+
+    def repacked_rows(self, names, count, out):
+        """Return the first ``count`` expert rows after repacking.
+
+        Update ``self.rows_like`` to describe the returned row layout.
+        If ``out`` is provided, fill its buffers and return it.
+
+        Override this method when the host store must preserve a physical
+        layout that ordinary tensor slicing and copying would change.
+        """
+        layer = self.layer
         self.rows_like = rows_like(layer, names)
-        given = {name: getattr(layer, name).data[: len(experts)] for name in names}
+        given = {name: getattr(layer, name).data[:count] for name in names}
         if out is None:
             return given
         for name, rows_ in out.items():
@@ -160,7 +172,8 @@ class PostLoad:
     def create_store(self):
         """Allocate a host store for all experts using the row layout in ``self.rows_like``.
 
-        Override this method when the backend needs its own host memory pool.
+        Override this method when the backend needs its own host memory pool
+        or the store needs extra metadata to copy packed rows into device slots.
         """
         return HostExpertStore(self.rows_like, self.loads.num_experts)
 

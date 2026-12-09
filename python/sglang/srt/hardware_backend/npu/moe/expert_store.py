@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 import math
 import struct
 import threading
 import weakref
+from dataclasses import dataclass
 
 import torch
 from typing_extensions import override
 
 from sglang.kernels.ops.moe import paged_experts_npu as npu
 from sglang.srt.layers.moe.paged_experts.formats import PostLoad
-from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
+from sglang.srt.layers.moe.paged_experts.store import HostExpertStore, rows_like
 from sglang.srt.utils.device import is_pin_memory_available
 
 logger = logging.getLogger(__name__)
@@ -28,11 +30,20 @@ def _layout_key(num_experts: int, rows) -> tuple:
 
 
 def _estimate_layout_bytes(layout_key: tuple) -> int:
-    """Physical bytes for one layer of ND rows."""
+    """Upper-bound physical bytes for one layer before post-load NZ repacking."""
     num_experts, rows = layout_key
     total = 0
     for _, (shape, dtype) in rows:
-        size = num_experts * math.prod(shape) * dtype.itemsize
+        itemsize = dtype.itemsize
+        if len(shape) >= 2:
+            # FRACTAL_NZ pads the last two dims to fractal tile boundaries (16x16 or 16x32).
+            align = max(16, 32 // max(1, itemsize))
+            m = ((shape[-2] + align - 1) // align) * align
+            n = ((shape[-1] + align - 1) // align) * align
+            row_bytes = math.prod(shape[:-2]) * m * n * itemsize
+        else:
+            row_bytes = math.prod(shape) * itemsize
+        size = num_experts * row_bytes
         total += ((size + 15) // 16) * 16
     return total
 
@@ -162,25 +173,87 @@ def _release(mf_offload, ptr, device):
     mf_offload.free(ptr)
 
 
+@dataclass(frozen=True)
+class _PackedRow:
+    shape: tuple
+    dtype: torch.dtype
+    format: int
+    nbytes: int
+
+
 class NpuPostLoad(PostLoad):
-    """Post-load step that allocates host rows in the NPU MemFabric/ACL store."""
+    """Read post-load tables in the representation the Ascend runner consumes."""
 
     def __init__(self, *args, pool):
         super().__init__(*args)
         self.pool = pool
+        self.packed = {}
+
+    @override
+    def repacked_rows(self, names, count, out):
+        """Extract repacked expert rows after NPU ``process_weights_after_loading``.
+
+        NPU weights may be cast to an opaque physical layout (e.g. ``FRACTAL_NZ``).
+        Bypass torch tensor copies and copy their raw physical bytes via low-level
+        ACL D2H so the CPU store preserves the exact NZ layout; subsequent H2D
+        transfers must likewise bypass torch and write raw bytes directly into
+        NZ-formatted NPU slot storage.
+        """
+        layout = rows_like(self.layer, names)
+        packed = {}
+        for name in names:
+            table = getattr(self.layer, name).data
+            if npu.is_opaque_npu_tensor(table):
+                shape, dtype = layout[name]
+                row = _PackedRow(
+                    shape, dtype, npu.get_npu_format(table), npu.npu_row_nbytes(table)
+                )
+                packed[name] = row
+                layout[name] = ((row.nbytes,), torch.uint8)
+
+        # Later chunks write directly into rows sized by the first repack.
+        if self._runs > 1 and (layout != self.rows_like or packed != self.packed):
+            raise RuntimeError(
+                "Paged experts: Ascend post-load table layout changed between expert chunks"
+            )
+        self.rows_like, self.packed = layout, packed
+
+        result = {} if out is None else out
+        for name in names if out is None else out:
+            table = getattr(self.layer, name).data
+            if name in packed:
+                if out is None:
+                    result[name] = torch.empty(
+                        (count, packed[name].nbytes), dtype=torch.uint8, device="cpu"
+                    )
+                npu.npu_copy_storage_d2h(result[name], table, count)
+            elif out is None:
+                result[name] = table[:count]
+            else:
+                result[name].copy_(table[:count])
+        return result
 
     @override
     def create_store(self):
         return NpuExpertStore(
             self.rows_like,
             self.loads.num_experts,
+            self.packed,
             self.pool,
             layout_key=_layout_key(self.loads.num_experts, self.loads.rows_like),
         )
 
+    @override
+    def finish(self, store):
+        if self.repacks:
+            store.fill_slots(self.layer, self.num_slots)
+        else:
+            super().finish(store)
+
 
 class NpuExpertStore(HostExpertStore):
-    def __init__(self, rows, num_experts, pool, layout_key=None):
+    def __init__(self, rows, num_experts, packed, pool, layout_key=None):
+        self.packed = packed
         sizes = [
             num_experts * math.prod(shape) * dtype.itemsize
             for shape, dtype in rows.values()
@@ -236,7 +309,50 @@ class NpuExpertStore(HostExpertStore):
         self._desc_device = None
         self._desc_event = None
 
-    def _flat_row_pointer(self, table, host):
+    @override
+    def slab_tables(self):
+        return (
+            (name, host) for name, host in self.host.items() if name not in self.packed
+        )
+
+    @override
+    def place_extra_slots(self, layer, num_slots, device):
+        # NZ slot tables must come from the format allocator; bind them to the
+        # temporary auto-size MemPool when one is active so release_slots returns
+        # their segments to the driver.
+        pool = getattr(getattr(layer, "quant_method", None), "_slot_pool", None)
+        ctx = (
+            torch.npu.use_mem_pool(pool)
+            if pool is not None and hasattr(torch.npu, "use_mem_pool")
+            else contextlib.nullcontext()
+        )
+        with ctx:
+            for name, row in self.packed.items():
+                table = npu.npu_alloc_opaque_slot_table(
+                    (num_slots, *row.shape), row.dtype, device, row.format
+                )
+                getattr(layer, name).data = table
+                self._write_rows(name, table, self.host[name][:num_slots])
+
+    def _write_rows(self, name, table, rows, slot=0, non_blocking=False):
+        if name in self.packed:
+            npu.npu_copy_storage_h2d(
+                table,
+                rows,
+                slot_offset=slot,
+                non_blocking=non_blocking,
+                row_bytes=self.packed[name].nbytes,
+            )
+        else:
+            table.narrow(0, slot, len(rows)).copy_(rows, non_blocking=non_blocking)
+
+    def fill_slots(self, layer, num_slots):
+        for name, host in self.host.items():
+            self._write_rows(name, getattr(layer, name).data, host[:num_slots])
+
+    def _flat_row_pointer(self, name, table, host):
+        if name in self.packed:
+            return table.untyped_storage().data_ptr()
         if (
             table.is_contiguous()
             and table.dtype == host.dtype
@@ -252,7 +368,7 @@ class NpuExpertStore(HostExpertStore):
                 continue
             table = getattr(layer, name).data
             size = host[0].numel() * host.element_size()
-            ptr = self._flat_row_pointer(table, host)
+            ptr = self._flat_row_pointer(name, table, host)
             if ptr is None or size % 2:
                 raise RuntimeError(
                     f"Paged experts: Ascend gather needs contiguous physical rows of even size for {name}"
@@ -305,12 +421,12 @@ class NpuExpertStore(HostExpertStore):
             if not use_mf and size % 2:
                 # Triton gather copies 2/4-byte words; fall back only for odd-byte auxiliary tables.
                 for expert, slot in loads:
-                    table.narrow(0, slot, 1).copy_(
-                        host[expert : expert + 1], non_blocking=True
+                    self._write_rows(
+                        name, table, host[expert : expert + 1], slot, non_blocking=True
                     )
                 continue
             source = self.host_device_pointer(host)
-            dest = self._flat_row_pointer(table, host)
+            dest = self._flat_row_pointer(name, table, host)
             if dest is not None:
                 direct.append((source, dest, size))
             else:

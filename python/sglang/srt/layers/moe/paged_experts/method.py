@@ -330,7 +330,8 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
     def _place(self, layer, num_resident: int, slab, offset: int) -> int:
         """Point the slot tables at ``slab`` from ``offset`` and fill them with experts
         0..K-1 from the host store (as the post-load step leaves them)."""
-        for name, host in self.store.host.items():
+        self.store.place_extra_slots(layer, num_resident, slab.device)
+        for name, host in self.store.slab_tables():
             param = getattr(layer, name)
             nbytes = num_resident * _row_bytes(host)
             table = slab[offset : offset + nbytes].view(host.dtype)
@@ -449,7 +450,7 @@ def _slot_table_bytes(method, num_resident: int) -> int:
     """A layer's slot tables for ``num_resident`` experts, each padded to ``_ALIGN``."""
     return sum(
         -(-num_resident * _row_bytes(h) // _ALIGN) * _ALIGN
-        for h in method.store.host.values()
+        for _, h in method.store.slab_tables()
     )
 
 

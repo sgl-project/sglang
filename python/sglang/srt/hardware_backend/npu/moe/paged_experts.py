@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe.expert_store import (
     ExpertPool,
     NpuPostLoad,
@@ -37,15 +36,6 @@ class AscendRunnerContract(CombiningContract):
     def runner_config(self, moe_runner_config, num_slots: int):
         config = self.combining_config(moe_runner_config, num_slots)
         return replace(config, num_experts=num_slots)
-
-    def validate(self, config) -> None:
-        super().validate(config)
-        if not envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.get():
-            raise RuntimeError(
-                "Paged experts on Ascend: set SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 so "
-                "the expert weights stay ND: the host store must equal the GPU rows "
-                "verbatim, which the NZ format cast breaks"
-            )
 
     def check_layer(self, layer, expert_format) -> None:
         from sglang.srt.hardware_backend.npu.quantization.moe_methods import (

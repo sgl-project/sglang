@@ -119,6 +119,32 @@ class HostExpertStore:
             return torch.empty(shape, dtype=dtype, device="cpu")
         return pinned_host(shape, dtype)
 
+    def slab_tables(self):
+        """Return ``(parameter name, host tensor)`` pairs laid out in the shared device slab.
+
+        ``_slot_table_bytes()`` sizes the slab from these tables and ``_place()`` slices their
+        device views from it. For example, with 8 experts and 2 slots, a plain ``FP16[8, 32, 32]``
+        host table gives the runner an ``FP16[2, 32, 32]`` view into the slab.
+
+        Subclasses whose host rows hold an opaque physical format (e.g. Ascend ``FRACTAL_NZ``
+        stored as raw ``uint8[8, 2048]`` bytes while the runner expects an ``FP16[2, 32, 32]``
+        tensor with an NZ format descriptor) should omit those tables here and allocate them
+        in ``place_extra_slots()``.
+        """
+        return self.host.items()
+
+    def place_extra_slots(
+        self, layer, num_slots: int, device: torch.device
+    ) -> None:
+        """Allocate and populate slot tables excluded from ``slab_tables()``.
+
+        Called by ``PagedExpertsMoEMethod._place()`` before slicing the shared device slab
+        (e.g. during ``--paged-experts-num-resident auto`` sizing). Subclasses that omit
+        format-specific tables from ``slab_tables()`` override this to allocate their
+        ``num_slots`` device tables with the required format allocator, bind them onto
+        ``layer``, and copy experts ``0..num_slots - 1`` from the host store.
+        """
+
     @contextlib.contextmanager
     def host_planned(self):
         """Around the planning and the waves of a host-planned step."""
