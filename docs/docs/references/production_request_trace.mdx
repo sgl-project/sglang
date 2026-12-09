@@ -142,7 +142,7 @@ We have already inserted instrumentation points in the tokenizer and scheduler m
         trace_ctx.rebuild_thread_context()
         ```
 
-## Span Names
+## Span names
 
 Each request's root span is named `Req` (`prefill Req` or `decode Req` under PD disaggregation) and records SGLang's request ID as the `rid` attribute. Thread spans are named after the thread and its ranks, e.g. `Scheduler [TP 0] [DP 1]`; the host and pid are attributes.
 
