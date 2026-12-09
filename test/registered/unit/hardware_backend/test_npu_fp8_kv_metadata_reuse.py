@@ -29,9 +29,11 @@ def _load_fp8_classes(prepare_metadata):
         "sglang.kernels.ops.attention.npu_copy_sfa": SimpleNamespace(
             fused_scatter_copy_sparse_flash_attention=Mock(),
             load_copy_sfa_operator=Mock(),
+            load_fp8_copy_sfa_operator=Mock(),
         ),
         "sglang.kernels.ops.attention.npu_lim": SimpleNamespace(
             fused_lightning_indexer_manage=Mock(),
+            load_fp8_lim_operator=Mock(),
             load_fused_lim_operator=Mock(),
         ),
         "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget": SimpleNamespace(

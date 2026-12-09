@@ -5,6 +5,8 @@ from __future__ import annotations
 import torch
 from sgl_kernel_npu.sparsity_driven_kv_offload import unidex_copy_inplace
 
+from sglang.kernels.ops.attention.npu_copy_sfa import load_fp8_copy_sfa_operator
+from sglang.kernels.ops.attention.npu_lim import load_fp8_lim_operator
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
     FP8_KV_ROW_BYTES,
 )
@@ -44,19 +46,7 @@ class FP8MemFabricKVPool(HostKVPool):
 
 
 class FP8DecodeAdapter(LIMDecodeAdapter):
-    @staticmethod
-    def _load_operator():
-        try:
-            from sgl_kernel_npu.operators.indexer.fused_quant_lightning_indexer_manage_full_visible import (
-                fused_quant_lightning_indexer_manage_full_visible as operator,
-            )
-
-            torch.ops.npu.fused_quant_lightning_indexer_manage_full_visible.default
-        except (ImportError, AttributeError) as error:
-            raise RuntimeError(
-                "FP8 KV offload on arch35 requires the paired fully visible LIM wheel."
-            ) from error
-        return operator
+    _load_operator = staticmethod(load_fp8_lim_operator)
 
     def _run_operator(
         self,
@@ -96,25 +86,7 @@ class FP8DecodeAdapter(LIMDecodeAdapter):
 class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
     uses_fp8_kv = True
     _decode_adapter_cls = FP8DecodeAdapter
-
-    @staticmethod
-    def _load_copy_sfa_operator():
-        capabilities = getattr(torch.ops.npu, "a5_copy_sfa_capabilities", None)
-        if capabilities is None or capabilities().get("resident_source_gather") != 1:
-            raise RuntimeError(
-                "FP8 KV offload on arch35 requires the paired native-LIM source-gather CopySFA wheel."
-            )
-        try:
-            from sgl_kernel_npu.operators.attention.fused_quant_scatter_copy_sparse_flash_attention_v2 import (
-                fused_quant_scatter_copy_sparse_flash_attention_v2 as operator,
-            )
-
-            torch.ops.npu.fused_quant_scatter_copy_sparse_flash_attention_v2.default
-        except (ImportError, AttributeError) as error:
-            raise RuntimeError(
-                "FP8 KV offload on arch35 requires the paired native-LIM source-gather CopySFA wheel."
-            ) from error
-        return operator
+    _load_copy_sfa_operator = staticmethod(load_fp8_copy_sfa_operator)
 
     def _init_host_pool(self) -> None:
         self.host_pool = FP8MemFabricKVPool(
