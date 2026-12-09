@@ -82,6 +82,21 @@ def is_empty_image(image: torch.Tensor, tolerance: float = 1e-6) -> bool:
     return max_diff.item() <= tolerance
 
 
+def audio_to_wav(audio: dict) -> bytes:
+    """Encode one ComfyUI AUDIO clip as a float WAV at its original sample rate."""
+    from scipy.io import wavfile
+
+    waveform = audio["waveform"]
+    if waveform.ndim != 3 or waveform.shape[0] != 1:
+        raise ValueError(
+            "Expected a single AUDIO clip with shape [1, channels, samples]"
+        )
+    samples = waveform[0].detach().to(device="cpu", dtype=torch.float32).T.numpy()
+    with io.BytesIO() as wav:
+        wavfile.write(wav, audio["sample_rate"], samples)
+        return wav.getvalue()
+
+
 def get_image_path(image: torch.Tensor) -> str:
     """
     Save tensor image to ComfyUI temp directory as PNG and return the path.
