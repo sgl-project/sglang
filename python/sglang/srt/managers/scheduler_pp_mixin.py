@@ -376,8 +376,9 @@ class SchedulerPPMixin:
     ) -> None:
         """Send the last KV chunk of each request batch finishes when this stage's
         forward of it ends, not when its result returns pp_size - 1 micro-batches
-        later. A non-last stage sends now, fenced on the forward, without aux; the
-        last stage sends with the first token once its D2H lands."""
+        later. A non-last stage sends now, fenced on the forward, without aux (with
+        SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY, once the forward ended);
+        the last stage sends with the first token once its D2H lands."""
         reqs = [
             (i, req)
             for i, req in enumerate(batch.reqs)
@@ -392,14 +393,25 @@ class SchedulerPPMixin:
                     self.model_config.num_hidden_layers, pp_size - 1, pp_size
                 )
             )
-            for _, req in reqs:
+            when_ready = envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY.get()
+            parked = []
+            for i, req in reqs:
                 # A decode rank that never pulls the last stage (decode runs PP)
                 # reads its aux from this stage, so it keeps the result path.
                 sender = req.disagg_kv_sender
                 if sender.kv_mgr.decode_pulls_last_pp_stage(
                     sender.bootstrap_room, last_stage_layers
                 ):
-                    self._pp_pd_send_last_chunk_early(req, launch_event, None)
+                    if when_ready:
+                        parked.append((i, req))
+                    else:
+                        self._pp_pd_send_last_chunk_early(req, launch_event, None)
+            if parked:
+                # A transfer worker is one FIFO thread: a chunk queued now holds
+                # it, and every ready chunk behind it, until this forward ends.
+                self.disagg_prefill_early_send_pending.append(
+                    (batch.forward_iter, launch_event, None, parked)
+                )
             return
         logits_output = result.logits_output
         # Auxiliary output can add customized_info only when the result is
@@ -428,8 +440,9 @@ class SchedulerPPMixin:
     def _pp_pd_flush_early_sends(
         self: Scheduler, block_upto_forward_iter: Optional[int] = None
     ) -> None:
-        """Last stage: send the queued last chunks whose first-token D2H landed;
-        wait for those launched at or before block_upto_forward_iter."""
+        """Send the queued last chunks whose forward ended (on the last stage, whose
+        first-token D2H landed); wait for those launched at or before
+        block_upto_forward_iter."""
         pending = self.disagg_prefill_early_send_pending
         while pending:
             forward_iter, ready, first_tokens, reqs = pending[0]
@@ -444,7 +457,12 @@ class SchedulerPPMixin:
             for i, req in reqs:
                 # Aborted since launch: its result retires it instead.
                 if not is_aborted(req):
-                    self._pp_pd_send_last_chunk_early(req, None, int(first_tokens[i]))
+                    self._pp_pd_send_last_chunk_early(
+                        req,
+                        None,
+                        # A stage before the last queued no token: it sends no aux.
+                        None if first_tokens is None else int(first_tokens[i]),
+                    )
 
     def _pp_pd_send_last_chunk_early(
         self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]

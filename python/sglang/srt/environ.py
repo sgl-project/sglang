@@ -905,6 +905,10 @@ class Envs:
     # forward ends; only the last stage, which samples the first token, sends the aux.
     # Set to 0 to disable; layouts outside the verified set keep the regular path.
     SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND = EnvBool(True)
+    # With the early send above: a stage before the last queues the chunk for its
+    # transfer worker once the forward ended, not at launch, where the FIFO worker
+    # waits for the forward and holds every ready chunk queued behind it.
+    SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY = EnvBool(False)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
