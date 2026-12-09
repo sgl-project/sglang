@@ -450,12 +450,13 @@ python3 -m dynamo.sglang \
 
 ### MI355X deployment measured with SemiAnalysis InferenceX
 
-DFlash V2 on MI355X, measured in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) at concurrency 1–40: TP8·EP8 with the AMD monokernels at low concurrency, TP4·EP4 with HiCache at high concurrency.
+DFlash V2 on MI355X, measured in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) at concurrency 1–58: TP8·EP8 with the AMD monokernels at low concurrency, TP8·EP8 GPU-resident KV at mid concurrency, and TP4·EP4 with HiCache at high concurrency.
 
-- **Container image.** `lmsysorg/sglang-rocm:muse-spark-open-mi355-1106`.
-- **Monokernels.** At low concurrency, add the monokernel flags below.
-- **HiCache.** At high concurrency, add the TP4 HiCache flags below instead. `--hicache-size` is the host tier in GB per rank, so 310 GB needs about 1.24 TB of host memory across the four ranks.
-- **SWA slot reuse.** The HiCache flags set `SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=1`, which frees SWA KV slots that have left the sliding window, so the SWA pool no longer saturates above concurrency 40 and throughput keeps scaling to concurrency 58. They also set `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0`, which avoids `HSA_STATUS_ERROR_OUT_OF_RESOURCES` on the TP4 ranks. The InferenceX points through concurrency 40 ran without these two variables; [InferenceX #5193](https://github.com/SemiAnalysisAI/InferenceX/pull/5193) adds the concurrency 58 point with them.
+- **Container image.** `lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261205`.
+- **Monokernels.** At low concurrency (1–17), add the monokernel flags below.
+- **Mid concurrency.** At concurrency 28–32 on TP8·EP8, add the mid-concurrency flags below instead.
+- **HiCache.** At high concurrency (24–58), add the TP4 HiCache flags below instead. `--hicache-size` is the host tier in GB per rank, so 310 GB needs about 1.24 TB of host memory across the four ranks.
+- **SWA slot reuse.** The HiCache flags set `SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=1`, which frees SWA KV slots that have left the sliding window so the SWA pool no longer saturates above concurrency 40, and `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0`, which avoids `HSA_STATUS_ERROR_OUT_OF_RESOURCES` on the TP4 ranks.
 
 ```bash Command
 SGLANG_USE_AITER=1 \
@@ -487,25 +488,41 @@ python -m sglang.launch_server \
 ```
 
 ```bash Monokernels (low concurrency)
+SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV=0 \
   --enable-amd-monokernel \
   --max-running-requests 2 \
   --cuda-graph-max-bs-decode 2 \
+  --mem-fraction-static 0.88 \
   --prefill-decode-interval 64 \
+  --scheduler-recv-interval 1 \
   --swa-full-tokens-ratio 0.3 \
   --schedule-policy shortest-prefill-first \
   --stream-interval 40
 ```
 
+At concurrency 1–7, set `--max-running-requests 1`, `--cuda-graph-max-bs-decode 1`, leave `--mem-fraction-static`, `--scheduler-recv-interval`, and `--swa-full-tokens-ratio` at their base values, and omit `--stream-interval` at concurrency 1 (use 40 at concurrency 4 and 50 at concurrency 7).
+
+```bash TP8·EP8 (mid concurrency)
+  --max-running-requests 8 \
+  --cuda-graph-max-bs-decode 8 \
+  --chunked-prefill-size 32512 \
+  --max-prefill-tokens 32512 \
+  --mem-fraction-static 0.88 \
+  --prefill-decode-interval 64 \
+  --schedule-policy shortest-prefill-first \
+  --stream-interval 20 \
+  --min-free-slots-delay 4
+```
+
 ```bash HiCache (high concurrency)
-PYTORCH_HIP_ALLOC_CONF=expandable_segments:True \
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 \
 SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=1 \
 HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 \
+SGLANG_USE_AITER_AG=0 \
   --tp-size 4 \
   --ep-size 4 \
   --page-size 128 \
-  --mem-fraction-static 0.86 \
+  --mem-fraction-static 0.84 \
   --chunked-prefill-size 16384 \
   --max-prefill-tokens 16384 \
   --prefill-decode-interval 24 \
@@ -520,6 +537,8 @@ HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 \
   --hicache-io-backend kernel \
   --hicache-mem-layout page_first
 ```
+
+At concurrency 24–36, omit `SGLANG_USE_AITER_AG=0`, set `--mem-fraction-static 0.86`, and set `--max-running-requests` and `--cuda-graph-max-bs-decode` to 48 (concurrency 24), 56 (concurrency 28), or 72 (concurrency 36), with `--prefill-decode-interval 80`, `--scheduler-recv-interval 1`, and `--swa-full-tokens-ratio 0.3` at concurrency 24–28 or `--prefill-decode-interval 48` at concurrency 36.
 
 ### TPU v7 deployment measured with SemiAnalysis InferenceX
 

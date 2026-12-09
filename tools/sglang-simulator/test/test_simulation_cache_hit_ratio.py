@@ -28,6 +28,14 @@ def test_in_process_runner_reports_each_cache_tier(tmp_path):
         runner.benchmark(benchmark_config, dataset=evict_l1_ds)
         metrics = runner.benchmark(benchmark_config, dataset=cached_ds)
         assert metrics["kv_cache_host_hit_ratio"] > 0.95
+        assert metrics["kv_cache_storage_hit_ratio"] == 0
+        restored = [
+            step for step in runner.get_iteration_stats() if step["h2d_load_bytes"] > 0
+        ]
+        assert restored
+        assert all(
+            step["l2_load_latency"] > 0 and step["requests"] for step in restored
+        )
 
         runner.benchmark(benchmark_config, dataset=evict_l2_ds)
         metrics = runner.benchmark(benchmark_config, dataset=cached_ds)
