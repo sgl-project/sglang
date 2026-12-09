@@ -636,10 +636,18 @@ impl Actor {
                 .iter()
                 .filter_map(|(url, owner)| {
                     let c = owner.caps.as_ref()?;
-                    Some(
-                        json!({"worker_url":url,"engine_id":c.engine_id,"engine_epoch":c.epoch,
-                    "cache_generation":c.generation,"discovery_available":owner.available}),
-                    )
+                    let mut entry = json!({
+                        "worker_url": url,
+                        "engine_id": c.engine_id,
+                        "engine_epoch": c.epoch,
+                        "cache_generation": c.generation,
+                        "discovery_available": owner.available,
+                    });
+                    if kind == "capabilities" && owner.available {
+                        entry["namespace"] = json!(c.compatibility.namespace);
+                        entry["public_protocol"] = c.public.as_ref().clone();
+                    }
+                    Some(entry)
                 })
                 .collect();
             return Ok(if kind == "feedback" {

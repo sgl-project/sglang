@@ -598,6 +598,23 @@ async fn linker_prefetch_demote_and_lifecycle_use_advertised_locations() {
     check_transfer("sglang.prefetch", &ssd, &dram, &TOKENS[..3], None);
     assert_eq!(action(&route)["payload"]["allow_partial"], true);
 
+    let advertised = control_data(
+        router
+            .client
+            .get(format!("{}/v1/kv/capabilities", router.url))
+            .bearer_auth("test-control"),
+    )
+    .await;
+    let public = &advertised["owners"][0]["public_protocol"];
+    assert_eq!(
+        public["pin_protections"],
+        json!([{"tier":"gpu","condition":"eviction_exclusion"}])
+    );
+    assert_eq!(
+        public["paths"],
+        json!({"sglang.prefetch":[["storage_ssd","storage_dram"]],"sglang.demote":[["gpu","storage"]]})
+    );
+
     for (event, revision, kind, source, destination) in [
         ("prepare", 2, "sglang.prefetch", &ssd, &dram),
         ("resume", 3, "sglang.prefetch", &ssd, &dram),
