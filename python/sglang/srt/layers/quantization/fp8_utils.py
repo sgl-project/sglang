@@ -19,6 +19,10 @@ from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
     use_hopper_fp8_block_gemv,
     use_hopper_fp8_block_gemv_side,
 )
+from sglang.kernels.ops.gemm.sm120_fp8_block128_gemv import (
+    sm120_fp8_block128_gemv,
+    use_sm120_fp8_block128_gemv,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     dequant_group_fp8_to_bf16,
     fp8_dtype,
@@ -58,6 +62,7 @@ from sglang.srt.utils import (
     is_musa,
     is_npu,
     is_sail,
+    is_sm120,
     is_xpu,
 )
 from sglang.srt.utils.aiter import (
@@ -1808,6 +1813,13 @@ def cutlass_w8a8_block_fp8_linear_with_fallback(
     input_2d = input.view(-1, input.shape[-1])
     output_shape = [*input.shape[:-1], weight.shape[0]]
 
+    if _use_sm120_fp8_block128_gemv(input_2d, weight, weight_scale, block_size):
+        q_input, x_scale = sglang_per_token_group_quant_fp8(input_2d, block_size[1])
+        output = sm120_fp8_block128_gemv(q_input, x_scale, weight, weight_scale)
+        if bias is not None:
+            output += bias
+        return output.view(*output_shape)
+
     # Quantize into row-padded buffers so the sgl-kernel wrapper's per-call
     # pad_tensor() on mat_a / scales_a short-circuits (saves 2x fill + 2x cat
     # kernels per GEMM). weight_scale.T is left as a K-major view because the
@@ -1836,6 +1848,35 @@ def _ue8m0_deepgemm_skips_block32(
     if list(block_size) != [32, 32] or not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0:
         return False
     return input_scale is not None or not getattr(weight_scale, "power_of_two", False)
+
+
+def _use_sm120_fp8_block128_gemv(
+    input_2d: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    block_size: List[int],
+) -> bool:
+    if envs.SGLANG_DISABLE_SM120_FP8_BLOCK128_GEMV.get() or not is_sm120():
+        return False
+    if not (
+        input_2d.dtype == torch.bfloat16
+        and weight.dtype == torch.float8_e4m3fn
+        and weight_scale.dtype == torch.float32
+        and input_2d.is_contiguous()
+        and weight.is_contiguous()
+        and weight_scale.is_contiguous()
+        and use_sm120_fp8_block128_gemv(
+            input_2d.shape[0], weight.shape[0], weight.shape[1], block_size
+        )
+    ):
+        return False
+    # M=1 takes a different kernel than M>1, so a request's output would depend
+    # on its batch; batch-invariant and deterministic modes keep CUTLASS.
+    from sglang.srt.layers.quantization.mxfp8_input import (
+        batch_invariant_or_deterministic,
+    )
+
+    return not batch_invariant_or_deterministic()
 
 
 def _fp8_block_gemv_enabled() -> bool:
