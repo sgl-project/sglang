@@ -18,7 +18,7 @@ import logging
 import re
 from array import array
 from collections import defaultdict
-from copy import copy
+from copy import deepcopy
 from functools import partial
 from typing import Callable, Iterable, List, Optional, Tuple, Union
 
@@ -1304,14 +1304,24 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         else:
             vision_quant_config = None
             if quant_config is not None and quant_config.quantizes_vision_encoder():
-                vision_quant_config = copy(quant_config)
-                # Derived models may disable the language-name mapper while
-                # retaining this vision tower and its checkpoint names.
-                vision_quant_config.apply_weight_name_mapper(
-                    Qwen3VLForConditionalGeneration.hf_to_sglang_mapper
-                )
+                if (
+                    self.hf_to_sglang_mapper
+                    is Qwen3VLForConditionalGeneration.hf_to_sglang_mapper
+                ):
+                    # The loader already applied this mapper to quant_config.
+                    vision_quant_config = quant_config
+                else:
+                    # Derived models may disable or replace the language-name
+                    # mapper while retaining this vision tower and its
+                    # checkpoint names.
+                    vision_quant_config = deepcopy(quant_config)
+                    vision_quant_config.apply_weight_name_mapper(
+                        Qwen3VLForConditionalGeneration.hf_to_sglang_mapper
+                    )
             self.visual = Qwen3VLMoeVisionModel(
                 config.vision_config,
+                # NOTE: Qwen3-VL vision encoder currently supports BitsAndBytes 4-bit quantization.
+                # Other quantization methods (e.g., GPTQ, AWQ) are untested and may not be supported.
                 quant_config=vision_quant_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 prefix=add_prefix("model.visual", prefix),

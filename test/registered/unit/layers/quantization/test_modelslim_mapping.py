@@ -149,28 +149,20 @@ class TestModelSlimMapping(CustomTestCase):
                 SimpleNamespace(output_sizes=[8, 4]), parent + "index_qkv_proj"
             )
 
-    def test_qwen_vision_receives_mapped_copy_only_for_opt_in_configs(self):
-        """Vision-capable configs use vision names without changing the language config."""
+    _CHECKPOINT_NAME = "model.visual.blocks.0.attn.qkv.weight"
+    _RUNTIME_NAME = "visual.blocks.0.attn.qkv_proj.weight"
+
+    @staticmethod
+    def _vision_quant_config(model_cls, quant_config):
+        """Build ``model_cls`` with a stub vision tower; return its quant config."""
         from sglang.srt.configs.qwen3_vl import Qwen3VLConfig
-        from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
         from sglang.srt.models import qwen3_vl
         from sglang.srt.runtime_context import get_context, get_parallel
-
-        class VisionOptInConfig(W8A8Int8Config):
-            def quantizes_vision_encoder(self) -> bool:
-                return True
-
-            def apply_weight_name_mapper(self, mapper):
-                self.quant_description = mapper.apply_dict(self.quant_description)
 
         config = Qwen3VLConfig(vision_config={"deepstack_visual_indexes": []})
         config.encoder_only = True
         config.rope_scaling = {}
         config.vocab_size = config.text_config.vocab_size
-        checkpoint_name = "model.visual.blocks.0.attn.qkv.weight"
-        runtime_name = "visual.blocks.0.attn.qkv_proj.weight"
-        description = {checkpoint_name: "W8A8"}
-
         with (
             get_context().override_server_args(),
             get_parallel().override(pp_group=None),
@@ -178,22 +170,93 @@ class TestModelSlimMapping(CustomTestCase):
                 qwen3_vl, "Qwen3VLMoeVisionModel", return_value=torch.nn.Identity()
             ) as vision,
         ):
-            qwen3_vl.Qwen3VLForConditionalGeneration(config, W8A8Int8Config({}))
-            self.assertIsNone(vision.call_args.kwargs["quant_config"])
+            model_cls(config, quant_config)
+        return vision.call_args.kwargs["quant_config"]
 
-            for quant_config in (
-                VisionOptInConfig(dict(description)),
-                ModelSlimConfig(dict(description)),
-            ):
-                with self.subTest(config_type=type(quant_config).__name__):
-                    qwen3_vl.Qwen3VLForConditionalGeneration(config, quant_config)
-                    vision_config = vision.call_args.kwargs["quant_config"]
-                    self.assertIsInstance(vision_config, type(quant_config))
-                    self.assertIsNot(vision_config, quant_config)
-                    self.assertEqual(
-                        vision_config.quant_description[runtime_name], "W8A8"
+    @staticmethod
+    def _opt_in_config_types():
+        from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
+
+        class VisionOptInConfig(W8A8Int8Config):
+            """Maps names again on every call, unlike ModelSlim."""
+
+            def quantizes_vision_encoder(self) -> bool:
+                return True
+
+            def apply_weight_name_mapper(self, mapper):
+                self.quant_description = mapper.apply_dict(self.quant_description)
+
+        class NestedOptInConfig(VisionOptInConfig):
+            """Maps a nested dict in place."""
+
+            def apply_weight_name_mapper(self, mapper):
+                layers = self.quant_description["layers"]
+                mapped = mapper.apply_dict(layers)
+                layers.clear()
+                layers.update(mapped)
+
+        return W8A8Int8Config, VisionOptInConfig, NestedOptInConfig
+
+    def test_qwen_vision_shares_the_loader_mapped_config(self):
+        """The base class reuses the config the loader mapped, mapped once."""
+        from sglang.srt.models import qwen3_vl
+
+        W8A8Int8Config, VisionOptInConfig, _ = self._opt_in_config_types()
+        model_cls = qwen3_vl.Qwen3VLForConditionalGeneration
+        self.assertIsNone(self._vision_quant_config(model_cls, W8A8Int8Config({})))
+
+        description = {self._CHECKPOINT_NAME: "W8A8"}
+        for quant_config in (
+            VisionOptInConfig(dict(description)),
+            ModelSlimConfig(dict(description)),
+        ):
+            with self.subTest(config_type=type(quant_config).__name__):
+                # As model_loader/loader.py does before building the model.
+                quant_config.apply_weight_name_mapper(model_cls.hf_to_sglang_mapper)
+                vision_config = self._vision_quant_config(model_cls, quant_config)
+                self.assertIs(vision_config, quant_config)
+                self.assertEqual(
+                    vision_config.quant_description[self._RUNTIME_NAME], "W8A8"
+                )
+                self.assertFalse(
+                    any(
+                        "qkv_proj_proj" in name
+                        for name in vision_config.quant_description
                     )
-                    self.assertEqual(quant_config.quant_description, description)
+                )
+
+    def test_qwen_vision_maps_a_copy_without_the_language_mapper(self):
+        """A subclass without the mapper, as Qwen3.5, gets a mapped copy."""
+        from sglang.srt.models import qwen3_vl
+
+        _, VisionOptInConfig, _ = self._opt_in_config_types()
+
+        class NoMapperQwen3VL(qwen3_vl.Qwen3VLForConditionalGeneration):
+            hf_to_sglang_mapper = None
+
+        description = {self._CHECKPOINT_NAME: "W8A8"}
+        quant_config = VisionOptInConfig(dict(description))
+        vision_config = self._vision_quant_config(NoMapperQwen3VL, quant_config)
+        self.assertIsNot(vision_config, quant_config)
+        self.assertEqual(vision_config.quant_description[self._RUNTIME_NAME], "W8A8")
+        self.assertEqual(quant_config.quant_description, description)
+
+    def test_qwen_vision_copy_isolates_nested_state(self):
+        """Mapping a nested dict in place leaves the language config unchanged."""
+        from sglang.srt.models import qwen3_vl
+
+        _, _, NestedOptInConfig = self._opt_in_config_types()
+
+        class NoMapperQwen3VL(qwen3_vl.Qwen3VLForConditionalGeneration):
+            hf_to_sglang_mapper = None
+
+        layers = {self._CHECKPOINT_NAME: "W8A8"}
+        quant_config = NestedOptInConfig({"layers": dict(layers)})
+        vision_config = self._vision_quant_config(NoMapperQwen3VL, quant_config)
+        self.assertEqual(
+            vision_config.quant_description["layers"], {self._RUNTIME_NAME: "W8A8"}
+        )
+        self.assertEqual(quant_config.quant_description["layers"], layers)
 
 
 if __name__ == "__main__":

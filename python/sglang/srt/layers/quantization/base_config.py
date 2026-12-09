@@ -313,7 +313,15 @@ class QuantizationConfig(ABC):
         raise NotImplementedError()
 
     def quantizes_vision_encoder(self) -> bool:
-        """Whether this method also quantizes a multimodal model's vision encoder."""
+        """Whether this method also quantizes the vision encoder of models that
+        otherwise leave it unquantized (currently the Qwen3-VL family).
+
+        Those models share the config with the vision encoder when the loader
+        already applied their weight-name mapper; derived models with another
+        mapper get a deep copy mapped with Qwen3-VL's. Vision layers are looked
+        up with ``model.visual.*`` prefixes, while mapped checkpoint names
+        start with ``visual.``.
+        """
         return False
 
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):  # noqa: B027
