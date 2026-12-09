@@ -68,6 +68,16 @@ def _has_forward_hooks(*modules) -> bool:
     )
 
 
+def _reaches_prefill_gate(x, min_tokens: int) -> bool:
+    # is_compiling() first, so Dynamo never guards on the token count.
+    return (
+        not torch.compiler.is_compiling()
+        and not isinstance(x, tuple)
+        and x.dim() == 2
+        and x.shape[0] >= min_tokens
+    )
+
+
 class DualGemm:
     """Dispatch fused gate/up projection and activation for compatible layers."""
 
@@ -204,13 +214,19 @@ class DualGemm:
         return None
 
     def _select(
-        self, x, gate_up_proj: "MergedColumnParallelLinear", act_fn=None
+        self,
+        x,
+        gate_up_proj: "MergedColumnParallelLinear",
+        act_fn=None,
+        may_take_prefill: Optional[bool] = None,
     ) -> Optional[str]:
-        """The kernel this call takes ("prefill", "mode"), or None for the caller's path."""
-        may_take_prefill = self._may_take_quack_prefill(x)
-        if self.mode is None and not may_take_prefill:
-            # Prefill-only layers (e.g. SM90): reject short batches before the checks below.
-            return None
+        """The kernel this call takes ("prefill", "mode"), or None for the caller's path.
+        ``may_take_prefill``: select() has checked the token gate and rejected short
+        batches on prefill-only layers."""
+        if may_take_prefill is None:
+            may_take_prefill = self._may_take_quack_prefill(x)
+            if self.mode is None and not may_take_prefill:
+                return None
         input_tensor = x[0] if isinstance(x, tuple) else x
         if not input_tensor.is_cuda:
             # e.g. the CPU engine on a host that also has a CUDA GPU.
@@ -242,14 +258,8 @@ class DualGemm:
         return "mode" if 1 <= input_tensor.shape[0] <= self.max_tokens else None
 
     def _may_take_quack_prefill(self, x) -> bool:
-        # is_compiling() first, so Dynamo never guards on the token count.
-        return (
-            self.quack_prefill_min_tokens is not None
-            and not torch.compiler.is_compiling()
-            and not isinstance(x, tuple)
-            and x.dim() == 2
-            and x.shape[0] >= self.quack_prefill_min_tokens
-        )
+        min_tokens = self.quack_prefill_min_tokens
+        return min_tokens is not None and _reaches_prefill_gate(x, min_tokens)
 
     def select(
         self, x, gate_up_proj: "MergedColumnParallelLinear", act_fn=None
@@ -258,9 +268,16 @@ class DualGemm:
         caller's unfused path. Pass it to __call__. ``act_fn``: the caller's
         activation module, so a forward hook on it keeps the unfused path (the
         fused kernels never call it)."""
-        if self.mode is None and self.quack_prefill_min_tokens is None:
+        min_tokens = self.quack_prefill_min_tokens
+        if min_tokens is None:
+            if self.mode is None:
+                return None
+            return self._select(x, gate_up_proj, act_fn, may_take_prefill=False)
+        may_take_prefill = _reaches_prefill_gate(x, min_tokens)
+        if not may_take_prefill and self.mode is None:
+            # Prefill-only layers (e.g. SM90, Gemma): a decode batch leaves here.
             return None
-        return self._select(x, gate_up_proj, act_fn)
+        return self._select(x, gate_up_proj, act_fn, may_take_prefill)
 
     def can_run(
         self, x, gate_up_proj: "MergedColumnParallelLinear", act_fn=None
