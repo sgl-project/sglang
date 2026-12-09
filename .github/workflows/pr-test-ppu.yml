@@ -109,7 +109,10 @@ jobs:
         if: steps.run-mode.outputs.run_all_tests != 'true' && steps.filter.outputs.registered_tests == 'true'
         env:
           CHANGED_FILES: ${{ steps.filter.outputs.registered_tests_files }}
-        run: echo "ppu=$(python3 scripts/ci/ppu/detect_ppu_test_changes.py)" >> "$GITHUB_OUTPUT"
+        run: |
+          changed=$(python3 scripts/ci/ppu/detect_ppu_test_changes.py)
+          [[ "$changed" == "true" || "$changed" == "false" ]]
+          printf 'ppu=%s\n' "$changed" >> "$GITHUB_OUTPUT"
 
       - name: Run PPU CI unit tests
         if: steps.filter.outputs.ppu == 'true' || steps.ppu-tests.outputs.ppu == 'true' || steps.run-mode.outputs.run_all_tests == 'true'

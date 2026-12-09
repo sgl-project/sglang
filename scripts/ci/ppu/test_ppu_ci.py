@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -107,6 +108,26 @@ class TestPPUShellScripts(unittest.TestCase):
                 subprocess.run(
                     ["bash", "-n", Path(__file__).with_name(script)], check=True
                 )
+
+    def test_detector_step_does_not_swallow_exit_status(self):
+        workflow = (REPO / ".github/workflows/pr-test-ppu.yml").read_text()
+        self.assertIn(
+            "changed=$(python3 scripts/ci/ppu/detect_ppu_test_changes.py)", workflow
+        )
+        self.assertIn('[[ "$changed" == "true" || "$changed" == "false" ]]', workflow)
+
+    def test_platform_regex_covers_sail_aliases_and_nvidia(self):
+        source = Path(__file__).with_name("build_and_test.sh").read_text()
+        match = re.search(r"^PLATFORM_REGEX='([^']+)'$", source, re.MULTILINE)
+        self.assertIsNotNone(match)
+        pattern = re.compile(match.group(1), re.IGNORECASE)
+        for pin in (
+            "torch==2.13.0+ppu",
+            "flashinfer-for-sail==0.1",
+            "nvidia-cublas-cu13==13.0",
+        ):
+            self.assertRegex(pin, pattern)
+        self.assertNotRegex("sgl-eval==0.1.2", pattern)
 
 
 if __name__ == "__main__":

@@ -67,9 +67,14 @@ finalize() {
     local code=$?
     trap - EXIT
     set +e
+    if [[ -n "${HOST_UID:-}" && -n "${HOST_GID:-}" ]]; then
+        if ! chown -hR "$HOST_UID:$HOST_GID" "$artifacts" ${PPU_CI_JIT_CACHE_CONTAINER_DIR:+"$PPU_CI_JIT_CACHE_CONTAINER_DIR"}; then
+            (( code )) || code=1
+        fi
+    fi
     printf '%s\n' "$code" > "$artifacts/exit-code.txt"
     if [[ -n "${HOST_UID:-}" && -n "${HOST_GID:-}" ]]; then
-        chown -hR "$HOST_UID:$HOST_GID" "$artifacts" ${PPU_CI_JIT_CACHE_CONTAINER_DIR:+"$PPU_CI_JIT_CACHE_CONTAINER_DIR"} || true
+        chown "$HOST_UID:$HOST_GID" "$artifacts/exit-code.txt" 2>/dev/null || true
     fi
     rm -rf "$HOME"
     exit "$code"
@@ -95,13 +100,17 @@ if [[ -f "$PPU_CI_EVAL_CACHE/mmlu/test.jsonl.sha256" ]]; then
     cp "$PPU_CI_EVAL_CACHE/mmlu/test.jsonl.sha256" "$HOME/.cache/sgl_eval/mmlu/"
 fi
 
-# Record name==version even for direct-URL platform wheels.
-PLATFORM_REGEX='^(torch|torchvision|torchaudio|torchao|torch[-_]memory[-_]saver|triton|deep[-_]gemm|deep[-_]ep|flash[-_]attn|flash[-_]attn[-_]3|flash[-_]attn[-_]4|flash[-_]mla|flashinfer[-_]python)=='
+# Record name==version even for direct-URL platform wheels and SAIL aliases.
+PLATFORM_REGEX='^(torch|torchvision|torchaudio|torchao|torch[-_]memory[-_]saver|triton|deep[-_]gemm|deep[-_]ep|flash[-_]attn|flash[-_]attn[-_]3|flash[-_]attn[-_]4|flash[-_]mla|flashinfer[-_]python|nvidia[-_].*|.*[-_]for[-_]sail)=='
 python3 -m pip list --format=freeze | grep -iE "$PLATFORM_REGEX" | sort > "$HOME/platform-pins.txt"
 grep -iq '^torch==' "$HOME/platform-pins.txt"
 python3 -m pip uninstall -y sgl-kernel sglang-kernel sglang || true
-python3 -m pip install -c "$HOME/platform-pins.txt" "$wheel_dir"/sglang-*.whl sgl-eval==0.1.2 \
-    math-verify==0.9.0 latex2sympy2-extended==1.11.0 antlr4-python3-runtime==4.9.3 editdistance==0.8.1
+shopt -s nullglob
+sglang_wheels=("$wheel_dir"/sglang-*.whl)
+shopt -u nullglob
+(( ${#sglang_wheels[@]} == 1 )) || invalid 'sglang wheel count'
+python3 -m pip install -c "$HOME/platform-pins.txt" "${sglang_wheels[0]}[runtime_base,test]" \
+    sgl-eval==0.1.2 math-verify==0.9.0 latex2sympy2-extended==1.11.0 antlr4-python3-runtime==4.9.3 editdistance==0.8.1
 python3 -m pip install --no-deps --force-reinstall "$wheel_dir"/sglang_kernel-*.whl "$wheel_dir"/sailify-*.whl "$wheel_dir"/triton_kernels-*.whl
 python3 -m pip list --format=freeze | grep -iE "$PLATFORM_REGEX" | sort > "$HOME/platform-pins-after.txt"
 diff -u "$HOME/platform-pins.txt" "$HOME/platform-pins-after.txt"

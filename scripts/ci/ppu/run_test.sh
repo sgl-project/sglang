@@ -17,12 +17,21 @@ artifacts=$(realpath -e "$PPU_CI_ARTIFACT_DIR")
 
 if [[ -n "${PPU_CI_DEVICES:-}" ]]; then
     [[ $PPU_CI_DEVICES =~ ^[0-9]+(,[0-9]+)*$ ]] || fail 'Invalid PPU_CI_DEVICES'
-    IFS=, read -ra pool <<< "$PPU_CI_DEVICES"
+    IFS=, read -ra raw_pool <<< "$PPU_CI_DEVICES"
 else
     dev=${PPU_CI_DEVICE:-${NVIDIA_VISIBLE_DEVICES:-}}
     [[ $dev =~ ^[0-9]+$ ]] || fail 'Expected a numeric PPU device'
-    pool=("$dev")
+    raw_pool=("$dev")
 fi
+declare -A seen_devs=()
+pool=()
+for raw_dev in "${raw_pool[@]}"; do
+    norm_dev=$((10#$raw_dev))
+    if [[ -z "${seen_devs[$norm_dev]:-}" ]]; then
+        seen_devs["$norm_dev"]=1
+        pool+=("$norm_dev")
+    fi
+done
 lock_timeout=${PPU_CI_LOCK_TIMEOUT_SEC:-2700}
 [[ $lock_timeout =~ ^[0-9]+$ ]] || fail 'Invalid PPU_CI_LOCK_TIMEOUT_SEC'
 trap 'exit 130' INT
@@ -45,8 +54,14 @@ while :; do
 done
 
 if ! image_id=$(docker image inspect "$PPU_CI_RUNTIME_IMAGE" --format '{{.Id}}' 9>&- 2>/dev/null); then
-    docker pull "$PPU_CI_RUNTIME_IMAGE" 9>&-
-    image_id=$(docker image inspect "$PPU_CI_RUNTIME_IMAGE" --format '{{.Id}}' 9>&-)
+    pull_log=$(mktemp "${TMPDIR:-/tmp}/sglang-ppu-ci-pull.XXXXXX")
+    chmod 0600 "$pull_log"
+    docker pull "$PPU_CI_RUNTIME_IMAGE" 9>&- >"$pull_log" 2>&1 || {
+        rm -f "$pull_log"
+        fail 'Failed to pull runtime image'
+    }
+    rm -f "$pull_log"
+    image_id=$(docker image inspect "$PPU_CI_RUNTIME_IMAGE" --format '{{.Id}}' 9>&- 2>/dev/null) || fail 'Failed to inspect runtime image'
 fi
 mounts=(
     --mount "type=bind,source=$repo,target=/source,readonly"
@@ -55,21 +70,26 @@ mounts=(
     --mount "type=bind,source=$eval_cache,target=/eval-cache,readonly"
     --mount "type=bind,source=$artifacts,target=/artifacts"
 )
-# ModelScope checkpoints may live outside the Hub but be linked from snapshots/.
+# ModelScope checkpoints may live outside the Hub via absolute snapshot symlinks.
 declare -A seen_mounts=()
 while IFS= read -r -d '' link; do
     tgt=$(realpath -e "$link" 2>/dev/null || true)
     [[ -n "$tgt" ]] || continue
-    if [[ "$tgt" != "$hf_hub" && "$tgt" != "$hf_hub"/* && -z "${seen_mounts[$tgt]:-}" ]]; then
-        seen_mounts["$tgt"]=1
-        mounts+=(--mount "type=bind,source=$tgt,target=$tgt,readonly")
+    if [[ "$tgt" != "$hf_hub" && "$tgt" != "$hf_hub"/* ]]; then
+        raw_link=$(readlink "$link")
+        [[ $raw_link == /* ]] || fail 'External HF snapshot symlinks must be absolute'
+        if [[ -z "${seen_mounts[$tgt]:-}" ]]; then
+            seen_mounts["$tgt"]=1
+            mounts+=(--mount "type=bind,source=$tgt,target=$tgt,readonly")
+        fi
     fi
 done < <(find "$hf_hub" -maxdepth 3 -path '*/snapshots/*' -type l -print0 2>/dev/null)
 
 extra_envs=()
 if [[ -n "${PPU_CI_JIT_CACHE_ROOT:-}" ]]; then
     img_hash=${image_id#sha256:}
-    jit_dir="$PPU_CI_JIT_CACHE_ROOT/${img_hash:0:12}"
+    jit_tree=$(git -C "$repo" rev-parse HEAD:python/sglang/kernels/jit 2>/dev/null || printf '%s' "$PPU_CI_SOURCE_SHA")
+    jit_dir="$PPU_CI_JIT_CACHE_ROOT/${img_hash:0:12}-${jit_tree:0:12}"
     mkdir -p "$jit_dir"
     mounts+=(--mount "type=bind,source=$jit_dir,target=/jit-cache")
     extra_envs+=(--env PPU_CI_JIT_CACHE_CONTAINER_DIR=/jit-cache)
@@ -79,16 +99,26 @@ for key in PPU_CI_SUITE PPU_CI_TIMEOUT_PER_FILE PPU_CI_NIGHTLY PPU_CI_CONTINUE_O
 done
 
 container="sglang-ppu-ci-$(id -u)-$$"
+run_pid=''
 cleanup() {
     local rc=$?
     trap - EXIT
+    trap '' INT TERM
     set +e
+    docker stop --time=5 "$container" 9>&- >/dev/null 2>&1 || true
     docker rm -f "$container" 9>&- >/dev/null 2>&1 || true
+    if [[ -n "$run_pid" ]]; then
+        wait "$run_pid" 2>/dev/null || true
+    fi
+    if docker container inspect "$container" 9>&- >/dev/null 2>&1; then
+        printf 'PPU CI: Failed to remove container\n' >&2
+        (( rc )) || rc=1
+    fi
     exec 9>&- 2>/dev/null || true
     exit "$rc"
 }
 trap cleanup EXIT
-docker run --rm --name "$container" --runtime=runc --shm-size=16g \
+docker create --name "$container" --runtime=runc --shm-size=16g \
     --device=/dev/alixpu --device=/dev/alixpu_ctl --device=/dev/alixpu_sep \
     --device="/dev/alixpu_ppu$assigned_dev" \
     --env NVIDIA_VISIBLE_DEVICES=void --env CUDA_VISIBLE_DEVICES=0 \
@@ -98,5 +128,7 @@ docker run --rm --name "$container" --runtime=runc --shm-size=16g \
     --env "HOST_UID=$(id -u)" --env "HOST_GID=$(id -g)" \
     --env SGLANG_IS_IN_CI=1 \
     "${mounts[@]}" "${extra_envs[@]}" \
-    --entrypoint bash "$image_id" /source/scripts/ci/ppu/build_and_test.sh test 9>&- &
-wait "$!"
+    --entrypoint bash "$image_id" /source/scripts/ci/ppu/build_and_test.sh test 9>&- >/dev/null
+docker start --attach "$container" 9>&- &
+run_pid=$!
+wait "$run_pid"
