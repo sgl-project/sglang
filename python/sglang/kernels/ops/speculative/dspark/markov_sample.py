@@ -886,13 +886,45 @@ def resolve_draft_params_by_slot_triton(
     temp_row: int,
     topk_row: int,
 ) -> None:
-    n = slots.numel()
-    if n == 0:
-        return
+    dev = table_values.device
+    shape = slots.shape
     assert table_values.is_cuda and table_values.ndim == 2
     assert table_values.dtype == torch.int32 and table_values.stride(1) == 1
     assert 0 <= temp_row < table_values.shape[0]
     assert 0 <= topk_row < table_values.shape[0]
+    assert (
+        slots.device == dev
+        and slots.ndim == 1
+        and slots.dtype in (torch.int32, torch.int64)
+        and slots.is_contiguous()
+    )
+    assert (
+        force_greedy.device == dev
+        and force_greedy.dtype == torch.bool
+        and force_greedy.numel() == 1
+    )
+    assert (
+        temperatures.device == dev
+        and temperatures.dtype == torch.float32
+        and temperatures.shape == shape
+        and temperatures.is_contiguous()
+    )
+    assert (
+        greedy_mask.device == dev
+        and greedy_mask.dtype == torch.bool
+        and greedy_mask.shape == shape
+        and greedy_mask.is_contiguous()
+    )
+    if step_temperatures is not None:
+        assert (
+            step_temperatures.device == dev
+            and step_temperatures.dtype == torch.float32
+            and step_temperatures.shape == shape
+            and step_temperatures.is_contiguous()
+        )
+    n = slots.numel()
+    if n == 0:
+        return
     block = 256
     _resolve_draft_params_by_slot_kernel[(triton.cdiv(n, block),)](
         table_values,

@@ -372,6 +372,60 @@ class TestMarkovSampleStep(CustomTestCase):
         )
         self.assertTrue(torch.equal(got_st, torch.zeros((2,), device=DEVICE)))
 
+    def test_resolve_draft_params_by_slot_cuda_dispatch(self):
+        from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
+        from sglang.srt.speculative.dspark_components.dspark_draft import (
+            DraftParams,
+            resolve_draft_params_by_slot,
+            resolve_greedy_rows_by_slot,
+        )
+
+        table = SamplingParamsTable(num_rows=8, device=DEVICE)
+        temps_in = torch.tensor(
+            [0.0, 1e-7, 0.5, 1.0, 2.0, 0.25, 0.75, 1.5],
+            dtype=torch.float32,
+            device=DEVICE,
+        )
+        topks_in = torch.tensor(
+            [1, 5, -1, 1, 20, 0, 2, 1], dtype=torch.int32, device=DEVICE
+        )
+        table.values[table.TEMPERATURE] = temps_in.view(torch.int32)
+        table.values[table.TOP_K] = topks_in
+
+        slots = torch.tensor([0, 2, 4, 6, 7], dtype=torch.int64, device=DEVICE)
+        bs = slots.numel()
+        for fg_val in (False, True):
+            fg = torch.tensor([fg_val], dtype=torch.bool, device=DEVICE)
+            ref_t = torch.clamp(temps_in[slots], min=1e-5).masked_fill(fg, 1.0)
+            ref_g = (topks_in[slots] <= 1) | fg
+            ref_st = torch.where(ref_g, torch.zeros_like(ref_t), ref_t)
+
+            out = DraftParams(
+                temperatures=torch.full(
+                    (bs + 2,), -1.0, dtype=torch.float32, device=DEVICE
+                ),
+                greedy_mask=torch.zeros((bs + 2,), dtype=torch.bool, device=DEVICE),
+                step_temperatures=torch.full(
+                    (bs + 2,), -1.0, dtype=torch.float32, device=DEVICE
+                ),
+            )
+            resolve_draft_params_by_slot(table, slots, force_greedy=fg, out=out)
+            self.assertTrue(torch.equal(out.temperatures[:bs], ref_t))
+            self.assertTrue(torch.equal(out.greedy_mask[:bs], ref_g))
+            self.assertTrue(torch.equal(out.step_temperatures[:bs], ref_st))
+
+            got_t = torch.full((bs,), -1.0, dtype=torch.float32, device=DEVICE)
+            got_g = torch.zeros((bs,), dtype=torch.bool, device=DEVICE)
+            resolve_greedy_rows_by_slot(
+                table,
+                slots,
+                force_greedy=fg,
+                temperatures=got_t,
+                greedy_mask=got_g,
+            )
+            self.assertTrue(torch.equal(got_t, ref_t))
+            self.assertTrue(torch.equal(got_g, ref_g))
+
 
 if __name__ == "__main__":
     unittest.main()
