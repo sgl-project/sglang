@@ -148,8 +148,9 @@ class TestReserveLayerNormSpBuffers(CustomTestCase):
 
 class TestKimiK3ReservationOrder(CustomTestCase):
     def test_fusion_buffers_bind_before_sp_buffers(self):
-        """The all-reduce fusion buffers have no NCCL fallback, so they must bind
-        before the SP buffers, which can fall back, take multicast resources."""
+        """The TP workspace and the all-reduce fusion buffers have no NCCL
+        fallback, so they must bind before the SP buffers, which can fall back,
+        take multicast resources."""
         from sglang.srt.models.kimi_k3 import KimiK3LinearForCausalLM, KimiK3MoE
 
         partial_widths = {
@@ -176,6 +177,11 @@ class TestKimiK3ReservationOrder(CustomTestCase):
             patch.object(k3_ar_fusion, "enabled", lambda: True),
             patch.object(
                 k3_ar_fusion,
+                "finalize_workspace",
+                lambda: calls.append(("workspace",)),
+            ),
+            patch.object(
+                k3_ar_fusion,
                 "symm_buffer",
                 lambda name, rows, width, dtype: calls.append((name, width)),
             ),
@@ -189,6 +195,7 @@ class TestKimiK3ReservationOrder(CustomTestCase):
         self.assertEqual(
             calls,
             [
+                ("workspace",),
                 (k3_ar_fusion.ATTN_O_PROJ, 8),
                 (k3_ar_fusion.MOE_LATENT_SHARED, 12),
                 ("sp", {"gather_width": 8, "partial_widths": partial_widths}),

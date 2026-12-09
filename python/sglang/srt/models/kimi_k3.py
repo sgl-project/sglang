@@ -4450,9 +4450,11 @@ class KimiK3LinearForCausalLM(nn.Module):
             if moe_width is not None:
                 fusion_widths[k3_ar_fusion.MOE_LATENT_SHARED] = moe_width
             partial_widths.update(layer.mlp.sp_partial_widths(hidden_size))
-        # The all-reduce fusion buffers bind first: they have no NCCL fallback,
-        # and the SP buffers that can fall back would otherwise bind ahead of them.
+        # The TP workspace and the all-reduce fusion buffers bind first: they have
+        # no NCCL fallback, and the SP buffers that can fall back would otherwise
+        # bind ahead of them.
         if k3_ar_fusion.enabled():
+            k3_ar_fusion.finalize_workspace()
             for name, width in fusion_widths.items():
                 k3_ar_fusion.symm_buffer(name, 1, width, torch.bfloat16)
         k3_sp_collective.reserve_sp_buffers(

@@ -163,6 +163,14 @@ def enabled() -> bool:
     return _get_state() is not None
 
 
+def finalize_workspace() -> None:
+    """Allocate the TP symmetric workspace now (collective) instead of at warmup.
+    It has no fallback without multicast, so it must bind before buffers that do."""
+    state = _get_state()
+    assert state is not None
+    _ = state.lease.capacity  # the first access allocates
+
+
 class _Buffer(NamedTuple):
     region: torch.Tensor  # flat [max_rows * width]
     base: int  # local VA of region[0]
