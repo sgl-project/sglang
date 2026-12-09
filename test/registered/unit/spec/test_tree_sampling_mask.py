@@ -76,6 +76,7 @@ class TestTreeSamplingMask(CustomTestCase):
             speculative_accept_threshold_single=1.0,
             speculative_accept_threshold_acc=1.0,
             speculative_use_rejection_sampling=False,
+            speculative_use_block_verification=False,
             enable_multi_layer_eagle=False,
             speculative_eagle_topk=2,
         )
@@ -102,7 +103,10 @@ class TestTreeSamplingMask(CustomTestCase):
             spec.speculative_eagle_topk = 1
             self.assertIsNone(validate(req, alg.EAGLE))
             spec.speculative_use_rejection_sampling = True
-            self.assertIn("target-only", validate(req, alg.EAGLE))
+            self.assertIsNone(validate(req, alg.EAGLE))
+            spec.speculative_use_block_verification = True
+            self.assertIn("classic chain", validate(req, alg.EAGLE))
+            spec.speculative_use_block_verification = False
             spec.speculative_use_rejection_sampling = False
             spec.speculative_accept_threshold_acc = 0.5
             for member in (alg.EAGLE, alg.EAGLE3, alg.NGRAM):

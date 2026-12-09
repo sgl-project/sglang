@@ -39,8 +39,11 @@ def validate_spec_sampling_mask_request(
 
     if is_eagle:
         cfg = get_spec()
-        if cfg.speculative_use_rejection_sampling:
-            return "EAGLE sampling masks require target-only verification."
+        if (
+            cfg.speculative_use_rejection_sampling
+            and cfg.speculative_use_block_verification
+        ):
+            return "EAGLE sampling masks require classic chain rejection verification."
         if cfg.enable_multi_layer_eagle and cfg.speculative_eagle_topk > 1:
             return "Multi-layer EAGLE sampling masks require chain drafting."
 
