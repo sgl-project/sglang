@@ -97,8 +97,8 @@ void fused_experts_int4_w4a8_kernel_impl(
       const bool use_brgemm = can_use_brgemm<int8_t>(m_size);
       is_brgemm_used = is_brgemm_used || use_brgemm;
       const bool do_dequant = mb == mb0 || expert_id != expert_ids[mb - 1];
-      int8_t* dqB_tmp1 = thread_weight_cache + nb_offset * 2 * K * BLOCK_N;
-      int8_t* dqB_tmp2 = dqB_tmp1 + K * BLOCK_N;
+      int8_t* dqB_tmp1 = use_brgemm ? thread_weight_cache + nb_offset * 2 * K * BLOCK_N : nullptr;
+      int8_t* dqB_tmp2 = use_brgemm ? dqB_tmp1 + K * BLOCK_N : nullptr;
 
       if (nb_offset == 0) {
         // 1.a load A [m_size, K]
@@ -125,7 +125,7 @@ void fused_experts_int4_w4a8_kernel_impl(
             Bs + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
             Bz + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*qzeros_b*/,
             compensation_ptr,
-            dqB_tmp1 + kci * _block_k * BLOCK_N,
+            use_brgemm ? dqB_tmp1 + kci * _block_k * BLOCK_N : nullptr,
             m_size,
             _block_k,
             K,
@@ -149,7 +149,7 @@ void fused_experts_int4_w4a8_kernel_impl(
             Bs + nb1 * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
             Bz + nb1 * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*qzeros_b*/,
             compensation_ptr,
-            dqB_tmp2 + kci * _block_k * BLOCK_N,
+            use_brgemm ? dqB_tmp2 + kci * _block_k * BLOCK_N : nullptr,
             m_size,
             _block_k,
             K,
@@ -208,7 +208,7 @@ void fused_experts_int4_w4a8_kernel_impl(
       // B shape [IC, n_size] in vnni format
       int32_t expert_id = expert_ids[mb];
       const bool do_dequant = mb == mb0 || expert_id != expert_ids[mb - 1];
-      int8_t* dqB_tmp1 = thread_weight_cache + nb_offset * IC * BLOCK_N;
+      int8_t* dqB_tmp1 = use_brgemm ? thread_weight_cache + nb_offset * IC * BLOCK_N : nullptr;
       const uint8_t* __restrict__ B = packed_w2 + expert_id * stride_e2;
 
       // Bz and Bs: [E, IC/gs, OC]
@@ -233,7 +233,7 @@ void fused_experts_int4_w4a8_kernel_impl(
             Bs + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
             Bz + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*zeros_b*/,
             compensation_ptr,
-            dqB_tmp1 + kci * _block_k * BLOCK_N,
+            use_brgemm ? dqB_tmp1 + kci * _block_k * BLOCK_N : nullptr,
             m_size,
             _block_k,
             IC,
