@@ -279,6 +279,7 @@ def _commit_disagg_handoff(
         kv_receiver=SimpleNamespace(clear=lambda: None),
         metadata_buffer_index=0,
         is_rebootstrap=is_rebootstrap,
+        handoff_token=token_id,
     )
 
     queue._commit_transfer_to_req(decode_req)
