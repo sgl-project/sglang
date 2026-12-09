@@ -293,20 +293,23 @@ class FusedMoeWeightScaleSupported(Enum):
 
 def _validate_hpc_ops_quant_method(quant_method) -> None:
     """--moe-runner-backend hpc_ops makes the standard dispatcher keep global
-    expert ids for every MoE layer, so the resolved quant method must be the
-    FP8 one the hpc_ops runner supports. Quant methods that never construct a
+    expert ids for every MoE layer, so the resolved quant method must be one
+    the hpc_ops runner supports. Quant methods that never construct a
     MoeRunner (e.g. W4AFp8 calls its kernel directly from apply()) bypass the
     MoeRunner-level guard, so validate here at layer init.
     """
-    if get_moe_runner_backend().is_hpc_ops() and not isinstance(
-        quant_method, Fp8MoEMethod
-    ):
-        raise ValueError(
-            "--moe-runner-backend hpc_ops only supports Fp8MoEMethod "
-            "(FP8 blockwise or per-tensor MoE), but this layer selected "
-            f"{type(quant_method).__name__}. Remove --moe-runner-backend "
-            "hpc_ops for this model."
-        )
+    if not get_moe_runner_backend().is_hpc_ops():
+        return
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    if isinstance(quant_method, (Fp8MoEMethod, Mxfp4MoEMethod)):
+        return
+    raise ValueError(
+        "--moe-runner-backend hpc_ops only supports Fp8MoEMethod "
+        "(SM90 FP8 or SM120 W8A8) and Mxfp4MoEMethod (SM120 W4A8), but this "
+        f"layer selected {type(quant_method).__name__}. Remove "
+        "--moe-runner-backend hpc_ops for this model."
+    )
 
 
 def _deepep_v2_experts_are_fp8(quant_method) -> bool:
