@@ -8,16 +8,18 @@ import unittest
 from unittest.mock import patch
 
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
-from sglang.srt.managers.schedule_policies import uniboost_gamma_ada
 from sglang.srt.managers.schedule_policies.uniboost import UNIBOOST_MATCH_WINDOW_SIZE
-from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
+from sglang.srt.managers.schedule_policy import PrefillAdder
+from sglang.srt.managers.scheduler_components import (
+    schedule_planner,
+    uniboost_gamma_ada,
+)
+from sglang.srt.managers.scheduler_components.schedule_planner import SchedulePlanner
+from sglang.srt.managers.scheduler_components.uniboost_gamma_ada import (
     GAMMA_ADA_MAX,
     GAMMA_ADA_REFIT_EVERY,
     GammaAdaController,
 )
-from sglang.srt.managers.schedule_policy import PrefillAdder
-from sglang.srt.managers.scheduler_components import schedule_planner
-from sglang.srt.managers.scheduler_components.schedule_planner import SchedulePlanner
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci

@@ -3,7 +3,8 @@ from array import array
 
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
+from sglang.srt.managers.schedule_policies.cache_agnostic import FcfsRanker
+from sglang.srt.managers.schedule_policies.lpm import LpmRanker
 from sglang.srt.managers.scheduler_components.schedule_planner import SchedulePlanner
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import publish, reset_context
@@ -39,7 +40,7 @@ class TestSchedulePolicy(CustomTestCase):
             enable_priority_scheduling=False,
             schedule_low_priority_values_first=False,
         )
-        self.assertEqual(planner.policy, SchedulePolicy.LPM)
+        self.assertIsInstance(planner.ranker, LpmRanker)
 
     def test_init_with_cache_agnostic_policy(self):
         planner = SchedulePlanner(
@@ -49,7 +50,7 @@ class TestSchedulePolicy(CustomTestCase):
             enable_priority_scheduling=False,
             schedule_low_priority_values_first=False,
         )
-        self.assertEqual(planner.policy, SchedulePolicy.FCFS)
+        self.assertIsInstance(planner.ranker, FcfsRanker)
 
     def test_init_with_unknown_policy(self):
         with self.assertRaises(ValueError):
@@ -70,7 +71,7 @@ class TestSchedulePolicy(CustomTestCase):
             enable_priority_scheduling=False,
             schedule_low_priority_values_first=False,
         )
-        self.assertEqual(planner.policy, SchedulePolicy.FCFS)
+        self.assertIsInstance(planner.ranker, FcfsRanker)
 
     def test_calc_priority_fcfs(self):
         tree_cache = RadixCache.create_simulated()

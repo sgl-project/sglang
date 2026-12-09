@@ -44,7 +44,7 @@ class FcfsRanker(BaseRanker):
 class LofRanker(BaseRanker):
     """Longest output first."""
 
-    def __init__(self, priority_sign: Optional[int]):
+    def __init__(self, priority_sign: Optional[int] = None):
         """``priority_sign`` orders by request priority first; None skips it."""
         self.priority_sign = priority_sign
 

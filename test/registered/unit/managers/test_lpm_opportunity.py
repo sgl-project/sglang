@@ -4,7 +4,7 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.srt.managers.schedule_policies.lpm_opportunity import RECHECK_PASSES
+from sglang.srt.managers.scheduler_components.lpm_opportunity import RECHECK_PASSES
 from sglang.srt.managers.scheduler_components.schedule_planner import SchedulePlanner
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import publish, reset_context

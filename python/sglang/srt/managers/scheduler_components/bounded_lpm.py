@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, List, Optional
 
 from sglang.srt.managers.schedule_policies.base import WAITING_QUEUE_PREFIX_MATCH_MAX
-from sglang.srt.managers.schedule_policies.lpm_opportunity import (
+from sglang.srt.managers.scheduler_components.lpm_opportunity import (
     RECHECK_PASSES,
     competition_opportunity,
 )
@@ -24,9 +24,16 @@ class BoundedLpmAdmission:
     """Admission on a long LPM queue: the fixed batch it admits from, and the
     one fallback batch behind it once a member is skipped."""
 
-    def __init__(self, tree_cache: BasePrefixCache, enable_hierarchical_cache: bool):
+    def __init__(
+        self,
+        tree_cache: BasePrefixCache,
+        enable_hierarchical_cache: bool,
+        rank: Callable[[List[Req]], None],
+    ):
+        """``rank`` sorts a batch in place into the order it admits in."""
         self.tree_cache = tree_cache
         self.enable_hierarchical_cache = enable_hierarchical_cache
+        self._rank = rank
         self._gate_calls = 0
         self._gate_competition: Optional[dict] = None
         self.active = False
@@ -91,15 +98,15 @@ class BoundedLpmAdmission:
         )
         return self._gate_competition["allowed"]
 
-    def split(self, waiting_queue: List[Req]) -> Tuple[List[Req], List[Req]]:
-        """The current batch, and the waiting requests outside it. The batch is
-        returned as is: sorting it in place sets the order it admits in."""
+    def outside_members(self, waiting_queue: Iterable[Req]) -> List[Req]:
+        """The waiting requests outside the current batch."""
         members = {id(req) for req in self.members}
-        tail = [r for r in waiting_queue if id(r) not in members]
-        return self.members, tail
+        return [r for r in waiting_queue if id(r) not in members]
 
     def order(self, tail: List[Req]) -> List[Req]:
-        """The current batch, then the fallback batch, then the rest."""
+        """Rank the current batch, then return it, the fallback batch, and the
+        rest of ``tail``."""
+        self._rank(self.members)
         next_ids = {id(r) for r in self._next_members}
         return (
             self.members
@@ -111,18 +118,24 @@ class BoundedLpmAdmission:
         """Start a pass with no current member skipped."""
         self._skipped.clear()
 
-    def fallback_members(self, waiting: Iterable[Req]) -> List[Req]:
-        """At most one fixed fallback batch, once a current member was skipped.
-        The batch is returned as is: sorting it in place sets its order."""
+    def candidates(self, waiting: Iterable[Req]) -> Iterator[Req]:
+        """Yield the current batch, then at most one fixed fallback batch once a
+        member was skipped.
+
+        The caller reports skips while it iterates. A budget break closes this
+        generator before it reaches the fallback batch, so the normal pass ranks
+        at most ``BOUNDED_LPM_WINDOW_SIZE`` requests.
+        """
+        self.reset_skipped()
+        yield from self.members
         if not self._skipped:
-            return []
+            return
         if not self._next_selected:
-            members = {id(r) for r in self.members}
-            self._next_members = [r for r in waiting if id(r) not in members][
-                :BOUNDED_LPM_WINDOW_SIZE
-            ]
+            self._next_members = self.outside_members(waiting)[:BOUNDED_LPM_WINDOW_SIZE]
             self._next_selected = True
-        return self._next_members
+        if self._next_members:
+            self._rank(self._next_members)
+            yield from self._next_members
 
     def retire(self, reqs: Iterable[Req]) -> None:
         """Retire on departure; never refill the next batch within an epoch."""

@@ -16,7 +16,6 @@ from sglang.srt.managers.schedule_policies.base import (
     NoMatch,
     prefill_work,
 )
-from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
 from sglang.srt.managers.schedule_policies.cache_agnostic import (
     FcfsRanker,
     LofRanker,
@@ -31,8 +30,11 @@ from sglang.srt.managers.schedule_policies.shortest_prefill import (
     ShortestPrefillFirstRanker,
 )
 from sglang.srt.managers.schedule_policies.uniboost import UniBoostRanker
-from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import GammaAdaController
 from sglang.srt.managers.schedule_policy import PrefillAdder
+from sglang.srt.managers.scheduler_components.bounded_lpm import BoundedLpmAdmission
+from sglang.srt.managers.scheduler_components.uniboost_gamma_ada import (
+    GammaAdaController,
+)
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     InsertParams,
@@ -160,19 +162,14 @@ class SchedulePlanner:
             raise ValueError(f"No ranker for schedule_policy: {p}")
 
         self.ranker = make_ranker(policy_enum)
-        # A ranker that matches prefixes falls back to FCFS without a prefix
-        # cache. UniBoost still works without one: every prompt token counts
-        # as uncached work.
-        if (
-            not isinstance(self.ranker.match_plan, NoMatch)
-            and tree_cache.disable
-            and policy_enum != SchedulePolicy.UNIBOOST
-        ):
+        # A ranker that matches every waiting request falls back to FCFS without
+        # a prefix cache. UniBoost matches only a head window and still works
+        # without one: every prompt token counts as uncached work.
+        if isinstance(self.ranker.match_plan, FullMatch) and tree_cache.disable:
             policy_enum = SchedulePolicy.FCFS
             self.ranker = make_ranker(policy_enum)
-        self.policy = policy_enum
         self._lpm_with_priority = (
-            self.policy == SchedulePolicy.LPM and enable_priority_scheduling
+            policy_enum == SchedulePolicy.LPM and enable_priority_scheduling
         )
         # A fixed bounded batch could hold a new higher-priority request behind
         # committed lower-priority members, so lpm with priority sorts per pass instead.
@@ -183,8 +180,10 @@ class SchedulePlanner:
             )
             bounded_lpm_enabled = False
         self._bounded: Optional[BoundedLpmAdmission] = (
-            BoundedLpmAdmission(tree_cache, enable_hierarchical_cache)
-            if self.policy == SchedulePolicy.LPM and bounded_lpm_enabled
+            BoundedLpmAdmission(
+                tree_cache, enable_hierarchical_cache, self._rank_bounded_batch
+            )
+            if policy_enum == SchedulePolicy.LPM and bounded_lpm_enabled
             else None
         )
         # Ranks long queues for a ranker that falls_back_to_fcfs.
@@ -215,20 +214,9 @@ class SchedulePlanner:
 
         if self.bounded_lpm_active:
             self._bounded.reset_skipped()
-            members, tail = self._bounded.split(waiting_queue)
-            # Non-members keep the FCFS refresh cadence and cap. Touch them first
-            # so matching the current batch makes its prefixes more recent.
-            # Fast-match caches match them anyway, as on the NoMatch path below.
-            if (
-                self.tree_cache.supports_fast_match_prefix()
-                and get_disagg().disaggregation_mode != "decode"
-            ):
-                for r in tail:
-                    r.init_next_round_input(self.tree_cache)
-            self._touch_waiting_prefixes(tail, bootstrap_queue)
-            if not members:
-                return waiting_queue
-            self._rank_bounded_batch(members)
+            # Non-members keep the FCFS refresh cadence and cap.
+            tail = self._bounded.outside_members(waiting_queue)
+            self._prepare_unranked_tail(tail, bootstrap_queue)
             return self._bounded.order(tail)
 
         if self._lpm_with_priority:
@@ -241,11 +229,8 @@ class SchedulePlanner:
         plan = ranker.match_plan
         if isinstance(plan, NoMatch):
             # Cache-agnostic policies sort without matching; match anyway so the load
-            # snapshot sees num_matched_prefix_tokens. Decode never prefills.
-            if (
-                self.tree_cache.supports_fast_match_prefix()
-                and get_disagg().disaggregation_mode != "decode"
-            ):
+            # snapshot sees num_matched_prefix_tokens.
+            if self._matches_unranked_waiting():
                 for r in waiting_queue:
                     match_kv_cache(r, self.tree_cache)
             ranker.sort(
@@ -291,18 +276,32 @@ class SchedulePlanner:
         head = waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]
         tail = waiting_queue[WAITING_QUEUE_PREFIX_MATCH_MAX:]
         if tail:
-            # As for the bounded batch: touch the tail before matching the head, so
-            # the head's prefixes are the most recent; fast-match caches still see
-            # a prefix length for the tail.
-            if self.tree_cache.supports_fast_match_prefix():
-                for r in tail:
-                    r.init_next_round_input(self.tree_cache)
-            self._touch_waiting_prefixes(tail, bootstrap_queue)
-        deprioritized = self._compute_prefix_matches(
+            self._prepare_unranked_tail(tail, bootstrap_queue)
+        temporary_deprioritized = self._compute_prefix_matches(
             head, self.ranker.match_plan.leader_key
         )
-        self.ranker.sort(head, deprioritized)
+        self.ranker.sort(head, temporary_deprioritized)
         return head + tail
+
+    def _matches_unranked_waiting(self) -> bool:
+        """Whether waiting requests the ranking does not match get a prefix match
+        anyway: cheap on a fast-match cache, and never on decode, which does not
+        prefill."""
+        return (
+            self.tree_cache.supports_fast_match_prefix()
+            and get_disagg().disaggregation_mode != "decode"
+        )
+
+    def _prepare_unranked_tail(
+        self, tail: List[Req], bootstrap_queue: Iterable[Req]
+    ) -> None:
+        """Before the head of the queue is matched: give the tail a prefix length
+        on a fast-match cache and touch its prefixes, so the head's prefixes are
+        the most recent."""
+        if self._matches_unranked_waiting():
+            for r in tail:
+                r.init_next_round_input(self.tree_cache)
+        self._touch_waiting_prefixes(tail, bootstrap_queue)
 
     @property
     def bounded_lpm_active(self) -> bool:
@@ -318,22 +317,12 @@ class SchedulePlanner:
             self._bounded.mark_skipped(req)
 
     def admission_candidates(self, waiting: Iterable[Req]) -> Iterable[Req]:
-        """Yield current members first, then at most one fixed fallback batch.
-
-        The caller reports temporary skips. A resource/budget break closes this
-        generator before it can expose next-batch candidates. Matching the next
-        batch is lazy, so the normal path still sorts at most
-        ``BOUNDED_LPM_WINDOW_SIZE`` requests.
-        """
+        """The requests admission may try, in order: the whole queue, or under
+        bounded LPM its current batch and at most one fallback batch."""
         if not self.bounded_lpm_active:
             yield from waiting
             return
-        self._bounded.reset_skipped()
-        yield from self._bounded.members
-        next_members = self._bounded.fallback_members(waiting)
-        if next_members:
-            self._rank_bounded_batch(next_members)
-            yield from next_members
+        yield from self._bounded.candidates(waiting)
 
     def allows_admission(self, req: Req) -> bool:
         return self._bounded is None or self._bounded.allows_admission(req)
@@ -387,10 +376,10 @@ class SchedulePlanner:
         )
 
     def _rank_bounded_batch(self, batch: List[Req]) -> None:
-        deprioritized = self._compute_prefix_matches(
+        temporary_deprioritized = self._compute_prefix_matches(
             batch, self.ranker.match_plan.leader_key
         )
-        self.ranker.sort(batch, deprioritized)
+        self.ranker.sort(batch, temporary_deprioritized)
 
     def _compute_prefix_matches(
         self,
@@ -481,15 +470,15 @@ class SchedulePlanner:
                     self._match_for_ranking(r)
             rank(waiting_queue, set())
         window = waiting_queue[: plan.window]
-        deprioritized = self._compute_prefix_matches(window, plan.leader_key)
-        rank(window, deprioritized)
+        temporary_deprioritized = self._compute_prefix_matches(window, plan.leader_key)
+        rank(window, temporary_deprioritized)
         # As in LPM and shortest-prefill-first, a request sharing a leader's
         # uncached prefix waits at the end of the queue until the leader has
         # cached it.
         waiting_queue[:] = (
-            [r for r in window if r.rid not in deprioritized]
+            [r for r in window if r.rid not in temporary_deprioritized]
             + waiting_queue[plan.window :]
-            + [r for r in window if r.rid in deprioritized]
+            + [r for r in window if r.rid in temporary_deprioritized]
         )
 
     def poll_storage_prefetches(self, waiting_queue: Iterable[Req]) -> None:
