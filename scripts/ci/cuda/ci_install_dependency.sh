@@ -47,12 +47,17 @@ mark_step_done() {
 # ---------------------------------------------------------------------------
 
 configure_environment() {
-    # CU_VERSION controls PyTorch index URL, FlashInfer JIT cache index, and
-    # the sglang wheel index. Only CUDA 13 lanes exist: PyTorch 2.14 publishes
-    # no CUDA 12 wheels for the cu129 index the retired cu12 lane used, and
-    # torch 2.15 is published for cu134 but not cu130. Workflows also set
-    # CU_VERSION explicitly, since some runners export an older value.
-    CU_VERSION="${CU_VERSION:-cu134}"
+    local default_cu=cu134 venv_parent=/tmp
+    # pull_request_target uses the base workflow with the PR checkout. An old
+    # runner image can still export cu130, where there is no torch 2.15 wheel.
+    # Keep the upgraded stack out of its shared venv. RUNNER_TEMP is cleaned
+    # by Actions even when the base workflow has no per-job cleanup step.
+    if [[ "${GITHUB_EVENT_NAME:-}" == pull_request_target && "${CU_VERSION:-cu130}" == cu130 ]]; then
+        CU_VERSION="$default_cu"
+        USE_VENV=1
+        venv_parent="${RUNNER_TEMP:?missing Actions runner temp directory}"
+    fi
+    CU_VERSION="${CU_VERSION:-$default_cu}"
     CU_STRIP="${CU_VERSION#cu}"
     case "${CU_STRIP}" in
         13*) ;;
@@ -100,7 +105,7 @@ configure_environment() {
 
     UV_VENV_COMPLETE_MARKER=""
     if [ "$USE_VENV" = "1" ]; then
-        UV_VENV="/tmp/sglang-ci-${GITHUB_RUN_ID:-norun}-${GITHUB_JOB:-nojob}-$$"
+        UV_VENV="$venv_parent/sglang-ci-${GITHUB_RUN_ID:-norun}-${GITHUB_JOB:-nojob}-$$"
         uv venv "$UV_VENV" --python "$CI_PYTHON_VER" --python-preference only-managed --seed
     else
         # Kept across jobs so installs stay incremental and path-keyed JIT caches hit.
@@ -123,6 +128,7 @@ configure_environment() {
     if [ -n "${GITHUB_ENV:-}" ]; then
         # Self-heal: see install_rustup.sh for context on missing _runner_file_commands/.
         mkdir -p "$(dirname "$GITHUB_ENV")" 2>/dev/null || true
+        printf 'CU_VERSION=%s\nUSE_VENV=%s\n' "$CU_VERSION" "$USE_VENV" >> "$GITHUB_ENV"
         echo "VIRTUAL_ENV=$UV_VENV" >> "$GITHUB_ENV" || true
         # ci_cleanup_venv.sh deletes this path, so only the per-job venv exports it.
         if [ "$USE_VENV" = "1" ]; then
