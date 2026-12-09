@@ -127,14 +127,6 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
             self.resident_pool.short_resident_end[layer_index].index_fill_(
                 0, requests, -1
             )
-            if (
-                self.resident_pool.request_to_resident is None
-                and layer_index == self.layer_num - 1
-            ):
-                # Mixed/recomputed prefill can reuse an identity request row.
-                # Force the next LIM call through first-fill so an old slot map
-                # cannot be interpreted as warm for the rewritten Host payload.
-                self.resident_pool.last_prefix.index_fill_(0, requests, -1)
         return current, positions, valid
 
     def _run_copy_sfa(

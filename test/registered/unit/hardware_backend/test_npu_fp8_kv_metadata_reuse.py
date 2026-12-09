@@ -241,7 +241,7 @@ def test_fp8_copy_sfa_consumes_the_explicitly_prepared_plan(width, padded_heads)
         assert kwargs["native_lim_plan"] is True
 
 
-def test_fp8_mixed_prefill_invalidates_identity_lim_state_on_the_last_layer():
+def test_fp8_prefill_resets_only_the_current_layer_resident_extent():
     with _load_fp8_classes(Mock()) as (_, manager_type):
         manager = object.__new__(manager_type)
         manager.start_layer = 0
@@ -283,8 +283,11 @@ def test_fp8_mixed_prefill_invalidates_identity_lim_state_on_the_last_layer():
                 offload_rows=rows,
             )
 
-        assert manager.resident_pool.short_resident_end[1].tolist() == [7, -1, -1, 7]
-        assert manager.resident_pool.last_prefix.tolist() == [9, -1, -1, 9]
+        assert manager.resident_pool.short_resident_end.tolist() == [
+            [7, 7, 7, 7],
+            [7, -1, -1, 7],
+        ]
+        assert manager.resident_pool.last_prefix.tolist() == [9, 9, 9, 9]
         manager.host_pool.publish.assert_called_once()
         assert pack.call_args.kwargs["quant_block_size"] == 128
         assert pack.call_args.kwargs["dtype"] == torch.float8_e4m3fn
