@@ -1,9 +1,12 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
+from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.arg_groups.speculative_hook import _resolve_dspark_draft_kv_tail_ring
 from sglang.srt.disaggregation.base.conn import KVTransferMetric, StateType
 from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
@@ -12,6 +15,8 @@ from sglang.srt.disaggregation.common.conn import (
 )
 from sglang.srt.disaggregation.utils import draft_kv_ring_row_pairs
 from sglang.srt.environ import envs
+from sglang.srt.platforms import current_platform
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_paged_rows_per_req,
     draft_kv_ring_pool_rows,
@@ -21,6 +26,9 @@ from sglang.srt.speculative.dspark_components.dspark_draft_tail_ring import (
     DSparkDraftTailSender,
     draft_kv_tail_ring_unsupported_reason,
     draft_tail_floor,
+)
+from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
+    TargetHiddenKvInjector,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -62,6 +70,7 @@ def _reason(**overrides):
     kwargs = dict(
         draft_backend="trtllm_mha",
         disaggregation_mode="decode",
+        disaggregation_enable_kv_checksum=False,
         disaggregation_transfer_backend="mooncake",
         disaggregation_decode_host_receive_threshold=1.0,
         enable_unified_memory=False,
@@ -77,6 +86,35 @@ def _reason(**overrides):
     return draft_kv_tail_ring_unsupported_reason(
         lambda: SimpleNamespace(**draft, to_dict=lambda: draft), **kwargs
     )
+
+
+def _hf_config(draft=MHA_DRAFT):
+    return SimpleNamespace(**draft, to_dict=lambda: draft)
+
+
+def _dspark_args(**overrides) -> ServerArgs:
+    kwargs = dict(
+        model_path="dummy",
+        speculative_algorithm="DSPARK",
+        speculative_draft_model_path="draft",
+        speculative_num_draft_tokens=8,
+        disaggregation_mode="decode",
+        disaggregation_transfer_backend="mooncake",
+    )
+    kwargs.update(overrides)
+    return ServerArgs(**kwargs)
+
+
+def _resolve_tail_ring(args: ServerArgs, draft_hf_config) -> bool:
+    """Runs the launch check with the switch on; the draft checkpoint's raw
+    config is ``draft_hf_config``."""
+    with (
+        envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.override(True),
+        patch("sglang.srt.hf_transformers.get_config", return_value=draft_hf_config),
+        patch.object(current_platform, "is_cuda", return_value=True),
+    ):
+        _resolve_dspark_draft_kv_tail_ring(args)
+    return bool(resolution_result(args, "speculative_dflash_draft_kv_ring"))
 
 
 class _Sender(CommonKVSender):
@@ -215,10 +253,78 @@ class TestDSparkDraftKVTailRing(CustomTestCase):
         self.assertIn("attention TP 1", _reason(attn_tp_size=2))
         self.assertIn("attention TP 1", _reason(dcp_size=2))
         self.assertIn("unified", _reason(enable_unified_memory=True))
+        for mode in ("prefill", "decode"):
+            self.assertIn(
+                "kv-checksum",
+                _reason(
+                    disaggregation_mode=mode, disaggregation_enable_kv_checksum=True
+                ),
+            )
         self.assertIn(
             "sliding_attention",
             _reason(draft={**MHA_DRAFT, "layer_types": ["full_attention"] * 5}),
         )
+
+    def test_launch_check_uses_the_backend_the_draft_worker_runs(self):
+        # No draft override: the draft worker runs the target's backend.
+        self.assertTrue(
+            _resolve_tail_ring(
+                _dspark_args(attention_backend="trtllm_mha"), _hf_config()
+            )
+        )
+        self.assertTrue(
+            _resolve_tail_ring(
+                _dspark_args(
+                    attention_backend="fa3",
+                    speculative_draft_attention_backend="trtllm_mha",
+                ),
+                _hf_config(),
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "'fa3' is not trtllm_mha"):
+            _resolve_tail_ring(_dspark_args(attention_backend="fa3"), _hf_config())
+
+    def test_launch_check_refuses_the_kv_checksum(self):
+        with self.assertRaisesRegex(ValueError, "kv-checksum"):
+            _resolve_tail_ring(
+                _dspark_args(
+                    attention_backend="trtllm_mha",
+                    disaggregation_enable_kv_checksum=True,
+                ),
+                _hf_config(),
+            )
+
+    def test_ragged_commit_reuses_the_draft_blocks_ring_rows(self):
+        ring = _ring()
+        ring.transfer_rows(1, 5000)
+        ring.transfer_rows(3, 123457)
+        reqs = torch.tensor([3, 1])
+        seq_lens = torch.tensor([123457, 5000])
+        positions_2d = seq_lens[:, None] + torch.arange(BLOCK)[None, :]
+        # The draft block of the step asks for the window first.
+        draft_rows = ring.window_rows(reqs, positions_2d)
+
+        injector = TargetHiddenKvInjector.__new__(TargetHiddenKvInjector)
+        injector.draft_kv_ring = ring
+        injector.verify_num_draft_tokens = BLOCK
+        injector._block_pos_offsets = torch.arange(BLOCK)
+        injector.draft_model_runner = SimpleNamespace(token_to_kv_pool=object())
+        written = {}
+        injector.inject_target_hidden = lambda **kw: written.update(kw)
+        injector.inject_ragged(
+            batch=SimpleNamespace(seq_lens=seq_lens, req_pool_indices=reqs),
+            layout=None,
+            hidden_strided=torch.zeros(2 * BLOCK, 4),
+            commit_lens=torch.tensor([3, BLOCK]),
+            bs=2,
+            iteration_ids=None,
+            verify_positions_2d=positions_2d,
+        )
+        # The commit reads the cached rows: same storage, no recompute.
+        self.assertEqual(written["cache_loc"].data_ptr(), draft_rows.data_ptr())
+        self.assertTrue(torch.equal(written["cache_loc"], draft_rows.reshape(-1)))
+        self.assertTrue(torch.equal(written["positions"], positions_2d.reshape(-1)))
+        self.assertIsNone(written["iteration_ids"])
 
     def test_deferred_allocation_accepts_the_ring_only_with_the_switch(self):
         states = [StateType.DSA, StateType.DRAFT_RING, StateType.REQUEST_ROW]

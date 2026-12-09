@@ -400,6 +400,7 @@ class TargetVerifyExecutor:
                 commit_lens=commit_lens,
                 bs=bs,
                 iteration_ids=verify_window.iteration_ids,
+                verify_positions_2d=verify_window.positions_2d,
             )
             return
         hidden = logits_output.hidden_states

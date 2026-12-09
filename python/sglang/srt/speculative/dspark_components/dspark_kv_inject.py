@@ -417,7 +417,12 @@ class TargetHiddenKvInjector:
         commit_lens: torch.Tensor,
         bs: int,
         iteration_ids: IterationIds,
+        verify_positions_2d: torch.Tensor,
     ) -> None:
+        """``verify_positions_2d``: the step's verify window positions
+        (``[bs, verify_num_draft_tokens]``). A draft KV ring keys its rows on
+        this tensor, so passing the window's own tensor reuses the rows the
+        draft block computed."""
         stride = self.verify_num_draft_tokens
         prefix_lens = batch.seq_lens
         hidden = hidden_strided.view(bs, stride, -1)
@@ -458,7 +463,7 @@ class TargetHiddenKvInjector:
         verify_cache_loc = self.verify_locs(
             iteration_ids,
             req_pool_indices=batch.req_pool_indices,
-            positions_2d=positions_2d[:bs, :stride],
+            positions_2d=verify_positions_2d,
         )
         verify_cache_loc_2d = verify_cache_loc.view(bs, stride)
         self.inject_target_hidden(

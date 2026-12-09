@@ -51,6 +51,7 @@ def draft_kv_tail_ring_unsupported_reason(
     *,
     draft_backend: Optional[str],
     disaggregation_mode: str,
+    disaggregation_enable_kv_checksum: bool,
     disaggregation_transfer_backend: str,
     disaggregation_decode_host_receive_threshold: float,
     enable_unified_memory: bool,
@@ -64,6 +65,11 @@ def draft_kv_tail_ring_unsupported_reason(
     """Why the tail ring cannot serve this launch, or None."""
     if disaggregation_mode not in ("prefill", "decode"):
         return "it needs PD disaggregation (the ring holds no prefix on its own)"
+    if disaggregation_enable_kv_checksum:
+        return (
+            "--disaggregation-enable-kv-checksum does not cover the ring's draft "
+            "KV (sent as a DRAFT_RING state)"
+        )
     if disaggregation_transfer_backend != "mooncake":
         return (
             f"the {disaggregation_transfer_backend} PD transfer backend does not "

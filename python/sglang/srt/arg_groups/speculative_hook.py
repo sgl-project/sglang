@@ -1078,13 +1078,19 @@ def _keep_mla_draft_off_trtllm_mha(
     return draft_backend
 
 
+def _dspark_draft_attention_backend(server_args: ServerArgs) -> Optional[str]:
+    """The backend the DSpark draft worker runs: the named draft backend, else
+    the target's prefill backend (as `resolve_draft_worker_attention_backend`)."""
+    draft_backend = resolving_view(server_args).speculative_draft_attention_backend
+    if draft_backend is None:
+        draft_backend, _ = attention_backends_of(resolved_view(server_args))
+    return draft_backend
+
+
 def _publish_dspark_mla_draft_backend(
     server_args: ServerArgs, draft_config: DSparkDraftConfig
 ) -> None:
-    cfg = resolving_view(server_args)
-    draft_backend = cfg.speculative_draft_attention_backend
-    if draft_backend is None:
-        draft_backend, _ = attention_backends_of(resolved_view(server_args))
+    draft_backend = _dspark_draft_attention_backend(server_args)
     mla_backend = _keep_mla_draft_off_trtllm_mha(
         draft_backend, is_mla=draft_config.is_mla
     )
@@ -1300,6 +1306,9 @@ def _resolve_dspark_draft_kv_tail_ring(server_args: ServerArgs) -> None:
     per-request ring; the prefill server keeps its per-token draft pool."""
     if not envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.get():
         return
+    from sglang.srt.speculative.dspark_components.dspark_config import (
+        read_draft_checkpoint_hf_config,
+    )
     from sglang.srt.speculative.dspark_components.dspark_draft_tail_ring import (
         draft_kv_tail_ring_unsupported_reason,
     )
@@ -1307,9 +1316,11 @@ def _resolve_dspark_draft_kv_tail_ring(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     attn_dp_size = max(1, int(cfg.attn_dp_size or 1))
     reason = draft_kv_tail_ring_unsupported_reason(
-        lambda: _load_draft_hf_config(cfg),
-        draft_backend=cfg.speculative_draft_attention_backend,
+        # The draft config as the draft worker reads it, normalized.
+        lambda: read_draft_checkpoint_hf_config(server_args=server_args),
+        draft_backend=_dspark_draft_attention_backend(server_args),
         disaggregation_mode=cfg.disaggregation_mode,
+        disaggregation_enable_kv_checksum=cfg.disaggregation_enable_kv_checksum,
         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
         disaggregation_decode_host_receive_threshold=(
             cfg.disaggregation_decode_host_receive_threshold
