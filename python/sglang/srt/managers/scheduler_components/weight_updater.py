@@ -186,7 +186,9 @@ class SchedulerWeightUpdaterManager:
         """In-place update of the weights from disk."""
         with self._observe_weight_load("disk"):
             runners = self._select_runners()
-            error = self._weight_update_unsupported_reason(runners)
+            error = self._weight_update_unsupported_reason(
+                runners, "update_weights_from_disk"
+            )
             if error is not None:
                 return UpdateWeightFromDiskReqOutput(success=False, message=error)
             self.scheduler.wait_for_launched_forward()
@@ -237,20 +239,14 @@ class SchedulerWeightUpdaterManager:
         return runners
 
     def _weight_update_unsupported_reason(
-        self, runners: List[Tuple[str, Any]]
+        self, runners: List[Tuple[str, Any]], op: str
     ) -> Optional[str]:
-        from sglang.srt.model_executor.model_runner_components.weight_updater import (
-            _unsupported_derived_weight_cache_error,
-        )
-
         # Check every selected runner before mutating any of them. Declarations
         # are startup-determined and identical on all ranks, like session state.
         for _, runner in runners:
-            error = _unsupported_derived_weight_cache_error(
-                runner.weight_updater.get_model()
-            )
-            if error is not None:
-                return error
+            rejection = runner.weight_updater.load_rejection(op)
+            if rejection is not None:
+                return rejection
         return None
 
     @weight_update_request()
@@ -301,7 +297,9 @@ class SchedulerWeightUpdaterManager:
     ) -> Tuple[bool, str]:
         """Load tensors the target runner received into every selected runner."""
         runners = self._select_runners(selector)
-        error = self._weight_update_unsupported_reason(runners)
+        error = self._weight_update_unsupported_reason(
+            runners, "update_weights_from_distributed"
+        )
         if error is not None:
             return False, error
         success, message = True, "Succeeded to update parameter online."
@@ -324,7 +322,9 @@ class SchedulerWeightUpdaterManager:
             )
         with self._observe_weight_load("tensor"):
             runners = self._select_runners(recv_req.selector)
-            error = self._weight_update_unsupported_reason(runners)
+            error = self._weight_update_unsupported_reason(
+                runners, "update_weights_from_tensor"
+            )
             if error is not None:
                 return UpdateWeightsFromTensorReqOutput(success=False, message=error)
             self.scheduler.wait_for_launched_forward()
@@ -364,7 +364,9 @@ class SchedulerWeightUpdaterManager:
         """Update the online model parameter from IPC for checkpoint-engine integration."""
         with self._observe_weight_load("ipc"):
             runners = self._select_runners()
-            error = self._weight_update_unsupported_reason(runners)
+            error = self._weight_update_unsupported_reason(
+                runners, "update_weights_from_ipc"
+            )
             if error is not None:
                 return UpdateWeightsFromIPCReqOutput(success=False, message=error)
             self.scheduler.wait_for_launched_forward()
@@ -633,7 +635,7 @@ class SchedulerWeightUpdaterManager:
         try:
             runners = self._select_runners(recv_req.selector)
             if recv_req.action == "reset_tensors":
-                error = self._weight_update_unsupported_reason(runners)
+                error = self._weight_update_unsupported_reason(runners, "reset_tensors")
                 if error is not None:
                     return CheckWeightsReqOutput(success=False, message=error)
             role_payloads = []
