@@ -176,9 +176,9 @@ class TestHicacheMambaSize(CustomTestCase):
             rest_host_only = cfg._handle_max_mamba_cache(40.0)
             slots_host_only = get_schedule().max_mamba_cache_size
 
-        # 48 / 4 = 12 reqs/DP rank; extra_buffer without overlap -> 1 + 2 = 3 slots/req = 36.
-        self.assertGreater(slots_default, 36)
-        self.assertEqual(slots_host_only, 36)
+        # 48 / 4 = 12 reqs/DP rank; extra_buffer without overlap -> 1 + 1 = 2 slots/req = 24.
+        self.assertGreater(slots_default, 24)
+        self.assertEqual(slots_host_only, 24)
         self.assertGreater(rest_host_only, rest_default)
 
         # Large max_running_requests must still stay bounded by the ratio budget.
