@@ -24,6 +24,7 @@
 //! | `sgl_router_request_duration_seconds` | Histogram | `model_id` |
 //! | `sgl_router_ttft_seconds` | Histogram | `model_id` |
 //! | `sgl_router_stream_outcome_total` | Counter | `worker_url`, `model_id`, `outcome` |
+//! | `sgl_router_worker_closed_connections_total` | Counter | `worker_url`, `action` |
 //! | `sgl_router_active_load` | Gauge | `worker_url`, `kind` |
 //! | `sgl_router_workers` | Gauge | `mode` |
 //! | `sgl_router_worker_health` | Gauge | `worker_url` |
@@ -46,6 +47,8 @@
 //! | `sgl_router_input_ids_forwarding_total` | Counter | `model_id`, `outcome` |
 //! | `sgl_router_openai_route_total` | Counter | `model_id`, `outcome` |
 //! | `sgl_router_sampling_contract_rejections_total` | Counter | `param` |
+//! | `sgl_router_worker_control_operations_total` | Counter | `action`, `outcome` |
+//! | `sgl_router_worker_control_operation_duration_seconds` | Histogram | `action`, `outcome` |
 //! | `sgl_router_tokenizer_l1_tokens_total` | Counter | `source` |
 //!
 //! The tokenizer series are rendered by [`crate::tokenizer::stats::TokenizerStats`].
@@ -430,16 +433,7 @@ impl CacheAwareDecision {
     }
 }
 
-/// Whether a dispatched chat request carried router-rendered `input_ids` to
-/// the engine, and why not otherwise. See the module doc for each label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputIdsForwarding {
-    Forwarded,
-    Disabled,
-    Ineligible,
-    IneligibleMultimodal,
-    TokenizeFailed,
-}
+pub use crate::tokenizer::InputIdsForwarding;
 
 impl InputIdsForwarding {
     fn as_str(self) -> &'static str {
@@ -498,6 +492,7 @@ pub struct MetricsRegistry {
     request_duration: Mutex<HashMap<String, Histogram>>,
     ttft_seconds: Mutex<HashMap<String, Histogram>>,
     stream_outcome_total: Mutex<HashMap<StreamOutcomeKey, Arc<AtomicU64>>>,
+    worker_closed_connections_total: Mutex<HashMap<ClosedConnectionKey, Arc<AtomicU64>>>,
     router_inflight_load: Mutex<HashMap<RouterInflightLoadKey, Arc<AtomicI64>>>,
     stale_requests_total: Mutex<HashMap<&'static str, Arc<AtomicU64>>>,
     decode_affinity_total: Mutex<HashMap<&'static str, Arc<AtomicU64>>>,
@@ -516,6 +511,8 @@ pub struct MetricsRegistry {
     input_ids_forwarding_total: Mutex<HashMap<ModelOutcomeKey, Arc<AtomicU64>>>,
     openai_route_total: Mutex<HashMap<ModelOutcomeKey, Arc<AtomicU64>>>,
     sampling_contract_rejections_total: Mutex<HashMap<&'static str, Arc<AtomicU64>>>,
+    worker_control_operations_total: Mutex<HashMap<WorkerControlKey, Arc<AtomicU64>>>,
+    worker_control_operation_duration: Mutex<HashMap<WorkerControlKey, Histogram>>,
 }
 
 #[derive(Debug, Hash, Eq, PartialEq, Clone)]
@@ -548,6 +545,35 @@ struct StreamOutcomeKey {
     worker_url: String,
     model_id: String,
     outcome: &'static str,
+}
+
+/// Labels for `sgl_router_worker_closed_connections_total`.
+#[derive(Debug, Hash, Eq, PartialEq, Ord, PartialOrd, Clone)]
+struct ClosedConnectionKey {
+    worker_url: String,
+    action: &'static str,
+}
+
+/// What the proxy did with a request whose HTTP/1.1 connection the worker
+/// closed before answering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosedConnectionAction {
+    /// Sent once more as is.
+    Resent,
+    /// Failed, for the dispatcher to send a fresh request.
+    Redispatched,
+    /// Failed like any other transport error.
+    Failed,
+}
+
+impl ClosedConnectionAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resent => "resent",
+            Self::Redispatched => "redispatched",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// Per-worker state sampled from the [`crate::workers::WorkerRegistry`] at
@@ -589,6 +615,12 @@ struct CacheAwareDecisionKey {
 #[derive(Debug, Hash, Eq, PartialEq, Clone)]
 struct ModelOutcomeKey {
     model_id: String,
+    outcome: &'static str,
+}
+
+#[derive(Debug, Hash, Eq, PartialEq, Clone, Ord, PartialOrd)]
+struct WorkerControlKey {
+    action: &'static str,
     outcome: &'static str,
 }
 
@@ -640,6 +672,30 @@ impl Histogram {
 impl MetricsRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub fn record_worker_control(
+        &self,
+        action: crate::workers::control::WorkerControlKind,
+        succeeded: bool,
+        duration: std::time::Duration,
+    ) {
+        let key = WorkerControlKey {
+            action: action.as_str(),
+            outcome: if succeeded { "succeeded" } else { "failed" },
+        };
+        let counter = self
+            .worker_control_operations_total
+            .lock()
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.worker_control_operation_duration
+            .lock()
+            .entry(key)
+            .or_insert_with(|| Histogram::new(REQUEST_DURATION_BUCKETS))
+            .observe(duration.as_secs_f64());
     }
 
     /// Bump the edge intake counter `requests_total{route,method}`. Called at the
@@ -774,6 +830,21 @@ impl MetricsRegistry {
             .clone();
         drop(guard);
         gauge.store(value, Ordering::Relaxed);
+    }
+
+    /// Bump `sgl_router_worker_closed_connections_total{worker_url,action}`.
+    pub fn record_closed_connection(&self, worker_url: &str, action: ClosedConnectionAction) {
+        let key = ClosedConnectionKey {
+            worker_url: worker_url.to_owned(),
+            action: action.as_str(),
+        };
+        let counter = self
+            .worker_closed_connections_total
+            .lock()
+            .entry(key)
+            .or_default()
+            .clone();
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Bump `sgl_router_stale_requests_total{outcome}`.
@@ -934,11 +1005,11 @@ impl MetricsRegistry {
     }
 
     /// Bump `sgl_router_openai_route_total{model_id,outcome}`: `generate`, or
-    /// why the request went to the engine's own OpenAI route.
-    pub fn record_openai_route(&self, model_id: &str, passthrough: Option<&'static str>) {
+    /// why the router could not lower the request locally.
+    pub fn record_openai_route(&self, model_id: &str, reason: Option<&'static str>) {
         let key = ModelOutcomeKey {
             model_id: model_id.to_owned(),
-            outcome: passthrough.unwrap_or("generate"),
+            outcome: reason.unwrap_or("generate"),
         };
         let counter = self
             .openai_route_total
@@ -1100,6 +1171,27 @@ impl MetricsRegistry {
                 escape_label(&key.worker_url),
                 escape_label(&key.model_id),
                 key.outcome,
+                value,
+            ));
+        }
+        drop(guard);
+
+        // worker_closed_connections_total
+        out.push_str(
+            "# HELP sgl_router_worker_closed_connections_total Requests whose HTTP/1.1 connection the worker closed before answering, by what the router did: resent as is, failed for a fresh dispatch, or failed.\n",
+        );
+        out.push_str("# TYPE sgl_router_worker_closed_connections_total counter\n");
+        let guard = self.worker_closed_connections_total.lock();
+        let mut entries: Vec<(&ClosedConnectionKey, u64)> = guard
+            .iter()
+            .map(|(k, v)| (k, v.load(Ordering::Relaxed)))
+            .collect();
+        entries.sort();
+        for (key, value) in entries {
+            out.push_str(&format!(
+                "sgl_router_worker_closed_connections_total{{worker_url=\"{}\",action=\"{}\"}} {}\n",
+                escape_label(&key.worker_url),
+                key.action,
                 value,
             ));
         }
@@ -1455,7 +1547,7 @@ impl MetricsRegistry {
         render_model_outcomes(
             &mut out,
             "sgl_router_openai_route_total",
-            "OpenAI requests served through the engine's /generate (outcome=generate) or, with the reason, through its own OpenAI route.",
+            "OpenAI requests lowered to /generate (outcome=generate) or the reason the router could not lower them.",
             &self.openai_route_total,
         );
 
@@ -1476,6 +1568,42 @@ impl MetricsRegistry {
                 escape_label(param),
                 value,
             ));
+        }
+        drop(guard);
+
+        out.push_str(
+            "# HELP sgl_router_worker_control_operations_total Worker control operations by action and outcome.\n",
+        );
+        out.push_str("# TYPE sgl_router_worker_control_operations_total counter\n");
+        let guard = self.worker_control_operations_total.lock();
+        let mut entries: Vec<_> = guard
+            .iter()
+            .map(|(key, value)| (key, value.load(Ordering::Relaxed)))
+            .collect();
+        entries.sort_by_key(|(key, _)| (*key).clone());
+        for (key, value) in entries {
+            out.push_str(&format!(
+                "sgl_router_worker_control_operations_total{{action=\"{}\",outcome=\"{}\"}} {}\n",
+                key.action, key.outcome, value,
+            ));
+        }
+        drop(guard);
+
+        out.push_str(
+            "# HELP sgl_router_worker_control_operation_duration_seconds Worker control operation latency.\n",
+        );
+        out.push_str("# TYPE sgl_router_worker_control_operation_duration_seconds histogram\n");
+        let guard = self.worker_control_operation_duration.lock();
+        let mut entries: Vec<_> = guard.iter().collect();
+        entries.sort_by_key(|(key, _)| (*key).clone());
+        for (key, histogram) in entries {
+            let labels = format!("action=\"{}\",outcome=\"{}\"", key.action, key.outcome);
+            render_histogram(
+                &mut out,
+                "sgl_router_worker_control_operation_duration_seconds",
+                &labels,
+                histogram,
+            );
         }
         drop(guard);
 
@@ -1547,12 +1675,41 @@ pub(crate) fn escape_label(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workers::control::WorkerControlKind;
 
     fn assert_metric_line(output: &str, expected: &str) {
         assert!(
             output.lines().any(|line| line == expected),
             "missing metric line `{expected}`; got:\n{output}"
         );
+    }
+
+    #[test]
+    fn worker_control_metrics_use_bounded_action_and_outcome_labels() {
+        let metrics = MetricsRegistry::new();
+        metrics.record_worker_control(
+            WorkerControlKind::Create,
+            true,
+            std::time::Duration::from_millis(25),
+        );
+        metrics.record_worker_control(
+            WorkerControlKind::Remove,
+            false,
+            std::time::Duration::from_millis(50),
+        );
+
+        let output = metrics.render();
+        assert_metric_line(
+            &output,
+            r#"sgl_router_worker_control_operations_total{action="create",outcome="succeeded"} 1"#,
+        );
+        assert_metric_line(
+            &output,
+            r#"sgl_router_worker_control_operations_total{action="remove",outcome="failed"} 1"#,
+        );
+        assert!(output.contains(
+            r#"sgl_router_worker_control_operation_duration_seconds_count{action="create",outcome="succeeded"} 1"#
+        ));
     }
 
     #[test]
@@ -1872,6 +2029,22 @@ mod tests {
         assert!(!out.contains(
             r#"sgl_router_active_load{worker_url="http://w:30000",kind="prefill_tokens"} 100"#,
         ));
+    }
+
+    #[test]
+    fn closed_connection_counter_emits_labelled_lines() {
+        let reg = MetricsRegistry::new();
+        reg.record_closed_connection("http://w:30000", ClosedConnectionAction::Resent);
+        reg.record_closed_connection("http://w:30000", ClosedConnectionAction::Resent);
+        reg.record_closed_connection("http://w:30000", ClosedConnectionAction::Failed);
+        let out = reg.render();
+        assert!(out.contains("# TYPE sgl_router_worker_closed_connections_total counter"));
+        for expected in [
+            r#"sgl_router_worker_closed_connections_total{worker_url="http://w:30000",action="resent"} 2"#,
+            r#"sgl_router_worker_closed_connections_total{worker_url="http://w:30000",action="failed"} 1"#,
+        ] {
+            assert!(out.contains(expected), "missing {expected}\n{out}");
+        }
     }
 
     #[test]

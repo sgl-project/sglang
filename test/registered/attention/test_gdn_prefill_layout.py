@@ -15,12 +15,15 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     fused_qkv_split_gdn_prefill,
     qwen3_5_gdn_prefill_projection_views,
 )
+from sglang.kernels.ops.mamba.causal_conv1d_triton import CAUSAL_CONV1D_FWD_BLOCK_M
 from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import is_cuda
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=13, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
@@ -30,9 +33,11 @@ class TestGdnPrefillLayout(unittest.TestCase):
     NUM_V_HEADS = 4
     HEAD_DIM = 128
 
+    @unittest.skipIf(not is_cuda(), "conv_block_table is CUDA-only")
     def test_compact_prefill_conv_matches_rectangular_output_and_cache(self):
         torch.manual_seed(0)
-        for seq_lens in ([65, 1, 0, 1, 1, 1, 1, 1], [8065] + [1] * 127):
+        long_len = 8 * CAUSAL_CONV1D_FWD_BLOCK_M + 1
+        for seq_lens in ([long_len, 1, 0, 1, 1, 1, 1, 1], [8065] + [1] * 127):
             with self.subTest(batch_size=len(seq_lens)):
                 dim, width = 768, 4
                 batch_size = len(seq_lens)

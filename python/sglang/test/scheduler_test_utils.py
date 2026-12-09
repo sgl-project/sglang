@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Iterable
 from unittest.mock import MagicMock
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
@@ -17,6 +16,8 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
+from sglang.srt.sampling.penalties import PenaltyStatePool
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
@@ -30,9 +31,21 @@ class FakeReq(SimpleNamespace):
     __hash__ = object.__hash__
 
     owner_list = None
+    media_prefix_identity = EMPTY_MEDIA_PREFIX
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None
+    kv_sent_on_transfer_info = False
+    finished_len = None
+
+
+def idle_penalty_state_pool() -> PenaltyStatePool:
+    return PenaltyStatePool(vocab_size=1, device="cpu")
+
+
+def idle_sampling_params_pool() -> SimpleNamespace:
+    """The release a scheduler's retirer calls, without a sampling table."""
+    return SimpleNamespace(release=idle_penalty_state_pool().free)
 
 
 def release_only_retirer(
@@ -46,6 +59,7 @@ def release_only_retirer(
         or SimpleNamespace(retire_group=lambda req: None),
         hisparse_coordinator=hisparse_coordinator,
         uocr_runtime=None,
+        sampling_params_pool=idle_sampling_params_pool(),
         send_abort_output=None,
         stream_output=None,
     )
@@ -55,11 +69,18 @@ def leaving_retirer() -> MagicMock:
     """A mock `RequestRetirer` whose exits take the request out of its list."""
     retirer = MagicMock()
 
-    def leave(req, **_):
+    def leave(req, *_, **__):
         if req.owner_list is not None:
             req.owner_list._leave([req])
 
-    for exit_ in ("abort", "retire_unadmitted", "release", "abort_retracted"):
+    for exit_ in (
+        "abort",
+        "retire_unadmitted",
+        "release",
+        "abort_retracted",
+        "abandon",
+        "settle_output",
+    ):
         getattr(retirer, exit_).side_effect = leave
     return retirer
 
@@ -94,7 +115,8 @@ def empty_request_lists(scheduler: Scheduler) -> None:
     scheduler.hisparse_coordinator = None
     scheduler.uocr_runtime = None
     scheduler.deferred_responses = DeferredResponses(
-        disaggregation_mode=DisaggregationMode.NULL,
         output_streamer=None,
+        request_retirer=None,
         send_abort=None,
     )
+    scheduler.decode_offload_manager = None
