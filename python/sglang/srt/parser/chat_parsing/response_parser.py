@@ -258,15 +258,18 @@ class ResponseParser:
         self._process(self.initial_events, eos=False)
         self._prefix_len = len(truncated)
 
-    def feed(self, text: str | list[int]) -> list[dict]:
+    def feed(self, text: str | list[int], decoded: str | None = None) -> list[dict]:
         """Feeds more text/tokens from the model output into the tokenizer, and returns any events that result
-        (regions entered or left). This is the method you want to call after each generation step."""
+        (regions entered or left). This is the method you want to call after each generation step.
+
+        With token ids, pass the text they decode to (with special tokens) as `decoded` if you already have it, to
+        save decoding them again."""
         if self._finalized:
             raise RuntimeError("ResponseParser already finalized")
         if self._decoder is not None:
             if isinstance(text, str):
                 raise TypeError("This parser was created with a `tokenizer`, so `feed` takes token ids, not text.")
-            text = self._decoder.feed(list(text))
+            text = self._decoder.feed(list(text), decoded)
         elif not isinstance(text, str):
             raise TypeError("Pass a `tokenizer` to parse token ids.")
         if text:

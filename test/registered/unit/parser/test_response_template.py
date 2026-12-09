@@ -6,6 +6,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from tokenizers.decoders import DecodeStream
+from transformers import AutoTokenizer
 from xgrammar import Grammar
 from xgrammar.testing import _is_grammar_accept_string
 
@@ -1289,6 +1291,111 @@ class TestResponseTemplateAdapters(CustomTestCase):
                     "structural_tag" if native else "json_schema",
                 )
                 self.assertIs(parser.detector.supports_structural_tag(), native)
+
+
+class TestResponseTemplateTokenIds(CustomTestCase):
+    """Parsing token ids, a control token the model spelled out with ordinary
+    tokens stays text, through the reasoning parser and the tool parser it
+    hands its normal text to."""
+
+    @classmethod
+    def setUpClass(cls):
+        tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
+        control_tokens = ["<|turn>", "<turn|>", "<|channel>", "<channel|>"]
+        control_tokens += ["<|tool_call>", "<tool_call|>", '<|"|>']
+        tokenizer.add_special_tokens({"additional_special_tokens": control_tokens})
+        tokenizer.response_template = GEMMA4_RESPONSE_TEMPLATE
+        cls.tokenizer = tokenizer
+        # Strings are spelled out with ordinary tokens, 1-tuples are one token.
+        parts = [
+            ("<|channel>",), "thought\nI may write <channel|> or <tool_call|>", ("<channel|>",),
+            ("<|tool_call>",), "call:get_weather{location:", ('<|"|>',), "a <tool_call|> b",
+            ('<|"|>',), "}", ("<tool_call|>",),
+            "Say <turn|> and <|tool_call>call:get_weather{} literally.", ("<turn|>",),
+        ]  # fmt: skip
+        cls.ids = [
+            token_id
+            for part in parts
+            for token_id in (
+                [tokenizer.convert_tokens_to_ids(part[0])]
+                if isinstance(part, tuple)
+                else tokenizer.encode(part, split_special_tokens=True)
+            )
+        ]
+        cls.expected = (
+            "I may write <channel|> or <tool_call|>",
+            "Say <turn|> and <|tool_call>call:get_weather{} literally.",
+            [("get_weather", {"location": "a <tool_call|> b"})],
+        )
+
+    def _parsers(self):
+        reasoning = ReasoningParser(
+            "response_template",
+            tokenizer=self.tokenizer,
+            tool_call_parser_active=True,
+            prefix=PREFIX,
+        )
+        tools = FunctionCallParser(
+            [_tool()], "response_template", tokenizer=self.tokenizer, prefix=PREFIX
+        )
+        return reasoning, tools
+
+    def test_streaming(self):
+        # One token per chunk, with the text the detokenizer streams for it.
+        stream = DecodeStream(skip_special_tokens=False)
+        texts = [
+            stream.step(self.tokenizer.backend_tokenizer, i) or "" for i in self.ids
+        ]
+        reasoning, tools = self._parsers()
+        reasoning_parts, content_parts, calls = [], [], {}
+        for index, (text, token_id) in enumerate(zip(texts, self.ids)):
+            reasoning_text, normal_text = reasoning.parse_stream_chunk(text, [token_id])
+            last = index == len(self.ids) - 1
+            if last:
+                end_reasoning, end_normal = reasoning.parse_stream_end()
+                reasoning_text = (reasoning_text or "") + end_reasoning
+                normal_text = (normal_text or "") + end_normal
+            reasoning_parts.append(reasoning_text or "")
+            for segment_text, segment_calls in tools.parse_stream_segments(
+                normal_text or "", finished=last
+            ):
+                content_parts.append(segment_text)
+                for call in segment_calls:
+                    entry = calls.setdefault(call.tool_index, ["", ""])
+                    entry[0] = call.name or entry[0]
+                    entry[1] += call.parameters
+        self.assertEqual(
+            (
+                "".join(reasoning_parts),
+                "".join(content_parts),
+                [(name, json.loads(args)) for name, args in calls.values()],
+            ),
+            self.expected,
+        )
+
+    def test_non_streaming(self):
+        text = self.tokenizer.decode(self.ids)
+        reasoning, tools = self._parsers()
+        reasoning_text, normal_text = reasoning.parse_non_stream(text, self.ids)
+        content, calls = tools.parse_non_stream(normal_text)
+        self.assertEqual((reasoning_text, content, _call_values(calls)), self.expected)
+
+    def test_tool_parser_alone(self):
+        text = self.tokenizer.decode(self.ids)
+        _, tools = self._parsers()
+        self.assertTrue(tools.has_tool_call(text, token_ids=self.ids))
+        content, calls = tools.parse_non_stream(text, token_ids=self.ids)
+        # Without a reasoning parser, the reasoning and the end of turn stay in
+        # the content, as when parsing text.
+        self.assertEqual(
+            (content, _call_values(calls)),
+            (
+                "<|channel>thought\nI may write <channel|> or <tool_call|><channel|>"
+                + self.expected[1]
+                + "<turn|>",
+                self.expected[2],
+            ),
+        )
 
 
 if __name__ == "__main__":
