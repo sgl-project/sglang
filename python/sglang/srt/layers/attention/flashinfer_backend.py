@@ -2548,15 +2548,11 @@ class FlashInferIndicesUpdaterPrefill:
         paged_qo_indptr, paged_kv_indptr = qo_indptr, kv_indptr
         kv_last_page_len = self.kv_last_page_len[:bs]
         # plan() reads its indptrs on the host; reading device ones waits for the
-        # in-flight forward, while the normal extend layout is already host-known.
+        # in-flight forward. Only the normal extend passes extend_prefix_lens_cpu.
         if (
-            spec_info is None
-            and custom_kv_indices is None
-            and window is None
-            and not use_sliding_window_kv_pool
+            extend_prefix_lens_cpu is not None
             and seq_lens_cpu is not None
-            and extend_prefix_lens_cpu is not None
-            and not (multi_item_params is not None and multi_item_params.is_enabled())
+            and custom_kv_indices is None
         ):
             qo_indptr_cpu, paged_kv_indptr, kv_last_page_len = _extend_plan_host_layout(
                 seq_lens_cpu=seq_lens_cpu[:bs],
