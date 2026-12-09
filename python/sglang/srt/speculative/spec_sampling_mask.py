@@ -7,7 +7,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import SamplingMaskOutput, SamplingMaskStatus
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_exec, get_spec
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
@@ -30,9 +30,9 @@ def validate_spec_sampling_mask_request(
     if req.sampling_params.min_p > 0:
         return "return_sampling_mask with speculative decoding does not support min_p."
 
-    # These verifiers size capture from the request's finite top-k.
-    if req.sampling_params.top_k == TOP_K_ALL:
-        return "DFlash/DSpark sampling masks require a finite top_k."
+    # DFlash top-p-only needs its own verification coverage.
+    if spec_algorithm.is_dflash() and req.sampling_params.top_k == TOP_K_ALL:
+        return "DFlash sampling masks require a finite top_k."
 
     if envs.SGLANG_SIMULATE_ACC_LEN.get() > 0:
         return (
@@ -91,10 +91,13 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
                 max_top_k=draft_input.max_top_k,
                 uniform_top_k_value=draft_input.uniform_top_k_value,
             )
+        capture_top_k = max(sampling_info.sampling_mask_top_ks)
+        if capture_top_k == TOP_K_ALL:
+            capture_top_k = get_exec().features.sampling_mask_max_tokens
         return cls(
             target_probs=target_probs,
             batch_indices=sampling_info.sampling_mask_batch_indices,
-            max_top_k=max(sampling_info.sampling_mask_top_ks),
+            max_top_k=capture_top_k,
             greedy_mask=greedy_mask,
             support_capture_indices=sampling_info.sampling_support_logprobs_capture_indices,
         )
