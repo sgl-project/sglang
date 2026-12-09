@@ -1145,6 +1145,8 @@ class MoriKVManager(CommonKVManager):
         num_main_layers = (
             num_local_layers if self.pp_size == 1 else self.kv_args.hidden_kv_layers
         )
+        # An SWA-hybrid pool lists full-attention layers only, fewer than the model
+        # has: with no decode draft, V_main starts at the list's midpoint.
         dst_v_offset = min(num_main_layers, dst_total_layers)
         dst_v_keys = dst_keys[dst_v_offset + start_layer : dst_v_offset + end_layer]
         return src_k_keys, src_v_keys, dst_k_keys, dst_v_keys, num_local_layers

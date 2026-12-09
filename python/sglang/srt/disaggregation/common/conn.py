@@ -2319,6 +2319,8 @@ class CommonKVManager(BaseKVManager):
             num_main_layers = (
                 num_kv_layers if self.pp_size == 1 else self.kv_args.hidden_kv_layers
             )
+            # An SWA-hybrid pool lists full-attention layers only, fewer than the
+            # model has: with no decode draft, V_main starts at the list's midpoint.
             v_ptr_offset = min(num_main_layers, dst_num_total_layers)
             dst_k_ptrs = dst_kv_ptrs[start_layer:end_layer]
             dst_v_ptrs = dst_kv_ptrs[

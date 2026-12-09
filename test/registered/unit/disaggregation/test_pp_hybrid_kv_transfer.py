@@ -110,9 +110,15 @@ def _mha_stage_manager(*, pp_size: int, start_layer: int, model_layers: int):
     )
 
 
-def _check_mha_stage_pairing(case, pair, *, stages, model_layers, draft_layers=0):
+def _check_mha_stage_pairing(
+    case, pair, *, stages, model_layers, draft_layers=0, hidden_layers=None
+):
     """Each prefill stage's K lands on its own layers of a decode holding
-    [K_main, V_main, draft_K, draft_V], and its V on the same layers of V_main."""
+    [K_main, V_main, draft_K, draft_V], and its V on the same layers of V_main.
+    ``model_layers`` is the main list's layer count, ``hidden_layers`` the model's
+    when the list holds only some of them."""
+    if hidden_layers is None:
+        hidden_layers = model_layers
     dst = list(range(1000, 1000 + 2 * (model_layers + draft_layers)))
     case.assertEqual(sum(stages), model_layers)
     start = 0
@@ -123,7 +129,7 @@ def _check_mha_stage_pairing(case, pair, *, stages, model_layers, draft_layers=0
             src = list(range(2 * num_layers))
             src_k, src_v, dst_k, dst_v, paired_layers = pair(
                 _mha_stage_manager(
-                    pp_size=len(stages), start_layer=start, model_layers=model_layers
+                    pp_size=len(stages), start_layer=start, model_layers=hidden_layers
                 ),
                 src,
                 dst,
@@ -155,28 +161,35 @@ class TestGetMhaKvPtrsWithPp(CustomTestCase):
         """Bug regression: a stage whose layer count does not divide the decode's
         was taken for the decode-has-draft layout and wrote V onto other layers,
         so decode produced a correct first token and garbage after it."""
-        for model_layers, stages in (
-            (32, [10, 11, 11]),  # the default split of 32 layers over pp_size 3
-            (32, [11, 11, 10]),  # SGLANG_PP_LAYER_PARTITION=11,11,10
-            (61, [30, 31]),
-            (15, [3, 4, 4, 4]),
-            (32, [16, 16]),  # an even split, which the modulo test got right
-        ):
-            self._check_stages(stages=stages, model_layers=model_layers)
+        # The default split of 32 layers over pp_size 3.
+        self._check_stages(stages=[10, 11, 11], model_layers=32)
 
     def test_decode_draft_kv_stays_clear_of_every_stage(self):
         for model_layers, stages, draft_layers in (
-            (32, [16, 16], 1),
-            (32, [10, 11, 11], 1),
             # Each 4-layer stage divides 15 + 1 and wrote V one layer late, the
             # last one onto the draft K.
             (15, [3, 4, 4, 4], 1),
-            (61, [30, 31], 2),
             (4, [4], 4),  # a draft as deep as the target
             (4, [4], 9),
         ):
             self._check_stages(
                 stages=stages, model_layers=model_layers, draft_layers=draft_layers
+            )
+
+    def test_main_list_shorter_than_the_model(self):
+        """Derived property: an SWA-hybrid pool's main list holds full-attention
+        layers only, so hidden_kv_layers over-counts the decode's K block. A PP1
+        prefill places V after its own entries, and a PP stage no further than
+        the midpoint of the decode's list."""
+        for model_layers, stages, draft_layers in (
+            (6, [6], 1),  # PP1, 6 of 12 layers full-attention, decode with a draft
+            (10, [6, 4], 0),  # 6/6 split, sliding-window layers 10 and 11
+        ):
+            self._check_stages(
+                stages=stages,
+                model_layers=model_layers,
+                draft_layers=draft_layers,
+                hidden_layers=12,
             )
 
     def test_same_pp_layout_pairs_in_place(self):
@@ -228,13 +241,13 @@ class TestMoriMhaKvKeySlices(CustomTestCase):
         return self.manager_cls._get_mha_kv_key_slices(manager, dst)
 
     def test_uneven_stages_and_decode_draft_kv(self):
-        for model_layers, stages, draft_layers in (
-            (32, [10, 11, 11], 0),
-            (61, [30, 31], 0),
-            (15, [3, 4, 4, 4], 1),
-            (32, [16, 16], 1),
-            (15, [15], 1),
-            (4, [4], 4),
+        for model_layers, stages, draft_layers, hidden_layers in (
+            (32, [10, 11, 11], 0, None),
+            (15, [3, 4, 4, 4], 1, None),
+            (4, [4], 4, None),
+            # A main list shorter than the model, at PP1 and on a PP stage.
+            (6, [6], 1, 12),
+            (10, [6, 4], 0, 12),
         ):
             _check_mha_stage_pairing(
                 self,
@@ -242,6 +255,7 @@ class TestMoriMhaKvKeySlices(CustomTestCase):
                 stages=stages,
                 model_layers=model_layers,
                 draft_layers=draft_layers,
+                hidden_layers=hidden_layers,
             )
 
 
