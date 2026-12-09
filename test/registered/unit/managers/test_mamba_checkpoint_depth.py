@@ -33,7 +33,7 @@ from sglang.srt.server_args import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 CHUNK = 64
 
@@ -262,7 +262,6 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         policy.policy = CacheAwarePolicy.SHORTEST_PREFILL_FIRST
         policy.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
         policy.shortest_prefill_aging_factor = 0.0
-        policy.shortest_prefill_load_scaling = None
         adder = self._adder(strict=True)
         prompt, prefix, chunks = 4096, 0, []
         while prefix < prompt:
