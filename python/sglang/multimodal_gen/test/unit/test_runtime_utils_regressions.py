@@ -173,3 +173,44 @@ def test_seekable_video_sources_reserve_the_encoded_input(tmp_path):
         with media_budget(len(content)) as budget, open_video_source(source) as stream:
             assert stream.read() == content
             assert budget.remaining == 0
+
+
+def test_video_frame_prefix_respects_decoded_byte_limit(tmp_path, monkeypatch):
+    from sglang.srt.multimodal.media_budget import MediaBudgetExceeded
+
+    path = tmp_path / "ordinary.gif"
+    path.write_bytes(_gif_bytes())
+    monkeypatch.setattr(vision, "MAX_DECODED_BYTES", 16)
+    assert len(vision._read_video_frames(str(path), max_frames=1)) == 1
+    with pytest.raises(MediaBudgetExceeded):
+        vision._read_video_frames(str(path))
+
+
+def test_ffmpeg_budget_applies_to_materialized_frames(tmp_path, monkeypatch):
+    import imageio.v2 as imageio
+    import numpy as np
+
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation.control_clip import (
+        ControlClipDecode,
+    )
+    from sglang.srt.multimodal import media_budget
+
+    path = str(tmp_path / "three_frames.mp4")
+    frames = np.zeros((3, 16, 16, 3), dtype=np.uint8)
+    imageio.mimwrite(path, frames, fps=5)
+    limit = frames[0].nbytes
+    monkeypatch.setattr(vision, "MAX_DECODED_BYTES", limit)
+    monkeypatch.setattr(media_budget, "MAX_DECODED_BYTES", limit)
+    assert len(vision.load_video(path, max_frames=1)) == 1
+    with pytest.raises(media_budget.MediaBudgetExceeded):
+        vision.load_video(path)
+    assert sum(1 for _ in vision.iter_video_frames(path)) == 3
+    clip = ControlClipDecode(path, max_frames=3)
+    try:
+        with pytest.raises(media_budget.MediaBudgetExceeded):
+            clip.wait()
+    finally:
+        clip.close()
+    monkeypatch.setattr(media_budget, "MAX_DECODED_BYTES", limit - 1)
+    with pytest.raises(media_budget.MediaBudgetExceeded):
+        next(vision.iter_video_frames(path))

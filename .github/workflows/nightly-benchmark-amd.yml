@@ -21,8 +21,15 @@ name: Nightly Benchmark (AMD)
 # timeout is TIME_LIMIT plus up to 6 h in the Slurm queue.
 on:
   schedule:
-    # The rocm10 MI35x image lands about 12:00 UTC.
-    - cron: '0 14 * * *'
+    # The rocm10 MI35x image lands about 12:00 UTC. Two schedules, so each model
+    # runs every other day and a day's jobs fit the four perf-bench nodes: one
+    # fires on odd days of the month, the other on even days. Each job names
+    # its schedule in its `if:`; those copies must match these strings
+    # exactly. The fixed-length bench runs on odd days. After a
+    # month with an odd number of days the odd-day models run two days in a
+    # row and the even-day models wait three.
+    - cron: '0 14 1-31/2 * *'
+    - cron: '0 14 2-30/2 * *'
   workflow_dispatch:
     inputs:
       dsv41_flash_point:
@@ -66,9 +73,9 @@ on:
         required: false
         default: 'none'
         type: choice
-        options: [none, all, qwen35-fp8, qwen35-mxfp4]
+        options: [none, all, qwen35-fp8, qwen35-mxfp4, minimax-m3-mxfp8, minimax-m3-mxfp4]
       fixed_length_bench_cell:
-        description: 'One server cell of that model, e.g. tp4-c16 (empty: every cell)'
+        description: 'One server cell of that model, e.g. tp4-c16 or tp4-8k1k (empty: every cell)'
         required: false
         default: ''
         type: string
@@ -91,7 +98,7 @@ jobs:
   # ============================================================================
   dsv41-flash-agentx-mi35x:
     name: dsv41-flash-agentx-mi35x ${{ matrix.point }}
-    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.dsv41_flash_point != 'none')
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.dsv41_flash_point != 'none')
     strategy:
       fail-fast: false
       matrix:
@@ -149,7 +156,7 @@ jobs:
   # reads the per-point artifacts, not this list.)
   dsv41-flash-agentx-summary:
     needs: dsv41-flash-agentx-mi35x
-    if: always() && github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.dsv41_flash_point != 'none')
+    if: always() && github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.dsv41_flash_point != 'none')
     runs-on: ubuntu-latest
     steps:
       # A night on which no point got as far as a result still writes an empty
@@ -189,7 +196,7 @@ jobs:
   # ============================================================================
   qwen35-mxfp4-agentx-mi35x:
     name: qwen35-mxfp4-agentx-mi35x ${{ matrix.point }}
-    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.qwen35_mxfp4_point != 'none')
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 2-30/2 * *' || github.event_name == 'workflow_dispatch' && inputs.qwen35_mxfp4_point != 'none')
     strategy:
       fail-fast: false
       matrix:
@@ -248,7 +255,7 @@ jobs:
   # reads the per-point artifacts, not this list.)
   qwen35-mxfp4-agentx-summary:
     needs: qwen35-mxfp4-agentx-mi35x
-    if: always() && github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.qwen35_mxfp4_point != 'none')
+    if: always() && github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 2-30/2 * *' || github.event_name == 'workflow_dispatch' && inputs.qwen35_mxfp4_point != 'none')
     runs-on: ubuntu-latest
     steps:
       # A night on which no point got as far as a result still writes an empty
@@ -290,7 +297,7 @@ jobs:
   # ============================================================================
   glm52-mxfp4-agentx-mi35x:
     name: glm52-mxfp4-agentx-mi35x ${{ matrix.point }}
-    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.glm52_mxfp4_point != 'none')
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 2-30/2 * *' || github.event_name == 'workflow_dispatch' && inputs.glm52_mxfp4_point != 'none')
     strategy:
       fail-fast: false
       matrix:
@@ -349,7 +356,7 @@ jobs:
   # reads the per-point artifacts, not this list.)
   glm52-mxfp4-agentx-summary:
     needs: glm52-mxfp4-agentx-mi35x
-    if: always() && github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.glm52_mxfp4_point != 'none')
+    if: always() && github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 2-30/2 * *' || github.event_name == 'workflow_dispatch' && inputs.glm52_mxfp4_point != 'none')
     runs-on: ubuntu-latest
     steps:
       # A night on which no point got as far as a result still writes an empty
@@ -391,7 +398,7 @@ jobs:
   # ============================================================================
   minimax-m31-flash-agentx-mi35x:
     name: minimax-m31-flash-agentx-mi35x ${{ matrix.point }}
-    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.minimax_m31_flash_point != 'none')
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 2-30/2 * *' || github.event_name == 'workflow_dispatch' && inputs.minimax_m31_flash_point != 'none')
     strategy:
       fail-fast: false
       matrix:
@@ -450,7 +457,7 @@ jobs:
   # reads the per-point artifacts, not this list.)
   minimax-m31-flash-agentx-summary:
     needs: minimax-m31-flash-agentx-mi35x
-    if: always() && github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.minimax_m31_flash_point != 'none')
+    if: always() && github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 2-30/2 * *' || github.event_name == 'workflow_dispatch' && inputs.minimax_m31_flash_point != 'none')
     runs-on: ubuntu-latest
     steps:
       # A night on which no point got as far as a result still writes an empty
@@ -491,7 +498,7 @@ jobs:
   # ============================================================================
   muse-spark-agentx-mi35x:
     name: muse-spark-agentx-mi35x ${{ matrix.point }}
-    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.muse_spark_point != 'none')
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.muse_spark_point != 'none')
     strategy:
       fail-fast: false
       matrix:
@@ -550,7 +557,7 @@ jobs:
   # reads the per-point artifacts, not this list.)
   muse-spark-agentx-summary:
     needs: muse-spark-agentx-mi35x
-    if: always() && github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.muse_spark_point != 'none')
+    if: always() && github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.muse_spark_point != 'none')
     runs-on: ubuntu-latest
     steps:
       # A night on which no point got as far as a result still writes an empty
@@ -595,7 +602,7 @@ jobs:
   # ============================================================================
   kimi-k31-pro-agentx-mi35x:
     name: kimi-k31-pro-agentx-mi35x ${{ matrix.point }}
-    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.kimi_k31_pro_point != 'none')
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.kimi_k31_pro_point != 'none')
     strategy:
       fail-fast: false
       matrix:
@@ -654,7 +661,7 @@ jobs:
   # reads the per-point artifacts, not this list.)
   kimi-k31-pro-agentx-summary:
     needs: kimi-k31-pro-agentx-mi35x
-    if: always() && github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.kimi_k31_pro_point != 'none')
+    if: always() && github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.kimi_k31_pro_point != 'none')
     runs-on: ubuntu-latest
     steps:
       # A night on which no point got as far as a result still writes an empty
@@ -687,7 +694,7 @@ jobs:
 
   # ============================================================================
   # Fixed-length bench: random ISL/OSL (1K/1K, 8K/1K, 70K/300) on fixed server
-  # configs, every day. A model is one test under
+  # configs, each model every other day. A model is one test under
   # test/registered/amd/perf/mi35x/test_<model>_fixed_length_bench_mi35x.py
   # (harness in sglang.test.amd.fixed_length_bench_common) and one job here,
   # which runs the model's server cells one after another on one node: 2-3 h
@@ -698,11 +705,11 @@ jobs:
   # ============================================================================
   fixed-length-bench-mi35x:
     name: ${{ matrix.model }}-fixed-length-bench-mi35x
-    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.fixed_length_bench != 'none')
+    if: github.repository == 'sgl-project/sglang' && (github.event.schedule == '0 14 1-31/2 * *' || github.event_name == 'workflow_dispatch' && inputs.fixed_length_bench != 'none')
     strategy:
       fail-fast: false
       matrix:
-        model: ${{ fromJson(inputs.fixed_length_bench && inputs.fixed_length_bench != 'all' && format('["{0}"]', inputs.fixed_length_bench) || '["qwen35-fp8", "qwen35-mxfp4"]') }}
+        model: ${{ fromJson(inputs.fixed_length_bench && inputs.fixed_length_bench != 'all' && format('["{0}"]', inputs.fixed_length_bench) || '["qwen35-fp8", "qwen35-mxfp4", "minimax-m3-mxfp8", "minimax-m3-mxfp4"]') }}
     runs-on: linux-sglang-mi35x-perf-bench
     timeout-minutes: 850
     steps:

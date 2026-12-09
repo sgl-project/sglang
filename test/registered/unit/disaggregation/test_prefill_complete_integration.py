@@ -152,13 +152,7 @@ class TestAllocationIntegration(CustomTestCase):
             if mgr.deferred_bootstrap is not None:
                 mgr._handle_bootstrap_message(msg)
                 continue
-            room, status, rank, reason = mgr.parse_kv_status_message(msg)
-            mgr.apply_prefill_status(
-                bootstrap_room=room,
-                status=status,
-                prefill_rank=rank,
-                failure_reason=reason,
-            )
+            mgr.apply_kv_status(mgr.parse_legacy_kv_status(msg))
 
     def pp_stages(self, pp_size):
         """Prefill managers of one PP server; stage statuses replicate to stage 0."""
