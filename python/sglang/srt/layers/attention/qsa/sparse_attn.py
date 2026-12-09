@@ -497,6 +497,100 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
 
 
 @triton.jit
+def _resolve_qsa_physical_slots_kernel(
+    logical_indices,
+    sequence_lengths,
+    sequence_ids,
+    slot_table,
+    table_rows,
+    output,
+    num_sequences,
+    table_height,
+    table_width,
+    table_row_stride,
+    table_col_stride,
+    index_row_stride: tl.constexpr,
+    index_col_stride: tl.constexpr,
+    length_stride: tl.constexpr,
+    sequence_id_stride: tl.constexpr,
+    table_id_stride: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    SHARED_ROW_IDS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, BLOCK)
+    sequence_id = tl.load(sequence_ids + row * sequence_id_stride).to(tl.int64)
+    length = tl.load(
+        sequence_lengths + sequence_id * length_stride,
+        mask=(sequence_id >= 0) & (sequence_id < num_sequences),
+        other=0,
+    ).to(tl.int32)
+    if SHARED_ROW_IDS:
+        table_row = sequence_id
+    else:
+        table_row = tl.load(table_rows + row * table_id_stride).to(tl.int64)
+        table_row = tl.where(table_row < 0, table_row + table_height, table_row)
+    logical = tl.load(
+        logical_indices + row * index_row_stride + col * index_col_stride,
+        mask=col < WIDTH,
+        other=-1,
+    )
+    valid = (
+        (logical >= 0)
+        & (logical < length)
+        & (table_row >= 0)
+        & (table_row < table_height)
+    )
+    # Match the reference even if the length exceeds the width of the slot table.
+    safe_col = tl.minimum(logical, table_width - 1).to(tl.int64)
+    physical = tl.load(
+        slot_table + table_row * table_row_stride + safe_col * table_col_stride,
+        mask=valid,
+        other=-1,
+    )
+    tl.store(output + row * WIDTH + col, physical, mask=col < WIDTH)
+
+
+def resolve_qsa_physical_slots(
+    logical_indices: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    sequence_ids: torch.Tensor,
+    slot_table: torch.Tensor,
+    table_rows: torch.Tensor,
+) -> torch.Tensor:
+    """Map an ordered QSA token selection to a contiguous int32 slot table."""
+    rows, width = logical_indices.shape
+    if sequence_ids.numel() != rows or table_rows.numel() != rows:
+        raise ValueError("QSA top-k rows do not match query rows")
+    output = torch.empty(
+        (rows, width), dtype=torch.int32, device=logical_indices.device
+    )
+    if rows and width:
+        _resolve_qsa_physical_slots_kernel[(rows,)](
+            logical_indices,
+            sequence_lengths,
+            sequence_ids,
+            slot_table,
+            table_rows,
+            output,
+            sequence_lengths.numel(),
+            slot_table.shape[0],
+            slot_table.shape[1],
+            *slot_table.stride(),
+            *logical_indices.stride(),
+            sequence_lengths.stride(0),
+            sequence_ids.stride(0),
+            table_rows.stride(0),
+            WIDTH=width,
+            BLOCK=triton.next_power_of_2(width),
+            SHARED_ROW_IDS=table_rows is sequence_ids,
+            num_warps=4,
+        )
+    return output
+
+
+@triton.jit
 def _resolve_prefill_slots(
     indices,
     slots,

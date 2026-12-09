@@ -16,17 +16,22 @@ port. Runtime correctness and performance require separate validation with the
 target SDK and native libraries; historical numerical failures remain recorded.
 
 
-The optional QSA ports provide two independent switches:
+The optional QSA paths use these environment variables. All default to `0`.
 
 - `SGLANG_SAIL_QSA_INDEXER_FP8_AVG_LOGITS=1`: use the PPU DeepGEMM FP8 AVG
   scorer for supported **prefill** queries. Decode scoring retains the existing
   TileLang/torch path.
 - `SGLANG_SAIL_QSA_FA3_SPARSE_ATTN=1`: request the separate QSA-enabled FA3
   attention interface when its schema, inputs and cache format are supported.
+- `SGLANG_SAIL_QSA_FA3_FUSED_SLOTS=1`: enable fused logical-to-physical KV slot
+  mapping for native FA3 QSA during eager prefill, decode, and multi-token
+  prediction (MTP). This requires `SGLANG_SAIL_QSA_FA3_SPARSE_ATTN=1` and a
+  native FA3 build with QSA support. Leaving the fused-slot switch unset or
+  setting it to `0` selects the reference mapper.
 
-Both switches default to false. The November 11 measurements enable only the
-first switch; the November 12 validation below enables both. A generic
-`attention_backend=fa3` setting is separate from the QSA FA3 switch.
+The November 11 measurements enable FP8 scoring. The November 12 validation
+also enables native FA3 QSA. Both measurements predate fused slot mapping. A
+generic `attention_backend=fa3` setting is separate from the QSA FA3 switch.
 
 ## Current DeepGEMM API
 
