@@ -302,7 +302,16 @@ class StateStorage:
 
     # -- state operations --
 
+    @property
+    def supports_copy_conv(self) -> bool:
+        return hasattr(self.pool, "copy_conv_from")
+
     def copy(self, src_index: torch.Tensor, dst_index: torch.Tensor) -> None:
         if src_index.numel() == 0:
             return
         self.pool.copy_from(src_index, dst_index)
+
+    def copy_conv(self, src_index: torch.Tensor, dst_index: torch.Tensor) -> None:
+        if src_index.numel() == 0:
+            return
+        self.pool.copy_conv_from(src_index, dst_index)

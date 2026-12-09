@@ -173,7 +173,91 @@ def fused_copy_conv_slots(
     )
 
 
+_TEMPORAL_BLOCK = 4096
+_TEMPORAL_MAX_GRID_Z = 65535
+
+
+@triton.jit
+def _fused_temporal_copy_kernel(
+    temporal_ptr,
+    src_arr,
+    dst_arr,
+    feat,
+    layer_stride,
+    slot_stride,
+    tiles_per_grid_z,
+    BLOCK: tl.constexpr,
+):
+    iid = tl.program_id(0).to(tl.int64)
+    lid = tl.program_id(1).to(tl.int64)
+    tid = tl.program_id(2).to(tl.int64)
+    src_slot = tl.load(src_arr + iid).to(tl.int64)
+    dst_slot = tl.load(dst_arr + iid).to(tl.int64)
+    layer_off = lid * tl.cast(layer_stride, tl.int64)
+    slot_s = tl.cast(slot_stride, tl.int64)
+    feat64 = tl.cast(feat, tl.int64)
+    src_base = temporal_ptr + layer_off + src_slot * slot_s
+    dst_base = temporal_ptr + layer_off + dst_slot * slot_s
+    start_tile = tid * tl.cast(tiles_per_grid_z, tl.int64)
+    for step in range(tiles_per_grid_z):
+        cols = (start_tile + step) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        mask = cols < feat64
+        tl.store(dst_base + cols, tl.load(src_base + cols, mask=mask), mask=mask)
+
+
+def can_fuse_temporal_slot_copy(temporal: torch.Tensor) -> bool:
+    return (
+        temporal.device.type in ("cuda", "xpu")
+        and temporal.ndim >= 2
+        and temporal.numel() > 0
+        and temporal[0, 0].is_contiguous()
+    )
+
+
+def fused_copy_temporal_slots(
+    temporal: torch.Tensor,
+    src_indices: torch.Tensor,
+    dst_indices: torch.Tensor,
+) -> None:
+    """Copy temporal (SSM) state from ``src`` slots to ``dst`` slots across all
+    layers in one launch without allocating a temporary gather buffer.
+
+    ``src`` and ``dst`` must be disjoint; duplicate entries in ``src`` (e.g.
+    multiple requests copying from one cached prefix slot) are safe.
+    """
+    if temporal.numel() == 0 or src_indices.numel() == 0:
+        return
+    num_layers = temporal.shape[0]
+    feat = temporal[0, 0].numel()
+    total_tiles = triton.cdiv(feat, _TEMPORAL_BLOCK)
+    # Keep gridDim.z within CUDA's 65535 limit while tiling across SMs for peak bandwidth.
+    # Four 4096-element iterations per CTA give 16k elements (64 KB FP32) per block.
+    tiles_per_grid_z = max(4, triton.cdiv(total_tiles, _TEMPORAL_MAX_GRID_Z))
+    grid_z = triton.cdiv(total_tiles, tiles_per_grid_z)
+    src_arr = src_indices.to(torch.int64)
+    dst_arr = dst_indices.to(torch.int64)
+    grid = (src_arr.numel(), num_layers, grid_z)
+    _fused_temporal_copy_kernel[grid](
+        temporal,
+        src_arr,
+        dst_arr,
+        feat,
+        temporal.stride(0),
+        temporal.stride(1),
+        tiles_per_grid_z,
+        BLOCK=_TEMPORAL_BLOCK,
+    )
+
+
 def warmup_fused_copy_conv_slots(desc: ConvSlotDescriptor) -> None:
     """Warm the cache-hit COW specialization with two free pool slots."""
     indices = torch.tensor([0, 1], dtype=torch.int32, device=desc.ptr.device)
     fused_copy_conv_slots(desc, indices[:1], indices[1:])
+
+
+def warmup_fused_copy_temporal_slots(temporal: torch.Tensor) -> None:
+    """Warm the temporal slot COW kernel with two free pool slots."""
+    if not can_fuse_temporal_slot_copy(temporal) or temporal.shape[1] < 2:
+        return
+    indices = torch.tensor([0, 1], dtype=torch.int32, device=temporal.device)
+    fused_copy_temporal_slots(temporal, indices[:1], indices[1:])

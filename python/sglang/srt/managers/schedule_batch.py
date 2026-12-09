@@ -520,6 +520,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Deferred mamba init ops: COW pairs and clear indices (performed on forward stream)
     mamba_cow_src_indices: torch.Tensor = None
     mamba_cow_dst_indices: torch.Tensor = None
+    mamba_readonly_ssm_indices: torch.Tensor = None
     mamba_clear_indices: torch.Tensor = None
 
     # Encoder-decoder device tensors (host fields in the host metadata group)
@@ -1250,25 +1251,49 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         cow_src_tensors = []
         cow_dst_tensors = []
         clear_tensors = []
+        # A pure prefill-only block-bidirectional question batch that hit every
+        # state block never decodes and never caches past bidir_prefix_len, so
+        # kernels supporting inplace_update=False can read the pinned source
+        # SSM slot directly instead of copying and discarding a working slot.
+        all_readonly_ssm = (
+            self.forward_mode == ForwardMode.EXTEND
+            and self.has_bidir_reqs
+            and self.mamba_track_mask is None
+            and len(reqs) > 0
+        )
         for req in reqs:
             if req.kv.mamba_cow_src_index is not None:
+                if all_readonly_ssm and not (
+                    req.bidir_prefix_len > 0
+                    and len(req.origin_input_ids) > req.bidir_prefix_len
+                    and not req.output_ids
+                    and req.is_prefill_only
+                    and req.prefix_len == req.bidir_prefix_len
+                ):
+                    all_readonly_ssm = False
                 cow_src_tensors.append(req.kv.mamba_cow_src_index)
                 cow_dst_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
                 req.kv.mamba_cow_src_index = None
                 req.kv.mamba_needs_clear = False
-            elif req.kv.mamba_needs_clear:
-                clear_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
-                req.kv.mamba_needs_clear = False
+            else:
+                all_readonly_ssm = False
+                if req.kv.mamba_needs_clear:
+                    clear_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
+                    req.kv.mamba_needs_clear = False
         self.mamba_cow_src_indices = (
             torch.cat(cow_src_tensors) if cow_src_tensors else None
         )
         self.mamba_cow_dst_indices = (
             torch.cat(cow_dst_tensors) if cow_dst_tensors else None
         )
+        self.mamba_readonly_ssm_indices = (
+            self.mamba_cow_src_indices if all_readonly_ssm else None
+        )
         self.mamba_clear_indices = torch.cat(clear_tensors) if clear_tensors else None
 
     def mix_with_running(self, running_batch: ScheduleBatch):
         self.forward_mode = ForwardMode.MIXED
+        self.mamba_readonly_ssm_indices = None
         running_bs = running_batch.batch_size()
 
         # Same invariant as convert_decode_to_extend: the caller ran
@@ -1730,6 +1755,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         self.mamba_cow_src_indices = None
         self.mamba_cow_dst_indices = None
+        self.mamba_readonly_ssm_indices = None
         self.mamba_clear_indices = None
 
         if not self.spec_algorithm.is_none():
@@ -1899,6 +1925,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_lazy_spec_track_positions_cpu = None
         self.mamba_cow_src_indices = None
         self.mamba_cow_dst_indices = None
+        self.mamba_readonly_ssm_indices = None
         self.mamba_clear_indices = None
         self.return_logprob = any(req.return_logprob for req in self.reqs)
         if self.return_logprob:
@@ -1922,6 +1949,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             )
 
     def merge_batch(self, other: ScheduleBatch):
+        self.mamba_readonly_ssm_indices = None
         strip_beam_tail(self)
         strip_beam_tail(other)
 
