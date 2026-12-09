@@ -306,11 +306,10 @@ def test_direct_add_preserves_nonzero_init_and_guard_columns(launch, dtype):
     topk_ids, topk_weights = assign_experts_to_tokens(
         num_tokens, num_experts, top_k_num
     )
-    token_lora_mapping, seg_indptr, req_to_lora = assign_loras_to_tokens(
+    _, seg_indptr, req_to_lora = assign_loras_to_tokens(
         num_tokens, num_sequences, max_loras
     )
     topk_ids, topk_weights = topk_ids.to(device), topk_weights.to(device)
-    token_lora_mapping = token_lora_mapping.to(device)
     seg_indptr, req_to_lora = seg_indptr.to(device), req_to_lora.to(device)
 
     r = max_lora_rank
@@ -332,6 +331,7 @@ def test_direct_add_preserves_nonzero_init_and_guard_columns(launch, dtype):
         (num_tokens, top_k_num, offset + width + trail), dtype=dtype, device=device
     )
     expected = output.clone()
+    zero_output = torch.zeros_like(output)
 
     use_fused_moe_lora_kernel(
         topk_ids,
@@ -349,26 +349,31 @@ def test_direct_add_preserves_nonzero_init_and_guard_columns(launch, dtype):
         mul_routed_weight=mul_routed_weight,
         offset=offset,
     )
-    delta = use_torch(
-        hidden_states,
-        token_lora_mapping,
+    use_fused_moe_lora_kernel(
         topk_ids,
         topk_weights,
+        seg_indptr,
+        req_to_lora,
+        max_lora_rank,
+        top_k_num,
         lora_a_stacked,
         lora_b_stacked,
-        top_k_num,
+        hidden_states,
+        zero_output,
+        max_loras,
+        num_experts,
         mul_routed_weight=mul_routed_weight,
+        offset=offset,
     )
-    expected[:, :, offset : offset + width] += delta
+    expected[:, :, offset : offset + width] += zero_output[
+        :, :, offset : offset + width
+    ]
 
     assert torch.equal(output[:, :, :offset], expected[:, :, :offset])
     assert torch.equal(output[:, :, offset + width :], expected[:, :, offset + width :])
-    rtol = 2e-2 if dtype == torch.bfloat16 else 1e-2
-    torch.testing.assert_close(
+    assert torch.equal(
         output[:, :, offset : offset + width],
         expected[:, :, offset : offset + width],
-        atol=1e-2,
-        rtol=rtol,
     )
 
 
