@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import unittest
 
@@ -105,6 +106,32 @@ class TestBidirPrefixLen(DefaultServerBase):
         self.assertLess(_max_abs_diff(cold, warm), 0.5)
         self.assertGreater(_max_abs_diff(cold, causal), 2.0)
         self.assertGreater(_max_abs_diff(warm, causal), 2.0)
+
+    def test_concurrent_shared_state_questions_match_sequential(self):
+        state_ids = self._tokenize(STATE_TEXT, add_special_tokens=True)
+        question_ids = self._tokenize(QUESTION_TEXT, add_special_tokens=False)
+        response = requests.post(self.base_url + "/flush_cache")
+        self.assertEqual(response.status_code, 200, response.text)
+
+        _, ref = self._question_logprobs(
+            state_ids=state_ids,
+            question_ids=question_ids,
+            bidir_prefix_len=len(state_ids),
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(
+                pool.map(
+                    lambda _: self._question_logprobs(
+                        state_ids=state_ids,
+                        question_ids=question_ids,
+                        bidir_prefix_len=len(state_ids),
+                    ),
+                    range(8),
+                )
+            )
+        for cached, logprobs in results:
+            self.assertEqual(cached, len(state_ids))
+            self.assertLess(_max_abs_diff(ref, logprobs), 0.5)
 
 
 if __name__ == "__main__":

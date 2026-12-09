@@ -1,0 +1,567 @@
+"""Block-bidirectional (prefix-LM) extend attention for FlashAttention (FA3/FA4).
+
+Decomposes a mixed block-bidirectional extend batch into exact native FlashAttention
+calls without a per-token custom mask:
+
+1. Fresh state blocks (``prefix == 0``, ``P > 0``) and fresh empty-state prompts
+   (``P == 0``): one dense non-causal varlen call over the extend tensors directly.
+2. Non-causal KV-cache rows (hybrid ``extra_buffer`` partial-state tails
+   ``0 < prefix < P``): one non-causal varlen call against cached state KV.
+3. Question blocks (``P > 0``, ``E > P``): grouped by shared cached state block
+   ``[0, P)`` so each unique state's KV is gathered once across all questions
+   sharing it. One varlen call scores all grouped questions against their shared
+   state, one varlen call scores each question against itself, and ``merge_state``
+   combines the two outputs via their log-sum-exp.
+4. Causal rows (``P < 0``) and retracted output tails (``L > E``): one causal
+   varlen call against ``[0, L)``.
+"""
+
+from __future__ import annotations
+
+import itertools
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Sequence, Tuple
+
+import torch
+
+from sglang.srt.layers.attention.merge_state import merge_state
+
+
+def load_bidir_flash_varlen(
+    device_capability: Tuple[int, int],
+) -> Tuple[Optional[Callable[..., object]], int]:
+    """Load a FlashAttention varlen kernel for block-bidirectional extends.
+
+    Uses FA4 on Blackwell (SM >= 10) and FA3 on Hopper (SM 9). Returns
+    ``(None, 0)`` on older architectures or when the kernel package is absent,
+    letting the caller fall back to the masked Triton kernel.
+    """
+    major = device_capability[0]
+    try:
+        if major >= 10:
+            from sglang.srt.layers.attention.flashattention_backend import (
+                _load_fa4_kernels,
+            )
+
+            fn, _, _ = _load_fa4_kernels(device_capability)
+            return fn, 4
+        if major == 9:
+            from sglang.kernels.ops.attention.flash_attention_v3 import (
+                flash_attn_varlen_func,
+            )
+
+            return flash_attn_varlen_func, 3
+    except ImportError:
+        return None, 0
+    return None, 0
+
+
+@dataclass
+class BidirFlashPlan:
+    total_tokens: int
+
+    # Bucket 1: fresh non-causal self-attention directly on extend q, k, v.
+    fresh_idx: Optional[torch.Tensor] = None
+    fresh_cu: Optional[torch.Tensor] = None
+    fresh_max: int = 0
+    fresh_is_identity: bool = False
+
+    # Bucket 2: non-causal cross-attention against KV cache (e.g. hybrid state tail).
+    nc_kv_q_idx: Optional[torch.Tensor] = None
+    nc_kv_cu_q: Optional[torch.Tensor] = None
+    nc_kv_slots: Optional[torch.Tensor] = None
+    nc_kv_cu_k: Optional[torch.Tensor] = None
+    nc_kv_max_q: int = 0
+    nc_kv_max_k: int = 0
+
+    # Bucket 3: question blocks [P, E) grouped by shared state [0, P).
+    q_idx: Optional[torch.Tensor] = None
+    q_is_identity: bool = False
+    q_group_cu_q: Optional[torch.Tensor] = None
+    q_group_cu_k: Optional[torch.Tensor] = None
+    q_group_kv_slots: Optional[torch.Tensor] = None
+    q_group_max_q: int = 0
+    q_group_max_k: int = 0
+    q_self_cu: Optional[torch.Tensor] = None
+    q_self_max: int = 0
+
+    # Bucket 4: causal rows (P < 0) and retracted output tails (L > E).
+    causal_q_idx: Optional[torch.Tensor] = None
+    causal_cu_q: Optional[torch.Tensor] = None
+    causal_kv_slots: Optional[torch.Tensor] = None
+    causal_cu_k: Optional[torch.Tensor] = None
+    causal_max_q: int = 0
+    causal_max_k: int = 0
+
+
+def _cu_seqlens(lens: Sequence[int], device: torch.device) -> torch.Tensor:
+    return torch.tensor(
+        [0, *itertools.accumulate(lens)], dtype=torch.int32, device=device
+    )
+
+
+def _is_identity(idx: Sequence[int], total: int) -> bool:
+    return len(idx) == total and all(i == v for i, v in enumerate(idx))
+
+
+def plan_bidir_flash_extend(
+    *,
+    bidir_blocks: Sequence[Tuple[int, int]],
+    extend_prefix_lens_cpu: Optional[Sequence[int]],
+    extend_seq_lens_cpu: Optional[Sequence[int]],
+    bidir_state_group_ids: Optional[Sequence[int]],
+    req_pool_indices: Sequence[int],
+    req_to_token: torch.Tensor,
+    device: torch.device,
+) -> Optional[BidirFlashPlan]:
+    """Partition every extend token in a block-bidirectional batch into FA buckets."""
+    if extend_prefix_lens_cpu is None or extend_seq_lens_cpu is None:
+        return None
+
+    fresh_idx: List[int] = []
+    fresh_lens: List[int] = []
+
+    nc_kv_q_idx: List[int] = []
+    nc_kv_q_lens: List[int] = []
+    nc_kv_k_lens: List[int] = []
+    nc_kv_slot_chunks: List[torch.Tensor] = []
+
+    # Ordered by first appearance: group_key -> (rep_req_pool_idx, state_len, [(lo, hi), ...])
+    q_groups: dict[object, Tuple[int, int, List[Tuple[int, int]]]] = {}
+
+    causal_q_idx: List[int] = []
+    causal_q_lens: List[int] = []
+    causal_k_lens: List[int] = []
+    causal_slot_chunks: List[torch.Tensor] = []
+
+    off = 0
+    for i, ((state_end, question_end), prefix_len, ext_len, req_slot) in enumerate(
+        zip(
+            bidir_blocks,
+            extend_prefix_lens_cpu,
+            extend_seq_lens_cpu,
+            req_pool_indices,
+        )
+    ):
+        seq_len = prefix_len + ext_len
+        if ext_len == 0:
+            continue
+        if state_end < 0:
+            causal_q_idx.extend(range(off, off + ext_len))
+            causal_q_lens.append(ext_len)
+            causal_k_lens.append(seq_len)
+            causal_slot_chunks.append(req_to_token[req_slot, :seq_len])
+            off += ext_len
+            continue
+
+        # 1. State tokens [prefix_len, min(state_end, seq_len))
+        s_hi = min(state_end, seq_len)
+        if prefix_len < s_hi:
+            n_state = s_hi - prefix_len
+            if prefix_len == 0:
+                fresh_idx.extend(range(off, off + n_state))
+                fresh_lens.append(n_state)
+            else:
+                nc_kv_q_idx.extend(range(off, off + n_state))
+                nc_kv_q_lens.append(n_state)
+                nc_kv_k_lens.append(s_hi)
+                nc_kv_slot_chunks.append(req_to_token[req_slot, :s_hi])
+
+        # 2. Question tokens [max(prefix_len, state_end), min(question_end, seq_len))
+        q_lo = max(prefix_len, state_end)
+        q_hi = min(question_end, seq_len)
+        if q_lo < q_hi:
+            n_q = q_hi - q_lo
+            tok_lo = off + (q_lo - prefix_len)
+            tok_hi = tok_lo + n_q
+            if state_end == 0:
+                if prefix_len == 0:
+                    fresh_idx.extend(range(tok_lo, tok_hi))
+                    fresh_lens.append(n_q)
+                else:
+                    nc_kv_q_idx.extend(range(tok_lo, tok_hi))
+                    nc_kv_q_lens.append(n_q)
+                    nc_kv_k_lens.append(q_hi)
+                    nc_kv_slot_chunks.append(req_to_token[req_slot, :q_hi])
+            elif prefix_len <= state_end:
+                gid = (
+                    bidir_state_group_ids[i]
+                    if bidir_state_group_ids is not None
+                    and bidir_state_group_ids[i] >= 0
+                    else ("req", i)
+                )
+                entry = q_groups.get(gid)
+                if entry is None:
+                    q_groups[gid] = (req_slot, state_end, [(tok_lo, tok_hi)])
+                else:
+                    entry[2].append((tok_lo, tok_hi))
+            else:
+                # Defensive path for prefix_len > state_end (synthetic tests).
+                nc_kv_q_idx.extend(range(tok_lo, tok_hi))
+                nc_kv_q_lens.append(n_q)
+                nc_kv_k_lens.append(q_hi)
+                nc_kv_slot_chunks.append(req_to_token[req_slot, :q_hi])
+
+        # 3. Retracted re-prefilled output tokens [max(prefix_len, question_end), seq_len)
+        t_lo = max(prefix_len, question_end)
+        if t_lo < seq_len:
+            n_tail = seq_len - t_lo
+            tok_lo = off + (t_lo - prefix_len)
+            causal_q_idx.extend(range(tok_lo, tok_lo + n_tail))
+            causal_q_lens.append(n_tail)
+            causal_k_lens.append(seq_len)
+            causal_slot_chunks.append(req_to_token[req_slot, :seq_len])
+
+        off += ext_len
+
+    plan = BidirFlashPlan(total_tokens=off)
+
+    if fresh_lens:
+        plan.fresh_is_identity = _is_identity(fresh_idx, off)
+        plan.fresh_idx = (
+            None
+            if plan.fresh_is_identity
+            else torch.tensor(fresh_idx, dtype=torch.int64, device=device)
+        )
+        plan.fresh_cu = _cu_seqlens(fresh_lens, device)
+        plan.fresh_max = max(fresh_lens)
+
+    if nc_kv_q_lens:
+        plan.nc_kv_q_idx = torch.tensor(nc_kv_q_idx, dtype=torch.int64, device=device)
+        plan.nc_kv_cu_q = _cu_seqlens(nc_kv_q_lens, device)
+        plan.nc_kv_cu_k = _cu_seqlens(nc_kv_k_lens, device)
+        plan.nc_kv_slots = torch.cat(nc_kv_slot_chunks)
+        plan.nc_kv_max_q = max(nc_kv_q_lens)
+        plan.nc_kv_max_k = max(nc_kv_k_lens)
+
+    if q_groups:
+        q_idx_list: List[int] = []
+        q_group_q_lens: List[int] = []
+        q_group_k_lens: List[int] = []
+        q_group_slot_chunks: List[torch.Tensor] = []
+        q_self_lens: List[int] = []
+        for rep_slot, state_len, spans in q_groups.values():
+            group_q = 0
+            for lo, hi in spans:
+                q_idx_list.extend(range(lo, hi))
+                q_self_lens.append(hi - lo)
+                group_q += hi - lo
+            q_group_q_lens.append(group_q)
+            q_group_k_lens.append(state_len)
+            q_group_slot_chunks.append(req_to_token[rep_slot, :state_len])
+        plan.q_is_identity = _is_identity(q_idx_list, off)
+        plan.q_idx = (
+            None
+            if plan.q_is_identity
+            else torch.tensor(q_idx_list, dtype=torch.int64, device=device)
+        )
+        plan.q_group_cu_q = _cu_seqlens(q_group_q_lens, device)
+        plan.q_group_cu_k = _cu_seqlens(q_group_k_lens, device)
+        plan.q_group_kv_slots = torch.cat(q_group_slot_chunks)
+        plan.q_group_max_q = max(q_group_q_lens)
+        plan.q_group_max_k = max(q_group_k_lens)
+        plan.q_self_cu = _cu_seqlens(q_self_lens, device)
+        plan.q_self_max = max(q_self_lens)
+
+    if causal_q_lens:
+        plan.causal_q_idx = torch.tensor(causal_q_idx, dtype=torch.int64, device=device)
+        plan.causal_cu_q = _cu_seqlens(causal_q_lens, device)
+        plan.causal_cu_k = _cu_seqlens(causal_k_lens, device)
+        plan.causal_kv_slots = torch.cat(causal_slot_chunks)
+        plan.causal_max_q = max(causal_q_lens)
+        plan.causal_max_k = max(causal_k_lens)
+
+    return plan
+
+
+def _kv_view_3d(buf: torch.Tensor, num_heads: int, head_dim: int) -> torch.Tensor:
+    if buf.ndim == 3 and buf.shape[1] == num_heads and buf.shape[2] == head_dim:
+        return buf
+    return buf.view(-1, num_heads, head_dim)
+
+
+def _fa_output(result) -> torch.Tensor:
+    return result[0] if isinstance(result, tuple) else result
+
+
+def _fa_output_and_lse(result) -> Tuple[torch.Tensor, torch.Tensor]:
+    return result[0], result[1]
+
+
+def _prepare_kv_cache_call(
+    q_sub: torch.Tensor,
+    key_cache_3d: torch.Tensor,
+    value_cache_3d: torch.Tensor,
+    kv_slots: torch.Tensor,
+    num_seqs: int,
+    *,
+    layer,
+    ver: int,
+    fa4_casts_fp8_kv: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
+    k_sub = key_cache_3d[kv_slots]
+    v_sub = value_cache_3d[kv_slots]
+    if k_sub.dtype == q_sub.dtype:
+        return q_sub, k_sub, v_sub, {}
+    descale = {}
+    if layer.k_scale is not None:
+        shape = (num_seqs, layer.tp_k_head_num)
+        descale["k_descale"] = layer.k_scale.expand(shape)
+        descale["v_descale"] = layer.v_scale.expand(shape)
+    if ver == 4 and fa4_casts_fp8_kv:
+        return q_sub, k_sub, v_sub, descale
+    if ver == 3 and layer.head_dim <= 256:
+        return q_sub.to(k_sub.dtype), k_sub, v_sub, descale
+    # Fallback when the kernel does not consume FP8 KV directly: dequantize gathered KV.
+    k_out = k_sub.to(q_sub.dtype)
+    v_out = v_sub.to(q_sub.dtype)
+    if layer.k_scale is not None:
+        k_out = k_out * layer.k_scale.view(1, -1, 1).to(q_sub.dtype)
+        v_out = v_out * layer.v_scale.view(1, -1, 1).to(q_sub.dtype)
+    return q_sub, k_out, v_out, {}
+
+
+def forward_bidir_flash_extend(
+    *,
+    plan: BidirFlashPlan,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    layer,
+    flash_attn_varlen_func: Callable[..., object],
+    ver: int,
+    fa4_casts_fp8_kv: bool = False,
+    num_splits: int = 0,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Run block-bidirectional extend attention using native FlashAttention varlen calls."""
+    qk_dim = getattr(layer, "qk_head_dim", layer.head_dim)
+    v_dim = layer.v_head_dim
+    out_dtype = out.dtype if out is not None else q.dtype
+    q3 = q.contiguous().view(-1, layer.tp_q_head_num, qk_dim)
+    k3 = k.contiguous().view(-1, layer.tp_k_head_num, qk_dim)
+    v3 = v.contiguous().view(-1, layer.tp_v_head_num, v_dim)
+    key_cache_3d = _kv_view_3d(key_cache, layer.tp_k_head_num, qk_dim)
+    value_cache_3d = _kv_view_3d(value_cache, layer.tp_v_head_num, v_dim)
+
+    softcap = (layer.logit_cap or None) if ver == 4 else (layer.logit_cap or 0.0)
+    # FA4 SM100 head_dim >= 256 forward kernels do not support SplitKV.
+    effective_num_splits = 1 if ver == 4 and max(qk_dim, v_dim) >= 256 else num_splits
+    common = {
+        "softmax_scale": layer.scaling,
+        "softcap": softcap,
+        "num_splits": effective_num_splits,
+    }
+    if layer.pack_gqa is not None:
+        common["pack_gqa"] = layer.pack_gqa
+
+    # Fast path 1: pure fresh state-only (or empty-state) batch.
+    if plan.fresh_is_identity:
+        fresh_out = _fa_output(
+            flash_attn_varlen_func(
+                q=q3,
+                k=k3,
+                v=v3,
+                cu_seqlens_q=plan.fresh_cu,
+                cu_seqlens_k=plan.fresh_cu,
+                max_seqlen_q=plan.fresh_max,
+                max_seqlen_k=plan.fresh_max,
+                causal=False,
+                **common,
+            )
+        )
+        res = fresh_out.to(out_dtype).view(-1, layer.tp_q_head_num * v_dim)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
+    # Fast path 2: pure grouped cached-state question batch (zero q/k/v gather or o scatter).
+    if plan.q_is_identity:
+        q_s, k_s, v_s, descale = _prepare_kv_cache_call(
+            q3,
+            key_cache_3d,
+            value_cache_3d,
+            plan.q_group_kv_slots,
+            plan.q_group_cu_k.numel() - 1,
+            layer=layer,
+            ver=ver,
+            fa4_casts_fp8_kv=fa4_casts_fp8_kv,
+        )
+        o_state, lse_state = _fa_output_and_lse(
+            flash_attn_varlen_func(
+                q=q_s,
+                k=k_s,
+                v=v_s,
+                cu_seqlens_q=plan.q_group_cu_q,
+                cu_seqlens_k=plan.q_group_cu_k,
+                max_seqlen_q=plan.q_group_max_q,
+                max_seqlen_k=plan.q_group_max_k,
+                causal=False,
+                return_softmax_lse=True,
+                **descale,
+                **common,
+            )
+        )
+        o_self, lse_self = _fa_output_and_lse(
+            flash_attn_varlen_func(
+                q=q3,
+                k=k3,
+                v=v3,
+                cu_seqlens_q=plan.q_self_cu,
+                cu_seqlens_k=plan.q_self_cu,
+                max_seqlen_q=plan.q_self_max,
+                max_seqlen_k=plan.q_self_max,
+                causal=False,
+                return_softmax_lse=True,
+                **common,
+            )
+        )
+        merged, _ = merge_state(
+            o_state.to(q3.dtype),
+            lse_state.T.contiguous(),
+            o_self.to(q3.dtype),
+            lse_self.T.contiguous(),
+        )
+        res = merged.to(out_dtype).view(-1, layer.tp_q_head_num * v_dim)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
+    o3 = (
+        out.view(-1, layer.tp_q_head_num, v_dim)
+        if out is not None
+        else torch.empty(
+            (plan.total_tokens, layer.tp_q_head_num, v_dim),
+            dtype=out_dtype,
+            device=q3.device,
+        )
+    )
+
+    # Bucket 1: fresh state / empty-state self-attention.
+    if plan.fresh_cu is not None:
+        bucket_out = _fa_output(
+            flash_attn_varlen_func(
+                q=q3[plan.fresh_idx],
+                k=k3[plan.fresh_idx],
+                v=v3[plan.fresh_idx],
+                cu_seqlens_q=plan.fresh_cu,
+                cu_seqlens_k=plan.fresh_cu,
+                max_seqlen_q=plan.fresh_max,
+                max_seqlen_k=plan.fresh_max,
+                causal=False,
+                **common,
+            )
+        )
+        o3.index_copy_(0, plan.fresh_idx, bucket_out.to(o3.dtype))
+
+    # Bucket 2: non-causal KV-cache rows (hybrid partial-state tail).
+    if plan.nc_kv_cu_q is not None:
+        q_nc, k_nc, v_nc, descale = _prepare_kv_cache_call(
+            q3[plan.nc_kv_q_idx],
+            key_cache_3d,
+            value_cache_3d,
+            plan.nc_kv_slots,
+            plan.nc_kv_cu_k.numel() - 1,
+            layer=layer,
+            ver=ver,
+            fa4_casts_fp8_kv=fa4_casts_fp8_kv,
+        )
+        bucket_out = _fa_output(
+            flash_attn_varlen_func(
+                q=q_nc,
+                k=k_nc,
+                v=v_nc,
+                cu_seqlens_q=plan.nc_kv_cu_q,
+                cu_seqlens_k=plan.nc_kv_cu_k,
+                max_seqlen_q=plan.nc_kv_max_q,
+                max_seqlen_k=plan.nc_kv_max_k,
+                causal=False,
+                **descale,
+                **common,
+            )
+        )
+        o3.index_copy_(0, plan.nc_kv_q_idx, bucket_out.to(o3.dtype))
+
+    # Bucket 3: grouped shared-state question blocks + per-question self + LSE merge.
+    if plan.q_group_cu_q is not None:
+        q_sub = q3[plan.q_idx]
+        q_s, k_s, v_s, descale = _prepare_kv_cache_call(
+            q_sub,
+            key_cache_3d,
+            value_cache_3d,
+            plan.q_group_kv_slots,
+            plan.q_group_cu_k.numel() - 1,
+            layer=layer,
+            ver=ver,
+            fa4_casts_fp8_kv=fa4_casts_fp8_kv,
+        )
+        o_state, lse_state = _fa_output_and_lse(
+            flash_attn_varlen_func(
+                q=q_s,
+                k=k_s,
+                v=v_s,
+                cu_seqlens_q=plan.q_group_cu_q,
+                cu_seqlens_k=plan.q_group_cu_k,
+                max_seqlen_q=plan.q_group_max_q,
+                max_seqlen_k=plan.q_group_max_k,
+                causal=False,
+                return_softmax_lse=True,
+                **descale,
+                **common,
+            )
+        )
+        o_self, lse_self = _fa_output_and_lse(
+            flash_attn_varlen_func(
+                q=q_sub,
+                k=k3[plan.q_idx],
+                v=v3[plan.q_idx],
+                cu_seqlens_q=plan.q_self_cu,
+                cu_seqlens_k=plan.q_self_cu,
+                max_seqlen_q=plan.q_self_max,
+                max_seqlen_k=plan.q_self_max,
+                causal=False,
+                return_softmax_lse=True,
+                **common,
+            )
+        )
+        merged, _ = merge_state(
+            o_state.to(o3.dtype),
+            lse_state.T.contiguous(),
+            o_self.to(o3.dtype),
+            lse_self.T.contiguous(),
+        )
+        o3.index_copy_(0, plan.q_idx, merged.to(o3.dtype))
+
+    # Bucket 4: causal rows and retracted output tails.
+    if plan.causal_cu_q is not None:
+        q_c, k_c, v_c, descale = _prepare_kv_cache_call(
+            q3[plan.causal_q_idx],
+            key_cache_3d,
+            value_cache_3d,
+            plan.causal_kv_slots,
+            plan.causal_cu_k.numel() - 1,
+            layer=layer,
+            ver=ver,
+            fa4_casts_fp8_kv=fa4_casts_fp8_kv,
+        )
+        bucket_out = _fa_output(
+            flash_attn_varlen_func(
+                q=q_c,
+                k=k_c,
+                v=v_c,
+                cu_seqlens_q=plan.causal_cu_q,
+                cu_seqlens_k=plan.causal_cu_k,
+                max_seqlen_q=plan.causal_max_q,
+                max_seqlen_k=plan.causal_max_k,
+                causal=True,
+                **descale,
+                **common,
+            )
+        )
+        o3.index_copy_(0, plan.causal_q_idx, bucket_out.to(o3.dtype))
+
+    return out if out is not None else o3.view(-1, layer.tp_q_head_num * v_dim)

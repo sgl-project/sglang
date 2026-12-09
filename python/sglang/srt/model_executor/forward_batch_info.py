@@ -604,6 +604,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Per-request (state end, question end) token indices, (-1, -1) for causal;
     # the question block ends at the prompt, so re-prefilled outputs stay causal.
     bidir_blocks: Optional[List[Tuple[int, int]]] = None
+    # Per-request shared-state group id for cached block-bidirectional question
+    # blocks (-1 for non-question rows). Requests with the same non-negative id
+    # share identical KV cache slots [0, state_end) and attend to them in one call.
+    bidir_state_group_ids: Optional[List[int]] = None
 
     # Joint schema head decision layouts (one per request, None if absent)
     decision_layouts: Optional[List[Optional[List[int]]]] = None
@@ -1043,6 +1047,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         contains_last_prefill_chunk = False
         extend_is_final_cpu = None
         bidir_blocks = None
+        bidir_state_group_ids = None
         if batch.forward_mode.is_extend_without_speculative():
             decoding_req_ids = {id(req) for req in (batch.decoding_reqs or ())}
             extend_is_final_cpu = [
@@ -1067,6 +1072,36 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     )
                     for req in batch.reqs
                 ]
+                bidir_state_group_ids = []
+                group_map: dict[tuple[object, object, int], int] = {}
+                for i, req in enumerate(batch.reqs):
+                    state_end, question_end = bidir_blocks[i]
+                    if state_end > 0 and question_end > state_end:
+                        last_node = getattr(req, "last_node", None)
+                        if (
+                            getattr(req, "prefix_len", 0) == state_end
+                            and last_node is not None
+                            and getattr(req, "session", None) is None
+                        ):
+                            node_key = (
+                                last_node
+                                if isinstance(last_node, int)
+                                else id(last_node)
+                            )
+                            key: tuple[object, object, int] = (
+                                getattr(req, "extra_key", None),
+                                node_key,
+                                state_end,
+                            )
+                        else:
+                            key = (None, i, state_end)
+                        gid = group_map.get(key)
+                        if gid is None:
+                            gid = len(group_map)
+                            group_map[key] = gid
+                        bidir_state_group_ids.append(gid)
+                    else:
+                        bidir_state_group_ids.append(-1)
 
         ret = cls(
             # Required core inputs
@@ -1145,6 +1180,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             lora_ids=[req.lora_id for req in batch.reqs],
             rids=[req.rid for req in batch.reqs],
             bidir_blocks=bidir_blocks,
+            bidir_state_group_ids=bidir_state_group_ids,
             attention_kv_len_lower_bound=(
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None
             ),
