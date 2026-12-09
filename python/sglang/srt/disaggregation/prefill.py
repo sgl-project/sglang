@@ -855,8 +855,7 @@ class SchedulerDisaggregationPrefillMixin:
     # Results' checkpoint device frees held until their transfer ends, by request.
     disagg_prefill_deferred_frees: Mapping[Req, list] = MappingProxyType({})
     # Event of the newest forward launched before the current iteration of the PP
-    # prefill loop, which sets it; a result processed in the iteration hands it
-    # to its request's next send.
+    # prefill loop, which sets it.
     disagg_prefill_result_wait_event: Optional[object] = None
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
@@ -1915,8 +1914,8 @@ class SchedulerDisaggregationPrefillMixin:
     def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
         """Build a parked request's last send now, on the scheduler thread; the
         KV manager holds it and queues it when decode's transfer info arrives.
-        Under prefill_complete decode holds no prefix, and no prefill cache is
-        write-through, so finalize's second checkpoint is not needed."""
+        Under prefill_complete decode holds no prefix, and startup admits no
+        write-through prefill cache, so finalize's second checkpoint is not needed."""
         self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
         self.send_kv(req)
         req.kv_sent_on_transfer_info = True
@@ -2007,11 +2006,12 @@ class SchedulerDisaggregationPrefillMixin:
         request leaves the transfer queue through the retirer.
         """
         for req, poll in zip(parked, polls, strict=True):
+            protected_len = req.kv.cache_protected_len
             if self.handle_pending_bootstrap(req, poll):
-                # The sender carries the wait event of the request's result. A
-                # write-through cache first publishes the request here, so this
-                # iteration's checkpoint is the one that rebound its row.
-                if _uses_write_through_cache(self.tree_cache):
+                # The sender carries the wait event of the request's result. If the
+                # checkpoint above published more of the request, as the first one
+                # behind a write-through cache does, it rebound the row after that.
+                if req.kv.cache_protected_len > protected_len:
                     req.disagg_kv_sender._next_send_wait_event = (
                         self.disagg_prefill_result_wait_event
                     )

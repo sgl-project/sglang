@@ -1687,6 +1687,8 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
 
     def finalize_bootstrap(self, req):
         req.pending_bootstrap = False
+        # As the real one: a parked sender keeps its wait event across init.
+        req.disagg_kv_sender.init(len(req.origin_input_ids), req.metadata_buffer_index)
         return True
 
     def get_new_batch_prefill(self, running_batch):
@@ -1774,15 +1776,17 @@ class TestPPResultSend(CustomTestCase):
         loop_size = pp_size + async_batch_depth
         write_through = parked == "write_through"
         shared = list(range(1, 9))
+        # Its first chunk is checkpointed right before whole's result, or, for a
+        # write-through cache, launched in the iteration of that result.
+        chunked_arrival = loop_size - 1 if write_through else max(1, loop_size - 2)
         arrivals = {
             0: ("whole", shared + list(range(100, 104))),
-            # Its first chunk is checkpointed right before whole's result, or,
-            # for a write-through cache, launched in the iteration of that result.
-            loop_size - 1 if write_through else max(1, loop_size - 2): (
-                "chunked",
-                shared + list(range(200, 216)),
-            ),
+            chunked_arrival: ("chunked", shared + list(range(200, 216))),
         }
+        # Unrelated requests fill the iterations in between: in a deeper loop the
+        # forward launched right after whole's is not the newest before its result.
+        for iteration in range(1, chunked_arrival):
+            arrivals[iteration] = (f"other{iteration}", [300 + iteration])
         topology = dict(
             pp_size=pp_size,
             pp_async_batch_depth=async_batch_depth,
@@ -1812,11 +1816,13 @@ class TestPPResultSend(CustomTestCase):
             stage.run()
         slots = {"whole": set(), "chunked": set()}
         for rid, slot, *_ in stage.reads:
-            slots[rid].add(slot)
+            slots.setdefault(rid, set()).add(slot)
         # One of the two rows was rebound to the other's prefix slots.
         self.assertEqual(len(slots["whole"] & slots["chunked"]), len(shared))
         whole_writers = {writer for rid, _, writer, *_ in stage.reads if rid == "whole"}
         launched = stage.launched_before_result["whole"]
+        # Every iteration before the one of whole's result launched a forward.
+        self.assertEqual(launched, loop_size - 1)
         if write_through:
             # It was whole's, at its first checkpoint: onto slots written by a
             # forward launched from the iteration of its result on.
@@ -1836,12 +1842,15 @@ class TestPPResultSend(CustomTestCase):
             "a send reads KV of a forward it is not ordered behind: "
             "(request, that forward, newest forward the send waits for)",
         )
-        # No send waits for a forward launched in its own iteration.
-        self.assertTrue(
-            all(
-                ordered_after <= launched_earlier
-                for *_, ordered_after, launched_earlier in stage.reads
-            )
+        self.assertEqual(
+            {
+                (rid, ordered_after, launched_earlier)
+                for rid, *_, ordered_after, launched_earlier in stage.reads
+                if ordered_after > launched_earlier
+            },
+            set(),
+            "a send waits for a forward launched in its own iteration: (request, "
+            "newest forward the send waits for, newest forward launched earlier)",
         )
         return stage
 
@@ -1892,20 +1901,25 @@ class TestPPResultSend(CustomTestCase):
                     pp_size, depth, read_done_fastpath, parked="busy"
                 )
                 launched = stage.launched_before_result["whole"]
-                # The loop launched a forward between whole's result and its send.
-                self.assertTrue(
-                    all(
-                        launched_earlier > launched
+                self.assertEqual(
+                    {
+                        launched_earlier
                         for rid, *_, launched_earlier in stage.reads
-                        if rid == "whole"
-                    )
+                        if rid == "whole" and launched_earlier <= launched
+                    },
+                    set(),
+                    f"no forward was launched between whole's result, after forward "
+                    f"{launched}, and its send: newest forward launched before the send",
                 )
-                self.assertTrue(
-                    all(
-                        waited_for <= launched
+                self.assertEqual(
+                    {
+                        waited_for
                         for rid, waited_for in stage.waits
-                        if rid == "whole"
-                    )
+                        if rid == "whole" and waited_for > launched
+                    },
+                    set(),
+                    f"whole's send waits for a forward launched after forward "
+                    f"{launched}, the newest one launched before its result",
                 )
 
     def test_parked_send_follows_a_checkpoint_at_bootstrap_completion(self):
