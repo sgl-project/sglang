@@ -1733,7 +1733,7 @@ class Envs:
     # Build the JIT modules whose keys are known before the weight load in a
     # side thread while the weights load (srt/model_executor/jit_prewarm.py).
     SGLANG_JIT_PREWARM = EnvBool(True)
-    # Concurrent compiles of that thread, per rank.
+    # Concurrent prewarm compiles per node.
     SGLANG_JIT_PREWARM_MAX_WORKERS = EnvInt(4)
     # Ask the device compiler for per-kernel resource usage (registers, spills,
     # shared memory) and log it at INFO. Changes the build flags, so it compiles
