@@ -4,7 +4,12 @@ import logging
 from typing import TYPE_CHECKING
 
 import msgspec
+import torch
 
+from sglang.srt.arg_groups.attention_hook import (
+    check_fa4_mla_decode_gpus,
+    fa4_mla_decode_runs,
+)
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import configure_megakernel_aux
 from sglang.srt.layers.attention.attention_registry import (
@@ -21,6 +26,8 @@ if TYPE_CHECKING:
 
 from sglang.srt.runtime_context import (
     attention_backends,
+    get_device,
+    get_disagg,
     get_exec,
     get_memory,
     get_spec,
@@ -109,6 +116,15 @@ def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
             model_runner.is_draft_worker and model_runner.draft_attention_backend
         ),
     )
+
+    # Server-args resolution skipped this under Ray, before the GPU was known.
+    if get_device().use_ray and fa4_mla_decode_runs(
+        decode_backend=resolved.decode,
+        is_mla=model_runner.use_mla_backend,
+        disaggregation_mode=get_disagg().disaggregation_mode,
+        enable_pd_role_switch=get_disagg().enable_pd_role_switch,
+    ):
+        check_fa4_mla_decode_gpus([torch.cuda.current_device()])
 
     if get_exec().overlap.enable_two_batch_overlap and not model_runner.is_draft_worker:
         attn_backend = TboAttnBackend.init_new(

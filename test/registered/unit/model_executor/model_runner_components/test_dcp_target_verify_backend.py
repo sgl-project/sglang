@@ -1,4 +1,5 @@
-"""Reject unsupported DCP target verify on the backend selected by speculative mode."""
+"""Attention backend setup refuses what the selected backend cannot run: DCP
+target verify, and fa4 MLA decode on a Ray worker's own GPU."""
 
 import unittest
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.configs.model_config import AttentionArch  # noqa: E402
 from sglang.srt.layers.attention.cutedsl_mla_backend import (  # noqa: E402
     CuteDslMLABackend,
     CuteDslMLAPrefillBackend,
@@ -82,6 +84,41 @@ class TestDcpTargetVerifyBackend(CustomTestCase):
         _require(hybrid, mode="prefill", dcp=False)
         _require(hybrid, mode="prefill", unified=False)
         _require(hybrid, mode="prefill", algorithm="NONE")
+
+
+class TestFa4MlaDecodeRayWorker(CustomTestCase):
+    def test_ray_worker_checks_its_own_gpu(self):
+        """Server-args resolution skips the fa4 MLA decode arch check under Ray,
+        where placement is unknown; the worker must refuse its SM90 GPU before
+        it builds the backend."""
+        runner = SimpleNamespace(
+            device="cpu",
+            model_config=SimpleNamespace(attention_arch=AttentionArch.MLA),
+            use_mla_backend=True,
+            prefill_attention_backend_str="fa4",
+            decode_attention_backend_str="fa4",
+            is_draft_worker=False,
+            draft_attention_backend=None,
+        )
+        with (
+            patch.object(
+                setup, "get_device", return_value=SimpleNamespace(use_ray=True)
+            ),
+            patch.object(
+                setup,
+                "get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_mode="null", enable_pd_role_switch=False
+                ),
+            ),
+            patch("torch.cuda.current_device", return_value=3),
+            patch(
+                "sglang.srt.arg_groups.attention_hook.get_device_sm",
+                side_effect=lambda device_id: {3: 90}[device_id],
+            ),
+            self.assertRaisesRegex(ValueError, "GPU 3 cannot run it"),
+        ):
+            setup.build_attention_backends(model_runner=runner)
 
 
 if __name__ == "__main__":
