@@ -1159,6 +1159,11 @@ class Envs:
     # TLX direct-to-LDS loads; =0 runs the Triton tl.dot loop. Same bits either way, so this is a pure A/B switch.
     # Falls back to Triton without TLX (uTLX or fbtriton).
     SGLANG_USE_TLX_SPLITK_LOOP = EnvBool(True)
+    # gfx950 ROCm, 2/4/8-rank groups: bf16 out-of-place all-reduces up to SGLANG_TLX_ALLREDUCE_MAX_BYTES run the
+    # vendored tlx.ops one-stage all-reduce (srt/distributed/device_communicators/tlx_all_reduce.py) instead of
+    # aiter's custom all-reduce (ar_ll_gfx9 / cross_device_reduce_1stage / 2stage). Larger messages stay on aiter.
+    SGLANG_USE_TLX_ALLREDUCE = EnvBool(False)
+    SGLANG_TLX_ALLREDUCE_MAX_BYTES = EnvInt(128 * 1024)
     # Set by someone bisecting a numerical or performance regression to an
     # online-FP8 linear on gfx1250, to take the Triton tile out of the picture
     # without rebuilding. The tile is on by default because hipBLASLt ships no

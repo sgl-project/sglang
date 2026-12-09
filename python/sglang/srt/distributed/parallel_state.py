@@ -572,6 +572,7 @@ class GroupCoordinator:
 
         self.ca_comm: Optional[Any] = None
         self.qr_comm: Optional[QuickAllReduce] = None
+        self.tlx_ar_comm: Optional[Any] = None
 
         self.pcie_ipc_comm: Optional[Any] = None
         from sglang.srt.distributed.device_communicators.pcie_ipc_ar import (
@@ -609,6 +610,14 @@ class GroupCoordinator:
                 logger.warning(
                     f"Setup Custom allreduce failed with {e}. To silence this "
                     "warning, specify --disable-custom-all-reduce explicitly."
+                )
+            if is_hip():
+                from sglang.srt.distributed.device_communicators.tlx_all_reduce import (
+                    maybe_create_tlx_all_reduce,
+                )
+
+                self.tlx_ar_comm = maybe_create_tlx_all_reduce(
+                    group=self.cpu_group, device=self.device, world_size=self.world_size
                 )
 
             if self.use_quick_allreduce and is_hip():
@@ -841,6 +850,7 @@ class GroupCoordinator:
             # outplace custom op.
             if (
                 self.ca_comm is None
+                and self.tlx_ar_comm is None
                 and self.qr_comm is None
                 and self.pymscclpp_comm is None
                 and self.torch_symm_mem_comm is None
@@ -862,6 +872,8 @@ class GroupCoordinator:
             self.ca_comm is not None
             and not self.ca_comm.disabled
             and self.ca_comm.should_custom_ar(input_)
+        ) or (
+            self.tlx_ar_comm is not None and self.tlx_ar_comm.should_all_reduce(input_)
         )
         if (
             pynccl_comm is not None
@@ -1069,6 +1081,13 @@ class GroupCoordinator:
                 self.pymscclpp_comm is not None
                 and self.pymscclpp_comm.should_mscclpp_allreduce(input_)
             )
+        # Ahead of ``ca``: SGLANG_USE_TLX_ALLREDUCE replaces aiter's kernels for the messages it accepts.
+        if (
+            self.tlx_ar_comm is not None
+            and not should_use_pymscclpp_allreduce
+            and self.tlx_ar_comm.should_all_reduce(input_)
+        ):
+            return "tlx"
         if (
             self.ca_comm is not None
             and not self.ca_comm.disabled
@@ -1157,6 +1176,8 @@ class GroupCoordinator:
         qr_comm = self.qr_comm
         pymscclpp_comm = self.pymscclpp_comm
         torch_symm_mem_comm = self.torch_symm_mem_comm
+        if outplace_all_reduce_method == "tlx":
+            return self.tlx_ar_comm.all_reduce(input_)
         assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])
         if outplace_all_reduce_method == "ca":
             assert not ca_comm.disabled
@@ -2302,6 +2323,8 @@ class GroupCoordinator:
         # Also before destroy_process_group(): the symmetric workspace is released
         # collectively on cpu_group, after the custom all-reduce drops its views.
         self.ca_comm = None
+        # Dropped, not closed: closing unmaps buffers a peer's in-flight kernel may still read.
+        self.tlx_ar_comm = None
         if self.cpu_group is not None:
             from sglang.srt.distributed.device_communicators.symm_workspace import (
                 close_group_symm_workspaces,
