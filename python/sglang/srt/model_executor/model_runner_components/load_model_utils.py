@@ -485,6 +485,7 @@ def load_model_with_memory_saver(
         mark_quack_w4a16_model(
             model=model,
             pp_group=None if is_draft_worker else get_parallel().pp_group,
+            quantization=model_config.quantization,
         )
 
     return LoadedModel(

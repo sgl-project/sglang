@@ -186,7 +186,7 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
         draft = torch.nn.Sequential(torch.nn.Linear(8, 8))
         with envs.SGLANG_USE_QUACK_W4A16.override(True):
             for model in (target, draft):
-                mark_quack_w4a16_model(model=model, pp_group=None)
+                mark_quack_w4a16_model(model=model, pp_group=None, quantization="awq")
         self.assertIn(
             "SGLANG_USE_QUACK_W4A16", _unsupported_derived_weight_cache_error(target)
         )
@@ -224,7 +224,7 @@ class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
         )
 
         with envs.SGLANG_USE_QUACK_W4A16.override(True):
-            mark_quack_w4a16_model(model=model, pp_group=pp_group)
+            mark_quack_w4a16_model(model=model, pp_group=pp_group, quantization="awq")
         return model
 
     def _error(self, model):
@@ -276,23 +276,31 @@ class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
             )
         self.assertEqual(dict(results), {0: True, 1: True})
 
-    def test_disabled_flag_marks_nothing(self):
+    def test_non_awq_model_skips_the_reduce(self):
         from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
             mark_quack_w4a16_model,
         )
 
-        layer = torch.nn.Linear(8, 8)
-        layer.quack_w4 = True
-        model = torch.nn.Sequential(layer)
-        with envs.SGLANG_USE_QUACK_W4A16.override(False):
-            mark_quack_w4a16_model(model=model, pp_group=None)
+        # A non-AWQ model never enters the PP reduce, flag set or not.
+        model = torch.nn.Sequential(torch.nn.Linear(8, 8))
+        pp_group = SimpleNamespace(world_size=2, cpu_group=None)
+        with (
+            envs.SGLANG_USE_QUACK_W4A16.override(True),
+            patch("torch.distributed.all_reduce") as ar,
+        ):
+            mark_quack_w4a16_model(model=model, pp_group=pp_group, quantization=None)
+        ar.assert_not_called()
         self.assertIsNone(self._error(model))
 
 
 def _pp_mark_worker(rank, world_size, init_file, results):
-    """One PP rank: rank 0 holds a repacked layer, rank 1 runs on a non-SM90 GPU and
-    holds none. Both must enter the reduce (no timeout) and both get the marker."""
-    os.environ["SGLANG_USE_QUACK_W4A16"] = "1"
+    """One PP rank: rank 0 repacked (flag set, SM90); rank 1 was launched without the
+    flag on a non-SM90 GPU and holds no repacked layer. Both must enter the reduce
+    (no timeout) and both get the marker."""
+    if rank == 0:
+        os.environ["SGLANG_USE_QUACK_W4A16"] = "1"
+    else:
+        os.environ.pop("SGLANG_USE_QUACK_W4A16", None)
     torch.distributed.init_process_group(
         "gloo",
         init_method=f"file://{init_file}",
@@ -315,7 +323,7 @@ def _pp_mark_worker(rank, world_size, init_file, results):
             "sglang.kernels.ops.gemm.quack_w4a16.quack_w4a16_enabled",
             return_value=rank == 0,
         ):
-            mark_quack_w4a16_model(model=model, pp_group=pp_group)
+            mark_quack_w4a16_model(model=model, pp_group=pp_group, quantization="awq")
         results[rank] = getattr(model, "_derived_weight_cache_error", None) is not None
     finally:
         torch.distributed.destroy_process_group()

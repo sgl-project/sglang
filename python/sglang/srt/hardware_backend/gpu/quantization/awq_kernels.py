@@ -162,21 +162,24 @@ def _quack_w4a16_load(layer: torch.nn.Module) -> None:
     layer.quack_w4_split_k_ok = not get_exec().overlap.enable_two_batch_overlap
 
 
-def mark_quack_w4a16_model(model: torch.nn.Module, pp_group) -> None:
+def mark_quack_w4a16_model(
+    model: torch.nn.Module, pp_group, quantization: Optional[str]
+) -> None:
     """Reject online weight updates for a model whose AWQ weights were repacked for QuACK.
 
     Decided per model runner, so a bf16 draft next to a repacked AWQ target can still
     be updated. The result is shared across ``pp_group``, so a pipeline stage that
     holds no AWQ layer rejects together with the stages that do.
     """
-    from sglang.srt.environ import envs
-
-    # Gate the collective on the launch flag only: it is the same on every rank of
-    # one launch. quack_w4a16_enabled() also checks this rank's GPU, so on a mixed
-    # pipeline one stage would enter the all-reduce while another returned early.
-    if not envs.SGLANG_USE_QUACK_W4A16.get():
+    # Gate the collective on the model's quantization method, which comes from the
+    # model config and is the same on every pipeline rank. Neither the GPU
+    # (quack_w4a16_enabled() checks it) nor the env flag is: a mixed pipeline, or
+    # nodes launched with different environments, would leave one rank in the
+    # all-reduce while its peer returned early.
+    if quantization not in ("awq", "awq_marlin"):
         return
-    # Each rank contributes whether it actually repacked (False off SM90).
+    # Each rank contributes whether it actually repacked (False off SM90 or with
+    # the flag unset).
     used = any(getattr(m, "quack_w4", False) for m in model.modules())
     if pp_group is not None and pp_group.world_size > 1:
         flag = torch.tensor([int(used)], dtype=torch.int32, device="cpu")
