@@ -4183,17 +4183,17 @@
         },
         "vidu_s3_avatar_mini": {
             "stages_ms": {
-                "ViduS3TextEncodingStage": 1595.21,
-                "ViduS3AudioEncodingStage": 316.3,
-                "ViduS3MediaStage": 88.76,
-                "ViduS3VisualEncodingStage": 758.15,
-                "ViduS3BackboneStage": 1439.4,
-                "ViduS3RefineDecodeStage": 3806.43,
+                "ViduS3TextEncodingStage": 2401.31,
+                "ViduS3AudioEncodingStage": 350.76,
+                "ViduS3MediaStage": 87.03,
+                "ViduS3VisualEncodingStage": 837.43,
+                "ViduS3BackboneStage": 1528.24,
+                "ViduS3RefineDecodeStage": 4211.29,
                 "per_frame_generation": null
             },
             "denoise_step_ms": {},
-            "expected_e2e_ms": 8007.97,
-            "expected_load_ms": 29848.48,
+            "expected_e2e_ms": 9426.4,
+            "expected_load_ms": 35075.82,
             "expected_avg_denoise_ms": 0.0,
             "expected_median_denoise_ms": 0.0,
             "load_peak_vram_mb": 26852.0,
@@ -4203,20 +4203,20 @@
             "runtime_peak_allocated_mb": 38604.27,
             "load_peak_host_anon_mb": 2279.54,
             "runtime_peak_host_anon_mb": 2279.54,
-            "estimated_full_test_time_s": 45.2
+            "estimated_full_test_time_s": 150.0
         },
         "vidu_s3_editing_mini": {
             "stages_ms": {
-                "ViduS3TextEncodingStage": 1702.51,
-                "ViduS3MediaStage": 371.46,
-                "ViduS3VisualEncodingStage": 2112.96,
-                "ViduS3BackboneStage": 1312.65,
-                "ViduS3RefineDecodeStage": 4599.09,
+                "ViduS3TextEncodingStage": 1876.34,
+                "ViduS3MediaStage": 406.73,
+                "ViduS3VisualEncodingStage": 2436.84,
+                "ViduS3BackboneStage": 1376.22,
+                "ViduS3RefineDecodeStage": 4862.43,
                 "per_frame_generation": null
             },
             "denoise_step_ms": {},
-            "expected_e2e_ms": 10102.18,
-            "expected_load_ms": 27954.9,
+            "expected_e2e_ms": 10964.86,
+            "expected_load_ms": 30869.23,
             "expected_avg_denoise_ms": 0.0,
             "expected_median_denoise_ms": 0.0,
             "load_peak_vram_mb": 16590.0,
@@ -4226,7 +4226,7 @@
             "runtime_peak_allocated_mb": 25872.76,
             "load_peak_host_anon_mb": 2028.0,
             "runtime_peak_host_anon_mb": 2028.0,
-            "estimated_full_test_time_s": 40.2
+            "estimated_full_test_time_s": 130.0
         }
     }
 }

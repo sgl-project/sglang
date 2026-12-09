@@ -10,6 +10,7 @@ import tempfile
 import urllib.request
 
 import pytest
+import torch
 
 from sglang.multimodal_gen.test.server.test_server_common import (  # noqa: F401
     DiffusionServerBase,
@@ -29,6 +30,12 @@ ASSETS = (
 )
 # Two seconds each: Avatar adds the portrait frame to 12 frames per half second.
 NUM_FRAMES = {"avatar": 49, "editing": 48}
+
+# The Vidu S3 Triton kernels use CUDA-only intrinsics.
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Vidu S3 requires NVIDIA CUDA",
+)
 
 
 @pytest.fixture(scope="module")
@@ -81,6 +88,8 @@ def case(request, media):
             expect_audio_output=task == "avatar",
             extras={**inputs, "num_frames": NUM_FRAMES[task], "seed": 42},
         ),
+        # The first request compiles the Triton kernels; time the second.
+        perf_warmup_requests=1,
         run_perf_check=False,
         run_component_accuracy_check=False,
         run_t2v_input_reference_check=False,
