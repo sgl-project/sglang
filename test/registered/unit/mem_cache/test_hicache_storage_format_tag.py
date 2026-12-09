@@ -77,7 +77,12 @@ class TestStorageModelName(CustomTestCase):
         )
         self.assertEqual(
             storage_model_name("org/model", pool, torch.bfloat16, revision="refs/pr/1"),
-            "org/model-rev_refs-pr-1-dtype_bfloat16",
+            "org/model-rev_refs%2Fpr%2F1-dtype_bfloat16",
+        )
+        # Distinct revision names must stay distinct after encoding.
+        self.assertNotEqual(
+            storage_model_name("org/model", pool, torch.bfloat16, revision="release/a"),
+            storage_model_name("org/model", pool, torch.bfloat16, revision="release-a"),
         )
         # No revision keeps existing keys unchanged.
         self.assertEqual(
@@ -182,6 +187,13 @@ class TestStorageModelName(CustomTestCase):
         with (
             patch.object(cache_controller, "get_parallel", return_value=parallel),
             patch.object(cache_controller, "get_model", return_value=model),
+            patch.object(
+                cache_controller,
+                "get_context",
+                return_value=SimpleNamespace(
+                    is_config_namespace_published=lambda name: name == "model"
+                ),
+            ),
             patch.object(
                 cache_controller, "is_dp_attention_enabled", return_value=False
             ),
