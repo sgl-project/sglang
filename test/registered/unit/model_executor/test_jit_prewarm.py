@@ -1,4 +1,3 @@
-import functools
 import os
 import threading
 import unittest
@@ -22,7 +21,7 @@ def _provider(inputs):
 
 
 _BUILDERS = []
-_PATH = f"{_MODULE}:_provider"
+_PROVIDER = jit_prewarm.Provider(f"{_MODULE}:_provider", weight=1)
 
 
 class TestJitPrewarm(unittest.TestCase):
@@ -40,7 +39,7 @@ class TestJitPrewarm(unittest.TestCase):
 
     def _start(self, **kwargs):
         kwargs.setdefault("gpu_id", None)
-        return JitPrewarm.start(_INPUTS, providers=(_PATH,), **kwargs)
+        return JitPrewarm.start(_INPUTS, providers=(_PROVIDER,), **kwargs)
 
     def test_builds_in_side_thread_on_device(self):
         seen = []
@@ -115,17 +114,46 @@ class TestJitPrewarm(unittest.TestCase):
     def test_failed_provider_only_warns(self):
         with self.assertLogs(jit_prewarm.logger, "WARNING") as logs:
             builders = jit_prewarm.collect_builders(
-                _INPUTS, (f"{_MODULE}:missing", _PATH)
+                _INPUTS,
+                (jit_prewarm.Provider(f"{_MODULE}:missing", weight=1), _PROVIDER),
             )
         self.assertEqual(builders, [])
         self.assertIn("provider", "\n".join(logs.output))
 
-    def test_ranks_start_on_different_keys(self):
-        order = []
-        _BUILDERS.extend(functools.partial(order.append, i) for i in range(3))
-        with mock.patch.dict(os.environ, {"SGLANG_JIT_PREWARM_MAX_WORKERS": "1"}):
-            self._start(tp_rank=4).wait()
-        self.assertEqual(order, [1, 2, 0])
+    def test_node_budget_and_disjoint_partitions(self):
+        builders = [mock.Mock() for _ in range(7)]
+        _BUILDERS.extend(builders)
+        with (
+            mock.patch.dict(os.environ, {"SGLANG_JIT_PREWARM_MAX_WORKERS": "5"}),
+            mock.patch.object(jit_prewarm, "_build_all") as build,
+        ):
+            for rank in range(3):
+                self._start(local_rank=rank, local_world_size=3).wait()
+            self.assertEqual(
+                build.call_args_list,
+                [
+                    mock.call(builders[rank::3], None, cap)
+                    for rank, cap in enumerate((2, 2, 1))
+                ],
+            )
+            build.reset_mock()
+            for rank in range(8):
+                self._start(local_rank=rank, local_world_size=8).wait()
+            self.assertEqual(
+                build.call_args_list,
+                [mock.call(builders[rank::5], None, 1) for rank in range(5)],
+            )
+
+    def test_longer_compiles_are_collected_first(self):
+        first, second = mock.Mock(), mock.Mock()
+        slow = jit_prewarm.Provider(f"{_MODULE}:slow", weight=40)
+        fast = jit_prewarm.Provider(f"{_MODULE}:fast", weight=5)
+        with mock.patch.multiple(
+            _MODULE, slow=lambda _: [first], fast=lambda _: [second], create=True
+        ):
+            self.assertEqual(
+                jit_prewarm.collect_builders(_INPUTS, (fast, slow)), [first, second]
+            )
 
     def test_wait_blocks_until_builds_end(self):
         release, done = threading.Event(), []
@@ -137,7 +165,8 @@ class TestJitPrewarm(unittest.TestCase):
         prewarm.wait()
 
     def test_providers_resolve(self):
-        for path in jit_prewarm.PROVIDERS:
+        for entry in jit_prewarm.PROVIDERS:
+            path = entry.path
             module_name, _, attr = path.partition(":")
             with self.subTest(path=path):
                 module = __import__(module_name, fromlist=[attr])

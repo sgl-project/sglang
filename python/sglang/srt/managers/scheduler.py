@@ -463,7 +463,7 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import is_confidential_compute, is_npu
+from sglang.srt.utils.device import is_confidential_compute, is_npu, local_worker_gpu_id
 from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapter
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -1307,10 +1307,26 @@ class Scheduler(
         self._served_model_scope.enter_context(model_role_scope(ModelRole.TARGET))
 
     def init_jit_prewarm(self):
+        from sglang.srt.entrypoints.engine import _calculate_rank_ranges
+
+        parallel = get_parallel()
+        _, _, pp_size, tp_size = _calculate_rank_ranges(parallel.node_rank)
+        ranks_per_replica = pp_size * tp_size
+        replica_rank = (parallel.dp_rank or 0) if parallel.dp_size > 1 else 0
+        local_rank = local_worker_gpu_id(
+            0,
+            1,
+            tp_size,
+            parallel.tp_rank,
+            parallel.pp_rank,
+            pp_size,
+            dp_gpu_offset=replica_rank * ranks_per_replica,
+        )
         self.jit_prewarm = JitPrewarm.start(
             JitPrewarmInputs(model_config=self.model_config),
             gpu_id=get_device().gpu_id,
-            tp_rank=get_parallel().tp_rank,
+            local_rank=local_rank,
+            local_world_size=ranks_per_replica * parallel.dp_size,
         )
 
     def init_model_worker(self):

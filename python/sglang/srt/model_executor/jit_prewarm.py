@@ -10,7 +10,8 @@ first call then gets the module from the JIT cache. With a warm cache, each
 builder is a cache hit.
 
 To add a kernel family, write a provider next to the code that loads the
-module and add its `module:function` path to `PROVIDERS`. A provider takes a
+module and add its `module:function` path and relative compile cost to
+`PROVIDERS`. A provider takes a
 `JitPrewarmInputs` and returns builders: the `cache_once` module factory with
 its arguments bound, as for `parallel_compile`. It must return the keys that
 the runtime loads; test it against the runtime selection. A provider that
@@ -37,12 +38,25 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-PROVIDERS = (
-    "sglang.srt.mem_cache.pool_host.jit_kernels:hicache_jit_prewarm_builders",
-    "sglang.srt.layers.attention.dsa.dsa_topk_backend:dsa_topk_jit_prewarm_builders",
-)
-
 Builder = Callable[[], object]
+
+
+@dataclasses.dataclass(frozen=True)
+class Provider:
+    path: str
+    weight: int
+
+
+PROVIDERS = (
+    Provider(
+        "sglang.srt.mem_cache.pool_host.jit_kernels:hicache_jit_prewarm_builders",
+        weight=10,
+    ),
+    Provider(
+        "sglang.srt.layers.attention.dsa.dsa_topk_backend:dsa_topk_jit_prewarm_builders",
+        weight=40,
+    ),
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -64,8 +78,9 @@ class JitPrewarm:
         inputs: JitPrewarmInputs,
         *,
         gpu_id: Optional[int],
-        tp_rank: int = 0,
-        providers: Sequence[str] = PROVIDERS,
+        local_rank: int = 0,
+        local_world_size: int = 1,
+        providers: Sequence[Provider] = PROVIDERS,
     ) -> JitPrewarm:
         if (
             envs.SGLANG_CRASH_ON_JIT_COMPILE.get()
@@ -74,16 +89,17 @@ class JitPrewarm:
             or torch.version.hip
         ):
             return cls()
-        builders = collect_builders(inputs, providers)
+        budget = max(1, envs.SGLANG_JIT_PREWARM_MAX_WORKERS.get())
+        participating_ranks = min(local_world_size, budget)
+        if local_rank >= participating_ranks:
+            return cls()
+        workers, extra = divmod(budget, participating_ranks)
+        builders = collect_builders(inputs, providers)[local_rank::participating_ranks]
         if not builders:
             return cls()
-        # The ranks start on different keys; the JIT build lock gives each key
-        # to one rank, and the others get it from the cache.
-        offset = tp_rank % len(builders)
-        builders = builders[offset:] + builders[:offset]
         thread = threading.Thread(
             target=_build_all,
-            args=(builders, gpu_id),
+            args=(builders, gpu_id, workers + (local_rank < extra)),
             name="jit-prewarm",
             daemon=True,
         )
@@ -101,11 +117,12 @@ class JitPrewarm:
 
 
 def collect_builders(
-    inputs: JitPrewarmInputs, providers: Sequence[str] = PROVIDERS
+    inputs: JitPrewarmInputs, providers: Sequence[Provider] = PROVIDERS
 ) -> List[Builder]:
     """The builders of all providers. A provider that fails gives none."""
     builders: List[Builder] = []
-    for path in providers:
+    for entry in sorted(providers, key=lambda entry: entry.weight, reverse=True):
+        path = entry.path
         module_name, _, attr = path.partition(":")
         try:
             provider = getattr(importlib.import_module(module_name), attr)
@@ -119,13 +136,15 @@ def collect_builders(
     return builders
 
 
-def _build_all(builders: List[Builder], gpu_id: Optional[int]) -> None:
+def _build_all(
+    builders: List[Builder], gpu_id: Optional[int], max_workers: int
+) -> None:
     tic = time.perf_counter()
     failed = [
         name
         for name in parallel_compile(
             (_guarded(b, gpu_id) for b in builders),
-            max_workers=envs.SGLANG_JIT_PREWARM_MAX_WORKERS.get(),
+            max_workers=min(len(builders), max_workers),
         )
         if name is not None
     ]
