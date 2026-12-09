@@ -12,6 +12,7 @@ from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.ministral3 import Ministral3ForCausalLM, Ministral3Model
+from sglang.srt.runtime_context import get_buffer, get_exec
 
 
 def _expand_ranges(ranges, size, *, dtype, device):
@@ -30,10 +31,11 @@ def _expand_ranges(ranges, size, *, dtype, device):
 
 
 class PackedDecisionAttention:
-    def __init__(self):
+    def __init__(self, deterministic=False):
         self.active = False
         self.wrapper = None
         self.needs_plan = False
+        self.deterministic = deterministic
 
     def prepare(self, forward_batch, positions):
         layouts = forward_batch.decision_layouts
@@ -87,15 +89,23 @@ class PackedDecisionAttention:
         if self.wrapper is None:
             from flashinfer import BatchPrefillWithPagedKVCacheWrapper
 
-            self.workspace = torch.empty(
-                envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
-                dtype=torch.uint8,
-                device=q.device,
+            self.workspace = get_buffer(
+                "flashinfer_workspace",
+                lambda: torch.empty(
+                    envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
+                    dtype=torch.uint8,
+                    device=q.device,
+                ),
             )
             self.wrapper = BatchPrefillWithPagedKVCacheWrapper(
-                self.workspace, "NHD", backend="auto"
+                self.workspace, "NHD", backend="fa2" if self.deterministic else "auto"
             )
         if self.needs_plan:
+            plan_kwargs = {}
+            if self.deterministic:
+                plan_kwargs["fixed_split_size"] = (
+                    envs.SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE.get()
+                )
             self.wrapper.plan(
                 self.query_ptr_cpu,
                 self.key_ptr_cpu,
@@ -109,15 +119,24 @@ class PackedDecisionAttention:
                 sm_scale=layer.scaling,
                 q_data_type=q.dtype,
                 kv_data_type=k.dtype,
+                **plan_kwargs,
             )
             self.needs_plan = False
-        q = q[: self.num_tokens].view(-1, layer.tp_q_head_num, layer.head_dim)
+        total_tokens = q.shape[0]
+        q_valid = q[: self.num_tokens].view(-1, layer.tp_q_head_num, layer.head_dim)
         # A one-token page view lets questions share state K/V without copying it.
         cache = (
             k.view(-1, 1, layer.tp_k_head_num, layer.head_dim),
             v.view(-1, 1, layer.tp_v_head_num, layer.v_head_dim),
         )
-        return self.wrapper.run(q, cache).reshape(self.num_tokens, -1)
+        out = self.wrapper.run(q_valid, cache).reshape(self.num_tokens, -1)
+        if total_tokens > self.num_tokens:
+            padded = torch.zeros(
+                total_tokens, out.shape[1], dtype=out.dtype, device=out.device
+            )
+            padded[: self.num_tokens].copy_(out)
+            return padded
+        return out
 
 
 class NemotronDecisionRadixAttention(RadixAttention):
@@ -164,7 +183,9 @@ class NemotronForDecision(Ministral3ForCausalLM):
 class NemotronDecisionModel(Ministral3Model):
     def __init__(self, config, quant_config=None, prefix=""):
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
-        self.packed_attention = PackedDecisionAttention()
+        self.packed_attention = PackedDecisionAttention(
+            deterministic=get_exec().deterministic.enable_deterministic_inference
+        )
         for layer in self.layers[self.start_layer : self.end_layer]:
             attention = layer.self_attn
             old = attention.attn

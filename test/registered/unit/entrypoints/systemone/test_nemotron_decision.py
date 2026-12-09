@@ -446,6 +446,12 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         )
 
         self.enterContext(override_platform(is_cuda=True))
+        self.enterContext(
+            patch(
+                "sglang.srt.configs.nemotron_decision.is_flashinfer_available",
+                return_value=True,
+            )
+        )
         self.enterContext(get_context().override_server_args(device="cuda"))
         self._separator_encoder()
         model_config = SimpleNamespace(
@@ -488,18 +494,27 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             nemotron_decision_config=self.metadata,
             dtype=torch.bfloat16,
         )
-        with (
-            override_platform(is_cuda=False),
-            get_context().override_server_args(device="xpu"),
+        for is_cuda, device, flashinfer in (
+            (False, "xpu", True),
+            (True, "cuda", False),
         ):
-            encoder = create_decision_encoder(model_config, self.tokenizer, 4096)
-        self.assertEqual(
-            encoder.resolve_attention_layout(None), "state_sees_own_question"
-        )
-        with self.assertRaisesRegex(ValueError, "require CUDA"):
-            encoder.resolve_attention_layout(
-                {"decision_attention_layout": "state_sees_no_questions"}
+            with (
+                self.subTest(is_cuda=is_cuda, device=device, flashinfer=flashinfer),
+                override_platform(is_cuda=is_cuda),
+                patch(
+                    "sglang.srt.configs.nemotron_decision.is_flashinfer_available",
+                    return_value=flashinfer,
+                ),
+                get_context().override_server_args(device=device),
+            ):
+                encoder = create_decision_encoder(model_config, self.tokenizer, 4096)
+            self.assertEqual(
+                encoder.resolve_attention_layout(None), "state_sees_own_question"
             )
+            with self.assertRaisesRegex(ValueError, "require CUDA and FlashInfer"):
+                encoder.resolve_attention_layout(
+                    {"decision_attention_layout": "state_sees_no_questions"}
+                )
 
     def test_layout_selection_stays_with_each_concurrent_request(self):
         from sglang.srt.entrypoints.openai.serving_decisions import (
