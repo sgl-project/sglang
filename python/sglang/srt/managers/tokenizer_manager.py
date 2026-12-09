@@ -146,6 +146,10 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
     unwrap_object_fields_from_pickle,
 )
+from sglang.srt.managers.ipc_metrics import (
+    async_sock_recv_with_timestamp,
+    read_clock_domain,
+)
 from sglang.srt.managers.load_snapshot import (
     PushedToRanks,
     create_load_snapshot_reader,
@@ -1100,6 +1104,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
 
     def init_metric_collector_watchdog(self):
+        self.tokenizer_worker_delivery_seconds = None
+        self.tokenizer_worker_delivery_clock_domain = None
         # Metrics
         if self.enable_metrics:
             labels = tokenizer_metric_labels()
@@ -1116,6 +1122,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
 
             start_cpu_monitor_thread("tokenizer")
+            self._init_tokenizer_worker_delivery_metric()
 
         configure_gc_logging("Tokenizer Manager")
         self.soft_watchdog = Watchdog.create(
@@ -3599,11 +3606,59 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             loop.create_task(print_exception_wrapper(self.sigterm_watchdog))
         )
 
+    def _init_tokenizer_worker_delivery_metric(self):
+        """Detokenizer-to-TokenizerWorker delivery time, multi-tokenizer mode only."""
+        if get_serving().tokenizer_worker_num <= 1:
+            return
+        # Import after the launcher configures PROMETHEUS_MULTIPROC_DIR.
+        from prometheus_client import Histogram
+
+        # Read in this TokenizerWorker process, not in a parent before fork.
+        self.tokenizer_worker_delivery_clock_domain = read_clock_domain()
+        self.tokenizer_worker_delivery_seconds = Histogram(
+            "sglang:tokenizer_worker_delivery_seconds",
+            "Time from detokenizer send before serialization to TokenizerWorker "
+            "receive after deserialization",
+            buckets=(
+                0.0001,
+                0.0005,
+                0.001,
+                0.005,
+                0.01,
+                0.05,
+                0.1,
+                0.5,
+                1.0,
+                5.0,
+                10.0,
+                30.0,
+                60.0,
+                120.0,
+            ),
+        )
+
+    async def _recv_from_detokenizer_with_delivery_metric(self):
+        send_time_ns, recv_obj = await async_sock_recv_with_timestamp(
+            self.recv_from_detokenizer,
+            expected_clock_domain=self.tokenizer_worker_delivery_clock_domain,
+        )
+        if send_time_ns is not None:
+            receive_time_ns = time.monotonic_ns()
+            # A checkpoint restore can move the monotonic clock backwards.
+            if receive_time_ns >= send_time_ns:
+                self.tokenizer_worker_delivery_seconds.observe(
+                    (receive_time_ns - send_time_ns) / 1e9
+                )
+        return recv_obj
+
     async def handle_loop(self):
         """The event loop that handles requests"""
         while True:
             with self.soft_watchdog.disable():
-                recv_obj = await async_sock_recv(self.recv_from_detokenizer)
+                if self.tokenizer_worker_delivery_seconds is None:
+                    recv_obj = await async_sock_recv(self.recv_from_detokenizer)
+                else:
+                    recv_obj = await self._recv_from_detokenizer_with_delivery_metric()
             if isinstance(
                 recv_obj,
                 (BatchStrOutput, BatchEmbeddingOutput, BatchTokenIDOutput),

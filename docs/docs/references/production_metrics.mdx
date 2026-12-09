@@ -7,6 +7,23 @@ SGLang exposes the following metrics via Prometheus. You can enable it by adding
 
 An example of the monitoring dashboard is available in [examples/monitoring/grafana.json](https://github.com/sgl-project/sglang/blob/main/examples/monitoring/grafana/dashboards/json/sglang-dashboard.json).
 
+## Detokenizer-to-TokenizerWorker delivery time
+
+With `--enable-metrics` and `--tokenizer-worker-num` greater than 1, `sglang:tokenizer_worker_delivery_seconds` measures the time from immediately before a detokenizer serializes an output to immediately after a TokenizerWorker decodes it. This includes serialization, ZMQ send, queueing and deserialization. The histogram has no request labels.
+
+The detokenizer attaches a monotonic timestamp and its Linux boot ID and time-namespace identity. A TokenizerWorker samples a message only when the identity matches its own, so on platforms without `/proc` the metric stays empty. With metrics off, the single-frame protocol is unchanged. The timestamp framing matches the other delivery metrics proposed for this path (#49287, #51404), so a sender and receiver must run compatible versions.
+
+You can estimate the 99th percentile per Prometheus target over five minutes:
+
+```promql
+histogram_quantile(
+  0.99,
+  sum by (job, instance, le) (
+    rate(sglang:tokenizer_worker_delivery_seconds_bucket[5m])
+  )
+)
+```
+
 ## Language model metrics
 
 `sglang:time_to_first_token_seconds` measures the time from request creation in the API server to the first token. For streaming requests it ends when the first output arrives after detokenization, which may contain no printable text. Non-streaming clients only see the final response, so for them it ends when the scheduler produced the first token.

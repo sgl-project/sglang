@@ -51,6 +51,7 @@ from sglang.srt.managers.io_struct import (
     sock_recv,
     sock_send,
 )
+from sglang.srt.managers.ipc_metrics import read_clock_domain
 from sglang.srt.managers.multi_tokenizer_mixin import MultiHttpWorkerDetokenizerMixin
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.parser.response_template import tool_close_token_ids
@@ -149,6 +150,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
 
         if get_observability().enable_metrics:
             start_cpu_monitor_thread("detokenizer")
+            if get_serving().tokenizer_worker_num > 1:
+                # Read in the detokenizer process, not in a parent before fork.
+                self.tokenizer_delivery_clock_domain = read_clock_domain()
 
     def init_request_dispatcher(self):
         self._request_dispatcher = TypeBasedDispatcher(

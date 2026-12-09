@@ -64,6 +64,7 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
     wrap_as_pickle,
 )
+from sglang.srt.managers.ipc_metrics import sock_send_with_timestamp
 from sglang.srt.managers.load_snapshot import (
     PushedToRanks,
     create_load_snapshot_reader,
@@ -92,9 +93,11 @@ _cached_output_fields = lru_cache(maxsize=None)(msgspec.structs.fields)
 
 
 class SocketMapping:
-    def __init__(self):
+    def __init__(self, *, clock_domain: Optional[bytes] = None):
         self._zmq_context = zmq.Context()
         self._mapping: Dict[str, zmq.Socket] = {}
+        # Set only when a delivery-latency metric is enabled for this sender.
+        self.clock_domain = clock_domain
 
     def clear_all_sockets(self):
         for socket in self._mapping.values():
@@ -118,7 +121,12 @@ class SocketMapping:
 
         if ipc_name not in self._mapping:
             self._register_ipc_mapping(ipc_name, is_tokenizer=is_tokenizer)
-        sock_send(self._mapping[ipc_name], output)
+        if self.clock_domain is None:
+            sock_send(self._mapping[ipc_name], output)
+        else:
+            sock_send_with_timestamp(
+                self._mapping[ipc_name], output, clock_domain=self.clock_domain
+            )
 
 
 def _extract_field_by_index(
@@ -368,13 +376,19 @@ def _send_output_to_tokenizer_workers(
 class MultiHttpWorkerDetokenizerMixin:
     """Mixin class for DetokenizerManager"""
 
+    # Set by DetokenizerManager.init_running_status when the
+    # detokenizer-to-TokenizerWorker delivery metric is enabled.
+    tokenizer_delivery_clock_domain: Optional[bytes] = None
+
     def maybe_clear_socket_mapping(self: DetokenizerManager):
         if hasattr(self, "socket_mapping"):
             self.socket_mapping.clear_all_sockets()
 
     def multi_http_worker_event_loop(self: DetokenizerManager):
         """The event loop that handles requests, for multi multi-http-worker mode"""
-        self.socket_mapping = SocketMapping()
+        self.socket_mapping = SocketMapping(
+            clock_domain=self.tokenizer_delivery_clock_domain
+        )
         # Watchdog wiring mirrors DetokenizerManager.event_loop: the watchdog is
         # paused while waiting for input and fed once per processed message.
         while True:
