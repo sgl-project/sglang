@@ -3,7 +3,7 @@ import importlib
 import logging
 import math
 import threading
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -2613,19 +2613,6 @@ def split_bf16_hc_weight(weight: torch.Tensor):
     residual = weight - high.float()
     middle = residual.bfloat16()
     low = (residual - middle.float()).bfloat16()
-    if (
-        current_arch().is_sm(10, 3)
-        and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
-        and not is_batch_invariant_mode_enabled()
-        and weight.is_cuda
-        and weight.shape == (24, 20480)
-        and not torch.cuda.is_current_stream_capturing()
-    ):
-        from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
-            prepack_hc_weight_sm103,
-        )
-
-        prepack_hc_weight_sm103(high, middle)
     return high, middle, low
 
 
@@ -2693,6 +2680,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
     hc_eps: float,
     hc_mult: int = 4,
     decode_grid: bool = False,
+    sm103_packed: Optional[torch.Tensor] = None,
 ):
     m, k = x.shape
     mix = (2 + hc_mult) * hc_mult
@@ -2712,6 +2700,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
     )
     if (
         decode_grid
+        and sm103_packed is not None
         and current_arch().is_sm(10, 3)
         and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
         and not is_batch_invariant_mode_enabled()
@@ -2732,7 +2721,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
 
         return hc_mix_stats_sinkhorn_sm103(
             x,
-            weight_parts,
+            sm103_packed,
             scale,
             base,
             rms_eps,

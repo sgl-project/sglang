@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import weakref
-from typing import Dict, Sequence, Tuple
+from typing import Tuple
 
 import torch
 
@@ -14,11 +13,6 @@ _HIDDEN_TMA = 20480
 _SLICES_TMA = 128
 _K_PER_SLICE_TMA = _HIDDEN_TMA // _SLICES_TMA
 _WEIGHT_STRIDE_TMA = _K_PER_SLICE_TMA + 8
-
-_PACKED_WEIGHT_CACHE: Dict[
-    Tuple[int, int, int, int, int, int],
-    Tuple[weakref.ref[torch.Tensor], weakref.ref[torch.Tensor], torch.Tensor],
-] = {}
 
 
 @cache_once
@@ -34,24 +28,8 @@ def _module():
     )
 
 
-def _pack_hc_weight_sl128(
-    w_hi: torch.Tensor,
-    w_mid: torch.Tensor,
-) -> Tuple[torch.Tensor, bool]:
-    key = (
-        w_hi.data_ptr(),
-        w_mid.data_ptr(),
-        w_hi.device.index,
-        w_hi.shape[1],
-        w_hi._version,
-        w_mid._version,
-    )
-    cached = _PACKED_WEIGHT_CACHE.get(key)
-    if cached is not None:
-        hi_ref, mid_ref, packed = cached
-        if hi_ref() is w_hi and mid_ref() is w_mid:
-            return packed, True
-
+def pack_hc_weight_sm103(w_hi: torch.Tensor, w_mid: torch.Tensor) -> torch.Tensor:
+    """Pack BF16x2 mHC projection weights into the SM103a 128-slice TMA layout."""
     with torch.no_grad():
         packed = torch.zeros(
             (_SLICES_TMA, 48, _WEIGHT_STRIDE_TMA),
@@ -64,26 +42,7 @@ def _pack_hc_weight_sl128(
         packed[:, 24:48, :_K_PER_SLICE_TMA] = w_mid.view(
             24, _SLICES_TMA, _K_PER_SLICE_TMA
         ).permute(1, 0, 2)
-
-    # Never publish graph-pool tensors into the global cache during CUDA graph capture.
-    if not torch.cuda.is_current_stream_capturing():
-
-        def _evict(_ref: weakref.ref[torch.Tensor]) -> None:
-            entry = _PACKED_WEIGHT_CACHE.get(key)
-            if entry is not None and entry[2] is packed:
-                _PACKED_WEIGHT_CACHE.pop(key, None)
-
-        _PACKED_WEIGHT_CACHE[key] = (
-            weakref.ref(w_hi, _evict),
-            weakref.ref(w_mid, _evict),
-            packed,
-        )
-    return packed, False
-
-
-def prepack_hc_weight_sm103(w_hi: torch.Tensor, w_mid: torch.Tensor) -> None:
-    """Eagerly pack BF16x2 weights into TMA layout outside CUDA graph capture."""
-    _pack_hc_weight_sl128(w_hi, w_mid)
+    return packed
 
 
 @register_custom_op(mutates_args=["part_buf", "pre", "post", "comb"])
@@ -99,7 +58,6 @@ def _hc_mix_stats_sinkhorn_sm103(
     inv_k: float,
     rms_eps: float,
     hc_eps: float,
-    enable_gemm_pdl: bool,
 ) -> None:
     _module().run_gemm_tma_and_reduce(
         x,
@@ -113,13 +71,12 @@ def _hc_mix_stats_sinkhorn_sm103(
         inv_k,
         rms_eps,
         hc_eps,
-        enable_gemm_pdl,
     )
 
 
 def hc_mix_stats_sinkhorn_sm103(
     x: torch.Tensor,
-    weight_parts: Sequence[torch.Tensor],
+    w_packed: torch.Tensor,
     scale: torch.Tensor,
     base: torch.Tensor,
     rms_eps: float,
@@ -133,7 +90,6 @@ def hc_mix_stats_sinkhorn_sm103(
     if m == 0:
         return pre, post, comb
 
-    w_packed, cache_hit = _pack_hc_weight_sl128(weight_parts[0], weight_parts[1])
     part_buf = torch.empty((m, _SLICES_TMA, 32), device=x.device, dtype=torch.float32)
     _hc_mix_stats_sinkhorn_sm103(
         x,
@@ -147,6 +103,5 @@ def hc_mix_stats_sinkhorn_sm103(
         1.0 / k,
         rms_eps,
         hc_eps,
-        cache_hit,
     )
     return pre, post, comb

@@ -327,8 +327,7 @@ struct MhcMixSinkhornSm103 {
       tvm::ffi::TensorView comb_out,
       float const inv_k,
       float const rms_eps,
-      float const hc_eps,
-      bool const enable_gemm_pdl) {
+      float const hc_eps) {
     using namespace host;
     using namespace mhc_mix_sm103;
 
@@ -365,7 +364,7 @@ struct MhcMixSinkhornSm103 {
     host::runtime::set_max_dynamic_smem_per_device<hc_gemm_tma_kernel>(device, kMaxSmemBytes);
 
     LaunchKernel(dim3(static_cast<uint32_t>(kSlices)), dim3(static_cast<uint32_t>(kGemmWarps * 32)), device, smem_bytes)
-        .enable_pdl(enable_gemm_pdl)(
+        .enable_pdl(true)(
             hc_gemm_tma_kernel,
             static_cast<uint16_t const*>(x.data_ptr()),
             static_cast<uint16_t const*>(w_packed.data_ptr()),

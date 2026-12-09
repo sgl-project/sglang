@@ -45,19 +45,39 @@ def test_hc_mix_sinkhorn_sm103_matches_fallback(
         hc_mix_stats_sinkhorn_bf16x3,
         split_bf16_hc_weight,
     )
+    from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
+        pack_hc_weight_sm103,
+    )
 
     x, w, scale, base = _hc_mix_inputs(m, large_logits=large_logits)
 
+    parts = split_bf16_hc_weight(w)
+    w_packed = pack_hc_weight_sm103(parts[0], parts[1])
+
     monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_MIX", "0")
-    parts_ref = split_bf16_hc_weight(w)
     pre_ref, post_ref, comb_ref = hc_mix_stats_sinkhorn_bf16x3(
-        x, parts_ref, scale, base, 20, EPS, EPS, decode_grid=True
+        x,
+        parts,
+        scale,
+        base,
+        20,
+        EPS,
+        EPS,
+        decode_grid=True,
+        sm103_packed=w_packed,
     )
 
     monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_MIX", "1")
-    parts = split_bf16_hc_weight(w)
     pre, post, comb = hc_mix_stats_sinkhorn_bf16x3(
-        x, parts, scale, base, 20, EPS, EPS, decode_grid=True
+        x,
+        parts,
+        scale,
+        base,
+        20,
+        EPS,
+        EPS,
+        decode_grid=True,
+        sm103_packed=w_packed,
     )
 
     torch.testing.assert_close(pre, pre_ref, rtol=1e-4, atol=1e-4)
@@ -65,52 +85,52 @@ def test_hc_mix_sinkhorn_sm103_matches_fallback(
     torch.testing.assert_close(comb, comb_ref, rtol=1e-4, atol=1e-4)
 
 
-def test_hc_mix_sinkhorn_sm103_cache_invalidation_and_cuda_graph(
+def test_hc_mix_sinkhorn_sm103_repack_and_cuda_graph(
     monkeypatch: pytest.MonkeyPatch,
 ):
     from sglang.kernels.ops.layernorm.mhc import (
         hc_mix_stats_sinkhorn_bf16x3,
         split_bf16_hc_weight,
     )
+    from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
+        pack_hc_weight_sm103,
+    )
 
     monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_MIX", "1")
     x, w1, scale, base = _hc_mix_inputs(48, seed=31)
     _, w2, _, _ = _hc_mix_inputs(48, seed=53)
 
-    # First call without prepack (cache miss -> PDL disabled on that call).
-    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_MIX", "0")
-    parts = split_bf16_hc_weight(w1)
-    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_MIX", "1")
+    parts1 = split_bf16_hc_weight(w1)
+    w_packed1 = pack_hc_weight_sm103(parts1[0], parts1[1])
     pre1, post1, comb1 = hc_mix_stats_sinkhorn_bf16x3(
-        x, parts, scale, base, 20, EPS, EPS, decode_grid=True
+        x, parts1, scale, base, 20, EPS, EPS, decode_grid=True, sm103_packed=w_packed1
     )
 
-    # In-place weight update bumps _version and must invalidate cached packed weight.
-    w_hi2, w_mid2, w_lo2 = split_bf16_hc_weight(w2)
-    parts[0].copy_(w_hi2)
-    parts[1].copy_(w_mid2)
-    parts[2].copy_(w_lo2)
+    parts2 = split_bf16_hc_weight(w2)
+    w_packed2 = pack_hc_weight_sm103(parts2[0], parts2[1])
     pre2, post2, comb2 = hc_mix_stats_sinkhorn_bf16x3(
-        x, parts, scale, base, 20, EPS, EPS, decode_grid=True
-    )
-    pre2_ref, post2_ref, comb2_ref = hc_mix_stats_sinkhorn_bf16x3(
-        x, (w_hi2, w_mid2, w_lo2), scale, base, 20, EPS, EPS, decode_grid=True
+        x, parts2, scale, base, 20, EPS, EPS, decode_grid=True, sm103_packed=w_packed2
     )
     assert not torch.allclose(comb1, comb2)
-    torch.testing.assert_close(pre2, pre2_ref, rtol=0, atol=0)
-    torch.testing.assert_close(post2, post2_ref, rtol=0, atol=0)
-    torch.testing.assert_close(comb2, comb2_ref, rtol=0, atol=0)
 
     # CUDA Graph capture & replay.
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         g_pre, g_post, g_comb = hc_mix_stats_sinkhorn_bf16x3(
-            x, parts, scale, base, 20, EPS, EPS, decode_grid=True
+            x,
+            parts2,
+            scale,
+            base,
+            20,
+            EPS,
+            EPS,
+            decode_grid=True,
+            sm103_packed=w_packed2,
         )
     g.replay()
-    torch.testing.assert_close(g_pre, pre2_ref, rtol=0, atol=0)
-    torch.testing.assert_close(g_post, post2_ref, rtol=0, atol=0)
-    torch.testing.assert_close(g_comb, comb2_ref, rtol=0, atol=0)
+    torch.testing.assert_close(g_pre, pre2, rtol=0, atol=0)
+    torch.testing.assert_close(g_post, post2, rtol=0, atol=0)
+    torch.testing.assert_close(g_comb, comb2, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
