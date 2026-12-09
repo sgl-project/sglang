@@ -1,8 +1,9 @@
 """gfx950 Gluon hyper-connection mix through ``GatedResidual``.
 
 ``GatedResidual`` takes the ported gfx950 Gluon mix kernels in ``layers/gfx950/hyperconnection.py``
-under ``SGLANG_ROCM_GFX950_HC``. Each case compares the same weights against the in-tree mix
-and combine.
+and the projection epilogue and residual combine in ``layers/gfx950/residual.py`` under
+``SGLANG_ROCM_GFX950_HC``. Each case compares the same weights against the in-tree mix and
+combine.
 """
 
 import unittest
@@ -10,6 +11,7 @@ import unittest
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.hyperconnection import _Gfx950Combine
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -57,8 +59,14 @@ class TestHCMixGfx950(CustomTestCase):
             out_ref = ref.combine(y, res_ref)
             m, res = gfx950.mix(h)
             out = gfx950.combine(y, res)
+            out_normalized, next_norm = gfx950.combine_and_normalize(
+                y, res, gfx950.hc_norm
+            )
         torch.testing.assert_close(m, m_ref, atol=0.02, rtol=0.02)
         torch.testing.assert_close(out, out_ref, atol=0.02, rtol=0.02)
+        torch.testing.assert_close(out_normalized, out, atol=0, rtol=0)
+        # The gfx950 combines leave the next per-branch norm to the next mix.
+        self.assertIsNone(next_norm)
         return res
 
     def test_decode_rows_match_in_tree_mix(self):
@@ -68,8 +76,12 @@ class TestHCMixGfx950(CustomTestCase):
 
     def test_prefill_rows_match_in_tree_mix(self):
         res = self._mix_and_combine(rows=1024)
-        # Prefill rows keep the in-tree combine, which recomputes the inject logits.
-        self.assertIsNone(res[2])
+        # Prefill rows carry the projection epilogue's inject logits to the combine.
+        self.assertIsInstance(res[2], _Gfx950Combine)
+
+    def test_prefill_rows_off_the_tile_grid_match_in_tree_mix(self):
+        res = self._mix_and_combine(rows=777)
+        self.assertIsInstance(res[2], _Gfx950Combine)
 
 
 class TestHCMixGfx950Switch(CustomTestCase):
