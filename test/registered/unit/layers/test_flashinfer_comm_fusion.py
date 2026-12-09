@@ -839,8 +839,33 @@ def _gloo_tp12_dp3_worker(rank: int, init_file: str) -> None:
             )
             assert unavail() and cr.call_count == 0, (rank, cr.call_count, unavail())
 
-        # 5) Real in_the_same_node_as: if the second host is out of /dev/shm inodes,
-        #    its probe source broadcasts None so peers never hang and all ranks fall back.
+            # 5) Subgroup-0 initialize() node probe fails with SameNodeProbeError ->
+            #    failing subgroup marks unavailable and joins TP vote so peers clean up.
+            from sglang.srt.distributed import parallel_state
+
+            fusion.cleanup_flashinfer_workspace()
+            fusion._flashinfer_allreduce_unavailable = False
+            created.clear()
+            free_mib[0] = 2048
+
+            def _sn_sub0_probe_fail(pg, source_rank=0):
+                if pg is attn_c.cpu_group and sg_idx == 0:
+                    raise parallel_state.SameNodeProbeError("No space left on device")
+                return sn(pg, source_rank=source_rank)
+
+            with patch.object(fusion, "in_the_same_node_as", _sn_sub0_probe_fail):
+                fusion.pre_initialize_workspaces(
+                    2048, 2560, torch.bfloat16, prefill_token_budget=16384
+                )
+            assert unavail() and all(ws.destroyed for ws in created), (
+                rank,
+                unavail(),
+                len(created),
+            )
+
+        # 6) Real in_the_same_node_as: if the second host is out of /dev/shm inodes,
+        #    its probe source broadcasts the error so every rank raises SameNodeProbeError
+        #    together and _resolve_group_nnodes falls back to parallel_nnodes.
         if sg_idx == 0:
             from sglang.srt.distributed import parallel_state
 
@@ -871,6 +896,12 @@ def _gloo_tp12_dp3_worker(rank: int, init_file: str) -> None:
                 ),
                 patch.object(parallel_state.shared_memory, "SharedMemory", _FakeShm),
             ):
+                try:
+                    parallel_state.in_the_same_node_as(attn_pg, source_rank=1)
+                    raise AssertionError("expected SameNodeProbeError on /dev/shm fail")
+                except parallel_state.SameNodeProbeError as exc:
+                    assert "No space left on device" in str(exc), (rank, exc)
+                events.clear()
                 nn = fusion._resolve_group_nnodes(2, attn_pg)
             expected_events = ["create"] if rank == 0 else ["open", "create_fail"]
             assert nn == 2 and events == expected_events, (rank, nn, events)

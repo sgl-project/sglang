@@ -14,7 +14,10 @@ from torch.distributed import ProcessGroup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
     is_one_nvlink_clique,
 )
-from sglang.srt.distributed.parallel_state import in_the_same_node_as
+from sglang.srt.distributed.parallel_state import (
+    SameNodeProbeError,
+    in_the_same_node_as,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -786,7 +789,18 @@ class FlashInferWorkspaceManager:
         gpus_per_node = None
         node_pg = cpu_group if cpu_group is not None else group
         if node_pg is not None:
-            gpus_per_node = sum(in_the_same_node_as(node_pg, source_rank=0))
+            try:
+                gpus_per_node = sum(in_the_same_node_as(node_pg, source_rank=0))
+            except SameNodeProbeError as e:
+                _flashinfer_allreduce_unavailable = True
+                logger.warning(
+                    "FlashInfer AllReduce fusion disabled: node topology probe "
+                    "failed (%s).",
+                    e,
+                )
+                self.workspace = None
+                self.initialized = False
+                return
 
         is_multi_node = gpus_per_node is not None and gpus_per_node < world_size
         backend = _normalize_fusion_backend(backend, is_multi_node=is_multi_node)
@@ -1176,7 +1190,7 @@ def _resolve_group_nnodes(
             unassigned -= members
             nnodes += 1
         return max(1, nnodes)
-    except Exception as e:
+    except SameNodeProbeError as e:
         logger.debug(
             "Failed to probe per-group node count (%s); "
             "falling back to parallel.nnodes=%d",
