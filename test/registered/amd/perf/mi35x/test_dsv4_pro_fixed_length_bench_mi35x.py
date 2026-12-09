@@ -3,13 +3,13 @@
 The server layout depends on the workload and the concurrency. The model runs
 as two jobs, so that each fits the harness's time budget:
 
-* ``dsv4-pro``, 1K/1K and 8K/1K: conc 64-128 on TP4 with DP4 attention
+* ``dsv4-pro-1k1k-8k1k``, 1K/1K and 8K/1K: conc 64-128 on TP4 with DP4 attention
   (``1k1k-tp4-dp4``), 256-1024 on TP8 with DP8 attention (``1k1k-tp8-dp8``);
   ``8k1k-*`` likewise. --max-running-requests is the cell's highest
   concurrency. Conc 2-32 on TP4 without DP attention (``1k1k-tp4``,
   ``8k1k-tp4``) and conc 128 of ``8k1k-tp4-dp4`` are left out until they pass
   (see ``SHORT_CONTEXT_CELLS``).
-* ``dsv4-pro-70k``, 70K/300: conc 2-4 on TP8 (``70k300-tp8``), 8-32 on TP8
+* ``dsv4-pro-70k300``, 70K/300: conc 2-4 on TP8 (``70k300-tp8``), 8-32 on TP8
   with DP8 attention (``70k300-tp8-dp8``); both with --max-running-requests
   64.
 
@@ -40,8 +40,8 @@ register_amd_ci(
     nightly=True,
 )
 
-NAME = "dsv4-pro"
-NAME_70K = "dsv4-pro-70k"
+NAME = "dsv4-pro-1k1k-8k1k"
+NAME_70K = "dsv4-pro-70k300"
 MODEL = "deepseek-ai/DeepSeek-V4-Pro"
 COMMON_ARGS = [
     "--trust-remote-code",
