@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.prefill import _transfer_start_layer
@@ -56,6 +57,124 @@ class TestTransferStartLayer(CustomTestCase):
             ),
             7,
         )
+
+    def test_only_a_split_list_moves_the_start(self):
+        full = _full_attention_ids(num_layers=60, interval=4)
+        for pool, split_layer_ids, expected in (
+            # A plain pool lists every layer: the global start layer.
+            (_plain_pool(layer_num=6), None, 30),
+            (_plain_pool(layer_num=6), full, 7),
+            # A pool wrapping one view keeps its own full-attention list.
+            (_hybrid_pool(start_layer=30), None, 7),
+            (_hybrid_pool(start_layer=30), list(range(60)), 7),
+        ):
+            pool.start_layer = 30
+            with self.subTest(pool=type(pool).__name__, split=split_layer_ids):
+                self.assertEqual(
+                    _transfer_start_layer(
+                        pool=pool,
+                        hf_text_config=SimpleNamespace(full_attention_layer_ids=full),
+                        split_layer_ids=split_layer_ids,
+                    ),
+                    expected,
+                )
+
+
+class TestSwaHybridStageOffsets(CustomTestCase):
+    """Bug regression: gpt-oss-20b (24 layers, sliding-window and full attention
+    alternating) keeps the two kinds in two lists on both PD peers. Prefill
+    pp_size=4 sliced the decode's lists by each stage's global start layer:
+    stage 1 wrote its layers 3-5 onto 6-8 of either list, and stages 2 and 3 ran
+    past the V block (IndexError in the transfer thread on the first request).
+    A stage starts at the count of its own kind of layer before it."""
+
+    # (model layers, one full-attention layer per this many, layers per stage,
+    #  each stage's start in the full-attention list, in the sliding-window list)
+    LAYOUTS = (
+        (24, 2, (12, 12), (0, 6), (0, 6)),
+        (24, 2, (8, 8, 8), (0, 4, 8), (0, 4, 8)),
+        (24, 2, (6, 6, 6, 6), (0, 3, 6, 9), (0, 3, 6, 9)),
+        # Stages that end on a sliding-window layer, and a model with three
+        # sliding-window layers per full one: the two lists start apart.
+        (24, 2, (5, 6, 6, 7), (0, 2, 5, 8), (0, 3, 6, 9)),
+        (24, 2, (5, 7, 12), (0, 2, 6), (0, 3, 6)),
+        (48, 4, (12, 12, 12, 12), (0, 3, 6, 9), (0, 9, 18, 27)),
+    )
+
+    def _stages(self):
+        for num_layers, interval, stages, full_starts, swa_starts in self.LAYOUTS:
+            full = _full_attention_ids(num_layers=num_layers, interval=interval)
+            swa = [i for i in range(num_layers) if i not in full]
+            start = 0
+            for rank, stage_layers in enumerate(stages):
+                owned = range(start, start + stage_layers)
+                yield SimpleNamespace(
+                    label=f"{num_layers}/{interval} {stages} stage {rank}",
+                    num_layers=num_layers,
+                    pp_size=len(stages),
+                    start_layer=start,
+                    full=full,
+                    swa=swa,
+                    full_start=full_starts[rank],
+                    swa_start=swa_starts[rank],
+                    owned=owned,
+                )
+                start += stage_layers
+
+    def test_each_list_counts_its_own_layers(self):
+        for stage in self._stages():
+            pool = _plain_pool(layer_num=len(stage.owned))
+            pool.start_layer = stage.start_layer
+            for ids, expected in (
+                (stage.full, stage.full_start),
+                (stage.swa, stage.swa_start),
+            ):
+                with self.subTest(stage=stage.label, expected=expected):
+                    self.assertEqual(
+                        _transfer_start_layer(
+                            pool=pool, hf_text_config=None, split_layer_ids=ids
+                        ),
+                        expected,
+                    )
+
+    def test_stage_entries_land_on_their_own_layers(self):
+        for stage in self._stages():
+            for state_type, ids in (
+                (None, stage.full),
+                (StateType.BLOCK_SCALE, stage.full),
+                (StateType.SWA, stage.swa),
+                (StateType.BLOCK_SCALE_SWA, stage.swa),
+            ):
+                local = [lid for lid in ids if lid in stage.owned]
+                # Both peers list a kind's K entries, then its V entries.
+                src = [("k", lid) for lid in local] + [("v", lid) for lid in local]
+                dst = [("k", lid) for lid in ids] + [("v", lid) for lid in ids]
+                manager = _RecordingKVManager(
+                    prefill_start_layer=stage.full_start, pp_size=stage.pp_size
+                )
+                manager.kv_args.prefill_swa_start_layer = stage.swa_start
+                manager.kv_args.hidden_kv_layers = stage.num_layers
+                with self.subTest(stage=stage.label, state_type=state_type):
+                    _, _, dst_k, dst_v, num_layers = manager.get_mha_kv_ptrs_with_pp(
+                        src, dst, state_type
+                    )
+                    self.assertEqual(num_layers, len(local))
+                    self.assertEqual(dst_k + dst_v, src)
+                    # Mooncake's generic send hands the helper the state type.
+                    pairs = manager._generic_entry_pairs(
+                        num_src_entries=len(src),
+                        num_dst_entries=len(dst),
+                        item_lens=[16] * len(src),
+                        dst_item_lens=None,
+                        state_type=state_type,
+                        force_flat=False,
+                        src_layer_ids=None,
+                        dst_layer_ids=None,
+                    )
+                    self.assertEqual(
+                        [(src[i], dst[j]) for i, j, _ in pairs],
+                        [(entry, entry) for entry in src],
+                    )
 
 
 class _RecordingKVManager:

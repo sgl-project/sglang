@@ -222,15 +222,17 @@ def _may_send_last_chunk_early(req: Req) -> bool:
     )
 
 
-def _transfer_start_layer(*, pool, hf_text_config) -> int:
+def _transfer_start_layer(*, pool, hf_text_config, split_layer_ids=None) -> int:
     # A pool wrapping one token KV view (its other layers hold state) counts all
     # layers in start_layer, but peer KV lists contain only full-attention
     # layers, so translate to a full-attention-relative offset.
-    if pool.layer_router.wrapped_view() is None:
+    if pool.layer_router.wrapped_view() is not None:
+        split_layer_ids = hf_text_config.full_attention_layer_ids
+    # An SWA hybrid lists its full-attention and its sliding-window layers apart:
+    # split_layer_ids is the model's list of the kind this offset is for.
+    if split_layer_ids is None:
         return pool.start_layer
-    return sum(
-        1 for lid in hf_text_config.full_attention_layer_ids if lid < pool.start_layer
-    )
+    return sum(1 for lid in split_layer_ids if lid < pool.start_layer)
 
 
 class _DeviceRows:
@@ -453,6 +455,7 @@ class PrefillBootstrapQueue:
             or not draft_shares_target_components
             or layer_shard_rank == layer_shard_size - 1
         )
+        model_config = self.scheduler.model_config
         kv_args.prefill_start_layer = (
             getattr(
                 self.token_to_kv_pool,
@@ -462,7 +465,17 @@ class PrefillBootstrapQueue:
             if layer_shard_enabled
             else _transfer_start_layer(
                 pool=self.token_to_kv_pool,
-                hf_text_config=self.scheduler.model_config.hf_text_config,
+                hf_text_config=model_config.hf_text_config,
+                split_layer_ids=model_config.full_attention_layer_ids,
+            )
+        )
+        kv_args.prefill_swa_start_layer = (
+            kv_args.prefill_start_layer
+            if layer_shard_enabled or model_config.swa_attention_layer_ids is None
+            else _transfer_start_layer(
+                pool=self.token_to_kv_pool,
+                hf_text_config=model_config.hf_text_config,
+                split_layer_ids=model_config.swa_attention_layer_ids,
             )
         )
         storage = kv_storage_of(

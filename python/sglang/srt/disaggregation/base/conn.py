@@ -133,6 +133,9 @@ class KVArgs:
     # for pp prefill
     pp_rank: int
     prefill_start_layer: int
+    # This stage's first entry in a peer's sliding-window state list, which an
+    # SWA hybrid keeps apart from its full-attention KV list.
+    prefill_swa_start_layer: int
     # Absolute end layer (exclusive) for this prefill PP stage. Needed to
     # reconstruct PP sub-ranges when kv_data_ptrs does not use a flat
     # layer-indexed layout (e.g. DeepSeek V4's buffer-type-organized flat

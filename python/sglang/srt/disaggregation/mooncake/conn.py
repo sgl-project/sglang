@@ -1450,7 +1450,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             ]
         src_k, src_v, dst_k, dst_v, layers_current_pp_stage = (
-            self.get_mha_kv_ptrs_with_pp(src_entries, dst_entries)
+            self.get_mha_kv_ptrs_with_pp(src_entries, dst_entries, state_type)
         )
         # item_lens stores all K layers followed by all V layers.
         if layers_current_pp_stage > len(dst_k):
