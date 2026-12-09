@@ -17,68 +17,23 @@ import time
 import uuid
 from array import array
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Optional
 
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
     OpenSessionReqInput,
     OpenSessionReqOutput,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req
-from sglang.srt.utils.common import log_info_on_rank0
+from sglang.srt.managers.req import Req
+from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 logger = logging.getLogger(__name__)
-
-
-class SessionReqNode:
-    def __init__(
-        self,
-        req: Req,
-        parent: Optional[SessionReqNode] = None,
-        children=None,
-    ):
-        self.req = req
-        self.parent = parent
-        if parent is not None:
-            parent.children.append(self)
-        self.children = [] if not children else children
-
-    def clear_children(self, req_dict):
-        for req_node in self.children:
-            req_node.clear(req_dict)
-        self.children = []
-
-    def clear(self, req_dict):
-        for req_node in self.children:
-            req_node.clear(req_dict)
-
-        if self.req.finished_reason is None:
-            self.req.request_finish(FINISH_ABORT())
-        del req_dict[self.req.rid]
-
-    def abort(self):
-        if self.req.finished_reason is None:
-            self.req.request_finish(FINISH_ABORT())
-
-    def __str__(self):
-        return self._str_helper(self.req.rid)
-
-    def _str_helper(self, prefix=""):
-        if len(self.children) == 0:
-            return prefix + "\n"
-        else:
-            origin_prefix = prefix
-            prefix += " -- " + self.children[0].req.rid
-            ret = self.children[0]._str_helper(prefix)
-            for child in self.children[1:]:
-                prefix = " " * len(origin_prefix) + " \\- " + child.req.rid
-                ret += child._str_helper(prefix)
-            return ret
 
 
 class Session:
@@ -88,13 +43,16 @@ class Session:
         session_id: Optional[str] = None,
         streaming: bool = False,
         timeout: Optional[float] = None,
+        share_history_supported: bool = False,
     ):
         self.session_id = session_id if session_id is not None else uuid.uuid4().hex
+        self.share_history_supported = share_history_supported
         self.capacity_of_str_len = capacity_of_str_len
         self.streaming = streaming
         self.timeout = timeout
         self.last_active_time: float = time.monotonic()
-        self.req_nodes: Dict[str, SessionReqNode] = {}
+        # rid -> that turn's request; a new turn may continue from any of them.
+        self.turns: Dict[str, Req] = {}
         self.close_on_finish: bool = False
         self._inflight: bool = False
         # Token-array lengths of last_req as of its finish_req. The share path
@@ -120,6 +78,16 @@ class Session:
             return
         req.input_ids = req.input_ids[1:]
         if req.mm_inputs:
+            padded = req.mm_inputs.padded_input_ids
+            if padded is not None:
+                # A pre-padded turn is another representation of the same tokens.
+                # Drop stale or inconsistent buffers and let the model pad locally.
+                req.mm_inputs.padded_input_ids = (
+                    padded[1:]
+                    if len(padded) == len(req.input_ids) + 1
+                    and padded[0] == tokenizer.bos_token_id
+                    else None
+                )
             for item in req.mm_inputs.mm_items:
                 if item.offsets:
                     if any(s == 0 for s, _ in item.offsets):
@@ -131,17 +99,25 @@ class Session:
                         (max(0, s - 1), max(0, e - 1)) for s, e in item.offsets
                     ]
 
+    @staticmethod
+    def _visible_output_ids(last_req: Req):
+        limit = last_req.sampling_params.max_new_tokens
+        finished_len = last_req.finished_len
+        if finished_len is not None:
+            limit = finished_len if limit is None else min(finished_len, limit)
+        return last_req.output_ids[:limit]
+
     def _share_token_arrays(self, last_req: Req, new_input_ids):
         """Plain streaming append: reuse last_req's token arrays in place.
 
         Trims each array back to its committed length first — an earlier turn
         may have appended its tokens and then aborted before finish_req, and
-        req_nodes still points at last_req, so anything beyond the committed
+        turns still points at last_req, so anything beyond the committed
         lengths is unconfirmed. Then extends with last turn's output and the
         new input. Returns (input_ids, input_ids_unpadded, carry_fill);
         carry_fill (== the new origin) spares the first fill_ids rebuild.
         """
-        out_tail = last_req.output_ids[: last_req.sampling_params.max_new_tokens]
+        out_tail = self._visible_output_ids(last_req)
 
         input_ids = last_req.origin_input_ids
         del input_ids[self.committed_origin_len :]
@@ -180,8 +156,8 @@ class Session:
     def _concat_token_arrays(
         last_req: Req, req: TokenizedGenerateReqInput, session_params
     ):
-        """Copy-based assembly for replace/offset/drop_previous_output turns."""
-        out_tail = last_req.output_ids[: last_req.sampling_params.max_new_tokens]
+        """Copy-based assembly for non-streaming turns."""
+        out_tail = Session._visible_output_ids(last_req)
 
         input_ids = last_req.origin_input_ids + out_tail
         if session_params.drop_previous_output:
@@ -210,22 +186,50 @@ class Session:
         eos_token_ids=None,
         disagg_mode: Optional[DisaggregationMode] = None,
         req_factory: Callable[..., Req] = Req,
+        dllm_config=None,
     ):
         assert req.session_params is not None
         session_params = req.session_params
 
-        last_req_node = None
         last_req = None
         abort = False
         abort_message = ""
-        if self.streaming:
+        if isinstance(req, TokenizedGenerateReqInput):
+            token_indices_to_pool = req.token_indices_to_pool
+            multi_item_delimiter_indices = req.multi_item_delimiter_indices
+        else:
+            token_indices_to_pool = None
+            multi_item_delimiter_indices = None
+        if session_params.replace:
+            abort = True
+            abort_message = (
+                "Session replace is not supported. To branch from a turn, append "
+                "with its rid; to stop a running turn first, abort it."
+            )
+        elif (
+            token_indices_to_pool is not None
+            or multi_item_delimiter_indices is not None
+        ):
+            abort = True
+            abort_message = (
+                "Prompt readouts (token_indices_to_pool, multi_item_delimiter_indices) "
+                "are not supported with sessions."
+            )
+        elif session_params.share_history and not self.streaming:
+            abort = True
+            abort_message = "Only a streaming session shares its history."
+        elif session_params.share_history and not self.share_history_supported:
+            abort = True
+            abort_message = (
+                "This model cannot share a streaming session's history "
+                "(SessionParams.share_history): its recurrent state cannot be saved "
+                "on the page boundaries a streaming turn crosses."
+            )
+        elif self.streaming:
             # Streaming sessions: only simple appends allowed; reject otherwise.
             if self._inflight:
                 abort = True
                 abort_message = "Streaming session already has an active request."
-            elif session_params.replace:
-                abort = True
-                abort_message = "Streaming sessions do not support replace."
             elif session_params.drop_previous_output:
                 abort = True
                 abort_message = (
@@ -234,33 +238,18 @@ class Session:
             elif session_params.offset and session_params.offset != 0:
                 abort = True
                 abort_message = "Streaming sessions do not support offset."
-            elif self.req_nodes:
-                assert len(self.req_nodes) == 1
-                # Peek (don't pop) the single req_node. req_nodes is updated
+            elif self.turns:
+                assert len(self.turns) == 1
+                # Peek (don't pop) the single turn. turns is updated
                 # only in finish_req after the request completes successfully.
-                [last_req_node] = self.req_nodes.values()
-                last_req = last_req_node.req
-        elif session_params.replace:
-            if session_params.rid is None:
-                for _, req_node in self.req_nodes.items():
-                    req_node.clear(self.req_nodes)
-            else:
-                if session_params.rid not in self.req_nodes:
-                    abort = True
-                    abort_message = "Invalid request session id"
-                else:
-                    last_req_node = self.req_nodes[session_params.rid]
-                    last_req_node.abort()
-                    last_req = last_req_node.req
-                    last_req_node.clear_children(self.req_nodes)
+                [last_req] = self.turns.values()
         else:
             if session_params.rid is not None:
-                if session_params.rid not in self.req_nodes:
+                if session_params.rid not in self.turns:
                     abort = True
                     abort_message = "Invalid request session id"
                 else:
-                    last_req_node = self.req_nodes[session_params.rid]
-                    last_req = last_req_node.req
+                    last_req = self.turns[session_params.rid]
                     if not last_req.finished():
                         abort = True
                         abort_message = "Session request is appending to a request that hasn't finished."
@@ -314,6 +303,7 @@ class Session:
             return_sampling_mask=req.return_sampling_mask,
             sampling_logprobs_mode=req.sampling_logprobs_mode,
             vocab_size=vocab_size,
+            dllm_config=dllm_config,
             eos_token_ids=eos_token_ids,
             require_reasoning=req.require_reasoning,
             return_hidden_states=req.return_hidden_states,
@@ -331,9 +321,34 @@ class Session:
             cache_salt=req.cache_salt,
             http_worker_ipc=req.http_worker_ipc,
             time_stats=req.time_stats,
+            filler_seed=req.filler_seed,
         )
+        if not abort and dllm_config is not None and not self.streaming:
+            if dllm_error := dllm_config.validate_request(new_req):
+                abort = True
+                abort_message = dllm_error
+
         if last_req is not None:
-            new_req.multimodal_inputs = last_req.multimodal_inputs
+            inherited = last_req.multimodal_inputs
+            if session_params.offset and inherited is not None:
+                kept = len(input_ids) - len(req.input_ids)
+                if kept == 0:
+                    inherited = None
+                elif not abort and (
+                    kept < (inherited.num_image_tokens or 0)
+                    or any(
+                        item.offsets
+                        and item.offsets[0][0] < kept <= item.offsets[-1][1]
+                        for item in inherited.mm_items
+                    )
+                ):
+                    abort = True
+                    abort_message = "A session branch cannot start inside media."
+                else:
+                    inherited = self._media_before(inherited, kept)
+            new_req.multimodal_inputs = inherited
+            new_req.media_prefix_enabled = last_req.media_prefix_enabled
+            new_req.bind_multimodal_cache_namespace()
             # An offset can truncate inherited media.
             if not abort and not session_params.offset:
                 new_req.inherit_mm_token_counts(last_req)
@@ -343,38 +358,63 @@ class Session:
 
         if abort:
             new_req.set_finish_with_abort(abort_message)
+            if self.streaming:
+                new_req.session = None
         elif self.streaming:
             self.last_active_time = time.monotonic()
-            # req_nodes is NOT updated here — finish_req() handles it.
+            # turns is NOT updated here; finish_req() handles it.
             self._inflight = True
+            new_req.shares_history = bool(session_params.share_history)
         else:
             self.last_active_time = time.monotonic()
-            new_req_node = SessionReqNode(new_req, last_req_node)
-            self.req_nodes[req.rid] = new_req_node
+            self.turns[req.rid] = new_req
 
         return new_req
 
+    @staticmethod
+    def _media_before(inputs, kept: int):
+        """The media before token ``kept``; the caller rejects a cut inside an item."""
+        items = [
+            item
+            for item in inputs.mm_items
+            if not item.offsets or item.offsets[0][0] < kept
+        ]
+        if len(items) == len(inputs.mm_items):
+            return inputs
+        if not items:
+            return None
+        branch = replace(inputs, mm_items=items)
+        if inputs.image_offsets:
+            # LLaVA keeps one slot per image; a kept item keeps all its slots.
+            count = sum(start < kept for start in inputs.image_offsets)
+            branch.image_offsets = inputs.image_offsets[:count]
+            branch.image_pad_len = inputs.image_pad_len[:count]
+        return branch
+
     def finish_req(self, req):
-        """Update req_nodes after a streaming request finishes successfully."""
+        """Update turns after a streaming request finishes successfully."""
         self._inflight = False
-        if self.req_nodes:
-            [prev_node] = self.req_nodes.values()
-            prev_node.req.session = None
-            self.req_nodes.clear()
-        self.req_nodes[req.rid] = SessionReqNode(req)
+        if self.turns:
+            [prev_req] = self.turns.values()
+            prev_req.session = None
+            self.turns.clear()
+        self.turns[req.rid] = req
         # Confirm this req's token arrays as the session's rollback point.
         self.committed_origin_len = len(req.origin_input_ids)
         self.committed_unpadded_len = len(req.origin_input_ids_unpadded)
         self.committed_fill_len = len(req.full_untruncated_fill_ids)
 
     def abort_req(self):
-        """Clear inflight flag on abort (req_nodes stays unchanged)."""
+        """Clear inflight flag on abort (turns stays unchanged)."""
         self._inflight = False
 
 
 class SessionController:
-    def __init__(self, tree_cache: BasePrefixCache):
+    def __init__(
+        self, tree_cache: BasePrefixCache, share_history_supported: bool = False
+    ):
         self.sessions: Dict[str, Session] = {}
+        self.share_history_supported = share_history_supported
         self._last_reap_time: float = 0.0
         self.tree_cache = tree_cache
 
@@ -398,6 +438,7 @@ class SessionController:
                 session_id,
                 streaming=bool(recv_req.streaming),
                 timeout=recv_req.timeout,
+                share_history_supported=self.share_history_supported,
             )
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"
@@ -413,45 +454,35 @@ class SessionController:
 
     def _close(self, session_id: str):
         session = self.sessions[session_id]
-        req = None
-        has_unfinished_request = False
-        if session.streaming and session._inflight:
-            has_unfinished_request = True
-        elif session.streaming and session.req_nodes:
-            assert len(session.req_nodes) == 1
-            [last_node] = session.req_nodes.values()
-            req = last_node.req
-            if not req.finished():
-                has_unfinished_request = True
-
-        if has_unfinished_request:
-            # An in-flight request is still decoding on this session's KV
-            # memory. Freeing now would corrupt the scheduler. Mark the
+        if self._has_live_readers(session):
+            # A request still reads what the close frees: a streaming turn
+            # decodes on the session's KV memory, or a turn that is unfinished
+            # or still carried by a step holds the session's media. Mark the
             # session for deferred cleanup: the request keeps its session
-            # reference so release_kv_cache takes the streaming path,
-            # and we schedule release_session for after it completes.
+            # reference so release_kv_cache takes the streaming path, and
+            # maybe_reap closes the session once no request reads it.
             session.close_on_finish = True
             logger.info(
-                "Deferring session close for %s (unfinished request)",
+                "Deferring session close for %s (a request still reads it)",
                 session_id,
             )
             return
 
-        # No owning request -- safe to release immediately.
-        if session.streaming and session.req_nodes:
-            req = next(iter(session.req_nodes.values())).req
+        # No reader left -- safe to release immediately.
+        if session.streaming and session.turns:
+            req = next(iter(session.turns.values()))
             req.session = None
 
         # Release multimodal features held by session requests.
         # Session reqs skip the normal mm cleanup path (scheduler and
         # output_processor) so features stay alive until the session closes.
         seen_mm = set()
-        for node in session.req_nodes.values():
-            mm = node.req.multimodal_inputs
+        for turn in session.turns.values():
+            mm = turn.multimodal_inputs
             if mm is not None and id(mm) not in seen_mm:
                 seen_mm.add(id(mm))
                 mm.release_features()
-            node.req.multimodal_inputs = None
+            turn.multimodal_inputs = None
 
         self.tree_cache.release_radix_session(session_id)
         self.tree_cache.release_session(session_id)
@@ -465,42 +496,54 @@ class SessionController:
         if now - self._last_reap_time > interval:
             self._last_reap_time = now
 
-            # Finish deferred closes for sessions whose requests completed.
+            # Finish deferred closes for sessions no request reads anymore.
             pending = [
                 sid
                 for sid, session in self.sessions.items()
-                if session.close_on_finish and self._all_requests_finished(session)
+                if session.close_on_finish and not self._has_live_readers(session)
             ]
             for sid in pending:
                 log_info_on_rank0(
                     logger, f"Deferred close ready for session {sid}, releasing."
                 )
-                # Reset close_on_finish so _close proceeds with the release.
-                self.sessions[sid].close_on_finish = False
                 self._close(sid)
 
+            # A deferred close is already pending; closing it again each
+            # second would only repeat its log lines.
             timed_out = [
-                sid for sid, session in self.sessions.items() if session.is_timed_out()
+                sid
+                for sid, session in self.sessions.items()
+                if session.is_timed_out() and not session.close_on_finish
             ]
             for sid in timed_out:
                 log_info_on_rank0(logger, f"Session {sid} timed out, closing.")
                 self._close(sid)
 
     @staticmethod
-    def _all_requests_finished(session: Session) -> bool:
-        if not session.req_nodes:
-            return True
-        return all(node.req.finished() for node in session.req_nodes.values())
+    def _has_live_readers(session: Session) -> bool:
+        """Whether a request still reads what closing `session` frees: the
+        streaming turn in flight, or a turn holding media that is unfinished or
+        still carried by a step in flight."""
+        return session._inflight or any(
+            (not turn.finished() or turn.inflight_steps > 0)
+            and turn.multimodal_inputs is not None
+            for turn in session.turns.values()
+        )
 
     @staticmethod
-    def adjust_mm_offsets(recv_req: TokenizedGenerateReqInput, req: Req, image_inputs):
-        # For session requests, adjust mm_inputs offsets by the prefix length.
-        # Session.create_req prepends previous context to origin_input_ids,
-        # so offsets from the new prompt need to be shifted.
-        if len(recv_req.input_ids) >= len(req.origin_input_ids):
-            return
-        prefix_len = len(req.origin_input_ids) - len(recv_req.input_ids)
+    def adjust_mm_offsets(prefix_len: int, image_inputs, padded_prompt: array):
+        # Padding runs in turn-local coordinates; shift to absolute positions after it.
+        if image_inputs.image_offsets:
+            image_inputs.image_offsets = [
+                x + prefix_len for x in image_inputs.image_offsets
+            ]
         for mm_item in image_inputs.mm_items:
+            if (
+                mm_item.is_video()
+                and "pre_chunked_input_ids" in mm_item.model_specific_data
+            ):
+                # EVS indexes this snapshot with the absolute frame offsets below.
+                mm_item.set("pre_chunked_input_ids", padded_prompt[:])
             if mm_item.offsets:
                 mm_item.offsets = [
                     (start + prefix_len, end + prefix_len)
