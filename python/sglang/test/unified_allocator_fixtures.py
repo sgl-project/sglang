@@ -1163,7 +1163,8 @@ def _bytes_fact(tensor: Optional[torch.Tensor], raw_base: int):
     if tensor is None:
         return None
     return (
-        tensor.data_ptr() - raw_base,
+        # A view with no elements addresses no byte, so it has no offset.
+        tensor.data_ptr() - raw_base if tensor.numel() else None,
         tuple(tensor.shape),
         tuple(tensor.stride()),
         str(tensor.dtype),
