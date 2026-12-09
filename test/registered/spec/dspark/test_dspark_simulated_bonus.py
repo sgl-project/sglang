@@ -122,6 +122,36 @@ class TestSimulatedBonus(unittest.TestCase):
         self.assertEqual(freq[4:].sum().item(), 0.0)
         self.assertLess((freq - want).abs().max().item(), 5e-3)
 
+    def test_invalid_row_raises_reused_or_rebuilt(self):
+        # A row the constraints emptied must fail the draw, never yield a token.
+        # On CPU: the CUDA check is a device-side assert that ends the process's context.
+        bs, rows, vocab = 2, 3, 16
+        correct_len = torch.tensor([1, 2], dtype=torch.int32)
+        info = types.SimpleNamespace(
+            temperatures=torch.ones(bs, 1),
+            min_ps=torch.full((bs,), 0.1),
+            facts=SamplingFacts(need_min_p=True),
+        )
+        for name, bad in (("nan", float("nan")), ("zero", 0.0)):
+            target_probs = torch.full((bs, rows, vocab), 1.0 / vocab)
+            target_probs[1, 2] = bad
+            logits = torch.zeros(bs * rows, vocab)
+            # No allowed token (all -inf) rebuilds to a NaN row.
+            logits[1 * rows + 2] = bad if name == "nan" else float("-inf")
+            for reused in (target_probs, None):
+                with self.subTest(row=name, reused=reused is not None):
+                    with self.assertRaisesRegex(RuntimeError, "multinomial|nan"):
+                        sample_simulated_bonus(
+                            target_logits=logits,
+                            correct_len=correct_len,
+                            greedy_bonus=torch.zeros(bs, dtype=torch.int64),
+                            sampling_info=info,
+                            bs=bs,
+                            verify_num_draft_tokens=rows,
+                            seed=0,
+                            target_probs=reused,
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

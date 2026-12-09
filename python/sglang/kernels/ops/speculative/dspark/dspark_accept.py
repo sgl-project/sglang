@@ -123,6 +123,7 @@ def _accept_sampling_core(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
     block_verification: bool,
+    return_target_probs: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]
 ]:
@@ -234,6 +235,9 @@ def _accept_sampling_core(
         )
     else:
         cap_trim_lens = torch.zeros_like(correct_len)
+    if not return_target_probs or _is_npu:
+        # Not asked for, or the external NPU sampler may not leave them intact.
+        target_probs = None
     return correct_len, cap_trim_lens, accept_index, predicts, target_probs
 
 
@@ -262,6 +266,7 @@ def accept_sampling(
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
         block_verification=block_verification,
+        return_target_probs=return_target_probs,
     )
     correct_len, cap_trim_lens, accept_index, predicts, target_probs = core
     row_ids = torch.arange(bs, dtype=torch.long, device=device)
@@ -334,6 +339,7 @@ def accept_sampling_triton(
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
         block_verification=block_verification,
+        return_target_probs=return_target_probs,
     )
     correct_len, cap_trim_lens, accept_index, predicts, target_probs = core
     bonus = gather_two_level_bonus_triton(

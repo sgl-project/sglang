@@ -201,12 +201,14 @@ class TargetVerifyExecutor:
         if folded_accept:
             return self.verify_epilogue.read_accept(bs)
 
-        # A simulated truncated bonus draws from the distribution the accept
-        # just built; keep it instead of rebuilding the simulated row's.
+        # A simulated top-k / top-p bonus draws from the distribution the accept
+        # just built; keep it instead of rebuilding the simulated row's. Not with
+        # min-p: its renorm sum rounds differently over the accept's rows.
         reuse_target_probs = (
             self._simulated_num_correct_drafts is not None
             and simulate_bonus_sampling_info is sampling_info
             and sampling_info.facts.truncates
+            and not sampling_info.facts.need_min_p
         )
         accepted = accept_draft_tokens(
             candidates=verify_ids_2d,
@@ -1172,7 +1174,7 @@ def build_block_accept(
     """``out``: static buffers (the in-graph accept's) to copy the results into;
     ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
     ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus;
-    ``simulated_bonus_target_probs`` is the accept's own truncated target
+    ``simulated_bonus_target_probs`` is the accept's own top-k / top-p target
     distribution, which the bonus then reuses."""
     bs = correct_len.shape[0]
     if simulated_num_correct_drafts is not None:
@@ -1255,19 +1257,13 @@ def sample_simulated_bonus(
 
     ``target_probs`` ([bs, verify_num_draft_tokens, vocab]) is that distribution as
     the accept built it; given, the bonus reads its simulated row instead of
-    rebuilding it (index_select, softmax, renorm) and sampling with multinomial."""
+    rebuilding it (index_select, softmax, renorm)."""
     if sampling_info.facts.truncates and target_probs is not None:
         rows = target_probs.view(bs, verify_num_draft_tokens, -1)[
             torch.arange(bs, device=target_probs.device), correct_len.view(-1).long()
         ]
-        # Exponential race: argmax p_i / E_i with E_i ~ Exp(1) picks i with
-        # probability p_i, without multinomial's input checks.
-        noise = (
-            torch.empty_like(rows)
-            .exponential_()
-            .clamp_min_(torch.finfo(rows.dtype).tiny)
-        )
-        bonus = (rows / noise).argmax(dim=-1)
+        # The rebuild's sampler: an invalid row raises the same way.
+        bonus = torch.multinomial(rows, num_samples=1)
     elif sampling_info.facts.truncates:
         probs = build_speculative_verify_target_probs(
             next_token_logits=target_logits.index_select(
@@ -1385,19 +1381,14 @@ def accept_draft_tokens(
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
     target_probs = None
-
-    def done(result):
-        return (*result, target_probs) if return_target_probs else result
-
     if sampling_info.facts.all_greedy:
-        return done(
-            AcceptGreedy.execute(
-                candidates=candidates,
-                target_logits=target_logits,
-                verify_num_draft_tokens=verify_num_draft_tokens,
-                cutoff_verify_lens=cutoff_verify_lens,
-            )
+        greedy = AcceptGreedy.execute(
+            candidates=candidates,
+            target_logits=target_logits,
+            verify_num_draft_tokens=verify_num_draft_tokens,
+            cutoff_verify_lens=cutoff_verify_lens,
         )
+        return (*greedy, None) if return_target_probs else greedy
     if _accepts_on_shards(draft_block, sampling_info.facts, block_verification):
         # Block-wise rejection scans the whole draft vocab. This kernel is the
         # same chain rule and reads the draft logits on the local shard.
@@ -1449,7 +1440,7 @@ def accept_draft_tokens(
         if return_target_probs:
             *sampled, target_probs = sampled
     if not sampling_info.facts.any_greedy:
-        return done(sampled)
+        return (*sampled, target_probs) if return_target_probs else sampled
     greedy_len, greedy_bonus, greedy_trim = AcceptGreedy.execute(
         candidates=candidates,
         target_logits=target_logits,
@@ -1466,4 +1457,11 @@ def accept_draft_tokens(
         sampling_bonus=sampling_bonus,
         sampling_trim=sampling_trim,
     )
-    return done((selected.correct_len, selected.bonus, selected.cap_trim_lens))
+    if return_target_probs:
+        return (
+            selected.correct_len,
+            selected.bonus,
+            selected.cap_trim_lens,
+            target_probs,
+        )
+    return selected.correct_len, selected.bonus, selected.cap_trim_lens
