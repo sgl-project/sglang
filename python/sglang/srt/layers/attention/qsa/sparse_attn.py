@@ -848,8 +848,7 @@ def qwen_sparse_fa3_page_table_triton(
     ``page_table`` (int32 ``[rows, width >= topk]``) receives the pool slots
     ``req_to_token[req_indices[r], p]`` of its valid entries, compacted in order,
     then zeros up to ``width``; ``cache_seqlens[r]`` (int32) receives the count.
-    Unlike the packed path, valid entries need not be contiguous: MTP draft
-    decode rows hold a ``-1``-padded selection followed by drafted positions.
+    Unlike the packed path, valid entries need not be contiguous.
     """
     rows, topk = indices.shape
     width = page_table.shape[1]

@@ -1966,7 +1966,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return
         attn_chunk = self.model_config.attention_chunk_size
         sliding_window = self.model_config.sliding_window_size
-        budget_ratio = get_schedule().shortest_prefill_budget_min_ratio
         if (
             attention_backends()[0] != "triton"
             or get_schedule().page_size != 1
@@ -1981,19 +1980,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             or get_exec().deterministic.enable_deterministic_inference
             or get_parallel().attn_dcp_size > 1
             or get_exec().overlap.enable_two_batch_overlap
-            or (
-                get_schedule().shortest_prefill_boundary_halving_chunks
-                and (budget_ratio is None or 0 < budget_ratio < 1)
-            )
         ):
             raise ValueError(
                 "bidir_prefix_len requires --attention-backend triton with "
                 "--page-size 1 and no sliding-window or "
                 "chunked local attention, without "
-                "--enable-deterministic-inference, DCP, "
-                "--enable-two-batch-overlap, or a "
-                "--shortest-prefill-boundary-halving-chunks prefill token "
-                "budget."
+                "--enable-deterministic-inference, DCP, or "
+                "--enable-two-batch-overlap."
             )
         memory = get_memory()
         if memory.enable_flexkv or memory.radix_cache_backend == "flexkv":
