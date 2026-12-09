@@ -98,10 +98,14 @@ def hot_reload_forward(
     path: str,
     sha256: str | None = None,
     *,
+    prefill_graphs: bool = False,
     eager_fallback: bool = False,
     build_timeout_s: float | None = None,
 ) -> dict:
-    """Activate a trusted candidate forward on an idle, eager-prefill engine.
+    """Activate a trusted candidate on an idle engine.
+
+    Experimental prefill_graphs=True requires make_layer_forward(original)
+    to update the nested body captured by FULL/BREAKABLE prefill backends.
 
     ``build_timeout_s`` bounds loading the module and calling ``make_forward``
     on each rank (default 60 s, or ``SGLANG_FORWARD_HOT_RELOAD_BUILD_TIMEOUT_S``).
@@ -120,6 +124,7 @@ def hot_reload_forward(
         "plugin_forward_hot_reload",
         path=path,
         sha256=sha256,
+        prefill_graphs=prefill_graphs,
         eager_fallback=eager_fallback,
         build_timeout_s=build_timeout_s,
     )
