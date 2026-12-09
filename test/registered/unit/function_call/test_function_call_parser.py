@@ -6091,6 +6091,32 @@ class TestGemma4Detector(CustomTestCase):
         params = json.loads(result.calls[0].parameters)
         self.assertEqual(params["location"], "Tokyo")
 
+    def test_tool_arguments_with_missing_opening_string_delimiter(self):
+        # Bare values with a closing delimiter remain strings, including "42".
+        for args, expected in (
+            ('location:Tokyo<|"|>', {"location": "Tokyo"}),
+            (
+                'location:42<|"|>,unit:<|"|>celsius<|"|>',
+                {"location": "42", "unit": "celsius"},
+            ),
+            (
+                'filters:[{location:Tokyo<|"|>}],unit:<|"|>celsius<|"|>',
+                {"filters": [{"location": "Tokyo"}], "unit": "celsius"},
+            ),
+        ):
+            with self.subTest(args=args):
+                self.detector = Gemma4Detector()
+                text = f"<|tool_call>call:get_weather{{{args}}}<tool_call|> after"
+                split = text.index('<|"|>') + 2
+                normal_text, calls = self._collect_streaming(
+                    [text[:split], text[split:]]
+                )
+                self.assertTrue(calls[0]["parameters"])
+                self.assertEqual(json.loads(calls[0]["parameters"]), expected)
+                self.assertEqual(normal_text, " after")
+                parsed = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(json.loads(parsed.calls[0].parameters), expected)
+
     def test_parse_streaming_increment(self):
         chunks = [
             "Some text ",

@@ -19,11 +19,25 @@ TOOL_CALL_END = "<tool_call|>"
 STRING_DELIM = '<|"|>'
 
 
+def _skip_delimited_string(text: str, pos: int) -> int:
+    """Skip a quoted string or a lone closing delimiter after a bare value."""
+    previous = pos - 1
+    while previous >= 0 and text[previous].isspace():
+        previous -= 1
+    start = pos + len(STRING_DELIM)
+    if previous >= 0 and text[previous] not in ":[,{":
+        return start
+    end = text.find(STRING_DELIM, start)
+    return len(text) if end == -1 else end + len(STRING_DELIM)
+
+
 def _parse_gemma4_value(value_str: str) -> object:
     """Parse a single Gemma4 value (after key:) into a Python object."""
     value_str = value_str.strip()
     if not value_str:
         return value_str
+    if value_str.endswith(STRING_DELIM):
+        return value_str.removesuffix(STRING_DELIM).rstrip()
 
     # Boolean
     if value_str == "true":
@@ -77,9 +91,7 @@ def _parse_gemma4_array(arr_str: str) -> list:
             i += 1
             while i < n and depth > 0:
                 if arr_str[i : i + len(STRING_DELIM)] == STRING_DELIM:
-                    i += len(STRING_DELIM)
-                    next_delim = arr_str.find(STRING_DELIM, i)
-                    i = next_delim + len(STRING_DELIM) if next_delim != -1 else n
+                    i = _skip_delimited_string(arr_str, i)
                     continue
                 if arr_str[i] == "{":
                     depth += 1
@@ -167,13 +179,7 @@ def _parse_gemma4_args(args_str: str) -> dict:
             i += 1
             while i < n and depth > 0:
                 if args_str[i : i + len(STRING_DELIM)] == STRING_DELIM:
-                    # Skip over string contents
-                    i += len(STRING_DELIM)
-                    next_delim = args_str.find(STRING_DELIM, i)
-                    if next_delim == -1:
-                        i = n
-                    else:
-                        i = next_delim + len(STRING_DELIM)
+                    i = _skip_delimited_string(args_str, i)
                     continue
                 if args_str[i] == "{":
                     depth += 1
@@ -189,12 +195,7 @@ def _parse_gemma4_args(args_str: str) -> dict:
             i += 1
             while i < n and depth > 0:
                 if args_str[i : i + len(STRING_DELIM)] == STRING_DELIM:
-                    i += len(STRING_DELIM)
-                    next_delim = args_str.find(STRING_DELIM, i)
-                    if next_delim == -1:
-                        i = n
-                    else:
-                        i = next_delim + len(STRING_DELIM)
+                    i = _skip_delimited_string(args_str, i)
                     continue
                 if args_str[i] == "[":
                     depth += 1
@@ -223,14 +224,9 @@ def _find_matching_brace(text: str) -> int:
     depth = 1
     i = 0
     n = len(text)
-    delim_len = len(STRING_DELIM)
     while i < n and depth > 0:
-        if text[i : i + delim_len] == STRING_DELIM:
-            i += delim_len
-            next_delim = text.find(STRING_DELIM, i)
-            if next_delim == -1:
-                return -1
-            i = next_delim + delim_len
+        if text.startswith(STRING_DELIM, i):
+            i = _skip_delimited_string(text, i)
             continue
         if text[i] == "{":
             depth += 1
