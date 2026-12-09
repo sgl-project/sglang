@@ -939,16 +939,22 @@ def apply_dflash_simulated_acceptance(
     generator: Optional[torch.Generator] = None,
     prefix_lens: Optional[torch.Tensor] = None,
     new_seq_lens: Optional[torch.Tensor] = None,
+    forced_num_accept_tokens: Optional[int] = None,
 ) -> Optional[torch.Tensor]:
     """Forces the DFlash acceptance length (SGLANG_SIMULATE_ACC_LEN benchmark knob).
     ``next_token_logits`` gives the target argmax when ``target_predict`` is None.
+    ``forced_num_accept_tokens``: a length the caller already drew, else one is drawn.
     Returns ``new_seq_lens`` if it was rewritten from the forced lengths, else None."""
     bs, block_size = candidates.shape
     real_draft_tokens = simulate_acc_token_mode == "real-draft-token"
 
     # sample_simulated_acc_len clamps to [1, block_size].
-    forced_commit_len = sample_simulated_acc_len(
-        simulate_acc_len, simulate_acc_method, block_size, generator=generator
+    forced_commit_len = (
+        forced_num_accept_tokens
+        if forced_num_accept_tokens is not None
+        else sample_simulated_acc_len(
+            simulate_acc_len, simulate_acc_method, block_size, generator=generator
+        )
     )
     forced_accept_len = forced_commit_len - 1
 

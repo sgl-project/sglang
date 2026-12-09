@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import (
     speculative_moe_a2a_backend_context,
     speculative_moe_backend_context,
@@ -203,6 +204,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
         mtp_model.draft_extend_hidden_only = True
         self._t1_state = None
         self._t1_proposer = None
+        self._post_verify_graphs = None
         if get_parallel().tp_rank == 0:
             logger.info(
                 "DMTP: native MTP proposes slot 1, the DFlash2 draft slots 2..%d.",
@@ -323,6 +325,41 @@ class DMTPWorkerV2(DFlashWorkerV2):
             hooks.append(self._t1_proposer.capture_hook)
         with get_spec().override(**self._mtp_spec):
             self._mtp.init_cuda_graphs()
+        if (
+            envs.SGLANG_OPT_DMTP_POST_VERIFY_GRAPH.get()
+            and self._mtp.cuda_graph_runner_for_draft_extend is not None
+        ):
+            from sglang.srt.speculative.dmtp_post_verify_graph import (
+                DMTPPostVerifyGraphs,
+            )
+
+            self._post_verify_graphs = DMTPPostVerifyGraphs(worker=self)
+            logger.info(
+                "DMTP: post-verify section replays as CUDA graph(s) (overlap=%d).",
+                self._post_verify_graphs.overlap_mode,
+            )
+
+    def _run_post_verify_graph(self, *, eligible, **kwargs):
+        if self._post_verify_graphs is None or not eligible:
+            return None
+        return self._post_verify_graphs.run(**kwargs)
+
+    def _join_post_verify(self) -> None:
+        if self._post_verify_graphs is not None:
+            self._post_verify_graphs.join_all()
+
+    def _join_post_verify_mtp(self) -> None:
+        if self._post_verify_graphs is not None:
+            self._post_verify_graphs.join_mtp()
+
+    def _join_post_verify_mamba(self) -> None:
+        if self._post_verify_graphs is not None:
+            self._post_verify_graphs.join_mamba()
+
+    def _post_verify_side_stream_done(self):
+        if self._post_verify_graphs is not None:
+            return self._post_verify_graphs.side_stream_done()
+        return None
 
     def _split_target_hidden(self, hidden):
         if hidden is None:
