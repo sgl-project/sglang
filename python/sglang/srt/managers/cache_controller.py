@@ -276,6 +276,11 @@ class StorageOperation:
         # Monotonic; read by the scheduler thread in _drain_backup to time the
         # enqueue-to-ack span of L2->L3 writes.
         self.enqueue_time = time.perf_counter()
+        # Issue order of an L3 lookup on this rank, the same on every rank;
+        # -1 for any other storage operation.
+        self.prefetch_seq = -1
+        # The query-ahead thread's (hash values, hit tokens) for the reduce.
+        self.query_ahead_result: Optional[tuple[list[str], int]] = None
 
         self.id = StorageOperation.counter
         StorageOperation.counter += 1
@@ -377,6 +382,20 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 class HiCacheController:
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
+    # --enable-hicache-l3-settle-miss-at-pp0; False for controllers built
+    # without __init__.
+    _settle_miss_flag = False
+    # Whether the flag engages, decided when the storage threads start: PP0
+    # then queries ahead of the cross-stage reduce on prefetch_query_thread.
+    settle_miss_at_pp0 = False
+    query_ahead = False
+    prefetch_query_thread: Optional[threading.Thread] = None
+    prefetch_reduce_queue: Optional[Queue] = None
+    # Issue order of the next L3 lookup, the same on every rank.
+    _next_prefetch_seq = 0
+    # Set by the cache while it relays PP0's kept own hits (and drops them).
+    keeps_local_hits = False
+    query_ahead_failures = 0
 
     def __init__(
         self,
@@ -400,6 +419,7 @@ class HiCacheController:
     ):
         self.tp_group = tp_group
         self.host_memory_mode = host_memory_mode
+        self._settle_miss_flag = get_memory().enable_hicache_l3_settle_miss_at_pp0
         # A unified pool's storage: copies are recorded on it, so a page move
         # waits for the copies that touch its pages.
         self.kv_storage = kv_storage
@@ -434,6 +454,10 @@ class HiCacheController:
 
         # Dedicated stop event for storage background threads (prefetch/backup).
         self.storage_stop_event = threading.Event()
+        # PP0's own hit tokens by lookup issue order (None when the query
+        # did not run), kept while the cache relays them.
+        self._local_hits_lock = threading.Lock()
+        self._local_hits: dict[int, Optional[int]] = {}
         # The storage workers this controller started: None until started and
         # again once stopped. A native controller starts none.
         self.prefetch_thread: Optional[threading.Thread] = None
@@ -564,9 +588,17 @@ class HiCacheController:
         self._start_storage_worker_threads()
 
     def _start_storage_worker_threads(self) -> None:
-        """Create and start the four storage workers; their queues must exist.
-        The IO worker starts before the sync thread, which reads its handle."""
+        """Create and start the storage workers (four, plus PP0's query-ahead
+        thread when it settles misses); their queues must exist. The IO worker
+        starts before the sync thread, which reads its handle."""
         self._storage_worker_failures = {}
+        self.settle_miss_at_pp0 = self._resolve_settle_miss_at_pp0()
+        self.query_ahead = self.settle_miss_at_pp0 and self.storage_config.pp_rank == 0
+        self.prefetch_reduce_queue = Queue() if self.query_ahead else None
+        if self.query_ahead:
+            self.prefetch_query_thread = self._start_storage_worker(
+                "hicache-prefetch-query", self.prefetch_query_ahead_func
+            )
         self.prefetch_thread = self._start_storage_worker(
             "hicache-prefetch", self.prefetch_thread_func
         )
@@ -578,6 +610,14 @@ class HiCacheController:
         )
         self.backup_thread = self._start_storage_worker(
             "hicache-backup", self.backup_thread_func
+        )
+
+    def _resolve_settle_miss_at_pp0(self) -> bool:
+        return (
+            self._settle_miss_flag
+            and self.host_memory_mode == "cache"
+            and self.pp_group is not None
+            and torch.distributed.get_world_size(group=self.pp_group) > 1
         )
 
     def _start_storage_worker(self, name: str, target: Callable[[], None]):
@@ -604,6 +644,7 @@ class HiCacheController:
         return [
             thread
             for thread in (
+                self.prefetch_query_thread,
                 self.prefetch_thread,
                 self.prefetch_io_aux_thread,
                 self.prefetch_sync_thread,
@@ -656,6 +697,8 @@ class HiCacheController:
                 self.prefetch_buffer.put_nowait(None)
             if hasattr(self, "prefetch_sync_queue"):
                 self.prefetch_sync_queue.put_nowait(None)
+            if self.prefetch_reduce_queue is not None:
+                self.prefetch_reduce_queue.put_nowait(None)
         except Exception:
             pass
 
@@ -682,6 +725,7 @@ class HiCacheController:
                 )
             )
         # Stopped workers leave the started set: liveness is over started threads.
+        self.prefetch_query_thread = None
         self.prefetch_thread = None
         self.prefetch_io_aux_thread = None
         self.prefetch_sync_thread = None
@@ -1156,6 +1200,10 @@ class HiCacheController:
             self.ack_backup_queue.queue.clear()
             self.host_mem_release_queue.queue.clear()
             self.prefetch_tokens_occupied = 0
+            self._next_prefetch_seq = 0
+            if self.keeps_local_hits:
+                with self._local_hits_lock:
+                    self._local_hits.clear()
 
         self.storage_stop_event.clear()
 
@@ -1395,8 +1443,73 @@ class HiCacheController:
         operation = PrefetchOperation(
             request_id, new_input_tokens, last_hash, prefix_keys
         )
+        operation.prefetch_seq = self.take_prefetch_seq()
         self.prefetch_queue.put(operation)
         return operation
+
+    def take_prefetch_seq(self) -> int:
+        seq = self._next_prefetch_seq
+        self._next_prefetch_seq += 1
+        return seq
+
+    def take_local_hits(self, *, base: int, width: int) -> tuple[list, bool]:
+        """This rank's own hit tokens of the lookups from issue order ``base``
+        on, as far as queried in order (at most ``width``), and whether more
+        were queried than fit."""
+        hits = []
+        with self._local_hits_lock:
+            for seq in range(base, base + width):
+                if seq not in self._local_hits:
+                    break
+                hits.append(self._local_hits[seq])
+            overflow = len(hits) == width and base + width in self._local_hits
+        return hits, overflow
+
+    def drop_local_hits_below(self, seq: int) -> None:
+        with self._local_hits_lock:
+            for done in [s for s in self._local_hits if s < seq]:
+                del self._local_hits[done]
+
+    def prefetch_query_ahead_func(self):
+        """PP0 under --enable-hicache-l3-settle-miss-at-pp0: run each
+        lookup's own hit query in issue order, keep the result, and hand the
+        operation to the prefetch thread for the cross-stage reduce."""
+        while (not self.storage_stop_event.is_set()) or not self.prefetch_queue.empty():
+            try:
+                operation = self.prefetch_queue.get(block=True, timeout=1)
+            except Empty:
+                continue
+            if operation is None:
+                continue
+            self._on_prefetch_dequeue(operation)
+            hash_value, hit = [], 0
+            own_hit: Optional[int] = None
+            try:
+                if not (operation.is_terminated() or self.storage_stop_event.is_set()):
+                    hash_value, hit = self._storage_hit_query(operation)
+                    own_hit = hit
+            except Exception:
+                # The reduce still gets a miss; no own result, so no settle.
+                logger.exception(
+                    "HiCache storage query-ahead failed for request %s",
+                    operation.request_id,
+                )
+                hash_value, hit, own_hit = [], 0, None
+                self.query_ahead_failures += 1
+            operation.query_ahead_result = (hash_value, hit)
+            if self.keeps_local_hits:
+                with self._local_hits_lock:
+                    self._local_hits[operation.prefetch_seq] = own_hit
+            self.prefetch_reduce_queue.put(operation)
+
+    def _prefetch_reduce_should_run(self) -> bool:
+        """Query-ahead reduce loop: until the stop event is set, the query
+        thread has exited and every operation it handed over is reduced."""
+        if not self.storage_stop_event.is_set():
+            return True
+        query_thread = self.prefetch_query_thread
+        query_alive = query_thread is not None and query_thread.is_alive()
+        return query_alive or not self.prefetch_reduce_queue.empty()
 
     def terminate_prefetch(self, operation):
         """
@@ -1707,6 +1820,9 @@ class HiCacheController:
         """
         Manage prefetching operations from storage backend to host memory.
         """
+        if self.query_ahead:
+            self._prefetch_reduce_loop()
+            return
         while (not self.storage_stop_event.is_set()) or not self.prefetch_queue.empty():
             try:
                 operation = self.prefetch_queue.get(block=True, timeout=1)
@@ -1732,15 +1848,31 @@ class HiCacheController:
                 )
                 hash_value, storage_hit_count = [], 0
 
-            storage_hit_count = self._sync_prefetch_hit_query(
-                operation, storage_hit_count
-            )
+            self._reduce_and_publish_hit_query(operation, hash_value, storage_hit_count)
 
-            # Record the TP-synced hit count; the scheduler thread decides
-            # at drain time whether to revoke (below threshold) or allocate.
-            operation.hash_value = hash_value[: (storage_hit_count // self.page_size)]
-            operation.storage_hit_count = storage_hit_count
-            self.prefetch_hit_queue.put(operation)
+    def _prefetch_reduce_loop(self) -> None:
+        """The prefetch thread behind the query-ahead thread: reduce each
+        operation's precomputed own result, in the same order."""
+        while self._prefetch_reduce_should_run():
+            try:
+                operation = self.prefetch_reduce_queue.get(block=True, timeout=1)
+            except Empty:
+                continue
+            if operation is None:
+                continue
+            hash_value, storage_hit_count = operation.query_ahead_result
+            self._reduce_and_publish_hit_query(operation, hash_value, storage_hit_count)
+
+    def _reduce_and_publish_hit_query(
+        self, operation, hash_value: List[str], storage_hit_count: int
+    ) -> None:
+        storage_hit_count = self._sync_prefetch_hit_query(operation, storage_hit_count)
+
+        # Record the TP-synced hit count; the scheduler thread decides
+        # at drain time whether to revoke (below threshold) or allocate.
+        operation.hash_value = hash_value[: (storage_hit_count // self.page_size)]
+        operation.storage_hit_count = storage_hit_count
+        self.prefetch_hit_queue.put(operation)
 
     def _sync_prefetch_hit_query(self, operation, storage_hit_count: int) -> int:
         """Rank-reduce a hit query (MIN) so every rank agrees on the usable

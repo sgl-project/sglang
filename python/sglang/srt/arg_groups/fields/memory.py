@@ -222,6 +222,47 @@ class Memory(msgspec.Struct):
             ),
         ),
     ] = 8
+    enable_hicache_write_back_device_anchor_lookup: A[
+        bool,
+        Arg(
+            help=(
+                "With --hicache-write-policy write_back and a storage backend "
+                "in --hicache-host-memory-mode cache, also issue the storage "
+                "lookup when the matched prefix ends on a node with no host "
+                "copy. write_back backs up only evicted nodes, so the rest of "
+                "the prompt can be in storage while its prefix is still on the "
+                "device; without this flag that part is recomputed."
+            ),
+        ),
+    ] = False
+    enable_hicache_exclusive_l3: A[
+        bool,
+        Arg(
+            help=(
+                "With --hicache-write-policy write_back and a storage backend "
+                "in --hicache-host-memory-mode cache, write a page to storage "
+                "when it is about to leave the host tier instead of when it "
+                "enters it, so storage holds what the host evicted and its "
+                "capacity adds to the host's. Pages the host evicts before "
+                "their write lands are dropped. Pair it with "
+                "--enable-hicache-write-back-device-anchor-lookup so a prefix "
+                "still on the device can reach its continuation in storage."
+            ),
+        ),
+    ] = False
+    enable_hicache_l3_settle_miss_at_pp0: A[
+        bool,
+        Arg(
+            help=(
+                "With a storage backend in --hicache-host-memory-mode cache and "
+                "pipeline parallelism, admit a request at the next scheduler "
+                "step as a storage miss once pipeline stage 0's own storage "
+                "query finds fewer hit tokens than the prefetch threshold, "
+                "instead of waiting for every stage's query. Stage 0 then runs "
+                "its storage queries on a separate thread."
+            ),
+        ),
+    ] = False
 
     hicache_storage_key_scheme: A[
         str,
