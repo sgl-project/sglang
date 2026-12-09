@@ -48,7 +48,6 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     is_cuda,
-    is_hip,
     is_npu,
     is_xpu,
     next_power_of_2,
@@ -58,7 +57,6 @@ from sglang.srt.utils.common import fast_topk
 from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
 _is_cuda = is_cuda()
-_is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 
@@ -1106,6 +1104,33 @@ def commit_mamba_states_after_verify(
         replay_state_indices = state_slots.working[:bs]
         if batch.mamba_track_indices is not None:
             replay_track_indices = state_slots.track[:bs]
+
+    if mamba_pool is not None and mamba_pool.replayssm_is_mamba2:
+        from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+            commit_mamba2_replayssm_after_verify,
+        )
+        from sglang.srt.layers.attention.mamba.mamba import mamba2_A_by_layer
+
+        assert src_indices_raw is None
+        commit_mamba2_replayssm_after_verify(
+            spec_state=mamba_pool.get_speculative_mamba2_params_all_layers(),
+            A_by_layer=mamba2_A_by_layer(
+                model_runner.model, mamba_pool.mamba_layer_ids
+            ),
+            state_batch_indices=replay_state_indices,
+            last_correct_step_indices=last_correct_step_indices,
+            mamba_track_indices=replay_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+        )
+        commit_ple_states_after_verify(
+            model_runner.token_to_kv_pool.layer_router,
+            replay_state_indices,
+            last_correct_step_indices,
+            replay_track_indices,
+            mamba_steps_to_track,
+            src_indices_raw,
+        )
+        return
 
     # Fold-every-commit: replay the accepted prefix from the ring into
     # `temporal`; the same fold stores the interval-crossing state to the
