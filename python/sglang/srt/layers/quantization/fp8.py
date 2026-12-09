@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
@@ -265,6 +266,14 @@ def cast_e2m1fn_to_e4m3fn(
     )
 
 
+# An ignored entry naming a MoE parent: "...mlp" / "...block_sparse_moe" and
+# everything under it (e.g. "model.layers.0.mlp.experts.3.gate_proj").
+_MOE_PARENT_PREFIX_RE = re.compile(r"^(.*?(?:^|\.)(?:mlp|block_sparse_moe))(?:\.|$)")
+# The layer id in an ignored entry, used to probe one layer that the entries do
+# not name so bare shared-expert exclusions cannot slip through.
+_LAYER_ID_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+
+
 class Fp8Config(QuantizationConfig):
     """Config class for FP8."""
 
@@ -328,6 +337,59 @@ class Fp8Config(QuantizationConfig):
 
     def get_name(self) -> str:
         return "mxfp8" if self.use_mxfp8 else "fp8"
+
+    def can_fuse_shared_expert(self) -> bool:
+        """Whether shared experts can fuse into the routed-expert FusedMoE.
+
+        Not when `ignored_layers` gives any projection of a layer's shared
+        expert a different precision from that layer's routed experts. Fusing
+        would load BF16 shared weights into the block-FP8 expert buffers.
+        """
+        if not self.ignored_layers:
+            return True
+
+        candidate_prefixes = set()
+        max_layer_id = -1
+        for raw_entry in self.ignored_layers:
+            entry = raw_entry.rstrip(".")
+            if entry.startswith("layers."):
+                entry = f"model.{entry}"
+            if m := _MOE_PARENT_PREFIX_RE.match(entry):
+                candidate_prefixes.add(m.group(1))
+            if lm := _LAYER_ID_RE.search(entry):
+                layer_id = int(lm.group(1))
+                max_layer_id = max(max_layer_id, layer_id)
+                base = entry[: lm.end()].rstrip(".")
+                candidate_prefixes.add(f"{base}.mlp")
+                candidate_prefixes.add(f"{base}.block_sparse_moe")
+
+        # Probe one layer that no entry names, so a bare shared-expert suffix is
+        # seen against routed experts that are not excluded themselves.
+        fresh = max_layer_id + 1
+        candidate_prefixes.add(f"model.layers.{fresh}.mlp")
+        candidate_prefixes.add(f"model.layers.{fresh}.block_sparse_moe")
+
+        for prefix in candidate_prefixes:
+            # Probe the FusedMoE's prefix, not an individual expert: expert
+            # entries name concrete experts and is_layer_skipped() resolves
+            # those against the routed-expert prefix.
+            routed_skipped = is_layer_skipped(
+                f"{prefix}.experts",
+                self.ignored_layers,
+                fused_mapping=self.packed_modules_mapping,
+            )
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                shared_skipped = any(
+                    is_layer_skipped(
+                        f"{prefix}.{name}.{proj}",
+                        self.ignored_layers,
+                        fused_mapping=self.packed_modules_mapping,
+                    )
+                    for name in ("shared_experts", "shared_expert")
+                )
+                if routed_skipped != shared_skipped:
+                    return False
+        return True
 
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:

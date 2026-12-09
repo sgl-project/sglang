@@ -9,6 +9,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -141,6 +143,157 @@ class TestDeepseekV2Gate(_FusionGateCase):
             get_name=lambda: "quark", can_fuse_shared_expert=lambda: True
         )
         self.assertIsNone(self._reason(DeepseekV2ForCausalLM, self._config(), matched))
+
+
+class TestFp8SharedExpertFusionGate(_FusionGateCase):
+    """FP8 must not fuse a BF16 shared expert into block-FP8 routed experts.
+
+    A checkpoint that puts ``shared_experts`` in ``ignored_layers`` (or
+    ``SGLANG_FP8_IGNORED_LAYERS``) keeps the shared expert unquantized. Fusing
+    it would load those BF16 weights into the FP8 expert buffers, so the FP8
+    config itself has to veto the fusion and every entry point must honor that.
+    """
+
+    @staticmethod
+    def _fp8(**kw):
+        base = dict(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=[128, 128],
+        )
+        base.update(kw)
+        return Fp8Config(**base)
+
+    @staticmethod
+    def _nex_fp8():
+        # Shape of nex-agi/Nex-N2.5-Max: the shared expert is listed in the
+        # checkpoint's ignored modules because it is not block-FP8 quantized.
+        return Fp8Config.from_config(
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [128, 128],
+                "ignored_layers": [
+                    "self_attn",
+                    "shared_experts",
+                    "lm_head",
+                    "mtp",
+                ],
+            }
+        )
+
+    def test_nex_config_vetoes_fusion_for_every_fp8_moe_entry(self):
+        """The real Nex ignore list lists the shared expert itself, so no FP8
+        MoE entry point may fuse it with its block-FP8 routed experts."""
+        from sglang.srt.models import qwen2_moe
+        from sglang.srt.models.deepseek_v2 import (
+            DeepseekV2ForCausalLM,
+            DeepseekV3ForCausalLM,
+        )
+        from sglang.srt.models.glm4_moe_lite import Glm4MoeLiteForCausalLM
+        from sglang.srt.models.minimax_m3 import MiniMaxM3SparseForCausalLM
+        from sglang.srt.models.qwen3_next import Qwen3NextForCausalLM
+
+        quant = self._nex_fp8()
+        # from_config normalizes both names so either prefix form matches.
+        self.assertIn("shared_experts", quant.ignored_layers)
+        self.assertIn("model.shared_experts", quant.ignored_layers)
+        self.assertFalse(quant.can_fuse_shared_expert())
+
+        self._seed()
+        deepseek_config = SimpleNamespace(
+            architectures=["DeepseekV3ForCausalLM"],
+            n_routed_experts=256,
+            n_shared_experts=1,
+        )
+        glm4_config = SimpleNamespace(
+            architectures=["Glm4MoeLiteForCausalLM"], n_shared_experts=1
+        )
+        minimax_config = SimpleNamespace(n_shared_experts=1)
+        qwen_config = SimpleNamespace(
+            shared_expert_intermediate_size=512, moe_intermediate_size=512
+        )
+
+        for model_class, hf_config in (
+            (DeepseekV2ForCausalLM, deepseek_config),
+            (DeepseekV3ForCausalLM, deepseek_config),
+            (Glm4MoeLiteForCausalLM, glm4_config),
+            (MiniMaxM3SparseForCausalLM, minimax_config),
+        ):
+            with self.subTest(model_class.__name__):
+                self.assertIn(
+                    "higher precision",
+                    self._reason(model_class, hf_config, quant),
+                )
+
+        # The Qwen gate must first consider itself fusion-capable on this
+        # platform, then reject the checkpoint because of the FP8 precision
+        # mismatch. On CPU, force the CUDA platform decision.
+        with unittest.mock.patch.object(qwen2_moe, "_is_cuda", True):
+            reason = self._reason(Qwen3NextForCausalLM, qwen_config, quant)
+        self.assertIsNotNone(reason)
+        self.assertIn("Qwen MoE", reason)
+        # Glm5Next's CUDA gate does not consult can_fuse_shared_expert(); its
+        # only FP8 shared-expert check is the Quark/HIP path, so it is not an
+        # FP8-routed CUDA fusion entry point and is intentionally absent here.
+
+    def test_mismatched_routed_and_shared_precision_disables_fusion(self):
+        mismatch_cases = (
+            # A bare projection name excludes it everywhere, i.e. from the
+            # routed experts too -- but is_layer_skipped() only treats the
+            # shared expert as excluded for that projection.
+            ["down_proj"],
+            # A concrete routed expert entry excludes only routed experts.
+            ["model.layers.3.mlp.experts.5.gate_proj"],
+            # A further-nested shared-expert entry under block_sparse_moe.
+            ["language_model.model.layers.3.block_sparse_moe.shared_experts"],
+            # A whole layer plus a bare shared-expert exclusion.
+            ["model.layers.0.", "shared_experts"],
+            # The model variant that omits "model." is normalized.
+            ["layers.2.mlp.shared_experts.down_proj"],
+            # The reverse direction: routed experts excluded, shared not.
+            ["model.layers.0.mlp.experts"],
+            # A bare "experts" excludes routed experts only; it must not be
+            # mistaken for shared_experts because of the substring.
+            ["experts"],
+        )
+        for ignored_layers in mismatch_cases:
+            with self.subTest(ignored_layers=ignored_layers):
+                quant = self._fp8(ignored_layers=list(ignored_layers))
+                self.assertFalse(quant.can_fuse_shared_expert())
+
+    def test_env_var_shared_expert_exclusion_disables_fusion(self):
+        with envs.SGLANG_FP8_IGNORED_LAYERS.override("shared_experts"):
+            quant = self._fp8()
+            self.assertIn("shared_experts", quant.ignored_layers)
+            self.assertFalse(quant.can_fuse_shared_expert())
+
+    def test_online_fp8_shared_expert_exclusion_disables_fusion(self):
+        quant = Fp8Config(
+            is_checkpoint_fp8_serialized=False,
+            ignored_layers=["shared_experts"],
+        )
+        self.assertFalse(quant.can_fuse_shared_expert())
+
+    def test_matched_precision_preserves_fusion(self):
+        safe_cases = (
+            [],
+            # Dense/attention-only exclusions miss both expert kinds.
+            ["self_attn", "lm_head", "mlp.gate"],
+            # The shared-expert gate is a separate dense projection.
+            ["mlp.shared_expert_gate"],
+            # A whole-layer dense exclusion keeps routed and shared the same.
+            ["model.layers.0."],
+            # Both expert kinds are excluded together in the same layer.
+            [
+                "model.layers.0.mlp.experts",
+                "model.layers.0.mlp.shared_experts",
+            ],
+        )
+        for ignored_layers in safe_cases:
+            with self.subTest(ignored_layers=ignored_layers):
+                quant = self._fp8(ignored_layers=list(ignored_layers))
+                self.assertTrue(quant.can_fuse_shared_expert())
 
 
 class TestGlmMoeLiteGate(_FusionGateCase):
