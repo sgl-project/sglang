@@ -1050,6 +1050,27 @@ class TestKVCRStorage(CustomTestCase):
         self.assertEqual(result.kv_hit_pages, 0)
         self.assertFalse(result.restorable_prefix_pages)
 
+    def test_fetch_hinted_trailing_trusts_the_hint(self):
+        """With fetch_hinted_trailing, a hinted trailing page is a resume boundary."""
+        self.backend._runner = None
+        self.backend.register_mem_host_pool_v2(_HostPool(sizes=(5,)), PoolName.MAMBA)
+        self.backend._namespace = storage_namespace(self.config, self.backend._layouts)
+        self.backend._fetch_hinted_trailing = True
+        self.backend._runner = SimpleNamespace(
+            query=lambda keys, request_id=None: (
+                [(_QueryStatus.FETCHABLE, None)] * len(keys)
+            )
+        )
+        mamba = PoolTransfer(
+            PoolName.MAMBA,
+            keys=self.keys[-1:],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        result = self.backend.batch_exists_v2(self.keys, [mamba])
+        self.assertEqual(result.extra_pool_hit_pages, {"kv": 4, "mamba": 4})
+        self.assertEqual(result.kv_hit_pages, 4)
+        self.assertEqual(result.restorable_prefix_pages, [1, 2, 3, 4])
+
     def test_sparse_checkpoints_intersect_prefix_sets(self):
         """KV max=4 and checkpoint max=3 do not imply that boundary 2 is valid."""
         state = _HostPool(sizes=(5,), page_size=1)
