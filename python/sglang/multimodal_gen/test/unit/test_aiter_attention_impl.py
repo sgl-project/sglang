@@ -176,8 +176,8 @@ def test_tail_geometry_with_non_power_of_two_head_dim_runs_one_launch():
     )
     from sglang.multimodal_gen.runtime.layers.attention.backends import aiter as backend
 
-    if not backend.USE_AITER_GFX95:
-        pytest.skip("the key split is gfx950-only")
+    if not (backend.USE_AITER_GFX942 or backend.USE_AITER_GFX95):
+        pytest.skip("the key split is gfx942 and gfx950 only")
     device = torch.device("cuda", torch.cuda.current_device())
     rows = 4 * backend._num_cus(device.index) // heads * 256 + 300
     assert backend._tail_split_rows(rows, heads, 128, device) is not None
