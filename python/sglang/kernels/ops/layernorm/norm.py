@@ -182,7 +182,7 @@ def precompile_rmsnorm(
     (e.g. inside a CUDA graph capture) never compiles."""
     decode, prefill, threshold = _schedule_rmsnorm(dim, dtype.itemsize, mode.fused_add)
     vectorwise_reduction = (
-        mode == RMSNormMode.FUSED_ADD
+        mode in (RMSNormMode.PLAIN, RMSNormMode.FUSED_ADD)
         and decode.threads_per_row != prefill.threads_per_row
     )
     modules = parallel_compile(

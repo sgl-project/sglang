@@ -172,6 +172,25 @@ def test_fused_add_rmsnorm_across_schedules() -> None:
     assert torch.equal(x, larger_x[:512])
 
 
+def test_plain_rmsnorm_across_schedules() -> None:
+    """Appending a row across the cutoff must preserve the existing rows."""
+    generator = torch.Generator(device=DEVICE).manual_seed(17)
+    x = torch.randn(
+        (512, 3072), device=DEVICE, dtype=torch.bfloat16, generator=generator
+    )
+    weight = 1 + 0.5 * torch.randn(
+        3072, device=DEVICE, dtype=x.dtype, generator=generator
+    )
+    larger_x = torch.cat((x, torch.zeros_like(x[:1])))
+    out = torch.empty_like(x)
+    larger_out = torch.empty_like(larger_x)
+
+    jit_norm.rmsnorm(x, weight, out, EPS)
+    jit_norm.rmsnorm(larger_x, weight, larger_out, EPS)
+
+    assert torch.equal(out, larger_out[: len(x)])
+
+
 @pytest.mark.parametrize("batch_size,hidden_size", CASES)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_rmsnorm_hf(batch_size: int, hidden_size: int, dtype: torch.dtype) -> None:
