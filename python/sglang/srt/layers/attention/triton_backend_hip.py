@@ -54,10 +54,11 @@ def init_m31_draft(backend, hf_config) -> None:
         functools.partial(verify_shared_kv_fwd, allow_sliding_window=m31_draft)
     )
     backend.is_gfx950_m31_draft = is_gfx95_supported() and m31_draft
-    # The M3.1 draft windows every layer and reads only window_kv_indices; its
-    # target-verify steps skip packing the full-context index stream.
+    # Any gfx950 draft that windows every layer (e.g. M3.1 DSpark, Muse Spark DFlash)
+    # reads only window_kv_indices; its target-verify steps skip packing the full-context
+    # index stream.
     backend.verify_reads_window_kv_only = (
-        backend.is_gfx950_m31_draft
+        is_gfx95_supported()
         and backend.sliding_window_size is not None
         and backend.sliding_window_size > 0
         and _windows_every_layer(hf_config)
