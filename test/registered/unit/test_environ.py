@@ -112,7 +112,7 @@ class TestEnvField(unittest.TestCase):
                 with envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(enabled):
                     for name in NV_MEGA_RUNTIME_CHILDREN:
                         with self.subTest(master=enabled, child=name):
-                            self.assertIs(getattr(envs, name).get(), enabled)
+                            self.assertIs(self.env_fields[name].get(), enabled)
 
     def test_implicit_bool_raises(self):
         message = re.escape(
@@ -180,7 +180,7 @@ class TestDeprecatedEnvRegistry(unittest.TestCase):
         for name in DSPARK_MOVED_ENVS:
             for value in ("0", "1"):
                 with self.subTest(name=name, value=value):
-                    self.assertFalse(hasattr(envs, name))
+                    self.assertNotIn(name, vars(type(envs)))
                     deprecation = _DEPRECATED_ENVS[name]
                     self.assertIsNone(deprecation.replacement)
                     with patch.dict(os.environ, {name: value}):
