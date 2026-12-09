@@ -543,6 +543,8 @@ class TestPPMambaPoolSizing(CustomTestCase):
                 hf_config=SimpleNamespace(), num_hidden_layers=cls.TOTAL_LAYERS
             ),
         )
+        for name in ("_replayssm_spec_model", "_mamba2_replayssm_spec"):
+            setattr(fake, name, MethodType(getattr(KVCacheConfigurator, name), fake))
         with rc.get_context().override_server_args(
             disable_radix_cache=False,
             max_mamba_cache_size=None,
@@ -619,6 +621,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                     replayssm_ring_bytes_per_req=lambda **kwargs: (
                         replay_ring_bytes_per_req or 0
                     ),
+                    is_mamba2_ssd=False,
                 )
             ),
             extra_mamba_cache_bytes_per_req=extra_bytes,
@@ -643,6 +646,8 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         for name in (
             "_mamba_running_request_capacity",
             "_mamba_verify_state_capacity",
+            "_replayssm_spec_model",
+            "_mamba2_replayssm_spec",
         ):
             # Also run on pre-fix source: it never calls these helpers.
             method = getattr(KVCacheConfigurator, name, None)
