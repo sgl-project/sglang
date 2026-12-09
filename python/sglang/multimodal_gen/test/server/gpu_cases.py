@@ -756,6 +756,7 @@ else:
             sampling_params=T2I_sampling_params,
             extras=[],
             env_vars=MODELOPT_NVFP4_B200_ENV_VARS,
+            run_consistency_check=True,
             run_perf_check=True,
         ),
         _make_modelopt_ci_case(

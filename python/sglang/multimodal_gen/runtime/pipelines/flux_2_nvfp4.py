@@ -5,6 +5,9 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, cast
 
+from sglang.multimodal_gen.configs.pipeline_configs.flux import (
+    FLUX2_NVFP4_BASE_MODELS,
+)
 from sglang.multimodal_gen.runtime.pipelines.flux_2 import Flux2Pipeline
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
@@ -23,27 +26,16 @@ class Flux2Nvfp4ModelResolution:
     transformer_weights_path: str
 
 
-# Lowercase NVFP4 repo name -> the repo that holds its config and
-# non-transformer components; BFL's NVFP4 repos ship transformer weights only.
-_FLUX2_NVFP4_BASE_MODELS = {
-    "flux.2-dev-nvfp4": "black-forest-labs/FLUX.2-dev",
-    "flux.2-klein-4b-nvfp4": "black-forest-labs/FLUX.2-klein-4B",
-    "flux.2-klein-9b-nvfp4": "black-forest-labs/FLUX.2-klein-9B",
-    "flux.2-klein-base-4b-nvfp4": "black-forest-labs/FLUX.2-klein-base-4B",
-    "flux.2-klein-base-9b-nvfp4": "black-forest-labs/FLUX.2-klein-base-9B",
-}
-
-
 def _resolve_flux2_base_model_name(model_path: str) -> str:
     # Substring match also covers HF cache snapshot paths, whose repo
     # directory is "models--<org>--<repo>".
     normalized_model_path = os.path.normpath(model_path).lower().replace("\\", "/")
-    for pattern in sorted(_FLUX2_NVFP4_BASE_MODELS, key=len, reverse=True):
+    for pattern in sorted(FLUX2_NVFP4_BASE_MODELS, key=len, reverse=True):
         if pattern in normalized_model_path:
-            return _FLUX2_NVFP4_BASE_MODELS[pattern]
+            return FLUX2_NVFP4_BASE_MODELS[pattern]
     raise ValueError(
         f"Cannot infer the FLUX.2 base model for NVFP4 model path '{model_path}'. "
-        f"Supported NVFP4 repos: {sorted(_FLUX2_NVFP4_BASE_MODELS)}. For other "
+        f"Supported NVFP4 repos: {sorted(FLUX2_NVFP4_BASE_MODELS)}. For other "
         "checkpoints, pass the base model as --model-path and the NVFP4 file as "
         "--transformer-weights-path."
     )
