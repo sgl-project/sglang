@@ -2,28 +2,40 @@
 
 The sweep in ``mamba2_precompile`` only removes live-traffic compiles
 (issue #51628) if its batch layouts reach every Triton specialization the
-prefill kernels can see. These tests check that coverage on the layouts
-alone. They also check which conv caches need their own causal conv1d
-compiles, and that Nano VL encoder-only workers skip the precompile hooks.
+prefill kernels can see.
+These tests check that coverage on the layouts alone.
+The GPU check that nothing compiles after the sweep lives in
+``test/registered/kernels/ops/mamba/test_mamba2_prefill_precompile.py``.
+It also checks which conv caches need their own causal conv1d compiles,
+which runners and models the shared Mamba2 precompile covers, and that
+Nano VL encoder-only workers skip the precompile hooks.
 """
 
 import itertools
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import patch
 
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
 import torch
+from torch import nn
 
+from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
 from sglang.srt.layers.attention.mamba.mamba2_precompile import (
+    _mamba2_mixer_layer_ids,
+    _mamba2_precompile_plan,
     _tracked_requests,
     conv_cache_needs_own_compile,
     prefill_layouts,
 )
+from sglang.srt.models.falcon_h1 import FalconH1ForCausalLM
+from sglang.srt.models.granitemoehybrid import GraniteMoeHybridForCausalLM
+from sglang.srt.models.mamba2 import Mamba2ForCausalLM
 from sglang.srt.models.nano_nemotron_vl import NemotronH_Nano_VL_V2
+from sglang.srt.models.nemotron_h import NemotronHForCausalLM
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -178,31 +190,91 @@ class TestConvCacheLayout(CustomTestCase):
         self.assertTrue(conv_cache_needs_own_compile(conv))
 
 
-class TestNanoVLPrecompileHook(CustomTestCase):
-    # Nano VL only forwards the hooks; an encoder-only worker has no
-    # language model to warm up, so it must not forward them.
-    def _model(self, encoder_only: bool) -> SimpleNamespace:
-        return SimpleNamespace(
-            config=SimpleNamespace(encoder_only=encoder_only),
-            language_model=Mock(),
-        )
+def _bare_mixer() -> MambaMixer2:
+    # A real MambaMixer2 instance without weights; only its type matters here.
+    mixer = MambaMixer2.__new__(MambaMixer2)
+    nn.Module.__init__(mixer)
+    return mixer
 
-    def test_encoder_only_worker_skips(self):
-        model = self._model(encoder_only=True)
-        NemotronH_Nano_VL_V2.precompile_kernels_after_loading(model)
-        NemotronH_Nano_VL_V2.prepare_before_cuda_graph_capture(model, Mock())
-        model.language_model.precompile_kernels_after_loading.assert_not_called()
-        model.language_model.prepare_before_cuda_graph_capture.assert_not_called()
 
-    def test_language_model_worker_precompiles(self):
-        model = self._model(encoder_only=False)
-        model_runner = Mock()
-        NemotronH_Nano_VL_V2.precompile_kernels_after_loading(model)
-        NemotronH_Nano_VL_V2.prepare_before_cuda_graph_capture(model, model_runner)
-        model.language_model.precompile_kernels_after_loading.assert_called_once_with()
-        model.language_model.prepare_before_cuda_graph_capture.assert_called_once_with(
-            model_runner
+class _Layer(nn.Module):
+    def __init__(self, mixer_name: str, **layer_id):
+        super().__init__()
+        for name, value in layer_id.items():
+            setattr(self, name, value)
+        setattr(self, mixer_name, _bare_mixer())
+
+
+class TestMixerLayerIds(CustomTestCase):
+    # Decoder layers name their id layer_id or layer_idx and their mixer mixer or mamba.
+    def test_pair_each_mixer_with_its_layer_id(self):
+        model = nn.ModuleList(
+            [
+                _Layer("mixer", layer_id=0),
+                _Layer("mamba", layer_idx=3),
+                nn.Linear(2, 2),
+            ]
         )
+        pairs = list(_mamba2_mixer_layer_ids(model))
+        self.assertEqual([layer_id for _, layer_id in pairs], [0, 3])
+        self.assertIs(pairs[0][0], model[0].mixer)
+        self.assertIs(pairs[1][0], model[1].mamba)
+
+
+class TestPrecompilePlan(CustomTestCase):
+    # The shared precompile runs for every Mamba2 model that states its prefill conv.
+    def _plan(self, model, *, disagg_mode="null", max_tokens=8192, is_mamba2=True):
+        model_runner = SimpleNamespace(device="cuda", model_config=None, model=model)
+        with (
+            patch(
+                "sglang.srt.configs.hybrid_arch.mamba2_config",
+                return_value=object() if is_mamba2 else None,
+            ),
+            patch(
+                "sglang.srt.runtime_context.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode=disagg_mode),
+            ),
+            patch(
+                "sglang.srt.runtime_context.max_prefill_buffer_tokens",
+                return_value=max_tokens,
+            ),
+        ):
+            return _mamba2_precompile_plan(model_runner)
+
+    def test_models_state_their_prefill_conv(self):
+        self.assertTrue(NemotronHForCausalLM.mamba2_prefill_triton_conv)
+        self.assertTrue(GraniteMoeHybridForCausalLM.mamba2_prefill_triton_conv)
+        self.assertTrue(Mamba2ForCausalLM.mamba2_prefill_triton_conv)
+        self.assertFalse(FalconH1ForCausalLM.mamba2_prefill_triton_conv)
+
+    def test_falcon_h1_sweeps_the_cuda_conv(self):
+        model = SimpleNamespace(mamba2_prefill_triton_conv=False)
+        self.assertEqual(self._plan(model), (False, 8192))
+
+    def test_no_prefill_limit(self):
+        model = SimpleNamespace(mamba2_prefill_triton_conv=True)
+        self.assertEqual(self._plan(model, max_tokens=0), (True, None))
+
+    def test_pd_decode_worker_skips(self):
+        model = SimpleNamespace(mamba2_prefill_triton_conv=True)
+        self.assertIsNone(self._plan(model, disagg_mode="decode"))
+
+    def test_model_without_a_declaration_skips(self):
+        self.assertIsNone(self._plan(SimpleNamespace()))
+
+    def test_non_mamba2_model_skips(self):
+        model = SimpleNamespace(mamba2_prefill_triton_conv=True)
+        self.assertIsNone(self._plan(model, is_mamba2=False))
+
+    def test_nano_vl_encoder_only_worker_skips(self):
+        language_model = SimpleNamespace(mamba2_prefill_triton_conv=True)
+        model = NemotronH_Nano_VL_V2.__new__(NemotronH_Nano_VL_V2)
+        model.__dict__.update(
+            config=SimpleNamespace(encoder_only=True), language_model=language_model
+        )
+        self.assertIsNone(self._plan(model))
+        model.config.encoder_only = False
+        self.assertEqual(self._plan(model), (True, 8192))
 
 
 if __name__ == "__main__":

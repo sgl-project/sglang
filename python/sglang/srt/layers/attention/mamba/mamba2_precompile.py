@@ -26,6 +26,8 @@ caches.
 
 from __future__ import annotations
 
+import logging
+import time
 from typing import Iterable, Optional
 
 import msgspec
@@ -35,6 +37,8 @@ from torch import nn
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.layers.attention.mamba import mamba as mamba_layer
 from sglang.srt.layers.attention.mamba.mamba2_metadata import Mamba2Metadata
+
+logger = logging.getLogger(__name__)
 
 
 class Mamba2PrefillDims(msgspec.Struct, frozen=True, kw_only=True):
@@ -150,6 +154,137 @@ def precompile_mamba2_prefill_conv_for_cache(
             dims=dims, params=params, conv_states=conv_states, max_tokens=max_tokens
         )
     return cases
+
+
+def mamba2_chunk_size(model_config) -> int:
+    """The SSD chunk size the Mamba2 backend serves with."""
+    return getattr(model_config.hf_text_config, "mamba_chunk_size", 64)
+
+
+def _mamba2_precompile_plan(model_runner):
+    """The model's Mamba2 prefill conv choice and the sweep's token limit, or None
+    when this runner serves no Mamba2 prefill to precompile for."""
+    from sglang.srt.configs.hybrid_arch import mamba2_config
+    from sglang.srt.runtime_context import get_disagg, max_prefill_buffer_tokens
+
+    if (
+        model_runner.device != "cuda"
+        or mamba2_config(model_runner.model_config) is None
+    ):
+        return None
+    # PD decode workers never run a prefill.
+    if get_disagg().disaggregation_mode == "decode":
+        return None
+    # Models opt in by stating which causal conv their prefill runs.
+    use_triton_causal_conv = getattr(
+        model_runner.model, "mamba2_prefill_triton_conv", None
+    )
+    if use_triton_causal_conv is None:
+        return None
+    return use_triton_causal_conv, max_prefill_buffer_tokens() or None
+
+
+def precompile_mamba2_after_loading(model_runner) -> int:
+    """Sweep the prefill kernels of every Mamba2 model once its weights load.
+
+    Returns the number of prefill runs.
+    """
+    from sglang.srt.runtime_context import get_memory
+
+    plan = _mamba2_precompile_plan(model_runner)
+    if plan is None:
+        return 0
+    use_triton_causal_conv, max_tokens = plan
+    logger.info("Precompiling Mamba2 prefill kernels before serving")
+    start = time.perf_counter()
+    cases = precompile_mamba2_prefill_kernels(
+        model_runner.model,
+        chunk_size=mamba2_chunk_size(model_runner.model_config),
+        cache_params=_mamba2_cache_params(model_runner),
+        # The backend forces the Triton conv for the page-major layout.
+        use_triton_causal_conv=use_triton_causal_conv
+        or get_memory().enable_page_major_kv_layout,
+        max_tokens=max_tokens,
+    )
+    if cases:
+        # Release the dummy batches before the pools are sized from free memory.
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        logger.info(
+            "Precompiled Mamba2 prefill kernels (%d cases) in %.1f s",
+            cases,
+            time.perf_counter() - start,
+        )
+    return cases
+
+
+def precompile_mamba2_for_serving_pool(model_runner) -> int:
+    """Sweep the causal conv1d on the state pool's conv caches, once the pool exists.
+
+    Returns the number of conv runs.
+    """
+    plan = _mamba2_precompile_plan(model_runner)
+    if plan is None:
+        return 0
+    _, max_tokens = plan
+    logger.info("Precompiling Mamba2 causal conv1d for the state pool's conv cache")
+    start = time.perf_counter()
+    cases = precompile_mamba2_prefill_conv_for_cache(
+        _mamba2_serving_conv_caches(model_runner),
+        chunk_size=mamba2_chunk_size(model_runner.model_config),
+        cache_params=_mamba2_cache_params(model_runner),
+        max_tokens=max_tokens,
+    )
+    if cases:
+        logger.info(
+            "Precompiled Mamba2 causal conv1d for the state pool's conv cache "
+            "(%d cases) in %.1f s",
+            cases,
+            time.perf_counter() - start,
+        )
+    return cases
+
+
+def _mamba2_cache_params(model_runner) -> Mamba2CacheParams:
+    from sglang.srt.configs.hybrid_arch import mamba2_config
+
+    return mamba2_config(model_runner.model_config).mamba2_cache_params
+
+
+def _mamba2_serving_conv_caches(model_runner):
+    """Each Mamba2 mixer with the conv cache its layer reads while serving."""
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+        Mamba2AttnBackend,
+    )
+    from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+
+    attn_backend = model_runner.attn_backend
+    if isinstance(attn_backend, TboAttnBackend):
+        attn_backend = attn_backend.primary
+    # Hybrid models wrap the Mamba2 backend; pure SSM models serve from it directly.
+    mamba_backend = (
+        attn_backend.linear_attn_backend
+        if isinstance(attn_backend, HybridLinearAttnBackend)
+        else attn_backend
+    )
+    if not isinstance(mamba_backend, Mamba2AttnBackend):
+        return []
+    return [
+        (mixer, mamba_backend.state_layer_cache(layer_id).conv[0])
+        for mixer, layer_id in _mamba2_mixer_layer_ids(model_runner.model)
+    ]
+
+
+def _mamba2_mixer_layer_ids(model: nn.Module):
+    """Each Mamba2 mixer with the layer id its decoder layer passes to the backend."""
+    for layer in model.modules():
+        layer_id = getattr(layer, "layer_id", getattr(layer, "layer_idx", None))
+        if layer_id is None:
+            continue
+        for child in layer.children():
+            if isinstance(child, mamba_layer.MambaMixer2):
+                yield child, layer_id
 
 
 def conv_cache_specialization(conv_states: torch.Tensor) -> tuple:

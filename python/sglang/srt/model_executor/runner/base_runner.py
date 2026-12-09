@@ -25,7 +25,7 @@ import torch
 
 from sglang.srt.batch_overlap.two_batch_overlap import TboCudaGraphRunnerPlugin
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
-from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+from sglang.srt.configs.hybrid_arch import hybrid_gdn_config, mamba2_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import prepare_megakernel
 from sglang.srt.layers import deep_gemm_wrapper
@@ -282,6 +282,12 @@ class BaseRunner(ABC):
         )
         if prepare_model_resources is not None:
             prepare_model_resources(mr)
+        if mamba2_config(mr.model_config) is not None:
+            from sglang.srt.layers.attention.mamba.mamba2_precompile import (
+                precompile_mamba2_for_serving_pool,
+            )
+
+            precompile_mamba2_for_serving_pool(mr)
         prepare_megakernel(mr)
         self._finalize_symm_workspaces()
 
