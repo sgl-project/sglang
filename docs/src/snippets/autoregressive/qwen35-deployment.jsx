@@ -695,7 +695,9 @@ ${mambaCacheFlag}    --cuda-graph-bs-decode ${graphBatchSizes} \
     } else if (hardware === 'arc_b') {
       cmd += ` \\\n  --device xpu`;
       cmd += ` \\\n  --attention-backend intel_xpu`;
-      cmd += ` \\\n  --linear-attn-backend intel_xpu`;
+      // Per-phase GDN backends keep the extra_buffer Mamba radix cache (the umbrella flag resolves to no_buffer).
+      cmd += ` \\\n  --linear-attn-decode-backend intel_xpu`;
+      cmd += ` \\\n  --linear-attn-prefill-backend intel_xpu`;
     }
     if (tpValue > 1) {
       cmd += ` \\\n  --tp ${tpValue}`;

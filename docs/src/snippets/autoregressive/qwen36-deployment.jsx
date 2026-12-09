@@ -292,7 +292,9 @@ export const Qwen36Deployment = () => {
     if (hardware === 'xeon') {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
     } else if (hardware === 'arc_b') {
-      cmd += ` \\\n  --device xpu \\\n  --linear-attn-backend intel_xpu \\\n  --attention-backend intel_xpu`;
+      // Per-phase GDN backends: the umbrella --linear-attn-backend intel_xpu resolves the Mamba
+      // radix cache to no_buffer (page 1, overlap off); per-phase flags keep extra_buffer.
+      cmd += ` \\\n  --device xpu \\\n  --linear-attn-decode-backend intel_xpu \\\n  --linear-attn-prefill-backend intel_xpu \\\n  --attention-backend intel_xpu`;
     }
     if (hwConfig.tp > 1) {
       cmd += ` \\\n  --tp ${hwConfig.tp}`;
