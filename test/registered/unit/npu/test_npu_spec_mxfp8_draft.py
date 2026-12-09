@@ -392,9 +392,11 @@ class TestNpuSpecMxfp8Draft950(unittest.TestCase):
             DFlashDecoderLayer,
             DFlashMLP,
             _is_npu_mxfp8_linear,
-            _project_candidate_logits,
         )
         from sglang.srt.platforms import current_platform
+        from sglang.srt.speculative.dflash_candidate_topk import (
+            _project_candidate_logits,
+        )
 
         torch.manual_seed(55)
         lm_head = nn.Linear(512, 1024, bias=False, dtype=torch.bfloat16, device="npu")
@@ -514,8 +516,8 @@ class TestNpuSpecMxfp8Draft950(unittest.TestCase):
             use_fp32_lm_head_output=False,
             _is_draft_lm_head=False,
         )
-        lp._borrow_native_logits_buffer = LogitsProcessor._borrow_native_logits_buffer.__get__(
-            lp, LogitsProcessor
+        lp._borrow_native_logits_buffer = (
+            LogitsProcessor._borrow_native_logits_buffer.__get__(lp, LogitsProcessor)
         )
         lp._keep_native_logits = LogitsProcessor._keep_native_logits.__get__(
             lp, LogitsProcessor

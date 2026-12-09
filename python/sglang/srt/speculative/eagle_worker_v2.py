@@ -149,6 +149,10 @@ _is_xpu = is_xpu()
 
 logger = logging.getLogger(__name__)
 
+# Draft top-1 logits of at least this many entries take the sampler's split-row argmax;
+# below it torch.argmax's GPU time is within the JIT call's extra host time.
+_DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS = 1 << 23
+
 
 def _select_spec_graph_runner_cls(
     *,
@@ -1189,13 +1193,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     def _can_split_prefill_draft_extend(self) -> bool:
         if not _is_cuda:
             return False
-        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
-
-        model = self.draft_runner.model
+        supports_forward_kv_only = getattr(
+            self.draft_runner.model, "supports_forward_kv_only", None
+        )
         kv_cache_dtype = self.draft_runner.kv_cache_dtype
         return (
-            isinstance(model, DeepseekV3ForCausalLMNextN)
-            and model.supports_forward_kv_only(kv_cache_dtype=kv_cache_dtype)
+            supports_forward_kv_only is not None
+            and supports_forward_kv_only(kv_cache_dtype=kv_cache_dtype)
             # With an FP8 cache and no prefix, these DSA prefills read fresh KV,
             # while the last-token pass reads the cache; flashmla_auto may pick one.
             and not (
@@ -1534,14 +1538,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             elif self.topk == 1:
                 # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
                 # MTP draft selection on FP8 logits.
-                if _is_npu:
-                    ret_topk_index = sampling_argmax(
-                        draft_logits_output.next_token_logits
-                    ).unsqueeze(-1)
+                logits = draft_logits_output.next_token_logits
+                if _is_npu or (
+                    _is_cuda and logits.numel() >= _DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS
+                ):
+                    # Same token as torch.argmax for finite logits (ties: lowest index);
+                    # a row with NaN differs (torch.argmax returns the NaN).
+                    ret_topk_index = sampling_argmax(logits).unsqueeze(-1)
                 else:
-                    ret_topk_index = torch.argmax(
-                        draft_logits_output.next_token_logits, dim=-1
-                    ).unsqueeze(-1)
+                    ret_topk_index = torch.argmax(logits, dim=-1, keepdim=True)
                 ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
             else:
                 probs = renorm_draft_probs(
@@ -2025,7 +2030,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
         positions = batch.seq_lens.to(torch.int64)
 
         return EagleVerifyInput(
-            draft_token=draft_input.bonus_tokens,
+            # bonus_tokens is int32; both verify kernels take int64 candidates.
+            draft_token=draft_input.bonus_tokens.to(torch.int64),
             custom_mask=custom_mask,
             positions=positions,
             retrieve_index=retrieve_index,
