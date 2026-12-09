@@ -25,7 +25,53 @@ register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 
 class TestNPUIndexerLayerLayout(CustomTestCase):
-    def test_arch35_pd_compact_layout_requires_fused_fp8_on_both_roles(self):
+    def test_arch35_pd_prefill_and_decode_export_same_indexer_layers(self):
+        from sglang.srt.configs.model_config import dsa_layer_skips_topk
+
+        owners = (0, 1, 2, *range(6, 78, 4))
+        config = SimpleNamespace(
+            architectures=["GlmMoeDsaForCausalLM"],
+            index_topk=2048,
+            indexer_types=["full" if i in owners else "shared" for i in range(78)],
+        )
+        memory = SimpleNamespace(
+            enable_hierarchical_cache=False,
+            enable_hisparse=False,
+            enable_unified_cache_external_linker=False,
+        )
+        role_owners = []
+        with (
+            patch.object(kcc, "_is_npu", True),
+            patch.object(kcc, "get_memory", return_value=memory),
+            patch.object(kcc, "get_disagg") as disagg,
+            patch.object(
+                kcc,
+                "get_parallel",
+                return_value=SimpleNamespace(pp_size=1, attn_dcp_size=1),
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=True
+            ),
+        ):
+            for role, enabled in (("prefill", False), ("decode", True)):
+                disagg.return_value = SimpleNamespace(disaggregation_mode=role)
+                with (
+                    envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(enabled),
+                    envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(enabled),
+                ):
+                    compact = kcc._should_elide_dsa_index_k(
+                        is_draft_worker=False, kv_cache_dtype=torch.float8_e4m3fn
+                    )
+                    role_owners.append(
+                        tuple(
+                            i
+                            for i in range(78)
+                            if not compact or not dsa_layer_skips_topk(config, i)
+                        )
+                    )
+        self.assertEqual(role_owners, [owners, owners])
+
+    def test_arch35_pd_compact_layout_uses_same_owners_on_both_roles(self):
         memory = SimpleNamespace(
             enable_hierarchical_cache=False,
             enable_hisparse=False,
@@ -43,9 +89,9 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
                 fp8 = torch.float8_e4m3fn
                 for is_arch35, pp, dcp, dtype, offload, fused, compact in (
                     (True, 1, 1, fp8, True, True, True),
-                    (True, 1, 1, fp8, True, False, False),
-                    (True, 1, 1, fp8, False, True, False),
-                    (True, 1, 1, fp8, False, False, False),
+                    (True, 1, 1, fp8, True, False, True),
+                    (True, 1, 1, fp8, False, True, True),
+                    (True, 1, 1, fp8, False, False, True),
                     (True, 1, 1, torch.bfloat16, True, True, False),
                     (True, 2, 1, fp8, True, True, False),
                     (True, 1, 2, fp8, True, True, False),

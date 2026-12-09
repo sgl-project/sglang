@@ -153,16 +153,13 @@ def _should_elide_dsa_index_k(
 ) -> bool:
     """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
     memory_config = get_memory()
-    # Both PD peers must export the same index-K owners, including the full-KV
-    # prefill worker of a fused FP8 deployment.
+    # Both PD peers use the same owners even when only decode enables offload.
     if _is_npu and get_disagg().disaggregation_mode != "null":
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
         parallel = get_parallel()
         if not (
             kv_cache_dtype == torch.float8_e4m3fn
-            and envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get()
-            and envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.get()
             and is_npu_arch35()
             and parallel.pp_size == 1
             and parallel.attn_dcp_size == 1
