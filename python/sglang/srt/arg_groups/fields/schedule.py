@@ -105,6 +105,14 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
     ] = None
+    prefill_long_chunk_seconds: A[
+        Optional[float],
+        "Once a prompt prefilled in chunks has at least 65536 tokens computed, cap each further chunk to about this many seconds of prefill under a per-token cost that grows with the computed length, so a long prompt's chunks stay short enough for the KV of other requests to keep moving to decode. The freed budget goes to waiting requests. Unset: no cap.",
+    ] = None
+    prefill_pace_min_forward_seconds: A[
+        Optional[float],
+        "In forwards whose modelled prefill time (same cost model as --prefill-long-chunk-seconds) is at least this many seconds, a CUDA graph launch returns only when at most 6 launches are in flight on its stream, so the scheduler thread does not park in the driver for a whole long forward. Unset: no pacing.",
+    ] = None
     prefill_chunk_share_min_tokens: A[
         int,
         "While a prompt is prefilled in chunks, waiting requests whose uncached prefill fits share each prefill batch with it, in queue order, passing over longer ones; the chunked prompt keeps at least this many tokens of each batch. Cuts the wait of short requests behind a long uncached prompt. Not for --schedule-policy uniboost, which reserves room for shorter prefills itself. With --schedule-policy shortest-prefill-first it only sets the chunked prompt's floor, and only when --shortest-prefill-small-bypass-tokens or --shortest-prefill-age-cap-s is set; that policy reserves room for shorter prefills itself. 0 disables.",

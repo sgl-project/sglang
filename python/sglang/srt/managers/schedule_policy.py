@@ -164,6 +164,25 @@ WAITING_QUEUE_PREFIX_MATCH_MAX = 128
 WAITING_PREFIX_REFRESH_INTERVAL = 32
 
 
+# Prefill cost of one token, in seconds: A + B x (tokens before it in its
+# sequence). Fit on Muse Spark NVFP4, TEP4 prefill, GB300.
+PREFILL_COST_A_S = 8.8e-6
+PREFILL_COST_B_S = 1.03e-10
+# --prefill-long-chunk-seconds caps chunks only from this many computed tokens
+# on, and never below this many pages.
+LONG_CHUNK_MIN_COMPUTED = 65536
+LONG_CHUNK_MIN_PAGES = 16
+
+
+def modelled_prefill_seconds(
+    extend_lens: Sequence[int], seq_lens: Sequence[int]
+) -> float:
+    """Modelled time of a prefill forward under the per-token cost above."""
+    return PREFILL_COST_A_S * sum(extend_lens) + PREFILL_COST_B_S * sum(
+        e * s for e, s in zip(extend_lens, seq_lens)
+    )
+
+
 def _ceil_div(value: int, divisor: int) -> int:
     return -(-value // divisor)
 
@@ -241,7 +260,9 @@ class SchedulePolicy:
         shortest_prefill_load_scaling: Optional[ShortestPrefillLoadScaling] = None,
         prefill_chunk_share_min_tokens: int = 0,
         shortest_prefill_tiers: Optional[ShortestPrefillTiers] = None,
+        long_chunk_seconds: Optional[float] = None,
     ):
+        self._long_chunk_seconds = long_chunk_seconds
         self._lpm_gate_calls = 0
         self._on_bounded_state_change = None
         self._bounded_lpm_enabled = bounded_lpm_enabled
@@ -986,6 +1007,50 @@ class SchedulePolicy:
         `join_slots` is how many requests admission could still add beside it,
         and `kv_admits(reqs)` whether those requests fit the KV once a capped
         chunk commits its unfinished rest."""
+        limit = self._room_for_waiting_limit(
+            chunked_req,
+            waiting_queue,
+            budget,
+            page_size,
+            processed_tokens=processed_tokens,
+            join_slots=join_slots,
+            kv_admits=kv_admits,
+        )
+        return self._long_chunk_limit(chunked_req, budget, page_size, limit)
+
+    def _long_chunk_limit(
+        self,
+        chunked_req: Req,
+        budget: int,
+        page_size: int,
+        limit: Optional[int],
+    ) -> Optional[int]:
+        """Apply --prefill-long-chunk-seconds on top of `limit`."""
+        if self._long_chunk_seconds is None:
+            return limit
+        computed = chunked_req.prefix_len
+        if computed < LONG_CHUNK_MIN_COMPUTED:
+            return limit
+        cap = int(
+            self._long_chunk_seconds
+            / (PREFILL_COST_A_S + PREFILL_COST_B_S * computed)
+        )
+        cap = max(cap // page_size * page_size, LONG_CHUNK_MIN_PAGES * page_size)
+        if cap >= (budget if limit is None else limit):
+            return limit
+        return cap
+
+    def _room_for_waiting_limit(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        *,
+        processed_tokens: int,
+        join_slots: int,
+        kv_admits: Callable[[List[Req]], bool],
+    ) -> Optional[int]:
         if self._chunk_sharer is not None:
             return self._chunk_sharer.chunk_limit(
                 chunked_req=chunked_req,
