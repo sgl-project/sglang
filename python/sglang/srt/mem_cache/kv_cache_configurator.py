@@ -154,14 +154,19 @@ def _should_elide_dsa_index_k(
     """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
     memory_config = get_memory()
     # Both PD peers use the same owners even when only decode enables offload.
-    if _is_npu and get_disagg().disaggregation_mode != "null":
+    if _is_npu and (disagg := get_disagg()).disaggregation_mode != "null":
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
         parallel = get_parallel()
+        # Mooncake pairs each stage's packed KV, index keys and scales by global layer ID.
+        if parallel.pp_size != 1 and not (
+            disagg.disaggregation_mode == "prefill"
+            and disagg.disaggregation_transfer_backend == "mooncake"
+        ):
+            return False
         if not (
             kv_cache_dtype == torch.float8_e4m3fn
             and is_npu_arch35()
-            and parallel.pp_size == 1
             and parallel.attn_dcp_size == 1
         ):
             return False

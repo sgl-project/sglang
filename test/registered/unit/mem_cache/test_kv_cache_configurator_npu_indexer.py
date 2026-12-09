@@ -1,6 +1,7 @@
 """CPU regressions for NPU DSA indexer pool layer ownership."""
 
 import contextlib
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -25,8 +26,8 @@ register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 
 class TestNPUIndexerLayerLayout(CustomTestCase):
-    def test_arch35_pd_prefill_and_decode_export_same_indexer_layers(self):
-        from sglang.srt.configs.model_config import dsa_layer_skips_topk
+    def test_mooncake_pp_prefill_pairs_packed_kv_and_compact_indexer_layers(self):
+        from sglang.srt.disaggregation.utils import build_transfer_entry_pairs
 
         owners = (0, 1, 2, *range(6, 78, 4))
         config = SimpleNamespace(
@@ -34,42 +35,88 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
             index_topk=2048,
             indexer_types=["full" if i in owners else "shared" for i in range(78)],
         )
-        memory = SimpleNamespace(
-            enable_hierarchical_cache=False,
-            enable_hisparse=False,
-            enable_unified_cache_external_linker=False,
+
+        def build_pool(role, start, end):
+            prefill = role == "prefill"
+            model = SimpleNamespace(
+                hf_config=config,
+                index_head_dim=128,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+            )
+            with (
+                get_context().override_server_args(
+                    disaggregation_mode=role,
+                    disaggregation_transfer_backend="mooncake",
+                    disaggregation_decode_host_receive_threshold=1,
+                    tp_size=2,
+                    pp_size=2 if prefill else 1,
+                    enable_prefill_cp=prefill,
+                    attn_cp_size=2 if prefill else 1,
+                    attention_backend="ascend",
+                    moe_a2a_backend="ascend_ops",
+                    page_size=128,
+                    max_running_requests=1,
+                ) as args,
+                get_parallel().override(attn_dcp_rank=0),
+                envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(not prefill),
+                envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(not prefill),
+                patch.object(kcc, "_is_npu", True),
+                patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=True,
+                ),
+                patch(
+                    "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_npu",
+                    return_value=True,
+                ),
+            ):
+                kvc = SimpleNamespace(
+                    model_config=model,
+                    kv_cache_dtype=torch.float8_e4m3fn,
+                    server_args=args,
+                    is_draft_worker=False,
+                    use_combined_kv_buffer=False,
+                    use_mla_backend=True,
+                    layer_info=SimpleNamespace(
+                        start_layer=start,
+                        end_layer=end,
+                        num_effective_layers=end - start,
+                    ),
+                    device="cpu",
+                    modelslim_cache_layout=None,
+                )
+                return kcc.KVCacheConfigurator._build_ascend_mla_kv_pool(
+                    kvc,
+                    max_total_num_tokens=128,
+                    max_running_requests=1,
+                    is_dsa_model=True,
+                )
+
+        prefill = [build_pool("prefill", 0, 39), build_pool("prefill", 39, 78)]
+        decode = build_pool("decode", 0, 78)
+        self.assertEqual(
+            prefill[0].indexer_layer_ids + prefill[1].indexer_layer_ids, owners
         )
-        role_owners = []
-        with (
-            patch.object(kcc, "_is_npu", True),
-            patch.object(kcc, "get_memory", return_value=memory),
-            patch.object(kcc, "get_disagg") as disagg,
-            patch.object(
-                kcc,
-                "get_parallel",
-                return_value=SimpleNamespace(pp_size=1, attn_dcp_size=1),
-            ),
-            patch(
-                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=True
-            ),
-        ):
-            for role, enabled in (("prefill", False), ("decode", True)):
-                disagg.return_value = SimpleNamespace(disaggregation_mode=role)
-                with (
-                    envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(enabled),
-                    envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(enabled),
-                ):
-                    compact = kcc._should_elide_dsa_index_k(
-                        is_draft_worker=False, kv_cache_dtype=torch.float8_e4m3fn
-                    )
-                    role_owners.append(
-                        tuple(
-                            i
-                            for i in range(78)
-                            if not compact or not dsa_layer_skips_topk(config, i)
-                        )
-                    )
-        self.assertEqual(role_owners, [owners, owners])
+        self.assertEqual(decode.indexer_layer_ids, owners)
+        # Supply a CPU stand-in for the packed FP8 host pages registered by decode.
+        host_kv = torch.empty((78, 1, 128, 1, 656), dtype=torch.uint8)
+        decode.pd_host_pool = SimpleNamespace(buffers=[host_kv])
+        dst_ids = decode.get_kv_layer_ids()
+        _, _, dst_sizes = decode.get_contiguous_buf_infos()
+        self.assertEqual(dst_ids, [*range(78), *owners, *owners])
+        received = []
+        for stage in prefill:
+            src_ids = stage.get_kv_layer_ids()
+            _, _, src_sizes = stage.get_contiguous_buf_infos()
+            for src, dst in build_transfer_entry_pairs(
+                src_ids, dst_ids, len(src_ids), len(dst_ids)
+            ):
+                self.assertEqual(
+                    (src_ids[src], src_sizes[src]), (dst_ids[dst], dst_sizes[dst])
+                )
+                received.append(dst)
+        self.assertCountEqual(received, range(len(dst_ids)))
 
     def test_arch35_pd_compact_layout_uses_same_owners_on_both_roles(self):
         memory = SimpleNamespace(
@@ -84,8 +131,10 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
             patch.object(kcc, "get_parallel") as parallel,
             patch("sglang.srt.hardware_backend.npu.utils.is_npu_arch35") as arch35,
         ):
-            for role in ("prefill", "decode"):
-                disagg.return_value = SimpleNamespace(disaggregation_mode=role)
+            for role, backend in product(("prefill", "decode"), ("ascend", "mooncake")):
+                disagg.return_value = SimpleNamespace(
+                    disaggregation_mode=role, disaggregation_transfer_backend=backend
+                )
                 fp8 = torch.float8_e4m3fn
                 for is_arch35, pp, dcp, dtype, offload, fused, compact in (
                     (True, 1, 1, fp8, True, True, True),
@@ -93,13 +142,22 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
                     (True, 1, 1, fp8, False, True, True),
                     (True, 1, 1, fp8, False, False, True),
                     (True, 1, 1, torch.bfloat16, True, True, False),
-                    (True, 2, 1, fp8, True, True, False),
+                    (
+                        True,
+                        2,
+                        1,
+                        fp8,
+                        False,
+                        False,
+                        (role, backend) == ("prefill", "mooncake"),
+                    ),
                     (True, 1, 2, fp8, True, True, False),
                     (False, 1, 1, fp8, True, True, False),
                 ):
                     with (
                         self.subTest(
                             role=role,
+                            backend=backend,
                             is_arch35=is_arch35,
                             pp=pp,
                             dcp=dcp,
