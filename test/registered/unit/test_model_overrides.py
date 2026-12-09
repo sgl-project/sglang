@@ -1787,6 +1787,10 @@ class TestStep5Overrides(CustomTestCase):
                 "attn_dp_size": 1,
                 "moe_a2a_backend": "none",
                 "enable_eplb": False,
+                "tp_size": 4,
+                "moe_dense_tp_size": None,
+                "cuda_graph_backend_prefill": None,
+                "language_model_only": True,
                 "page_size": None,
                 "boundary_reduction": "auto",
                 "attention_backend": None,
@@ -1796,8 +1800,9 @@ class TestStep5Overrides(CustomTestCase):
                 **options,
             }
         )
+        hf_config = SimpleNamespace(architectures=["Step5ForConditionalGeneration"])
         with override_platform(is_cuda=True, device_sm=100, is_sm100=True):
-            return _step5_overrides(args, None)
+            return _step5_overrides(args, hf_config)
 
     def test_triton_on_both_phase_flags_is_accepted(self):
         overrides = self._overrides(
@@ -1812,6 +1817,20 @@ class TestStep5Overrides(CustomTestCase):
     def test_eplb_is_rejected_at_startup(self):
         with self.assertRaisesRegex(ValueError, "--enable-eplb"):
             self._overrides(enable_eplb=True)
+
+    def test_dense_tp_narrower_than_tp_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "--moe-dense-tp-size"):
+            self._overrides(moe_dense_tp_size=1)
+        self._overrides(moe_dense_tp_size=4)
+
+    def test_full_prefill_graph_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "--cuda-graph-backend-prefill"):
+            self._overrides(cuda_graph_backend_prefill="full")
+        self._overrides(cuda_graph_backend_prefill="breakable")
+
+    def test_vl_checkpoint_requires_language_model_only(self):
+        with self.assertRaisesRegex(ValueError, "--language-model-only"):
+            self._overrides(language_model_only=False)
 
 
 class TestNemotronDecisionStartup(CustomTestCase):

@@ -730,6 +730,17 @@ _EXPERT_PARAMS_MAPPING = (
 )
 
 
+def _required_shards(name: str) -> frozenset:
+    for mapping, matches in (
+        (_EXPERT_PARAMS_MAPPING, lambda param: name.endswith(f".experts.{param}")),
+        (_STACKED_PARAMS_MAPPING, lambda param: f".{param}." in name),
+    ):
+        shards = frozenset(shard for param, _, shard in mapping if matches(param))
+        if shards:
+            return shards
+    return frozenset({None})
+
+
 class Step5ForCausalLM(nn.Module):
     @classmethod
     def get_model_config_for_expert_location(
@@ -800,7 +811,7 @@ class Step5ForCausalLM(nn.Module):
 
     def _load_experts(
         self, params_dict: dict[str, nn.Parameter], name: str, weight: torch.Tensor
-    ) -> str | None:
+    ) -> tuple[str, str] | None:
         head, marker, tail = name.rpartition(".moe.")
         if not marker:
             return None
@@ -817,7 +828,7 @@ class Step5ForCausalLM(nn.Module):
                     shard_id=shard,
                     expert_id=expert_id,
                 )
-            return target
+            return target, shard
         return None
 
     def _is_skipped(self, name: str) -> bool:
@@ -831,13 +842,14 @@ class Step5ForCausalLM(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params_dict = dict(self.named_parameters())
-        loaded_params = set()
+        loaded_shards: dict[str, set] = {}
         for name, weight in weights:
             if self._is_skipped(name):
                 continue
-            expert_target = self._load_experts(params_dict, name, weight)
-            if expert_target is not None:
-                loaded_params.add(expert_target)
+            expert_shard = self._load_experts(params_dict, name, weight)
+            if expert_shard is not None:
+                target, shard = expert_shard
+                loaded_shards.setdefault(target, set()).add(shard)
                 continue
             target, shard = self._target_name(name)
             if target not in params_dict:
@@ -848,13 +860,17 @@ class Step5ForCausalLM(nn.Module):
                 weight_loader(param, weight)
             else:
                 param.weight_loader(param, weight, shard)
-            loaded_params.add(target)
+            loaded_shards.setdefault(target, set()).add(shard)
         if not self._checkpoint_loaded:
-            missing = params_dict.keys() - loaded_params
+            missing = []
+            for name in params_dict:
+                absent = _required_shards(name) - loaded_shards.get(name, set())
+                if absent:
+                    missing.append(f"{name} {sorted(map(str, absent))}")
             if missing:
                 raise ValueError(f"Step5 weights not loaded: {sorted(missing)[:16]}")
         self.post_load_weights()
-        return loaded_params
+        return set(loaded_shards)
 
     def post_load_weights(self) -> None:
         self._checkpoint_loaded = True

@@ -23,6 +23,10 @@ def _validate_features(cfg: Any, *, page_size: int) -> None:
         raise ValueError("Step5 supports only --moe-a2a-backend none")
     if cfg.enable_eplb:
         raise ValueError("Step5 does not support --enable-eplb yet")
+    if cfg.moe_dense_tp_size not in (None, cfg.tp_size):
+        raise ValueError("Step5 requires --moe-dense-tp-size to match --tp-size")
+    if cfg.cuda_graph_backend_prefill == "full":
+        raise ValueError("Step5 does not support --cuda-graph-backend-prefill full yet")
     if cfg.page_size not in (None, page_size):
         raise ValueError(f"Step5 requires --page-size {page_size}")
     if cfg.boundary_reduction not in ("auto", "ar"):
@@ -52,6 +56,11 @@ def _step5_overrides(server_args: Any, hf_config: Any) -> dict:
 
     cfg = resolving_view(server_args)
     _validate_features(cfg, page_size=STEP5_PAGE_SIZE)
+    if (
+        "Step5ForConditionalGeneration" in hf_config.architectures
+        and not cfg.language_model_only
+    ):
+        raise ValueError("Step5 serves text only for now; pass --language-model-only")
     return {
         "attention_backend": "triton",
         "page_size": STEP5_PAGE_SIZE,

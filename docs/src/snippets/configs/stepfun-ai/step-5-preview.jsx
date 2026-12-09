@@ -132,6 +132,7 @@ export const config = {
     },
 
     pdDisagg: {
+      showWhen: (base) => base.parallel !== "main",
       modes: [
         { id: "off",     label: "Off" },
         { id: "prefill", label: "Prefill role" },
@@ -155,6 +156,7 @@ export const config = {
     },
 
     hicache: {
+      showWhen: (base) => base.parallel !== "main",
       backends: [
         { id: null,       label: "Auto" },
         { id: "file",     label: "File" },
@@ -328,6 +330,7 @@ export const config = {
       flags: [
         "--model-path {{MODEL_NAME}}",
         "--tp 4",
+        "--language-model-only",
         "--page-size 64",
         "--kv-cache-dtype bfloat16",
         "--chunked-prefill-size 16384",
