@@ -103,6 +103,9 @@ class TestCommonSenderTransferTimeout(unittest.TestCase):
         sender, manager = self._stuck_sender(KVPoll.WaitingForInput)
         sender._last_chunk_time = None
         self.assertEqual(sender.poll(), KVPoll.WaitingForInput)
+        manager.request_status[42] = KVPoll.Bootstrapping
+        sender.check_transfer_timeout()
+        self.assertIsNone(sender._last_chunk_time)
         manager.send_kv_status_message.assert_not_called()
 
     def test_stage_deadline_fails_the_room_without_concluding_the_sender(self):
@@ -117,6 +120,52 @@ class TestCommonSenderTransferTimeout(unittest.TestCase):
         self.assertIsNone(sender.conclude_state)
         manager.send_kv_status_message.assert_called_once()
         self.assertEqual(sender.poll(), KVPoll.Failed)
+
+    def _held_sender(self):
+        """A parked request's last chunk, sent while its room is Bootstrapping:
+        the manager holds it until decode's transfer info arrives."""
+        sender, manager = self._stuck_sender(KVPoll.Bootstrapping, timeout=30.0)
+        manager.bootstrap_timeout = 300
+        # prefill_complete counts the bootstrap timeout from the prefill's end.
+        manager.defer_decode_allocation = True
+        sender._prefill_complete_time = sender.init_time
+        manager.is_mla_backend = False
+        manager.req_to_decode_prefix_len = {}
+        manager.transfer_infos[42]["10.0.0.2:7"].decode_prefix_len = None
+        self.assertTrue(manager.transfer_queues[0].empty())
+        return sender, manager
+
+    def test_transfer_timeout_excludes_the_wait_for_decode_transfer_info(self):
+        sender, manager = self._held_sender()
+        # Decode admits the room 40 s later, within the bootstrap timeout.
+        sender._last_chunk_time -= 40
+        sender.check_transfer_timeout()
+        self.assertEqual(sender.poll(), KVPoll.Bootstrapping)
+        manager._on_transfer_info_ready(42)
+        self.assertEqual(manager.transfer_queues[0].qsize(), 1)
+        sender.check_transfer_timeout()
+        self.assertEqual(sender.poll(), KVPoll.WaitingForInput)
+        manager.send_kv_status_message.assert_not_called()
+        # From here the transfer has the whole timeout, and no more.
+        sender._last_chunk_time -= 20
+        sender.check_transfer_timeout()
+        self.assertEqual(manager.request_status[42], KVPoll.WaitingForInput)
+        sender._last_chunk_time -= 11
+        sender.check_transfer_timeout()
+        self.assertEqual(manager.request_status[42], KVPoll.Failed)
+        self.assertIn("timed out after 31", manager.failure_records[42])
+
+    def test_held_room_that_decode_never_admits_fails_on_the_bootstrap_timeout(self):
+        sender, manager = self._held_sender()
+        sender._last_chunk_time -= 290
+        sender._prefill_complete_time -= 290
+        sender.check_transfer_timeout()
+        self.assertEqual(sender.poll(), KVPoll.Bootstrapping)
+        sender._prefill_complete_time -= 11
+        sender.check_transfer_timeout()
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+        self.assertIn("in KVPoll.Bootstrapping", manager.failure_records[42])
+        self.assertTrue(manager.transfer_queues[0].empty())
 
     def test_pp_release_poll_does_not_time_out_a_later_stage(self):
         # PP0's last chunk is long queued, but stage 1 has not finished its

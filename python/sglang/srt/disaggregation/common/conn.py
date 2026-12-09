@@ -2930,6 +2930,12 @@ class CommonKVSender(BaseKVSender):
         ):
             return
         status = self.kv_mgr.request_status.get(self.bootstrap_room)
+        if status == KVPoll.Bootstrapping:
+            # prefill_complete: the manager holds a parked request's last chunk
+            # until decode's transfer info arrives; the bootstrap timeout covers
+            # that wait, so the transfer clock starts when the room leaves it.
+            self._last_chunk_time = time.perf_counter()
+            return
         if status == KVPoll.Success and self.kv_mgr.staging_holds_success(
             self.bootstrap_room
         ):
