@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import msgspec
 import torch
@@ -56,6 +56,20 @@ class XPUDCPMetadata(msgspec.Struct):
     max_seq_len_k: int = 0
     empty_lse_rows: Optional[torch.Tensor] = None
     local_cache_loc: Optional[torch.Tensor] = None
+
+
+class XPUCPForwardPlan(msgspec.Struct):
+    """Prefill-CP inputs every layer of one forward shares, built at first use.
+
+    Keyed on the forward's attn_cp_metadata object, which is rebuilt for every
+    CP forward (eager and breakable-graph replay alike)."""
+
+    cp_metadata: Any
+    # Slot of every row of the rank-major K/V all-gather.
+    kv_write_loc: Optional[torch.Tensor] = None
+    page_table: Optional[torch.Tensor] = None
+    # page_table with each request's row repeated, one per zigzag half.
+    zigzag_page_table: Optional[torch.Tensor] = None
 
 
 _DCP_SINKS_MSG = "DCP with attention sinks is not supported on intel_xpu."
@@ -219,7 +233,7 @@ def _forward_extend_prefill_cp(
     device: torch.device,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
-    page_table: torch.Tensor,
+    zigzag_page_table: torch.Tensor,
     causal: bool,
     window_size,
     unsupported: bool,
@@ -235,12 +249,21 @@ def _forward_extend_prefill_cp(
             "not local, sliding-window, cascade, cross or bidirectional attention."
         )
 
-    def _cp_attn(q_chunk, cu_seqlens_q_cp, cache_seqlens_cp, max_seqlen_q_cp):
+    def _cp_attn(
+        q_chunk,
+        cu_seqlens_q_cp,
+        cache_seqlens_cp,
+        max_seqlen_q_cp,
+        *,
+        cu_seqlens_kv,
+        use_zigzag_page_table,
+    ):
+        assert use_zigzag_page_table
         return flash_attn_with_kvcache(
             q=q_chunk,
             k_cache=key_cache,
             v_cache=value_cache,
-            page_table=page_table,
+            page_table=zigzag_page_table,
             cache_seqlens=cache_seqlens_cp,
             cu_seqlens_q=cu_seqlens_q_cp,
             cu_seqlens_k_new=None,
@@ -255,12 +278,14 @@ def _forward_extend_prefill_cp(
             **kwargs,
         )
 
+    # The TRTLLM_MHA convention runs both zigzag halves in one launch: each
+    # request appears twice in the batch, once per half, with its own KV length.
     o = get_cp_strategy().run_attention(
         q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
         forward_batch,
         device,
         _cp_attn,
-        attention_backend=CPAttentionBackendKind.FLASH_ATTENTION,
+        attention_backend=CPAttentionBackendKind.TRTLLM_MHA,
     )
     return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
@@ -286,8 +311,9 @@ class XPUAttentionBackend(AttentionBackend):
     """
 
     supports_prefill_cuda_graph_max_context_size: bool = True
-    # Set in __init__; the class default covers instances built without it.
+    # Set in __init__; the class defaults cover instances built without it.
     _cp_pool_kv_heads = None
+    _cp_plan: Optional[XPUCPForwardPlan] = None
 
     def __init__(
         self,
@@ -436,6 +462,58 @@ class XPUAttentionBackend(AttentionBackend):
                 "DCP on intel_xpu requires CUDA graph disabled (it is off by "
                 "default on XPU)."
             )
+
+    def _cp_plan_for(self, forward_batch: ForwardBatch) -> XPUCPForwardPlan:
+        if (
+            self._cp_plan is None
+            or self._cp_plan.cp_metadata is not forward_batch.attn_cp_metadata
+        ):
+            self._cp_plan = XPUCPForwardPlan(cp_metadata=forward_batch.attn_cp_metadata)
+        return self._cp_plan
+
+    def _cp_zigzag_page_table(
+        self, forward_batch: ForwardBatch, page_table: torch.Tensor
+    ) -> torch.Tensor:
+        plan = self._cp_plan_for(forward_batch)
+        if plan.page_table is not page_table:
+            plan.page_table = page_table
+            plan.zigzag_page_table = torch.cat((page_table, page_table), dim=0)
+        return plan.zigzag_page_table
+
+    def _store_cp_kv(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> None:
+        """All-gather the chunk's K/V and store every rank's rows in place,
+        writing each gathered row at its own slot instead of reordering it."""
+        strategy = get_cp_strategy()
+        if layer.qk_head_dim != layer.v_head_dim:
+            strategy.materialize_full_kv(forward_batch, layer, k, v)
+            return
+        plan = self._cp_plan_for(forward_batch)
+        if plan.kv_write_loc is None:
+            # Slot 0 is the pool's reserved padding slot.
+            plan.kv_write_loc = strategy.rank_major_write_loc(
+                forward_batch, forward_batch.out_cache_loc, pad_slot=0
+            )
+        num_heads, head_dim = layer.tp_k_head_num, layer.qk_head_dim
+        kv = torch.stack(
+            (k.view(-1, num_heads, head_dim), v.view(-1, num_heads, head_dim)), dim=1
+        )
+        gathered = strategy.all_gather_rank_major(kv, forward_batch)
+        self.kv_layers.layer(layer.layer_id).store(
+            layer,
+            KVWriteLoc(
+                plan.kv_write_loc, physical=forward_batch.out_cache_loc_is_physical
+            ),
+            gathered[:, 0],
+            gathered[:, 1],
+            layer.k_scale,
+            layer.v_scale,
+        )
 
     def _set_kv_buffer_mha(
         self,
@@ -922,7 +1000,7 @@ class XPUAttentionBackend(AttentionBackend):
                     _check_cp_kv_heads(
                         layer=layer, pool_kv_heads=self._cp_pool_kv_heads
                     )
-                    get_cp_strategy().materialize_full_kv(forward_batch, layer, k, v)
+                    self._store_cp_kv(layer, forward_batch, k, v)
                 elif not self.use_mla:
                     self._set_kv_buffer_mha(layer, forward_batch, cache_loc, k, v)
                 else:
@@ -1099,7 +1177,9 @@ class XPUAttentionBackend(AttentionBackend):
                     device=self.device,
                     key_cache=key_cache,
                     value_cache=value_cache,
-                    page_table=page_table,
+                    zigzag_page_table=self._cp_zigzag_page_table(
+                        forward_batch, page_table
+                    ),
                     causal=causal,
                     window_size=window_size,
                     unsupported=(
