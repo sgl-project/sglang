@@ -1,7 +1,9 @@
 """Inkling2 expert placement (--init-expert-location, --ep-num-redundant-experts) on the
 ROCm expert path: each rank loads the logical experts its physical slots name, the
 gate's logical ids go to physical ones that every rank agrees on, and the ranks'
-partial sums add up to the same output as the trivial placement."""
+partial sums preserve the expert contributions within the documented numerical
+tolerance. Moving experts across ranks changes the grouping before BF16 rounding
+and the all-reduce, so nontrivial placement is not bitwise-equivalent."""
 
 import sys
 from types import SimpleNamespace

@@ -159,7 +159,9 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
     )
     if experts.ep_size > 1:
         # Like Hopper: BF16 partial sums above BF16_COMBINE_MIN_TOKENS halve the
-        # prefill traffic; the reduction itself accumulates in FP32.
+        # prefill traffic; the reduction itself accumulates in FP32. Moving
+        # experts across EP ranks changes the grouping before this rounding,
+        # so nontrivial placement need not match baseline outputs bitwise.
         if tokens > BF16_COMBINE_MIN_TOKENS and not is_batch_invariant_mode_enabled():
             sums = sums.to(torch.bfloat16)
         sums = get_parallel().moe_ep_group.all_reduce(sums)
