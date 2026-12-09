@@ -158,6 +158,10 @@ def _resolve_egm_numa_nodes(configured: Optional[str]) -> str:
     return str(node)
 
 
+# Slices one packed-page put or get call hands the store; see _page_pack_io.
+PAGE_PACK_SLICES_PER_CALL = 16384
+
+
 @dataclass
 class MooncakeStoreConfig:
     local_hostname: str
@@ -598,6 +602,13 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+    # Direct-linker page packing, set by MooncakeDirectLinker: the pools whose
+    # bytes share a page's object, that object's key suffix, and the size of the
+    # first object when a page is stored as two (0: one object).
+    page_pack_pools: Tuple[str, ...] = ()
+    page_pack_suffix: str = ""
+    page_pack_head: int = 0
+
     @staticmethod
     def _standalone_required_bytes(mem_pool: Any) -> int:
         """Compute total bytes of host buffers that must be visible to the real client.
@@ -1248,6 +1259,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         if isinstance(host_pool, DevicePoolEntry):
             # A direct-linker entry packs every buffer of a page into one object.
+            if transfer.name in self.page_pack_pools:
+                # Page packing: these pools share the page's object(s).
+                suffix = self.page_pack_suffix
+                if not self.page_pack_head:
+                    return [f"{page_key}{suffix}" for page_key in page_keys], 1
+                return [
+                    f"{page_key}{suffix}_p{part}"
+                    for page_key in page_keys
+                    for part in range(2)
+                ], 2
             object_name = "k" if transfer.name == PoolName.KV else transfer.name
             if pool_suffix is None:
                 pool_suffix = getattr(self, "pool_suffixes", {}).get(
@@ -1406,31 +1427,37 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             return PoolTransferResult(0, hit_count, [])
 
         prepared = []
+        skips = []
         all_component_keys = []
         for transfer in pool_transfers or []:
+            # A tail-only pool is not asked about the pages before its tail.
+            skip = 0
+            if transfer.name in getattr(self, "tail_pools", ()):
+                skip = min(kv_pages, max(0, transfer.tail_from or 0))
             component_keys, key_multiplier = self._get_hybrid_page_component_keys(
-                keys, transfer
+                keys[skip:], transfer
             )
             component_keys = self._tag_keys(component_keys)
             start = len(all_component_keys)
             all_component_keys.extend(component_keys)
             prepared.append((transfer, key_multiplier, start, len(all_component_keys)))
+            skips.append(skip)
 
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
             all_exists = self._batch_exist_pool_pages(
                 all_component_keys, prepared, kv_pages, probe
             )
-        for transfer, key_multiplier, start, end in prepared:
+        for (transfer, key_multiplier, start, end), skip in zip(prepared, skips):
             if not restorable:
                 break
             ex = all_exists[start:end]
             if key_multiplier > 0:
-                page_exists = [
+                page_exists = [True] * skip + [
                     all(
                         r == 1
                         for r in ex[i * key_multiplier : (i + 1) * key_multiplier]
                     )
-                    for i in range(kv_pages)
+                    for i in range(kv_pages - skip)
                 ]
             else:
                 page_exists = [False] * kv_pages
@@ -1499,6 +1526,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         is_set: bool,
         session_id: Optional[str] = None,
     ):
+        members = [t for t in transfers if t.name in self.page_pack_pools]
+        if members:
+            # Page-packed pools travel as the page's object(s), on their own.
+            stored = self._page_pack_io(members, is_set, session_id)
+            rest = [t for t in transfers if t.name not in self.page_pack_pools]
+            results = self._batch_io_v2(rest, is_set, session_id) if rest else {}
+            results.update({t.name: list(stored) for t in members})
+            return results
+
         # Expand every pool first so one logical operation becomes one Mooncake
         # RPC rather than one RPC per hybrid-cache component.
         prepared = []
@@ -1594,6 +1630,123 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 key_multiplier=key_multiplier,
             )
         return results
+
+    def _check_page_pack_members(self, transfers: List[PoolTransfer]) -> None:
+        """A packed object holds every member pool: refuse a partial one."""
+        names = [t.name for t in transfers]
+        if sorted(names) != sorted(self.page_pack_pools):
+            raise ValueError(
+                "Page-packed Mooncake pools must transfer together: got "
+                f"{sorted(names)}, expected {list(self.page_pack_pools)}."
+            )
+        keys = transfers[0].keys
+        if any(t.keys != keys for t in transfers[1:]):
+            raise ValueError("Page-packed Mooncake pools must transfer the same pages.")
+
+    def page_pack_meta(
+        self, transfers: List[PoolTransfer], pages: Optional[List[int]] = None
+    ) -> Tuple[List[List[int]], List[List[int]]]:
+        """Buffer lists of the page objects, object-major, for ``pages`` (all
+        pages by default). Every slice points into a pool buffer: no copy."""
+        self._check_page_pack_members(transfers)
+        by_name = {t.name: t for t in transfers}
+        count = len(transfers[0].keys) if pages is None else len(pages)
+        ptrs: List[List[int]] = [[] for _ in range(count)]
+        sizes: List[List[int]] = [[] for _ in range(count)]
+        for name in self.page_pack_pools:
+            pool, indices = self.registered_pools[name], by_name[name].host_indices
+            if pages is not None:
+                indices = indices.reshape(-1, l3_page_span(pool))[pages].reshape(-1)
+            pool_ptrs, pool_sizes = pool.get_page_buffer_meta(indices)
+            per_page = len(pool_ptrs) // count
+            for page in range(count):
+                ptrs[page].extend(pool_ptrs[page * per_page : (page + 1) * per_page])
+                sizes[page].extend(pool_sizes[page * per_page : (page + 1) * per_page])
+        head = self.page_pack_head
+        if not head:
+            return ptrs, sizes
+        # Two objects per page: the first `head` bytes, then the rest. The cut
+        # may fall inside a buffer, which then contributes a slice to each.
+        part_ptrs, part_sizes = [], []
+        for page_ptrs, page_sizes in zip(ptrs, sizes):
+            parts = ([], []), ([], [])
+            used = 0
+            for ptr, size in zip(page_ptrs, page_sizes):
+                first = min(size, max(0, head - used))
+                if first:
+                    parts[0][0].append(ptr)
+                    parts[0][1].append(first)
+                if size > first:
+                    parts[1][0].append(ptr + first)
+                    parts[1][1].append(size - first)
+                used += size
+            for part in parts:
+                part_ptrs.append(part[0])
+                part_sizes.append(part[1])
+        return part_ptrs, part_sizes
+
+    def _page_pack_io(
+        self, members: List[PoolTransfer], is_set: bool, session_id: Optional[str]
+    ) -> List[bool]:
+        """Put or get whole packed pages; one verdict per page."""
+        self._check_page_pack_members(members)
+        page_keys = list(members[0].keys)
+        keys, parts = self._get_hybrid_page_component_keys(page_keys, members[0])
+        keys = self._tag_keys(keys)
+        if is_set:
+            done = [state == 1 for state in self._batch_exist(keys)]
+            # Only pages with a missing object need per-layer addresses.
+            pages = [
+                page
+                for page in range(len(page_keys))
+                if not all(done[page * parts : (page + 1) * parts])
+            ]
+        else:
+            done = [False] * len(keys)
+            pages = list(range(len(page_keys)))
+        # A page object carries every pool's slices, and a transport may cap
+        # the slices one call can queue (Mooncake TCP: 65535 per peer), so
+        # bound each call.
+        slices = sum(
+            len(self.registered_pools[name].get_hybrid_pool_buffer())
+            for name in self.page_pack_pools
+        )
+        step = max(1, PAGE_PACK_SLICES_PER_CALL // (slices + parts))
+        for start in range(0, len(pages), step):
+            chunk = pages[start : start + step]
+            ptrs, sizes = self.page_pack_meta(members, chunk)
+            objects = [page * parts + part for page in chunk for part in range(parts)]
+            todo = [(i, o) for i, o in enumerate(objects) if not done[o]]
+            call = (
+                [keys[o] for _, o in todo],
+                [ptrs[i] for i, _ in todo],
+                [sizes[i] for i, _ in todo],
+            )
+            if not is_set:
+                received = self._get_batch_zero_copy_impl(*call)
+                # Require every byte of every object, including short reads.
+                for (i, o), got in zip(todo, received):
+                    done[o] = got == sum(sizes[i])
+                continue
+            group_ids = None
+            if self._can_use_group_semantics():
+                tagged = self._tag_keys(page_keys)
+                group_ids = [self._make_group_id(tagged[o // parts]) for _, o in todo]
+            put = self._put_batch_zero_copy_impl(
+                *call,
+                group_ids,
+                session_ids=(
+                    [session_id] * len(todo)
+                    if session_id and self._supports_session_ids
+                    else None
+                ),
+            )
+            for (_, o), result in zip(todo, put):
+                done[o] = result == 0
+        return [
+            all(done[page * parts : (page + 1) * parts])
+            for page in range(len(page_keys))
+        ]
 
     def _build_pool_buffer_meta(
         self,
@@ -2144,7 +2297,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         return self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
 
     def _batch_exist(self, key_strs: List[str]) -> List[int]:
-        return self.store.batch_is_exist(key_strs)
+        if not self.page_pack_pools:
+            return self.store.batch_is_exist(key_strs)
+        # Page-packed pools name the same object: ask about it once.
+        index: dict = {}
+        slots = [index.setdefault(key, len(index)) for key in key_strs]
+        states = self.store.batch_is_exist(list(index))
+        return [states[slot] for slot in slots]
 
     def _batch_exist_pool_pages(
         self, keys: List[str], prepared: list, kv_pages: int, probe: bool
