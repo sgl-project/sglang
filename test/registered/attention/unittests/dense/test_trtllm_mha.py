@@ -88,6 +88,17 @@ class TestTRTLLMMHADecodeAdaptiveScheduler(CustomTestCase):
             backend.select_cuda_graph_variant(forward_batch, 192),
             TRTLLMMHACudaGraphVariant(reorder_requests=True),
         )
+        # Spec-v2 overlap leaves no CPU mirror; committed lengths still select.
+        mirrorless_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            seq_lens_cpu=None,
+            kv_committed_lens_cpu=ragged,
+            spec_info=None,
+        )
+        self.assertEqual(
+            backend.select_cuda_graph_variant(mirrorless_batch, 192),
+            TRTLLMMHACudaGraphVariant(reorder_requests=True),
+        )
         self.assertEqual(
             backend.get_cuda_graph_capture_variants(32, ForwardMode.DECODE),
             (

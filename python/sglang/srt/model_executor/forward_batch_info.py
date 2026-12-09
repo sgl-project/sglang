@@ -712,6 +712,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # opt-out); NPU attention metadata prep sizes the graph block-table
     # gather from it without a device sync.
     max_seq_len_host: Optional[int] = None
+    # kv_committed_len per request when seq_lens_cpu is None; it can lag device
+    # seq_lens by one verify, so only graph-variant selection reads it.
+    kv_committed_lens_cpu: Optional[List[int]] = None
 
     # For logits and logprobs post processing
     next_token_logits_buffer: torch.Tensor = None
@@ -1003,16 +1006,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # copy by Scheduler.run_batch under overlap mode (see save/restore
         # block there). Use it directly.
         seq_lens_cpu = batch.seq_lens_cpu
-        if (
-            seq_lens_cpu is None
+        kv_committed_lens_cpu = (
+            [req.kv.kv_committed_len for req in batch.reqs]
+            if seq_lens_cpu is None
             and model_runner.attn_backend.get_cuda_graph_variant_manager(
                 batch.forward_mode
             )
             is not None
-        ):
-            seq_lens_cpu = torch.tensor(
-                [req.kv.kv_committed_len for req in batch.reqs], dtype=torch.int64
-            )
+            else None
+        )
 
         beam = None
         if batch.beam_tail is not None:
@@ -1060,6 +1062,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # Inputs aliased by reference from ScheduleBatch
             seq_lens_cpu=seq_lens_cpu,
             max_seq_len_host=getattr(batch, "max_seq_len_host", None),
+            kv_committed_lens_cpu=kv_committed_lens_cpu,
             req_pool_indices_cpu=(
                 getattr(batch, "req_pool_indices_cpu", None)
                 if batch.forward_mode.is_extend_without_speculative()

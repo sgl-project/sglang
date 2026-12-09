@@ -596,10 +596,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS must be at least 1, "
                 f"got {self.decode_seq_len_splits}"
             )
-        adaptive_scheduler_env = envs.SGLANG_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER
-        if adaptive_scheduler_env.is_set():
-            adaptive_scheduler_enabled = adaptive_scheduler_env.get()
-        else:
+        adaptive_scheduler_enabled = (
+            envs.SGLANG_ENABLE_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER.get()
+        )
+        if adaptive_scheduler_enabled is None:
             adaptive_scheduler_enabled = (
                 torch.device(self.device).type == "cuda"
                 and torch.cuda.get_device_capability(model_runner.device) == (10, 3)
@@ -616,7 +616,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
         if self.decode_adaptive_scheduler and self.decode_seq_len_splits != 1:
             raise ValueError(
-                "SGLANG_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER cannot be "
+                "SGLANG_ENABLE_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER cannot be "
                 "combined with an explicit split count above one"
             )
         if (
@@ -624,7 +624,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             and get_exec().overlap.enable_two_batch_overlap
         ):
             raise ValueError(
-                "SGLANG_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER does not yet "
+                "SGLANG_ENABLE_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER does not yet "
                 "support --enable-two-batch-overlap"
             )
         self._decode_graph_variant = TRTLLMMHACudaGraphVariant(
@@ -789,6 +789,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             return TRTLLMMHACudaGraphVariant()
         if forward_batch.seq_lens_cpu is not None:
             seq_lens = forward_batch.seq_lens_cpu.tolist()
+        elif forward_batch.kv_committed_lens_cpu is not None:
+            seq_lens = forward_batch.kv_committed_lens_cpu
         else:
             return TRTLLMMHACudaGraphVariant()
         if padded_batch_size > self._decode_num_sms:
@@ -1786,7 +1788,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             self.set_cuda_graph_variant(
                 self.select_cuda_graph_variant(forward_batch, forward_batch.batch_size)
             )
-        variant = self._decode_graph_variant
+            variant = self._decode_graph_variant
+        else:
+            # Extend and mixed forwards keep the static split, not the last decode's.
+            variant = TRTLLMMHACudaGraphVariant(
+                seq_len_splits=self.decode_seq_len_splits
+            )
         metadata = TRTLLMMHAMetadata(
             decode_seq_len_splits=variant.seq_len_splits,
             decode_reorder_requests=variant.reorder_requests,

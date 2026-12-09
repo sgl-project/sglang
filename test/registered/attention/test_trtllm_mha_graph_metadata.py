@@ -66,7 +66,7 @@ def make_xqa_backend(monkeypatch):
         trtllm_mha_backend, "resolve_window_kv_pool", lambda *args: None
     )
     monkeypatch.setattr(trtllm_mha_backend, "DEFAULT_WORKSPACE_SIZE_MB", 1)
-    monkeypatch.setenv("SGLANG_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER", "0")
+    monkeypatch.setenv("SGLANG_ENABLE_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER", "0")
     monkeypatch.setattr(
         trtllm_mha_backend, "get_buffer", lambda name, factory: factory()
     )
@@ -619,6 +619,30 @@ def test_cuda_graph_metadata_launch_runs_in_graph_hook(monkeypatch):
     backend.init_forward_metadata_out_graph(fb, in_capture=True)
     assert backend.forward_metadata is backend.decode_cuda_graph_metadata[2]
     assert backend.forward_metadata.decode_seq_len_splits == 2
+
+
+@pytest.mark.parametrize(
+    "decode_variant",
+    [
+        TRTLLMMHACudaGraphVariant(seq_len_splits=6),
+        TRTLLMMHACudaGraphVariant(reorder_requests=True),
+    ],
+)
+def test_eager_extend_ignores_the_previous_decode_variant(decode_variant):
+    """An extend forward's decode tail keeps the static split instead of the
+    variant a previous decode forward selected for its own lengths."""
+    backend = _make_backend_for_hook_test()
+    backend.decode_adaptive_scheduler = True
+    backend.set_cuda_graph_variant(decode_variant)
+    # The page-table fill is a Triton kernel; this test reads only the variant.
+    backend._fill_page_table_device = lambda *args: None
+    forward_batch = _eager_batch([30, 1], ForwardMode.EXTEND)
+    backend.runner_ids.bind_own_plan(forward_batch)
+
+    backend.init_forward_metadata(forward_batch)
+
+    assert backend.forward_metadata.decode_seq_len_splits == 1
+    assert backend.forward_metadata.decode_reorder_requests is False
 
 
 def test_single_request_skips_decode_split_preparation():

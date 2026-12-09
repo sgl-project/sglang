@@ -1519,9 +1519,9 @@ class Envs:
     # layers always run as one call.
     SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS = EnvInt(1)
     # Select a TRT-LLM MHA decode graph from host-side KV lengths: CTA-aware
-    # Split-N below one request per SM, or request reordering above it. When
-    # unset, compatible SM103 decode CUDA-graph configurations enable it.
-    SGLANG_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER = EnvBool(False)
+    # Split-N below one request per SM, or request reordering above it.
+    # Unset (None) enables it on compatible SM103 decode CUDA-graph setups.
+    SGLANG_ENABLE_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER = EnvBool(None)
     # Split the KV of each (request, KV head) of a full-attention layer across at
     # least this many CTAs in TRTLLM-GEN fixed-q-len decode/verify (not ragged
     # verify), at batch sizes >= MIN_BS. FlashInfer stops splitting once
