@@ -3,22 +3,25 @@
     python -m sglang.auto_tune.summarize_allreduce <raw dir> [<raw dir> ...] --output-dir out
 
 A raw dir is the raw results dir of the runs, or one ``<backend>_<mode>`` directory in it (see ``raw_results``). Every
-CSV found is used, so the repeated runs of a backend, which the launcher starts in a rotated order, are pooled. Runs
-measured in different setups (tp size, gfx arch, aiter pin, QuickReduce options, see ``run_meta``) are not pooled: the
-summary stops and names what differs.
+CSV found is used. A CSV is one run of a backend in a mode (``--n-runs`` of the launcher gives several, each started
+in a shuffled order) and holds its ``--n-iter`` back-to-back iterations, told apart by the ``timestamp`` column. The
+runs and iterations are pooled. Runs measured in different setups (tp size, gfx arch, aiter pin,
+QuickReduce options, see ``run_meta``) are not pooled: the summary stops and names what differs.
 
 For each mode, ``summary_<mode>.csv`` has one row per backend and size:
 
     backend  the full class name of the communicator
     size     message size in bytes
-    timing   microseconds per all-reduce: the median over all iterations of the time from the last rank's arrival
-             to the last rank's end, ``max(t1) - max(t0)`` over the ranks of that iteration, divided by the calls
-             between t0 and t1 (1 in eager, the graph's call count in graph mode). The ranks leave the barrier a
-             little apart, and a rank that left early only waits: that wait is not the backend's.
-    p90      the 90th percentile of the same per-iteration values: the tail a decode step can run into
-    runs     how many CSV files (runs) the row pools
-    rel_l2   the largest relative L2 error against a float32 all-reduce over the runs and ranks (empty for raw
-             results written before the check existed)
+    timing   microseconds per all-reduce: the median, over all timed calls of all iterations and runs, of the time
+             from the last rank's arrival to the last rank's end, ``max(t1) - max(t0)`` over the ranks, divided by
+             the calls between t0 and t1 (1 in eager, the graph's call count in graph mode). The ranks leave the
+             barrier a little apart, and a rank that left early only waits: that wait is not the backend's.
+    p90      the 90th percentile of the same values: the tail a decode step can run into
+    n_runs   how many CSV files (runs) the row pools
+    n_iter   the most iterations (told apart by the timestamp column) one of those CSVs holds. It is the launcher's
+             ``--n-iter`` unless the torchrun raised and wrote only the iterations that had finished
+    rel_l2   the largest relative L2 error against a float32 all-reduce over the iterations, runs and ranks (empty
+             for raw results written before the check existed)
     lossy    ``rel_l2`` is above ``--max-rel-l2``
 
 and ``champions_<mode>.csv`` has one row per size:
@@ -44,7 +47,7 @@ import pandas as pd
 from sglang.auto_tune.raw_results import RawResults
 from sglang.auto_tune.run_meta import RunMeta
 
-_SUMMARY_COLUMNS = ["backend", "size", "timing", "p90", "runs", "rel_l2", "lossy"]
+_SUMMARY_COLUMNS = ["backend", "size", "timing", "p90", "n_runs", "n_iter", "rel_l2", "lossy"]
 _CHAMPION_COLUMNS = ["size", "champion", "timing_champion", "runner_up", "timing_runner_up", "gain_pct"]
 DEFAULT_MAX_REL_L2 = 0.02
 DEFAULT_MIN_GAIN_PCT = 3.0
@@ -55,8 +58,14 @@ class Summary:
 
     @staticmethod
     def per_iteration(raw: pd.DataFrame) -> pd.DataFrame:
-        """One row per (size, it): microseconds per call from the last rank's arrival to the last rank's end."""
-        grouped = raw.groupby(["size", "it"])
+        """One row per (timestamp, size, it): microseconds per call from the last rank's arrival to the last rank's end.
+
+        ``it`` restarts in every iteration, the ``timestamp`` column tells the iterations of a CSV apart.
+        A CSV written before that column existed is one iteration.
+        """
+        if "timestamp" not in raw.columns:
+            raw = raw.assign(timestamp="")
+        grouped = raw.groupby(["timestamp", "size", "it"])
         duration = (grouped["t1"].max() - grouped["t0"].max()) * 1e6 / grouped["calls"].max()
         return duration.rename("duration").reset_index()
 
@@ -81,13 +90,16 @@ class Summary:
         accuracy = pd.concat(errors, ignore_index=True)
         result = {}
         for mode, frame in everything.groupby("mode"):
-            grouped = frame.groupby(["backend", "size"])["duration"]
+            by_row = frame.groupby(["backend", "size"])
+            by_row_run = frame.groupby(["backend", "size", "run"])
+            grouped = by_row["duration"]
             worst = accuracy[accuracy["mode"] == mode].groupby(["backend", "size"])["rel_l2"].max()
             table = pd.DataFrame(
                 {
                     "timing": grouped.median(),
                     "p90": grouped.quantile(0.9),
-                    "runs": frame.groupby(["backend", "size"])["run"].nunique(),
+                    "n_runs": by_row["run"].nunique(),
+                    "n_iter": by_row_run["timestamp"].nunique().groupby(["backend", "size"]).max(),
                     "rel_l2": worst,
                 }
             ).reset_index()
