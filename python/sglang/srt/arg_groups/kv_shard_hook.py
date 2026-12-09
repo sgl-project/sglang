@@ -367,6 +367,18 @@ def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) 
             "attention-CP ranks and requires --enable-prefill-cp with "
             "attn_cp_size > 1."
         )
+    elif (
+        cfg.disaggregation_transfer_backend == "mooncake"
+        and not envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+    ):
+        # Staging must be set on both servers, so prefill cannot turn it on alone.
+        logger.warning(
+            "GQA KV sharding over prefill CP on Mooncake without "
+            "SGLANG_DISAGG_STAGING_BUFFER=1: a decode server with a larger "
+            "attention TP than this server's receives each token's KV as one "
+            "small copy per layer, which is many times slower. Set "
+            "SGLANG_DISAGG_STAGING_BUFFER=1 on the prefill and decode servers."
+        )
 
     page_size = cfg.page_size if cfg.page_size is not None else 1
     if page_size <= 1:

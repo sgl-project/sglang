@@ -686,8 +686,11 @@ For GQA sharding over prefill CP with Mooncake, also set
 Prefill CP runs attention TP 1, so a decode server with a larger attention TP
 needs only part of each token's KV heads. Without staging, Mooncake sends that
 as one small copy per token per layer; with staging, each prefill rank packs its
-pages and sends them in a few large copies, which decode unpacks. The NIXL
-backend refuses staging together with sharding.
+pages and sends them in a few large copies, which decode unpacks. On four Arc
+Pro B60 (Qwen3-8B, prefill TP 2 with CP 2, decode TP 2), staging cuts time to
+first token at 8K/16K/24K prompts from 12.1/23.3/36.9 s to 1.52/3.30/5.52 s; the
+prefill server warns at startup when it is not set. The NIXL backend refuses
+staging together with sharding.
 
 Without staging, the per-token copies also depend on how fast Mooncake runs many
 small copies between XPUs. Mooncake 0.3.13 waits for each one before submitting

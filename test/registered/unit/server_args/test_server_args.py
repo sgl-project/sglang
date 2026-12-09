@@ -19,6 +19,7 @@ import torch
 import sglang.srt.server_args as server_args_module
 from sglang.srt.arg_groups import (
     kv_cache_hook,
+    kv_shard_hook,
     parallel_hook,
     pd_disaggregation_hook,
     serving_hook,
@@ -5599,6 +5600,27 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                     else:
                         with self.assertRaisesRegex(ValueError, error):
                             handle_kv_cache_sharding(args, 80 * 1024)
+
+    def test_unstaged_gqa_sharding_over_cp_on_mooncake_warns(self):
+        """Unstaged, a decode server with a larger attention TP receives the
+        sharded GQA KV as one small Mooncake copy per token per layer, 8-14x
+        slower to first token; nothing told the user to set staging."""
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                args = self._rounding_args(
+                    raw_mem_fraction=0.8, resolved_mem_fraction=0.8
+                )
+                args._model_config.attention_arch = AttentionArch.MHA
+                args.enable_prefill_cp, args.attn_cp_size = True, 2
+                with (
+                    envs.SGLANG_DISAGG_STAGING_BUFFER.override(staged),
+                    self.assertLogs(kv_shard_hook.logger, "WARNING") as logs,
+                ):
+                    # assertLogs fails on an empty capture; the staged arm logs none.
+                    kv_shard_hook.logger.warning("sentinel")
+                    handle_kv_cache_sharding(args, 80 * 1024)
+                warned = any("SGLANG_DISAGG_STAGING_BUFFER=1" in m for m in logs.output)
+                self.assertEqual(warned, not staged)
 
     def test_encoder_decoder_is_rejected_before_backend_setup(self):
         args = self._args(model_config=SimpleNamespace(is_encoder_decoder=True))
