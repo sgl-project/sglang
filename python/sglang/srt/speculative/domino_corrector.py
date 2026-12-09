@@ -274,19 +274,19 @@ class TransformerCorrector(nn.Module):
         context_kv: Optional[torch.Tensor],
         context_valid: Optional[torch.Tensor],
         *,
-        need_output: bool = True,
+        is_corrected: bool = True,
         context_ring: Optional["CorrectorContext"] = None,
         req_pool_indices: Optional[torch.Tensor] = None,
         anchor_positions: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """A slot's streams after every block: [batch, width] (stream 1 only)
-        when ``need_output`` is True, or [2 * batch, width] when False.
+        when ``is_corrected`` is True, or [2 * batch, width] when False.
 
         The streams and each step's rounding points are ``propose``'s unfused
         loop's; the launches are ``domino_rollout_fused``'s. When
-        ``need_output`` is False (a unary slot whose final streams are never
+        ``is_corrected`` is False (a unary slot whose final streams are never
         read), the last block stops right after recording its history KV. On
-        the last block when ``need_output`` is True, stream 0 is dead after
+        the last block when ``is_corrected`` is True, stream 0 is dead after
         history attention (only stream 1 feeds the output head), so cross
         attention and the MLP run on stream 1 alone.
         """
@@ -320,25 +320,25 @@ class TransformerCorrector(nn.Module):
                 block.query_key_value_t[slot],
                 **(gather_inputs if j == 0 else {}),
             )
-            stream1_only = is_last and need_output
+            stream1_only = is_last and is_corrected
             attended = corrector_history_attention(
                 qkv.view(bs, 2, 3 * width),
                 history[j],
                 slot,
                 heads=heads,
-                out_stream1_only=stream1_only,
+                stream1_only=stream1_only,
             )
-            if not need_output and is_last:
+            if not is_corrected and is_last:
                 break
-            num_s = 1 if stream1_only else 2
-            rows_out = bs * num_s
-            after_self = flat.new_empty((rows_out, width))
+            num_streams = 1 if stream1_only else 2
+            rows = bs * num_streams
+            after_self = flat.new_empty((rows, width))
             query = corrector_norm_gemm(
                 flat,
                 norms.cross_norm.weight,
                 norms.cross_norm.eps,
                 block.cross_query_t[slot],
-                res_in=attended.view(rows_out, width),
+                res_in=attended.view(rows, width),
                 w_res=block.self_out_t,
                 x_out=after_self,
                 **(
@@ -349,7 +349,7 @@ class TransformerCorrector(nn.Module):
             )
             if context_ring is not None:
                 attended = corrector_context_attention_ring(
-                    query.view(bs, num_s, width),
+                    query.view(bs, num_streams, width),
                     context_ring.kv,
                     req_pool_indices,
                     anchor_positions,
@@ -362,7 +362,7 @@ class TransformerCorrector(nn.Module):
                 )
             else:
                 attended = corrector_context_attention(
-                    query.view(bs, num_s, width),
+                    query.view(bs, num_streams, width),
                     context_kv,
                     context_valid,
                     plan.context_cos,
@@ -377,7 +377,7 @@ class TransformerCorrector(nn.Module):
                 norms.mlp_norm.weight,
                 norms.mlp_norm.eps,
                 block.gate_up_t,
-                res_in=attended.view(rows_out, width),
+                res_in=attended.view(rows, width),
                 w_res=block.cross_out_t,
                 x_out=flat,
                 act=True,
@@ -435,7 +435,7 @@ class TransformerCorrector(nn.Module):
             hidden_query, token_inputs, head_dim
         )
         # The fused rollout keeps the pool's output rows in BF16 and scores them in
-        # FP32 (corrector_cand_scores_bf16) instead of casting them all to FP32.
+        # FP32 (corrector_candidate_scores) instead of casting them all to FP32.
         bf16_candidates = (
             fused
             and candidate_ids is not None
@@ -458,15 +458,15 @@ class TransformerCorrector(nn.Module):
         previous = anchors
         picks, q_rows = [], []
         fused_head = fused and _fused_head(embed_proj, state_t)
-        use_ring_direct = fused and context_ring is not None
-        if not use_ring_direct and context_kv is None:
+        reads_ring_in_place = fused and context_ring is not None
+        if not reads_ring_in_place and context_kv is None:
             assert context_ring is not None
             context_kv, context_mask = context_ring.gather(
                 req_pool_indices, anchor_positions
             )
-        context_valid = None if use_ring_direct else context_mask.to(torch.uint8)
+        context_valid = None if reads_ring_in_place else context_mask.to(torch.uint8)
         for i in range(num_slots):
-            need_output = i >= num_unary_slots
+            is_corrected = i >= num_unary_slots
             if fused:
                 flat = self._fused_slot_blocks(
                     plan,
@@ -477,10 +477,10 @@ class TransformerCorrector(nn.Module):
                     i,
                     context_kv,
                     context_valid,
-                    need_output=need_output,
-                    context_ring=context_ring if use_ring_direct else None,
-                    req_pool_indices=req_pool_indices if use_ring_direct else None,
-                    anchor_positions=anchor_positions if use_ring_direct else None,
+                    is_corrected=is_corrected,
+                    context_ring=context_ring if reads_ring_in_place else None,
+                    req_pool_indices=req_pool_indices if reads_ring_in_place else None,
+                    anchor_positions=anchor_positions if reads_ring_in_place else None,
                 )
                 streams = flat.view(bs, -1, width)
             else:
@@ -545,10 +545,10 @@ class TransformerCorrector(nn.Module):
                 else:
                     if bf16_candidates:
                         from sglang.kernels.ops.speculative.domino_rollout_fused import (
-                            corrector_cand_scores_bf16,
+                            corrector_candidate_scores,
                         )
 
-                        scores = corrector_cand_scores_bf16(
+                        scores = corrector_candidate_scores(
                             scores, candidate_weight, correction
                         )
                     else:
@@ -858,7 +858,7 @@ class CorrectorDraftSampler:
         req_indices = req_pool_indices[:bs]
         ring = self.context.ring
         # The fused rollout reads an unpaged ring in place (corrector_context_attention_ring).
-        use_ring_direct = (
+        reads_ring_in_place = (
             self.corrector.fused_rollout
             and hidden_states.is_cuda
             and not ring.paged
@@ -866,7 +866,7 @@ class CorrectorDraftSampler:
             and ring.dcp_size == 1
             and ring.rows_per_req == self.corrector.context_window
         )
-        if use_ring_direct:
+        if reads_ring_in_place:
             context_kv = context_mask = None
         else:
             context_kv, context_mask = self.context.gather(
@@ -894,9 +894,9 @@ class CorrectorDraftSampler:
             unary_scores=unary_scores,
             candidate_ids=candidate_ids,
             sampling=sampling,
-            context_ring=self.context if use_ring_direct else None,
-            req_pool_indices=req_indices if use_ring_direct else None,
-            anchor_positions=anchor_positions if use_ring_direct else None,
+            context_ring=self.context if reads_ring_in_place else None,
+            req_pool_indices=req_indices if reads_ring_in_place else None,
+            anchor_positions=anchor_positions if reads_ring_in_place else None,
         )
         if q_rows is None:
             return tokens, None, None

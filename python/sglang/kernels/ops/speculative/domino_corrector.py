@@ -36,11 +36,11 @@ def _history_attention_kernel(
     HEAD_DIM: tl.constexpr,
     SLOTS: tl.constexpr,
     BLOCK_SLOTS: tl.constexpr,
-    OUT_STREAM1_ONLY: tl.constexpr,
+    STREAM1_ONLY: tl.constexpr,
 ):
     pid = tl.program_id(0)
     head = pid % HEADS
-    if OUT_STREAM1_ONLY:
+    if STREAM1_ONLY:
         stream = 1
         request = pid // HEADS
     else:
@@ -57,7 +57,7 @@ def _history_attention_kernel(
     # [request, head, slot, 2 * HEAD_DIM]. The other stream reads this slot from
     # QKV above, never from HISTORY, so the store races with no load.
     past = HISTORY + (request * HEADS + head) * SLOTS * 2 * HEAD_DIM
-    if OUT_STREAM1_ONLY:
+    if STREAM1_ONLY:
         tl.store(past + slot * 2 * HEAD_DIM + dim, key)
         tl.store(past + slot * 2 * HEAD_DIM + HEAD_DIM + dim, value)
     else:
@@ -78,7 +78,7 @@ def _history_attention_kernel(
     weight = tl.exp(score - top)
     attended = tl.sum(weights[:, None] * values, axis=0) + weight * value.to(tl.float32)
     attended = attended / (tl.sum(weights, axis=0) + weight)
-    out_row = request if OUT_STREAM1_ONLY else (request * 2 + stream)
+    out_row = request if STREAM1_ONLY else (request * 2 + stream)
     tl.store(OUT + out_row * WIDTH + head * HEAD_DIM + dim, attended)
 
 
@@ -277,15 +277,15 @@ def corrector_history_attention(
     slot: int,
     *,
     heads: int,
-    out_stream1_only: bool = False,
+    stream1_only: bool = False,
 ) -> torch.Tensor:
-    """Attend a slot's two streams (or only stream 1 when ``out_stream1_only``)
+    """Attend a slot's two streams (or only stream 1 when ``stream1_only``)
     to the slots up to it, and record the slot's token-stream KV.
 
     ``qkv`` is [batch, 2 streams, 3 * width]: a stream's query, then each head's
     key and value. ``history`` is [batch, heads, slots, 2 * head_dim], a slot's key
     then its value: slot ``slot`` is written from the token stream (0) and the
-    slots before it are read. Returns [batch, 1 if out_stream1_only else 2, width].
+    slots before it are read. Returns [batch, 1 if stream1_only else 2, width].
     """
     bs, streams, triple = qkv.shape
     width = triple // 3
@@ -294,10 +294,10 @@ def corrector_history_attention(
     assert streams == 2 and triple == 3 * width and 0 <= slot < slots
     assert history.shape == (bs, heads, slots, 2 * head_dim)
     assert history.dtype == qkv.dtype and history.is_contiguous()
-    out_streams = 1 if out_stream1_only else 2
-    out = qkv.new_empty((bs, out_streams, width))
+    num_streams = 1 if stream1_only else 2
+    out = qkv.new_empty((bs, num_streams, width))
     if bs:
-        _history_attention_kernel[(bs * out_streams * heads,)](
+        _history_attention_kernel[(bs * num_streams * heads,)](
             qkv,
             history,
             out,
@@ -307,7 +307,7 @@ def corrector_history_attention(
             HEAD_DIM=head_dim,
             SLOTS=slots,
             BLOCK_SLOTS=triton.next_power_of_2(slots),
-            OUT_STREAM1_ONLY=out_stream1_only,
+            STREAM1_ONLY=stream1_only,
             num_warps=1,
         )
     return out

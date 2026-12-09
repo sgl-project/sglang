@@ -11,7 +11,7 @@ from sglang.kernels.ops.speculative import domino_rollout_fused
 from sglang.kernels.ops.speculative.domino_rollout_fused import (
     MAX_ROWS,
     MIN_WIDTH,
-    corrector_cand_scores_bf16,
+    corrector_candidate_scores,
     corrector_head_correction,
     corrector_norm_gemm,
     corrector_residual,
@@ -180,7 +180,7 @@ def test_bf16_candidate_scores_match_the_fp32_baddbmm(bs, pool, emb):
     correction = _randn((bs, emb), gen).float()
     # a slot of [batch, slots, K]: strided rows
     unary = _randn((bs, 3, pool), gen)[:, 1]
-    out = corrector_cand_scores_bf16(unary, candidates, correction)
+    out = corrector_candidate_scores(unary, candidates, correction)
     ref = torch.baddbmm(
         unary.float()[:, :, None], candidates.float(), correction[:, :, None]
     )[:, :, 0]

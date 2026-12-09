@@ -185,35 +185,35 @@ def _head_correction_kernel(
 
 
 @triton.jit
-def _cand_scores_bf16_kernel(
-    UNARY,  # [bs, ..., K] bf16 or fp32, row stride unary_s0
-    CAND_W,  # [bs, K, EMB] bf16/fp32 contiguous
-    CORR,  # [bs, EMB] fp32 contiguous
-    OUT,  # [bs, K] fp32 contiguous
-    unary_s0,
-    K,
+def _candidate_scores_kernel(
+    UNARY,  # request b's [POOL] scores at UNARY + b * unary_stride
+    unary_stride,
+    CANDIDATE_W,  # [requests, POOL, EMB]
+    CORRECTION,  # [requests, EMB] FP32
+    OUT,  # [requests, POOL] FP32
+    POOL,
     EMB: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    E_TILE: tl.constexpr,
+    BLOCK_POOL: tl.constexpr,
+    EMB_TILE: tl.constexpr,
 ):
-    b = tl.program_id(0).to(tl.int64)
-    kt = tl.program_id(1)
-    k_offs = kt * BLOCK_K + tl.arange(0, BLOCK_K)
-    k_mask = k_offs < K
-    acc = tl.load(UNARY + b * unary_s0 + k_offs, mask=k_mask, other=0.0).to(tl.float32)
-    w_base = CAND_W + (b * K + k_offs[:, None].to(tl.int64)) * EMB
-    c_base = CORR + b * EMB
-    for e_start in range(0, EMB, E_TILE):
-        e_offs = e_start + tl.arange(0, E_TILE)
-        e_mask = e_offs < EMB
-        c = tl.load(c_base + e_offs, mask=e_mask, other=0.0).to(tl.float32)
+    request = tl.program_id(0).to(tl.int64)
+    candidate = tl.program_id(1) * BLOCK_POOL + tl.arange(0, BLOCK_POOL)
+    inside = candidate < POOL
+    acc = tl.load(UNARY + request * unary_stride + candidate, mask=inside, other=0.0)
+    acc = acc.to(tl.float32)
+    rows = CANDIDATE_W + (request * POOL + candidate[:, None].to(tl.int64)) * EMB
+    correction = CORRECTION + request * EMB
+    for emb_start in range(0, EMB, EMB_TILE):
+        emb = emb_start + tl.arange(0, EMB_TILE)
+        emb_inside = emb < EMB
+        c = tl.load(correction + emb, mask=emb_inside, other=0.0).to(tl.float32)
         w = tl.load(
-            w_base + e_offs[None, :],
-            mask=k_mask[:, None] & e_mask[None, :],
+            rows + emb[None, :],
+            mask=inside[:, None] & emb_inside[None, :],
             other=0.0,
         ).to(tl.float32)
         acc += tl.sum(w * c[None, :], axis=1)
-    tl.store(OUT + b * K + k_offs, acc, mask=k_mask)
+    tl.store(OUT + request * POOL + candidate, acc, mask=inside)
 
 
 def _check_streams(x: torch.Tensor) -> tuple[int, int]:
@@ -374,35 +374,35 @@ def corrector_head_correction(
     return out
 
 
-def corrector_cand_scores_bf16(
-    unary_scores_slot: torch.Tensor,
+def corrector_candidate_scores(
+    unary_scores: torch.Tensor,
     candidate_weight: torch.Tensor,
     correction: torch.Tensor,
 ) -> torch.Tensor:
-    """Compute ``unary_scores_slot.float() + candidate_weight.float() @ correction``
-    in FP32 while keeping ``candidate_weight`` [bs, K, emb] in BF16 (halving HBM
-    bandwidth and eliminating the per-step 50 MB FP32 cast).
+    """``unary_scores + candidate_weight @ correction``, [requests, K] FP32.
+
+    ``candidate_weight`` [requests, K, emb] is read in its own dtype and widened
+    in registers, so a BF16 pool is never copied to FP32.
     """
-    bs, k, emb = candidate_weight.shape
-    assert unary_scores_slot.is_cuda and unary_scores_slot.shape == (bs, k)
-    assert unary_scores_slot.stride(1) == 1
+    bs, pool, emb = candidate_weight.shape
+    assert unary_scores.is_cuda and unary_scores.shape == (bs, pool)
+    assert unary_scores.stride(1) == 1
     assert candidate_weight.is_cuda and candidate_weight.is_contiguous()
     assert correction.is_cuda and correction.is_contiguous()
     assert correction.shape == (bs, emb) and correction.dtype == torch.float32
-    out = torch.empty((bs, k), dtype=torch.float32, device=candidate_weight.device)
-    if bs and k:
-        block_k = 64
-        e_tile = min(64, triton.next_power_of_2(emb))
-        _cand_scores_bf16_kernel[(bs, triton.cdiv(k, block_k))](
-            unary_scores_slot,
+    out = torch.empty((bs, pool), dtype=torch.float32, device=candidate_weight.device)
+    if bs and pool:
+        block_pool = 64
+        _candidate_scores_kernel[(bs, triton.cdiv(pool, block_pool))](
+            unary_scores,
+            unary_scores.stride(0),
             candidate_weight,
             correction,
             out,
-            unary_scores_slot.stride(0),
-            k,
+            pool,
             EMB=emb,
-            BLOCK_K=block_k,
-            E_TILE=e_tile,
+            BLOCK_POOL=block_pool,
+            EMB_TILE=min(64, triton.next_power_of_2(emb)),
             num_warps=4,
         )
     return out
