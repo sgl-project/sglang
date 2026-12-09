@@ -1,10 +1,3 @@
-"""Sparse-attention (DSA) decode context parallelism on Intel XPU.
-
-The dense MLA DCP tests never reach the sparse route, where every rank selects
-the same top-k from a replicated index-K cache, attends only the selected slots
-it owns, and the model merges the partials by their LSE.
-"""
-
 import json
 import math
 import unittest
@@ -19,11 +12,8 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-# 4 GPUs: the class holds a dcp=1 and a dcp=2 server at once, each tp=2.
 register_xpu_ci(est_time=900, suite="nightly-kernel-main-test-4-gpu-xpu", nightly=True)
 
-# kv_lora_rank 512 and qk_rope_head_dim 64, the one MLA shape the XPU sparse
-# kernel takes. Random weights, so this pins the route rather than accuracy.
 MODEL_PATH = "yujiepan/glm-moe-dsa-tiny-random"
 
 TP_SIZE = 2
@@ -48,13 +38,10 @@ _PROMPTS = [
     "The capital city of France is",
     "Question: What is 17 multiplied by 23? Answer:",
     "In 1969, humans first landed on",
-    # Several prefill chunks, so the sparse prefill merge runs over owned slots.
     "Summarize the following notes. "
     + "The quarterly logistics report showed no material change in throughput. " * 120,
 ]
 
-# Untrained weights put the top logprobs within ~1e-3 of each other, so the
-# argmax can flip on a reordered merge; the logprob itself is what is pinned.
 _LOGPROB_TOL = 0.05
 
 
@@ -129,6 +116,8 @@ class TestGlmMoeDsaDcpParityXPU(CustomTestCase):
         self.assertEqual(info["attention_backend"], "dsa")
         self.assertEqual(info["dsa_prefill_backend"], "intel_xpu")
         self.assertEqual(info["dsa_decode_backend"], "intel_xpu")
+        self.assertEqual(info["dcp_comm_backend"], "a2a")
+        self.assertTrue(info["dcp_replicate_q_proj"])
 
     def test_logprob_parity(self):
         for prompt in _PROMPTS:

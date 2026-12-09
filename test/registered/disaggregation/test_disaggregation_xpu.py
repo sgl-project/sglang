@@ -31,8 +31,6 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
 from sglang.test.test_utils import DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN, is_in_ci
 
 register_xpu_ci(est_time=300, suite="nightly-kernel-main-test-2-gpu-xpu", nightly=True)
-# The DCP decode class below is tp=2 prefill plus tp=2 dcp=2 decode, so it only
-# runs where four cards are visible.
 register_xpu_ci(est_time=600, suite="nightly-kernel-main-test-4-gpu-xpu", nightly=True)
 
 _XPU_AVAILABLE = torch.xpu.is_available()
@@ -208,28 +206,35 @@ class TestDisaggregationNixlBasic(
 class TestDisaggregationNixlDcpDecode(
     _DisaggregationXpuTestMixin, PDDisaggregationServerBase
 ):
-    """Prefill tp=2 dcp=1 handing KV to a decode tp=2 dcp=2 side.
-
-    The decode side owns every other page slot per rank, so the prefill side
-    packs the rows each rank owns and sends them as one buffer. A row delivered
-    to the wrong rank is read back as another token's KV, which changes the
-    greedy answer rather than failing loudly.
-    """
-
     transfer_backend_name = "nixl"
     backend_module = "nixl._api"
-    # Relayout from dcp=1 to dcp>1 is an MLA-only path; Qwen would be refused.
-    # Same model as the non-PD XPU DCP tests, so a failure here is about P/D.
     model_name = "deepseek-ai/DeepSeek-V2-Lite"
     prefill_tp_size = 2
     decode_tp_size = 2
     decode_base_gpu_id = 2
     decode_dcp_size = 2
     min_xpu_device_count = 4
+    capture_per_side_logs = True
 
-    def test_decode_side_runs_dcp(self):
+    def test_kv_sent_through_dcp_pack(self):
         info = requests.get(self.decode_url + "/server_info", timeout=60).json()
         self.assertEqual(info.get("dcp_size"), 2, info.get("dcp_size"))
+        response = requests.post(
+            self.lb_url + "/generate",
+            json={
+                "text": "The capital of France is",
+                "sampling_params": {"temperature": 0, "max_new_tokens": 4},
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        deadline = time.monotonic() + 10
+        while (
+            "PD DCP pack buffers allocated"
+            not in (log := self._prefill_stderr_buf.getvalue())
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.5)
+        self.assertIn("PD DCP pack buffers allocated", log)
 
 
 if __name__ == "__main__":
