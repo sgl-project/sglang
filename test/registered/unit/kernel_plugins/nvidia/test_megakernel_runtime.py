@@ -613,7 +613,7 @@ class TestDSparkBinding(CustomTestCase):
 
     def test_only_a_build_naming_a_runtime_binds_one(self):
         names = SimpleNamespace(dspark_runtime="_fakes:FakeDSparkRuntime")
-        with self.assertLogs(dspark_runtime_binding.logger, "WARNING") as logs:
+        with self.assertLogs(dspark_runtime_binding.logger, "INFO") as logs:
             self.assertIsNone(self._bind(SimpleNamespace()))
         self.assertIn("offers no DSpark runtime", "".join(logs.output))
         with (

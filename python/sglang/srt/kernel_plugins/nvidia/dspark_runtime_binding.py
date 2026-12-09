@@ -141,8 +141,14 @@ def bind_dspark_runtime(
     attn_dp = get_parallel().attn_dp_enabled
     megakernel_agree((path, attn_dp), what="DSPARK runtime")
     if built is not None and not offers and get_parallel().tp_rank == 0:
-        logger.warning(
+        logger.info(
             "%s: the megakernel offers no DSpark runtime; DSpark phases run stock",
+            FLAG,
+        )
+    if path and attn_dp and get_parallel().tp_rank == 0:
+        logger.info(
+            "%s: DSpark phases run stock under attention DP, whose ranks hold "
+            "different batches",
             FLAG,
         )
     if not path or attn_dp:
