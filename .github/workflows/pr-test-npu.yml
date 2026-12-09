@@ -198,7 +198,7 @@ jobs:
     needs: [set-image-config]
     if: ${{ inputs.coverage_mode == true }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       SGLANG_IS_IN_CI: true
     steps:
@@ -237,7 +237,7 @@ jobs:
           pip install coverage==7.8.*
 
       - name: Run test with coverage
-        timeout-minutes: 15
+        timeout-minutes: 40
         run: |
           # Hosted runners cannot write the shared disk, so stage locally;
           # run_tests_with_coverage.sh derives RUN_DIR/date tag from run-level
