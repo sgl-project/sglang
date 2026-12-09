@@ -272,6 +272,10 @@ def _report(scheduler, status_dir, result: dict) -> str:
     return text
 
 
+def _cpu_backend(scheduler) -> str:
+    return dist.get_backend(scheduler.tp_group.cpu_group)
+
+
 def _preflight(scheduler, runner, slot):
     if not _enabled():
         raise RuntimeError(
@@ -282,6 +286,12 @@ def _preflight(scheduler, runner, slot):
     # attention DP groups) could go on serving different forwards.
     if parallel.num_dp_ranks > 1 or parallel.pp_size > 1:
         raise RuntimeError("forward hot reload supports tensor parallelism only")
+    backend = _cpu_backend(scheduler)
+    if backend != dist.Backend.GLOO:
+        # The capture exit check is a monitored barrier, which only Gloo has.
+        raise RuntimeError(
+            f"forward hot reload needs a Gloo TP CPU group, not {backend}"
+        )
     if _has_prefill_graph(runner):
         # Prefill graphs replay the decoder layers and never call model.forward,
         # so a swapped forward would be skipped on prefill.
@@ -443,7 +453,10 @@ def restore_forward(scheduler, *, status_dir=None) -> str:
     if slot.active != ORIGINAL:
         custom_ar_capture = custom_allreduce.capture_mode()
         calls = _every_rank(scheduler, dict(slot.calls))
-        if _teardown(slot.active) is None:
+        # Every rank takes the same path, also when only some of them define
+        # teardown(): the others run none inside the same gather.
+        needs_teardown = _every_rank(scheduler, _teardown(slot.active) is not None)
+        if not any(needs_teardown):
             capture_s = _swap(scheduler, runner, slot, slot.original, ORIGINAL)
         else:
             # Once teardown() has run the candidate cannot serve again: the

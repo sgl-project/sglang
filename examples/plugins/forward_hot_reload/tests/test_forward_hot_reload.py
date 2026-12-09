@@ -80,6 +80,15 @@ CANDIDATES = {
         "    torch._forward_hot_reload_test_patch = False\n"
         "def make_forward(orig):\n    return 3\n"
     ),
+    "teardown_on_rank_0": (
+        "import torch\n"
+        "import torch.distributed as dist\n"
+        "torch._forward_hot_reload_test_patch = dist.get_rank() == 0\n"
+        "if dist.get_rank() == 0:\n"
+        "    def teardown():\n"
+        "        torch._forward_hot_reload_test_patch = False\n"
+        "def make_forward(orig):\n    return lambda x: orig(x) + 1\n"
+    ),
     "teardown_fails_on_rank_1": (
         "import torch.distributed as dist\n"
         "def teardown():\n"
@@ -321,6 +330,21 @@ def rank_main(rank, root):
             runner, scheduler = engine()
             with case.assertRaisesRegex(SystemExit, "make_forward changed the weights"):
                 load(scheduler, "weights")
+
+            # A candidate that defines teardown() on rank 0 only: both ranks
+            # take the teardown path together, rank 1 running none.
+            runner, scheduler = engine()
+            load(scheduler, "teardown_on_rank_0")
+            back = json.loads(fhr.restore_forward(scheduler))
+            assert back["active"] == fhr.ORIGINAL and runner.replay(x).item() == 6
+            assert torch._forward_hot_reload_test_patch is False
+
+            # A TP CPU group other than Gloo cannot run the capture exit check.
+            runner, scheduler = engine()
+            with patch.object(fhr, "_cpu_backend", return_value="mooncake-cpu"):
+                with case.assertRaisesRegex(RuntimeError, "needs a Gloo TP CPU group"):
+                    load(scheduler, "plain")
+            assert runner.replay(x).item() == 6
 
             # A teardown that fails on one rank leaves the ranks in different
             # states, so the engine stops.
