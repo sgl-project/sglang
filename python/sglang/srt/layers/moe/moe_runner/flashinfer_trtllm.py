@@ -4,7 +4,7 @@ import contextvars
 import functools
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Generator, Optional, cast
+from typing import TYPE_CHECKING, Any, Generator, NamedTuple, Optional, cast
 
 import torch
 from packaging.version import Version
@@ -761,33 +761,24 @@ def align_mxfp8_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
     w13_scale_shuffle_row_indices = cache["w13_scale_shuffle_row_indices"]
     w2_scale_shuffle_row_indices = cache["w2_scale_shuffle_row_indices"]
 
-    w13_shuffled_u8 = torch.empty_like(w13_weight_u8)
-    w2_shuffled_u8 = torch.empty_like(w2_weight_u8)
-    w13_scale_shuffled = torch.empty_like(w13_scale)
-    w2_scale_shuffled = torch.empty_like(w2_scale)
-
-    for i in range(num_experts):
-        w13_interleaved_u8 = w13_weight_u8[i].index_select(0, reorder_row_indices)
-        w13_scale_interleaved = w13_scale[i].index_select(0, reorder_row_indices)
-
-        w13_shuffled_u8[i].copy_(
-            w13_interleaved_u8.index_select(0, w13_shuffle_row_indices)
-        )
-        w2_shuffled_u8[i].copy_(w2_weight_u8[i].index_select(0, w2_shuffle_row_indices))
-
-        w13_scale_linear = w13_scale_interleaved.reshape(gate_up_dim, -1)
-        w13_scale_shuffled[i].copy_(
-            block_scale_interleave(
-                w13_scale_linear.index_select(0, w13_scale_shuffle_row_indices)
-            ).reshape_as(w13_scale_shuffled[i])
-        )
-
-        w2_scale_linear = w2_scale[i].reshape(hidden_size, -1)
-        w2_scale_shuffled[i].copy_(
-            block_scale_interleave(
-                w2_scale_linear.index_select(0, w2_scale_shuffle_row_indices)
-            ).reshape_as(w2_scale_shuffled[i])
-        )
+    # Every expert takes the same row permutation, so permute the whole stack;
+    # block_scale_interleave swizzles a 3D input expert by expert.
+    w13_row_indices = reorder_row_indices.index_select(0, w13_shuffle_row_indices)
+    w13_scale_row_indices = reorder_row_indices.index_select(
+        0, w13_scale_shuffle_row_indices
+    )
+    w13_shuffled_u8 = w13_weight_u8.index_select(1, w13_row_indices)
+    w2_shuffled_u8 = w2_weight_u8.index_select(1, w2_shuffle_row_indices)
+    w13_scale_shuffled = block_scale_interleave(
+        w13_scale.reshape(num_experts, gate_up_dim, -1)
+        .index_select(1, w13_scale_row_indices)
+        .contiguous()
+    ).reshape_as(w13_scale)
+    w2_scale_shuffled = block_scale_interleave(
+        w2_scale.reshape(num_experts, hidden_size, -1)
+        .index_select(1, w2_scale_shuffle_row_indices)
+        .contiguous()
+    ).reshape_as(w2_scale)
 
     # Keep parameter identities stable for CUDA graph capture reuse.
     copy_or_rebind_param(layer, "w13_weight", w13_shuffled_u8.view(torch.float8_e4m3fn))
@@ -1126,8 +1117,13 @@ def _run_fp8_per_tensor_scale_moe(
     else:
         assert TopKOutputChecker.format_is_bypassed(topk_output)
         config = topk_output.topk_config
+        # DeepSeekV3 routing picks experts from sigmoid(logits) + bias; keep the
+        # gate's FP32 logits so close scores aren't rounded together in BF16.
+        routing_logits = topk_output.router_logits
+        if quant_info.routing_method_type != RoutingMethodType.DeepSeekV3:
+            routing_logits = routing_logits.to(torch.bfloat16)
         result = trtllm_fp8_per_tensor_scale_moe_wrapper(
-            routing_logits=topk_output.router_logits.to(torch.bfloat16),
+            routing_logits=routing_logits,
             routing_bias=config.correction_bias,
             top_k=config.top_k,
             n_group=config.num_expert_group,
@@ -1212,11 +1208,18 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                 a_sf_t = dispatch_output.hidden_states_scale
                 a_sf_t = a_sf_t.reshape(hidden_states.shape[0], -1).contiguous()
             else:
+                from sglang.srt.layers.quantization.batch_invariant_quant import (
+                    use_flashinfer_bi_quantizers,
+                )
                 from sglang.srt.layers.quantization.fp8_utils import (
                     flashinfer_mxfp8_quantize,
                 )
 
-                a_q, a_sf = flashinfer_mxfp8_quantize(hidden_states, False)
+                a_q, a_sf = flashinfer_mxfp8_quantize(
+                    hidden_states,
+                    False,
+                    batch_invariant=use_flashinfer_bi_quantizers(hidden_states.device),
+                )
                 # FlashInfer TRT-LLM MxFP8 expects token-major activation scales:
                 # [num_tokens, hidden_size // 32] (no transpose).
                 a_sf_t = (
@@ -1409,7 +1412,6 @@ class FlashInferTrtllmGenMxfp4MoeQuantInfo(MoeQuantInfo):
 
     hidden_size: int
     flashinfer_mxfp4_moe_precision: str
-    routing_bias: Optional[torch.Tensor] = None
     # CUDA MXFP4 decode MoE kernels usable for this layer (cuda_mxfp4_decode_moe_supported)
     use_cuda_mxfp4_decode_moe: bool = False
 
@@ -1654,6 +1656,11 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         top_k = topk_output.topk_ids.shape[1]
         router_logits = None
     else:
+        # SiTU (Kimi-K3) computes its top-k in FP32 in SGLang (kimi_k3.py forces
+        # STANDARD) and passes only the selected experts to this runner.
+        assert runner_config.activation != "situ", (
+            "SiTU MXFP4 MoE needs precomputed (standard) top-k"
+        )
         top_k = topk_output.topk_config.top_k
         router_logits = topk_output.router_logits
 
@@ -1712,7 +1719,6 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         return StandardCombineInput(hidden_states=symm_output)
 
     if runner_config.activation == "situ":
-        from flashinfer import trtllm_fp4_block_scale_moe
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
         from flashinfer.tllm_enums import ActivationType, RoutingMethodType
 
@@ -1748,72 +1754,17 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
                 return StandardCombineInput(hidden_states=result)
             return StandardCombineInput(hidden_states=symm_output)
 
-        if is_standard:
-            routing = (
-                prepared_packed_topk
-                if prepared_packed_topk is not None
-                else _get_routing_for_flashinfer_routed(topk_output)
-            )
-            routed_top_k = _routing_top_k(routing)
+        routing = (
+            prepared_packed_topk
+            if prepared_packed_topk is not None
+            else _get_routing_for_flashinfer_routed(topk_output)
+        )
+        routed_top_k = _routing_top_k(routing)
 
-            defer_finalize = _deferred_finalize_enabled.get()
-            result = trtllm_fp4_block_scale_routed_moe(
-                topk_ids=routing,
-                routing_bias=None,
-                hidden_states=x_quant,
-                hidden_states_scale=x_scale,
-                gemm1_weights=quant_info.w13_weight,
-                gemm1_weights_scale=quant_info.w13_weight_scale,
-                gemm1_bias=None,
-                gemm1_alpha=quant_info.gemm1_alpha,
-                gemm1_beta=quant_info.gemm1_clamp_limit,
-                gemm1_clamp_limit=None,
-                gemm2_weights=quant_info.w2_weight,
-                gemm2_weights_scale=quant_info.w2_weight_scale,
-                gemm2_bias=None,
-                output1_scale_scalar=None,
-                output1_scale_gate_scalar=None,
-                output2_scale_scalar=None,
-                num_experts=quant_info.global_num_experts,
-                top_k=routed_top_k,
-                n_group=None,
-                topk_group=None,
-                intermediate_size=quant_info.intermediate_size_per_partition,
-                local_expert_offset=quant_info.local_expert_offset,
-                local_num_experts=quant_info.local_num_experts,
-                routed_scaling_factor=None,
-                routing_method_type=RoutingMethodType.TopK.value,
-                activation_type=ActivationType.Situ.value,
-                tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
-                output=symm_output,
-                do_finalize=not defer_finalize,
-                enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
-                # flashinfer rejects workspace_buffer with do_finalize=False.
-                workspace_buffer=(
-                    None
-                    if defer_finalize
-                    else get_resources().buffers.get(_MXFP4_MOE_WORKSPACE)
-                ),
-            )
-            if defer_finalize:
-                gemm2_out, topk_weights, expanded_idx = result
-                result = FlashInferTrtllmDeferredFinalizeOutput(
-                    gemm2_out=gemm2_out,
-                    expert_weights=topk_weights,
-                    expanded_idx_to_permuted_idx=expanded_idx,
-                    top_k=routed_top_k,
-                )
-                return StandardCombineInput(hidden_states=result)
-            # The finalized kernel writes to its explicit output argument. Do
-            # not propagate the FFI return tensor: some SiTU runner versions
-            # return a distinct wrapper/allocation even though symm_output
-            # contains the published result. Returning the destination makes
-            # the pointer contract explicit for K3's zero-copy latent buffer.
-            return StandardCombineInput(hidden_states=symm_output)
-
-        trtllm_fp4_block_scale_moe(
-            routing_logits=router_logits.to(torch.bfloat16).contiguous(),
-            routing_bias=quant_info.routing_bias,
+        defer_finalize = _deferred_finalize_enabled.get()
+        result = trtllm_fp4_block_scale_routed_moe(
+            topk_ids=routing,
+            routing_bias=None,
             hidden_states=x_quant,
             hidden_states_scale=x_scale,
             gemm1_weights=quant_info.w13_weight,
@@ -1829,23 +1780,40 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
             output1_scale_gate_scalar=None,
             output2_scale_scalar=None,
             num_experts=quant_info.global_num_experts,
-            top_k=top_k,
-            n_group=topk_output.topk_config.num_expert_group,
-            topk_group=topk_output.topk_config.topk_group,
+            top_k=routed_top_k,
+            n_group=None,
+            topk_group=None,
             intermediate_size=quant_info.intermediate_size_per_partition,
-            routed_scaling_factor=(
-                topk_output.topk_config.routed_scaling_factor or 1.0
-            ),
-            routing_method_type=RoutingMethodType.DeepSeekV3.value,
-            activation_type=ActivationType.Situ.value,
-            norm_topk_prob=topk_output.topk_config.renormalize,
             local_expert_offset=quant_info.local_expert_offset,
             local_num_experts=quant_info.local_num_experts,
+            routed_scaling_factor=None,
+            routing_method_type=RoutingMethodType.TopK.value,
+            activation_type=ActivationType.Situ.value,
             tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
             output=symm_output,
+            do_finalize=not defer_finalize,
             enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
-            workspace_buffer=get_resources().buffers.get(_MXFP4_MOE_WORKSPACE),
+            # flashinfer rejects workspace_buffer with do_finalize=False.
+            workspace_buffer=(
+                None
+                if defer_finalize
+                else get_resources().buffers.get(_MXFP4_MOE_WORKSPACE)
+            ),
         )
+        if defer_finalize:
+            gemm2_out, topk_weights, expanded_idx = result
+            result = FlashInferTrtllmDeferredFinalizeOutput(
+                gemm2_out=gemm2_out,
+                expert_weights=topk_weights,
+                expanded_idx_to_permuted_idx=expanded_idx,
+                top_k=routed_top_k,
+            )
+            return StandardCombineInput(hidden_states=result)
+        # The finalized kernel writes to its explicit output argument. Do
+        # not propagate the FFI return tensor: some SiTU runner versions
+        # return a distinct wrapper/allocation even though symm_output
+        # contains the published result. Returning the destination makes
+        # the pointer contract explicit for K3's zero-copy latent buffer.
         return StandardCombineInput(hidden_states=symm_output)
 
     from flashinfer import trtllm_fp4_block_scale_moe
@@ -1914,6 +1882,52 @@ class FlashInferTrtllmFp4MoeQuantInfo(MoeQuantInfo):
     gemm1_alpha: Optional[torch.Tensor] = None
     gemm1_beta: Optional[torch.Tensor] = None
     gemm1_clamp_limit: Optional[torch.Tensor] = None
+
+
+class Nvfp4PerTokenInputPreQuant(NamedTuple):
+    """``quantize_nvfp4_per_token_input`` of the routed input, made ahead of the
+    MoE call. ``ready`` is recorded on the producing stream; the consumer waits on
+    it before the MoE kernels."""
+
+    x_fp4: torch.Tensor
+    x_sf: torch.Tensor
+    per_token_scale: torch.Tensor
+    ready: Optional[torch.cuda.Event] = None
+
+
+def quantize_nvfp4_per_token_input(
+    hidden_states: torch.Tensor,
+) -> Nvfp4PerTokenInputPreQuant:
+    """Per-token NVFP4 activation quant of the TRTLLM-Gen routed input:
+    ``([T, H/2] uint8, [T, H/16] e4m3 linear scales, per-token fp32 scale)``."""
+    from flashinfer import SfLayout, nvfp4_quantize
+
+    e4m3_max = 448.0
+    if (
+        envs.FLASHINFER_NVFP4_4OVER6.get()
+        and envs.FLASHINFER_NVFP4_4OVER6_E4M3_USE_256.get()
+    ):
+        e4m3_max = 256.0
+
+    global_scale_inv = torch.full(
+        (1,),
+        1.0 / (e4m3_max * 6.0),
+        dtype=torch.float32,
+        device=hidden_states.device,
+    )
+    hs_fp4_bytes, hs_sf_bytes, per_token_scale = nvfp4_quantize(
+        hidden_states,
+        global_scale_inv,
+        sfLayout=SfLayout.layout_linear,
+        per_token_activation=True,
+        backend="cute-dsl",
+    )
+    seq_len, hidden_size = hidden_states.shape
+    return Nvfp4PerTokenInputPreQuant(
+        hs_fp4_bytes.reshape(seq_len, hidden_size // 2),
+        hs_sf_bytes.view(torch.float8_e4m3fn).reshape(seq_len, hidden_size // 16),
+        per_token_scale,
+    )
 
 
 def quantize_hidden_states_fp4(
@@ -2022,34 +2036,24 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
         hs_fp4 = hidden_states
         hs_scale_linear = hidden_states_scale
     elif quant_info.use_per_token_activation:
-        from flashinfer import SfLayout, nvfp4_quantize
-
-        e4m3_max = 448.0
-        if (
-            envs.FLASHINFER_NVFP4_4OVER6.get()
-            and envs.FLASHINFER_NVFP4_4OVER6_E4M3_USE_256.get()
-        ):
-            e4m3_max = 256.0
-
-        global_scale_inv = torch.full(
-            (1,),
-            1.0 / (e4m3_max * 6.0),
-            dtype=torch.float32,
-            device=hidden_states.device,
-        )
-        hs_fp4_bytes, hs_sf_bytes, per_token_scale = nvfp4_quantize(
-            hidden_states,
-            global_scale_inv,
-            sfLayout=SfLayout.layout_linear,
-            per_token_activation=True,
-            backend="cute-dsl",
-        )
-
-        seq_len, hidden_size = hidden_states.shape
-        hs_fp4 = hs_fp4_bytes.reshape(seq_len, hidden_size // 2)
-        hs_scale_linear = hs_sf_bytes.view(torch.float8_e4m3fn).reshape(
-            seq_len, hidden_size // 16
-        )
+        pre_quant = dispatch_output.hidden_states_pre_quant
+        if isinstance(pre_quant, Nvfp4PerTokenInputPreQuant):
+            assert (
+                hidden_pad == 0 and pre_quant.x_fp4.shape[0] == hidden_states.shape[0]
+            )
+            if pre_quant.ready is not None:
+                current_stream = torch.cuda.current_stream()
+                current_stream.wait_event(pre_quant.ready)
+                for tensor in (
+                    pre_quant.x_fp4,
+                    pre_quant.x_sf,
+                    pre_quant.per_token_scale,
+                ):
+                    tensor.record_stream(current_stream)
+        else:
+            pre_quant = quantize_nvfp4_per_token_input(hidden_states)
+        hs_fp4, hs_scale_linear = pre_quant.x_fp4, pre_quant.x_sf
+        per_token_scale = pre_quant.per_token_scale
     else:
         hs_fp4, hs_scale_linear = quantize_hidden_states_fp4(
             hidden_states, quant_info.w13_input_scale_quant
