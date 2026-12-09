@@ -1,7 +1,8 @@
 """Muse Spark full-attention extend (prefill) on gfx950 in FlyDSL.
 
 FP8 e4m3 Q [tokens, 8 * KV heads, 64] (per-tensor descale) over a paged FP8 e4m3 KV cache [pages, 16, KV heads, 64],
-causal, BF16 output. Same API as ``muse_extend_gluon.muse_extend_attention`` (``muse_extend_attention_fly``).
+causal or sliding-window (``window`` > 0: key visible iff qpos - window < key <= qpos), BF16 output. Same API as
+``muse_extend_gluon.muse_extend_attention`` (``muse_extend_attention_fly``).
 
 One workgroup = (16-token query block, KV head) = 128 query columns (16 tokens x GQA 8); 4 waves of 32 columns
 (4 tokens x 8 heads), 3 waves / SIMD (waves_per_eu=3, ~156 VGPRs). Transposed form on 32x32x64 scaled FP8 MFMAs:
@@ -20,6 +21,11 @@ One workgroup = (16-token query block, KV head) = 128 query columns (16 tokens x
     for the DMA of the stage being read. 16-byte chunks XOR-swizzled by row ((r>>1) + 2 (r>>3)) & 3: the b128 K
     reads and the transposed V reads are bank-conflict free.
   * Page ids are vector loads (SMEM loads placed after LDS DMAs get a conservative vmcnt(0)).
+  * Sliding window: a block starts at the tile of its first visible key; the 0-2 leading tiles that some query of the
+    block no longer sees take a two-sided mask (rounded up to one whole LDS-stage group), the rest run as the full
+    layers do. LDS stages follow the tile index relative to that first tile. The first tile's 16-row blocks wholly
+    below the block's first visible key read as zero without touching their page (a freed sliding-window page whose
+    table entry may point at any page). Exact for windows >= MIN_WINDOW.
 See DEVLOG.md for the version history, measurements and dead ends.
 """
 
@@ -28,6 +34,7 @@ import math
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, _to_raw, buf_base_i64
 from flydsl._mlir import ir
@@ -53,6 +60,9 @@ LOG2_448 = math.log2(
 SC_TH = 384.0
 SC_TGT = 96.0
 STAGE = 2 * TILE * HD  # K + V bytes of one LDS stage
+# smallest exact sliding window: every key of the causal-masked tiles (from the tile of a block's first query on) is
+# then inside the window of the block's last query, so those tiles need no lower-bound mask
+MIN_WINDOW = TILE + BQ - 2
 
 
 def _f32(v):
@@ -136,7 +146,9 @@ def _launcher(
     sc_th=SC_TH,
     sc_tgt=SC_TGT,
     ppb=1,
+    window=0,
 ):
+    # window: sliding window in keys (0 = full causal)
     # ppb: 16-row blocks per physical page (physical page = 16 ppb tokens; kv_s0 = physical page stride)
     # scheck: sum-checked lazy softmax (no per-tile max)
     vsum = False  # row sums on the ones-MFMA (True: on the VALU, packed adds)
@@ -152,7 +164,7 @@ def _launcher(
     class Lds:
         kv: fx.Array[fx.Int8, nbuf * STAGE, 16]
 
-    @flyc.kernel(name="muse_extend_fly")
+    @flyc.kernel(name="muse_extend_fly" + (f"_w{window}" if window else ""))
     def kernel(
         q: fx.Tensor,
         k: fx.Tensor,
@@ -222,6 +234,25 @@ def _launcher(
         # tiles below `interior` are visible to every query of the block: no masks
         interior = (ctx + local * BQ + 1) // TILE
         interior = (interior < n_tiles).select(interior, n_tiles)
+        if fx.const_expr(window > 0):
+            # j0 = tile of the block's first visible key; tiles below full_lo hold keys some query of the block no
+            # longer sees and take the two-sided mask; their count (0-2) is rounded up to a multiple of nbuf so they
+            # form a whole static-stage group (the two-sided mask is exact on a fully visible tile)
+            lo_key = ctx + local * BQ - (window - 1)
+            lo_key = (lo_key > 0).select(lo_key, fx.Int32(0))
+            j0 = lo_key // TILE
+            hi_key = ctx + blk_end - window
+            hi_key = (hi_key > 0).select(hi_key, fx.Int32(0))
+            full_lo = (hi_key + (TILE - 1)) // TILE
+            full_lo = (full_lo < interior).select(full_lo, interior)
+            full_lo = (full_lo > j0).select(full_lo, j0)
+            j0 = valid.select(j0, fx.Int32(0))
+            full_lo = valid.select(full_lo, fx.Int32(0))
+            nlo = ((full_lo - j0 + (nbuf - 1)) // nbuf) * nbuf
+        else:
+            j0 = fx.Int32(0)
+            nlo = fx.Int32(0)
+            lo_key = None
         last_page = (seq_len - 1) // PAGE
         bt_row = seq * bt_s0
 
@@ -290,10 +321,11 @@ def _launcher(
 
         wave_lds = _uniform(wave * 2048)
 
-        def issue_dma(tile, stage_off, ids, sc):
+        def issue_dma(tile, stage_off, ids, sc, lo=None):
             # LDS DMA: lane l of instruction (tensor ui, page n) lands at M0 + 16 l. Per-page descriptor: 64-bit page
             # base, num_records = valid rows * row stride (rows past the request read as zero: no stale NaN bytes
-            # reach P.V, no 2^31 offset limit)
+            # reach P.V, no 2^31 offset limit). lo: 16-row blocks wholly below key lo read as zero without touching
+            # their page (a freed sliding-window page whose table entry may point anywhere)
             nrec = []
             sub_off = []
             if fx.const_expr(ppb > 1):
@@ -306,7 +338,10 @@ def _launcher(
                 )
                 sub_off = [o0, o0 + fx.Int64(PAGE * kv_s1)]
             for n in range_constexpr(2):
-                nv = seq_len - (tile * 8 + wave * 2 + n) * PAGE
+                key0 = (tile * 8 + wave * 2 + n) * PAGE
+                nv = seq_len - key0
+                if fx.const_expr(lo is not None):
+                    nv = (key0 + PAGE > lo).select(nv, fx.Int32(0))
                 # clamp(nv, 0, 16) on the scalar unit (the compiler picks v_med3 + readfirstlane otherwise)
                 nrec.append(fx.Int32(_sclamp16(nv)) * kv_s1)
             for ui, base in enumerate((k_base, v_base)):
@@ -365,7 +400,7 @@ def _launcher(
             )
 
         def softmax_step(j, stage_off, si, o_acc, negm, thr, l_run, masked, sc):
-            # keys 64 * (mts * si) .. of the tile: mts row tiles of 32 keys
+            # keys 64 * (mts * si) .. of the tile: mts row tiles of 32 keys; masked: 0 none, 1 causal, 2 two-sided
             kfr = []
             for t in range_constexpr(mts):
                 mt = si * mts + t
@@ -387,18 +422,31 @@ def _launcher(
             for t in range_constexpr(mts):
                 mt = si * mts + t
                 x = _vec(s[t], 16)
-                if fx.const_expr(masked):
+                if fx.const_expr(masked == 2):
                     lim = qpos - j * TILE - 4 * hl
+                    lim_lo = lim - (window - 1)
                     flat.extend(
                         _to_raw(
-                            (fx.Int32(32 * mt + 8 * (r // 4) + r % 4) <= lim).select(
-                                x[r], ninf
-                            )
+                            (
+                                (fx.Int32(32 * mt + 8 * (r // 4) + r % 4) <= lim)
+                                & (fx.Int32(32 * mt + 8 * (r // 4) + r % 4) >= lim_lo)
+                            ).select(x[r], ninf)
                         )
                         for r in range(16)
                     )
                 else:
-                    flat.extend(_to_raw(x[r]) for r in range(16))
+                    if fx.const_expr(masked):
+                        lim = qpos - j * TILE - 4 * hl
+                        flat.extend(
+                            _to_raw(
+                                (
+                                    fx.Int32(32 * mt + 8 * (r // 4) + r % 4) <= lim
+                                ).select(x[r], ninf)
+                            )
+                            for r in range(16)
+                        )
+                    else:
+                        flat.extend(_to_raw(x[r]) for r in range(16))
             mx = _tree_max(flat)
             need = arith.cmpf(arith.CmpFPredicate.OGT, mx, _to_raw(thr))
             vote = fx.Int64(_rocdl.ballot(T.i64, need))
@@ -660,8 +708,9 @@ def _launcher(
             _rocdl.s_barrier()
             fx.rocdl.sched_barrier(0)
 
-        def step(j, st, stage, masked):
-            # stage: Python int (static LDS stage, scoped reads) or None (dynamic j % nbuf, unscoped)
+        def step(j, st, stage, masked, sidx=None):
+            # j: absolute tile. stage: Python int (static LDS stage, scoped reads) or None (dynamic stage sidx,
+            # the tile's index relative to the block's first tile, unscoped)
             o_acc = list(st[0:2])
             negm, thr, l_run = st[2], st[3], st[4]
             ids = list(st[5:7])
@@ -669,8 +718,8 @@ def _launcher(
             nids = pages(j + nbuf)
             fx.rocdl.sched_barrier(0)
             if fx.const_expr(stage is None):
-                issue_dma(j + nbuf - 1, ((j + nbuf - 1) % nbuf) * STAGE, ids, None)
-                stage_off = (j % nbuf) * STAGE
+                issue_dma(j + nbuf - 1, ((sidx + nbuf - 1) % nbuf) * STAGE, ids, None)
+                stage_off = sidx * STAGE
                 sc = None
             else:
                 nst = (stage + nbuf - 1) % nbuf
@@ -693,10 +742,11 @@ def _launcher(
                 + [_to_raw(x) for x in nids]
             )
 
-        # prologue: tiles 0 .. nbuf - 2 in flight, page ids of tile nbuf - 1
+        # prologue: tiles j0 .. j0 + nbuf - 2 in flight, page ids of tile j0 + nbuf - 1. Only tile j0 holds keys
+        # below the block's first visible key lo_key (window > 0 runs nbuf = 2)
         for t in range_constexpr(nbuf - 1):
-            issue_dma(fx.Int32(t), t * STAGE, pages(fx.Int32(t)), t)
-        ids0 = pages(fx.Int32(nbuf - 1))
+            issue_dma(j0 + t, t * STAGE, pages(j0 + t), t, lo_key if t == 0 else None)
+        ids0 = pages(j0 + (nbuf - 1))
         nm0 = _to_raw(
             fx.Vector.from_elements(
                 [fx.Float32(bias - M_INIT), fx.Float32(bias - M_INIT)], fx.Float32
@@ -705,19 +755,32 @@ def _launcher(
         thr0 = arith.mulf(_f32(M_INIT + rescale), inv_c)
         l0 = _to_raw(fx.full(2, 0.0, fx.Float32))
         init = [zero16, zero16, nm0, thr0, l0] + ids0
-        # interior tiles in groups of nbuf with static LDS stages, then the rest with dynamic stages
-        ngr = interior // nbuf
+        if fx.const_expr(window > 0):
+            # the two-sided tiles: one static-stage group (nlo is 0 or nbuf)
+            if nlo > 0:
+                stw = list(init)
+                for u in range_constexpr(nbuf):
+                    stw = step(j0 + u, stw, u, 2)
+                init = stw
+        # interior tiles in groups of nbuf with static LDS stages, then the rest with dynamic stages; tile indices
+        # relative to j0, so relative tile t sits in LDS stage t % nbuf
+        n_rel = n_tiles - j0
+        nint = interior - j0
+        nint = (nint > 0).select(nint, fx.Int32(0))
+        nint = (nint < n_rel).select(nint, n_rel)
+        u_lo = (nint > nlo).select(nint, nlo)
+        ngr = (u_lo - nlo) // nbuf
         for gi, st in range(0, ngr, 1, init=init):
-            j0 = fx.Int32(arith.index_cast(T.i32, _to_raw(gi))) * nbuf
+            t0 = nlo + fx.Int32(arith.index_cast(T.i32, _to_raw(gi))) * nbuf
             for u in range_constexpr(nbuf - 1):
-                st = step(j0 + u, st, u, False)
-            fin0 = yield step(j0 + nbuf - 1, st, nbuf - 1, False)
-        for jj, st in range(ngr * nbuf, interior, 1, init=list(fin0)):
-            j = fx.Int32(arith.index_cast(T.i32, _to_raw(jj)))
-            fin = yield step(j, st, None, False)
-        for jj, st in range(0, n_tiles - interior, 1, init=list(fin)):
-            j = interior + fx.Int32(arith.index_cast(T.i32, _to_raw(jj)))
-            fin2 = yield step(j, st, None, True)
+                st = step(j0 + t0 + u, st, u, False)
+            fin0 = yield step(j0 + t0 + (nbuf - 1), st, nbuf - 1, False)
+        for tt, st in range(nlo + ngr * nbuf, u_lo, 1, init=list(fin0)):
+            t = fx.Int32(arith.index_cast(T.i32, _to_raw(tt)))
+            fin = yield step(j0 + t, st, None, False, sidx=t % nbuf)
+        for tt, st in range(u_lo, n_rel, 1, init=list(fin)):
+            t = fx.Int32(arith.index_cast(T.i32, _to_raw(tt)))
+            fin2 = yield step(j0 + t, st, None, True, sidx=t % nbuf)
         o_acc = list(fin2[0:2])
         l_run = _vec(fin2[4], 2)
         lsum = arith.addf(_to_raw(l_run[0]), _to_raw(l_run[1]))
@@ -781,6 +844,26 @@ def _launcher(
     return launch
 
 
+def precompile_muse_extend_variants(page, variants, max_bs, device):
+    """Compile the kernel for every (KV heads, scale, window) in ``variants`` and every batch-size class up to
+    ``max_bs`` sequences (one variant each), on 16-token dummy sequences over a page-``page`` FP8 cache."""
+    one = torch.ones(1, dtype=torch.float32, device=device)
+    for hk, scale, window in variants:
+        kc = torch.zeros((1, page, hk, HD), dtype=torch.float8_e4m3fn, device=device)
+        for logb in range(max(1, max_bs.bit_length())):
+            bs = 1 << logb
+            n = BQ * bs
+            q = torch.zeros((n, GQA * hk, HD), dtype=torch.float8_e4m3fn, device=device)
+            out = torch.empty_like(q, dtype=torch.bfloat16)
+            cu = torch.arange(0, n + 1, BQ, dtype=torch.int32, device=device)
+            seq_lens = torch.full((bs,), BQ, dtype=torch.int32, device=device)
+            bt = torch.zeros((bs, 1), dtype=torch.int32, device=device)
+            muse_extend_attention_fly(
+                q, kc, kc, out, cu, seq_lens, bt, one, one, one, scale, window=window
+            )
+    torch.cuda.synchronize(device)
+
+
 def muse_extend_attention_fly(
     q,
     k_cache,
@@ -803,16 +886,14 @@ def muse_extend_attention_fly(
     sc_tgt=400.0,
     sum_check=False,
 ):
-    """Causal full-attention extend: ``out [tokens, heads, 64]`` (BF16) from FP8 ``q`` and the paged FP8 cache
-    (same contract as ``muse_extend_gluon.muse_extend_attention``).
+    """Causal (``window`` 0) or sliding-window extend: ``out [tokens, heads, 64]`` (BF16) from FP8 ``q`` and the
+    paged FP8 cache (same contract as ``muse_extend_gluon.muse_extend_attention``).
 
     Defaults: P = 448 * exp2(s c - m) with m the running max (the rescale runs only when some score exceeds it,
     wave-uniform branch), as accurate as the Gluon kernel. ``sum_check=True``: opt-in faster variant without the
     per-tile max (P range proven by the ones-MFMA tile sum, rescale on overflow); ~3% faster at long prefixes,
     rel-L2 up to ~5% higher than Gluon on peaky test data."""
-    import torch
-
-    assert window == 0, "sliding window not implemented in the FlyDSL extend kernel"
+    assert window == 0 or (window >= MIN_WINDOW and nbuf == 2 and not sum_check)
     n = q.shape[0]
     hk = k_cache.shape[2]
     bs = seq_lens.numel()
@@ -863,6 +944,7 @@ def muse_extend_attention_fly(
             sc_th,
             sc_tgt,
             k_cache.shape[1] // PAGE,
+            int(window),
         ),
         q.view(torch.uint8),
         k_cache.view(torch.uint8),
