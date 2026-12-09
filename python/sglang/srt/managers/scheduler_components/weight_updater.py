@@ -1340,6 +1340,8 @@ class SchedulerWeightUpdaterManager:
         allow_delta: bool,
         kv_cache_available: bool = True,
         preserve_kv_on_eplb: bool = True,
+        require_eplb_only: bool = False,
+        fence_launched_forward: bool = False,
     ):
         """Run the 3-phase world-group VMM hot-swap across ``runners``."""
         from sglang.srt.weight_cache.hotswap import run_three_phase_hotswap
@@ -1349,7 +1351,21 @@ class SchedulerWeightUpdaterManager:
         need_recapture = False
         preflight_error: Optional[str] = None
 
-        if self._vmm_weights_corrupted:
+        if fence_launched_forward:
+            try:
+                scheduler = self.scheduler
+                if scheduler is not None and hasattr(
+                    scheduler, "wait_for_launched_forward"
+                ):
+                    scheduler.wait_for_launched_forward()
+                if torch.cuda.is_available():
+                    torch.get_device_module().synchronize()
+            except BaseException as exc:
+                preflight_error = f"[weight_cache] forward fence failed: {exc}"
+
+        if preflight_error is not None:
+            pass
+        elif self._vmm_weights_corrupted:
             preflight_error = (
                 "[weight_cache] weights are in a corrupted state from an earlier "
                 "failed hot-swap; restart the engine before serving or swapping again."
@@ -1419,9 +1435,21 @@ class SchedulerWeightUpdaterManager:
             and bool(prepared_by_role)
             and all(
                 bool(getattr(prep, "is_eplb_only_swap", False))
+                or not getattr(prep, "version_changed", True)
                 for prep in prepared_by_role.values()
             )
         )
+        # Under low-jitter in-place pause (live requests remain in running_batch
+        # with active KV cache), ONLY KV-preserving, zero-recapture EPLB swaps
+        # are safe: reject non-EPLB weight updates or graph recaptures in Vote 1
+        # before any page is unmapped.
+        if require_eplb_only and preflight_error is None:
+            if not local_preserve_kv or need_recapture:
+                preflight_error = (
+                    "[weight_cache] in-place paused hot-swap is only permitted "
+                    "for KV-preserving, zero-recapture dynamic EPLB swaps; "
+                    "drain requests or pause in retract mode for non-EPLB updates."
+                )
         consensus_preserve_kv = [False]
 
         def _on_v1_consensus(all_preserve: bool) -> None:
@@ -1567,18 +1595,29 @@ class SchedulerWeightUpdaterManager:
                 success=False, message=ident_err, op_id=recv_req.op_id or ""
             )
         scheduler = self.scheduler
-        idle = self._is_vmm_idle(
-            ignore_waiting=scheduler is not None and scheduler.pause_state.paused
-        )
-        if not all(self._vmm_all_gather_object(idle)):
-            return UpdateWeightsFromCacheReqOutput(
-                success=False,
-                message=(
-                    "Weights were not swapped because requests are still running "
-                    "or queued. Finish them, or pause generation, then retry."
-                ),
-                op_id=recv_req.op_id or "",
-            )
+        paused = scheduler is not None and bool(scheduler.pause_state.paused)
+        idle = self._is_vmm_idle(ignore_waiting=paused)
+        gathered_state = self._vmm_all_gather_object((idle, paused))
+        all_idle = all(r_idle for r_idle, _ in gathered_state)
+        all_paused = all(r_paused for _, r_paused in gathered_state)
+        in_place_eplb_mode = False
+        if not all_idle:
+            if all_paused and bool(recv_req.preserve_kv_on_eplb):
+                # Low-jitter in-place EPLB drain: active long requests stay in
+                # running_batch with 100% of their KV cache preserved. The
+                # forward fence runs inside _execute_vmm_hotswap()'s preflight
+                # try/except so any single-rank CUDA error still participates
+                # cleanly in Vote 1 instead of stranding peers.
+                in_place_eplb_mode = True
+            else:
+                return UpdateWeightsFromCacheReqOutput(
+                    success=False,
+                    message=(
+                        "Weights were not swapped because requests are still running "
+                        "or queued. Finish them, or pause generation, then retry."
+                    ),
+                    op_id=recv_req.op_id or "",
+                )
         if self._vmm_weights_suspended:
             return UpdateWeightsFromCacheReqOutput(
                 success=False,
@@ -1599,6 +1638,8 @@ class SchedulerWeightUpdaterManager:
                 allow_delta=recv_req.allow_delta,
                 kv_cache_available=(GPU_MEMORY_TYPE_KV_CACHE not in self.offload_tags),
                 preserve_kv_on_eplb=bool(recv_req.preserve_kv_on_eplb),
+                require_eplb_only=in_place_eplb_mode,
+                fence_launched_forward=in_place_eplb_mode,
             )
         return UpdateWeightsFromCacheReqOutput(
             success=result.success,

@@ -2704,6 +2704,172 @@ class TestHotswapEdgeCasesAndFailureModes(unittest.TestCase):
                 gathered = mgr._vmm_all_gather_object("ballot")
             self.assertEqual(gathered, ["ballot", "ballot"])
 
+    def test_in_place_paused_eplb_low_jitter_swap_and_non_eplb_refusal(self):
+        """Verifies low-jitter in-place paused EPLB hot-swap:
+        - When requests remain in running_batch under pause(mode='in_place'),
+          _update_weights_from_cache_impl fences wait_for_launched_forward()
+          and passes require_eplb_only=True.
+        - _execute_vmm_hotswap admits KV-preserving zero-recapture EPLB swaps
+          with 0 KV flush, while strictly refusing non-EPLB updates or
+          CUDA Graph recapture in Vote 1 before any page is unmapped."""
+        from contextlib import nullcontext
+
+        from sglang.srt.managers.io_struct import UpdateWeightsFromCacheReqInput
+
+        fenced = []
+        flushed = []
+        fake_sched = SimpleNamespace(
+            pause_state=SimpleNamespace(paused=True),
+            wait_for_launched_forward=lambda: fenced.append(True),
+            tree_cache=SimpleNamespace(linker=None, cache_controller=None),
+        )
+        mgr = SchedulerWeightUpdaterManager.__new__(SchedulerWeightUpdaterManager)
+        mgr.scheduler = fake_sched
+        mgr.draft_worker = None
+        mgr.offload_tags = set()
+        mgr._vmm_weights_suspended = False
+        mgr._vmm_weights_corrupted = False
+        mgr._vmm_hotswap_in_progress = False
+        mgr.is_fully_idle = lambda ignore_waiting=False: False
+        mgr.flush_cache = lambda **kw: (flushed.append(True), True)[1]
+
+        def _make_runner(*, is_eplb: bool, need_recapture: bool = False):
+            prep = SimpleNamespace(
+                manifest=SimpleNamespace(version="v1"),
+                need_graph_recapture=need_recapture,
+                is_eplb_only_swap=is_eplb,
+                version_changed=True,
+            )
+            loader = SimpleNamespace(
+                supports_vmm_hotswap=True,
+                prepare_hotswap=lambda **kw: prep,
+                apply_hotswap=lambda *a, **kw: None,
+                post_remap_sync=lambda *a, **kw: None,
+                commit_hotswap=lambda *a, **kw: None,
+                abort_hotswap=lambda *a, **kw: None,
+            )
+            return SimpleNamespace(loader=loader, model=None)
+
+        req = UpdateWeightsFromCacheReqInput(
+            op_id="eplb-in-place", allow_delta=True, preserve_kv_on_eplb=True
+        )
+        with (
+            mock.patch.object(
+                SchedulerWeightUpdaterManager,
+                "_vmm_static_topology_rejection",
+                return_value=None,
+            ),
+            mock.patch.object(
+                SchedulerWeightUpdaterManager,
+                "_vmm_topology_rejection",
+                return_value=None,
+            ),
+            mock.patch.object(
+                SchedulerWeightUpdaterManager,
+                "_vote_dp_vmm_identity",
+                return_value=None,
+            ),
+            mock.patch.object(
+                SchedulerWeightUpdaterManager,
+                "_vmm_all_gather_object",
+                side_effect=lambda obj: [obj, obj],
+            ),
+            mock.patch.object(
+                SchedulerWeightUpdaterManager,
+                "_observe_weight_load",
+                return_value=nullcontext(),
+            ),
+        ):
+            # 1. Busy + in_place paused + EPLB-only -> fences forward & SUCCEEDS with 0 KV flush!
+            with mock.patch.object(
+                SchedulerWeightUpdaterManager,
+                "_select_runners",
+                return_value=[("target", _make_runner(is_eplb=True))],
+            ):
+                out_ok = mgr._update_weights_from_cache_impl(req)
+            self.assertTrue(out_ok.success, out_ok.message)
+            self.assertEqual(fenced, [True])
+            self.assertEqual(flushed, [])
+
+            # 1b. Busy + in_place paused + EPLB target + unchanged draft (version_changed=False)
+            #     -> MUST preserve KV (0 flush) and SUCCEED!
+            noop_draft = _make_runner(is_eplb=False)
+            noop_draft.loader.prepare_hotswap = lambda **kw: SimpleNamespace(
+                manifest=SimpleNamespace(version="v0"),
+                need_graph_recapture=False,
+                is_eplb_only_swap=False,
+                version_changed=False,
+            )
+            with mock.patch.object(
+                SchedulerWeightUpdaterManager,
+                "_select_runners",
+                return_value=[
+                    ("target", _make_runner(is_eplb=True)),
+                    ("draft", noop_draft),
+                ],
+            ):
+                out_draft = mgr._update_weights_from_cache_impl(req)
+            self.assertTrue(out_draft.success, out_draft.message)
+            self.assertEqual(flushed, [])
+
+            # 1c. Single-rank forward fence error MUST be caught inside
+            #     _execute_vmm_hotswap and enter Vote 1 (not raise & strand peers)!
+            vote_calls = []
+
+            def _record_gather(obj):
+                vote_calls.append(obj)
+                return [obj, obj]
+
+            fake_sched.wait_for_launched_forward = mock.Mock(
+                side_effect=RuntimeError("cuda sync boom")
+            )
+            with (
+                mock.patch.object(
+                    SchedulerWeightUpdaterManager,
+                    "_vmm_all_gather_object",
+                    side_effect=_record_gather,
+                ),
+                mock.patch.object(
+                    SchedulerWeightUpdaterManager,
+                    "_select_runners",
+                    return_value=[("target", _make_runner(is_eplb=True))],
+                ),
+            ):
+                out_fence = mgr._update_weights_from_cache_impl(req)
+            self.assertFalse(out_fence.success)
+            self.assertIn("forward fence failed", out_fence.message)
+            # Both idle/paused gather AND Vote 1 gather ran!
+            self.assertGreaterEqual(len(vote_calls), 2)
+            fake_sched.wait_for_launched_forward = lambda: fenced.append(True)
+
+            # 2. Busy + in_place paused + non-EPLB RL update -> REFUSED in Vote 1!
+            with mock.patch.object(
+                SchedulerWeightUpdaterManager,
+                "_select_runners",
+                return_value=[("target", _make_runner(is_eplb=False))],
+            ):
+                out_rl = mgr._update_weights_from_cache_impl(req)
+            self.assertFalse(out_rl.success)
+            self.assertIn("in-place paused hot-swap is only permitted", out_rl.message)
+
+            # 3. Busy + in_place paused + EPLB with graph recapture -> REFUSED in Vote 1!
+            with mock.patch.object(
+                SchedulerWeightUpdaterManager,
+                "_select_runners",
+                return_value=[
+                    ("target", _make_runner(is_eplb=True, need_recapture=True))
+                ],
+            ):
+                out_cg = mgr._update_weights_from_cache_impl(req)
+            self.assertFalse(out_cg.success)
+            self.assertIn("in-place paused hot-swap is only permitted", out_cg.message)
+
+            # 4. Busy + NOT paused -> REFUSED before entering _execute_vmm_hotswap!
+            fake_sched.pause_state.paused = False
+            out_unpaused = mgr._update_weights_from_cache_impl(req)
+            self.assertFalse(out_unpaused.success)
+            self.assertIn("requests are still running", out_unpaused.message)
+
     def test_zero_copy_ipc_receiver_and_direct_vmm_manifest_builder(self):
         """Verifies zero-copy IPC StreamingWeightReceiver (defer_ack_until_eos)
         and build_direct_vmm_manifest (in-place BLAKE3 + reallocation guard)."""

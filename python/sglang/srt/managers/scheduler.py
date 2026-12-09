@@ -2243,6 +2243,18 @@ class Scheduler(
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
+            if self.pause_state.paused:
+                # Reached only when a DP-local VMM control is pending during an
+                # in_place pause: rendezvous via maybe_prepare_mlp_sync_batch(None)
+                # without scheduling real requests or touching running_batch.
+                batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(None)
+                if batch:
+                    result = self.run_batch(batch)
+                    self.process_batch_result(batch, result)
+                if self.weight_updater.consume_dp_vmm_ready():
+                    self.weight_updater.execute_pending_dp_vmm_control()
+                continue
+
             # Get the next batch to run
             plan = self.get_next_batch_to_run(
                 running_batch=self.running_batch, last_batch=self.last_batch
@@ -2273,11 +2285,18 @@ class Scheduler(
         self.result_queue: Deque[
             Tuple[ScheduleBatch, Union[GenerationBatchResult, EmbeddingBatchResult]]
         ] = deque()
+        self._paused_idle_result_count: int = 0
 
         def pop_and_process():
-            # Process the results of the last batch
+            # Process the results of the last batch, plus ONLY the exact count
+            # of deferred paused IDLE sync batches appended behind it (never
+            # touching the current tick's newly launched batch).
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
+            while self._paused_idle_result_count > 0:
+                self._paused_idle_result_count -= 1
+                idle_batch, idle_result = self.result_queue.popleft()
+                self.process_batch_result(idle_batch, idle_result)
 
         while True:
             if self.gracefully_exit:
@@ -2294,6 +2313,29 @@ class Scheduler(
             ) or self.weight_updater.is_serving_blocked():
                 self.weight_updater.drain_pending_dp_vmm_controls()
                 self._record_scheduler_state_for_paused_engine()
+                continue
+
+            if self.pause_state.paused:
+                # Reached only when a DP-local VMM control is pending during an
+                # in_place pause: rendezvous via maybe_prepare_mlp_sync_batch(None)
+                # without popping/publishing self.last_batch from result_queue
+                # before continue_generation().
+                batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(None)
+                if batch:
+                    batch_result = self.run_batch(batch)
+                    self._apply_war_barrier()
+                    if self.is_generation:
+                        self.launch_batch_sample_if_needed(batch_result, batch)
+                    if self.result_queue:
+                        # Append behind the queued real forward in result_queue so
+                        # BOTH resume (pop_and_process) and retract-after-in_place
+                        # retire unified-memory forward_steps in strict FIFO order.
+                        self.result_queue.append((batch.copy(), batch_result))
+                        self._paused_idle_result_count += 1
+                    else:
+                        self.process_batch_result(batch, batch_result)
+                if self.weight_updater.consume_dp_vmm_ready():
+                    self.weight_updater.execute_pending_dp_vmm_control()
                 continue
 
             process_last_batch_early = self.should_process_last_batch_early(
@@ -6915,6 +6957,10 @@ class Scheduler(
                 req.tmp_end_idx = min(req.extend_end, len(req.origin_input_ids))
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
+            while getattr(self, "_paused_idle_result_count", 0) > 0:
+                self._paused_idle_result_count -= 1
+                idle_batch, idle_result = self.result_queue.popleft()
+                self.process_batch_result(idle_batch, idle_result)
         elif self.enable_overlap_mlx:
             self._drain_mlx_pending_jobs()
         # The pause starts once the in-flight result has drained.

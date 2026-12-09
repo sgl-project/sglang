@@ -1412,7 +1412,9 @@ class WeightCacheDaemon:
             # Reloading an alternate checkpoint path (or a moved symlink with
             # different weight_files!) must NOT expose new weights under the
             # original checkpoint_id for partial Tier 1 reuse.
-            self._composite_by_tag.pop(target_tag, None)
+            comp_map = getattr(self, "_composite_by_tag", None)
+            if comp_map is not None:
+                comp_map.pop(target_tag, None)
         elif (
             reloaded_composite is not None
             and isinstance(res, dict)
