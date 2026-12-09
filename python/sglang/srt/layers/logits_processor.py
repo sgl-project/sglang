@@ -598,17 +598,21 @@ class LogitsProcessor(nn.Module):
         self.vocab_size = config.vocab_size
         self.logit_scale = logit_scale
         self._lm_head_vp_group = lm_head_vp_group()
-        self._lm_head_vp_spans_replicas = lm_head_vp_spans_replicas()
-        # The hidden rows of the largest captured decode step take the NVLink push.
-        cuda_graph_config = get_exec().graph.cuda_graph_config
-        decode_max_bs = (
-            cuda_graph_config.decode.max_bs or 0 if cuda_graph_config is not None else 0
+        self._lm_head_vp_spans_replicas = (
+            self._lm_head_vp_group is not None and lm_head_vp_spans_replicas()
         )
-        self._lm_head_vp_slot_rows = (
-            decode_max_bs * (get_spec().speculative_num_draft_tokens or 1)
-            if self._lm_head_vp_spans_replicas
-            else 0
-        )
+        self._lm_head_vp_slot_rows = 0
+        if self._lm_head_vp_spans_replicas:
+            # The hidden rows of the largest captured decode step take the NVLink push.
+            cuda_graph_config = get_exec().graph.cuda_graph_config
+            decode_max_bs = (
+                cuda_graph_config.decode.max_bs
+                if cuda_graph_config is not None
+                else None
+            )
+            self._lm_head_vp_slot_rows = (decode_max_bs or 0) * (
+                get_spec().speculative_num_draft_tokens or 1
+            )
         self.use_attn_tp_group = get_parallel().enable_dp_lm_head
         self.use_tp_lm_head_all_to_all = get_parallel().enable_tp_lm_head_all_to_all
         self.use_fp32_lm_head = get_exec().features.enable_fp32_lm_head or getattr(

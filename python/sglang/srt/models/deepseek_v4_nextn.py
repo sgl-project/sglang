@@ -276,11 +276,13 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         self.model = DeepseekV4ModelNextN(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
-        vp_group = (
-            None
-            if self.pp_group.world_size == 1 and config.tie_word_embeddings
-            else lm_head_vp_group()
-        )
+        vp_group = lm_head_vp_group()
+        if (
+            vp_group is not None
+            and self.pp_group.world_size == 1
+            and config.tie_word_embeddings
+        ):
+            vp_group = None
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,
