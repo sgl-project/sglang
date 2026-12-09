@@ -241,7 +241,15 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
                 raise AssertionError("legacy hc_mix must not be called on (2, 512)")
 
             def fake_legacy_combine(
-                block, residual, normed, weight, hc, hs, *, norm_weight=None, norm_eps=1e-6
+                block,
+                residual,
+                normed,
+                weight,
+                hc,
+                hs,
+                *,
+                norm_weight=None,
+                norm_eps=1e-6,
             ):
                 raise AssertionError("legacy hc_combine must not be called on (2, 512)")
 
@@ -279,9 +287,9 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
         from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa
 
         num_reqs, max_seq = 4, 32
-        req_to_token = torch.arange(
-            num_reqs * max_seq, dtype=torch.int32
-        ).reshape(num_reqs, max_seq)
+        req_to_token = torch.arange(num_reqs * max_seq, dtype=torch.int32).reshape(
+            num_reqs, max_seq
+        )
         metadata = SimpleNamespace(
             token_to_batch_idx=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
             sequence_lengths=torch.tensor([25, 12, 8, 32], dtype=torch.int32),
@@ -452,8 +460,12 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
         # Slot 0 must remain untouched
         torch.testing.assert_close(state[0], slot0_before, atol=0.0, rtol=0.0)
         # Non-zero slots shift left by 1 and append x
-        torch.testing.assert_close(state[3], expected_conv[1, :, 1:], atol=0.0, rtol=0.0)
-        torch.testing.assert_close(state[5], expected_conv[2, :, 1:], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(
+            state[3], expected_conv[1, :, 1:], atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            state[5], expected_conv[2, :, 1:], atol=0.0, rtol=0.0
+        )
 
     def test_qwen2_moe_npu_fused_gate_sigmoid_mul_add_dispatch_and_fallback(self):
         from types import SimpleNamespace
@@ -498,12 +510,8 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
 
         with (
             patch.object(qwen2_moe, "_is_npu", True),
-            patch.object(
-                qwen2_moe, "_npu_fused_gate_sigmoid_mul_add", fake_npu_fused
-            ),
-            patch.object(
-                qwen2_moe, "use_intel_amx_backend", return_value=False
-            ),
+            patch.object(qwen2_moe, "_npu_fused_gate_sigmoid_mul_add", fake_npu_fused),
+            patch.object(qwen2_moe, "use_intel_amx_backend", return_value=False),
         ):
             out_fused = block.forward(hidden.clone())
         self.assertEqual(calls, [((4, 8), (8,))])
@@ -511,9 +519,7 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
         with (
             patch.object(qwen2_moe, "_is_npu", True),
             patch.object(qwen2_moe, "_npu_fused_gate_sigmoid_mul_add", None),
-            patch.object(
-                qwen2_moe, "use_intel_amx_backend", return_value=False
-            ),
+            patch.object(qwen2_moe, "use_intel_amx_backend", return_value=False),
         ):
             out_fallback = block.forward(hidden.clone())
         torch.testing.assert_close(out_fused, out_fallback, atol=2e-2, rtol=2e-2)
@@ -546,11 +552,9 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
             is_npu_dense_fia_active=lambda _fb: True,
             should_capture_mtp_sparse_indices=lambda _fb: False,
         )
+        sparse_dense.resolve = lambda _mode: sparse_dense
         with (
             patch.object(qwen4_exp, "get_attn_backend", return_value=sparse_dense),
-            patch.object(
-                qsa_glue, "resolve_qsa_sparse_backend", return_value=sparse_dense
-            ),
             patch.object(
                 qsa_glue, "get_qsa_indexer_metadata", return_value=SimpleNamespace()
             ),
@@ -567,11 +571,9 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
             should_capture_mtp_sparse_indices=lambda _fb: True,
             capture_mtp_sparse_indices=lambda *a, **kw: captured.append(a[2]),
         )
+        sparse_cap.resolve = lambda _mode: sparse_cap
         with (
             patch.object(qwen4_exp, "get_attn_backend", return_value=sparse_cap),
-            patch.object(
-                qsa_glue, "resolve_qsa_sparse_backend", return_value=sparse_cap
-            ),
             patch.object(
                 qsa_glue, "get_qsa_indexer_metadata", return_value=SimpleNamespace()
             ),
@@ -589,12 +591,8 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
                 AssertionError("lookup must not be called in dense FIA reuse")
             ),
         )
-        with (
-            patch.object(qwen4_exp, "get_attn_backend", return_value=sparse_reuse),
-            patch.object(
-                qsa_glue, "resolve_qsa_sparse_backend", return_value=sparse_reuse
-            ),
-        ):
+        sparse_reuse.resolve = lambda _mode: sparse_reuse
+        with patch.object(qwen4_exp, "get_attn_backend", return_value=sparse_reuse):
             res = layer._compute_qsa_topk_indices_eager(hidden, pos, fb)
         self.assertEqual(tuple(res.shape), (6, 0))
         self.assertEqual(res.dtype, torch.int32)
