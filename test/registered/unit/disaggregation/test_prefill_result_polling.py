@@ -1323,6 +1323,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
             ([StateType.SWA], False),
             ([StateType.DSA], False),
             ([StateType.MAMBA, StateType.SWA], False),
+            ([StateType.MAMBA, StateType.DSA], False),
         ):
             with self.subTest(state_types=state_types):
                 self.assertEqual(enabled(state_types=state_types), expected)

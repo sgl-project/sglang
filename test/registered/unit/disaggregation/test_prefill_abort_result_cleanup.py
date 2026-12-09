@@ -249,8 +249,10 @@ def test_send_without_aux_still_carries_the_requests_mamba_slot():
         ids=lambda slots: slots
     )
     scheduler.req_to_token_pool.state_sub_pool = "mamba"
-    scheduler.req_to_token_pool.req_index_to_mamba_index_mapping = torch.tensor([5])
+    scheduler.req_to_token_pool.req_to_token = torch.tensor([[0], [1]])
+    scheduler.req_to_token_pool.req_index_to_mamba_index_mapping = torch.tensor([9, 5])
     req = _send_req("early", None, bootstrap_host="10.0.0.1")
+    req.kv = ReqKvInfo(req_pool_idx=1, kv_allocated_len=1)
 
     with patch.object(scheduler.disagg_metadata_buffers, "set_buf") as set_buf:
         scheduler._send_kv(req, 1, first_output_id=None, send_aux=False)
@@ -399,7 +401,8 @@ class TestEarlySentLastChunkResult(CustomTestCase):
             indices=[torch.tensor([7])], component_type=ComponentType.MAMBA
         )
 
-        # The insert found the prefix and its state: free both copies.
+        # The insert found the prefix, and the state it added pushed an older one
+        # past the path cap: free the duplicate pages and the trimmed state's slot.
         def checkpoint(req, tree_cache):
             tree_cache._apply_cache_actions([FreeDeviceKV(indices=[dup]), state_free])
 
