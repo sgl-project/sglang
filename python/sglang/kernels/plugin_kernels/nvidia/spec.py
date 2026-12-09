@@ -158,6 +158,12 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     # and combine run on. Decide from runtime_max_tokens_per_rank and static facts
     # only, which every EP rank shares.
     moe_a2a_transport: Optional[Callable[[Any, int], Optional[MoeA2ATransport]]] = None
+    # DeepseekSparseAttnBackend._forward_trtllm on its plain TRT-LLM sparse MLA path (no
+    # DCP, no nope-only top-k lengths, no skip-softmax threshold, query heads unpadded):
+    # (*, layer, q [rows, heads, head_dim], kv_cache as FlashInfer gets it, page_table
+    # [rows, top_k], seq_lens after the live-row plan, sparse_mla_top_k, bmm1_scale,
+    # max_seq_len) -> the output [rows, 1, heads, kv_lora_rank], as FlashInfer's.
+    sparse_mla_decode: Optional[Callable[..., Optional[torch.Tensor]]] = None
 
 
 class Step(msgspec.Struct, frozen=True):
