@@ -912,7 +912,7 @@ class Envs:
     # PP PD prefill: a stage does not wait for the next stage's scheduler to take its
     # host (CPU-group) messages, which threads receive ahead of the loop. Needs
     # SGLANG_ENABLE_PP_PD_LOCAL_RESULT; all stages or none.
-    SGLANG_ENABLE_PP_DECOUPLE_HOST = EnvBool(False)
+    SGLANG_ENABLE_PP_PD_DECOUPLE_HOST = EnvBool(False)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)

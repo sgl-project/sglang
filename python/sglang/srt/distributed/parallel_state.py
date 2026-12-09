@@ -756,6 +756,11 @@ class GroupCoordinator:
         world_size = self.world_size
         return self.ranks[(rank_in_group - 1) % world_size]
 
+    @property
+    def cpu_group_timeout(self) -> timedelta:
+        """How long a blocking receive on the CPU (gloo) group waits for a message"""
+        return self.cpu_group._get_backend(torch.device("cpu")).options._timeout
+
     def get_available_pynccl_comm(self) -> Optional[Any]:
         """Return the PyNccl communicator only when it initialized successfully."""
         pynccl_comm = self.pynccl_comm

@@ -220,7 +220,7 @@ class SchedulerPPMixin:
     ] = ()
     # SGLANG_ENABLE_PP_PD_LOCAL_RESULT, once every PD prefill stage voted for it.
     _pp_pd_local_result_on: bool = False
-    # SGLANG_ENABLE_PP_DECOUPLE_HOST, once every PD prefill stage voted for it: the
+    # SGLANG_ENABLE_PP_PD_DECOUPLE_HOST, once every PD prefill stage voted for it: the
     # request relay sends to the next stage not waited yet, and the threads receiving
     # ahead the previous stage's request relay (leader only) and tensor dicts.
     _pp_host_send_window: Optional[PPSyncSendWindow] = None
@@ -529,10 +529,10 @@ class SchedulerPPMixin:
         )
 
     def _pp_decouple_host_enabled(self: Scheduler) -> bool:
-        """SGLANG_ENABLE_PP_DECOUPLE_HOST, where results stay off the output ring
+        """SGLANG_ENABLE_PP_PD_DECOUPLE_HOST, where results stay off the output ring
         and nothing else counts on the stages iterating in lockstep."""
         if not (
-            envs.SGLANG_ENABLE_PP_DECOUPLE_HOST.get() and get_parallel().pp_size > 1
+            envs.SGLANG_ENABLE_PP_PD_DECOUPLE_HOST.get() and get_parallel().pp_size > 1
         ):
             return False
         unsupported = [
@@ -540,7 +540,7 @@ class SchedulerPPMixin:
             for what, present in (
                 # Every result would travel the ring, which ties the stages anyway.
                 (
-                    "no SGLANG_ENABLE_PP_PD_LOCAL_RESULT on this stage",
+                    "SGLANG_ENABLE_PP_PD_LOCAL_RESULT off or unsupported on this stage",
                     not self._pp_pd_local_result_enabled(),
                 ),
                 # Under PP only this policy keeps optimistic prefill; its yield and
@@ -562,7 +562,7 @@ class SchedulerPPMixin:
         ]
         if unsupported:
             logger.warning(
-                "SGLANG_ENABLE_PP_DECOUPLE_HOST is ignored and the PD prefill stages "
+                "SGLANG_ENABLE_PP_PD_DECOUPLE_HOST is ignored and the PD prefill stages "
                 "stay in lockstep: not supported with %s.",
                 ", ".join(unsupported),
             )
@@ -574,6 +574,7 @@ class SchedulerPPMixin:
         # The thread takes the CPU-group half of the previous stage's proxies and
         # outputs, on a channel that idles between batches. A proxy send is still
         # waited at the next iteration, so this depth bounds the proxies in flight.
+        # A pop waits like the blocking receive it replaces: the group's timeout.
         self._pp_dict_receiver = PPReceiveAhead(
             recv_one=partial(
                 self.pp_group.recv_tensor_dict_host_part,
@@ -582,6 +583,7 @@ class SchedulerPPMixin:
             ),
             depth=self.pp_loop_size,
             name=f"pp{parallel.pp_rank}-dict-recv",
+            pop_timeout=self.pp_group.cpu_group_timeout,
         )
         if (
             not self.pp_group.is_first_rank
@@ -589,15 +591,17 @@ class SchedulerPPMixin:
             and parallel.attn_cp_rank == 0
         ):
             # Each iteration's requests, then its capacity digest if any (tag 0).
+            # The depth counts messages: with the digest, half as many iterations.
             self._pp_relay_receiver = PPReceiveAhead(
                 recv_one=self._pp_recv_pyobj_from_prev_leader,
                 depth=self.pp_loop_size,
                 name=f"pp{parallel.pp_rank}-relay-recv",
+                pop_timeout=self.world_group.cpu_group_timeout,
             )
         logger.info(
             "PP PD prefill: stages decoupled on the host; %d iterations of request "
             "relay sends stay un-waited, and the previous stage's host messages are "
-            "received ahead (SGLANG_ENABLE_PP_DECOUPLE_HOST).",
+            "received ahead (SGLANG_ENABLE_PP_PD_DECOUPLE_HOST).",
             self.pp_loop_size,
         )
 
@@ -650,12 +654,13 @@ class SchedulerPPMixin:
         # when stages have different settings or unsupported layouts. Likewise a
         # stage must not wait on the output ring for a result no one sends.
         votes = [None] * get_parallel().pp_size
+        decouple_host = self._pp_decouple_host_enabled()
         torch.distributed.all_gather_object(
             votes,
             (
                 self._pp_pd_early_send_enabled(),
                 self._pp_pd_local_result_enabled(),
-                self._pp_decouple_host_enabled(),
+                decouple_host,
             ),
             group=self.pp_group.cpu_group,
         )
@@ -672,6 +677,11 @@ class SchedulerPPMixin:
             )
         if all(vote[2] for vote in votes):
             self._pp_init_decouple_host()
+        elif decouple_host:
+            logger.info(
+                "PP PD prefill: the stages stay in lockstep, another stage voted "
+                "against SGLANG_ENABLE_PP_PD_DECOUPLE_HOST."
+            )
         if early_send:
             self.disagg_prefill_early_send_on = True
             self.disagg_prefill_early_sent_rids = set()

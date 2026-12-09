@@ -2,6 +2,7 @@
 
 import unittest
 from collections import deque
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -43,6 +44,7 @@ from sglang.srt.runtime_context import (  # noqa: E402
     get_context,
     get_disagg,
     get_memory,
+    get_parallel,
 )
 from sglang.test.scheduler_test_utils import (  # noqa: E402
     FakeReq,
@@ -373,14 +375,14 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
     def test_decoupled_host_loop_vote_is_no_with_what_needs_lockstep(self):
         make = self._stage_for_decouple_vote
         unsupported = {
-            "no SGLANG_ENABLE_PP_PD_LOCAL_RESULT on this stage": dict(
+            "SGLANG_ENABLE_PP_PD_LOCAL_RESULT off or unsupported on this stage": dict(
                 _pp_pd_local_result_enabled=lambda: False
             ),
             "the external linker": dict(enable_unified_cache_external_linker=True),
             "the hierarchical cache": dict(enable_hierarchical_cache=True),
             "LMCache": dict(enable_lmcache=True),
         }
-        with envs.SGLANG_ENABLE_PP_DECOUPLE_HOST.override(True):
+        with envs.SGLANG_ENABLE_PP_PD_DECOUPLE_HOST.override(True):
             self.assertTrue(make()._pp_decouple_host_enabled())
             with (
                 get_disagg().override(
@@ -409,16 +411,35 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
             self.assertFalse(make(enable_lmcache=True)._pp_decouple_host_enabled())
 
     def test_decoupled_host_loop_starts_only_when_every_stage_votes_for_it(self):
-        for other_stage in (True, False):
-            with self.subTest(other_stage=other_stage):
+        for other_stage, attn_tp_rank in ((True, 0), (True, 1), (False, 0)):
+            with (
+                self.subTest(other_stage=other_stage, attn_tp_rank=attn_tp_rank),
+                get_parallel().override(
+                    tp_size=2,
+                    attn_tp_size=2,
+                    attn_dp_size=1,
+                    attn_cp_size=1,
+                    tp_rank=attn_tp_rank,
+                    attn_tp_rank=attn_tp_rank,
+                    attn_dp_rank=0,
+                    attn_cp_rank=0,
+                    moe_ep_size=1,
+                    moe_dp_size=1,
+                    moe_tp_size=2,
+                ),
+            ):
                 sched = Scheduler.__new__(Scheduler)
                 sched.init_pp_loop_state = Mock()
                 sched.pp_loop_size = 3
                 sched.pp_group = SimpleNamespace(
                     cpu_group=object(),
+                    cpu_group_timeout=timedelta(seconds=7),
                     is_first_rank=False,
                     is_last_rank=False,
                     recv_tensor_dict_host_part=Mock(),
+                )
+                sched.world_group = SimpleNamespace(
+                    cpu_group_timeout=timedelta(seconds=9)
                 )
                 sched.attn_tp_group = object()
                 sched.increment_scheduler_iterations = Mock(side_effect=StopIteration)
@@ -438,28 +459,43 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
                 with (
                     patch("torch.distributed.all_gather_object", side_effect=gather),
                     patch.object(pp_mixin, "PPReceiveAhead", side_effect=receive_ahead),
+                    self.assertLogs(pp_mixin.logger, "INFO") as logs,
                     self.assertRaises(StopIteration),
                 ):
                     sched.event_loop_pp_disagg_prefill()
 
+                said_no = [line for line in logs.output if "voted against" in line]
                 if not other_stage:
                     self.assertIsNone(sched._pp_host_send_window)
                     self.assertEqual(receivers, [])
+                    # This stage voted yes: its log says why it is in lockstep.
+                    self.assertEqual(len(said_no), 1)
                     continue
+                self.assertEqual(said_no, [])
                 # The relay is waited `pp_loop_size` iterations late, and each
-                # thread receives that many messages ahead.
+                # thread receives that many messages ahead. A pop waits as long
+                # as the blocking receive it replaces: its group's timeout.
                 self.assertEqual(sched._pp_host_send_window.rounds, 3)
-                dicts, relay = receivers
-                self.assertEqual((dicts["depth"], relay["depth"]), (3, 3))
-                self.assertEqual(
-                    relay["recv_one"], sched._pp_recv_pyobj_from_prev_leader
-                )
+                dicts, *relays = receivers
+                self.assertEqual(dicts["depth"], 3)
+                self.assertEqual(dicts["pop_timeout"], timedelta(seconds=7))
                 # Tensor dicts stop between batches: the thread's receive must
                 # not fail at the group's timeout.
                 dicts["recv_one"]()
                 sched.pp_group.recv_tensor_dict_host_part.assert_called_once_with(
                     all_gather_group=sched.attn_tp_group,
                     idle_timeout=RECEIVE_AHEAD_IDLE_TIMEOUT,
+                )
+                if attn_tp_rank:
+                    # Only a stage's leader rank owns the request relay channel.
+                    self.assertEqual(relays, [])
+                    self.assertIsNone(sched._pp_relay_receiver)
+                    continue
+                (relay,) = relays
+                self.assertEqual(relay["depth"], 3)
+                self.assertEqual(relay["pop_timeout"], timedelta(seconds=9))
+                self.assertEqual(
+                    relay["recv_one"], sched._pp_recv_pyobj_from_prev_leader
                 )
 
 

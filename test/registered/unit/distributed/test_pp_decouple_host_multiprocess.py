@@ -1,4 +1,4 @@
-"""The decoupled PD prefill host loop (SGLANG_ENABLE_PP_DECOUPLE_HOST) on real gloo
+"""The decoupled PD prefill host loop (SGLANG_ENABLE_PP_PD_DECOUPLE_HOST) on real gloo
 ranks (CPU).
 
 One process per stage runs the real ``event_loop_pp_disagg_prefill`` with its real
@@ -58,6 +58,8 @@ ITERATIONS = 112
 # The torch profiler runs over idle iterations: see `run_at_boundary` below.
 PROFILE_AT = 30
 GROUP_TIMEOUT = timedelta(seconds=60)
+# A run takes well under a minute; a blocked stage fails at the group timeout.
+RUN_DEADLINE = 240
 
 
 class _Done(Exception):
@@ -203,13 +205,24 @@ def _coordinator(rank, ranks, cpu_group):
 
 
 def _make_stage(
-    rank, pp, tmp, *, digest, stall=None, corrupt_layout_at=None, profile_at=PROFILE_AT
+    rank,
+    pp,
+    tmp,
+    *,
+    digest,
+    timeout=GROUP_TIMEOUT,
+    stall=None,
+    corrupt_layout_at=None,
+    profile_at=PROFILE_AT,
 ):
     """A scheduler whose PD prefill loop runs for real on this rank's gloo groups."""
     world = _coordinator(rank, list(range(pp)), dist.group.WORLD)
     # The request relay rides the world group, tensor dicts and polls the PP group.
-    pp_group = _coordinator(rank, list(range(pp)), dist.new_group(list(range(pp))))
-    own = [dist.new_group([r]) for r in range(pp)][rank]
+    # A new group does not take the world group's timeout: torch's is 30 minutes.
+    pp_group = _coordinator(
+        rank, list(range(pp)), dist.new_group(list(range(pp)), timeout=timeout)
+    )
+    own = [dist.new_group([r], timeout=timeout) for r in range(pp)][rank]
     get_parallel().override_permanently(world_group=world)
 
     script, flush_at, checkpoint_at = _requests()
@@ -512,12 +525,13 @@ def _wait_until(predicate, timeout=30.0):
 
 
 def _stage_worker(rank, tmp, pp, depth, modes, options):
+    timeout = options.get("timeout", GROUP_TIMEOUT)
     dist.init_process_group(
         "gloo",
         store=dist.FileStore(os.path.join(tmp, "store"), pp),
         rank=rank,
         world_size=pp,
-        timeout=GROUP_TIMEOUT,
+        timeout=timeout,
     )
     stall = None
     if options.get("stall") and rank == 1:
@@ -527,6 +541,15 @@ def _stage_worker(rank, tmp, pp, depth, modes, options):
             if sched.round == options["stall"]:
                 sched.log.append((sched.round, "lead", _stalled_lead(tmp, sched.round)))
 
+    elif options.get("sleep") and rank == pp - 1:
+
+        def stall(sched):
+            # Alive but stuck, for much longer than the group's timeout.
+            if sched.round == options["sleep"]:
+                with open(os.path.join(tmp, "stuck"), "w") as f:
+                    f.write(str(time.time()))
+                time.sleep(5 * timeout.total_seconds())
+
     for decouple in modes:
         with (
             published_topology(
@@ -535,7 +558,7 @@ def _stage_worker(rank, tmp, pp, depth, modes, options):
                 pp_size=pp,
                 pp_async_batch_depth=depth,
             ),
-            envs.SGLANG_ENABLE_PP_DECOUPLE_HOST.override(decouple),
+            envs.SGLANG_ENABLE_PP_PD_DECOUPLE_HOST.override(decouple),
             envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.override(True),
             patch.object(
                 scheduler_pp_mixin, "attn_cp_tp_broadcast_pyobj", lambda data: data
@@ -546,6 +569,7 @@ def _stage_worker(rank, tmp, pp, depth, modes, options):
                 pp,
                 tmp,
                 digest=options.get("digest", False),
+                timeout=timeout,
                 stall=stall,
                 corrupt_layout_at=options.get("corrupt_layout_at", {}).get(rank),
                 profile_at=options.get("profile_at", PROFILE_AT),
@@ -554,6 +578,14 @@ def _stage_worker(rank, tmp, pp, depth, modes, options):
                 sched.event_loop_pp_disagg_prefill()
             except _Done:
                 pass
+            except Exception as exc:
+                # The first failure ends the run: with a stuck stage, leave the
+                # others the time to reach their own.
+                with open(os.path.join(tmp, f"raised{rank}"), "w") as f:
+                    f.write(f"{time.time()} {type(exc).__name__}: {exc}")
+                if options.get("sleep"):
+                    time.sleep(3)
+                raise
             assert (sched._pp_dict_receiver is not None) == decouple
             assert (sched._pp_host_send_window is not None) == decouple
             assert (sched._pp_relay_receiver is not None) == (decouple and rank > 0)
@@ -580,12 +612,36 @@ def _stalled_lead(tmp, own_round):
     return seen - own_round
 
 
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def _spawn_stages(tmp, pp, depth, modes, options):
+    """Run the stages to their end. One that fails raises here; ones still running
+    at the deadline are killed and each stage's last iteration is reported."""
+    context = mp.spawn(
+        _stage_worker, args=(tmp, pp, depth, modes, options), nprocs=pp, join=False
+    )
+    deadline = time.monotonic() + RUN_DEADLINE
+    while not context.join(timeout=1):
+        if time.monotonic() > deadline:
+            for process in context.processes:
+                process.kill()
+            rounds = [_read(os.path.join(tmp, f"round{rank}")) for rank in range(pp)]
+            raise AssertionError(
+                f"stages still running after {RUN_DEADLINE} s; the last iteration "
+                f"each stage began: {rounds}"
+            )
+
+
 def _run_stages(pp, depth, modes=(False, True), **options):
     """Each stage's log, per mode: lockstep (False) first, then decoupled (True)."""
     with tempfile.TemporaryDirectory() as tmp:
-        mp.spawn(
-            _stage_worker, args=(tmp, pp, depth, modes, options), nprocs=pp, join=True
-        )
+        _spawn_stages(tmp, pp, depth, modes, options)
         logs = {}
         for decouple in modes:
             logs[decouple] = []
@@ -724,6 +780,34 @@ class TestDecoupledHostLoopOnGlooRanks(CustomTestCase):
         with self.assertRaises(mp.ProcessRaisedException) as ctx:
             _run_stages(3, 0, modes=(True,), corrupt_layout_at={1: 52})
         self.assertIn("PP batch layout mismatch", str(ctx.exception))
+
+    def test_a_stage_waiting_on_a_stuck_stage_fails_at_the_group_timeout(self):
+        """The last stage is alive but stuck while a ring-bound batch is in
+        flight. The first stage raises once it has waited the group's timeout, as
+        its blocking receive does in lockstep: for that batch's output from the
+        thread, or first, right next to the stuck stage, for a send it never took.
+        """
+        timeout, stuck_at = timedelta(seconds=8), 59
+        for pp, depth in ((2, 0), (3, 1)):
+            with self.subTest(pp=pp, depth=depth), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(mp.ProcessRaisedException):
+                    _spawn_stages(
+                        tmp, pp, depth, (True,), dict(timeout=timeout, sleep=stuck_at)
+                    )
+                raised = _read(os.path.join(tmp, "raised0"))
+                self.assertIsNotNone(raised, "the first stage did not fail")
+                raised_at, error = raised.split(" ", 1)
+                if pp > 2:
+                    # The middle stage keeps taking the first stage's sends, so
+                    # the wait the first stage reaches is the pop.
+                    self.assertIn("TimeoutError", error)
+                    self.assertIn("pp0-dict-recv", error)
+                else:
+                    self.assertRegex(error, "pp0-dict-recv|Timed out waiting")
+                # After the group's timeout, long before the stuck stage moves.
+                waited = float(raised_at) - float(_read(os.path.join(tmp, "stuck")))
+                self.assertGreater(waited, timeout.total_seconds() - 1)
+                self.assertLess(waited, 2.5 * timeout.total_seconds())
 
 
 if __name__ == "__main__":

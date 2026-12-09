@@ -1,11 +1,13 @@
 """Unit tests for srt/distributed/pp_sync_window."""
 
 import os
+import queue
 import tempfile
 import threading
 import time
 import unittest
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -260,6 +262,27 @@ class TestPPReceiveAhead(CustomTestCase):
         with self.assertRaises(RuntimeError):
             receiver.pop()
 
+    def test_a_pop_waits_no_longer_than_its_timeout(self):
+        """A sender that is alive but sends nothing: the pop raises and names the
+        channel; the receive stays posted, and a message in time is returned."""
+        messages = queue.Queue()
+        receiver = PPReceiveAhead(
+            recv_one=messages.get,
+            depth=1,
+            name="t-recv-stalled",
+            pop_timeout=timedelta(seconds=0.5),
+        )
+        messages.put("in time")
+        self.assertEqual(receiver.pop(), "in time")
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError) as ctx:
+            receiver.pop()
+        self.assertGreaterEqual(time.monotonic() - started, 0.5)
+        self.assertIn("t-recv-stalled", str(ctx.exception))
+        messages.put("late")
+        self.assertEqual(receiver.pop(), "late")
+        receiver.close()
+
 
 def _receive_ahead_worker(rank, store_path, rounds):
     store = dist.FileStore(store_path, 2)
@@ -328,10 +351,13 @@ class TestPPReceiveAheadOnGloo(CustomTestCase):
             )
 
 
-def _retire(receiver, group, peer):
+def _retire(receiver, group, peer, tensor_dict=False):
     """A process must not exit with a receive posted: the peer sends one message
     more than the loop pops, which leaves the thread waiting for a permit."""
-    works = group.send_object("end", dst=peer, async_send=True)
+    if tensor_dict:
+        works = group.send_tensor_dict({"end": 1}, dst=peer, async_send=True)
+    else:
+        works = group.send_object("end", dst=peer, async_send=True)
     _wait_until(lambda: receiver._queue.qsize() == 1)
     receiver.close()
     receiver._thread.join(timeout=30)
@@ -414,12 +440,24 @@ def _posted_receive_worker(rank, store_path, case):
             assert receiver.pop() == "late"
             works += _retire(receiver, group, peer)
     elif case == "idle":
-        # Idle for longer than the group's timeout, then used again.
-        receiver = receive_ahead(idle_timeout=RECEIVE_AHEAD_IDLE_TIMEOUT)
+        # Idle for longer than the group's timeout, then used again, on the path
+        # the tensor dict thread runs.
+        receiver = PPReceiveAhead(
+            recv_one=partial(
+                group.recv_tensor_dict_host_part,
+                src=peer,
+                idle_timeout=RECEIVE_AHEAD_IDLE_TIMEOUT,
+            ),
+            depth=1,
+            name="t-idle",
+        )
         time.sleep(5)
-        works = group.send_object(("after", rank), dst=peer, async_send=True)
-        assert receiver.pop() == ("after", peer)
-        works += _retire(receiver, group, peer)
+        works = group.send_tensor_dict(
+            {"after": torch.tensor([rank])}, dst=peer, async_send=True
+        )
+        received = group.recv_tensor_dict(src=peer, host_part=receiver.pop())
+        assert received["after"].item() == peer
+        works += _retire(receiver, group, peer, tensor_dict=True)
     elif case == "sender gone":
         if rank == 0:
             return

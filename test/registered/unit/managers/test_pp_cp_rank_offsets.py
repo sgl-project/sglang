@@ -1,5 +1,4 @@
 import unittest
-from collections import defaultdict, deque
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -77,7 +76,7 @@ class _Send:
 
 
 class TestDecoupledHostLoopPaths(CustomTestCase):
-    """Without SGLANG_ENABLE_PP_DECOUPLE_HOST a stage has no send window and no
+    """Without SGLANG_ENABLE_PP_PD_DECOUPLE_HOST a stage has no send window and no
     receive thread, and each host path makes the call it made before; with them,
     the window takes the request relay and the threads hand over what they took."""
 
@@ -86,12 +85,19 @@ class TestDecoupledHostLoopPaths(CustomTestCase):
         enter_scope(self, published_topology(pp_size=2, ranks={"world_rank": 1}))
 
     def test_host_sends_are_waited_at_once_without_the_window(self):
-        stage = SimpleNamespace(_pp_host_send_window=None, _pp_commit_comm_work=Mock())
-        work = [_Send()]
+        stage = SimpleNamespace(
+            _pp_host_send_window=None, pp_comm_stream_ctx=nullcontext()
+        )
+        stage._pp_commit_comm_work = lambda work: SchedulerPPMixin._pp_commit_comm_work(
+            stage, work
+        )
+        sends = [_Send(), _Send()]
+        work = list(sends)
 
         SchedulerPPMixin._pp_commit_host_sends(stage, work)
 
-        stage._pp_commit_comm_work.assert_called_once_with(work)
+        self.assertEqual([send.waits for send in sends], [1, 1])
+        self.assertEqual(work, [])
 
     def test_the_window_waits_a_host_send_once_it_is_its_rounds_behind(self):
         window = PPSyncSendWindow(2)
@@ -157,29 +163,6 @@ class TestDecoupledHostLoopPaths(CustomTestCase):
             receiver = receiver_mod.SchedulerRequestReceiver(**fields)
             self.assertEqual(receiver._pull_raw_reqs(), ["direct"])
             direct.assert_called_once_with([], 1, "world", 0, 1)
-
-    def test_a_tensor_dict_takes_its_host_half_from_the_thread(self):
-        for receiver, host_part in (
-            (None, None),
-            (Mock(pop=Mock(return_value="host half")), "host half"),
-        ):
-            with self.subTest(thread=receiver is not None):
-                pp_group = Mock()
-                pp_group.recv_tensor_dict.return_value = {"__msg_type__": "proxy"}
-                stage = SimpleNamespace(
-                    _pp_tensor_dict_inbox=defaultdict(deque),
-                    _pp_dict_receiver=receiver,
-                    pp_group=pp_group,
-                    pp_comm_stream_ctx=nullcontext(),
-                    _pp_record_comm_event=Mock(return_value=None),
-                )
-
-                SchedulerPPMixin._pp_recv_typed_dict(stage, "proxy", "tp group")
-
-                # No host half means the whole receive, as before.
-                pp_group.recv_tensor_dict.assert_called_once_with(
-                    all_gather_group="tp group", host_part=host_part
-                )
 
     def test_batch_layouts_are_compared_only_with_the_window_or_the_linker(self):
         batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
