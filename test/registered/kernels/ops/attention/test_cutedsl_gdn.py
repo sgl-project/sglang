@@ -555,6 +555,7 @@ def test_cutedsl_decode_rejects_uncompiled_constants(kernel: str, override: dict
         )
 
 
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
 @pytest.mark.parametrize(
     ("N", "HV", "V", "state_dtype", "expected"),
     [
