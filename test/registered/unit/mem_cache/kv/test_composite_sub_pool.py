@@ -345,14 +345,14 @@ _EXTRA_PARTS = {
 
 def _accepted(kv: str, extras) -> bool:
     """The compositions the builder can construct."""
-    if kv in ("mha", "mla"):
+    if kv == "mla":
         # Token-major KV: its own layout, alone.
         return not extras
     if kv == "layer_major_plain_latent" or "state" in extras:
         return False
     flat = kv == "rows_read_flat" or "rows_read_flat" in extras
     # Rows read at one token stride need pages of plain token entries.
-    by_page = {"layer_major_rows", "layer_major_latent", "blobs", "index_keys"}
+    by_page = {"mha", "layer_major_rows", "layer_major_latent", "blobs", "index_keys"}
     return not (flat and by_page & {kv, *extras})
 
 
