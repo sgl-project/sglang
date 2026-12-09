@@ -625,7 +625,7 @@ def _load_cost_model(
     )
 
 
-def _preflight_error(*, model_config, use_mla_backend: bool) -> str:
+def _preflight_error(*, use_mla_backend: bool) -> str:
     """Return the first preflight error, or an empty string when auto can run."""
     import torch
 
@@ -646,10 +646,7 @@ def _preflight_error(*, model_config, use_mla_backend: bool) -> str:
         )
     elif get_model().load_format == "sharded_state" or (
         get_model().load_format == "remote"
-        and parse_connector_type(
-            getattr(model_config, "model_weights", model_config.model_path)
-        )
-        == "redis"
+        and parse_connector_type(get_model().model_path) == "redis"
     ):
         return (
             "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
@@ -725,9 +722,7 @@ def maybe_apply(
         torch.distributed.all_gather_object(out, obj, group=world.cpu_group)
         return out
 
-    preflight = _preflight_error(
-        model_config=model_config, use_mla_backend=use_mla_backend
-    )
+    preflight = _preflight_error(use_mla_backend=use_mla_backend)
     kinds, linear_layers = layer_layout(model_config)
     m = _load_cost_model(
         path=envs.SGLANG_PP_PARTITION_AUTO_COST_MODEL.get(),

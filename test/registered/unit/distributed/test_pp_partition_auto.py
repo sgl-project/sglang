@@ -16,6 +16,7 @@ import torch
 from sglang.srt.distributed import pp_partition_auto as ppa
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_model
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -522,16 +523,14 @@ class TestMaybeApply(CustomTestCase):
     """The switch, the conflict with a fixed split, and the result reaching
     get_pp_indices, with a fake two-rank world on this process."""
 
-    CONFIG = SimpleNamespace(
-        num_hidden_layers=8, is_hybrid_swa=False, hidden_size=8, model_path="dummy"
-    )
+    CONFIG = SimpleNamespace(num_hidden_layers=8, is_hybrid_swa=False, hidden_size=8)
 
     def _run(
         self,
         speed,
         cost_model="",
         pre_model_load_memory=80.0,
-        model_config=None,
+        model_path=None,
         use_mla_backend=False,
         **server_args_fields,
     ):
@@ -551,6 +550,8 @@ class TestMaybeApply(CustomTestCase):
             stack.enter_context(
                 published_topology(role="scheduler", pp_size=2, **server_args_fields)
             )
+            if model_path is not None:
+                stack.enter_context(get_model().override(model_path=model_path))
             for env, value in (
                 (envs.SGLANG_ENABLE_PP_PARTITION_AUTO, True),
                 (envs.SGLANG_PP_PARTITION_AUTO_SPEED, speed),
@@ -570,7 +571,7 @@ class TestMaybeApply(CustomTestCase):
                 patch("torch.distributed.all_gather_object", all_gather_object)
             )
             ppa.maybe_apply(
-                model_config=self.CONFIG if model_config is None else model_config,
+                model_config=self.CONFIG,
                 is_draft_worker=False,
                 use_mla_backend=use_mla_backend,
                 mem_fraction_static=0.8,
@@ -627,13 +628,12 @@ class TestMaybeApply(CustomTestCase):
             resolve.assert_not_called()
 
     def test_rank_sharded_loaders_are_rejected_before_measuring(self):
-        for load_format, paths in (
-            ("sharded_state", {}),
-            ("remote", {"model_path": "redis://localhost:6379/model"}),
-            ("remote", {"model_weights": "redis://localhost:6379/model"}),
+        for load_format, model_path in (
+            ("sharded_state", None),
+            ("remote", "redis://localhost:6379/model"),
         ):
             with (
-                self.subTest(load_format=load_format, paths=paths),
+                self.subTest(load_format=load_format, model_path=model_path),
                 envs.SGLANG_PP_LAYER_PARTITION.override(None),
                 patch.object(ppa, "resolve") as resolve,
                 self.assertRaisesRegex(
@@ -643,7 +643,7 @@ class TestMaybeApply(CustomTestCase):
                 self._run(
                     "1.0,1.3",
                     load_format=load_format,
-                    model_config=SimpleNamespace(**(vars(self.CONFIG) | paths)),
+                    model_path=model_path,
                 )
             resolve.assert_not_called()
 
@@ -658,9 +658,7 @@ class TestMaybeApply(CustomTestCase):
                     self._run(
                         "1.0,1.3",
                         load_format="remote",
-                        model_config=SimpleNamespace(
-                            **(vars(self.CONFIG) | {"model_weights": url})
-                        ),
+                        model_path=url,
                     ),
                     ("5,3", (0, 5)),
                 )
