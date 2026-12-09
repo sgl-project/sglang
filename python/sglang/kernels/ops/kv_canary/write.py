@@ -7,7 +7,10 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.ops.kv_canary import consts
-from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
+from sglang.kernels.ops.kv_canary._dispatch import (
+    use_tensor_fallback,
+    use_torch_reference,
+)
 from sglang.kernels.ops.kv_canary.verify import (
     VerifyOrWriteContext,
     _assert_contiguous,
@@ -204,7 +207,7 @@ def launch_canary_write_kernel(
         )
 
     if use_torch_reference(canary_buf.device):
-        if canary_buf.device.type == "xpu":
+        if use_tensor_fallback(canary_buf.device):
             from sglang.kernels.ops.kv_canary._tensor_fallback import (
                 launch_canary_write_kernel_tensor_fallback as launch,
             )
