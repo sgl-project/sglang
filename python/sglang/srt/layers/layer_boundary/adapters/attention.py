@@ -158,8 +158,16 @@ def attn_tp_gather(tensor: torch.Tensor, *, owned: bool = False) -> torch.Tensor
         gathered = get_local_dp_buffer(
             parallel.attn_tp_group, hidden_size=tensor.shape[-1]
         )
-    attn_tp_all_gather_into_tensor(gathered, tensor)
+    collectives = megakernel_attn_tp_collectives()
+    if collectives is None or collectives.all_gather(gathered, tensor) is None:
+        attn_tp_all_gather_into_tensor(gathered, tensor)
     return gathered
+
+
+def megakernel_attn_tp_collectives():
+    """A covered megakernel step's attention-TP collectives, or None."""
+    slots = get_forward().megakernel_slots
+    return None if slots is None else slots.attn_tp_collectives
 
 
 def tp_gather(hidden_states: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
