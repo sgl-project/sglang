@@ -82,6 +82,32 @@ XPU_DEEPSEEK_V2_LITE_CHAT_FP8_MODELS = [
             "SGLANG_WARMUP_TIMEOUT": "600",
         },
     ),
+    # MLA through the intel_xpu backend with captured decode graphs: the graph
+    # replays flash_mla_decode against the workspace sized at capture time.
+    ModelConfig(
+        model_path=DEFAULT_MODEL_NAME_FOR_TEST_FP8_WITH_MOE,
+        tp_size=1,
+        pp_size=1,
+        accuracy_threshold=0.62,
+        timeout=600,
+        variant="intel_xpu-decode-graph",
+        other_args=[
+            "--attention-backend",
+            "intel_xpu",
+            "--cuda-graph-backend-decode",
+            "full",
+            "--moe-runner-backend",
+            "triton",
+            "--mem-fraction-static",
+            "0.7",
+            "--trust-remote-code",
+            "--watchdog-timeout",
+            "120",
+        ],
+        env_vars={
+            "SGLANG_WARMUP_TIMEOUT": "600",
+        },
+    ),
 ]
 
 

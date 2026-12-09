@@ -315,6 +315,7 @@ class XPUAttentionBackend(AttentionBackend):
     _kv_shard_pool = None
     _cp_pool_kv_heads = None
     _cp_plan: Optional[XPUCPForwardPlan] = None
+    _graph_workspace_decode: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -2031,6 +2032,26 @@ class XPUAttentionBackend(AttentionBackend):
             self.decode_cuda_graph_metadata["swa_out_cache_loc"] = torch.zeros(
                 max_num_tokens, dtype=torch.int64, device=self.device
             )
+        if self.use_mla:
+            # Captured MLA decode graphs read the workspace at its capture-time
+            # address: size it for the largest batch, and hold it past any eager
+            # regrowth of workspace_decode. A repeat call reuses it, so graphs
+            # captured earlier keep a live buffer.
+            size = flash_mla_decode_get_workspace_size(
+                max_seq_len=self.max_kv_len,
+                num_batches=max_bs,
+                num_heads=self.num_local_heads,
+                page_size=self.page_size,
+                num_kv_splits=-1,
+            )
+            if (
+                self._graph_workspace_decode is None
+                or self._graph_workspace_decode.numel() < size
+            ):
+                self._graph_workspace_decode = torch.empty(
+                    size, device=self.device, dtype=torch.uint8
+                )
+            self.workspace_decode = self._graph_workspace_decode
         if self.is_encoder_decoder:
             self.encoder_metadata = {
                 "encoder_page_table": torch.zeros(
