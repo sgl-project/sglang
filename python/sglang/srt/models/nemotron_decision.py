@@ -8,15 +8,13 @@
 import msgspec
 import torch
 
-from sglang.srt.configs.nemotron_decision import (
-    nemotron_decision_attention_layout,
-)
+from sglang.srt.configs.nemotron_decision import nemotron_decision_state_end_token_id
 from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.ministral3 import Ministral3ForCausalLM, Ministral3Model
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_buffer, get_exec
 from sglang.srt.utils.device import is_sm100_supported
 
 
@@ -46,11 +44,12 @@ def _expand_ranges(ranges, size, *, dtype, device):
 
 
 class PackedDecisionAttention:
-    def __init__(self, use_fa4=False):
+    def __init__(self, *, use_fa4=False, deterministic=False):
         self.active = False
         self.wrapper = None
         self.needs_plan = False
         self.use_fa4 = use_fa4
+        self.deterministic = deterministic
         self.fa4_kernel = None
         self.fa4_keys = None
         self.fa4_values = None
@@ -109,13 +108,16 @@ class PackedDecisionAttention:
         if self.wrapper is None:
             from flashinfer import BatchPrefillWithPagedKVCacheWrapper
 
-            self.workspace = torch.empty(
-                envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
-                dtype=torch.uint8,
-                device=q.device,
+            self.workspace = get_buffer(
+                "flashinfer_workspace",
+                lambda: torch.empty(
+                    envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
+                    dtype=torch.uint8,
+                    device=q.device,
+                ),
             )
             self.wrapper = BatchPrefillWithPagedKVCacheWrapper(
-                self.workspace, "NHD", backend="auto"
+                self.workspace, "NHD", backend="fa2" if self.deterministic else "auto"
             )
         if self.needs_plan:
             self.wrapper.plan(
@@ -131,15 +133,25 @@ class PackedDecisionAttention:
                 sm_scale=layer.scaling,
                 q_data_type=q.dtype,
                 kv_data_type=k.dtype,
+                # KV splits can exhaust the workspace for long shared states.
+                disable_split_kv=self.deterministic,
             )
             self.needs_plan = False
-        q = q[: self.num_tokens].view(-1, layer.tp_q_head_num, layer.head_dim)
+        total_tokens = q.shape[0]
+        q_valid = q[: self.num_tokens].view(-1, layer.tp_q_head_num, layer.head_dim)
         # A one-token page view lets questions share state K/V without copying it.
         cache = (
             k.view(-1, 1, layer.tp_k_head_num, layer.head_dim),
             v.view(-1, 1, layer.tp_v_head_num, layer.v_head_dim),
         )
-        return self.wrapper.run(q, cache).reshape(self.num_tokens, -1)
+        out = self.wrapper.run(q_valid, cache).reshape(self.num_tokens, -1)
+        if total_tokens > self.num_tokens:
+            padded = torch.zeros(
+                total_tokens, out.shape[1], dtype=out.dtype, device=out.device
+            )
+            padded[: self.num_tokens].copy_(out)
+            return padded
+        return out
 
     def _plan_fa4(self, k, v, layer):
         query_ptr = self.query_ptr_cpu.tolist()
@@ -261,9 +273,8 @@ class NemotronForDecision(Ministral3ForCausalLM):
         if config.is_causal or config.sliding_window is not None:
             raise ValueError("Nemotron Decision requires full bidirectional attention")
         model_class = Ministral3Model
-        nemotron_decision_attention_layout(config)
         # Prepare packing independently of the default requested layout.
-        if vars(config).get("state_end_token_id") is not None:
+        if nemotron_decision_state_end_token_id(config) is not None:
             model_class = NemotronDecisionModel
         model = model_class(config=config, quant_config=quant_config, prefix=prefix)
         for layer in model.layers[model.start_layer : model.end_layer]:
@@ -281,8 +292,10 @@ class NemotronForDecision(Ministral3ForCausalLM):
 class NemotronDecisionModel(Ministral3Model):
     def __init__(self, config, quant_config=None, prefix=""):
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
+        deterministic = get_exec().deterministic.enable_deterministic_inference
         # The loader sets the model dtype during construction.
         self.packed_attention = PackedDecisionAttention(
+            deterministic=deterministic,
             use_fa4=(
                 (
                     quant_config is None
@@ -291,7 +304,7 @@ class NemotronDecisionModel(Ministral3Model):
                 )
                 and torch.get_default_dtype() == torch.bfloat16
                 and is_sm100_supported()
-                and not get_exec().deterministic.enable_deterministic_inference
+                and not deterministic
             ),
         )
         for layer in self.layers[self.start_layer : self.end_layer]:

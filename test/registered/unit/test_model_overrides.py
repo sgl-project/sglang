@@ -2072,7 +2072,12 @@ class TestNemotronDecisionStartup(CustomTestCase):
             state_end_token_id=101,
             decision_attention_layout="state_sees_own_question",
         )
-        for device, is_cuda in (("cuda", True), ("xpu", False), ("cpu", True)):
+        for device, is_cuda, flashinfer in (
+            ("cuda", True, True),
+            ("cuda", True, False),
+            ("xpu", False, True),
+            ("cpu", True, True),
+        ):
             args = SimpleNamespace(
                 device=device,
                 dllm_algorithm=None,
@@ -2081,8 +2086,12 @@ class TestNemotronDecisionStartup(CustomTestCase):
                 dcp_size=1,
             )
             with (
-                self.subTest(device=device, is_cuda=is_cuda),
+                self.subTest(device=device, is_cuda=is_cuda, flashinfer=flashinfer),
                 override_platform(is_cuda=is_cuda, is_hip=False),
+                patch(
+                    "sglang.srt.configs.nemotron_decision.is_flashinfer_available",
+                    return_value=flashinfer,
+                ),
             ):
                 config.decision_attention_layout = "state_sees_own_question"
                 self.assertFalse(
@@ -2091,14 +2100,16 @@ class TestNemotronDecisionStartup(CustomTestCase):
                     )
                 )
                 config.decision_attention_layout = "state_sees_no_questions"
-                if device == "cuda":
+                if device == "cuda" and flashinfer:
                     self.assertFalse(
                         collect_model_override_declarations(
                             "NemotronForDecision", args, config
                         )
                     )
                 else:
-                    with self.assertRaisesRegex(ValueError, "require CUDA"):
+                    with self.assertRaisesRegex(
+                        ValueError, "require CUDA and FlashInfer"
+                    ):
                         collect_model_override_declarations(
                             "NemotronForDecision", args, config
                         )

@@ -60,7 +60,6 @@ class TokenizerManagerScoreMixin:
         This is a thin wrapper over `score_request` that treats `prompts` as
         already-composed inputs (i.e., no query/item concatenation needed).
         """
-        adapter = {"lora_path": lora_path} if lora_path is not None else {}
         # Text prompts
         if isinstance(prompts, str) or (
             isinstance(prompts, list) and (not prompts or isinstance(prompts[0], str))
@@ -75,7 +74,7 @@ class TokenizerManagerScoreMixin:
                 temperature=temperature,
                 return_token_logprobs=return_token_logprobs,
                 image_data=image_data,
-                **adapter,
+                lora_path=lora_path,
             )
 
         # Tokenized prompts
@@ -90,7 +89,7 @@ class TokenizerManagerScoreMixin:
                 temperature=temperature,
                 return_token_logprobs=return_token_logprobs,
                 image_data=image_data,
-                **adapter,
+                lora_path=lora_path,
             )
 
         raise ValueError("Invalid prompts type for score_prompts.")

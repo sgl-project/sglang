@@ -14,6 +14,7 @@ from transformers import PretrainedConfig
 from transformers.utils import cached_file
 
 from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils.device import is_flashinfer_available
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -44,6 +45,13 @@ def is_nemotron_decision(config: PretrainedConfig) -> bool:
     return resolved_architecture(architectures) == "NemotronForDecision"
 
 
+def nemotron_decision_state_end_token_id(config: PretrainedConfig) -> int | None:
+    token_id = vars(config).get("state_end_token_id")
+    if token_id is not None and (type(token_id) is not int or token_id < 0):
+        raise ValueError("state_end_token_id must be a nonnegative integer")
+    return token_id
+
+
 def nemotron_decision_attention_layout(config: PretrainedConfig) -> str:
     layout = vars(config).get("decision_attention_layout", "state_sees_own_question")
     if layout not in ("state_sees_own_question", PACKED_ATTENTION_LAYOUT):
@@ -52,9 +60,7 @@ def nemotron_decision_attention_layout(config: PretrainedConfig) -> str:
             "'state_sees_own_question' or 'state_sees_no_questions', "
             f"got {layout!r}"
         )
-    state_end = vars(config).get("state_end_token_id")
-    if state_end is not None and (type(state_end) is not int or state_end < 0):
-        raise ValueError("state_end_token_id must be a nonnegative integer")
+    state_end = nemotron_decision_state_end_token_id(config)
     if layout == PACKED_ATTENTION_LAYOUT and state_end is None:
         raise ValueError("state_sees_no_questions requires state_end_token_id")
     return layout
@@ -63,7 +69,7 @@ def nemotron_decision_attention_layout(config: PretrainedConfig) -> str:
 def nemotron_decision_packing_error(
     config: PretrainedConfig, dtype: torch.dtype, device: str
 ) -> str | None:
-    if vars(config).get("state_end_token_id") is None:
+    if nemotron_decision_state_end_token_id(config) is None:
         return "Packed reads require state_end_token_id in the checkpoint"
     if dtype not in (torch.float16, torch.bfloat16):
         return "Packed decision reads require float16 or bfloat16 activations"
@@ -73,7 +79,7 @@ def nemotron_decision_packing_error(
 
 
 def supports_packed_decision_device(device: str) -> bool:
-    return device == "cuda" and get_platform().is_cuda
+    return device == "cuda" and get_platform().is_cuda and is_flashinfer_available()
 
 
 def load_nemotron_decision_config(model_path: str, revision: str | None) -> dict:

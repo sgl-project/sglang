@@ -8,10 +8,14 @@ import torch.nn.functional as F
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
+from sglang.srt.models.ministral3 import Ministral3Model
 from sglang.srt.models.nemotron_decision import (
+    NemotronDecisionModel,
+    NemotronDecisionRadixAttention,
     NemotronForDecision,
     PackedDecisionAttention,
 )
+from sglang.srt.runtime_context import get_buffer
 from sglang.srt.utils.device import is_sm100_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -285,6 +289,129 @@ class TestPackedDecisionAttention(CustomTestCase):
                         result[32:48], torch.full_like(result[32:48], 50) + query_bias
                     )
                 )
+
+    def test_packed_to_unpacked_reset_workspace_reuse_and_padded_rows(self):
+        model = object.__new__(NemotronDecisionModel)
+        model.packed_attention = PackedDecisionAttention()
+        seen_active = []
+
+        def stub_forward(_self, _ids, _pos, _batch, _embeds=None, _pp=None):
+            seen_active.append(model.packed_attention.active)
+            return "ok"
+
+        packed_batch = SimpleNamespace(
+            decision_layouts=[[3, 2, 3]], extend_seq_lens_cpu=[8]
+        )
+        unpacked_batch = SimpleNamespace(decision_layouts=None)
+        positions = torch.arange(8, device="cuda")
+        with patch.object(Ministral3Model, "forward", stub_forward):
+            model.forward(None, positions, packed_batch)
+            self.assertEqual(seen_active, [True])
+            self.assertEqual(positions.tolist(), list(range(8)))
+            layer = SimpleNamespace(
+                tp_q_head_num=4,
+                tp_k_head_num=2,
+                tp_v_head_num=2,
+                head_dim=64,
+                v_head_dim=64,
+                scaling=1 / math.sqrt(64),
+            )
+            generator = torch.Generator(device="cuda").manual_seed(7)
+            q = torch.randn(
+                12, 4, 64, generator=generator, device="cuda", dtype=torch.bfloat16
+            )
+            k = torch.randn(
+                12, 2, 64, generator=generator, device="cuda", dtype=torch.bfloat16
+            )
+            v = torch.randn(
+                12, 2, 64, generator=generator, device="cuda", dtype=torch.bfloat16
+            )
+            padded_out = model.packed_attention.run(q, k, v, layer)
+            exact_out = model.packed_attention.run(q[:8], k[:8], v[:8], layer)
+            self.assertEqual(tuple(padded_out.shape), (12, 256))
+            torch.testing.assert_close(padded_out[:8], exact_out, atol=0, rtol=0)
+            torch.testing.assert_close(
+                padded_out[8:], torch.zeros_like(padded_out[8:]), atol=0, rtol=0
+            )
+            shared_workspace = get_buffer(
+                "flashinfer_workspace",
+                lambda: torch.empty(1, dtype=torch.uint8, device="cuda"),
+            )
+            self.assertIs(model.packed_attention.workspace, shared_workspace)
+            model.forward(None, positions, unpacked_batch)
+            self.assertEqual(seen_active, [True, False])
+        attn = NemotronDecisionRadixAttention(
+            packed=model.packed_attention,
+            num_heads=4,
+            head_dim=64,
+            scaling=0.125,
+            num_kv_heads=2,
+            layer_id=0,
+            attn_type=AttentionType.ENCODER_ONLY,
+        )
+        with patch.object(RadixAttention, "forward", return_value="unpacked") as base:
+            self.assertEqual(attn.forward(q, k, v, unpacked_batch), "unpacked")
+            base.assert_called_once()
+
+    def test_deterministic_packing_fits_long_state_in_shared_workspace(self):
+        shared = 16_384
+        question_length = 8
+        layout = [shared] + [question_length] * 8
+        num_tokens = sum(layout)
+        batch = SimpleNamespace(
+            decision_layouts=[layout], extend_seq_lens_cpu=[num_tokens]
+        )
+        layer = SimpleNamespace(
+            tp_q_head_num=32,
+            tp_k_head_num=8,
+            tp_v_head_num=8,
+            head_dim=128,
+            v_head_dim=128,
+            scaling=1 / math.sqrt(128),
+        )
+        packed = PackedDecisionAttention(deterministic=True)
+        generator = torch.Generator(device="cuda").manual_seed(11)
+        inputs = [
+            torch.randn(
+                num_tokens,
+                heads,
+                128,
+                generator=generator,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            for heads in (32, 8, 8)
+        ]
+        q, k, v = inputs
+        workspace = torch.empty(384 * 1024**2, dtype=torch.uint8, device="cuda")
+        with patch(
+            "sglang.srt.models.nemotron_decision.get_buffer", return_value=workspace
+        ):
+            packed.prepare(batch, torch.arange(num_tokens, device="cuda"))
+            first = packed.run(q, k, v, layer)
+            packed.prepare(batch, torch.arange(num_tokens, device="cuda"))
+            second = packed.run(q, k, v, layer)
+
+        torch.testing.assert_close(first, second, atol=0, rtol=0)
+        # The final question sees the shared state and itself.
+        rows = torch.cat(
+            (
+                torch.arange(shared, device="cuda"),
+                torch.arange(num_tokens - question_length, num_tokens, device="cuda"),
+            )
+        )
+        expected = F.scaled_dot_product_attention(
+            q[-question_length:].transpose(0, 1).unsqueeze(0),
+            k[rows].transpose(0, 1).unsqueeze(0),
+            v[rows].transpose(0, 1).unsqueeze(0),
+            enable_gqa=True,
+        )
+        torch.testing.assert_close(
+            first[-question_length:].reshape(question_length, 32, 128),
+            expected[0].transpose(0, 1),
+            atol=2e-2,
+            rtol=2e-2,
+        )
 
 
 if __name__ == "__main__":

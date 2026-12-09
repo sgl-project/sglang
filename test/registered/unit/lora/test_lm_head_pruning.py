@@ -22,6 +22,7 @@ import torch
 
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.lora.utils import get_lm_head_pruned_lens
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -83,6 +84,7 @@ class TestLMHeadPruning(CustomTestCase):
                     batch_size=len(extend_seq_lens),
                     is_prefill_only=case["is_prefill_only"],
                     token_indices_to_pool=None,
+                    multi_item_delimiter_indices=None,
                     return_logprob=case["return_logprob"],
                     extend_seq_lens_cpu=extend_seq_lens,
                     extend_logprob_start_lens_cpu=case["logprob_start_lens"],
@@ -94,38 +96,50 @@ class TestLMHeadPruning(CustomTestCase):
                     "rows forwarded by logits pruning",
                 )
 
-    def test_setwise_lora_routes_match_the_rows_gathered_for_the_head(self):
-        lengths = [5, 7, 4]
-        indices = [torch.tensor([1, 4]), torch.tensor([6]), torch.tensor([0, 2, 3])]
-        owners = torch.repeat_interleave(torch.arange(3), torch.tensor(lengths))
-        hidden = owners[:, None].float()
-        metadata = LogitsMetadata(
-            forward_mode=ForwardMode.EXTEND,
-            extend_seq_lens_cpu=lengths,
+    def test_position_scoring_matches_rows_sent_to_the_head(self):
+        lengths = [4, 5]
+        sequence_ids = torch.repeat_interleave(torch.arange(2), torch.tensor(lengths))
+        hidden_states = sequence_ids[:, None].expand(-1, 4).float()
+        input_ids = torch.arange(sum(lengths))
+        processor = LogitsProcessor.__new__(LogitsProcessor)
+        torch.nn.Module.__init__(processor)
+        processor.expected_aux_hidden_states = None
+        processor.sharded_verify = False
+
+        setwise = [torch.tensor([1, 3]), torch.tensor([2])]
+        delimiters = [torch.tensor([2]), torch.tensor([1, 3])]
+        cases = (
+            ("setwise", setwise, None),
+            ("multi_item", None, delimiters),
+            ("setwise_takes_precedence", setwise, delimiters),
         )
-        with patch.object(
-            LogitsProcessor, "_get_logits", return_value=torch.zeros(6, 8)
-        ) as project:
-            LogitsProcessor.compute_logprobs_at_positions(
-                LogitsProcessor.__new__(LogitsProcessor),
-                torch.arange(sum(lengths)),
-                hidden,
-                None,
-                metadata,
-                indices,
-            )
-        gathered = project.call_args.args[0]
-        actual = torch.bincount(gathered[:, 0].long(), minlength=3).tolist()
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            batch_size=3,
-            return_logprob=True,
-            is_prefill_only=True,
-            token_indices_to_pool=indices,
-            extend_seq_lens_cpu=lengths,
-            extend_logprob_start_lens_cpu=[0, 0, 0],
-        )
-        self.assertEqual(get_lm_head_pruned_lens(batch), actual)
+        for case, anchors, boundaries in cases:
+            with self.subTest(case=case):
+                batch = ForwardBatch(
+                    forward_mode=ForwardMode.EXTEND,
+                    batch_size=len(lengths),
+                    input_ids=input_ids,
+                    req_pool_indices=torch.arange(len(lengths)),
+                    seq_lens=torch.tensor(lengths),
+                    out_cache_loc=input_ids,
+                    seq_lens_sum=sum(lengths),
+                    return_logprob=True,
+                    is_prefill_only=True,
+                    top_logprobs_nums=[0, 0],
+                    token_ids_logprobs=[None, None],
+                    extend_seq_lens_cpu=lengths,
+                    extend_logprob_start_lens_cpu=[0, 0],
+                    token_indices_to_pool=anchors,
+                    multi_item_delimiter_indices=boundaries,
+                )
+                with patch.object(
+                    processor, "_get_logits", side_effect=lambda rows, *_: rows
+                ) as project:
+                    processor(input_ids, hidden_states, None, batch)
+                project.assert_called_once()
+                rows = project.call_args.args[0]
+                actual_lens = torch.bincount(rows[:, 0].long(), minlength=2).tolist()
+                self.assertEqual(get_lm_head_pruned_lens(batch), actual_lens)
 
 
 if __name__ == "__main__":
