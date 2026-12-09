@@ -1,5 +1,5 @@
-"""A layer without a loader-recorded shard width reaches Marlin; a real
-per-expert load at a width that is not whole groups does not."""
+"""A dummy load validates the padded expert width; a real per-expert load
+does not."""
 
 import types
 import unittest
@@ -7,6 +7,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.layers.quantization import marlin_utils_fp4
@@ -14,6 +15,8 @@ from sglang.srt.layers.quantization.marlin_utils import (
     check_moe_marlin_supports_layer,
 )
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
+from sglang.srt.model_loader import loader as loader_module
+from sglang.srt.model_loader.loader import DummyModelLoader
 from sglang.srt.runtime_context import (
     get_context,
     get_flags,
@@ -34,17 +37,9 @@ class TestMxfp4MarlinUnloadedGate(CustomTestCase):
     def _marlin_layer(self, tp_size):
         method = object.__new__(Mxfp4MoEMethod)
         method.use_marlin = True
-        method.use_deep_gemm = False
         method.use_mega_moe = False
-        method.use_aiter_moe = False
-        method.use_flashinfer = False
-        method.use_deepgemm_mxfp4_w4a16_valu = False
-        method.use_deepgemm_mxfp4_w4a16_mma = False
-        method._fi_kernel = None
         layer = torch.nn.Module()
         layer.num_local_experts = 2
-        layer.moe_tp_size = tp_size
-        layer.moe_tp_rank = 0
         layer.hidden_size = GPT_OSS_HIDDEN
         layer.intermediate_size_per_partition = GPT_OSS_INTERMEDIATE // tp_size
         # gpt-oss sets gemm1_alpha, so the real path de-interleaves w13 first.
@@ -66,7 +61,7 @@ class TestMxfp4MarlinUnloadedGate(CustomTestCase):
             )
         return method, layer
 
-    def test_process_weights_after_loading_without_a_loader(self):
+    def test_dummy_width_is_validated_at_the_padded_size(self):
         # tp 1/2 are controls: their logical shard width is already whole groups.
         for tp_size, padded in ((1, None), (2, None), (4, 768), (8, 384), (16, 256)):
             with self.subTest(tp_size=tp_size):
@@ -89,10 +84,42 @@ class TestMxfp4MarlinUnloadedGate(CustomTestCase):
                         marlin_utils_fp4, "prepare_moe_mxfp4_layer_for_marlin"
                     ),
                 ):
-                    method.process_weights_after_loading(layer)
+                    method.process_weights_after_loading(layer, dummy_weights=True)
                 self.assertEqual(layer._mxfp4_backend, "marlin")
                 # The de-interleave permutes rows, it does not drop any.
                 self.assertEqual(layer.w13_weight.shape[1], 2 * padded)
+
+    def test_dummy_model_loader_requests_the_padded_width(self):
+        # The entry point DummyModelLoader.load_model itself: the model is
+        # built by the loader (construction patched), its weights randomized,
+        # and the post-load hook called with the dummy flag.
+        for tp_size in (4, 8, 16):
+            with self.subTest(tp_size=tp_size):
+                method, layer = self._marlin_layer(tp_size)
+                layer.quant_method = method
+                model = torch.nn.Module()
+                model.add_module("experts", layer)
+                with (
+                    override_platform(is_sm90=True, is_sm100=False),
+                    mock.patch.object(
+                        loader_module, "_initialize_model", return_value=model
+                    ),
+                    mock.patch.object(
+                        DummyModelLoader, "model_quant_config", return_value=None
+                    ),
+                    mock.patch.object(
+                        marlin_utils_fp4, "prepare_moe_mxfp4_layer_for_marlin"
+                    ) as repack,
+                ):
+                    loaded = DummyModelLoader(
+                        LoadConfig(load_format="dummy")
+                    ).load_model(
+                        model_config=types.SimpleNamespace(dtype=torch.bfloat16),
+                        device_config=types.SimpleNamespace(device="cpu"),
+                    )
+                self.assertIs(loaded, model)
+                repack.assert_called_once()
+                self.assertEqual(layer._mxfp4_backend, "marlin")
 
     def test_a_real_expert_load_keeps_the_whole_group_check(self):
         # Kimi-K3 (moe_intermediate_size 3072) at MoE TP64: the per-expert
@@ -161,10 +188,11 @@ class TestMxfp4MarlinUnloadedGate(CustomTestCase):
                 override_platform(is_sm90=True, is_sm100=False, is_sm120=False),
                 mock.patch.object(
                     marlin_utils_fp4, "prepare_moe_mxfp4_layer_for_marlin"
-                ),
+                ) as repack,
             ):
-                with self.assertRaisesRegex(RuntimeError, "not supported by Marlin"):
+                with self.assertRaises(RuntimeError):
                     layer.quant_method.process_weights_after_loading(layer)
+            repack.assert_not_called()
 
     def test_a_loaded_size_still_takes_precedence(self):
         # The whole-block loader writes whole 32-element blocks, so its size is

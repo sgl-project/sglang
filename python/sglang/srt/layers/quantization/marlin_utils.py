@@ -289,17 +289,18 @@ def check_moe_marlin_supports_layer(
     fallback it had before Marlin served such layers.
 
     ``padded_intermediate_size``: the per-partition expert width the caller's
-    ``create_weights`` allocated. Loaders that skip ``model.load_weights()``
-    record no shard width, and the repack and the kernel read the padded width,
-    so a caller that padded its experts passes it here."""
+    ``create_weights`` allocated, passed when no checkpoint shard was written
+    (the dummy loader). The repack and the kernel read that width; without it
+    the check falls back to the logical width, which is not whole groups for a
+    block-sharded checkpoint."""
     hidden_size = layer.hidden_size
     # gpt_oss.py shards MXFP4 experts by whole 32-element blocks, so a rank can
     # load more or fewer channels than intermediate_size // tp (736 or 672 vs 720
     # at tp=4); validate the size the loader actually wrote when it is known.
     intermediate_size_per_partition = getattr(layer, "loaded_intermediate_size", None)
     if intermediate_size_per_partition is None:
-        # No loader-recorded shard width (dummy, sharded state, remote KV): the
-        # repack and the kernel read the padded width, so validate that one.
+        # No loader-recorded shard width: a dummy load passes the padded width
+        # it allocated; every other caller falls back to the logical width.
         intermediate_size_per_partition = (
             padded_intermediate_size
             if padded_intermediate_size is not None

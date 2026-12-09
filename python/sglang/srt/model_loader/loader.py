@@ -1617,9 +1617,17 @@ class DummyModelLoader(BaseModelLoader):
 
             post_load_weights(model)
 
+            # Dummy weights wrote no checkpoint shard width; the MXFP4 MoE
+            # method validates the padded width its create_weights allocated.
+            from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
-                if quant_method is not None:
+                if isinstance(quant_method, Mxfp4MoEMethod):
+                    quant_method.process_weights_after_loading(
+                        module, dummy_weights=True
+                    )
+                elif quant_method is not None:
                     quant_method.process_weights_after_loading(module)
 
         return model.eval()

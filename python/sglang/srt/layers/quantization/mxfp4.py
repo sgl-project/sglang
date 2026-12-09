@@ -712,7 +712,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer.register_parameter("w2_weight_bias", w2_weight_bias)
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
-    def process_weights_after_loading(self, layer):
+    def process_weights_after_loading(self, layer, *, dummy_weights: bool = False):
         if get_moe_a2a_backend().is_mori() and hasattr(layer, "dispatcher"):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
             # sizing. No weight_dtype keeps bf16 dispatch, the validated default here.
@@ -767,13 +767,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 32,
                 allow_tile_padding=True,
                 has_w13_bias=True,
-                # Only a buffer no loader wrote (dummy, sharded state, remote
-                # KV) is described by the padded width; a checkpoint load keeps
-                # the whole-group check on the width it wrote.
+                # Only a dummy load, which wrote no checkpoint shard, is
+                # described by the padded width; a real load checks its width.
                 padded_intermediate_size=(
-                    None
-                    if getattr(layer, "expert_weights_loaded", False)
-                    else self.intermediate_size_per_partition
+                    self.intermediate_size_per_partition if dummy_weights else None
                 ),
             ):
                 raise RuntimeError(
