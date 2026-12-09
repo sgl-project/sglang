@@ -24,7 +24,7 @@ The [CPU image tags](https://hub.docker.com/r/lmsysorg/sglang/tags?name=xeon) en
 The image pulling command is like:
 
 ```bash Command
-docker pull lmsysorg/sglang:v0.5.23-xeon
+docker pull lmsysorg/sglang:v1.0.0-xeon
 ```
 
 #### Build from Dockerfile
