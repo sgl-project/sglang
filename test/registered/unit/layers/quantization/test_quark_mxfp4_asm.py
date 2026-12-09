@@ -143,6 +143,55 @@ class TestQuarkMxfp4LazyAiterImport(CustomTestCase):
         finally:
             importlib.reload(quark_w4a4_mxfp4)
 
+    def test_constructor_binds_quant_callable_before_forward(self):
+        module = quark_w4a4_mxfp4
+        kernel = mock.Mock(return_value=("quantized", "scales"))
+        bindings = {
+            "_bound_" + name: getattr(module, "_bound_" + name)
+            for _, name in module._AITER_MXFP4_TRITON_OPS
+        }
+        with (
+            mock.patch.object(module, "_is_hip", True),
+            mock.patch.object(module, "_dequant_linear_to_bf16", False),
+            mock.patch.object(module, "_use_aiter_asm_fp4_gemm", False),
+            mock.patch.object(
+                module, "_aiter_mxfp4_op", return_value=kernel
+            ) as resolve,
+        ):
+            try:
+                module.QuarkW4A4MXFP4({}, {})
+                assert resolve.call_count == len(module._AITER_MXFP4_TRITON_OPS)
+                resolve.side_effect = AssertionError("resolver in forward")
+                for _ in range(3):
+                    assert module._dynamic_mxfp4_quant_orig("input") == (
+                        "quantized",
+                        "scales",
+                    )
+                assert kernel.call_count == 3
+            finally:
+                for name, value in bindings.items():
+                    setattr(module, name, value)
+
+    def test_direct_first_use_binds_once(self):
+        module = quark_w4a4_mxfp4
+        kernel = mock.Mock(return_value="result")
+        with (
+            mock.patch.object(
+                module,
+                "_bound_dynamic_mxfp4_quant",
+                module._lazy_aiter_mxfp4_op(
+                    "aiter.ops.triton.quant", "dynamic_mxfp4_quant"
+                ),
+            ),
+            mock.patch.object(
+                module, "_aiter_mxfp4_op", return_value=kernel
+            ) as resolve,
+        ):
+            for _ in range(3):
+                assert module._dynamic_mxfp4_quant_orig("input") == "result"
+            resolve.assert_called_once()
+            assert kernel.call_count == 3
+
     def test_failed_lookup_is_cached(self):
         with (
             mock.patch.dict(quark_w4a4_mxfp4._aiter_mxfp4_ops, clear=True),

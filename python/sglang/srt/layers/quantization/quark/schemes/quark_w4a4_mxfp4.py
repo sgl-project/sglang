@@ -201,8 +201,36 @@ def _aiter_mxfp4_op(module: str, name: str) -> Callable:
     return op
 
 
+def _lazy_aiter_mxfp4_op(module: str, name: str) -> Callable:
+    # Bind direct custom-op callers once, or ahead of capture at model load.
+    def first_call(*args, **kwargs):
+        op = _aiter_mxfp4_op(module, name)
+        globals()["_bound_" + name] = op
+        return op(*args, **kwargs)
+
+    return first_call
+
+
+_bound_dynamic_mxfp4_quant = _lazy_aiter_mxfp4_op(
+    "aiter.ops.triton.quant", "dynamic_mxfp4_quant"
+)
+_bound_gemm_afp4wfp4 = _lazy_aiter_mxfp4_op(
+    "aiter.ops.triton.gemm_afp4wfp4", "gemm_afp4wfp4"
+)
+_bound_gemm_afp4wfp4_pre_quant = _lazy_aiter_mxfp4_op(
+    "aiter.ops.triton.gemm_afp4wfp4_pre_quant_atomic", "gemm_afp4wfp4_pre_quant"
+)
+_bound_fused_gemm_afp4wfp4_split_cat = _lazy_aiter_mxfp4_op(
+    "aiter.ops.triton.gemm.fused.fused_gemm_afp4wfp4_split_cat",
+    "fused_gemm_afp4wfp4_split_cat",
+)
+_bound_gemm_a4w4 = _lazy_aiter_mxfp4_op("aiter", "gemm_a4w4")
+_bound_per_1x32_f4_quant_hip = _lazy_aiter_mxfp4_op("aiter", "per_1x32_f4_quant_hip")
+_bound_shuffle_weight = _lazy_aiter_mxfp4_op("aiter.ops.shuffle", "shuffle_weight")
+
+
 def _dynamic_mxfp4_quant_orig(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    return _aiter_mxfp4_op("aiter.ops.triton.quant", "dynamic_mxfp4_quant")(x)
+    return _bound_dynamic_mxfp4_quant(x)
 
 
 if _is_hip:
@@ -214,9 +242,7 @@ if _is_hip:
         w_scales: torch.Tensor,
         y: torch.Tensor,
     ) -> None:
-        _aiter_mxfp4_op("aiter.ops.triton.gemm_afp4wfp4", "gemm_afp4wfp4")(
-            x, w, x_scales, w_scales, y.dtype, y
-        )
+        _bound_gemm_afp4wfp4(x, w, x_scales, w_scales, y.dtype, y)
 
     def _aiter_gemm_afp4wfp4_fake(
         x: torch.Tensor,
@@ -243,9 +269,7 @@ if _is_hip:
         w_scales: torch.Tensor,
         y: torch.Tensor,
     ) -> None:
-        _aiter_mxfp4_op(
-            "aiter.ops.triton.gemm_afp4wfp4_pre_quant_atomic", "gemm_afp4wfp4_pre_quant"
-        )(x, w, w_scales, y.dtype, y)
+        _bound_gemm_afp4wfp4_pre_quant(x, w, w_scales, y.dtype, y)
 
     def _aiter_gemm_afp4wfp4_pre_quant_fake(
         x: torch.Tensor,
@@ -294,7 +318,7 @@ if _is_hip:
     def _aiter_per_1x32_f4_quant(
         x: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return _aiter_mxfp4_op("aiter", "per_1x32_f4_quant_hip")(x, shuffle=True)
+        return _bound_per_1x32_f4_quant_hip(x, shuffle=True)
 
     def _aiter_per_1x32_f4_quant_fake(
         x: torch.Tensor,
@@ -323,7 +347,7 @@ if _is_hip:
         w_scales: torch.Tensor,
         output_dtype_ref: torch.Tensor,
     ) -> torch.Tensor:
-        return _aiter_mxfp4_op("aiter", "gemm_a4w4")(
+        return _bound_gemm_a4w4(
             x,
             w.view(x.dtype),
             x_scales,
@@ -452,7 +476,7 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
             if _use_aiter_asm_fp4_gemm and is_gfx95_supported():
                 ops += _AITER_MXFP4_ASM_OPS
             for module, name in ops:
-                _aiter_mxfp4_op(module, name)
+                globals()["_bound_" + name] = _aiter_mxfp4_op(module, name)
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -499,7 +523,7 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
             _swizzle_asm_fp4_scale(layer.weight_scale.data),
             requires_grad=False,
         )
-        shuffle_weight = _aiter_mxfp4_op("aiter.ops.shuffle", "shuffle_weight")
+        shuffle_weight = _bound_shuffle_weight
         layer.weight = torch.nn.Parameter(
             shuffle_weight(layer.weight.data, layout=(16, 16)),
             requires_grad=False,
