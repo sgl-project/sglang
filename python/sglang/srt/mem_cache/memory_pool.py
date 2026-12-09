@@ -648,6 +648,7 @@ class MambaPool:
     # Slot-lifecycle side states (see ple_state_pool.SlotIndexedState);
     # class-level default for subclasses that skip MambaPool.__init__.
     _slot_siblings: Tuple = ()
+    replayssm_is_mamba2 = False
 
     def register_slot_state(self, state) -> None:
         """Attach a state that rides along on clear / copy / host round-trip,
@@ -666,12 +667,15 @@ class MambaPool:
         #   replayssm_g: [num_layers, num_slots, HV, L]  (fp32)
         # Under GDN spec verify, rawv/rawk hold compact D/K low parts and beta is
         # None. KDA uses the same fields for its raw-input fold window.
+        # Mamba2 SSD spec verify keeps FlashInfer's per-slot ring in rawv (x),
+        # rawk (B) and g (processed dt), and a zero int32 cursor per slot.
         replayssm_d: Optional[torch.Tensor] = None
         replayssm_k: Optional[torch.Tensor] = None
         replayssm_g: Optional[torch.Tensor] = None
         replayssm_rawv: Optional[torch.Tensor] = None
         replayssm_rawk: Optional[torch.Tensor] = None
         replayssm_beta: Optional[torch.Tensor] = None
+        replayssm_cursor: Optional[torch.Tensor] = None
 
         def at_layer_idx(self, layer: int):
             kwargs = {}
@@ -780,6 +784,43 @@ class MambaPool:
         )
         return phys, view
 
+    def _allocate_mamba2_replay_ring(
+        self,
+        *,
+        cache_params: BaseLinearStateParams,
+        num_mamba_layers: int,
+        num_slots: int,
+        num_draft_tokens: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+            mamba2_replayssm_ring_len,
+        )
+
+        hv, v_dim, k_dim = cache_params.shape.temporal
+        ring_len = mamba2_replayssm_ring_len(num_draft_tokens)
+        lead = (num_mamba_layers, num_slots)
+        x_ring = torch.zeros(
+            lead + (hv, ring_len, v_dim),
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+        b_ring = torch.zeros(
+            lead + (cache_params.mamba2_local_groups, ring_len, k_dim),
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+        dt_ring = torch.zeros(
+            lead + (hv, ring_len), dtype=torch.float32, device=self.device
+        )
+        cursor = torch.zeros(lead, dtype=torch.int32, device=self.device)
+        logger.info(
+            "Mamba2 ReplaySSM spec ring allocated (slots=%d, ring_len=%d): %.3fGB",
+            num_slots,
+            ring_len,
+            get_tensor_size_bytes([x_ring, b_ring, dt_ring, cursor]) / GB,
+        )
+        return x_ring, b_ring, dt_ring, cursor
+
     def __init__(
         self,
         *,
@@ -820,10 +861,16 @@ class MambaPool:
         # fold-every-commit for KDA. The shared g allocation gates on
         # `_replayssm_on`.
         self.enable_linear_replayssm_spec = enable_linear_replayssm_spec
-        self.replayssm_spec_fold = bool(
-            enable_linear_replayssm_spec and cache_params.is_kda
+        self.replayssm_is_mamba2 = bool(
+            enable_linear_replayssm_spec and cache_params.is_mamba2_ssd
         )
-        _replayssm_on = enable_linear_replayssm or enable_linear_replayssm_spec
+        self.replayssm_spec_fold = bool(
+            enable_linear_replayssm_spec
+            and (cache_params.is_kda or self.replayssm_is_mamba2)
+        )
+        _replayssm_on = (
+            enable_linear_replayssm or enable_linear_replayssm_spec
+        ) and not self.replayssm_is_mamba2
         self.replayssm_request_ring = False
 
         # for disagg with nvlink
@@ -908,6 +955,22 @@ class MambaPool:
             # (--enable-linear-replayssm-spec) shares this allocation.
             replayssm_d = replayssm_k = replayssm_g = None
             replayssm_rawv = replayssm_rawk = replayssm_beta = None
+            replayssm_cursor = None
+            if self.replayssm_is_mamba2:
+                assert speculative_num_draft_tokens is not None
+                if speculative_eagle_topk not in (None, 1):
+                    raise ValueError(
+                        "--enable-linear-replayssm-spec for Mamba2 requires a "
+                        f"linear draft chain, got topk={speculative_eagle_topk}."
+                    )
+                replayssm_rawv, replayssm_rawk, replayssm_g, replayssm_cursor = (
+                    self._allocate_mamba2_replay_ring(
+                        cache_params=cache_params,
+                        num_mamba_layers=num_mamba_layers,
+                        num_slots=size + 1,
+                        num_draft_tokens=speculative_num_draft_tokens,
+                    )
+                )
             if _replayssm_on:
                 hv, v_dim, k_dim = temporal_state_shape
                 h_k = getattr(cache_params.shape, "num_k_heads_per_tp", hv)
@@ -1188,6 +1251,7 @@ class MambaPool:
                     replayssm_rawv=replayssm_rawv,
                     replayssm_rawk=replayssm_rawk,
                     replayssm_beta=replayssm_beta,
+                    replayssm_cursor=replayssm_cursor,
                 )
                 intermediate_ssm_gb = (
                     get_tensor_size_bytes(intermediate_ssm_state_cache) / GB
@@ -1221,6 +1285,7 @@ class MambaPool:
                     replayssm_rawv=replayssm_rawv,
                     replayssm_rawk=replayssm_rawk,
                     replayssm_beta=replayssm_beta,
+                    replayssm_cursor=replayssm_cursor,
                 )
                 logger.info(
                     f"Mamba Cache is allocated. "
@@ -1499,6 +1564,7 @@ class MambaPool:
             "replayssm_rawv",
             "replayssm_rawk",
             "replayssm_beta",
+            "replayssm_cursor",
         }
     )
 
