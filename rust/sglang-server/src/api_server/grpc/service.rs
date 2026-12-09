@@ -2288,6 +2288,62 @@ mod tests {
         assert!(info.allow_auto_truncate);
         assert!(info.skip_tokenizer_init);
         assert_eq!(info.num_reserved_tokens, 4);
+        assert_eq!(info.internal_states, ["{}"]);
+    }
+
+    #[tokio::test]
+    async fn server_info_preserves_hicache_discovery_metadata() {
+        let Harness {
+            service, intake_rx, ..
+        } = Harness::build(
+            1,
+            false,
+            Duration::from_secs(1),
+            true,
+            None,
+            test_server_args(),
+        );
+        let request = tokio::spawn(async move {
+            service
+                .get_server_info(Request::new(api::GetServerInfoRequest {}))
+                .await
+        });
+        let TmEvent::Intake {
+            request: control,
+            admission,
+        } = intake_rx.recv_async().await.unwrap()
+        else {
+            panic!("server info must submit one control request");
+        };
+        assert!(admission.try_accept());
+        let state = serde_json::json!({
+            "kv_hint_sources": [{
+                "dp_rank": 0,
+                "source_control_endpoint": "tcp://127.0.0.1:12345",
+                "capabilities": ["router_hint"],
+            }],
+            "kv_event_sources": [{
+                "dp_rank": 0,
+                "endpoint": "tcp://127.0.0.1:12346",
+                "topic": "owner",
+                "block_size": 64,
+                "format": "dynamo",
+            }],
+        });
+        let payload =
+            rmp_serde::to_vec_named(&serde_json::json!({"internal_state": &state})).unwrap();
+        control
+            .sink
+            .try_send(ResponseItem::Control(bytes::Bytes::from(payload)))
+            .unwrap();
+        let info = request.await.unwrap().unwrap().into_inner();
+        let [encoded] = info.internal_states.as_slice() else {
+            panic!("expected one scheduler state");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(encoded).unwrap(),
+            state
+        );
     }
 
     /// gRPC `GetServerInfo` advertises the same nonempty owning-runtime id on

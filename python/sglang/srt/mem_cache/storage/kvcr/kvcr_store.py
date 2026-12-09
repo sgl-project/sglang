@@ -458,6 +458,8 @@ class KVCRStore(HiCacheStorage):
         KVCR's DRAM is process-local: the incarnation is this process's agent
         UUID, so a new engine never inherits retained residency.
         """
+        if (owner_id := self._cache_owner_id) is not None:
+            return owner_id
         with self._lock:
             if self._cache_owner_id is None:
                 if not self._layouts:
