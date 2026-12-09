@@ -85,6 +85,62 @@ def test_post_combine_sm103_matches_fallback_across_boundaries(
                 assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
 
 
+@pytest.mark.parametrize("m", [16, 48, 256, 641])
+@pytest.mark.parametrize("block_m", [64, 128])
+def test_post_combine_sm103_moe_input_matches_mega_moe_pre_dispatch(
+    m: int, block_m: int, monkeypatch: pytest.MonkeyPatch
+):
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
+        mhc_post_combine_norm_decode,
+    )
+    from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
+
+    def buffers():
+        x_buf = torch.zeros((m, HIDDEN), device="cuda", dtype=torch.float8_e4m3fn)
+        sf_buf = torch.zeros((m, HIDDEN // 128), device="cuda", dtype=torch.int32)
+        shared_rows = (m + block_m - 1) // block_m * ((block_m + 127) // 128 * 128)
+        shared_sf = torch.zeros(
+            (HIDDEN // 128, shared_rows), device="cuda", dtype=torch.int32
+        ).t()
+        return x_buf, sf_buf, shared_sf
+
+    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_POST", "1")
+    x, residual, post, comb, pre, weight = _post_inputs(m, seed=7)
+    moe_x, moe_sf, moe_shared_sf = buffers()
+    upd, y, _, _ = mhc_post_combine_norm_decode(
+        x,
+        residual,
+        post,
+        comb,
+        pre,
+        weight,
+        EPS,
+        moe_input=(moe_x, moe_sf, moe_shared_sf, block_m),
+    )
+    upd_plain, y_plain, _, _ = mhc_post_combine_norm_decode(
+        x, residual, post, comb, pre, weight, EPS
+    )
+    assert torch.equal(upd, upd_plain) and torch.equal(y, y_plain)
+
+    ref_x, ref_sf, ref_shared_sf = buffers()
+    top_k = 6
+    mega_moe_pre_dispatch(
+        y_plain,
+        torch.empty((m, top_k), device="cuda", dtype=torch.int32),
+        torch.empty((m, top_k), device="cuda", dtype=torch.float32),
+        ref_x,
+        ref_sf,
+        torch.empty((m, top_k), device="cuda", dtype=torch.int64),
+        torch.empty((m, top_k), device="cuda", dtype=torch.float32),
+        shared_x_sf=ref_shared_sf,
+        shared_block_m=block_m,
+        copy_topk=False,
+    )
+    assert torch.equal(moe_x.view(torch.uint8), ref_x.view(torch.uint8))
+    assert torch.equal(moe_sf, ref_sf)
+    assert torch.equal(moe_shared_sf, ref_shared_sf)
+
+
 def test_post_combine_sm103_back_to_back_pdl_no_race():
     """Chaining two calls directly on the updated residual must be race-free by default."""
     from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (

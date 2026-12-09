@@ -137,6 +137,7 @@ def mhc_post_combine_norm_decode(
     """Return ``(updated_residual, normed_rows, q, sf)``; ``q``/``sf`` are None
     unless ``quant``. ``moe_input`` is ``MegaMoeInput.views()``: the normed rows
     are also quantized into the MegaMoE buffer, as mega_moe_pre_dispatch would."""
+    # SM103a-tuned cluster split/PDL/32-bit-scale kernel; kept isolated so SM100/SM80 schedules stay unchanged.
     if (
         current_arch().is_sm(10, 3)
         and envs.SGLANG_ENABLE_SM103_MHC_POST.get()
