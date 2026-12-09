@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, List, Optional, Set
 from sglang.srt.managers.schedule_policies.base import BaseRanker, FullMatch
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 

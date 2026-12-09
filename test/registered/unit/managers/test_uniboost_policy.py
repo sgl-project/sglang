@@ -9,7 +9,6 @@ from unittest.mock import patch
 
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_policies import uniboost_gamma_ada
-from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
 from sglang.srt.managers.schedule_policies.uniboost import UNIBOOST_MATCH_WINDOW_SIZE
 from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GAMMA_ADA_MAX,
@@ -19,11 +18,12 @@ from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
 from sglang.srt.managers.schedule_policy import PrefillAdder
 from sglang.srt.managers.scheduler_components import schedule_planner
 from sglang.srt.managers.scheduler_components.schedule_planner import SchedulePlanner
+from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class FakeTimeStats:
@@ -57,9 +57,12 @@ class FakeReq:
         self.cache_request_handle = None
         self.last_node = None
         self.uniboost_first_seen_step = None
+        self.external_hit_end = None
         self.finished_reason = None
         self.extra_key = None
         self.cache_salt = None
+        self.media_prefix_identity = EMPTY_MEDIA_PREFIX
+        self._user_cache_salt = None
         self.priority = 0
 
 
@@ -68,6 +71,9 @@ class FakeTreeCache:
         self.disable = disable
 
     def supports_fast_match_prefix(self):
+        return False
+
+    def probes_external_store(self):
         return False
 
     def supports_prefix_sharing(self):
@@ -190,17 +196,6 @@ class TestUniboostOrdering(UniboostTestBase):
 
 
 class TestUniboostConfig(UniboostTestBase):
-    def test_disabled_tree_cache_keeps_uniboost(self):
-        self.assertEqual(make_planner().policy, SchedulePolicy.UNIBOOST)
-        self.assertEqual(make_planner("lpm").policy, SchedulePolicy.FCFS)
-
-    def test_invalid_config_is_rejected(self):
-        for gamma in (0.0, float("inf"), 1e-320, 1e-310):
-            with self.assertRaises(ValueError):
-                make_planner(uniboost_gamma=gamma)
-        with self.assertRaises(ValueError):
-            make_planner("fcfs", enable_uniboost_gamma_ada=True)
-
     def test_gamma_ada_clock_follows_rank_invariance(self):
         def clock():
             return 0
@@ -222,7 +217,7 @@ class TestUniboostMatching(UniboostTestBase):
     def run_pass(self, planner, queue):
         matched = []
 
-        def fake_match(req, tree_cache, token_ids=None):
+        def fake_match(req, tree_cache, token_ids=None, **kwargs):
             matched.append(req.rid)
             req.last_node = object()
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 import os
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
@@ -7,6 +8,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.managers.schedule_policies.base import (
     WAITING_QUEUE_PREFIX_MATCH_MAX,
     BaseRanker,
@@ -40,10 +42,12 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.runtime_context import get_disagg, get_memory
-from sglang.srt.utils.common import ceil_div
+from sglang.srt.utils.common import ceil_align, ceil_div
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
+
+logger = logging.getLogger(__name__)
 
 # Threshold for in-batch prefix cache.
 # If a request has a matched prefix length (against existing cache) less than this value,
@@ -88,8 +92,7 @@ class SchedulePlanner:
             policy_enum = SchedulePolicy(policy)
         except ValueError:
             raise ValueError(f"Unknown schedule_policy: {policy=}")
-        cache_disabled = getattr(tree_cache, "disable", True)
-        if cache_disabled and policy_enum == SchedulePolicy.SHORTEST_PREFILL_FIRST:
+        if policy_enum == SchedulePolicy.SHORTEST_PREFILL_FIRST and tree_cache.disable:
             raise ValueError(
                 "Experimental shortest-prefill-first requires prefix caching"
             )
@@ -138,7 +141,7 @@ class SchedulePlanner:
             elif p == SchedulePolicy.ROUTING_KEY:
                 return RoutingKeyRanker()
             elif p == SchedulePolicy.LPM:
-                return LpmRanker()
+                return LpmRanker(priority_sign)
             elif p == SchedulePolicy.DFS_WEIGHT:
                 return DfsWeightRanker(tree_cache)
             elif p == SchedulePolicy.HRRN:
@@ -161,13 +164,24 @@ class SchedulePlanner:
         # cache. UniBoost still works without one: every prompt token counts
         # as uncached work.
         if (
-            cache_disabled
-            and not isinstance(self.ranker.match_plan, NoMatch)
+            not isinstance(self.ranker.match_plan, NoMatch)
+            and tree_cache.disable
             and policy_enum != SchedulePolicy.UNIBOOST
         ):
             policy_enum = SchedulePolicy.FCFS
             self.ranker = make_ranker(policy_enum)
         self.policy = policy_enum
+        self._lpm_with_priority = (
+            self.policy == SchedulePolicy.LPM and enable_priority_scheduling
+        )
+        # A fixed bounded batch could hold a new higher-priority request behind
+        # committed lower-priority members, so lpm with priority sorts per pass instead.
+        if self._lpm_with_priority and bounded_lpm_enabled:
+            logger.warning(
+                "Disabling bounded LPM because --schedule-policy lpm is combined "
+                "with --enable-priority-scheduling."
+            )
+            bounded_lpm_enabled = False
         self._bounded: Optional[BoundedLpmAdmission] = (
             BoundedLpmAdmission(tree_cache, enable_hierarchical_cache)
             if self.policy == SchedulePolicy.LPM and bounded_lpm_enabled
@@ -175,6 +189,8 @@ class SchedulePlanner:
         )
         # Ranks long queues for a ranker that falls_back_to_fcfs.
         self._fcfs_fallback = FcfsRanker()
+        # Orders the whole queue before lpm with priority matches its head.
+        self._priority_fcfs = FcfsRanker(priority_sign)
         self._waiting_prefix_refresh_calls = 0
 
         # A simulated tree that finds prefixes shared by waiting requests, for
@@ -215,6 +231,9 @@ class SchedulePlanner:
             self._rank_bounded_batch(members)
             return self._bounded.order(tail)
 
+        if self._lpm_with_priority:
+            return self._sort_lpm_with_priority(waiting_queue, bootstrap_queue)
+
         ranker = self._active_ranker(waiting_queue)
         if self.uniboost_gamma_ada is not None:
             # gamma-Ada measures latency from a request's first ranking pass.
@@ -254,6 +273,36 @@ class SchedulePlanner:
         if not isinstance(plan, FullMatch):
             self._touch_waiting_prefixes(waiting_queue, bootstrap_queue)
         return waiting_queue
+
+    def _sort_lpm_with_priority(
+        self, waiting_queue: List[Req], bootstrap_queue: Iterable[Req]
+    ) -> List[Req]:
+        """Priority first, then longest cached prefix within a priority.
+
+        Only the first WAITING_QUEUE_PREFIX_MATCH_MAX requests in (priority, arrival)
+        order are prefix-matched; the tail keeps that order, so priority still holds
+        where plain lpm falls back to unsorted FCFS.
+        """
+        self._priority_fcfs.sort(waiting_queue, set())
+        # NOTE: a decode server's prefix_len and last_node come from prealloc or
+        # retraction; matching here would overwrite them.
+        if get_disagg().disaggregation_mode == "decode":
+            return waiting_queue
+        head = waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]
+        tail = waiting_queue[WAITING_QUEUE_PREFIX_MATCH_MAX:]
+        if tail:
+            # As for the bounded batch: touch the tail before matching the head, so
+            # the head's prefixes are the most recent; fast-match caches still see
+            # a prefix length for the tail.
+            if self.tree_cache.supports_fast_match_prefix():
+                for r in tail:
+                    r.init_next_round_input(self.tree_cache)
+            self._touch_waiting_prefixes(tail, bootstrap_queue)
+        deprioritized = self._compute_prefix_matches(
+            head, self.ranker.match_plan.leader_key
+        )
+        self.ranker.sort(head, deprioritized)
+        return head + tail
 
     @property
     def bounded_lpm_active(self) -> bool:
@@ -356,50 +405,53 @@ class SchedulePlanner:
         candidates = []
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
-            match_kv_cache(r, self.tree_cache, prefix_ids)
+            self._match_for_ranking(r, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
-                # Only the first DEPRIORITIZE_THRESHOLD tokens can decide a match.
-                key_ids = prefix_ids[:IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD]
-                candidates.append((r, key_ids))
+                threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+                if is_mm_page_proof_namespace(r.cache_salt):
+                    # the temporary tree compares single tokens, so require an
+                    # entire cache page before counting a media match
+                    threshold = ceil_align(threshold, self.tree_cache.page_size)
+                candidates.append((r, prefix_ids[:threshold], threshold))
 
         if leader_key is not None:
             # The first of a shared-prefix group runs.
             candidates.sort(key=lambda c: leader_key(c[0]))
 
-        for r, key_ids in candidates:
-            extra_key = r.extra_key
-            cache_salt = r.cache_salt
+        for r, key_ids, threshold in candidates:
+            key = RadixKey.from_req(r, key_ids)
             match_result = self.waiting_queue_radix_tree.match_prefix(
-                MatchPrefixParams(
-                    key=RadixKey(
-                        token_ids=key_ids,
-                        extra_key=extra_key,
-                        cache_salt=cache_salt,
-                    )
-                )
+                MatchPrefixParams(key=key)
             )
             if envs.SGLANG_RADIX_FORCE_MISS.get():
                 match_result = zero_match_result(
-                    self.waiting_queue_radix_tree, match_result, extra_key=extra_key
+                    self.waiting_queue_radix_tree, match_result, extra_key=r.extra_key
                 )
-            if (
-                match_result.device_prefix_len
-                >= IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
-            ):
+            if match_result.device_prefix_len >= threshold:
                 temporary_deprioritized.add(r.rid)
             else:
                 # Insert with a dummy value; only the keys are matched.
                 self.waiting_queue_radix_tree.insert(
                     InsertParams(
-                        key=RadixKey(
-                            token_ids=key_ids,
-                            extra_key=extra_key,
-                            cache_salt=cache_salt,
-                        ),
+                        key=key,
                         value=torch.empty(len(key_ids), dtype=torch.bool),
                     )
                 )
         return temporary_deprioritized
+
+    def _match_for_ranking(self, r: Req, token_ids=None) -> None:
+        # The external store lookup is a remote call plus a collective, so ranking
+        # does it once per request and reuses the hit; admission looks up afresh.
+        probe = r.external_hit_end is None
+        match_kv_cache(r, self.tree_cache, token_ids, probe_external=probe)
+        if not self.tree_cache.probes_external_store():
+            return
+        if probe:
+            r.external_hit_end = r.num_matched_prefix_tokens
+        else:
+            r.num_matched_prefix_tokens = max(
+                r.num_matched_prefix_tokens, r.external_hit_end
+            )
 
     def _match_head_window(
         self,
@@ -426,7 +478,7 @@ class SchedulePlanner:
             # (new or retracted: last_node is None); its count may go stale.
             for r in waiting_queue:
                 if r.last_node is None:
-                    match_kv_cache(r, self.tree_cache)
+                    self._match_for_ranking(r)
             rank(waiting_queue, set())
         window = waiting_queue[: plan.window]
         deprioritized = self._compute_prefix_matches(window, plan.leader_key)

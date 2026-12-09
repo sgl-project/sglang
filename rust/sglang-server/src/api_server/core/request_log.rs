@@ -29,7 +29,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -37,7 +37,9 @@ use serde::ser::{SerializeMap, SerializeSeq}; // codespell:ignore ser
 use serde_json::ser::Formatter; // codespell:ignore ser
 use serde_json::{Map, Value};
 
+use super::flat_top_logprobs::TopLogprobKeys;
 use super::frame::CoreOutput;
+use super::metrics::ExtensionCounter;
 use crate::message::config::{RequestLogConfig, ServerArgs};
 use crate::message::multimodal::MmItem;
 use crate::message::request::{GenerateRequest, PromptTokenIdsSlot};
@@ -343,6 +345,11 @@ impl RequestLog {
                     incremental: request.stream && self.incremental_streaming_output,
                     output,
                     prompt_token_ids: request.prompt_token_ids.clone(),
+                    top_logprobs: TopLogprobKeys::new(
+                        request.return_logprob,
+                        request.top_logprobs_num,
+                        request.flat_top_logprobs,
+                    ),
                     in_flight,
                     log_metrics,
                     admitted: false,
@@ -855,6 +862,12 @@ fn media_item(item: &MmItem) -> Value {
             if let Some(detail) = &hints.detail {
                 item.insert("detail".into(), detail.as_str().into());
             }
+            if let Some(num_frames) = hints.num_frames {
+                item.insert("num_frames".into(), num_frames.into());
+            }
+            if let Some(min_frames) = hints.min_frames {
+                item.insert("min_frames".into(), min_frames.into());
+            }
             if let Some(max_frames) = hints.max_frames {
                 item.insert("max_frames".into(), max_frames.into());
             }
@@ -880,6 +893,10 @@ pub(crate) struct RequestRecord {
     output: Arc<Mutex<CoreOutput>>,
     /// The prompt ids its `out` reports, when the request asked for them.
     prompt_token_ids: Option<PromptTokenIdsSlot>,
+    /// Its native `/generate` top-logprob keys past the schema's (the flat
+    /// layouts, a selector's weights), which `out` reports as the response
+    /// does.
+    top_logprobs: Option<TopLogprobKeys>,
     /// Its in-flight entry, until it finishes or is dropped.
     in_flight: Option<u64>,
     /// Python's `log_metrics`: false for the health probe, which a crash dump
@@ -954,7 +971,19 @@ impl RequestRecord {
             .prompt_token_ids
             .as_ref()
             .and_then(|slot| slot.get().cloned());
-        python_out(output, &self.rid, e2e_latency)
+        let finished = output.finish_reason.is_some();
+        let keys = self.top_logprobs.clone().and_then(|mut keys| {
+            keys.observe(&output);
+            keys.frame(&mut output, finished)
+        });
+        let mut out = python_out(output, &self.rid, e2e_latency);
+        if let Some(keys) = keys
+            && let Some(Value::Object(meta_info)) = out.get_mut("meta_info")
+            && let Ok(Value::Object(keys)) = serde_json::to_value(&keys)
+        {
+            meta_info.extend(keys);
+        }
+        out
     }
 
     fn unregister(&mut self) {
@@ -983,8 +1012,8 @@ impl Drop for RequestRecord {
 }
 
 /// `output`'s `/generate` frame, with its keys in the order of Python's output
-/// dict (`text`, `output_ids`, `meta_info`) and `output_ids` present even when
-/// empty as Python's is.
+/// dict (`text`, `output_ids`, `meta_info`). `frame()` always sets `output_ids`,
+/// so the empty-list fallback below is only defensive.
 fn python_out(output: CoreOutput, rid: &str, e2e_latency: f64) -> Map<String, Value> {
     let frame = output.frame(rid, None, Some(e2e_latency));
     let Value::Object(mut frame) = serde_json::to_value(&frame).expect("frames serialize") else {
@@ -1516,36 +1545,139 @@ fn open_append(path: &std::path::Path) -> std::io::Result<File> {
 }
 
 /// One background writer for the process, so lines from every listener keep
-/// their order. It holds up to [`BUFFERED_LINES`] lines, then blocks the
-/// request thread as Python's synchronous logging would, rather than
-/// buffering without bound. The first line starts it; a server's shutdown
-/// stops it (see [`flush_request_log`]) and the next line starts it again.
+/// their order. It holds up to [`BUFFERED_LINES`] lines; what a line does when
+/// they are all taken is [`FullBuffer`]. The first line starts it; a server's
+/// shutdown stops it (see [`flush_request_log`]) and the next line starts it
+/// again.
 struct Writer {
     writer: tracing_appender::non_blocking::NonBlocking,
     /// The targets it writes to.
     targets: Arc<Targets>,
     /// Dropped to stop the writer, which writes out what is still buffered.
     _guard: tracing_appender::non_blocking::WorkerGuard,
+    /// Dropped after the guard to stop the [`DropReporter`], which then
+    /// reports the last drops (`None` under [`FullBuffer::Wait`]).
+    _stop_reporter: Option<mpsc::Sender<()>>,
 }
 
-/// Lines buffered before a request thread blocks on the write, as a request
-/// blocks on Python's synchronous logging handler.
+/// Lines buffered for the writer thread.
 const BUFFERED_LINES: usize = 1024;
+
+/// What a line does when the writer's buffer is full, from
+/// `SGLANG_RUST_REQUEST_LOG_FULL_BUFFER` (`drop` or `wait`; unset or
+/// invalid is `wait`, as in the Python server).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullBuffer {
+    /// The line is dropped whole, so a slow sink never holds up a request.
+    /// The drops are counted in `sglang:request_log_dropped_lines_total` and
+    /// warned of (see [`DropReporter`]).
+    Drop,
+    /// The request thread waits for room, as a request waits on Python's
+    /// synchronous logging handler. A stuck sink then stalls every request
+    /// that logs.
+    Wait,
+}
+
+const FULL_BUFFER_ENV: &str = "SGLANG_RUST_REQUEST_LOG_FULL_BUFFER";
+
+static FULL_BUFFER: LazyLock<FullBuffer> = LazyLock::new(|| {
+    let Ok(raw) = std::env::var(FULL_BUFFER_ENV) else {
+        return FullBuffer::Wait;
+    };
+    match raw.to_lowercase().as_str() {
+        "drop" => FullBuffer::Drop,
+        "wait" => FullBuffer::Wait,
+        _ => {
+            tracing::warn!(name = FULL_BUFFER_ENV, value = %raw, "invalid env value; using wait");
+            FullBuffer::Wait
+        }
+    }
+});
 
 static WRITER: Mutex<Option<Writer>> = Mutex::new(None);
 
 impl Writer {
     fn new(targets: Arc<Targets>) -> Self {
+        Self::with_output(targets.clone(), *FULL_BUFFER, TargetsWriter(targets))
+    }
+
+    fn with_output(
+        targets: Arc<Targets>,
+        full_buffer: FullBuffer,
+        output: impl std::io::Write + Send + 'static,
+    ) -> Self {
         let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
-            .lossy(false)
+            .lossy(full_buffer == FullBuffer::Drop)
             .buffered_lines_limit(BUFFERED_LINES)
             .thread_name("request-log")
-            .finish(TargetsWriter(targets.clone()));
+            .finish(output);
+        let stop_reporter =
+            (full_buffer == FullBuffer::Drop).then(|| DropReporter::spawn(writer.error_counter()));
         Self {
             writer,
             targets,
             _guard: guard,
+            _stop_reporter: stop_reporter,
         }
+    }
+}
+
+/// How often the [`DropReporter`] reports, so it warns at most this often.
+const DROP_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// `sglang:request_log_dropped_lines_total`, written with the frontend's
+/// metrics.
+fn dropped_lines_metric() -> &'static ExtensionCounter {
+    ExtensionCounter::register(
+        "sglang:request_log_dropped_lines_total",
+        "Request log lines dropped because the log writer's buffer was full.",
+    )
+}
+
+/// Reports the lines a [`FullBuffer::Drop`] writer dropped, from its own
+/// thread, so the request path does nothing more than send the line: every
+/// [`DROP_REPORT_INTERVAL`], and once more when the writer stops, it adds the
+/// new drops to the metric and warns once with their count.
+struct DropReporter {
+    dropped: tracing_appender::non_blocking::ErrorCounter,
+    reported: usize,
+}
+
+impl DropReporter {
+    /// Start reporting; dropping the returned sender stops it.
+    fn spawn(dropped: tracing_appender::non_blocking::ErrorCounter) -> mpsc::Sender<()> {
+        dropped_lines_metric().init_series(&[]);
+        let (stop, stopped) = mpsc::channel();
+        let mut reporter = Self {
+            dropped,
+            reported: 0,
+        };
+        std::thread::Builder::new()
+            .name("request-log-drops".into())
+            .spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(DROP_REPORT_INTERVAL)
+                {
+                    reporter.report();
+                }
+                reporter.report();
+            })
+            .expect("failed to spawn the request log drop reporter");
+        stop
+    }
+
+    fn report(&mut self) {
+        let total = self.dropped.dropped_lines();
+        let new = total - self.reported;
+        if new == 0 {
+            return;
+        }
+        self.reported = total;
+        dropped_lines_metric().inc_by(&[], new as u64);
+        tracing::warn!(
+            dropped = new,
+            "request log buffer full; lines dropped (set {FULL_BUFFER_ENV}=wait to wait for the sink instead)"
+        );
     }
 }
 
@@ -2035,19 +2167,28 @@ impl Formatter for PythonJsonFormatter {
 }
 
 /// Drop `keys` (the server-added ones) from a request's, or each batch item's,
-/// `sampling_params.custom_params`.
+/// `sampling_params.custom_params`, and the `custom_params` that held only
+/// them, which the client did not send.
 fn omit_custom_params(sampling_params: &mut Value, keys: &[String]) {
     if keys.is_empty() {
         return;
     }
     let strip = |params: &mut Value| {
-        if let Some(custom) = params
+        let Some(params) = params.as_object_mut() else {
+            return;
+        };
+        let Some(custom) = params
             .get_mut("custom_params")
             .and_then(Value::as_object_mut)
-        {
-            for key in keys {
-                custom.remove(key);
-            }
+        else {
+            return;
+        };
+        let held = custom.len();
+        for key in keys {
+            custom.remove(key);
+        }
+        if custom.is_empty() && held > 0 {
+            params.remove("custom_params");
         }
     };
     match sampling_params {

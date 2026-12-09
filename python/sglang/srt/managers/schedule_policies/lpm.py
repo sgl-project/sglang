@@ -7,12 +7,16 @@ from typing import TYPE_CHECKING, List, Optional, Set
 from sglang.srt.managers.schedule_policies.base import BaseRanker, FullMatch
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 
 class LpmRanker(BaseRanker):
     match_plan = FullMatch()
     falls_back_to_fcfs = True
+
+    def __init__(self, priority_sign: Optional[int] = None):
+        """``priority_sign`` orders by request priority first; None skips it."""
+        self.priority_sign = priority_sign
 
     def sort(
         self,
@@ -22,6 +26,15 @@ class LpmRanker(BaseRanker):
         processed_tokens: int = 0,
         running_reqs: Optional[List[Req]] = None,
     ) -> None:
+        if self.priority_sign is not None:
+            waiting_queue.sort(
+                key=lambda r: (
+                    r.priority * self.priority_sign,
+                    r.rid in temporary_deprioritized,
+                    -r.num_matched_prefix_tokens,
+                )
+            )
+            return
         waiting_queue.sort(
             key=lambda r: (
                 -r.num_matched_prefix_tokens

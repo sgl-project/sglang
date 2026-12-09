@@ -14,7 +14,7 @@ from sglang.srt.managers.schedule_policies.base import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
         GammaAdaController,
     )
