@@ -23,7 +23,10 @@ from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
 )
-from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
+from sglang.srt.layers.attention.linear.utils import (
+    pp_spec_stable_rows_enabled,
+    select_verify_intermediate_state_indices,
+)
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
@@ -1289,13 +1292,25 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
             use_triton_causal_conv or get_memory().enable_page_major_kv_layout
         )
         layer_cache = self.state_layer_cache(layer_id)
+        metadata = self.forward_metadata
+        intermediate_state_indices = None
+        if metadata.is_target_verify and metadata.num_decodes > 0:
+            # Built inside the forward so a captured graph reads the replayed rows.
+            slots = metadata.mamba_cache_indices[: metadata.num_decodes]
+            intermediate_state_indices = select_verify_intermediate_state_indices(
+                None,
+                forward_batch.req_pool_indices,
+                lambda: slots >= 0,
+                self.req_to_token_pool.size,
+            )
         mixer_out, intermediate_states, track_states = mixer.forward(
             hidden_states=hidden_states,
             output=output,
             layer_cache=layer_cache,
-            metadata=self.forward_metadata,
+            metadata=metadata,
             mup_vector=mup_vector,
             use_triton_causal_conv=use_triton_causal_conv,
+            intermediate_state_indices=intermediate_state_indices,
         )
 
         if forward_batch.mamba_track_mask is not None:
