@@ -351,7 +351,7 @@ class TestMegakernelSparseMla(CustomTestCase):
     the output is restored to the physical batch; a declining or unoffered slot leaves
     FlashInfer's kernel."""
 
-    def _decode(self, sparse_mla):
+    def _decode(self, sparse_mla, *, q=None, k_rope=None, fp8=False, save=False):
         # 4 physical q rows under eager DP padding, 2 rows of metadata.
         metadata = SimpleNamespace(
             cache_seqlens_int32=torch.tensor([8, 12], dtype=torch.int32),
@@ -359,6 +359,8 @@ class TestMegakernelSparseMla(CustomTestCase):
             max_seq_len_k=12,
         )
         backend = _trtllm_backend(metadata, dsa_index_topk=2)
+        if fp8:
+            backend.kv_cache_dtype = torch.float8_e4m3fn
         layer = SimpleNamespace(
             layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=0.5
         )
@@ -397,13 +399,14 @@ class TestMegakernelSparseMla(CustomTestCase):
         ):
             out = DeepseekSparseAttnBackend._forward_trtllm(
                 backend,
-                q=torch.ones((4, 2, 3)),
+                q=torch.ones((4, 2, 3)) if q is None else q,
                 k=torch.empty((4, 1, 2)),
                 v=torch.empty((4, 1, 2)),
                 layer=layer,
                 forward_batch=SimpleNamespace(),
                 seq_lens=metadata.cache_seqlens_int32,
-                save_kv_cache=False,
+                save_kv_cache=save,
+                k_rope=k_rope,
                 topk_indices=torch.zeros((4, 2), dtype=torch.int32),
             )
         return out, flashinfer_decode.trtllm_batch_decode_with_kv_cache_mla
@@ -433,6 +436,18 @@ class TestMegakernelSparseMla(CustomTestCase):
             out, flashinfer_kernel = self._decode(unoffered)
         unoffered.assert_not_called()
         flashinfer_kernel.assert_called_once()
+
+    def test_a_merged_fp8_query_needs_fp8_kv_only_when_it_saves_the_kv(self):
+        """A megakernel's fused query write has stored the layer's KV rows itself
+        and hands the backend a merged FP8 query with its BF16 k unsaved."""
+        q = torch.ones((4, 2, 3)).to(torch.float8_e4m3fn)
+        k_rope = torch.empty((4, 1, 1))
+        _, flashinfer_kernel = self._decode(None, q=q, k_rope=k_rope, fp8=True)
+        query = flashinfer_kernel.call_args.kwargs["query"]
+        self.assertEqual(query.dtype, torch.float8_e4m3fn)
+        self.assertEqual(query.shape, (2, 1, 2, 3))
+        with self.assertRaises(AssertionError):
+            self._decode(None, q=q, k_rope=k_rope, fp8=True, save=True)
 
 
 if __name__ == "__main__":

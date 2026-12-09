@@ -61,7 +61,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_musa,
     _is_sail,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.state_capturer.indexer_topk import (
     maybe_capture_indexer_topk,
 )
@@ -138,6 +138,52 @@ def bcg_dcp_extend_kv_gather(
 
 if _is_cuda:
     from sglang.kernels.ops.gemm import bmm_fp8
+
+
+def _megakernel_query_kv_write(
+    module: DeepseekV2AttentionMLA,
+    *,
+    forward_batch: ForwardBatch,
+    q_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_pe: torch.Tensor,
+    llama_4_scaling: Optional[torch.Tensor],
+    cp_overlap: bool,
+) -> Optional[torch.Tensor]:
+    """The merged FP8 query of a covered megakernel step's fused W_UK absorb, RoPE,
+    quantize and KV row write, or None where the stock q or KV write would differ."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.mla_query_kv_write is None:
+        return None
+    kv = get_attn_backend().kv_layers.layer(module.attn_mqa.layer_id)
+    # The stock rows: a plain pool's own MLA door writes the layer's key buffer at loc.
+    if not (
+        module.w_kc.dtype == torch.bfloat16
+        and not module.use_deep_gemm_bmm
+        and kv_b_lora_correction(module) is None
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        and module._fuse_rope_for_trtllm_mla(forward_batch)
+        and not cp_overlap
+        and module.dcp_size == 1
+        and get_parallel().attn_dcp_size == 1
+        and llama_4_scaling is None
+        and kv.plain
+        and kv.view.supports_external_mla_kv_write
+    ):
+        return None
+    return slots.mla_query_kv_write(
+        layer=module.attn_mqa,
+        q_nope=q_nope,
+        q_pe=q_pe,
+        k_nope=k_nope,
+        k_pe=k_pe,
+        positions=forward_batch.positions,
+        cos_sin_cache=module.rotary_emb.cos_sin_cache,
+        w_kc=module.w_kc,
+        kv_rows=kv.view.get_key_buffer(kv.view_layer_id),
+        loc=KVWriteLoc.for_batch(forward_batch).loc,
+    )
 
 
 def _apply_attention_output_gate(module, attn_output, gate):
@@ -742,6 +788,21 @@ class DeepseekMLAForwardMixin:
             # bmm+concat+cast kernel (launched after rope below) writes the
             # fp8 q directly into the q8kv8 backend buffer.
             q_nope_out = None
+        elif (
+            q_fp8 := _megakernel_query_kv_write(
+                self,
+                forward_batch=forward_batch,
+                q_nope=q_nope,
+                q_pe=q_pe,
+                k_nope=k_nope,
+                k_pe=k_pe,
+                llama_4_scaling=llama_4_scaling,
+                cp_overlap=cp_overlap is not None,
+            )
+        ) is not None:
+            # The KV rows are written; the backend takes the merged FP8 query.
+            q_nope_out, q_pe = q_fp8, None
+            self._kv_cache_saved_early = True
         else:
             kv_b_lora = kv_b_lora_correction(self)
             if _SGLANG_EXPERIMENTAL_LORA_OPTI:

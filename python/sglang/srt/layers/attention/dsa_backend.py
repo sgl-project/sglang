@@ -5046,9 +5046,13 @@ class DeepseekSparseAttnBackend(
             assert k_rope is not None, "For FP8 path k_rope should not be None."
             if q_rope is None:
                 # CP overlap prepares fused RoPE/FP8 Q/K before the indexer.
-                # Q is already merged and KV already replicated.
+                # Q is already merged and KV already replicated; a megakernel's
+                # fused query has written the KV rows itself (no save).
                 assert cos_sin_cache is None
-                assert q.dtype == k.dtype == k_rope.dtype == torch.float8_e4m3fn
+                assert q.dtype == torch.float8_e4m3fn
+                assert not save_kv_cache or (
+                    k.dtype == k_rope.dtype == torch.float8_e4m3fn
+                )
                 assert q.shape[-1] == self.kv_lora_rank + self.qk_rope_head_dim
             elif cos_sin_cache is None:
                 q, k, k_rope = mla_quantize_for_fp8_no_rope(
