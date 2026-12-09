@@ -333,6 +333,7 @@ if __name__ == "__main__":
 
 def test_repeated_post_load_hooks_leave_gate_rows_logical():
     from torch import nn
+
     from sglang.srt.models.inkling2 import Inkling2ForConditionalGeneration
     from sglang.srt.models.inkling_common import inkling2_moe as moe
 
@@ -375,7 +376,11 @@ def test_model_rejects_unsupported_recording_before_build(
         "get_disagg",
         lambda: SimpleNamespace(encoder_only=False, language_only=False),
     )
-    monkeypatch.setattr(model, "get_parallel", lambda: SimpleNamespace(dp_size=1, pp_group=SimpleNamespace(world_size=1)))
+    monkeypatch.setattr(
+        model,
+        "get_parallel",
+        lambda: SimpleNamespace(dp_size=1, pp_group=SimpleNamespace(world_size=1)),
+    )
     monkeypatch.setattr(
         model,
         "get_exec",
