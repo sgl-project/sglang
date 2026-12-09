@@ -138,7 +138,9 @@ class LLaDAImageTextEncoderRunner:
             skip_tokenizer_init=True,
             dtype="bfloat16",
             tp_size=1,
-            attention_backend="llada2_cfg_flashinfer",
+            attention_backend=(
+                "ascend" if device.type == "npu" else "llada2_cfg_flashinfer"
+            ),
             disable_cuda_graph=True,
             disable_radix_cache=True,
             chunked_prefill_size=-1,
@@ -346,7 +348,6 @@ class LLaDAImageTextEncoderRunner:
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
             model_config=self.worker.model_config,
-            enable_overlap=False,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             dllm_config=None,
         )

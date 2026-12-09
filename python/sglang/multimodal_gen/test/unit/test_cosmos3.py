@@ -1052,6 +1052,29 @@ class TestCosmos3ActionEndpoint(unittest.TestCase):
         self.assertEqual(output.action_pred.shape, (2, 4, 3))
 
 
+class TestCosmos3AudioTokenizer(unittest.TestCase):
+    def test_load_folds_weight_norm(self):
+        from sglang.multimodal_gen.runtime.models.vaes.cosmos3_avae import (
+            Cosmos3AVAEAudioTokenizer,
+        )
+
+        config = {
+            "dec_dim": 4,
+            "dec_c_mults": [1, 2],
+            "dec_strides": [2, 2],
+            "vocoder_input_dim": 8,
+        }
+        reference = Cosmos3AVAEAudioTokenizer(config)
+        tokenizer = Cosmos3AVAEAudioTokenizer(config)
+        tokenizer.load_state_dict(reference.state_dict())
+
+        self.assertFalse(
+            [n for n, _ in tokenizer.named_parameters() if n.endswith("_g")]
+        )
+        latent = torch.randn(1, 8, 5)
+        torch.testing.assert_close(tokenizer.decode(latent), reference.decode(latent))
+
+
 class TestCosmos3ModelResolution(unittest.TestCase):
     """Verify Cosmos3 checkpoints resolve to the native SGLang pipeline."""
 
@@ -1664,8 +1687,8 @@ class TestCosmos3DecodeFastPath(unittest.TestCase):
         gates = []
 
         @contextlib.contextmanager
-        def record_gate(vae, enabled):
-            gates.append((vae, enabled))
+        def record_gate(vae, quality):
+            gates.append((vae, quality))
             yield
 
         for quality in ("lossless", "high", "exact"):
@@ -1681,13 +1704,11 @@ class TestCosmos3DecodeFastPath(unittest.TestCase):
             )
             with mock.patch(
                 "sglang.multimodal_gen.runtime.pipelines_core.stages."
-                "model_specific_stages.cosmos3.use_vae_fast_path",
+                "model_specific_stages.cosmos3.use_vae_decode_quality",
                 record_gate,
             ):
                 stage.forward(batch, types.SimpleNamespace())
-        self.assertEqual(
-            gates, [(stage.vae, True), (stage.vae, True), (stage.vae, False)]
-        )
+        self.assertEqual(gates, [(stage.vae, q) for q in ("lossless", "high", "exact")])
 
 
 class TestCosmos3MRoPE(unittest.TestCase):
