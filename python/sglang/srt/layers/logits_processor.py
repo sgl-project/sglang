@@ -425,6 +425,9 @@ class LogitsMetadata:
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
     beam_trie_levels: Optional[torch.Tensor] = None
+    # The only reader of these logits takes them in the LM head's dtype: skip the
+    # fp32 copy where the processor can.
+    logits_in_lm_head_dtype: bool = False
 
     # Carried from ForwardBatch so logits pruning can reconstruct the SP gather.
     attn_tp_sequence_sharded: bool = False
@@ -494,6 +497,10 @@ class LogitsMetadata:
             attn_tp_sequence_sharded=forward_batch.attn_tp_sequence_sharded,
             beam_trie_levels=(
                 None if forward_batch.beam is None else forward_batch.beam.trie_levels
+            ),
+            logits_in_lm_head_dtype=(
+                forward_batch.beam is not None
+                and forward_batch.beam.logits_in_lm_head_dtype
             ),
             global_num_tokens_gpu=forward_batch.global_num_tokens_gpu,
             dp_local_start_pos=forward_batch.dp_local_start_pos,
@@ -898,13 +905,13 @@ class LogitsProcessor(nn.Module):
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
     ) -> torch.Tensor:
-        out = self._borrow_shard_logits_buffer(
+        out = self._borrow_logits_buffer_storage(
             hidden_states, lm_head, logits_metadata.next_token_logits_buffer
         )
         logits = self._compute_lm_head(hidden_states, lm_head, out=out)
         return apply_logit_scale(logits, self.logit_scale)
 
-    def _borrow_shard_logits_buffer(
+    def _borrow_logits_buffer_storage(
         self,
         hidden_states: torch.Tensor,
         lm_head: VocabParallelEmbedding,
@@ -1256,6 +1263,12 @@ class LogitsProcessor(nn.Module):
             if use_logits_buffer and not self.do_tensor_parallel_all_gather
             else None
         )
+        keeps_lm_head_dtype = (
+            logits_metadata.logits_in_lm_head_dtype
+            # Softcapping writes fp32; the tensor-parallel gather is not supported.
+            and not self.final_logit_softcapping
+            and not self.do_tensor_parallel_all_gather
+        )
         logits = None
         if (
             self.verify_lm_head is not None
@@ -1264,6 +1277,10 @@ class LogitsProcessor(nn.Module):
         ):
             logits = self.verify_lm_head(hidden_states)
         if logits is None:
+            if keeps_lm_head_dtype:
+                logits_buffer = self._borrow_logits_buffer_storage(
+                    hidden_states=hidden_states, lm_head=lm_head, backing=logits_buffer
+                )
             with get_forward().scoped(lora_batch_layout=lora_batch_layout):
                 logits = self._compute_lm_head(
                     hidden_states, lm_head, embedding_bias, out=logits_buffer
@@ -1324,6 +1341,9 @@ class LogitsProcessor(nn.Module):
             _trace_e2e_logits(
                 "dp_logits_scatter_returned", logits_shape=tuple(logits.shape)
             )
+
+        if keeps_lm_head_dtype:
+            return logits[:, : self.vocab_size]
 
         fuse_cast_softcap = (
             self.final_logit_softcapping
