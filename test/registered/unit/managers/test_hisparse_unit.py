@@ -538,18 +538,32 @@ class TestHiSparseUnit(unittest.TestCase):
         req = _make_req("umbp-shared", list(range(length)))
         self._alloc_req_slot(req)
         kv = self._alloc_kv(req, length, logical_only=True)
-        host_ids = self._populate_host_pool(req, length)
+        host_ids = self._populate_host_pool(req, length).long().cpu()
+        host = self.coordinator.mem_pool_host.kv_buffer[1]
+        host_bytes = host.view(torch.uint8).reshape(host.size(0), -1)
+        expected = torch.randint(
+            1,
+            256,
+            (length, host_bytes.size(1)),
+            dtype=torch.uint8,
+            device="cpu",
+            generator=torch.Generator().manual_seed(1),
+        )
+        host_bytes.index_copy_(0, host_ids, expected)
         self.coordinator.admit_request_direct(req)
-        self.addCleanup(self._cleanup_req, req, kv)
+        self.addCleanup(self._cleanup_req, req, kv, logical_only=True)
         # A silent recovery from the mirror must fail this comparison.
-        self.coordinator.mem_pool_host.kv_buffer[1][host_ids.cpu()] = 0
+        host_bytes[host_ids] = 0
         tokens = self._build_topk_tokens(length - 1)
         rpi, sls = self._make_batch_tensors([req], [length])
         batch = tokens.unsqueeze(0)
-        anchor = self._swap_in_selected_pages(rpi, sls, batch, 0)
+        anchor = self._swap_in_selected_pages(rpi, sls, batch, 0).clone()
         skip = self._swap_in_selected_pages(rpi, sls, batch, 1)
         self.assertTrue(torch.equal(anchor, skip))
-        self._assert_kv_correct(skip[0], tokens, 1, TOP_K)
+        self.assertTrue(torch.all(skip >= 0))
+        slots = self.device_pool.kv_buffer[1]
+        actual = slots.view(torch.uint8).reshape(slots.size(0), -1)[skip[0].long()]
+        self.assertTrue(torch.equal(actual.cpu(), expected[tokens.long().cpu()]))
 
     def test_kernel_correctness_long_seq(self):
         """Long seq (len > device_buffer_size): kernel loads from host,
