@@ -182,6 +182,24 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_relayed_in_graph_steps = 0
     _draft_weight_update_error = None
     _runtime = None
+    _result_readback = None
+
+    def note_result_readback(self, copy_done) -> None:
+        """The scheduler's readback of this step's result, on a stream that does
+        not order with the forward. The next round's verify rewrites the buffers
+        that readback reads, so it waits for it (_wait_result_readback)."""
+        self._result_readback = copy_done
+
+    def _wait_result_readback(self) -> bool:
+        """Have the current stream wait for the pending readback, if any; returns
+        whether one was pending. A round calls it right before its verify: nothing
+        earlier in the round writes the buffers the readback reads, so the copies
+        run beside the step-input launch and the draft."""
+        readback, self._result_readback = self._result_readback, None
+        if readback is None:
+            return False
+        torch.get_device_module(self.device).current_stream().wait_event(readback)
+        return True
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -879,6 +897,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
         if self._runtime is not None:
+            # The runtime's round rewrites the buffers the previous step's result
+            # readback reads.
+            self._wait_result_readback()
             # The bound runtime runs the whole round, or returns None for the stock one.
             result = self._runtime.decode_round(batch, on_publish=on_publish)
             if result is not None:
@@ -1077,6 +1098,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
 
         if batch.forward_mode.is_idle():
+            # An idle DP rank's dummy verify rewrites the accept buffers too.
+            self._wait_result_readback()
             self._observers.note_idle_decode_step()
             if get_parallel().attn_dp_enabled:
                 if self._draft_requires_dp_sync:
@@ -1223,6 +1246,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                     else simulate_bonus_sampling_info.temperatures[:bs]
                 ),
             )
+        # The previous step's result readback reads the accept buffers this verify
+        # rewrites.
+        self._wait_result_readback()
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(

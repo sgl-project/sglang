@@ -6659,14 +6659,25 @@ class Scheduler(
         self.copy_stream.wait_stream(self.forward_stream)
         if batch_result.side_stream_done is not None:
             self.copy_stream.wait_event(batch_result.side_stream_done)
+        # A worker whose next replay rewrites the graph buffers this copy reads waits
+        # for it there (copy_stream does not order with forward_stream).
+        fence = (
+            getattr(self.model_worker, "note_result_readback", None)
+            if self.copy_stream is not self.forward_stream
+            else None
+        )
         with self.copy_stream_ctx:
             if not self.enable_async_d2h_copy:
                 copy_fn()
+                if fence is not None:
+                    fence(batch_result.copy_done)
             elif batch.return_hidden_states or batch.spec_algorithm.is_dspark():
                 # Hidden states and the DSpark accept lengths are views of CUDA
                 # graph buffers that the next replay rewrites; only a copy queued
                 # right behind this forward reads them in time.
                 copy_fn()
+                if fence is not None:
+                    fence(batch_result.copy_done)
             else:
                 batch_result.copy_done = self.async_d2h_worker.submit(copy_fn)
 
