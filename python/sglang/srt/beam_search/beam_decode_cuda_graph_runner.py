@@ -28,7 +28,10 @@ import msgspec
 import torch
 
 from sglang.srt.beam_search import shared_context_attention
-from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
+from sglang.srt.beam_search.forward_inputs import (
+    BeamForwardInputs,
+    asks_logits_in_lm_head_dtype,
+)
 from sglang.srt.beam_search.shared_context_attention import (
     BeamAttentionBucket,
     BeamAttentionMetadata,
@@ -244,17 +247,20 @@ class FixedWidthSharedContextInput:
 
 
 class BeamGraphInputs:
-    """The buffers the beam graphs read: one input per BeamForwardInputs field,
-    None when no graph reads its field."""
+    """What the beam graphs are captured with: one buffer per BeamForwardInputs
+    tensor field, None when no graph reads its field, and whether the graphs
+    return their logits in the LM head's dtype."""
 
     def __init__(
         self,
         *,
         trie_levels_input: Optional[TrieLevelsInput],
         shared_context_input: Optional[FixedWidthSharedContextInput],
+        logits_in_lm_head_dtype: bool,
     ):
         self.trie_levels_input = trie_levels_input
         self.shared_context_input = shared_context_input
+        self._logits_in_lm_head_dtype = logits_in_lm_head_dtype
 
     def _inputs_with_batch_values(self, beam: BeamForwardInputs):
         return (
@@ -282,6 +288,7 @@ class BeamGraphInputs:
                 if self.shared_context_input is None
                 else self.shared_context_input.prepare_capture_inputs(graph_size)
             ),
+            logits_in_lm_head_dtype=self._logits_in_lm_head_dtype,
         )
 
     def can_replay(self, beam: BeamForwardInputs, *, graph_size: int) -> bool:
@@ -328,6 +335,10 @@ class BeamGraphInputs:
         return cls(
             trie_levels_input=trie_levels_input,
             shared_context_input=shared_context_input,
+            logits_in_lm_head_dtype=asks_logits_in_lm_head_dtype(
+                model_runner.model_config,
+                runs_shared_context_attention=shared_context_input is not None,
+            ),
         )
 
 
