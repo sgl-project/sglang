@@ -199,6 +199,14 @@ This approach ensures that:
 - Results are reproducible for debugging and evaluation
 
 
+## BF16 GEMMs
+
+On SM100 / SM103 / SM107 GPUs with FlashInfer 0.7.4 or later, deterministic inference runs BF16 GEMMs (`torch.mm` / `torch.addmm` with bf16 inputs and output, through SGLang's batch-invariant ops) on FlashInfer's batch-invariant `mm_bf16(..., batch_invariant=True)`; other dtypes and inputs it does not take keep the DeepGEMM / Triton persistent kernels. `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0` returns BF16 GEMMs to those kernels as well; it is the one switch for all of FlashInfer's batch-invariant kernels under the mode.
+
+## Quantization
+
+On SM100 / SM103 / SM107 GPUs with FlashInfer 0.7.4 or later, deterministic inference runs MXFP8 activation quantization and the dense MXFP8 GEMM through FlashInfer's batch-invariant kernels (`mxfp8_quantize(..., batch_invariant=True)`, `mm_mxfp8(..., batch_invariant=True)`) instead of the previous quantizer and the pinned GEMM tactic: a row's bits depend neither on the batch it is in nor on autotuning. Kernels that fuse the quantization into an activation, norm or routing kernel are not used under the mode (the unfused kernel runs, then the quantizer). Weights keep SGLang's quantizer (they are quantized once), and the DeepGEMM-layout MXFP8 paths, the TRT-LLM dense backend and SM120 are unchanged. Shapes FlashInfer's batch-invariant kernels do not accept raise at startup with FlashInfer's `BatchInvariantUnsupportedError`; `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0` restores the previous kernels (the MXFP8 activation quantizer and the pinned dense GEMM tactic). NVFP4 activation quantization follows the same route in a later change.
+
 ## Verification
 
 Run deterministic tests to verify consistent outputs:

@@ -18,14 +18,19 @@ if TYPE_CHECKING:
     from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
-    ABORT_TAG,
-    AbortNotification,
     CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.legacy import (
+    ABORT_ACK_TAG,
+    ABORT_TAG,
+    CHUNK_READY_TAG,
+)
+from sglang.srt.disaggregation.common.messages import AbortNotification
 from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_COPY_BUFFERS_ALIGNED_16_KEY,
     STAGING_WATERMARK_WAIT_S,
@@ -1136,23 +1141,24 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         def decode_listener_thread():
             while True:
                 msg = self.server_socket.recv_multipart()
-                if self.handle_chunk_ready(msg):
+                if msg[0] == CHUNK_READY_TAG:
+                    chunk = legacy.parse_chunk_ready(msg)
+                    if chunk is not None:
+                        self.on_chunk_ready(chunk)
                     continue
                 if msg[0] == b"STAGING_REQ":
                     if self.enable_staging:
-                        self._handle_staging_req(msg)
+                        self._handle_staging_req(legacy.parse_staging_req(msg))
                     continue
-                if self.handle_abort_ack_message(msg):
+                if msg[0] == ABORT_ACK_TAG:
+                    if self.enable_deferred_decode_kv_release:
+                        ack = legacy.parse_abort_ack(msg)
+                        if ack is not None:
+                            self.on_abort_ack(ack)
                     continue
-                parsed = self.parse_kv_status_message(msg)
-                if parsed is not None:
-                    room, status, prefill_rank, reason = parsed
-                    self.apply_prefill_status(
-                        bootstrap_room=room,
-                        status=status,
-                        prefill_rank=prefill_rank,
-                        failure_reason=reason,
-                    )
+                status = self.parse_legacy_kv_status(msg)
+                if status is not None:
+                    self.apply_kv_status(status)
                     continue
                 logger.warning(
                     "decode_listener_thread: unexpected message tag %s",
@@ -2002,15 +2008,20 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             for state_xfer_handle in state_xfer_handles:
                                 handles.append(state_xfer_handle)
 
-                        handles.extend(
-                            self.send_aux(
-                                req.agent_name,
-                                kv_chunk.prefill_aux_index,
-                                dst_info.dst_aux_ptrs,
-                                dst_info.dst_aux_item_lens,
-                                req.dst_aux_index,
+                        # One rank per decode slot writes the aux row.
+                        if self._is_aux_writer(
+                            dst_tp_rank=dst_info.decode_tp_rank,
+                            dst_attn_tp_size=dst_info.decode_tp_size,
+                        ):
+                            handles.extend(
+                                self.send_aux(
+                                    req.agent_name,
+                                    kv_chunk.prefill_aux_index,
+                                    dst_info.dst_aux_ptrs,
+                                    dst_info.dst_aux_item_lens,
+                                    req.dst_aux_index,
+                                )
                             )
-                        )
 
                 if dcp_reqs and not staging_deferred:
                     if not self._send_kvcache_dcp_windows(
@@ -3747,7 +3758,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if not msg or msg[0] != ABORT_TAG:
             return False
 
-        notification = AbortNotification.from_zmq(msg)
+        notification = legacy.parse_abort(msg)
         if notification is None:
             return True
         room_to_be_aborted = notification.room
@@ -3802,13 +3813,19 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # Staging: decode reports consumption watermark back to prefill
                 if waiting_req_bytes[0] == b"WATERMARK":
                     if self.enable_staging:
-                        handle_watermark_msg(self._staging_ctx, waiting_req_bytes)
+                        handle_watermark_msg(
+                            self._staging_ctx,
+                            legacy.parse_watermark(waiting_req_bytes),
+                        )
                     continue
 
                 # Staging: decode replies with allocated staging offset
                 if waiting_req_bytes[0] == b"STAGING_RSP":
                     if self.enable_staging:
-                        handle_staging_rsp(waiting_req_bytes, self.transfer_infos)
+                        handle_staging_rsp(
+                            legacy.parse_staging_rsp(waiting_req_bytes),
+                            self.transfer_infos,
+                        )
                     continue
 
                 if self._handle_abort_notification(waiting_req_bytes):
