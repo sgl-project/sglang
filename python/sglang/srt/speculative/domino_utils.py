@@ -4,6 +4,14 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.srt.utils import is_hip
+
+_is_hip = is_hip()
+
+
+def _on_rocm_gpu(x: torch.Tensor) -> bool:
+    return _is_hip and x.is_cuda
+
 
 def _domino_gru_cell(
     prefix_gru: nn.GRU, input: torch.Tensor, hidden: torch.Tensor
@@ -31,6 +39,30 @@ def _domino_prefers_tp_candidate_pool(
     if in_cuda_graph:
         return batch_size > 1
     return full_base_logits_bytes > _DOMINO_TP_FULL_BASE_LOGITS_MAX_BYTES
+
+
+def _domino_pool_positions(
+    scores: torch.Tensor, pool_size: int, *, tp_size: int
+) -> torch.Tensor:
+    """Each row's top ``pool_size`` positions, [batch, pool_size]."""
+    if tp_size == 1:
+        return torch.topk(scores, k=pool_size, dim=-1, sorted=False).indices
+    # not topk: its unsorted order and tie pick vary per device, and TP ranks must agree
+    if (
+        _on_rocm_gpu(scores)
+        and scores.dtype == torch.bfloat16
+        and scores.stride(-1) == 1
+        and 0 < pool_size < scores.shape[1]
+        # one row over the full vocabulary sorts as fast
+        and (scores.shape[0] > 1 or scores.shape[1] <= 32768)
+    ):
+        from sglang.kernels.ops.speculative.domino_pool_hip import (
+            bf16_pool_positions,
+        )
+
+        return bf16_pool_positions(scores, pool_size)
+    order = scores.sort(dim=-1, descending=True, stable=True).indices
+    return order[:, :pool_size].contiguous()
 
 
 def _domino_tp_first_ids(
@@ -75,6 +107,23 @@ def _domino_tp_candidate_state(
         raise ValueError("Domino TP shards do not cover the requested candidate pool.")
 
     pool_scores = local_feedback_logits.amax(dim=0)
+    # ROCm: the full-vocabulary pool from one gather, where the topk path below lists
+    # tied scores in ROCm topk's per-call order. Every input of this condition is
+    # the same on every rank: one that branched alone would hang its peers.
+    if (
+        _on_rocm_gpu(pool_scores)
+        and pool_scores.dtype == torch.bfloat16
+        and local_vocab_size <= 65535
+    ):
+        return _domino_tp_packed_candidate_state(
+            local_feedback_logits,
+            pool_scores,
+            candidate_pool_size=int(candidate_pool_size),
+            local_k=local_k,
+            org_vocab_start=int(org_vocab_start),
+            num_org=int(num_org),
+            tp_group=tp_group,
+        )
     if num_org < local_vocab_size:
         pool_scores[:, num_org:].fill_(float("-inf"))
     local_scores, local_positions = torch.topk(
@@ -104,12 +153,9 @@ def _domino_tp_candidate_state(
         .permute(1, 0, 2)
         .reshape(batch_size, tp_size * local_k)
     )
-    global_positions = torch.topk(
-        gathered_scores,
-        k=int(candidate_pool_size),
-        dim=-1,
-        sorted=False,
-    ).indices
+    global_positions = _domino_pool_positions(
+        gathered_scores, int(candidate_pool_size), tp_size=tp_size
+    )
     candidate_ids = torch.gather(gathered_ids, 1, global_positions).contiguous()
 
     owned = (candidate_ids >= int(org_vocab_start)) & (
@@ -127,6 +173,49 @@ def _domino_tp_candidate_state(
     # reconstructs its base logit without gathering the full vocabulary.
     candidate_base.masked_fill_(~owned[:, None, :], 0)
     candidate_base = tp_group.all_reduce(candidate_base.contiguous())
+    return candidate_ids, candidate_base.transpose(0, 1)
+
+
+def _domino_tp_packed_candidate_state(
+    local_feedback_logits: torch.Tensor,
+    pool_scores: torch.Tensor,
+    *,
+    candidate_pool_size: int,
+    local_k: int,
+    org_vocab_start: int,
+    num_org: int,
+    tp_group,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_domino_tp_candidate_state`` with one float32 all-gather, which AITER's
+    custom all-gather serves, in place of the float and int64 gathers."""
+    from sglang.kernels.ops.speculative.domino_pool_hip import (
+        bf16_local_topk_pack_f32,
+        bf16_tp_packed_pool_ids,
+        gather_owned_candidate_base,
+    )
+
+    num_steps, batch_size, local_vocab_size = local_feedback_logits.shape
+    tp_size = int(tp_group.world_size)
+    local_packed = bf16_local_topk_pack_f32(pool_scores, num_org, local_k)
+    gathered = local_packed.new_empty((tp_size * batch_size, local_k))
+    tp_group.all_gather_into_tensor(gathered, local_packed)
+    # Rank r's shard of a VocabParallelEmbedding starts at r * local_vocab_size; a
+    # rank whose org_vocab_start is clamped holds no original token and packs -inf.
+    candidate_ids = bf16_tp_packed_pool_ids(
+        gathered,
+        tp_size=tp_size,
+        batch_size=batch_size,
+        local_k=local_k,
+        local_vocab_size=local_vocab_size,
+        pool_size=candidate_pool_size,
+    )
+    candidate_base = gather_owned_candidate_base(
+        local_feedback_logits,
+        candidate_ids,
+        org_vocab_start=org_vocab_start,
+        num_org=num_org,
+    )
+    candidate_base = tp_group.all_reduce(candidate_base)
     return candidate_ids, candidate_base.transpose(0, 1)
 
 
@@ -197,9 +286,9 @@ def corrector_unary_scores(
     scores = scores[:, num_unary_slots:]
     if not pooled:
         return unary_picks, scores, None
-    candidate_ids = torch.topk(
-        scores.amax(dim=1), k=pool_size, dim=-1, sorted=False
-    ).indices
+    candidate_ids = _domino_pool_positions(
+        scores.amax(dim=1), pool_size, tp_size=int(tp_group.world_size)
+    )
     scores = torch.gather(
         scores, 2, candidate_ids[:, None, :].expand(-1, num_corrected, -1)
     )
@@ -523,12 +612,9 @@ def domino_greedy_rollout(
         candidate_weight = F.embedding(candidate_ids, embed_proj[2].weight)
     elif 0 < candidate_pool_size < int(vocab_size):
         feedback_logits = base_logits[1:]
-        candidate_ids = torch.topk(
-            feedback_logits.amax(dim=0),
-            k=candidate_pool_size,
-            dim=-1,
-            sorted=False,
-        ).indices.contiguous()
+        candidate_ids = _domino_pool_positions(
+            feedback_logits.amax(dim=0), candidate_pool_size, tp_size=tp_size
+        )
         candidate_base = torch.gather(
             feedback_logits.transpose(0, 1),
             2,
