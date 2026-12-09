@@ -143,34 +143,31 @@ class _SplitLayerGather:
         )
 
     def prepare(self, indices_by_pool, owners_by_pool):
-        """Rows per pool, split by owner rank and padded to equal length."""
+        """Rows per pool, split by owner rank and padded to equal length.
+
+        Built on the host and copied once per pool: splitting on the device
+        synchronizes the forward stream once per rank for every pool.
+        """
         prepared = {}
         for name, indices in indices_by_pool.items():
-            rows = torch.as_tensor(
-                self.pools[name].prepare_locations(indices),
-                dtype=torch.int64,
-                device=self.device,
-            )
-            owners = torch.as_tensor(owners_by_pool[name], device=self.device)
-            per_rank = [rows[owners == r] for r in range(self.size)]
-            width = max(part.numel() for part in per_rank)
+            per_rank = [[] for _ in range(self.size)]
+            rows = self.pools[name].prepare_locations(indices)
+            for row, owner in zip(rows, owners_by_pool[name]):
+                per_rank[owner].append(row)
+            counts = [len(part) for part in per_rank]
+            width = max(counts)
             if width == 0:
                 continue
-            padded = torch.stack(
+            padded = torch.tensor(
                 [
-                    torch.cat(
-                        [
-                            part,
-                            part.new_full(
-                                (width - part.numel(),),
-                                part[0] if part.numel() else 0,
-                            ),
-                        ]
-                    )
+                    part + [part[0] if part else 0] * (width - len(part))
                     for part in per_rank
-                ]
+                ],
+                dtype=torch.int64,
             )
-            prepared[name] = (padded, [part.numel() for part in per_rank], width)
+            if self.device.type == "cuda":
+                padded = padded.pin_memory()
+            prepared[name] = (padded.to(self.device, non_blocking=True), counts, width)
         return prepared
 
     def gather_layer(self, layer_id, prepared):

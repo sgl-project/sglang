@@ -1112,6 +1112,27 @@ class TestKVCRDirectLinker(CustomTestCase):
                     else:
                         self.assertIsNone(KVCRDirectLinker._prepare_gather(linker))
 
+    def test_gather_rows_are_split_by_owner_and_padded_on_the_host(self):
+        from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import (
+            _SplitLayerGather,
+        )
+
+        pool = SimpleNamespace(
+            prepare_locations=lambda indices: [i * 10 for i in indices]
+        )
+        gather = SimpleNamespace(
+            size=3, device=torch.device("cpu"), pools={"kv": pool, "empty": pool}
+        )
+        prepared = _SplitLayerGather.prepare(
+            gather, {"kv": [1, 2, 3, 4], "empty": []}, {"kv": [2, 0, 2, 2], "empty": []}
+        )
+        self.assertEqual(list(prepared), ["kv"])
+        padded, counts, width = prepared["kv"]
+        self.assertEqual((counts, width), ([1, 0, 3], 3))
+        # Short ranks repeat their first row (or 0) so every rank sends one width.
+        self.assertEqual(padded.tolist(), [[20, 20, 20], [0, 0, 0], [10, 30, 40]])
+        self.assertEqual(padded.dtype, torch.int64)
+
     def test_agreed_plan_prepares_the_gather(self):
         from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import (
             KVCRDirectLinker,
