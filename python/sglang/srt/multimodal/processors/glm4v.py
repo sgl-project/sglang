@@ -611,10 +611,26 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         )
         return mrope_positions.squeeze(1), mrope_position_delta
 
+    @staticmethod
+    def _uses_mrope(hf_config) -> bool:
+        for cfg in (getattr(hf_config, "text_config", None), hf_config):
+            if cfg is None:
+                continue
+            for attr in ("rope_parameters", "rope_scaling"):
+                rope_cfg = getattr(cfg, attr, None)
+                if (
+                    isinstance(rope_cfg, dict)
+                    and rope_cfg.get("mrope_section") is not None
+                ):
+                    return True
+        return False
+
     def get_mm_data(self, prompt, embeddings, **kwargs):
         # An encoder-disaggregated request arrives as embeddings plus grids; the
         # multimodal tokens' T/H/W positions must be rebuilt here from those grids.
         output = super().get_mm_data(prompt, embeddings, **kwargs)
+        if not self._uses_mrope(self.hf_config):
+            return output
         mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
             input_ids=torch.tensor(output.input_ids, dtype=torch.long).unsqueeze(0),
             hf_config=self.hf_config,

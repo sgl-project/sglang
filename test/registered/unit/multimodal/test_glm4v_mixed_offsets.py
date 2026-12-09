@@ -225,6 +225,7 @@ def test_glm4v_encoder_disaggregated_prompt_keeps_image_grid_positions():
         image_token_id=99,
         video_start_token_id=101,
         video_end_token_id=102,
+        rope_scaling={"mrope_section": [8, 12, 12]},
         vision_config=SimpleNamespace(spatial_merge_size=2),
     )
 
@@ -247,6 +248,51 @@ def test_glm4v_encoder_disaggregated_prompt_keeps_image_grid_positions():
         ),
     )
     assert torch.equal(output.mrope_position_delta, torch.tensor([[-3]]))
+
+
+def test_glm4v_encoder_disaggregated_prompt_skips_mrope_when_disabled(monkeypatch):
+    def _fail(*args, **kwargs):
+        raise AssertionError("get_rope_index_glm4v should not be called without mRoPE")
+
+    monkeypatch.setattr(
+        glm4v_module.MRotaryEmbedding, "get_rope_index_glm4v", staticmethod(_fail)
+    )
+
+    processor = _processor()
+    processor.IM_START_TOKEN_ID = 97
+    processor.IM_END_TOKEN_ID = 96
+    processor.VIDEO_TOKEN_ID = 100
+    processor.hf_config = SimpleNamespace(
+        image_token_id=99,
+        video_start_token_id=101,
+        video_end_token_id=102,
+        rope_scaling=None,
+        rope_parameters=None,
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+    )
+
+    output = processor.get_mm_data(
+        [5, 97, 99, 96, 7],
+        {Modality.IMAGE: torch.zeros(6, 8)},
+        img_grid_thw=torch.tensor([[1, 4, 6]]),
+    )
+
+    assert output.input_ids == [5, 97, 99, 99, 99, 99, 99, 99, 96, 7]
+    assert output.mrope_positions is None
+    assert output.mrope_position_delta is None
+
+    # Nested text_config.rope_parameters with mrope_section enables M-RoPE.
+    assert Glm4vImageProcessor._uses_mrope(
+        SimpleNamespace(
+            text_config=SimpleNamespace(rope_parameters={"mrope_section": [8, 12, 12]})
+        )
+    )
+    assert not Glm4vImageProcessor._uses_mrope(
+        SimpleNamespace(
+            text_config=SimpleNamespace(rope_parameters={"mrope_section": None}),
+            rope_scaling={"rope_type": "default"},
+        )
+    )
 
 
 def test_glm4v_prefers_tokenized_epd_input_only():
