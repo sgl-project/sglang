@@ -1,6 +1,7 @@
 ---
 title: MiniMax-M3
 description: "Deploy MiniMax-M3 with SGLang — a ~428B-param (23B activated) multimodal Mixture-of-Experts reasoning model with MiniMax Sparse Attention and 1M context, MXFP8 on NVIDIA Blackwell & AMD Instinct, bf16 on Hopper."
+modalities: [text]
 ---
 
 ## Deployment
@@ -53,6 +54,11 @@ import { config }     from "/src/snippets/configs/MiniMaxAI/minimax-m3.jsx";
 import { benchmarks } from "/src/snippets/configs/MiniMaxAI/minimax-m3-benchmarks.jsx";
 
 <Deployment config={config} benchmarks={benchmarks} />
+
+<Tip>
+Add `--language-model-only` to serve text requests without constructing the vision tower.
+Text weights load normally; image and video inputs are rejected.
+</Tip>
 
 ## Playground
 
@@ -441,7 +447,6 @@ sgl-router \
   --model-id <model-path> \
   --no-tokenizer \
   --worker-urls http://<prefill-host>:30000 http://<decode-host>:30001 \
-  --policy round_robin \
   --host 0.0.0.0 --port 8000
 ```
 
