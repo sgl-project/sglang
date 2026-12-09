@@ -120,16 +120,20 @@ if HAVE_NPU:
         # The host mirror is only allocated in the page_first_kv_split
         # branch, which is also the layout the NPU production path always
         # uses (npu/utils.py).
+        # 1:1 ratio without an explicit host_token_capacity so the host
+        # reserves its padding page exactly like the device pool (the tests
+        # assert page-for-page shape equality).
         return MLATokenToKVPoolHost(
-            device_pool=pool,
+            pool._mla_buffer_info(),
             host_to_device_ratio=1.0,
             host_size=0,
             page_size=PAGE_SIZE,
             layout="page_first_kv_split",
             pin_memory=False,
-            device="cpu",
-            allocator_type="default",
-            override_kv_cache_dim=pool.kv_cache_dim,
+            device_capacity_tokens=pool.size,
+            start_layer=pool.start_layer,
+            end_layer=pool.start_layer + pool.layer_num,
+            target_layer_num=pool.layer_num,
         )
 
 
