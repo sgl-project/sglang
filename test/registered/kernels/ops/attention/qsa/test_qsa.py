@@ -164,13 +164,73 @@ def test_qsa_trtllm_sparse_decode_arch_gate(
         resolver.cache_clear()
 
 
-def test_qsa_sm121_resolves_kda_varlen_kernel(monkeypatch):
+def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
+    import sglang.kernels.ops.attention as attn_ops
+
     resolver = qsa_backend_module._resolve_flash_attn_varlen_func
     resolver.cache_clear()
+    kda_sentinel = object()
+    fallback_sentinel = object()
+    allow_kda = True
+    calls = []
+
+    def fake_can_use(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k):
+        calls.append(("can_use", max_seqlen_k))
+        return allow_kda
+
+    def fake_kda(*args, **kwargs):
+        calls.append("kda")
+        return kda_sentinel
+
+    def fake_fallback(*args, **kwargs):
+        calls.append("fallback")
+        return fallback_sentinel
+
+    flash_attn = ModuleType("flash_attn")
+    flash_attn.flash_attn_varlen_func = fake_fallback
+
     monkeypatch.setattr("sglang.srt.utils.is_sm121", lambda: True)
+    monkeypatch.setattr("sglang.srt.utils.is_hip", lambda: False)
+    monkeypatch.setattr(attn_ops, "can_use_kda_qwen38_qsa_sm121", fake_can_use)
+    monkeypatch.setattr(attn_ops, "qwen38_qsa_sm121_varlen", fake_kda)
+    monkeypatch.setitem(sys.modules, "flash_attn", flash_attn)
 
     try:
-        assert resolver() is qwen38_qsa_sm121_varlen
+        fn = resolver()
+        assert (
+            fn(
+                q=None,
+                k=None,
+                v=None,
+                cu_seqlens_q=None,
+                cu_seqlens_k=None,
+                max_seqlen_q=1,
+                max_seqlen_k=2048,
+            )
+            is kda_sentinel
+        )
+        assert fn(None, None, None, None, None, 1, 2048) is kda_sentinel
+        allow_kda = False
+        assert (
+            fn(
+                q=None,
+                k=None,
+                v=None,
+                cu_seqlens_q=None,
+                cu_seqlens_k=None,
+                max_seqlen_q=1,
+                max_seqlen_k=2048,
+            )
+            is fallback_sentinel
+        )
+        assert calls == [
+            ("can_use", 2048),
+            "kda",
+            ("can_use", 2048),
+            "kda",
+            ("can_use", 2048),
+            "fallback",
+        ]
     finally:
         resolver.cache_clear()
 
