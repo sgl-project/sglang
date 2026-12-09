@@ -370,6 +370,12 @@ class OpenAIServingRerank(OpenAIServingBase):
             # Extract text for cross-encoder (multimodal not supported)
             query_text = _extract_text_from_content(request.query)
             doc_texts = [_extract_text_from_content(doc) for doc in request.documents]
+            if not query_text.strip():
+                raise ValueError("A text-only reranker requires non-empty query text")
+            if any(not doc.strip() for doc in doc_texts):
+                raise ValueError(
+                    "A text-only reranker requires non-empty text for each document"
+                )
             pairs = [[query_text, doc] for doc in doc_texts]
         else:
             pairs = [[request.query, doc] for doc in request.documents]
