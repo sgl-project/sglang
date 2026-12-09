@@ -108,6 +108,10 @@ _REMOTE = object()
 # Owner wait while every batch has landed and only awaits its forward's last
 # gather; the forward posts _finish_gather, which wakes the owner earlier.
 _FORWARD_WAIT_SECONDS = 0.02
+# Deliveries in flight per owner, and how long the owner blocks on its queue
+# between completion polls while they are in flight.
+_DELIVERY_WINDOW = 64
+_ACTIVE_WAIT_SECONDS = 0.0002
 
 
 class _SplitLayerGather:
@@ -461,20 +465,20 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 return
             self._runtime = error.kvcr_runtime
         while not self._closed:
-            # Spin only while transfers are in flight; a batch that only awaits its
-            # forward (gather/drain) would otherwise contend for the GIL with it.
+            # Poll fastest only while transfers are in flight; a batch that only
+            # awaits its forward (gather/drain) would otherwise contend with it.
             active = self._fatal is None and (
                 self._offloads
                 or any(not b.exhausted or b.active for b in self._batches)
             )
             try:
+                # A short blocking wait releases the GIL to the forward thread;
+                # polling in a loop holds it and the CUDA driver lock instead.
                 function, args, future = self._commands.get(
-                    timeout=0 if active else self._idle_timeout()
+                    timeout=_ACTIVE_WAIT_SECONDS if active else self._idle_timeout()
                 )
             except Empty:
-                if active:
-                    # Yield the GIL without pacing active transfers at 1 ms.
-                    time.sleep(0)
+                pass
             else:
                 try:
                     if self._fatal is not None and function != self._close:
@@ -1047,7 +1051,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         for batch in self._batches:
             if not _is_ready(batch):
                 continue
-            while not batch.exhausted and deliveries < 4:
+            while not batch.exhausted and deliveries < _DELIVERY_WINDOW:
                 try:
                     layer, scope, blocks = next(batch.work)
                 except StopIteration:

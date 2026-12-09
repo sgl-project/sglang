@@ -39,6 +39,13 @@ def hint_action(payload, action_type="kv.fetch"):
     }
 
 
+def small_window():
+    """A window smaller than one batch, for ordering and stops within it."""
+    return patch(
+        "sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker._DELIVERY_WINDOW", 4
+    )
+
+
 # Transfers record readiness through the base linker's device module.
 _READY_EVENT = (
     "sglang.srt.mem_cache.unified_cache.unified_cache_linker.device_module.Event"
@@ -283,6 +290,21 @@ class TestKVCRDirectLinker(CustomTestCase):
                     runtime_factory=make_runtime,
                 )
 
+    def test_default_window_submits_every_layer_without_completions(self):
+        for i in range(3):
+            self.linker.load(str(i), self.transfer([str(i)], i))
+        self.linker.start_layer_wise_loading()
+        eventually(lambda: len(self.client.calls) == 9)
+        # Layer-first: every request's layer 0, then layer 1, then layer 2.
+        slots = [
+            next(iter(call[2].values()))[0].element_index for call in self.client.calls
+        ]
+        self.assertEqual(slots, [0, 1, 2] * 3)
+        for handle in range(1, 10):
+            self.client.complete(handle)
+        eventually(lambda: self.linker.num_completed_loads() == 1)
+
+    @small_window()
     def test_layer_first_window_and_no_implicit_deposit(self):
         self.linker.load("a", self.transfer(["same"], 0))
         self.linker.load("b", self.transfer(["same"], 1))
@@ -340,8 +362,12 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.assertEqual(self.linker._batch_results, {})
         self.assertEqual(self.linker._loads, {})
 
-    def test_active_progress_skips_idle_wait_then_resumes_peer_polling(self):
-        """An empty command queue must not pace completion and window refills."""
+    def test_active_progress_waits_briefly_then_resumes_peer_polling(self):
+        """In-flight transfers poll at the short wait, not the idle one."""
+        from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import (
+            _ACTIVE_WAIT_SECONDS,
+        )
+
         active_waits, idle_waits = [], []
         get_command, submit = self.linker._commands.get, self.client._submit
 
@@ -371,7 +397,7 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.assertTrue(self.linker.pop_completed_offload())
         self.assertEqual(len(self.client.calls), 7)
         self.assertTrue(active_waits)
-        self.assertEqual(set(active_waits), {0})
+        self.assertEqual(set(active_waits), {_ACTIVE_WAIT_SECONDS})
         self.assertTrue(all(wait is not None and wait > 0 for wait in idle_waits))
 
     def test_offload_snapshots_before_preparation_and_holds_physical_keys(self):
@@ -852,6 +878,7 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.linker._call(lambda: None)
         self.assertFalse(self.client.claims)
 
+    @small_window()
     def test_failure_stops_unsubmitted_work_and_fails_dependent_offload(self):
         for i in range(3):
             self.linker.load(str(i), self.transfer([str(i)], i))
@@ -979,6 +1006,7 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.assertEqual((queries[indices], queries[forward]), (3, 3))
         self.assertIsNone(owner.ready)
 
+    @small_window()
     def test_batches_complete_in_admission_order_and_idle_source_keeps_polling(self):
         self.linker.load("a", self.transfer(["a"]))
         first = self.linker.start_layer_wise_loading()
