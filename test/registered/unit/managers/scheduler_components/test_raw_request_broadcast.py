@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import json
 import pickle
+import sys
 import unittest
 from array import array
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
+import torch.distributed as dist
 import zmq
 
 from sglang.srt.environ import envs
 from sglang.srt.managers import io_struct
 from sglang.srt.managers.scheduler_components import request_receiver as rr
+from sglang.srt.managers.scheduler_components import shm_tag_exchange
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
     _assign_filler_seeds_from_salt,
@@ -22,9 +29,10 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
     _pack_raw_frames,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.utils import stale_shm_cleanup
 from sglang.srt.utils.process_group import broadcast_pyobj, point_to_point_pyobj
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
@@ -34,6 +42,7 @@ def _make_tokenized_req(
     ids: list[int],
     input_text: str | None = "prompt text",
     time_stats=None,
+    routed_dp_rank: int | None = None,
 ) -> io_struct.TokenizedGenerateReqInput:
     return io_struct.TokenizedGenerateReqInput(
         rid=rid,
@@ -49,6 +58,7 @@ def _make_tokenized_req(
         token_ids_logprob=None,
         stream=False,
         time_stats=time_stats,
+        routed_dp_rank=routed_dp_rank,
     )
 
 
@@ -82,17 +92,23 @@ def _make_parallel(
     pp_size: int = 1,
     pp_rank: int = 0,
     attn_dp_enabled: bool = False,
+    attn_tp_size: int | None = None,
+    attn_cp_size: int = 1,
     num_dp_ranks: int = 1,
     rank_offset: int = 0,
 ):
     ranks = [rank_offset + i for i in range(tp_size)]
+    if attn_tp_size is None:
+        attn_tp_size = tp_size if not attn_dp_enabled else 1
     return SimpleNamespace(
         tp_size=tp_size,
         pp_size=pp_size,
         pp_rank=pp_rank,
         attn_dp_enabled=attn_dp_enabled,
-        attn_tp_rank=0 if tp_rank == 0 else tp_rank,
-        attn_cp_rank=0,
+        attn_tp_size=attn_tp_size,
+        attn_cp_size=attn_cp_size,
+        attn_tp_rank=0 if tp_rank == 0 else tp_rank % attn_tp_size,
+        attn_cp_rank=(tp_rank // attn_tp_size) % attn_cp_size,
         num_dp_ranks=num_dp_ranks,
         tp_group=SimpleNamespace(
             rank=ranks[tp_rank],
@@ -100,6 +116,174 @@ def _make_parallel(
             cpu_group=object(),
         ),
     )
+
+
+def _shm_names_ctx():
+    if sys.platform == "darwin":
+        return mock.patch.object(stale_shm_cleanup, "_SGL_SHM_PREFIX", "s")
+    return nullcontext()
+
+
+def _dp_attn_gloo_worker(
+    rank: int,
+    world_size: int,
+    attn_dp_size: int,
+    attn_cp_size: int,
+    attn_tp_size: int,
+    use_shm_exchange: bool,
+    init_file: str,
+    out_dir: str,
+) -> None:
+    """Real multi-process Gloo worker verifying DP-attention raw-frame broadcast
+    across attn-CP, attn-TP, and global/local control channels."""
+    dist.init_process_group(
+        backend="gloo",
+        init_method=Path(init_file).as_uri(),
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        world = dist.group.WORLD
+        # Build orthogonal (dp, cp, tp) sub-groups matching runtime_context.py.
+        shard_size = attn_cp_size * attn_tp_size
+        attn_dp_rank = rank // shard_size
+        attn_cp_rank = (rank % shard_size) // attn_tp_size
+        attn_tp_rank = rank % attn_tp_size
+
+        attn_tp_groups = {}
+        attn_cp_groups = {}
+        for d in range(attn_dp_size):
+            base = d * shard_size
+            for c in range(attn_cp_size):
+                tp_ranks = [base + c * attn_tp_size + t for t in range(attn_tp_size)]
+                pg = dist.new_group(tp_ranks, backend="gloo")
+                for r in tp_ranks:
+                    attn_tp_groups[r] = (pg, tp_ranks)
+            for t in range(attn_tp_size):
+                cp_ranks = [base + c * attn_tp_size + t for c in range(attn_cp_size)]
+                pg = dist.new_group(cp_ranks, backend="gloo")
+                for r in cp_ranks:
+                    attn_cp_groups[r] = (pg, cp_ranks)
+
+        tp_pg, tp_ranks = attn_tp_groups[rank]
+        cp_pg, cp_ranks = attn_cp_groups[rank]
+        parallel = SimpleNamespace(
+            tp_size=world_size,
+            pp_size=1,
+            pp_rank=0,
+            attn_dp_enabled=True,
+            attn_dp_size=attn_dp_size,
+            attn_dp_rank=attn_dp_rank,
+            attn_cp_size=attn_cp_size,
+            attn_cp_rank=attn_cp_rank,
+            attn_tp_size=attn_tp_size,
+            attn_tp_rank=attn_tp_rank,
+            num_dp_ranks=attn_dp_size,
+            tp_group=SimpleNamespace(
+                rank=rank, ranks=list(range(world_size)), cpu_group=world
+            ),
+            attn_tp_group=SimpleNamespace(rank=rank, ranks=tp_ranks, cpu_group=tp_pg),
+            attn_cp_group=SimpleNamespace(rank=rank, ranks=cp_ranks, cpu_group=cp_pg),
+        )
+
+        is_shard_leader = attn_tp_rank == 0 and attn_cp_rank == 0
+        ctx = zmq.Context() if is_shard_leader else None
+        sender = recv_sock = None
+        if is_shard_leader:
+            sender = ctx.socket(zmq.PAIR)
+            recv_sock = ctx.socket(zmq.PAIR)
+            ep = f"inproc://dp-attn-raw-{rank}"
+            sender.bind(ep)
+            recv_sock.connect(ep)
+
+        try:
+            records = {}
+            with (
+                mock.patch.object(rr, "get_parallel", return_value=parallel),
+                mock.patch.object(
+                    rr,
+                    "get_disagg",
+                    return_value=SimpleNamespace(
+                        language_only=False, encoder_transfer_backend=""
+                    ),
+                ),
+                mock.patch.object(
+                    shm_tag_exchange,
+                    "get_device",
+                    return_value=SimpleNamespace(sleep_on_idle=False),
+                ),
+                envs.SGLANG_TEST_SCRIPTED_RUNTIME.override(False),
+                envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.override(use_shm_exchange),
+                envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST.override(False),
+                _shm_names_ctx(),
+            ):
+                for use_pickle in (False, True):
+                    for local_control in (False, True):
+                        key = f"pickle={use_pickle}_local={local_control}"
+                        receiver = _make_receiver(recv_from_tokenizer=recv_sock)
+                        with (
+                            mock.patch.object(io_struct, "_USE_PICKLE_IPC", use_pickle),
+                            mock.patch.object(
+                                rr,
+                                "is_control_broadcast_local",
+                                return_value=local_control,
+                            ),
+                        ):
+                            encode = rr._raw_frame_encoder()
+                            # Round 1: Each shard gets distinct work + control + local abort.
+                            if is_shard_leader:
+                                gen = _make_tokenized_req(
+                                    f"gen-dp{attn_dp_rank}",
+                                    [attn_dp_rank + 1, attn_dp_rank + 10],
+                                    input_text=f"text-{attn_dp_rank}",
+                                    routed_dp_rank=attn_dp_rank,
+                                )
+                                ctrl = io_struct.FlushCacheReqInput()
+                                sender.send(encode(gen))
+                                sender.send(encode(ctrl))
+                            local_aborts = (
+                                [io_struct.AbortReq(rid=f"abort-dp{attn_dp_rank}")]
+                                if is_shard_leader
+                                else None
+                            )
+                            r1 = receiver._recv_and_broadcast(local_aborts)
+
+                            # Round 2: Only DP shard 0 pulls a control req; other shards are empty.
+                            # Ensures non-zero-shard empty ranks still participate in global control bcast.
+                            if is_shard_leader and attn_dp_rank == 0:
+                                sender.send(encode(io_struct.PauseGenerationReqInput()))
+                            r2 = receiver._recv_and_broadcast(None)
+
+                            # Round 3: All shards empty.
+                            r3 = receiver._recv_and_broadcast(None)
+
+                            records[key] = {
+                                "r1_types": [type(x).__name__ for x in r1],
+                                "r1_rids": [getattr(x, "rid", None) for x in r1],
+                                "r1_input_text": r1[0].input_text,
+                                "r1_input_ids": list(r1[0].input_ids),
+                                "r1_seed": r1[0].filler_seed,
+                                "r2_types": [type(x).__name__ for x in r2],
+                                "r3_len": len(r3),
+                                "received_reqs": receiver.received.reqs,
+                                "received_tokens": receiver.received.tokens,
+                            }
+            Path(out_dir, f"rank_{rank}.json").write_text(
+                json.dumps(records), encoding="utf-8"
+            )
+        finally:
+            for ex in list(shm_tag_exchange._EXCHANGES.values()):
+                if ex is not None:
+                    ex.close()
+            shm_tag_exchange._EXCHANGES.clear()
+            if sender is not None:
+                sender.close(linger=0)
+            if recv_sock is not None:
+                recv_sock.close(linger=0)
+            if ctx is not None:
+                ctx.term()
+    finally:
+        dist.destroy_process_group()
 
 
 class TestRawRequestBroadcast(CustomTestCase):
@@ -193,25 +377,62 @@ class TestRawRequestBroadcast(CustomTestCase):
             recv_sock.close(linger=0)
             context.term()
 
-    def test_can_forward_raw_requests_default_on_and_respects_guards(self):
+    def test_can_forward_raw_requests_always_on_and_respects_guards(self):
         receiver = _make_receiver()
-        self.assertTrue(envs.SGLANG_SCHEDULER_FORWARD_RAW_REQUESTS.get())
+        self.assertFalse(hasattr(envs, "SGLANG_SCHEDULER_FORWARD_RAW_REQUESTS"))
 
-        with (
-            mock.patch.object(rr, "get_parallel", return_value=_make_parallel()),
-            envs.SGLANG_TEST_SCRIPTED_RUNTIME.override(False),
-        ):
-            self.assertTrue(receiver._can_forward_raw_requests())
-            with envs.SGLANG_SCHEDULER_FORWARD_RAW_REQUESTS.override(False):
-                self.assertFalse(receiver._can_forward_raw_requests())
-
-        # Unsupported topologies and receiver modes fall back cleanly.
+        # Supported non-DP and DP-attention topologies are enabled unconditionally.
         for parallel_kwargs in (
-            {"tp_size": 1},
-            {"pp_size": 2},
-            {"attn_dp_enabled": True},
+            {"tp_size": 2, "attn_dp_enabled": False},
+            {
+                "tp_size": 4,
+                "attn_dp_enabled": True,
+                "attn_tp_size": 2,
+                "attn_cp_size": 1,
+            },
+            {
+                "tp_size": 4,
+                "attn_dp_enabled": True,
+                "attn_tp_size": 1,
+                "attn_cp_size": 2,
+            },
+            {
+                "tp_size": 4,
+                "attn_dp_enabled": True,
+                "attn_tp_size": 2,
+                "attn_cp_size": 2,
+            },
         ):
             with (
+                self.subTest(supported=parallel_kwargs),
+                mock.patch.object(
+                    rr, "get_parallel", return_value=_make_parallel(**parallel_kwargs)
+                ),
+                envs.SGLANG_TEST_SCRIPTED_RUNTIME.override(False),
+            ):
+                self.assertTrue(receiver._can_forward_raw_requests())
+
+        # Unsupported topologies (no intra-shard broadcast or PP > 1) fall back cleanly.
+        for parallel_kwargs in (
+            {"tp_size": 1, "attn_dp_enabled": False},
+            {"tp_size": 2, "pp_size": 2, "attn_dp_enabled": False},
+            {
+                "tp_size": 4,
+                "pp_size": 2,
+                "attn_dp_enabled": True,
+                "attn_tp_size": 2,
+                "attn_cp_size": 1,
+            },
+            # Pure DP attention (attn_tp=1, attn_cp=1) has no intra-shard broadcast.
+            {
+                "tp_size": 4,
+                "attn_dp_enabled": True,
+                "attn_tp_size": 1,
+                "attn_cp_size": 1,
+            },
+        ):
+            with (
+                self.subTest(unsupported=parallel_kwargs),
                 mock.patch.object(
                     rr, "get_parallel", return_value=_make_parallel(**parallel_kwargs)
                 ),
@@ -470,6 +691,73 @@ class TestRawRequestBroadcast(CustomTestCase):
             recv_sock.close(linger=0)
             context.term()
 
+    def test_dp_attention_raw_frame_path_skips_pickle_dumps_for_work_requests(self):
+        context = zmq.Context()
+        sender = context.socket(zmq.PAIR)
+        recv_sock = context.socket(zmq.PAIR)
+        try:
+            sender.bind("inproc://raw-dp-no-redump")
+            recv_sock.connect("inproc://raw-dp-no-redump")
+            for local_control in (False, True):
+                with self.subTest(local_control=local_control):
+                    req = _make_tokenized_req(
+                        f"dp-no-redump-{local_control}",
+                        [10, 20, 30],
+                        input_text=None,
+                        routed_dp_rank=0,
+                    )
+                    sender.send(pickle.dumps(req, protocol=pickle.HIGHEST_PROTOCOL))
+                    receiver = _make_receiver(recv_from_tokenizer=recv_sock)
+                    parallel = _make_parallel(
+                        tp_rank=0,
+                        tp_size=4,
+                        attn_dp_enabled=True,
+                        attn_tp_size=2,
+                        attn_cp_size=1,
+                        num_dp_ranks=2,
+                    )
+                    parallel.attn_tp_group = SimpleNamespace(
+                        rank=0, ranks=[0, 1], cpu_group=object()
+                    )
+                    parallel.attn_cp_group = SimpleNamespace(
+                        rank=0, ranks=[0], cpu_group=object()
+                    )
+                    with (
+                        mock.patch.object(io_struct, "_USE_PICKLE_IPC", True),
+                        mock.patch.object(rr, "get_parallel", return_value=parallel),
+                        mock.patch.object(
+                            rr,
+                            "is_control_broadcast_local",
+                            return_value=local_control,
+                        ),
+                        mock.patch.object(rr, "get_shm_exchange", return_value=None),
+                        mock.patch.object(
+                            rr.dist, "broadcast", side_effect=lambda *a, **kw: None
+                        ),
+                        mock.patch.object(
+                            rr,
+                            "get_disagg",
+                            return_value=SimpleNamespace(
+                                language_only=False, encoder_transfer_backend=""
+                            ),
+                        ),
+                        mock.patch.object(
+                            pickle,
+                            "dumps",
+                            side_effect=AssertionError(
+                                "unexpected pickle.dumps on DP-attention shard leader"
+                            ),
+                        ),
+                    ):
+                        out = receiver._recv_and_broadcast(None)
+                    self.assertEqual(len(out), 1)
+                    self.assertEqual(out[0].rid, f"dp-no-redump-{local_control}")
+                    self.assertEqual(out[0].input_ids, array("q", [10, 20, 30]))
+        finally:
+            sender.close(linger=0)
+            recv_sock.close(linger=0)
+            context.term()
+
     def test_filler_seeds_vary_with_salt(self):
         r1 = _make_tokenized_req("r1", [1])
         r2 = _make_tokenized_req("r1", [1])
@@ -544,14 +832,114 @@ class TestRawRequestBroadcast(CustomTestCase):
                 _broadcast_via_exchange(payload_obj, exchange=_Ex(), tp_group=tp0),
                 payload_obj,
             )
-        with mock.patch(
-            "torch.distributed.broadcast",
-            side_effect=lambda tensor, src, group: tensor.copy_(ex_sent[0]),
+        with (
+            mock.patch.object(
+                rr.dist,
+                "broadcast",
+                side_effect=lambda tensor, src, group: tensor.copy_(ex_sent[0]),
+            ),
         ):
             self.assertEqual(
                 _broadcast_via_exchange(None, exchange=_Ex(), tp_group=tp1),
                 payload_obj,
             )
+
+    def test_dp_attention_raw_frame_broadcast_topologies_gloo(self):
+        """Real 4-rank Gloo end-to-end verification across DP-attention topologies:
+        - (dp=2, cp=1, tp=2): intra-shard attn-TP raw broadcast
+        - (dp=2, cp=2, tp=1): intra-shard attn-CP raw broadcast
+        - (dp=1, cp=2, tp=2): two-hop attn-CP -> attn-TP raw broadcast
+        and with ShmTagExchange enabled."""
+        configs = [
+            (2, 1, 2, False),
+            (2, 1, 2, True),
+            (2, 2, 1, False),
+            (1, 2, 2, False),
+        ]
+        for attn_dp_size, attn_cp_size, attn_tp_size, use_shm in configs:
+            world_size = attn_dp_size * attn_cp_size * attn_tp_size
+            shard_size = attn_cp_size * attn_tp_size
+            with (
+                self.subTest(
+                    dp=attn_dp_size,
+                    cp=attn_cp_size,
+                    tp=attn_tp_size,
+                    shm=use_shm,
+                ),
+                TemporaryDirectory() as tmpdir,
+            ):
+                init_file = str(Path(tmpdir) / "gloo-init")
+                fork_ranks(
+                    _dp_attn_gloo_worker,
+                    args=(
+                        world_size,
+                        attn_dp_size,
+                        attn_cp_size,
+                        attn_tp_size,
+                        use_shm,
+                        init_file,
+                        tmpdir,
+                    ),
+                    nprocs=world_size,
+                )
+                per_rank = [
+                    json.loads(
+                        Path(tmpdir, f"rank_{r}.json").read_text(encoding="utf-8")
+                    )
+                    for r in range(world_size)
+                ]
+                for use_pickle in (False, True):
+                    for local_control in (False, True):
+                        key = f"pickle={use_pickle}_local={local_control}"
+                        shard_seeds = []
+                        for d in range(attn_dp_size):
+                            shard_ranks = range(d * shard_size, (d + 1) * shard_size)
+                            leader_rec = per_rank[d * shard_size][key]
+                            shard_seeds.append(leader_rec["r1_seed"])
+                            for idx, r in enumerate(shard_ranks):
+                                rec = per_rank[r][key]
+                                # Order: [work_req, local_abort, control_req]
+                                self.assertEqual(
+                                    rec["r1_types"],
+                                    [
+                                        "TokenizedGenerateReqInput",
+                                        "AbortReq",
+                                        "FlushCacheReqInput",
+                                    ],
+                                )
+                                self.assertEqual(
+                                    rec["r1_rids"],
+                                    [f"gen-dp{d}", f"abort-dp{d}", None],
+                                )
+                                self.assertIsNone(rec["r1_input_text"])
+                                self.assertEqual(rec["r1_input_ids"], [d + 1, d + 10])
+                                self.assertEqual(rec["r1_seed"], leader_rec["r1_seed"])
+                                self.assertGreaterEqual(rec["r1_seed"], 0)
+                                self.assertLess(rec["r1_seed"], 1 << 63)
+
+                                # Round 2: PauseGenerationReqInput sent only to DP shard 0.
+                                if local_control:
+                                    expected_r2 = (
+                                        ["PauseGenerationReqInput"] if d == 0 else []
+                                    )
+                                else:
+                                    expected_r2 = ["PauseGenerationReqInput"]
+                                self.assertEqual(rec["r2_types"], expected_r2)
+
+                                # Round 3: Empty poll across all shards.
+                                self.assertEqual(rec["r3_len"], 0)
+
+                                # Only shard leaders count received generation requests.
+                                if idx == 0:
+                                    self.assertEqual(rec["received_reqs"], 1)
+                                    self.assertEqual(rec["received_tokens"], 2)
+                                else:
+                                    self.assertEqual(rec["received_reqs"], 0)
+                                    self.assertEqual(rec["received_tokens"], 0)
+
+                        # Independent DP shards draw independent salts -> distinct seeds.
+                        if attn_dp_size > 1:
+                            self.assertEqual(len(set(shard_seeds)), attn_dp_size)
 
 
 if __name__ == "__main__":

@@ -782,9 +782,6 @@ class Envs:
     # in seconds. Set if you observe high memory accumulation over a long serving period.
     SGLANG_EMPTY_CACHE_INTERVAL = EnvFloat(-1)
     SGLANG_SCHEDULER_MAX_RECV_PER_POLL = EnvInt(-1)
-    # Forward raw ZMQ request frames across TP ranks before decoding, avoiding
-    # redundant deserialization and re-serialization on the source rank.
-    SGLANG_SCHEDULER_FORWARD_RAW_REQUESTS = EnvBool(True)
     SGLANG_SCHEDULER_SKIP_ALL_GATHER = EnvBool(False)
     SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION = EnvBool(False)
     SGLANG_REQ_WAITING_TIMEOUT = EnvFloat(-1)  # in seconds

@@ -181,19 +181,20 @@ class SchedulerRequestReceiver:
         return self._apply_mm_receiver(recv_reqs)
 
     def _can_forward_raw_requests(self) -> bool:
-        """All ranks in tp_group decide identically whether raw ZMQ frames can
-        be forwarded directly before decoding."""
+        """All ranks decide identically whether raw ZMQ frames can be broadcast
+        directly before decoding."""
         parallel = get_parallel()
-        return (
-            envs.SGLANG_SCHEDULER_FORWARD_RAW_REQUESTS.get()
-            and parallel.tp_size > 1
-            and parallel.pp_size == 1
-            and not parallel.attn_dp_enabled
-            and not self.rust_server_mode
-            and self.input_blocker is None
-            and self.scripted_scheduler_hook is None
-            and not envs.SGLANG_TEST_SCRIPTED_RUNTIME.get()
-        )
+        if (
+            parallel.pp_size != 1
+            or self.rust_server_mode
+            or self.input_blocker is not None
+            or self.scripted_scheduler_hook is not None
+            or envs.SGLANG_TEST_SCRIPTED_RUNTIME.get()
+        ):
+            return False
+        if parallel.attn_dp_enabled:
+            return parallel.attn_tp_size > 1 or parallel.attn_cp_size > 1
+        return parallel.tp_size > 1
 
     def _pull_raw_frames(self) -> List[zmq.Frame]:
         frames: List[zmq.Frame] = []
@@ -206,62 +207,129 @@ class SchedulerRequestReceiver:
                 break
         return frames
 
+    def _pull_and_pack_raw_frames(
+        self, local_reqs: Optional[List[AbortReq]]
+    ) -> tuple[int, int, Optional[torch.Tensor]]:
+        """Pull raw ZMQ frames on a broadcast leader and pack them with any
+        local aborts into one contiguous uint8 CPU tensor."""
+        frames: List[Any] = self._pull_raw_frames()
+        num_pulled = len(frames)
+        if local_reqs:
+            encode = _raw_frame_encoder()
+            frames.extend(encode(req) for req in local_reqs)
+        count = len(frames)
+        if count == 0:
+            return 0, 0, None
+        salt = secrets.token_bytes(_RAW_FRAME_SALT_BYTES)
+        payload = _pack_raw_frames(frames, salt)
+        # Release libzmq message buffers before the blocking collective.
+        del frames
+        return count, num_pulled, payload
+
     def _recv_and_broadcast_raw_frames(
         self, local_reqs: Optional[List[AbortReq]]
     ) -> List:
-        """Pull raw ZMQ frames on the TP leader, broadcast the packed byte buffer
-        across TP ranks, then decode in parallel on every rank."""
-        tp_group = get_parallel().tp_group
-        src = tp_group.ranks[0]
-        is_source = tp_group.rank == src
-        num_pulled = 0
-        payload: Optional[torch.Tensor] = None
+        """Pull raw ZMQ frames on each broadcast leader, broadcast the packed
+        byte buffer across peer ranks, then decode in parallel on every rank."""
+        parallel = get_parallel()
+        if parallel.attn_dp_enabled:
+            return self._recv_and_broadcast_raw_frames_dp_attn(parallel, local_reqs)
 
-        if is_source:
-            frames: List[Any] = self._pull_raw_frames()
-            num_pulled = len(frames)
-            if local_reqs:
-                encode = _raw_frame_encoder()
-                frames.extend(encode(req) for req in local_reqs)
-            count = len(frames)
-            if count > 0:
-                salt = secrets.token_bytes(_RAW_FRAME_SALT_BYTES)
-                payload = _pack_raw_frames(frames, salt)
-                # Release libzmq message buffers before the blocking collective.
-                del frames
-                size = payload.numel()
-            else:
-                size = 0
-        else:
-            count = 0
-            size = 0
-
-        exchange = get_shm_exchange(
-            group=tp_group.cpu_group,
-            kind="recv",
+        tp_group = parallel.tp_group
+        is_source = tp_group.rank == tp_group.ranks[0]
+        count, num_pulled, payload = (
+            self._pull_and_pack_raw_frames(local_reqs) if is_source else (0, 0, None)
+        )
+        count, num_pulled, payload = _broadcast_raw_buffer(
+            tp_group,
+            is_source=is_source,
+            count=count,
+            num_pulled=num_pulled,
+            payload=payload,
+            shm_kind="recv",
             multihost=envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST.get(),
         )
-        if exchange is not None:
-            count, size = exchange.allgather([count, size])[0]
-        else:
-            header = torch.tensor([count, size], dtype=torch.int64)
-            dist.broadcast(header, src=src, group=tp_group.cpu_group)
-            count, size = header.tolist()
-
         if count == 0:
             return []
 
-        if not is_source:
-            payload = torch.empty(size, dtype=torch.uint8)
-        dist.broadcast(payload, src=src, group=tp_group.cpu_group)
-
         salt, recv_reqs = _decode_raw_frames(payload, count)
+        pulled_reqs = recv_reqs[:num_pulled]
         if is_source and num_pulled > 0:
-            self._count_received(recv_reqs[:num_pulled])
-        _assign_filler_seeds_from_salt(recv_reqs, salt)
+            self._count_received(pulled_reqs)
+        _assign_filler_seeds_from_salt(pulled_reqs, salt)
         if self.mm_receiver is None:
-            _drop_tokenized_input_text(recv_reqs)
+            _drop_tokenized_input_text(pulled_reqs)
         return recv_reqs
+
+    def _recv_and_broadcast_raw_frames_dp_attn(
+        self, parallel, local_reqs: Optional[List[AbortReq]]
+    ) -> List:
+        """Broadcast raw ZMQ frames within each DP shard (attn-CP then attn-TP),
+        decode in parallel, then fan out global control requests if needed."""
+        is_shard_leader = parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
+        count, num_pulled, payload = (
+            self._pull_and_pack_raw_frames(local_reqs)
+            if is_shard_leader
+            else (0, 0, None)
+        )
+
+        # Match attn_cp_tp_broadcast_pyobj's two-hop order without decoding or
+        # re-serializing between the CP and TP hops.
+        if parallel.attn_cp_size > 1 and parallel.attn_tp_rank == 0:
+            cp_group = parallel.attn_cp_group
+            count, num_pulled, payload = _broadcast_raw_buffer(
+                cp_group,
+                is_source=cp_group.rank == cp_group.ranks[0],
+                count=count,
+                num_pulled=num_pulled,
+                payload=payload,
+                shm_kind="rcp",
+                multihost=False,
+            )
+        if parallel.attn_tp_size > 1:
+            attn_tp_group = parallel.attn_tp_group
+            count, num_pulled, payload = _broadcast_raw_buffer(
+                attn_tp_group,
+                is_source=attn_tp_group.rank == attn_tp_group.ranks[0],
+                count=count,
+                num_pulled=num_pulled,
+                payload=payload,
+                shm_kind="rtp",
+                multihost=False,
+            )
+
+        if count > 0:
+            salt, decoded_reqs = _decode_raw_frames(payload, count)
+            pulled_reqs = decoded_reqs[:num_pulled]
+            local_decoded = decoded_reqs[num_pulled:]
+            if is_shard_leader and num_pulled > 0:
+                self._count_received(pulled_reqs)
+            _assign_filler_seeds_from_salt(pulled_reqs, salt)
+            if self.mm_receiver is None:
+                _drop_tokenized_input_text(pulled_reqs)
+            work_reqs, shard_control_reqs = self._split_work_and_control_reqs(
+                pulled_reqs
+            )
+            if local_decoded:
+                work_reqs.extend(local_decoded)
+        else:
+            work_reqs = []
+            shard_control_reqs = []
+
+        if is_control_broadcast_local():
+            return work_reqs + shard_control_reqs
+
+        if parallel.tp_size != 1:
+            tp_group = parallel.tp_group
+            control_reqs = broadcast_pyobj(
+                shard_control_reqs if tp_group.rank == tp_group.ranks[0] else None,
+                tp_group.rank,
+                tp_group.cpu_group,
+                src=tp_group.ranks[0],
+            )
+        else:
+            control_reqs = shard_control_reqs
+        return work_reqs + control_reqs
 
     def _pull_raw_reqs(self) -> Optional[List]:
         if get_parallel().pp_rank == 0:
@@ -528,6 +596,42 @@ def _broadcast_via_exchange(
     return pickle.loads(memoryview(data.numpy()))
 
 
+def _broadcast_raw_buffer(
+    group,
+    *,
+    is_source: bool,
+    count: int,
+    num_pulled: int,
+    payload: Optional[torch.Tensor],
+    shm_kind: str,
+    multihost: bool,
+) -> tuple[int, int, Optional[torch.Tensor]]:
+    """Broadcast a packed ``(count, num_pulled, uint8 payload)`` buffer from
+    ``group.ranks[0]`` to every rank in ``group``."""
+    src = group.ranks[0]
+    size = payload.numel() if (is_source and payload is not None) else 0
+
+    exchange = get_shm_exchange(
+        group=group.cpu_group,
+        kind=shm_kind,
+        multihost=multihost,
+    )
+    if exchange is not None:
+        count, num_pulled, size = exchange.allgather([count, num_pulled, size])[0]
+    else:
+        header = torch.tensor([count, num_pulled, size], dtype=torch.int64)
+        dist.broadcast(header, src=src, group=group.cpu_group)
+        count, num_pulled, size = header.tolist()
+
+    if count == 0:
+        return 0, 0, None
+
+    if not is_source:
+        payload = torch.empty(size, dtype=torch.uint8)
+    dist.broadcast(payload, src=src, group=group.cpu_group)
+    return count, num_pulled, payload
+
+
 def _raw_frame_encoder() -> Callable[[Any], bytes]:
     if io_struct._USE_PICKLE_IPC:
         return lambda obj: pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
@@ -540,9 +644,7 @@ def _pack_raw_frames(
     """Pack a per-poll CSPRNG salt, uint64 frame lengths, and raw frame bytes
     into one contiguous uint8 CPU tensor."""
     if len(salt) != _RAW_FRAME_SALT_BYTES:
-        raise ValueError(
-            f"Expected {_RAW_FRAME_SALT_BYTES}-byte salt, got {len(salt)}"
-        )
+        raise ValueError(f"Expected {_RAW_FRAME_SALT_BYTES}-byte salt, got {len(salt)}")
     buffers = [
         frame.buffer if isinstance(frame, zmq.Frame) else frame for frame in frames
     ]
