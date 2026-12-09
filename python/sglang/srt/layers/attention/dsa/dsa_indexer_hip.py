@@ -92,11 +92,8 @@ def store_fp4_index_k(
 
 
 def dcp_paged_logits_grid(dcp_size: int, rows: int) -> dict[str, int]:
-    """AITER grid knobs for the DCP decode / verify paged logits on gfx950: four times
-    the resident workgroups on half the chunk. On MI350X at DCP8, ~15k local keys a
-    row: 72 rows 23.3 -> 14.0 us, 96 rows 29.5 -> 18.3 us. A key's score never spans
-    chunks, so every row's logits are the same bits. Larger batches keep the
-    defaults."""
+    """chunk_k / waves_per_eu of the DCP decode / verify paged logits on gfx950, {} for
+    AITER's defaults; a key's score never spans chunks, so the logits keep their bits."""
     if dcp_size > 1 and 0 < rows <= 128:
         return {"chunk_k": 128, "waves_per_eu": 8}
     return {}
