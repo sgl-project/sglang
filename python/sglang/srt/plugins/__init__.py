@@ -11,7 +11,6 @@ Plugins are discovered automatically when installed via pip.
 """
 
 import logging
-from collections import defaultdict
 from collections.abc import Callable
 from importlib.metadata import entry_points
 from typing import Any
@@ -170,18 +169,11 @@ def load_plugins():
     # Apply all registered hooks (idempotent — already-patched targets are skipped).
     HookRegistry.apply_hooks()
 
-    failed = HookRegistry.failed_targets()
-    unapplied = defaultdict(list)
-    for target, hooks in HookRegistry._hooks.items():
-        start = HookRegistry._applied_count.get(target, 0)
-        for index, (_, _, source) in enumerate(hooks[start:], start):
-            required = (target, index) in HookRegistry._required
-            if required or source and source.plugin_name in required_plugins:
-                unapplied[target].append(source.plugin_name if source else "unknown")
-
-    if unapplied:
+    unapplied_items = sorted(HookRegistry.unapplied_hooks(required_plugins).items())
+    if unapplied_items:
+        failed = HookRegistry.failed_targets()
         errors = []
-        for target, plugin_names in sorted(unapplied.items()):
+        for target, plugin_names in unapplied_items:
             e = RuntimeError(f"{', '.join(dict.fromkeys(plugin_names))} -> {target}")
             e.__cause__ = failed.get(target)
             errors.append(e)

@@ -482,9 +482,11 @@ class TestDiffusionPlugins(unittest.TestCase):
     def test_diffusion_registry_rebinds_all_registry_state(self):
         # State added to SRT's HookRegistry must be rebound here too, or diffusion
         # hooks and hook status leak into SRT's applied_targets()/failed_targets().
+        own_state = vars(plugins.HookRegistry)
         for name, value in vars(SrtHookRegistry).items():
             if isinstance(value, (dict, set, list)):
-                self.assertIsNot(getattr(plugins.HookRegistry, name), value, name)
+                self.assertIn(name, own_state)
+                self.assertIsNot(own_state[name], value, name)
 
     def test_excludes_every_unselected_platform_distribution(self):
         entries = [

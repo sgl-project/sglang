@@ -28,7 +28,7 @@ import pkgutil
 import sys
 import types
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from enum import Enum
 from typing import ClassVar, NamedTuple
 
@@ -94,6 +94,22 @@ class HookRegistry:
         return dict(cls._failed_targets)
 
     @classmethod
+    def unapplied_hooks(
+        cls, required_plugins: Collection[str] = ()
+    ) -> dict[str, list[str]]:
+        """Return ``{target: [plugin_names]}`` for unapplied required or listed-plugin hooks."""
+        unapplied: dict[str, list[str]] = defaultdict(list)
+        for target, hooks in cls._hooks.items():
+            start = cls._applied_count.get(target, 0)
+            for index, (_, _, source) in enumerate(hooks[start:], start):
+                required = (target, index) in cls._required
+                if required or (source and source.plugin_name in required_plugins):
+                    unapplied[target].append(
+                        source.plugin_name if source else "unknown"
+                    )
+        return dict(unapplied)
+
+    @classmethod
     def register(
         cls,
         target: str,
@@ -119,8 +135,10 @@ class HookRegistry:
             hook_type: Type of hook (default: AFTER).
             source: Optional source info. If None, auto-read from context var
                 set by ``load_plugins()``.
-            required: Optional required tag. If true, `load_plugins()` raises an exception
-                when the hook is not loaded; otherwise, a failure is only logged.
+            required: If True, ``load_plugins()`` raises when this hook is not
+                applied even if its plugin is not in ``SGLANG_REQUIRED_PLUGINS``.
+                When False, a failure is only logged unless the plugin is listed
+                in ``SGLANG_REQUIRED_PLUGINS``.
 
         Raises:
             TypeError: If a class is passed with a hook_type other than REPLACE.
@@ -446,6 +464,9 @@ def plugin_hook(
                       type=HookType.REPLACE)
         class MyScheduler(Scheduler):
             ...
+
+    Pass ``required=True`` to make ``load_plugins()`` abort startup if this
+    hook is not applied, even when its plugin is not in ``SGLANG_REQUIRED_PLUGINS``.
 
     The decorated function/class is returned unchanged so it can still be
     used directly if needed.
