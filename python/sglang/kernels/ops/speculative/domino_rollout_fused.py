@@ -14,8 +14,8 @@ import triton.language as tl
 MAX_ROWS = 16
 # The GEMM tiles are 64 wide.
 MIN_WIDTH = 64
-# A program holds the whole [MAX_ROWS, width] residual; at 1024 it no longer fits shared memory.
-MAX_WIDTH = 512
+# A program holds the whole [MAX_ROWS, width] residual: at 512 it overflows gfx942's 64 KB LDS.
+MAX_WIDTH = 256
 _K_TILE = 64
 
 

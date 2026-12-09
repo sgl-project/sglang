@@ -648,7 +648,7 @@ request.
 
 `SGLANG_DOMINO_FUSED_ROLLOUT=1` runs the rollout's dense steps in fewer, fused
 kernel launches. It applies to draft batches of at most 8 requests and a
-corrector `d_model` that is a power of two from 64 to 512; other shapes keep the
+corrector `d_model` that is a power of two from 64 to 256; other shapes keep the
 default path. It is off by default because the fused steps sum in a different
 order, so the draft's proposals are not bit-identical to the default path. The
 target still verifies every token.
