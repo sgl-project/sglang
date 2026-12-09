@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.utils.device import async_d2h
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase
@@ -237,10 +238,12 @@ def test_request_answered_by_prefill_writes_no_metadata_row(capacity, customized
     assert scheduler.disagg_metadata_buffers.get_customized_info(0) is None
 
 
-def test_send_without_aux_still_carries_the_requests_mamba_slot():
+@pytest.mark.parametrize("host_indices", [False, True])
+def test_send_without_aux_still_carries_the_requests_mamba_slot(host_indices):
     """A PP stage before the last sends the last chunk when its forward ends and
     leaves the aux to the last stage; its own state still rides that send, read
-    from the slot the request's row names."""
+    from the slot the request's row names. A sender that takes host indices gets
+    the slot as an async host copy, behind the send's indices event."""
     scheduler = _send_scheduler(4096)
     scheduler.disagg_prefill_bootstrap_queue.kv_manager.kv_args = SimpleNamespace(
         state_types=[StateType.MAMBA], state_sub_pools=[None]
@@ -253,14 +256,28 @@ def test_send_without_aux_still_carries_the_requests_mamba_slot():
     scheduler.req_to_token_pool.req_index_to_mamba_index_mapping = torch.tensor([9, 5])
     req = _send_req("early", None, bootstrap_host="10.0.0.1")
     req.kv = ReqKvInfo(req_pool_idx=1, kv_allocated_len=1)
+    if host_indices:
+        scheduler.device_module = Mock()
+        req.disagg_kv_sender.supports_host_tensor_indices = True
+        req.disagg_kv_sender.kv_mgr = SimpleNamespace(
+            kv_shard_size=1, enable_all_cp_ranks_for_transfer=False
+        )
 
-    with patch.object(scheduler.disagg_metadata_buffers, "set_buf") as set_buf:
+    with (
+        patch.object(scheduler.disagg_metadata_buffers, "set_buf") as set_buf,
+        patch("sglang.srt.disaggregation.prefill.async_d2h", wraps=async_d2h) as d2h,
+    ):
         scheduler._send_kv(req, 1, first_output_id=None, send_aux=False)
 
     set_buf.assert_not_called()
     (_, state_indices), kwargs = req.disagg_kv_sender.send.call_args
     assert kwargs["send_aux"] is False
     assert [[int(slot) for slot in entry] for entry in state_indices] == [[5]]
+    # The slot, then the KV page: neither is read on the scheduler thread.
+    assert [int(call.args[0]) for call in d2h.call_args_list] == (
+        [5, 1] if host_indices else []
+    )
+    assert ("indices_event" in kwargs) is host_indices
 
 
 class TestPrefillCompleteResult(CustomTestCase):
