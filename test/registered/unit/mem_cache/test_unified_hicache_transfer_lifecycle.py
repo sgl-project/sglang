@@ -40,7 +40,6 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
-from sglang.srt.mem_cache.hybrid_cache import hybrid_cache_controller
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
@@ -976,7 +975,7 @@ class TestSharedHostReclaim(_UnifiedHiCacheCase):
             filler += 100
         return domain
 
-    def _reclaim(self, requests, *, cuda: bool):
+    def _reclaim(self, requests):
         evict_host = self.cache.evict_host
         calls = []
 
@@ -985,10 +984,7 @@ class TestSharedHostReclaim(_UnifiedHiCacheCase):
             calls.append((component == FULL, num_tokens, freed))
             return freed
 
-        with (
-            mock.patch.object(self.cache, "evict_host", side_effect=recorded),
-            mock.patch.object(hybrid_cache_controller, "_is_cuda", cuda),
-        ):
+        with mock.patch.object(self.cache, "evict_host", side_effect=recorded):
             allocated = self.controller._alloc_shared_host_requests_with_reclaim(
                 requests
             )
@@ -998,7 +994,7 @@ class TestSharedHostReclaim(_UnifiedHiCacheCase):
     def test_full_leaf_eviction_that_frees_the_window_stops_reclaim(self):
         self._fill_host(free_bytes=512)
         allocated, calls = self._reclaim(
-            [(PoolName.KV, 4 * PAGE), (self.window_pool, 2 * PAGE)], cuda=True
+            [(PoolName.KV, 4 * PAGE), (self.window_pool, 2 * PAGE)]
         )
         self.assertIsNotNone(allocated)
         self.assertEqual([(full, n) for full, n, _ in calls], [(True, 2 * PAGE)])
@@ -1008,7 +1004,7 @@ class TestSharedHostReclaim(_UnifiedHiCacheCase):
         window = self.controller.mem_pool_host.entry_map[self.window_pool]
         with mock.patch.object(window, "host_evict_fn", return_value=0) as locked:
             allocated, calls = self._reclaim(
-                [(PoolName.KV, PAGE), (self.window_pool, 8 * PAGE)], cuda=True
+                [(PoolName.KV, PAGE), (self.window_pool, 8 * PAGE)]
             )
         self.assertIsNotNone(allocated)
         locked.assert_called()
@@ -1016,26 +1012,14 @@ class TestSharedHostReclaim(_UnifiedHiCacheCase):
         self.assertTrue(all(full and freed > 0 for full, _, freed in calls))
 
     def test_request_larger_than_the_pool_ends_without_allocating(self):
-        for cuda in (True, False):
-            with self.subTest(cuda=cuda):
-                domain = self._fill_host(free_bytes=512)
-                page_num = domain.sides[next(iter(domain.sides))].page_num
-                allocated, calls = self._reclaim(
-                    [(PoolName.KV, page_num * PAGE), (self.window_pool, PAGE)],
-                    cuda=cuda,
-                )
-                self.assertIsNone(allocated)
-                self.assertTrue(any(freed > 0 for _, _, freed in calls))
-                self.assertEqual(calls[-1][2], 0)
-                self.doCleanups()
-
-    def test_without_cuda_the_window_pool_reclaims_first(self):
-        self._fill_host(free_bytes=512)
+        domain = self._fill_host(free_bytes=512)
+        page_num = domain.sides[next(iter(domain.sides))].page_num
         allocated, calls = self._reclaim(
-            [(PoolName.KV, 4 * PAGE), (self.window_pool, 2 * PAGE)], cuda=False
+            [(PoolName.KV, page_num * PAGE), (self.window_pool, PAGE)]
         )
-        self.assertIsNotNone(allocated)
-        self.assertFalse(calls[0][0])
+        self.assertIsNone(allocated)
+        self.assertTrue(any(freed > 0 for _, _, freed in calls))
+        self.assertEqual(calls[-1][2], 0)
 
 
 FULL_TOKEN_BYTES = 8
@@ -1116,8 +1100,7 @@ class TestSharedHostReclaimShares(unittest.TestCase):
         controller.mem_pool_host = SimpleNamespace(
             entry_map={entry.name: entry for entry in entries}, entries=entries
         )
-        with mock.patch.object(hybrid_cache_controller, "_is_cuda", True):
-            allocated = controller._alloc_shared_host_requests_with_reclaim(requests)
+        allocated = controller._alloc_shared_host_requests_with_reclaim(requests)
         return allocated, tree.calls
 
     def test_each_pool_frees_its_own_share(self):

@@ -64,10 +64,9 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 
 from sglang.srt.mem_cache.utils import get_storage_hash_str
-from sglang.srt.utils import broadcast_pyobj, is_cuda
+from sglang.srt.utils import broadcast_pyobj
 
 logger = logging.getLogger(__name__)
-_is_cuda = is_cuda()
 
 # Pool boundaries are nonnegative; an omitted rank must dominate MIN so
 # a peer cannot establish presence of that rank's storage shard.
@@ -845,16 +844,15 @@ class HybridCacheController(BaseHiCacheController):
             and entry.host_pool.shared_allocation_domain is domain
         )
 
-        if _is_cuda:
-            allocated = self._reclaim_each_pool_for_itself(
-                entries=entries,
-                requests=requests,
-                domain=domain,
-                domain_requests=domain_requests,
-                requested_bytes=requested_bytes,
-            )
-            if allocated is not None:
-                return allocated
+        allocated = self._reclaim_each_pool_for_itself(
+            entries=entries,
+            requests=requests,
+            domain=domain,
+            domain_requests=domain_requests,
+            requested_bytes=requested_bytes,
+        )
+        if allocated is not None:
+            return allocated
         # alloc_many compacts the shared layout before reporting failure. Reclaim
         # only the remaining byte or per-side logical-slot shortfall, retrying
         # after every successful eviction. The callbacks release only evictable
@@ -907,7 +905,8 @@ class HybridCacheController(BaseHiCacheController):
                     continue
                 pool = entry.host_pool
                 page_bytes = pool.page_size * pool.size_per_token
-                # Preserve each host pool's byte share despite their shared backing.
+                # Split the remaining gap by byte share; an earlier pool's
+                # eviction may already have freed this pool's bytes.
                 shortfall = max(page_bytes, requested_bytes - domain.free_bytes())
                 share = shortfall * need_size * pool.size_per_token // requested_bytes
                 pages = -(-max(share, page_bytes) // page_bytes)
