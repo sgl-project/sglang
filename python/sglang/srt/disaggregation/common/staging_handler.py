@@ -9,6 +9,8 @@ protocol code is at the bottom.
 from __future__ import annotations
 
 import dataclasses
+
+from sglang.srt.disaggregation.common import xfer2_trace as X2
 import logging
 import threading
 import time
@@ -217,6 +219,8 @@ class DecodeStagingHandler:
         )
 
         total_kv_heads = resolve_total_kv_heads(kv_manager.kv_args, decode_tp)
+        if X2.ON:
+            _x2_install_decode_wrappers()
         return cls(
             kv_manager=kv_manager,
             staging_allocator=staging_allocator,
@@ -233,6 +237,7 @@ class DecodeStagingHandler:
 
     def register_decode_req(self, room: int, decode_req: DecodeRequest) -> None:
         # Called once per room from move_preallocated, before send_metadata.
+        X2.mark(room, "d_reg")
         decode_req._staging_all_success = False
         decode_req._staging_success_ts = 0.0
         decode_req._staging_failed = False
@@ -462,6 +467,7 @@ class DecodeStagingHandler:
             del room_counts[chunk_idx]
 
         if submit_now:
+            _x2t = X2.now()
             self.submit_chunk_scatter(
                 room,
                 chunk_idx,
@@ -469,6 +475,7 @@ class DecodeStagingHandler:
                 num_pages,
                 room_token=room_token,
             )
+            X2.add("d.scatter_submit", X2.now() - _x2t)
         return True
 
     def submit_last_scatter_async(self, room: int) -> bool:
@@ -484,6 +491,7 @@ class DecodeStagingHandler:
                 room,
             )
             return False
+        X2.mark(room, "d_success")
         if not decode_req._staging_all_success:
             # Set the timestamp before the flag so the deadline check never
             # reads a zero ts.
@@ -527,6 +535,7 @@ class DecodeStagingHandler:
         incomplete = bool(chunk_events) or any(info[0] >= 0 for info in chunk_infos)
         if not incomplete:
             decode_req._staging_scatter_done = True
+            X2.mark(room, "d_scatter_done")
             return
         elapsed = time.monotonic() - decode_req._staging_success_ts
         if elapsed > self.completion_timeout:
@@ -575,6 +584,12 @@ class DecodeStagingHandler:
             scatter_stream.wait_event(decode_req._req_to_token_ready)
 
         staging_view = self.staging_allocator.buffer.buffer[staging_offset:]
+        if page_start < 0:
+            # XFER-1: the request's TP-down state chunk, not KV pages.
+            with device_stream_context(scatter_stream):
+                return self.kv_manager._xfer_scatter_state(
+                    staging_view, decode_req, self, self.num_writers_for(receiver)
+                )
 
         req_pool_idx = decode_req.req.kv.req_pool_idx
         # page_start is suffix-relative (pages after the decode-side cached
@@ -614,10 +629,14 @@ class DecodeStagingHandler:
         self, alloc_id: int, _decode_req: DecodeRequest
     ) -> None:
         """Free a staging allocation and broadcast watermark to all prefills."""
+        _x2t = X2.now()
         self.staging_allocator.free(alloc_id)
         post_wm = self.staging_allocator.get_watermark()
-        for receiver, session_id in list(self._wm_subscribers.values()):
+        subs = list(self._wm_subscribers.values())
+        for receiver, session_id in subs:
             self._send_watermark(receiver, session_id, post_wm)
+        X2.add("d.free_wm_send", X2.now() - _x2t)
+        X2.add("d.wm_msgs", 0.0, n=sum(len(r.bootstrap_infos) for r, _ in subs))
 
     @staticmethod
     def _send_watermark(receiver, session_id: str, watermark) -> None:
@@ -972,6 +991,12 @@ def handle_staging_req(
             bytes_per_head_per_token,
             num_kv_layers,
         )
+        # XFER-1: TP-down state chunk (SWA window + DFLASH ring) of a stated size.
+        # p1207 port: 1207 decodes STAGING_REQ into a typed StagingReq (no raw frames), which has no
+        # field for the XSTATE size, so this stays inert unless the wire message carries one.
+        _xstate_bytes = getattr(req, "xstate_bytes", None)
+        if _xstate_bytes:
+            required = int(_xstate_bytes)
         result = staging_allocator.assign(required)
         if result is None:
             logger.error(
@@ -1147,3 +1172,66 @@ def prefetch_staging_reqs(
                 prefetch_sockets[ep].send_multipart(legacy.encode(request))
             except Exception:
                 staging_requested.discard(stg_key)
+
+
+# ----------------------------------------------------------------------
+# XFER-2 tracing: wrap the decode-side poll and its gloo reductions.
+# ----------------------------------------------------------------------
+_X2_D_PAIRS = [
+    ("d.lag.reg->sreq1", "d_reg", "d_sreq1"),
+    ("d.lag.sreq1->chunk1", "d_sreq1", "d_chunk1"),
+    ("d.lag.chunk1->chunkN", "d_chunk1", "d_chunkN"),
+    ("d.lag.chunkN->success", "d_chunkN", "d_success"),
+    ("d.lag.status1->success", "d_status1", "d_success"),
+    ("d.lag.success->scatter_done", "d_success", "d_scatter_done"),
+    ("d.lag.scatter_done->commit", "d_scatter_done", "d_commit"),
+    ("d.lag.success->commit", "d_success", "d_commit"),
+    ("d.lag.reg->commit", "d_reg", "d_commit"),
+]
+_x2_installed = False
+
+
+def _x2_install_decode_wrappers():
+    global _x2_installed
+    if _x2_installed:
+        return
+    _x2_installed = True
+    from sglang.srt.disaggregation import decode as _dec
+    from sglang.srt.disaggregation import utils as _ut
+    from sglang.srt.disaggregation.base import KVPoll
+
+    orig_poll = _dec.poll_and_all_reduce_with_staging
+    orig_arp = _ut._all_reduce_polls
+    orig_flags = _dec.all_reduce_flags
+
+    def arp(*args, **kw):
+        t = X2.now()
+        r = orig_arp(*args, **kw)
+        X2.add("d.ar_polls", X2.now() - t, n=1)
+        X2.add("d.ar_polls_len", 0.0, n=len(r) if r else 0)
+        return r
+
+    def flags(*args, **kw):
+        t = X2.now()
+        r = orig_flags(*args, **kw)
+        X2.add("d.ar_flags", X2.now() - t)
+        return r
+
+    def poll(*args, **kw):
+        decode_reqs = args[0] if args else kw["decode_reqs"]
+        t = X2.now()
+        res = orig_poll(*args, **kw)
+        t1 = X2.now()
+        X2.add("d.poll", t1 - t)
+        X2.add("d.poll_q", 0.0, n=len(decode_reqs))
+        ok = int(KVPoll.Success)
+        for dr, p in zip(decode_reqs, res):
+            if p == ok:
+                room = dr.req.bootstrap_room
+                X2.mark(room, "d_commit", t1)
+                X2.finish(room, _X2_D_PAIRS)
+        return res
+
+    _ut._all_reduce_polls = arp
+    _dec.poll_and_all_reduce_with_staging = poll
+    _dec.all_reduce_flags = flags
