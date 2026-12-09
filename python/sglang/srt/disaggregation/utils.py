@@ -2220,13 +2220,32 @@ def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:
     }
 
 
-def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:
+def is_cake_kv_layout(layout: Optional[str]) -> bool:
+    return layout is not None and layout.partition(",")[0] == "v4_nvfp4"
+
+
+def get_pd_kv_layout(token_to_kv_pool, draft_token_to_kv_pool=None) -> Optional[str]:
     """The KV byte layout both PD roles must share, for pools that have more than one."""
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
-    if isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool):
-        return token_to_kv_pool.pd_kv_layout()
-    return None
+    if not isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool):
+        return None
+
+    layout = token_to_kv_pool.pd_kv_layout()
+    if not is_cake_kv_layout(layout):
+        return layout
+
+    # The scale footer offset depends on the physical page size, which is
+    # independent of the logical page size used to describe a KV transfer.
+    layout += f",swa_physical_page_size:{token_to_kv_pool.get_swa_key_page_size()}"
+    if draft_token_to_kv_pool is None:
+        return layout
+    if not isinstance(draft_token_to_kv_pool, DeepSeekV4TokenToKVPool):
+        raise TypeError("CAKE DSpark P/D requires a DeepSeek-V4 draft KV pool")
+    return (
+        f"{layout},draft_swa:{draft_token_to_kv_pool.get_swa_key_layout().value},"
+        f"draft_swa_physical_page_size:{draft_token_to_kv_pool.get_swa_key_page_size()}"
+    )
 
 
 def prepare_abort(req: Req, error_message: str, status_code=None):

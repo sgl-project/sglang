@@ -223,6 +223,45 @@ class CakeSparseMLASm120Attention:
         self._wrapper = SparseMLASm120Wrapper(
             device=device, d_v=head_dim_v, backend="cake", kv_cache_format="nvfp4"
         )
+        self._num_sms = (
+            torch.cuda.get_device_properties(device).multi_processor_count
+            if device.type == "cuda"
+            else 0
+        )
+
+    def _capture_scratch(
+        self,
+        q: torch.Tensor,
+        indices: torch.Tensor,
+        extra_indices: torch.Tensor | None,
+    ) -> dict[str, torch.Tensor]:
+        from flashinfer.mla import (
+            cake_sparse_mla_sm120_dsv4_nvfp4_plan_head_tiles,
+            cake_sparse_mla_sm120_dsv4_nvfp4_plan_splits,
+            cake_sparse_mla_sm120_dsv4_nvfp4_select_kernel,
+        )
+
+        num_tokens, num_heads, head_dim = q.shape
+        plan_args = {
+            "num_tokens": num_tokens,
+            "num_heads": num_heads,
+            "topk": indices.shape[-1],
+            "extra_topk": 0 if extra_indices is None else extra_indices.shape[-1],
+            "num_sms": self._num_sms,
+        }
+        # Allocate in the active graph's pool. The wrapper's eager arena can
+        # grow and replace pointers while an older graph still uses them.
+        scratch = {"out_lse": q.new_empty((num_tokens, num_heads), dtype=torch.float32)}
+        if cake_sparse_mla_sm120_dsv4_nvfp4_select_kernel(**plan_args) == "decode":
+            head_tiles = cake_sparse_mla_sm120_dsv4_nvfp4_plan_head_tiles(**plan_args)
+            num_splits, _ = cake_sparse_mla_sm120_dsv4_nvfp4_plan_splits(
+                **plan_args, head_tiles=head_tiles
+            )
+            if num_splits > 1:
+                split_shape = (num_tokens, num_heads, num_splits)
+                scratch["mid_out"] = q.new_empty((*split_shape, head_dim))
+                scratch["mid_lse"] = q.new_empty(split_shape, dtype=torch.float32)
+        return scratch
 
     def run(
         self,
@@ -242,6 +281,11 @@ class CakeSparseMLASm120Attention:
         q = q.contiguous()
         output = torch.empty_like(q)
         if q.shape[0] != 0:
+            scratch = (
+                self._capture_scratch(q, indices, extra_indices)
+                if q.is_cuda and torch.cuda.is_current_stream_capturing()
+                else {}
+            )
             self._wrapper.run(
                 q,
                 k_cache,
@@ -253,6 +297,7 @@ class CakeSparseMLASm120Attention:
                 extra_kv_cache=extra_k_cache,
                 extra_indices=extra_indices,
                 extra_topk_length=extra_topk_length,
+                **scratch,
             )
         return output
 

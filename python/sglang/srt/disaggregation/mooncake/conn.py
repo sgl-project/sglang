@@ -108,6 +108,7 @@ from sglang.srt.disaggregation.utils import (
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
+    is_cake_kv_layout,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
@@ -254,6 +255,9 @@ def _uses_flat_entry_layout(
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
+    cake_supported_versions = {
+        1: (mooncake_v1.CAKE_TRANSPORT_VER, mooncake_v1.CAKE_TRANSPORT_VER)
+    }
     wire_bodies = mooncake_v1.BODIES
 
     # Implements teardown() below, so runtime PD role switching is supported.
@@ -268,6 +272,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         server_args: ServerArgs,
         is_mla_backend: Optional[bool] = False,
     ):
+        if is_cake_kv_layout(args.kv_layout):
+            self.supported_versions = self.cake_supported_versions
         enable_custom_mem_pool, custom_mem_pool_type = (
             check_mooncake_custom_mem_pool_enabled()
         )
@@ -949,6 +955,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         previous registration's verdict still stands. Returns the rejection
         reason, if any.
         """
+        local_layout = self.kv_layout
+        peer_layout = decode_kv_args.cake_kv_layout
+        if (
+            is_cake_kv_layout(local_layout) or peer_layout is not None
+        ) and local_layout != peer_layout:
+            mismatch = (
+                f"CAKE NVFP4 KV layout mismatch: prefill={local_layout}, "
+                f"decode={peer_layout}. Both peers must use the same physical "
+                "SWA page sizes and target/draft KV layouts."
+            )
+            with self.session_lock:
+                self._unblacklist_session(mooncake_session_id)
+                self.state_strides_validated.discard(mooncake_session_id)
+                self.state_layout_rejections[mooncake_session_id] = mismatch
+                self.decode_kv_args_table[mooncake_session_id] = decode_kv_args
+                self._peers.pop(mooncake_session_id, None)
+            return mismatch
+
         kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
         fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
         mismatch = kv_layout_mismatch or state_mismatch
@@ -3875,9 +3899,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _on_register(self, decode_kv_args: KVArgsRegisterInfo) -> None:
         mooncake_session_id = decode_kv_args.mooncake_session_id
-        decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
-            decode_kv_args.dst_dcp_size,
-            decode_kv_args.dst_dcp_rank,
+        # CAKE requires the native paged layout on both sides, with no DCP
+        # relayout. Check the peer's page geometry before preparing its buffers.
+        decode_kv_args.requires_dcp_relayout = (
+            not is_cake_kv_layout(self.kv_layout)
+            and decode_kv_args.cake_kv_layout is None
+            and self.requires_dcp_relayout(
+                decode_kv_args.dst_dcp_size,
+                decode_kv_args.dst_dcp_rank,
+            )
         )
         if decode_kv_args.requires_dcp_relayout:
             num_entries = len(self.kv_args.kv_item_lens)
@@ -4230,6 +4260,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_draft_rows_dcp_collapsed=self.kv_args.draft_rows_dcp_collapsed,
             num_draft_entries=self.kv_args.num_draft_entries,
             dst_needs_full_draft_kv=self.decode_enable_radix_cache,
+            cake_kv_layout=(
+                self.kv_layout if is_cake_kv_layout(self.kv_layout) else None
+            ),
             staging_base_ptr=staging_base_ptr,
             staging_total_size=staging_total_size,
             staging=StagingRegisterInfo(
@@ -4245,7 +4278,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
-        body, blobs = mooncake_v1.encode_register(self._registration())
+        body, blobs = mooncake_v1.encode_register(
+            self._registration(), transport_ver=version.transport_ver
+        )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_transfer_frames(

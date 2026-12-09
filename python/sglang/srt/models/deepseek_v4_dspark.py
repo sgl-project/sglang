@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope, fused_rope_inplace
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.wo_a import MAX_M as _FUSED_WO_A_MAX_TOKENS
 from sglang.kernels.ops.attention.dsv4.wo_a import (
     can_use_fused_wo_a,
@@ -286,7 +287,14 @@ class DSparkAttention(MqaAttentionBase):
 
         q_padded: Optional[torch.Tensor] = None
         q_out: Optional[torch.Tensor] = None
-        if (
+        use_cake = pool.kv_layout is KVLayout.V4_NVFP4
+        sink_heads = self.n_local_heads if self._is_npu_arch22 else None
+        if use_cake:
+            sink_heads = self._kernel_num_heads(hidden_states.shape[0])
+            if sink_heads != self.n_local_heads:
+                q_padded = self._zero_padded_q(hidden_states, sink_heads, attn_backend)
+                q_out = q_padded[:, : self.n_local_heads, :]
+        elif (
             pool.uniform_fp8
             and not self.q_head_norm
             and self.n_local_heads in (8, 16, 32, 64, 128)
@@ -330,9 +338,9 @@ class DSparkAttention(MqaAttentionBase):
 
         if q_padded is not None:
             q = q_padded
-        attn_sink = self._local_attn_sink(
-            self.n_local_heads if self._is_npu_arch22 else None
-        )
+        attn_sink = self._local_attn_sink(sink_heads)
+        if use_cake and attn_sink.numel() < q.shape[1]:
+            attn_sink = F.pad(attn_sink, (0, q.shape[1] - attn_sink.numel()))
 
         o = attn_backend.forward(
             q=q,

@@ -1156,7 +1156,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 or get_exec().features.enable_encoder_swa_bounded_replay
             ):
                 raise ValueError(
-                    "CAKE NVFP4 requires paged KV without HiSparse or bounded SWA replay"
+                    "CAKE NVFP4 requires paged KV without HiSparse or encoder SWA bounded replay"
                 )
         logger.info(
             "Initialize DeepSeekV4TokenToKVPool with "

@@ -267,19 +267,77 @@ class TestDeepseekV41CakeArgs(CustomTestCase):
                     "--dsv4-attn-backend", "cake", device=device, capability=capability
                 )
 
-    def test_cake_requires_both_phase_graphs_disabled(self):
-        for prefill, decode in (("breakable", "disabled"), ("disabled", "full")):
-            with (
-                self.subTest(prefill=prefill, decode=decode),
-                self.assertRaisesRegex(
-                    ValueError,
-                    "requires --cuda-graph-backend-prefill disabled and "
-                    "--cuda-graph-backend-decode disabled",
-                ),
+    def test_cake_pd_supports_bounded_prefill_and_full_decode_graph(self):
+        flags = (
+            "--dsv4-attn-backend",
+            "cake",
+            "--disaggregation-transfer-backend",
+            "mooncake",
+        )
+        prefill = self._resolve(
+            *flags,
+            "--disaggregation-mode",
+            "prefill",
+            "--enable-decoder-swa-bounded-replay",
+        )
+        self.assertTrue(resolution_result(prefill, "enable_decoder_swa_bounded_replay"))
+
+        decode = self._resolve(*flags, "--disaggregation-mode", "decode", decode="full")
+        self.assertEqual(
+            resolution_result(decode, "cuda_graph_config").decode.backend, Backend.FULL
+        )
+
+    def test_cake_graph_is_full_only_on_pd_decode(self):
+        flags = ("--dsv4-attn-backend", "cake")
+        with self.assertRaisesRegex(
+            ValueError, "--cuda-graph-backend-prefill disabled"
+        ):
+            self._resolve(*flags, prefill="breakable")
+        with self.assertRaisesRegex(
+            ValueError, "full with --disaggregation-mode decode"
+        ):
+            self._resolve(*flags, decode="full")
+
+    def test_cake_pd_requires_mooncake(self):
+        with self.assertRaisesRegex(ValueError, "transfer backend other than Mooncake"):
+            self._resolve(
+                "--dsv4-attn-backend",
+                "cake",
+                "--disaggregation-mode",
+                "prefill",
+                "--disaggregation-transfer-backend",
+                "nixl",
+            )
+
+    def test_cake_pd_dspark_static_verify_with_full_decode_graph(self):
+        from sglang.srt.environ import envs
+
+        flags = (
+            "--dsv4-attn-backend",
+            "cake",
+            "--disaggregation-mode",
+            "decode",
+            "--disaggregation-transfer-backend",
+            "mooncake",
+            "--speculative-algorithm",
+            "DSPARK",
+        )
+        with envs.SGLANG_RAGGED_VERIFY_MODE.override("static"):
+            args = self._resolve(*flags, decode="full")
+            self.assertFalse(
+                resolution_result(args, "enable_decoder_swa_bounded_replay")
+            )
+            with self.assertRaisesRegex(
+                ValueError, "DSpark with decoder SWA bounded replay"
             ):
                 self._resolve(
-                    "--dsv4-attn-backend", "cake", prefill=prefill, decode=decode
+                    *flags, "--enable-decoder-swa-bounded-replay", decode="full"
                 )
+        with (
+            envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
+            self.assertRaisesRegex(ValueError, "DSpark PD requires static verify"),
+        ):
+            self._resolve(*flags, decode="full")
 
 
 class TestMuseSparkLaunchDefaults(CustomTestCase):

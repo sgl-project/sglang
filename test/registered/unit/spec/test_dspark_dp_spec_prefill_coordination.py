@@ -1,11 +1,13 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_v4_dspark import DSparkAttention
+from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
 )
@@ -35,6 +37,50 @@ class TestDSparkDPSpecPrefillCoordination(CustomTestCase):
         self.assertEqual(output.shape, hidden.shape)
         self.assertEqual(output.dtype, hidden.dtype)
         self.assertEqual(output.device, hidden.device)
+
+    def test_cake_draft_uses_the_same_head_width_for_query_and_sink(self):
+        attention = object.__new__(DSparkAttention)
+        torch.nn.Module.__init__(attention)
+        attention.n_local_heads = 8
+        attention.head_dim = 512
+        attention.rope_head_dim = 64
+        attention.attn_tp_size = 1
+        attention.attn_sink = torch.zeros(8)
+        attention.alt_streams = None
+        attention._is_npu_arch22 = False
+        attention.attn = object()
+        q = torch.zeros((1, 8, 512), dtype=torch.bfloat16)
+        kv = torch.zeros((1, 512), dtype=torch.bfloat16)
+        attention.kv_proj_only = Mock(return_value=kv)
+        attention._compute_q = Mock(return_value=q)
+        attention._store_block_kv = Mock()
+        pool = SimpleNamespace(kv_layout=KVLayout.V4_NVFP4)
+        # Stop at the adapter: this test checks its ABI without running CUDA
+        # attention or the output projection.
+        backend = SimpleNamespace(forward=Mock(side_effect=StopIteration))
+        with (
+            patch(
+                "sglang.srt.models.deepseek_v4_dspark._resolve_dspark_pool",
+                return_value=pool,
+            ),
+            patch(
+                "sglang.srt.model_executor.forward_context.get_attn_backend",
+                return_value=backend,
+            ),
+            get_context().override_server_args(dsv4_attn_backend="cake"),
+            self.assertRaises(StopIteration),
+        ):
+            attention.forward(
+                torch.tensor([0]),
+                torch.zeros((1, 5120), dtype=torch.bfloat16),
+                SimpleNamespace(forward_mode=ForwardMode.DECODE),
+            )
+
+        backend.forward.assert_called_once()
+        call = backend.forward.call_args.kwargs
+        self.assertIs(call["q"], q)
+        self.assertIs(call["attn_sink"], attention.attn_sink)
+        self.assertFalse(call["save_kv_cache"])
 
     def test_draft_counts_are_not_scaled_twice(self):
         for width in (6, 7):

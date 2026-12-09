@@ -371,10 +371,26 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
             )
         return
-    if cfg.dsv4_attn_backend == "cake":
+    use_cake = cfg.dsv4_attn_backend == "cake"
+    if use_cake:
+        cake_dspark_pd = (
+            cfg.disaggregation_mode in ("prefill", "decode")
+            and str(cfg.speculative_algorithm).upper() == "DSPARK"
+        )
         incompatible = (
-            ("P/D disaggregation", cfg.disaggregation_mode != "null"),
-            ("speculative decoding", cfg.speculative_algorithm is not None),
+            (
+                "P/D disaggregation with a transfer backend other than Mooncake",
+                cfg.disaggregation_mode != "null"
+                and cfg.disaggregation_transfer_backend != "mooncake",
+            ),
+            (
+                "speculative decoding other than DSpark in P/D",
+                cfg.speculative_algorithm is not None and not cake_dspark_pd,
+            ),
+            (
+                "DSpark with decoder SWA bounded replay",
+                cake_dspark_pd and cfg.enable_decoder_swa_bounded_replay is True,
+            ),
             ("HiCache", cfg.enable_hierarchical_cache),
             ("encoder SWA bounded replay", cfg.enable_encoder_swa_bounded_replay),
             (
@@ -387,13 +403,18 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 raise ValueError(
                     f"--dsv4-attn-backend cake does not support {name} yet."
                 )
-        if (
-            cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
-            or cfg.cuda_graph_config.decode.backend != Backend.DISABLED
-        ):
+        if cfg.cuda_graph_config.prefill.backend != Backend.DISABLED:
             raise ValueError(
                 "--dsv4-attn-backend cake requires --cuda-graph-backend-prefill "
-                "disabled and --cuda-graph-backend-decode disabled."
+                "disabled."
+            )
+        if cfg.cuda_graph_config.decode.backend != Backend.DISABLED and not (
+            cfg.disaggregation_mode == "decode"
+            and cfg.cuda_graph_config.decode.backend == Backend.FULL
+        ):
+            raise ValueError(
+                "--dsv4-attn-backend cake supports --cuda-graph-backend-decode "
+                "disabled, or full with --disaggregation-mode decode."
             )
     if (
         cfg.dsv4_attn_backend == "trtllm"
@@ -500,7 +521,6 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             )
 
     incompatible = (
-        ("CAKE NVFP4 paged KV", cfg.dsv4_attn_backend == "cake"),
         (
             "prefill CP with the prefill CUDA graph",
             (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
@@ -540,7 +560,9 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         return
 
     enabled = (
-        (get_platform().is_cuda or get_platform().is_hip)
+        # CAKE enables the tail replay path only when the caller opts in.
+        not use_cake
+        and (get_platform().is_cuda or get_platform().is_hip)
         # Both PD roles run it on CUDA; PD on ROCm has not been run with it.
         and (cfg.disaggregation_mode == "null" or get_platform().is_cuda)
         and not (cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1)

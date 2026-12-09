@@ -1,7 +1,9 @@
-"""Mooncake's Transport Ver 1 (tv1): the body each message type carries, the
-REGISTER export, which travels as its own blob frame, and the conversions
+"""Mooncake's versioned wire bodies and REGISTER export blob, and the conversions
 between the ``Wire*`` bodies and what the handlers take (KVArgsRegisterInfo,
 TransferInfo, AuxData), as ``wire.legacy`` does for legacy frames.
+
+Transport Ver 2 requires the CAKE KV layout in the Mooncake export. The
+message bodies and all other blobs are unchanged from Transport Ver 1.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 from sglang.srt.disaggregation.mooncake.wire.legacy import AuxData
 
 TRANSPORT_VER = 1
+CAKE_TRANSPORT_VER = 2
 
 BODIES = {
     (MsgType.REGISTER, TRANSPORT_VER): WireRegister,
@@ -51,6 +54,9 @@ BODIES = {
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
     (MsgType.BOOTSTRAP, TRANSPORT_VER): Bootstrap,
 }
+BODIES.update(
+    {(message, CAKE_TRANSPORT_VER): body for (message, _), body in BODIES.items()}
+)
 
 
 class MooncakeExport(
@@ -68,17 +74,25 @@ class MooncakeExport(
     bases: List[int]
 
 
+class MooncakeCakeExport(MooncakeExport):
+    cake_kv_layout: str
+
+
 _export_encoder = msgspec.msgpack.Encoder()
 _export_decoder = msgspec.msgpack.Decoder(MooncakeExport)
+_cake_export_decoder = msgspec.msgpack.Decoder(MooncakeCakeExport)
 
 
 def encode_export(export: MooncakeExport) -> bytes:
     return _export_encoder.encode(export)
 
 
-def decode_export(buf: bytes) -> MooncakeExport:
+def decode_export(buf: bytes, *, transport_ver: int = TRANSPORT_VER) -> MooncakeExport:
+    decoder = (
+        _cake_export_decoder if transport_ver == CAKE_TRANSPORT_VER else _export_decoder
+    )
     try:
-        return _export_decoder.decode(buf)
+        return decoder.decode(buf)
     except ValueError as e:
         raise WireError(f"REGISTER export does not decode: {e}") from e
 
@@ -86,7 +100,9 @@ def decode_export(buf: bytes) -> MooncakeExport:
 # ======== REGISTER ========
 
 
-def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]]:
+def encode_register(
+    info: KVArgsRegisterInfo, *, transport_ver: int = TRANSPORT_VER
+) -> Tuple[WireRegister, List[bytes]]:
     """The decode rank's own registration: the body and its export blob."""
     has_staging = info.staging_total_size > 0
     bases = [*info.dst_kv_ptrs, *info.dst_aux_ptrs]
@@ -94,7 +110,14 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         bases.extend(ptrs)
     if has_staging:
         bases.append(info.staging_base_ptr)
-    export = MooncakeExport(session_id=info.mooncake_session_id, bases=bases)
+    if transport_ver == CAKE_TRANSPORT_VER:
+        if info.cake_kv_layout is None:
+            raise WireError("CAKE REGISTER requires the decode KV layout")
+        export = MooncakeCakeExport(
+            info.mooncake_session_id, bases, info.cake_kv_layout
+        )
+    else:
+        export = MooncakeExport(session_id=info.mooncake_session_id, bases=bases)
     register = WireRegister(
         host=info.endpoint,
         port=info.dst_port,
@@ -130,7 +153,9 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
     """Raises WireError when the export does not decode or its bases do not
     match the WireRegister's counts."""
     register: WireRegister = inbound.body
-    export = decode_export(inbound.blob(register.export))
+    export = decode_export(
+        inbound.blob(register.export), transport_ver=inbound.version.transport_ver
+    )
     counts = [
         register.num_kv_buffers,
         register.num_aux_buffers,
@@ -184,6 +209,9 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         dst_draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
         num_draft_entries=register.num_draft_entries,
         dst_needs_full_draft_kv=register.needs_full_draft_kv,
+        cake_kv_layout=(
+            export.cake_kv_layout if isinstance(export, MooncakeCakeExport) else None
+        ),
         staging=staging,
     )
 
