@@ -1983,14 +1983,21 @@ class Qwen4ExpLayerExtensionMixin:
             and not get_attn_tp_context().input_scattered
             and not torch.compiler.is_compiling()
         ):
-            from sglang.srt.layers.moe.qwen4_decode import qwen4_decode_moe
+            # The lease was cached at construction and the mode is a process global
+            # a caller can enable later, so the run mode is re-read here.
+            from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+                custom_all_reduce_allowed,
+            )
 
-            hidden_states = qwen4_decode_moe(
-                hidden_states, self.mlp, self._decode_moe_comm
-            )
-            return self.ffn_boundary.complete_now(
-                hidden_states, forward_batch, already_reduced=True
-            )
+            if custom_all_reduce_allowed():
+                from sglang.srt.layers.moe.qwen4_decode import qwen4_decode_moe
+
+                hidden_states = qwen4_decode_moe(
+                    hidden_states, self.mlp, self._decode_moe_comm
+                )
+                return self.ffn_boundary.complete_now(
+                    hidden_states, forward_batch, already_reduced=True
+                )
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
                 if get_forward().sp_active:

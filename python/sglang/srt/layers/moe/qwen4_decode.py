@@ -34,6 +34,10 @@ def _get_decode_lease() -> WorkspaceLease | None:
 def prepare_qwen4_decode_comm(
     mlp: Qwen2MoeSparseMoeBlock,
 ) -> WorkspaceLease | None:
+    from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+        custom_all_reduce_allowed,
+    )
+
     parallel = get_parallel()
     if (
         parallel.tp_size != 4
@@ -50,6 +54,7 @@ def prepare_qwen4_decode_comm(
         or mlp.enable_shared_expert_fusion
         or not torch.cuda.is_available()
         or torch.cuda.get_device_capability()[0] != 10
+        or not custom_all_reduce_allowed()
     ):
         return None
     return _get_decode_lease()
