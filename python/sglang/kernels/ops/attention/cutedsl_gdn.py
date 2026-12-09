@@ -24,7 +24,7 @@ TARGET_CTAS = 768
 
 
 def _select_tile_v(N: int, HV: int, V: int, state_dtype: torch.dtype) -> int:
-    """Pick the largest valid tile_v that keeps at least TARGET_CTAS active."""
+    """Pick the largest valid tile_v whose grid launches at least TARGET_CTAS CTAs."""
     # Each CTA processes 4 V-rows/iter for FP32 (1/warp) and 8 V-rows/iter for
     # 16-bit states (2/warp), so candidate tile sizes scale with rows/iter.
     candidates = (
