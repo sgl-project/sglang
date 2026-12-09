@@ -30,6 +30,7 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.cache_controller import CacheOperation
+from sglang.srt.managers.load_snapshot import PrefetchLoadStats
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     ShmTagExchange,
     fold_u64,
@@ -3547,6 +3548,10 @@ class UnifiedRadixCache(BasePrefixCache):
     def waiting_storage_span(
         self, request: CacheRequestHandle
     ) -> Optional[tuple[int, int]]:
+        if self.linker is not None:
+            span = self.linker.waiting_storage_span(request)
+            if span is not None:
+                return span
         if self.buffer_pipeline is None:
             return None
         info = self.ongoing_prefetch.get(request)
@@ -3560,6 +3565,11 @@ class UnifiedRadixCache(BasePrefixCache):
         if staged is not None:
             return staged.matched_len, staged.matched_len + staged.num_tokens
         return None
+
+    def get_prefetch_load_stats(self) -> PrefetchLoadStats:
+        if self.linker is not None:
+            return self.linker.get_prefetch_load_stats()
+        return PrefetchLoadStats()
 
     @rank_consensus(same_params=True, same_results=True)
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:

@@ -39,6 +39,7 @@ fn load(running: u64, waiting: u64, tokens: u64, capacity: u64, pending: u64) ->
             total_prefill_busy_us: 0,
         }),
     }
+    telemetry: None,
 }
 
 async fn assert_winner(

@@ -96,6 +96,7 @@ fn report(
                 total_prefill_uncached_tokens: 0,
                 total_prefill_busy_us: 0,
             }),
+            telemetry: None,
         },
         at,
     );
@@ -511,6 +512,7 @@ async fn balanced_by_running_requests_uses_basic_load_and_default_gap() {
                     num_tokens: 10,
                     max_total_num_tokens: 100,
                     native_cache: None,
+                    telemetry: None,
                 },
                 Instant::now(),
             );

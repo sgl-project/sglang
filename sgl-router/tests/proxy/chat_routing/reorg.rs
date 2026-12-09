@@ -202,6 +202,7 @@ async fn bucket_config_limits_reject_before_dispatch_and_admit_after_load_drops(
                     total_prefill_uncached_tokens: 0,
                     total_prefill_busy_us: 0,
                 }),
+                telemetry: None,
             },
             Instant::now(),
         );
