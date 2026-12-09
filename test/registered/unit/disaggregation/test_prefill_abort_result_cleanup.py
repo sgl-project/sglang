@@ -443,7 +443,7 @@ class TestEarlySentLastChunkResult(CustomTestCase):
             kv_mgr=SimpleNamespace(
                 kv_shard_size=1,
                 enable_all_cp_ranks_for_transfer=False,
-                # No transfer infos: the room already failed.
+                # No transfer infos: a dummy rank, or a room that already failed.
                 transfer_infos={} if decode_pulls_last is None else {7: {}},
                 decode_pulls_last_pp_stage=Mock(return_value=decode_pulls_last),
             ),
@@ -479,14 +479,28 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         placeholder = GenerationBatchResult(
             next_token_ids=torch.zeros(1, dtype=torch.int64), skipped_output_comm=True
         )
-        for result, send_aux in ((placeholder, False), (_result(), True)):
-            with self.subTest(send_aux=send_aux):
+        for early_sent, result, send_aux in (
+            (False, placeholder, False),
+            (False, _result(), True),
+            # Its last chunk left without aux when this stage's forward ended.
+            (True, placeholder, None),
+        ):
+            with self.subTest(early_sent=early_sent, send_aux=send_aux):
                 scheduler, req = self._process_result(
-                    False, Mock(spec=RadixCache), early_send_on=False, result=result
+                    early_sent,
+                    Mock(spec=RadixCache),
+                    early_send_on=False,
+                    result=result,
                 )
-                scheduler._send_kv.assert_called_once_with(
-                    req, len(req.origin_input_ids), send_aux=send_aux
-                )
+                if not early_sent:
+                    scheduler._send_kv.assert_called_once_with(
+                        req, len(req.origin_input_ids), send_aux=send_aux
+                    )
+                # Without transfer infos the request is healthy or failed already:
+                # its decode ranks are not asked, and it is not failed here.
+                kv_mgr = req.disagg_kv_sender.kv_mgr
+                kv_mgr.decode_pulls_last_pp_stage.assert_not_called()
+                req.disagg_kv_sender.abort.assert_not_called()
 
     @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
     def test_result_off_the_output_ring_fails_a_request_whose_decode_runs_pp(self, _):

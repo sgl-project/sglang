@@ -83,7 +83,7 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
-from sglang.srt.distributed.utils import get_pp_indices
+from sglang.srt.distributed.utils import get_last_pp_stage_layers
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import get_cp_sharded_padded_cache_transfer_indices
@@ -2007,10 +2007,7 @@ class SchedulerDisaggregationPrefillMixin:
         """
         for req, poll in zip(parked, polls, strict=True):
             if self.handle_pending_bootstrap(req, poll):
-                # The fake sender takes no ``send_aux``.
-                if self.disagg_prefill_leaves_aux_to_last_stage and (
-                    req.bootstrap_host not in (None, FAKE_BOOTSTRAP_HOST)
-                ):
+                if self.disagg_prefill_leaves_aux_to_last_stage:
                     self._send_kv_leaving_aux_to_last_pp_stage(req)
                 else:
                     self.send_kv(req)
@@ -2138,27 +2135,27 @@ class SchedulerDisaggregationPrefillMixin:
             self.tree_cache.apply_deferred_frees(frees)
 
     def _decode_reads_aux_from_this_pp_stage(self: Scheduler, req: Req) -> bool:
-        """Whether a decode rank of req does not pull the last prefill PP stage
-        (decode runs PP) and so reads its aux from this stage."""
-        if req.rid in self.disagg_prefill_early_sent_rids:
-            # The early send already saw every decode rank pull the last stage.
-            return False
+        """Whether a decode rank of req is not known to pull the last prefill PP
+        stage (decode runs PP, say) and so reads its aux from this stage."""
         sender = req.disagg_kv_sender
-        # A room that lost its transfer infos failed already; that cause stands.
+        # No transfer infos: a dummy rank, whose request is healthy, or a room that
+        # failed already, whose cause stands.
         if sender.bootstrap_room not in sender.kv_mgr.transfer_infos:
             return False
-        pp_size = get_parallel().pp_size
-        last_stage_layers = range(
-            *get_pp_indices(self.model_config.num_hidden_layers, pp_size - 1, pp_size)
-        )
         return not sender.kv_mgr.decode_pulls_last_pp_stage(
-            sender.bootstrap_room, last_stage_layers
+            sender.bootstrap_room,
+            get_last_pp_stage_layers(
+                self.model_config.num_hidden_layers, get_parallel().pp_size
+            ),
         )
 
     def _send_kv_leaving_aux_to_last_pp_stage(self: Scheduler, req: Req) -> None:
         """An earlier PP stage's last send of req, without decode's aux: the last
         stage alone writes it."""
-        if self._decode_reads_aux_from_this_pp_stage(req):
+        if req.bootstrap_host in (None, FAKE_BOOTSTRAP_HOST):
+            # No decode reads an aux, and the fake sender takes no ``send_aux``.
+            self.send_kv(req)
+        elif self._decode_reads_aux_from_this_pp_stage(req):
             # Fail it here: decode would wait for an aux no stage sends until the
             # client gives up.
             req.disagg_kv_sender.abort(LOCAL_RESULT_NEEDS_NO_PP_DECODE)

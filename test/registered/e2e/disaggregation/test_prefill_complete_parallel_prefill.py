@@ -3,13 +3,15 @@ GPUs: pipeline parallelism, or attention DP with expert parallelism."""
 
 import unittest
 
+import requests
+
 # A module import, so the single-GPU classes are not collected again here.
 import test_prefill_complete_allocation as single_gpu
 
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import DEFAULT_MLA_MODEL_NAME_FOR_TEST
 
-register_cuda_ci(est_time=420, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=600, stage="extra-b", runner_config="4-gpu-h100")
 
 
 class _PipelineParallelPrefill:
@@ -50,6 +52,34 @@ class TestPrefillCompletePipelineParallelPrefill(
     _AllocationCases, _PipelineParallelPrefill, single_gpu._PrefillCompleteServer
 ):
     pass
+
+
+class TestPrefillCompletePipelineParallelPrefillLocalResult(
+    TestPrefillCompletePipelineParallelPrefill
+):
+    """SGLANG_ENABLE_PP_PD_LOCAL_RESULT: every request is parked on its bootstrap,
+    and only the last prefill stage sends decode's aux."""
+
+    extra_prefill_env = {"SGLANG_ENABLE_PP_PD_LOCAL_RESULT": "1"}
+
+    def test_result_off_the_output_ring_gives_the_ring_results_tokens(self):
+        """A request that returns logprobs keeps the output ring; the same prompt
+        without them stays off it, and decode generates the same tokens."""
+        prompt = "Explain how a compiler works. " * 120
+        response = requests.post(
+            self.lb_url + "/generate",
+            json={
+                "text": prompt,
+                "sampling_params": {
+                    "temperature": 0,
+                    "max_new_tokens": 32,
+                    "ignore_eos": True,
+                },
+            },
+            timeout=120,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["text"], self.generate(prompt)["text"])
 
 
 class TestPrefillCompleteDpAttentionPrefill(
