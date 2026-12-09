@@ -6,6 +6,7 @@
 
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <sgl_kernel/ptx/async.cuh>
 #include <sgl_kernel/ptx/barrier.cuh>
@@ -473,12 +474,7 @@ SGL_DEVICE uint32_t sample_bound(const uint32_t* row_hist) {
     h[i] = row_hist[kBins - 1 - 8 * lane - i];
     sum += h[i];
   }
-  uint32_t incl = sum;
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1) {
-    const uint32_t v = __shfl_up_sync(kFull, incl, o);
-    if (lane >= o) incl += v;
-  }
+  const uint32_t incl = device::warp::inclusive_sum(sum, lane);
   const unsigned hit = __ballot_sync(kFull, incl >= kSampleRank);
   if (hit == 0) return 0;
   const int src = __ffs(hit) - 1;
@@ -607,12 +603,7 @@ SGL_DEVICE void pick_row(
         h[i] = bins[kBins - 1 - 8 * lane - i];
         sum += h[i];
       }
-      uint32_t incl = sum;
-#pragma unroll
-      for (int o = 1; o < 32; o <<= 1) {
-        const uint32_t v = __shfl_up_sync(kFull, incl, o);
-        if (lane >= o) incl += v;
-      }
+      const uint32_t incl = device::warp::inclusive_sum(sum, lane);
       const int src = __ffs(__ballot_sync(kFull, incl >= static_cast<uint32_t>(need))) - 1;
       int bin = 0, above = 0;
       if (lane == src) {
@@ -762,12 +753,7 @@ SGL_DEVICE void pick_row_block(
           h[i] = bins[kBins - 1 - 8 * lane - i];
           sum += h[i];
         }
-        uint32_t incl = sum;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-          const uint32_t v = __shfl_up_sync(kFull, incl, o);
-          if (lane >= o) incl += v;
-        }
+        const uint32_t incl = device::warp::inclusive_sum(sum, lane);
         const int src = __ffs(__ballot_sync(kFull, incl >= static_cast<uint32_t>(need))) - 1;
         if (lane == src) {
           uint32_t cum = incl - sum;
@@ -861,13 +847,8 @@ SGL_DEVICE void narrow(RowInfo& r, const uint32_t* row_hist) {
     h[i] = row_hist[kBins - 1 - 8 * lane - i];
     sum += h[i];
   }
-  uint32_t incl = sum + (lane == 0 ? row_hist[kBins] : 0u);
-  const uint32_t own = incl;
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1) {
-    const uint32_t v = __shfl_up_sync(kFull, incl, o);
-    if (lane >= o) incl += v;
-  }
+  const uint32_t own = sum + (lane == 0 ? row_hist[kBins] : 0u);
+  const uint32_t incl = device::warp::inclusive_sum(own, lane);
   const int src = __ffs(__ballot_sync(kFull, incl >= kTopK)) - 1;
   int bin = 0;
   uint32_t total = 0;
