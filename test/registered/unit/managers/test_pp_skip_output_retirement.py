@@ -9,6 +9,7 @@ import contextlib
 import functools
 import unittest
 from collections import deque
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
 
@@ -266,6 +267,7 @@ def _run_loop(is_last_rank, kv_writes, decoupled=False):
         is_last_rank=is_last_rank,
         is_first_rank=not is_last_rank,
         cpu_group=None,
+        cpu_group_timeout=timedelta(minutes=30),
         recv_tensor_dict_host_part=mock.Mock(),
     )
     # ``decoupled``: every stage voted for the decoupled host loop as well.
