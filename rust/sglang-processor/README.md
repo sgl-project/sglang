@@ -315,13 +315,24 @@ serde_json reads unlike Python (`-0`, an integer past 64 bits) is
 `Unsupported`, as is a tag Python fails to build and drops. The schema helpers
 the tags share with `_validate_request` (`hoist_json_schema_defs`,
 `localize_root_refs`) are in `schema_defs.rs`, as in `function_call/utils.py`.
-`openai/chat/tools.rs` builds the request's tool-call constraint (K3's tag, or
-without a tool parser the forced call's JSON schema) and sets it beside the
+`openai/qwen3_coder_tag.rs` ports xgrammar's builtin `qwen_3_coder` tag,
+which SGLang asks for under a `required` or named `tool_choice` or an `auto`
+one over strict tools; its tests hold it to xgrammar's dump byte for byte.
+As `BaseFormatDetector.get_structural_tag` does, each tool's parameters have
+their root-structure refs localized first. Each tool's schema prints into it
+unless the tool is non-strict by `strict: false`, with the same number check.
+A tool xgrammar reads as a builtin (a `type` other than `function`,
+`parameters` that is not an object) or a named choice matching several tools
+makes xgrammar raise, and Python then constrains a forced call by a
+JSON-array schema instead, so it is `Unsupported`.
+`openai/chat/tools.rs` builds the request's tool-call constraint (a parser's
+tag, or without a tool parser the forced call's JSON schema) and sets it beside the
 request's own `regex`, `ebnf` and `response_format` as `to_sampling_params`
 does: a forced call replaces a JSON `response_format` that K3's renderer
 states in the prompt, and beside any other of them is Python's 400, which the
 engine returns. The lowered chat path serves a forced `tool_choice` or a
-strict tool under a tool parser only for `kimi_k3`. The grammars model only the default
+strict tool under a tool parser only for `kimi_k3` and `qwen3_coder`. The
+grammars model only the default
 `SGLANG_TOOL_STRICT_LEVEL`, `OFF`: above it Python constrains `auto` over any
 tools, and at `PARAMETER` holds every tool strict. `/server_info` reports the
 level as `tool_strict_level`. Above `OFF`, a request whose tools a tool parser

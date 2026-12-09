@@ -10,7 +10,8 @@ use serde_json::{Map, Value, json};
 use sglang_api_types::api::v1::SamplingParams;
 
 use super::{Unsupported, schema_is_standard};
-use crate::openai::kimi_k3_tag::{auto_tool_call_tag, none_tool_call_tag, tool_choice_tag};
+use crate::openai::kimi_k3_tag::{self, none_tool_call_tag};
+use crate::openai::qwen3_coder_tag;
 use crate::openai::request::ResponseFormat;
 use crate::openai::structural_tag::{TagChoice, strip_excludes};
 use crate::py::{pydantic_bool, python_json};
@@ -267,13 +268,41 @@ impl RequestTools {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TagParser {
     KimiK3,
+    /// xgrammar's builtin `qwen_3_coder` tag.
+    Qwen3Coder,
 }
 
 impl TagParser {
     pub(super) fn named(tool_call_parser: &str) -> Option<Self> {
         match tool_call_parser {
             "kimi_k3" => Some(Self::KimiK3),
+            "qwen3_coder" => Some(Self::Qwen3Coder),
             _ => None,
+        }
+    }
+
+    /// `get_structure_constraint`'s tag: for `auto` over non-strict tools the
+    /// detector's `get_auto_tool_call_structural_tag`, else its
+    /// `get_structural_tag`.
+    fn structural_tag(
+        self,
+        choice: TagChoice<'_>,
+        tools: &[Value],
+        strict: bool,
+        parallel_tool_calls: bool,
+    ) -> Result<Option<Value>, Unsupported> {
+        match (self, choice) {
+            (Self::KimiK3, TagChoice::Auto) if !strict => {
+                kimi_k3_tag::auto_tool_call_tag(tools, parallel_tool_calls)
+            }
+            // The base detector has no auto tag.
+            (Self::Qwen3Coder, TagChoice::Auto) if !strict => Ok(None),
+            (Self::KimiK3, choice) => {
+                kimi_k3_tag::tool_choice_tag(tools, choice, parallel_tool_calls).map(Some)
+            }
+            (Self::Qwen3Coder, choice) => {
+                qwen3_coder_tag::tool_choice_tag(tools, choice, parallel_tool_calls).map(Some)
+            }
         }
     }
 }
@@ -305,7 +334,7 @@ enum ConstraintKind {
 impl RequestTools {
     /// `_process_messages`' tool-call constraint. Without a tool parser, a
     /// forced call takes `get_json_schema_constraint`'s schema. A parser whose
-    /// tags this layer builds holds `auto` to its own auto tag, and a forced
+    /// tags this layer builds holds `auto` to its own auto tag, if it has one, and a forced
     /// call or `auto` over a strict tool to its full tag
     /// (`get_structure_constraint`), without the reasoning parser's think
     /// tokens; on K3's encoder `none` is held to a nonempty response, since
@@ -319,16 +348,17 @@ impl RequestTools {
             let schema = self.json_schema_constraint(parallel)?;
             return Ok(schema.map(|value| self.constrained(ConstraintKind::JsonSchema, value)));
         };
-        let Some(TagParser::KimiK3) = TagParser::named(tool_parser) else {
+        let Some(parser) = TagParser::named(tool_parser) else {
             return Ok(None);
         };
         let tag = match self.choice.tag_choice() {
-            None if context.kimi_k3_encoding => Some(none_tool_call_tag()),
-            None => None,
-            Some(TagChoice::Auto) if !self.strict() => {
-                auto_tool_call_tag(&self.definitions, parallel)?
+            None if parser == TagParser::KimiK3 && context.kimi_k3_encoding => {
+                Some(none_tool_call_tag())
             }
-            Some(choice) => Some(tool_choice_tag(&self.definitions, choice, parallel)?),
+            None => None,
+            Some(choice) => {
+                parser.structural_tag(choice, &self.definitions, self.strict(), parallel)?
+            }
         };
         Ok(tag.map(|mut tag| {
             if self.choice != ToolChoice::None {

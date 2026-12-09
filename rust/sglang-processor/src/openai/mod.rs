@@ -11,6 +11,7 @@ mod completions;
 mod kimi_k3_tag;
 mod kimi_k3_wire;
 mod pieces;
+mod qwen3_coder_tag;
 mod request;
 mod structural_tag;
 mod wire;

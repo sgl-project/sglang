@@ -503,6 +503,37 @@ mod tests {
 
     use super::*;
 
+    /// `localize_root_refs`: a root-structure ref moves under `$defs` as
+    /// `root_ref_<n>`, past the names the pools already hold; the root's pools
+    /// come along; `#` leaves them out; a pool ref or a dangling ref stays.
+    #[test]
+    fn root_refs_localize_as_python() {
+        let root = json!({"type": "object",
+            "properties": {"x": {"$ref": "#"}, "y": {"type": "integer"}},
+            "$defs": {"root_ref_0": {"type": "string"}}});
+        let localized = localize_root_refs(&json!({"$ref": "#"}), &root).unwrap();
+        assert_eq!(
+            localized,
+            json!({"$ref": "#/$defs/root_ref_1", "$defs": {
+                "root_ref_0": {"type": "string"},
+                "root_ref_1": {"type": "object", "properties": {
+                    "x": {"$ref": "#/$defs/root_ref_1"}, "y": {"type": "integer"}}}}})
+        );
+        for unchanged in [
+            json!({"$ref": "#/$defs/root_ref_0"}),
+            json!({"$ref": "#/properties/missing"}),
+            json!(true),
+        ] {
+            assert_eq!(localize_root_refs(&unchanged, &root).unwrap(), unchanged);
+        }
+        let item = json!({"items": {"$ref": "#/properties/y"}});
+        assert_eq!(
+            localize_root_refs(&item, &root).unwrap(),
+            json!({"items": {"$ref": "#/$defs/root_ref_1"}, "$defs": {
+                "root_ref_0": {"type": "string"}, "root_ref_1": {"type": "integer"}}})
+        );
+    }
+
     /// The schema `hoist_json_schema_defs` leaves, as text so key order counts.
     fn hoisted(mut schema: Value) -> Result<String, Unreproducible> {
         hoist_json_schema_defs(&mut schema).map(|()| schema.to_string())
