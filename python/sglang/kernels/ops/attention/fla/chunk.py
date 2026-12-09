@@ -52,6 +52,7 @@ def chunk_gated_delta_rule_fwd(
     output_indices: Optional[torch.Tensor] = None,
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
+    release_intermediates: bool = False,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -66,6 +67,9 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
+    if release_intermediates:
+        del A
+        A = None
 
     h, v_new = chunk_gated_delta_rule_fwd_h(
         k=k,
@@ -80,7 +84,15 @@ def chunk_gated_delta_rule_fwd(
         chunk_offsets=chunk_offsets,
         track_state=track_state,
         track_chunk_idx=track_chunk_idx,
+        **(
+            {"inplace_v_new": True}
+            if (release_intermediates and not is_intel)
+            else {}
+        ),
     )
+    if release_intermediates:
+        del w, u
+        w = None
     o = chunk_fwd_o(
         q=q,
         k=k,
@@ -93,6 +105,9 @@ def chunk_gated_delta_rule_fwd(
         out=out,
         output_indices=output_indices,
     )
+    if release_intermediates:
+        del v_new
+        v_new = None
     if SUPPRESS_LEVEL < 3:
         return g, o, A, None, h, None
     elif SUPPRESS_LEVEL >= 3:
@@ -155,6 +170,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             output_indices=output_indices,
             track_state=track_state,
             track_chunk_idx=track_chunk_idx,
+            release_intermediates=True,
         )
         return o.to(q.dtype), h
 

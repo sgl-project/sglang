@@ -1166,6 +1166,7 @@ def chunk_kda_fwd(
         track_state=track_state,
         track_chunk_idx=track_chunk_idx,
         chunk_offsets=chunk_offsets,
+        **({"inplace_v_new": True} if not is_intel else {}),
     )
     del w, u, kg
 
