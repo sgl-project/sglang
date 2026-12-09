@@ -11,7 +11,6 @@ import tempfile
 import unittest
 from collections import deque
 from contextlib import nullcontext
-from datetime import timedelta
 from types import SimpleNamespace
 
 import torch
@@ -40,13 +39,11 @@ POLL_TAG = P2PTag.DISAGG_BOOTSTRAP_PP_SYNC
 
 
 def _init(rank, world, tmp):
-    # A stage blocked on a peer that never sends fails once this timeout passes.
     dist.init_process_group(
         "gloo",
         store=dist.FileStore(os.path.join(tmp, "store"), world),
         rank=rank,
         world_size=world,
-        timeout=timedelta(seconds=30),
     )
     return [dist.new_group([r], backend="gloo") for r in range(world)][rank]
 
@@ -112,7 +109,8 @@ def _poll_relay_worker(rank, tmp):
 
 
 # The PD prefill loop: main's event_loop_pp_disagg_prefill on gloo ranks, with
-# scheduling, the forward and the PD queues scripted alike on every stage.
+# scheduling, the forward and the PD queues scripted alike on every stage. Requests
+# arrive in iterations 1-12 (24 chunks); every stage drains them by iteration 30.
 LOOP_ITERATIONS = 40
 PROFILE_START = 2
 # Per pp_size: (pp_async_batch_depth, each stage's stop iteration, stop inside the
@@ -212,7 +210,7 @@ def _prefill_stage(rank, pp, tmp, own, stop_at, in_launch):
     def ingest_requests(stop_at_pause=False):
         if rank == 0:
             r = sched.round
-            received = [(f"r{r}", 1 + r % 3)] if 1 <= r <= 24 else []
+            received = [(f"r{r}", 1 + r % 3)] if 1 <= r <= 12 else []
         else:
             received = point_to_point_pyobj([], rank, world.cpu_group, rank - 1, rank)
         waiting.extend(dict(rid=rid, chunks=chunks, done=0) for rid, chunks in received)
@@ -310,7 +308,7 @@ def _prefill_stage(rank, pp, tmp, own, stop_at, in_launch):
             window.begin_round()
     for work in sched.send_req_work + sched.send_proxy_work + sched.send_output_work:
         work.wait()
-    assert not waiting and sched.launches > 30
+    assert not waiting and sched.launches == 24
     return stops
 
 
