@@ -590,18 +590,25 @@ test("structured prompts and realtime protocols remain model-specific", () => {
     const request = body(ideogram, { checkpoint });
     assert.equal(request.model, "ideogram-ai/Ideogram-4.6-dev" + suffix);
     assert.equal(request.preset, undefined);
-    const rtx = resolve(ideogram, { hw: "rtx5090", checkpoint });
-    assert.equal(rtx.verified, true);
-    assert.deepEqual(rtx.builder.errors, []);
-    if (checkpoint === "dev46") {
-      assert.ok(rtx.flags.includes("--component-residency dit=resident text_encoder=layerwise-offload vae=resident"));
-    } else if (checkpoint === "dev46fp8") {
-      assert.ok(rtx.env.includes("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0"));
-      assert.ok(rtx.flags.includes("--component-residency all=resident"));
-    } else {
-      assert.ok(rtx.flags.includes("--component-residency all=resident"));
+    const editCurl = curl(ideogram, { hw: "rtx5090", checkpoint, mode: "edit" });
+    assert.match(editCurl, /\/v1\/images\/edits/);
+    assert.match(editCurl, /image=@\{\{IMAGE_PATH\}\}/);
+    assert.match(editCurl, /image=@\{\{IMAGE_PATH_2\}\}/);
+    for (const mode of ["t2i", "edit"]) {
+      const rtx = resolve(ideogram, { hw: "rtx5090", checkpoint, mode });
+      assert.equal(rtx.verified, true);
+      assert.deepEqual(rtx.builder.errors, []);
+      if (checkpoint === "dev46") {
+        assert.ok(rtx.flags.includes("--component-residency dit=resident text_encoder=layerwise-offload vae=resident"));
+      } else if (checkpoint === "dev46fp8") {
+        assert.ok(rtx.env.includes("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0"));
+        assert.ok(rtx.flags.includes("--component-residency all=resident"));
+      } else {
+        assert.ok(rtx.flags.includes("--component-residency all=resident"));
+      }
     }
   }
+  assert.ok(resolve(ideogram, { hw: "rtx5090", checkpoint: "nf4", mode: "edit" }).builder.errors.length);
   const lingbot = JSON.parse(body(get("/LingBot-Video/LingBot-Video-MoE.mdx")).prompt);
   assert.ok(lingbot.prominent_elements[0].actions.length);
   for (const suffix of ["/LingBot-World/LingBot-World.mdx", "/LingBot-World/LingBot-World-2.0.mdx"])

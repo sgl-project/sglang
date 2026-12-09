@@ -48,6 +48,8 @@ export const config = (() => {
       errors.push("The documented NVFP4 recipe requires Blackwell; select B200.");
     if (s.checkpoint?.startsWith("dev46") && ["xeon", "arc_b"].includes(s.hw))
       errors.push("Choose an NVIDIA GPU for the Ideogram 4.6 dev recipes.");
+    if (s.mode === "edit" && !s.checkpoint?.startsWith("dev46"))
+      errors.push("Ordered multi-image editing requires an Ideogram 4.6 dev checkpoint.");
     if (s.checkpoint === "fast")
       warnings.push(
         "Floating-point Fast inference bypasses its intended NVFP4 path and may degrade quality; use Instant for local inference.",
@@ -63,6 +65,7 @@ export const config = (() => {
     ulysses_degree: 1,
     ring_degree: 1,
     checkpoint: "nf4",
+    mode: "t2i",
   };
   const config = {
     modelName: "Ideogram 4",
@@ -93,6 +96,20 @@ export const config = (() => {
           { id: "instant", label: "ideogram-v4-instant" },
         ],
       },
+      {
+        id: "mode",
+        title: "Task",
+        scope: "base",
+        default: "t2i",
+        options: [
+          { id: "t2i", label: "Text to image" },
+          {
+            id: "edit",
+            label: "Multi-image editing",
+            showWhen: (s) => Boolean(s.checkpoint?.startsWith("dev46")),
+          },
+        ],
+      },
     ],
     commandBuilder: {
       defaultSelection: defaults,
@@ -106,10 +123,12 @@ export const config = (() => {
             ...defaults, hw, checkpoint, id: hw + "-" + checkpoint,
             default: checkpoint === "nf4",
           }))),
-          ...["dev46", "dev46fp8", "dev46nf4"].map((checkpoint) => ({
-            ...defaults, hw: "rtx5090", checkpoint, id: "rtx5090-" + checkpoint,
-            default: false,
-          })),
+          ...["dev46", "dev46fp8", "dev46nf4"].flatMap((checkpoint) =>
+            ["t2i", "edit"].map((mode) => ({
+              ...defaults, hw: "rtx5090", checkpoint, mode, id: "rtx5090-" + checkpoint + "-" + mode,
+              default: false,
+            })),
+          ),
         ],
         autoTopology: (s) => plan(s).topology,
         validateTopology: (s, t) => {
@@ -175,9 +194,34 @@ export const config = (() => {
       PORT: { target: "command", label: "Server port", default: "30010" },
       CURL_HOST: { target: "curl", label: "Server host", default: "127.0.0.1" },
       CURL_PORT: { target: "curl", label: "Request port", default: "30010" },
+      IMAGE_PATH: {
+        target: "curl",
+        label: "Primary reference image",
+        default: "cup.png",
+        showWhen: (s) => s.mode === "edit" && Boolean(s.checkpoint?.startsWith("dev46")),
+      },
+      IMAGE_PATH_2: {
+        target: "curl",
+        label: "Second reference image",
+        default: "palette.png",
+        showWhen: (s) => s.mode === "edit" && Boolean(s.checkpoint?.startsWith("dev46")),
+      },
     },
-    curl: (s) =>
-      [
+    curl: (s) => {
+      if (s.mode === "edit" && s.checkpoint?.startsWith("dev46")) {
+        return [
+          "curl --fail-with-body -sS http://{{CURL_HOST}}:{{CURL_PORT}}/v1/images/edits",
+          `-F 'model=${modelOf(s)}'`,
+          "-F 'prompt=Use the colors in the second image to repaint the cup in the first.'",
+          "-F 'image=@{{IMAGE_PATH}}'",
+          "-F 'image=@{{IMAGE_PATH_2}}'",
+          "-F 'size=1024x1024'",
+          "-F 'seed=0'",
+          "-F 'output_format=png'",
+          "-F 'response_format=b64_json'",
+        ].join(" \\\n  ");
+      }
+      return [
         "curl -sS http://{{CURL_HOST}}:{{CURL_PORT}}/v1/images/generations",
         "-H 'Content-Type: application/json'",
         "-d '" +
@@ -226,7 +270,8 @@ export const config = (() => {
             2,
           ) +
           "'",
-      ].join(" \\\n  "),
+      ].join(" \\\n  ");
+    },
     runModes: ["python"],
     showPlaygroundLink: false,
     github: { cookbookModel: modelOf(defaults) },
