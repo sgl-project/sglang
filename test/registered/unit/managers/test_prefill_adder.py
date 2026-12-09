@@ -1100,6 +1100,68 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(req.extend_end, 64 + 128)
         self.assertEqual(adder.rem_chunk_tokens, 0)
 
+    def test_ignore_eos_waits_when_chunking_beside_held_chunked_req(self):
+        self.mock_tree_cache.disable = True
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_token_allocator.available_size.return_value = 4096
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=16, rem_chunk_tokens=128
+        )
+
+        cont = self.create_mock_req("cont", priority=0, max_new_tokens=8)
+        cont.origin_input_ids = list(range(256))
+        cont.full_untruncated_fill_ids = list(range(256))
+        cont.prefix_len = 64
+        self.assertTrue(adder.hold_chunked_req(cont))
+        self.assertEqual(adder.rem_chunk_tokens, 112)
+
+        waiter = self.create_mock_req("waiter", priority=0, max_new_tokens=8)
+        waiter.sampling_params.ignore_eos = True
+        waiter.origin_input_ids = list(range(192))
+        waiter.full_untruncated_fill_ids = list(range(192))
+
+        res = adder.add_one_req(
+            waiter, has_chunked_req=True, truncation_align_size=None
+        )
+        self.assertEqual(res, AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, [])
+        self.assertIsNone(adder.new_chunked_req)
+        self.assertIsNone(waiter.extend_end)
+
+        adder.release_chunked_req_hold()
+        self.assertIs(adder.add_chunked_req(cont), cont)
+        self.assertEqual(adder.can_run_list, [cont])
+        self.assertEqual(cont.extend_end, 64 + 128)
+
+    def test_ignore_eos_whole_request_admits_beside_held_chunked_req(self):
+        self.mock_tree_cache.disable = True
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_token_allocator.available_size.return_value = 4096
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=16, rem_chunk_tokens=128
+        )
+
+        cont = self.create_mock_req("cont", priority=0, max_new_tokens=8)
+        cont.origin_input_ids = list(range(256))
+        cont.full_untruncated_fill_ids = list(range(256))
+        cont.prefix_len = 64
+        self.assertTrue(adder.hold_chunked_req(cont))
+
+        waiter = self.create_mock_req("waiter", priority=0, max_new_tokens=8)
+        waiter.sampling_params.ignore_eos = True
+        waiter.origin_input_ids = list(range(64))
+        waiter.full_untruncated_fill_ids = list(range(64))
+
+        adder.add_one_req(waiter, has_chunked_req=True, truncation_align_size=None)
+        self.assertEqual(adder.can_run_list, [waiter])
+        self.assertIsNone(adder.new_chunked_req)
+        self.assertEqual(waiter.extend_end, 64)
+
+        adder.release_chunked_req_hold()
+        self.assertIs(adder.add_chunked_req(cont), cont)
+        self.assertEqual(adder.can_run_list, [waiter, cont])
+        self.assertEqual(cont.extend_end, 64 + 64)
+
     def create_sharded_adder(
         self,
         *,

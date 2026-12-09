@@ -1198,6 +1198,7 @@ class PrefillAdder:
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self._chunked_req_held: bool = False
+        self._held_chunked_req: Optional[Req] = None
         self._held_chunked_min_len: int = 0
         self._chunked_req_hold_release = None
         self._chunked_req_delayer_negotiated: bool = False
@@ -1974,6 +1975,7 @@ class PrefillAdder:
         self.rem_input_tokens -= held_charge
         self.rem_chunk_tokens -= held_charge
         self._chunked_req_held = True
+        self._held_chunked_req = req
         self._held_chunked_min_len = held_len
 
         def _release() -> None:
@@ -1983,6 +1985,7 @@ class PrefillAdder:
             self.kv_shard_block_bound_pages -= scratch_after[0] - scratch_before[0]
             self.kv_shard_chunk_pages -= scratch_after[1] - scratch_before[1]
             self._chunked_req_held = False
+            self._held_chunked_req = None
             self._held_chunked_min_len = 0
 
         self._chunked_req_hold_release = _release
@@ -2159,7 +2162,11 @@ class PrefillAdder:
 
     @capacity_decision
     def add_one_req_ignore_eos(
-        self, req: Req, truncation_align_size: Optional[int] = None
+        self,
+        req: Req,
+        truncation_align_size: Optional[int] = None,
+        *,
+        has_chunked_req: bool = False,
     ):
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         if is_cp_sharded_padded():
@@ -2195,6 +2202,14 @@ class PrefillAdder:
             )
             if not can_admit:
                 return self._refused()
+        if (
+            has_chunked_req
+            and self.dllm_config is None
+            and chunk_limit is not None
+            and cand_extend_input_len > chunk_limit
+        ):
+            # Only one unfinished chunked request can be tracked per pass.
+            return AddReqResult.OTHER
         if (
             req.bidir_prefix_len >= 0
             and chunk_limit is not None
@@ -2248,6 +2263,8 @@ class PrefillAdder:
             if self.running_batch is not None:
                 for r in self.running_batch.reqs:
                     add_req_state(r)
+            if self._held_chunked_req is not None:
+                add_req_state(self._held_chunked_req)
             for r in self.can_run_list:
                 add_req_state(r)
             self.req_states.sort(key=lambda x: x[0])
@@ -2404,7 +2421,9 @@ class PrefillAdder:
             return AddReqResult.NO_TOKEN
 
         if req.sampling_params.ignore_eos and self.tree_cache.disable:
-            return self.add_one_req_ignore_eos(req, truncation_align_size)
+            return self.add_one_req_ignore_eos(
+                req, truncation_align_size, has_chunked_req=has_chunked_req
+            )
 
         max_new = self._swa_new_tokens(req)
         total_tokens, state_slots = self._prefill_charge(req)
