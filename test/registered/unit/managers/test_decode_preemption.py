@@ -2,14 +2,18 @@
 
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+import torch
 
 from sglang.srt.managers.decode_preemption import (
     PREEMPT_COOLDOWN_S,
+    RESERVE_MAX_PASSES,
     DecodePreemptor,
+    PrefixReleaseBudget,
     is_preemptible,
     plan_decode_preemption,
-    released_tokens,
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -21,6 +25,8 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -46,13 +52,19 @@ def _req(rid, *, input_len, output_len=0, device_prefix=0, queued_at=None, ids=N
     return req
 
 
-def _running(rid, *, input_len, output_len, shared_prefix=0):
-    """A decoding request whose prompt is in the tree and locked by it. Its
-    prompt is its own token ids, except the first shared_prefix tokens, which
-    every request built with shared_prefix shares."""
-    own = abs(hash(rid)) % 1_000_000 * 1_000_000
-    ids = [*range(shared_prefix), *range(own, own + input_len - shared_prefix)]
-    req = _req(rid, input_len=input_len, output_len=output_len, ids=ids)
+def _edge(parent, tokens, refs=1):
+    node = TreeNode()
+    node.parent = parent
+    node.key = range(tokens)
+    node.lock_ref = refs
+    return node
+
+
+def _running(rid, *, input_len, output_len, shared_node=None):
+    req = _req(rid, input_len=input_len, output_len=output_len)
+    shared = len(shared_node.key) if shared_node is not None else 0
+    parent = shared_node if shared_node is not None else TreeNode()
+    req.last_node = _edge(parent, input_len - shared)
     req.kv.cache_protected_len = input_len
     req.kv.kv_allocated_len = input_len + output_len
     return req
@@ -70,8 +82,13 @@ def _plan(waiting, running, have, **kw):
         quantum_tokens=512,
         max_per_req=2,
     )
+    tree = kw.pop("tree_cache", None)
     args.update(kw)
-    return plan_decode_preemption(**args)
+    if tree is not None:
+        return plan_decode_preemption(tree_cache=tree, **args)
+    tree = SimpleNamespace(resolve_node_handle=lambda node: node)
+    with patch.object(Req, "init_next_round_input"):
+        return plan_decode_preemption(tree_cache=tree, **args)
 
 
 class TestPlanDecodePreemption(CustomTestCase):
@@ -123,7 +140,50 @@ class TestPlanDecodePreemption(CustomTestCase):
     def test_no_plan_when_eligible_releases_cannot_cover_the_deficit(self):
         waiter = _req("w", input_len=250_000, queued_at=1.0)
         running = [_running("r", input_len=20_000, output_len=1_000)]
-        self.assertIsNone(_plan([waiter], running, have=0))
+        with patch.object(PrefixReleaseBudget, "release") as release:
+            self.assertIsNone(_plan([waiter], running, have=0))
+        release.assert_not_called()
+
+    def test_waiter_prefix_is_excluded_from_evictable_tokens(self):
+        tree = RadixCache.create_simulated(page_size=PAGE)
+        waiter = _req("w", input_len=PAGE * 2, queued_at=1.0)
+        tree.insert(InsertParams(key=RadixKey(waiter.origin_input_ids[:PAGE])))
+        running = [_running("r", input_len=PAGE * 2, output_len=1024)]
+        reserve = CLIP_MAX_NEW_TOKENS * 0.5
+        need = PAGE + CLIP_MAX_NEW_TOKENS + PAGE
+        plan = _plan([waiter], running, have=need + reserve, tree_cache=tree)
+        self.assertEqual(plan.deficit_tokens, PAGE)
+        self.assertEqual(tree.evictable_size(), PAGE)
+
+    def test_victim_prefix_needed_by_waiter_stays_pinned(self):
+        tree = RadixCache.create_simulated(page_size=PAGE)
+        waiter = _req("w", input_len=PAGE * 2, queued_at=1.0)
+        key = RadixKey(waiter.origin_input_ids[:PAGE])
+        tree.insert(InsertParams(key=key))
+        node = tree.match_prefix(MatchPrefixParams(key=key)).last_device_node
+        tree.inc_lock_ref(node)
+        running = _running("r", input_len=PAGE, output_len=1024)
+        running.last_node = node
+        need = PAGE + CLIP_MAX_NEW_TOKENS + PAGE
+        self.assertIsNone(_plan([waiter], [running], have=need - 1025, tree_cache=tree))
+        plan = _plan([waiter], [running], have=need - 1024, tree_cache=tree)
+        self.assertEqual(plan.victim_indices, (0,))
+        self.assertEqual(node.lock_ref, 1)
+
+    def test_chunked_continuation_is_charged_before_waiter(self):
+        waiter = _req("w", input_len=PAGE * 2, queued_at=1.0)
+        chunk = _req("chunk", input_len=PAGE * 3)
+        chunk.refresh_fill_ids()
+        chunk.extend_end = PAGE
+        victim = _running("r", input_len=PAGE, output_len=1024)
+        need = PAGE * 2 + CLIP_MAX_NEW_TOKENS + PAGE
+        reserve = CLIP_MAX_NEW_TOKENS * 0.5
+        have = need + reserve
+        self.assertIsNone(_plan([waiter], [victim], have=have))
+        self.assertIsNone(_plan([waiter], [victim], have=have, chunked_req=chunk))
+        bigger = _running("big", input_len=PAGE * 32, output_len=4096)
+        plan = _plan([waiter], [bigger], have=have, chunked_req=chunk)
+        self.assertEqual(plan.deficit_tokens, CLIP_MAX_NEW_TOKENS + PAGE * 3)
 
     def test_only_first_token_waiters_trigger(self):
         # A released decode re-queues with output already streamed; letting it
@@ -141,23 +201,42 @@ class TestPlanDecodePreemption(CustomTestCase):
 
 class TestReleasedTokens(CustomTestCase):
     def test_a_prefix_another_running_request_locks_is_not_freed(self):
-        # Releasing a decode frees only what nothing else locks: a prefix shared
-        # with a request that keeps running stays locked in the tree.
+        tree = RadixCache.create_simulated()
         shared = 1_000 * PAGE
-        victim = _running(
-            "v", input_len=100_000, output_len=4_000, shared_prefix=shared
-        )
-        stays = _running("s", input_len=80_000, output_len=10, shared_prefix=shared)
-        self.assertEqual(released_tokens(victim, [], PAGE), 104_000)
-        self.assertEqual(released_tokens(victim, [stays], PAGE), 104_000 - shared)
+        parent = _edge(tree.root_node, shared, refs=2)
+        victim = _running("v", input_len=100_000, output_len=4_000, shared_node=parent)
+        stays = _running("s", input_len=80_000, output_len=10, shared_node=parent)
+        budget = PrefixReleaseBudget(tree)
+        self.assertEqual(budget.release(victim), 104_000 - shared)
+        self.assertEqual(budget.release(stays), 80_010)
+        self.assertEqual(parent.lock_ref, 2)
+
+    def test_distinct_cache_namespaces_do_not_share_locks(self):
+        for extra_key, cache_salt in (("other-lora", None), (None, "other-salt")):
+            with self.subTest(extra_key=extra_key, cache_salt=cache_salt):
+                tree = RadixCache.create_simulated(page_size=PAGE)
+                ids = array("q", range(PAGE))
+                for key in (
+                    RadixKey(ids),
+                    RadixKey(ids, extra_key=extra_key, cache_salt=cache_salt),
+                ):
+                    tree.insert(InsertParams(key=key, value=torch.arange(PAGE)))
+                    node = tree.match_prefix(
+                        MatchPrefixParams(key=key)
+                    ).last_device_node
+                    tree.inc_lock_ref(node)
+                victim = _running("v", input_len=PAGE, output_len=4)
+                victim.last_node = node
+                self.assertEqual(PrefixReleaseBudget(tree).release(victim), PAGE + 4)
 
     def test_two_victims_on_one_context_free_it_once(self):
         # A shared context counted per victim would make the deficit look
         # covered while the waiter still does not fit.
         waiter = _req("w", input_len=150_000, queued_at=1.0)
         shared = 1_400 * PAGE
-        a = _running("a", input_len=100_000, output_len=3_000, shared_prefix=shared)
-        b = _running("b", input_len=100_000, output_len=2_000, shared_prefix=shared)
+        parent = _edge(TreeNode(), shared, refs=2)
+        a = _running("a", input_len=100_000, output_len=3_000, shared_node=parent)
+        b = _running("b", input_len=100_000, output_len=2_000, shared_node=parent)
         need = 150_000 + CLIP_MAX_NEW_TOKENS + PAGE
         reserves = 2 * CLIP_MAX_NEW_TOKENS * 0.5
         freed_both = 103_000 + 102_000 - shared + reserves
@@ -194,15 +273,17 @@ class TestDecodePreemptor(CustomTestCase):
         pre = DecodePreemptor(wait_s=30.0, quantum_tokens=512, max_per_req=2, dp_rank=0)
         waiter = _req("w", input_len=100_000, queued_at=1.0)
         victim = _running("v", input_len=200_000, output_len=6_000)
-        plan = pre.maybe_plan(
-            now_s=100.0,
-            waiting_queue=[waiter],
-            running_reqs=[victim],
-            have_tokens=0,
-            new_token_ratio=0.5,
-            page_size=PAGE,
-            chunked_req=None,
-        )
+        with patch.object(Req, "init_next_round_input"):
+            plan = pre.maybe_plan(
+                now_s=100.0,
+                waiting_queue=[waiter],
+                running_reqs=[victim],
+                have_tokens=0,
+                new_token_ratio=0.5,
+                page_size=PAGE,
+                chunked_req=None,
+                tree_cache=RadixCache.create_simulated(),
+            )
         pre.on_preempted(plan, [victim], now_s=100.0)
         self.assertEqual(victim.num_preemptions, 1)
 
@@ -221,6 +302,7 @@ class TestDecodePreemptor(CustomTestCase):
                 waiting_queue=queue,
                 running_reqs=[_running("x", input_len=200_000, output_len=9_000)],
                 have_tokens=0,
+                tree_cache=RadixCache.create_simulated(),
                 new_token_ratio=0.5,
                 page_size=PAGE,
                 chunked_req=None,
@@ -235,6 +317,7 @@ class TestDecodePreemptor(CustomTestCase):
         common = dict(quantum_tokens=512, max_per_req=2, dp_rank=0)
         ok = dict(
             attn_tp_size=1,
+            attn_cp_size=1,
             pp_size=1,
             tree_supports_mamba=False,
             tree_supports_swa=False,
@@ -247,10 +330,21 @@ class TestDecodePreemptor(CustomTestCase):
             dict(ok, tree_supports_swa=True),
             dict(ok, tree_supports_mamba=True),
             dict(ok, attn_tp_size=2),
+            dict(ok, attn_cp_size=2),
             dict(ok, pp_size=2),
         ):
             with self.assertRaises(ValueError):
                 DecodePreemptor.maybe_create(wait_s=30.0, **common, **bad)
+
+    def test_reservation_expires_when_waiter_does_not_fit(self):
+        pre = DecodePreemptor(wait_s=30.0, quantum_tokens=512, max_per_req=2, dp_rank=0)
+        waiter = _req("w", input_len=100_000, queued_at=1.0)
+        victim = _running("v", input_len=200_000, output_len=6_000)
+        pre.on_preempted(_plan([waiter], [victim], have=0), [victim], now_s=100.0)
+        queue = [victim, waiter]
+        for _ in range(RESERVE_MAX_PASSES):
+            self.assertEqual(pre.promote_target(queue), [waiter, victim])
+        self.assertEqual(pre.promote_target(queue), queue)
 
 
 class TestPreemptDecodeRelease(CustomTestCase):
