@@ -537,6 +537,12 @@ class MinimaxM3Detector(BaseFormatDetector):
 
         if child_tag in parent_value:
             existing_value = parent_value[child_tag]
+            # An empty repeated element (<a>x</a><a></a>) does not make a list.
+            if child_value in ("", {}, []):
+                return
+            if existing_value in ("", {}, []):
+                parent_value[child_tag] = child_value
+                return
             if isinstance(existing_value, list):
                 existing_value.append(child_value)
             else:
@@ -561,7 +567,8 @@ class MinimaxM3Detector(BaseFormatDetector):
             }
         ]
 
-        for chunk in body.split(MINIMAX_NS_TOKEN):
+        chunks = body.split(MINIMAX_NS_TOKEN)
+        for index, chunk in enumerate(chunks):
             chunk = chunk.strip()
             if not chunk:
                 continue
@@ -573,6 +580,13 @@ class MinimaxM3Detector(BaseFormatDetector):
                     raise ValueError(f"unexpected closing tag: {tag}")
                 if stack[-1]["tag"] != tag:
                     if not any(frame["tag"] == tag for frame in stack[1:]):
+                        if self._close_follows(chunks[index + 1 :], stack[-1]["tag"]):
+                            logger.warning(
+                                "lenient MiniMax M3 close: dropped stray </%s> in <%s>",
+                                tag,
+                                stack[-1]["tag"],
+                            )
+                            continue
                         logger.warning(
                             "lenient MiniMax M3 close: </%s> closes <%s>",
                             tag,
@@ -617,6 +631,20 @@ class MinimaxM3Detector(BaseFormatDetector):
             frame = stack.pop()
             self._assign_child(stack[-1]["value"], frame["tag"], frame["value"])
         return stack[0]["value"]
+
+    def _close_follows(self, chunks: List[str], tag: str) -> bool:
+        # True when </tag> comes before any new <tag>: the open element's own
+        # close is still ahead, so a stray close before it can be dropped.
+        for chunk in chunks:
+            chunk = chunk.strip()
+            if not chunk.startswith("<"):
+                continue
+            closing = chunk.startswith("</")
+            gt = chunk.find(">")
+            name = chunk[2 if closing else 1 : gt if gt != -1 else len(chunk)]
+            if name.strip() == tag:
+                return closing
+        return False
 
     def _is_untyped_schema(self, schema: Any) -> bool:
         # No schema to resolve XML children against, e.g. the members of a

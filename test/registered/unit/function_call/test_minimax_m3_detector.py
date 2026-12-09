@@ -514,6 +514,75 @@ class TestMinimaxM3Malformed(CustomTestCase):
         self.assertEqual(calls, [{"name": "get_weather", "args": {"city": "Beijing"}}])
         self.assertEqual(_stream_segments(segments, self.tools), calls)
 
+    def test_stray_close_inside_a_nested_object_is_dropped(self):
+        # Seen in practice in a nested form argument: fields closed with </item>
+        # or another field's name, an empty repeat of a field, and a stray close
+        # whose element's own close still follows. Previously the stray close
+        # closed <fields> early and the call was returned as text.
+        field = {"type": "object", "properties": {"title": {"type": "string"}}}
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="ask",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "form": {
+                                "type": "object",
+                                "properties": {
+                                    "fields": {
+                                        "type": "object",
+                                        "additionalProperties": field,
+                                    }
+                                },
+                            }
+                        },
+                    },
+                ),
+            )
+        ]
+        segments = (
+            "<tool_call>",
+            '<invoke name="ask">',
+            "<form>",
+            "<fields>",
+            "<trigger>",
+            "<title>Which changes?",
+            "</title>",
+            "</item>",
+            "<cost>",
+            "<title>How to show cost?",
+            "</title>",
+            "</implementation>",
+            "<cost>",
+            "</cost>",
+            "</implementation>",
+            "</fields>",
+            "</form>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        calls, normal_text = _parse_segments(segments, tools)
+        self.assertEqual(
+            calls,
+            [
+                {
+                    "name": "ask",
+                    "args": {
+                        "form": {
+                            "fields": {
+                                "trigger": {"title": "Which changes?"},
+                                "cost": {"title": "How to show cost?"},
+                            }
+                        }
+                    },
+                }
+            ],
+        )
+        self.assertEqual(normal_text, "")
+        self.assertEqual(_stream_segments(segments, tools), calls)
+
     def test_stray_closing_tag_outside_any_parameter_stays_text(self):
         text = _wire(
             "<tool_call>",
