@@ -10,6 +10,7 @@ import unittest
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.streaming_session_kit import (
     AbortLeakReproKitMixin,
+    IdleRecordReclaimKitMixin,
     StreamingSessionKitMixin,
 )
 from sglang.test.server_fixtures.streaming_session_fixture import (
@@ -23,7 +24,7 @@ from sglang.test.test_utils import (
     DEFAULT_TARGET_MODEL_EAGLE3,
 )
 
-register_cuda_ci(est_time=358, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=359, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=691, suite="extra-a-test-1-gpu-large-amd")
 
 
@@ -69,8 +70,9 @@ class TestStreamingSessionEagleV2RetractLargePage(TestStreamingSession):
 
 
 class TestStreamingSessionAbortLeakRepro(
-    StreamingSessionServerBase, AbortLeakReproKitMixin
+    StreamingSessionServerBase, AbortLeakReproKitMixin, IdleRecordReclaimKitMixin
 ):
+    max_running_requests = 32
     extra_args = [
         "--chunked-prefill-size",
         str(ABORT_REPRO_CHUNKED_PREFILL_SIZE),
@@ -79,7 +81,7 @@ class TestStreamingSessionAbortLeakRepro(
         "--page-size",
         str(ABORT_REPRO_PAGE_SIZE),
         "--max-running-requests",
-        "32",
+        str(max_running_requests),
         "--log-level",
         "info",
     ]

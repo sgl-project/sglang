@@ -954,8 +954,9 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         return 0
 
     def session_records(self) -> dict[str, ReqKvInfo]:
-        """The KV records sessions own, by session id. Pool accounting counts them
-        as session-held, including while a request runs on one."""
+        """The KV records sessions own, by session id, oldest parked first. Pool
+        accounting counts them as session-held, including while a request runs
+        on one."""
         return {}
 
     def supports_prefix_sharing(self) -> bool:

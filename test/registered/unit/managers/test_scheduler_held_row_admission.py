@@ -1,7 +1,9 @@
 """A request that already holds a req_to_token row is not counted twice at admission (#38118, #35537),
-a parked chunked request lets no one be admitted ahead of it, and the shortest-prefill-first
-load scaling reaches admission."""
+a parked chunked request lets no one be admitted ahead of it, the shortest-prefill-first
+load scaling reaches admission, and a request no memory comes back for drops an idle
+session's record."""
 
+import inspect
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -50,7 +52,8 @@ class _Req:
         self.arrival_processed_tokens = 0
         self.cache_request_handle = None
         self.time_stats = SimpleNamespace(wait_queue_entry_time=0.0)
-        self.kv = SimpleNamespace(holds_kv=holds_row)
+        self.kv = SimpleNamespace(holds_kv=holds_row, holds_mamba=False)
+        self.session = None
         self.beam_group = None
         self.token_indices_to_pool = None
         self.input_embeds = input_embeds
@@ -92,12 +95,28 @@ class _ParkingAdder(_Adder):
         return req
 
 
+class _RefusingAdder(_Adder):
+    """Memory admits no request; ``result`` says whether it waits for memory."""
+
+    result = AddReqResult.NO_TOKEN
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.running_batch = (
+            inspect.signature(PrefillAdder).bind(*args, **kwargs).arguments
+        )["running_batch"]
+
+    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+        return self.result
+
+
 class _BatchBuilt(Exception):
     pass
 
 
 class TestHeldRowAdmission(CustomTestCase):
     def _scheduler(self, running, final_chunk, waiting, adder_class=_Adder):
+        """``final_chunk`` None: no chunked request."""
         s = Scheduler.__new__(Scheduler)
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
@@ -105,7 +124,7 @@ class TestHeldRowAdmission(CustomTestCase):
         s.waiting_queue = IndexedReqList(ListKind.WAITING)
         move(waiting, s.waiting_queue)
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        move([final_chunk], s.chunked_reqs)
+        move([final_chunk] if final_chunk is not None else [], s.chunked_reqs)
         s.min_free_slots_delayer = None
         s.invariant_checker = Mock()
         s.policy = Mock(
@@ -256,6 +275,46 @@ class TestHeldRowAdmission(CustomTestCase):
                             running_batch=ScheduleBatch(reqs=[]),
                         )
                 self.assertEqual(built.exception.args[0], ["first", "third"])
+
+    def _refused(self, result, running, idle_record):
+        """One pass whose request memory refuses; returns the scheduler."""
+        waiting = _Req(holds_row=False)
+        s = self._scheduler(running, None, [waiting], _RefusingAdder)
+        s.session_controller = Mock()
+        s.session_controller.release_idle_record.return_value = idle_record
+        s._abort_unavailable = Mock()
+        s._maybe_log_schedule_decision = Mock()
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(_RefusingAdder, "result", result),
+        ):
+            new_batch, _ = s._get_new_batch_prefill_raw(
+                prefill_delayer_single_pass=None,
+                running_batch=ScheduleBatch(reqs=running),
+            )
+        self.assertIsNone(new_batch)
+        return s
+
+    def test_refused_request_drops_an_idle_session_record_when_nothing_frees_memory(
+        self,
+    ):
+        """A request no memory comes back for makes an idle session drop its
+        record and waits for the next pass instead of spinning or aborting;
+        while running work will give memory back, records stay."""
+        for result in (AddReqResult.NO_TOKEN, AddReqResult.UNSCHEDULABLE):
+            with self.subTest(result=result):
+                s = self._refused(result, running=[], idle_record=True)
+                s.session_controller.release_idle_record.assert_called_once()
+                s._abort_unavailable.assert_not_called()
+                self.assertEqual(len(s.waiting_queue), 1)
+
+        s = self._refused(
+            AddReqResult.NO_TOKEN, running=[_Req(holds_row=True)], idle_record=True
+        )
+        s.session_controller.release_idle_record.assert_not_called()
+
+        s = self._refused(AddReqResult.UNSCHEDULABLE, running=[], idle_record=False)
+        s._abort_unavailable.assert_called_once()
 
 
 if __name__ == "__main__":
