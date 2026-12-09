@@ -1,15 +1,11 @@
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 import torch
 from torch.nn.parameter import Parameter
 
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.utils import (
-    NPUACLFormat,
-    get_grouped_matmul_swiglu_quant,
-    npu_format_cast,
-)
+from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 
 if TYPE_CHECKING:
@@ -669,18 +665,10 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
         pertoken_scale: Optional[torch.Tensor],
         group_list_type: int,
         swiglu_limit: float,
+        fused_op: Callable,
     ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
         """Return requantized activations and scales, or None for an empty rank."""
         w4a8 = isinstance(self, NPUW4A8Int8MoEMethod)
-        fused = get_grouped_matmul_swiglu_quant(require_w4a8=w4a8)
-        if fused is None:
-            quantization = "W4A8" if w4a8 else "W8A8"
-            raise RuntimeError(
-                "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 requires "
-                f"grouped_matmul_swiglu_quant for {quantization}. Verify the worker "
-                "is on Ascend A2/A3 and its sgl_kernel_npu wheel provides the "
-                f"{quantization} operator."
-            )
         device = hidden_states.device
         if hidden_states.ndim != 2:
             raise RuntimeError(
@@ -822,7 +810,7 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
             hidden_states, pertoken_scale = self.hidden_states_quantizer(hidden_states)
 
         group_list = expert_tokens.cumsum(0) if group_list_type == 1 else expert_tokens
-        return fused(
+        return fused_op(
             hidden_states,
             weight,
             weight_scale,

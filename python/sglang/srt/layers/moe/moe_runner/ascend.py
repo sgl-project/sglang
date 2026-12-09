@@ -38,7 +38,10 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW4A8MXFP4MoEMethod,
     NPUW8A8Int8MoEMethod,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import (
+    get_grouped_matmul_swiglu_quant,
+    is_npu_arch35,
+)
 from sglang.srt.runtime_context import get_parallel, process_model_config
 
 
@@ -166,7 +169,7 @@ class AscendRunnerCore(MoeRunnerCore):
 
         w13_kernel = config.layer.w13_kernel
         kernel = config.layer.w2_kernel
-        self._fused_int8_swiglu_limit: Optional[float] = None
+        self._fused_int8_swiglu_op = None
         swiglu_limit = config.swiglu_limit
         int8_methods = (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
         if envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get() and isinstance(
@@ -187,7 +190,8 @@ class AscendRunnerCore(MoeRunnerCore):
                     f"{config.activation=}, {config.is_gated=}, {config.gemm1_alpha=}, "
                     f"{config.gemm1_clamp_limit=}, {config.use_tp_all_gather_activation=}"
                 )
-            if swiglu_limit is None and isinstance(w13_kernel, NPUW4A8Int8MoEMethod):
+            w4a8 = isinstance(w13_kernel, NPUW4A8Int8MoEMethod)
+            if swiglu_limit is None and w4a8:
                 raise RuntimeError(
                     "W4A8 grouped_matmul_swiglu_quant requires swiglu_limit"
                 )
@@ -195,6 +199,17 @@ class AscendRunnerCore(MoeRunnerCore):
                 raise RuntimeError(
                     "grouped_matmul_swiglu_quant requires a finite positive "
                     f"swiglu_limit when specified, got {swiglu_limit}"
+                )
+            self._fused_int8_swiglu_op = get_grouped_matmul_swiglu_quant(
+                require_w4a8=w4a8
+            )
+            if self._fused_int8_swiglu_op is None:
+                quantization = "W4A8" if w4a8 else "W8A8"
+                raise RuntimeError(
+                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 requires "
+                    f"grouped_matmul_swiglu_quant for {quantization}. Verify the worker "
+                    "is on Ascend A2/A3 and its sgl_kernel_npu wheel provides the "
+                    f"{quantization} operator."
                 )
             self._fused_int8_swiglu_limit = swiglu_limit or 0.0
             self.activation = None
@@ -317,11 +332,6 @@ class AscendRunnerCore(MoeRunnerCore):
         """
         x = runner_input.hidden_states
         if runner_input.mega_moe is not None:
-            if self._fused_int8_swiglu_limit is not None:
-                raise RuntimeError(
-                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 is incompatible "
-                    "with MegaMoE, which executes its own expert GEMMs"
-                )
             return AscendRunnerOutput(
                 run_mega_moe(x, self.config, runner_input.mega_moe)
             )
@@ -331,15 +341,15 @@ class AscendRunnerCore(MoeRunnerCore):
 
         w13_kernel = self.config.layer.w13_kernel
 
-        swiglu_limit = self._fused_int8_swiglu_limit
-        if swiglu_limit is not None:
+        if self._fused_int8_swiglu_op is not None:
             fused_output = w13_kernel.apply_fused_int8_gmm1_swiglu(
                 quant_info,
                 x,
                 expert_tokens,
                 pertoken_scale=runner_input.hidden_states_scale,
                 group_list_type=group_list_type,
-                swiglu_limit=swiglu_limit,
+                swiglu_limit=self._fused_int8_swiglu_limit,
+                fused_op=self._fused_int8_swiglu_op,
             )
             if fused_output is None:
                 # This rank received no tokens but must still participate in combine.

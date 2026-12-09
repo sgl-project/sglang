@@ -17,6 +17,7 @@ from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerCore, TritonRunn
 from sglang.srt.layers.moe.utils import (
     MoeRunnerBackendLike,
     get_moe_a2a_backend,
+    get_moe_ascend_ops_config,
     get_moe_runner_backend,
     register_moe_runner_backend_name,
     resolve_moe_runner_backend,
@@ -97,8 +98,11 @@ class MoeRunner:
 
         if (
             a2a_backend.is_ascend_fuseep()
-            and envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get()
-        ):
+            or (
+                a2a_backend.is_ascend_ops()
+                and get_moe_ascend_ops_config().uses_fused_op
+            )
+        ) and envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get():
             from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
                 NPUW4A8Int8MoEMethod,
                 NPUW8A8Int8MoEMethod,
@@ -108,9 +112,14 @@ class MoeRunner:
                 getattr(config.layer, "w13_kernel", None),
                 (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod),
             ):
+                backend = (
+                    "ascend_fuseep"
+                    if a2a_backend.is_ascend_fuseep()
+                    else "ascend_ops fused_op (MegaMoE)"
+                )
                 raise RuntimeError(
                     "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 is incompatible "
-                    "with ascend_fuseep, which executes its own expert GEMMs"
+                    f"with {backend}, which executes its own expert GEMMs"
                 )
 
         self.fused_func = None

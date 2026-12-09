@@ -15,7 +15,7 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu import utils
 from sglang.srt.hardware_backend.npu.quantization import moe_methods
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig, ascend
-from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.moe.utils import AscendOpsConfig, MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.quantization.modelslim.modelslim import (
     ModelSlimConfig,
     ModelSlimFusedMoEMethod,
@@ -111,7 +111,7 @@ class TestInt8MoEFusion(unittest.TestCase):
         )
         self.loader = self.enterContext(
             patch.object(
-                moe_methods,
+                ascend,
                 "get_grouped_matmul_swiglu_quant",
                 return_value=self.fused,
             )
@@ -155,6 +155,7 @@ class TestInt8MoEFusion(unittest.TestCase):
                 self.assertIs(kwargs["pertoken_scale"], self.qscale)
                 self.assertEqual(kwargs["group_list_type"], kind)
                 self.assertIs(out.hidden_states, self.w2.apply.return_value)
+        self.loader.assert_called_once_with(require_w4a8=True)
         self.w13.apply.assert_not_called()
         runner.activation._apply_activation.assert_not_called()
 
@@ -257,18 +258,14 @@ class TestInt8MoEFusion(unittest.TestCase):
                 (x, scale, None, None, counts), self.info, self.config, {}
             )
 
-    def test_missing_operator_rejects_both_quantization_formats(self):
+    def test_missing_operator_rejects_both_quantization_formats_at_init(self):
         self.loader.return_value = None
         for w4a8 in (True, False):
             with self.subTest(w4a8=w4a8):
                 if not w4a8:
                     self._use_w8a8_weights()
-                runner_input = ascend.AscendRunnerInput(
-                    self.x, self.scale, torch.tensor([2, 0, 1]), 1
-                )
-                self._assert_rejected_before_gmm2(
-                    runner_input, "W4A8" if w4a8 else "W8A8"
-                )
+                with self.assertRaisesRegex(RuntimeError, "W4A8" if w4a8 else "W8A8"):
+                    ascend.AscendRunnerCore(self.config)
                 self.loader.assert_called_with(require_w4a8=w4a8)
 
     def test_w8a8_rejects_compensated_weights(self):
@@ -279,13 +276,26 @@ class TestInt8MoEFusion(unittest.TestCase):
         )
         self._assert_rejected_before_gmm2(runner_input)
 
-    def test_mega_moe_cannot_bypass_required_fusion(self):
-        runner_input = ascend.AscendRunnerInput(
-            self.x, self.scale, torch.tensor([2, 0, 1]), 1, mega_moe=Mock()
-        )
-        with patch.object(ascend, "run_mega_moe") as mega_moe:
-            self._assert_rejected_before_gmm2(runner_input, "MegaMoE")
-            mega_moe.assert_not_called()
+    def test_mega_moe_in_either_phase_rejects_required_fusion_at_init(self):
+        """A fused phase can release weights needed by the other phase."""
+        method = ModelSlimFusedMoEMethod(ModelSlimConfig())
+        for ops_config in (
+            AscendOpsConfig(decode="fused_op"),
+            AscendOpsConfig(prefill="fused_op"),
+            AscendOpsConfig(prefill="fused_op", decode="fused_op"),
+        ):
+            with (
+                self.subTest(ops_config=ops_config),
+                get_flags().moe.override(
+                    runner_backend=MoeRunnerBackend.ASCEND,
+                    a2a_backend=MoeA2ABackend.ASCEND_OPS,
+                    moe_ascend_ops_config=ops_config,
+                ),
+                self.assertRaisesRegex(RuntimeError, "MegaMoE"),
+            ):
+                method.create_moe_runner(
+                    self.config.layer, MoeRunnerConfig(swiglu_limit=10.0)
+                )
 
     def test_fuseep_cannot_bypass_required_fusion(self):
         self._use_w8a8_weights()
