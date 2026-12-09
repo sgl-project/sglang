@@ -109,3 +109,21 @@ def test_other_inkling_archs_keep_attention_dp(monkeypatch):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_offset_joiner_fails_at_arg_resolution(monkeypatch):
+    with pytest.raises(ValueError, match="attention data parallelism"):
+        _override_hook(
+            monkeypatch, attn_dp_size=1, ep_join_mode="recover", ep_join_rank_offset=4
+        )
+
+
+def test_encoder_offset_joiner_is_accepted(monkeypatch):
+    overrides = _override_hook(
+        monkeypatch,
+        attn_dp_size=1,
+        ep_join_mode="recover",
+        ep_join_rank_offset=4,
+        encoder_only=True,
+    )
+    assert overrides["tool_call_parser"] == "inkling2"
