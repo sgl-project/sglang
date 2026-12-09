@@ -16,8 +16,11 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=40, stage="base-b", runner_config="1-gpu-small")
 
-if not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)):
-    pytest.skip("SM120 required", allow_module_level=True)
+# A marker, not pytest.skip(): the suite runs this file as a script.
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)),
+    reason="SM120 required",
+)
 
 EPS = 1e-6
 
@@ -111,6 +114,53 @@ def test_hc_boundary_cuda_graph(rows: int):
     g.replay()
     for got, want in zip(captured, expected):
         assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 8])
+@torch.inference_mode()
+def test_hc_boundary_in_place_combine_matches_separate_output(rows: int):
+    """x_out aliasing x must not apply the residual update twice."""
+    gen = torch.Generator(device="cuda").manual_seed(700 + rows)
+    st = _make_stage(gen)
+    residual = torch.randn(
+        (rows, 8192), dtype=torch.bfloat16, device="cuda", generator=gen
+    )
+    block_out = torch.randn(
+        (rows, 2048), dtype=torch.bfloat16, device="cuda", generator=gen
+    )
+    gate = torch.randn((rows, 4), dtype=torch.float32, device="cuda", generator=gen)
+    args = (st["norm_w"], st["down"], st["up"], st["inject"], EPS)
+    expected = hc_boundary_sm120(residual, *args, combine=(block_out, gate))
+    in_place = residual.clone()
+    got = hc_boundary_sm120(in_place, *args, combine=(block_out, gate), x_out=in_place)
+    assert got[1] is in_place
+    for g, want in zip(got, expected):
+        assert torch.equal(g, want)
+
+
+@pytest.mark.parametrize("rows", [1, 4])
+@torch.inference_mode()
+def test_sm120_gate_combine_falls_back_for_non_bf16_or_strided_outputs(rows: int):
+    from sglang.srt.layers.hyperconnection import _apply_sm120_gate
+
+    gen = torch.Generator(device="cuda").manual_seed(800 + rows)
+    residual = torch.randn(
+        (rows, 8192), dtype=torch.bfloat16, device="cuda", generator=gen
+    )
+    wide = torch.randn((rows, 4096), dtype=torch.bfloat16, device="cuda", generator=gen)
+    block_out = wide[:, ::2]
+    gate = torch.randn((rows, 4), dtype=torch.float32, device="cuda", generator=gen)
+    expected = hc_boundary_apply_sm120(block_out.contiguous(), residual, gate)
+    # Strided BF16 is made contiguous for the kernel.
+    assert not block_out.is_contiguous()
+    assert torch.equal(_apply_sm120_gate(block_out, residual, gate), expected)
+    # FP32 takes the torch path: the same math, within one BF16 rounding.
+    fp32 = _apply_sm120_gate(block_out.float(), residual, gate)
+    assert fp32.dtype == torch.bfloat16
+    torch.testing.assert_close(fp32, expected, atol=1.6e-2, rtol=8e-3)
+    out = torch.empty_like(residual)
+    assert _apply_sm120_gate(block_out.float(), residual, gate, out) is out
+    assert torch.equal(out, fp32)
 
 
 def test_sm120_gate_follows_attention_tp_slicing(monkeypatch):

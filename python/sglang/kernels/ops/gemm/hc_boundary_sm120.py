@@ -55,10 +55,15 @@ def hc_boundary_sm120(
         if inject is not None
         else None
     )
+    copy_back = None
     if combine is not None:
         y, gate_in = combine
         if x_out is None:
             x_out = torch.empty_like(x)
+        elif x_out.untyped_storage().data_ptr() == x.untyped_storage().data_ptr():
+            # Every block reads all of x; writing the combine in place would let a
+            # late block apply the residual update twice.
+            copy_back, x_out = x_out, torch.empty_like(x)
     else:
         y, gate_in, x_out = x, x, x
     _module().hc_boundary(
@@ -78,6 +83,8 @@ def hc_boundary_sm120(
         int(combine is not None),
         int(inject is not None),
     )
+    if copy_back is not None:
+        x_out = copy_back.copy_(x_out)
     return mixed, x_out, normed, gate
 
 

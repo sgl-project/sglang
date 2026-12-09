@@ -29,6 +29,37 @@ class _SM120Gate(NamedTuple):
         return [_SM120Gate(dots) for dots in self.dots.tensor_split(sections)]
 
 
+def _apply_sm120_gate(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    dots: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Combine with fused-mix gate dots: bf16(R + 2 * sigmoid(dots / hc) * y).
+
+    The SM120 kernel takes contiguous BF16 operands; anything else (an FP32 or
+    otherwise non-BF16 block output, a strided residual) uses the same math in torch.
+    """
+    if (
+        block_output.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and residual.is_contiguous()
+        and (out is None or out.is_contiguous())
+    ):
+        from sglang.kernels.ops.gemm.hc_boundary_sm120 import hc_boundary_apply_sm120
+
+        return hc_boundary_apply_sm120(block_output.contiguous(), residual, dots, out)
+    hc = dots.shape[-1]
+    weight = 2 * torch.sigmoid(dots.float() / hc)
+    combined = (
+        residual.unflatten(-1, (hc, -1)).float()
+        + weight.unsqueeze(-1) * block_output.float().unsqueeze(-2)
+    ).flatten(-2)
+    if out is None:
+        return combined.to(residual.dtype)
+    return out.copy_(combined)
+
+
 class _PendingCombine(NamedTuple):
     """A combine deferred into the next stage's fused SM120 mix, which writes
     the combined streams into the placeholder handed out in its place."""
@@ -339,12 +370,8 @@ class GatedResidual(nn.Module):
             fused = self._sm120_boundary_mix(hyper_input, normalized_input)
             if fused is not None:
                 return fused
-            from sglang.kernels.ops.gemm.hc_boundary_sm120 import (
-                hc_boundary_apply_sm120,
-            )
-
             pending = normalized_input
-            hc_boundary_apply_sm120(
+            _apply_sm120_gate(
                 pending.block_output, pending.residual, pending.gate.dots, hyper_input
             )
             normalized_input = None
@@ -540,13 +567,7 @@ class GatedResidual(nn.Module):
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
         if isinstance(partials, _SM120Gate):
-            from sglang.kernels.ops.gemm.hc_boundary_sm120 import (
-                hc_boundary_apply_sm120,
-            )
-
-            return hc_boundary_apply_sm120(
-                block_output.contiguous(), hyper_input, partials.dots
-            )
+            return _apply_sm120_gate(block_output, hyper_input, partials.dots)
         if partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,
