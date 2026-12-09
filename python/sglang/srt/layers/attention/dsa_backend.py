@@ -1209,6 +1209,14 @@ class DeepseekSparseAttnBackend(
                     False,
                 )
             )
+            self._triton_sparse_mla_prefill_entry = (
+                self._forward_triton_sparse_mla,
+                None,
+            )
+            self._triton_sparse_mla_decode_entry = (
+                self._forward_triton_sparse_mla,
+                0,
+            )
             disagg = get_disagg()
             if self.dsa_prefill_impl == "triton_sparse_mla":
                 if (
@@ -1217,8 +1225,9 @@ class DeepseekSparseAttnBackend(
                 ):
                     self._validate_triton_phase("prefill")
                 else:
-                    self._forward_triton_prefill = (
-                        self._validate_then_forward_triton_prefill
+                    self._triton_sparse_mla_prefill_entry = (
+                        self._validate_then_forward_triton_sparse_mla_prefill,
+                        None,
                     )
             if self.dsa_decode_impl == "triton_sparse_mla":
                 if (
@@ -1227,8 +1236,9 @@ class DeepseekSparseAttnBackend(
                 ):
                     self._validate_triton_phase("decode")
                 else:
-                    self._forward_triton_decode = (
-                        self._validate_then_forward_triton_decode
+                    self._triton_sparse_mla_decode_entry = (
+                        self._validate_then_forward_triton_sparse_mla_decode,
+                        0,
                     )
 
         # Q8KV8 per-call device-tensor caches, populated lazily on the first
@@ -3303,10 +3313,10 @@ class DeepseekSparseAttnBackend(
                         ).to(torch.int32)
                         if q_rope is not None:
                             q_all = concat_mla_absorb_q_general(q_nope, q_rope)
-                        forward_triton = (
-                            self._forward_triton_decode
+                        forward_triton, triton_union = (
+                            self._triton_sparse_mla_decode_entry
                             if phase == "decode"
-                            else self._forward_triton_prefill
+                            else self._triton_sparse_mla_prefill_entry
                         )
                         return forward_triton(
                             q_all=q_all,
@@ -3316,7 +3326,7 @@ class DeepseekSparseAttnBackend(
                             v_head_dim=layer.v_head_dim,
                             topk_length=metadata.dsa_cache_seqlens_int32,
                             attn_sink=attn_sink,
-                            union=0 if phase == "decode" else None,
+                            union=triton_union,
                         )
 
                 # bf16 path: `flashmla_sparse` and `triton_sparse_mla` take the
@@ -3336,10 +3346,10 @@ class DeepseekSparseAttnBackend(
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if dsa_impl == "triton_sparse_mla":
-                forward_triton = (
-                    self._forward_triton_decode
+                forward_triton, triton_union = (
+                    self._triton_sparse_mla_decode_entry
                     if phase == "decode"
-                    else self._forward_triton_prefill
+                    else self._triton_sparse_mla_prefill_entry
                 )
                 return forward_triton(
                     q_all=q_all,
@@ -3349,7 +3359,7 @@ class DeepseekSparseAttnBackend(
                     v_head_dim=layer.v_head_dim,
                     topk_length=metadata.dsa_cache_seqlens_int32,
                     attn_sink=attn_sink,
-                    union=0 if phase == "decode" else None,
+                    union=triton_union,
                 )
             return self._forward_flashmla_sparse(
                 q_all=q_all,
@@ -3563,7 +3573,8 @@ class DeepseekSparseAttnBackend(
         if dsa_impl == "triton_sparse_mla":
             if q_all is None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
-            return self._forward_triton_decode(
+            forward_triton, triton_union = self._triton_sparse_mla_decode_entry
+            return forward_triton(
                 q_all=q_all,
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
@@ -3571,7 +3582,7 @@ class DeepseekSparseAttnBackend(
                 v_head_dim=layer.v_head_dim,
                 topk_length=metadata.dsa_cache_seqlens_int32,
                 attn_sink=attn_sink,
-                union=0,
+                union=triton_union,
             )
         elif dsa_impl == "flashmla_sparse":
             if q_rope is not None:
@@ -4268,14 +4279,18 @@ class DeepseekSparseAttnBackend(
                     f"attn_dcp_size > 1 (got {get_parallel().attn_dcp_size})."
                 )
 
-    def _validate_then_forward_triton_prefill(self, *args, **kwargs) -> torch.Tensor:
+    def _validate_then_forward_triton_sparse_mla_prefill(
+        self, *args, **kwargs
+    ) -> torch.Tensor:
         self._validate_triton_phase("prefill")
-        self._forward_triton_prefill = self._forward_triton_sparse_mla
+        self._triton_sparse_mla_prefill_entry = (self._forward_triton_sparse_mla, None)
         return self._forward_triton_sparse_mla(*args, **kwargs)
 
-    def _validate_then_forward_triton_decode(self, *args, **kwargs) -> torch.Tensor:
+    def _validate_then_forward_triton_sparse_mla_decode(
+        self, *args, **kwargs
+    ) -> torch.Tensor:
         self._validate_triton_phase("decode")
-        self._forward_triton_decode = self._forward_triton_sparse_mla
+        self._triton_sparse_mla_decode_entry = (self._forward_triton_sparse_mla, 0)
         return self._forward_triton_sparse_mla(*args, **kwargs)
 
     def _forward_triton_sparse_mla(
@@ -4385,9 +4400,6 @@ class DeepseekSparseAttnBackend(
             attn_sink=attn_sink,
             union=union,
         )
-
-    _forward_triton_prefill = _forward_triton_sparse_mla
-    _forward_triton_decode = _forward_triton_sparse_mla
 
     def _forward_flashinfer_sparse_mla(
         self,
