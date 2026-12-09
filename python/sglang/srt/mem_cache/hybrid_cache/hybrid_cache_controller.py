@@ -62,6 +62,8 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 
 from sglang.srt.mem_cache.utils import get_storage_hash_str
+# msfp kvpool-l3swa (L3SWA-1): SGLANG_MSFP_L3_SWALOAD=1, see mem_cache/msfp_l3swa.py.
+from sglang.srt.mem_cache import msfp_l3swa as _msfp_l3swa
 from sglang.srt.utils import broadcast_pyobj
 
 logger = logging.getLogger(__name__)
@@ -1376,6 +1378,8 @@ class HybridCacheController(BaseHiCacheController):
             storage_read_metadata=storage_read_metadata,
             kv_event_metadata_builder=kv_event_metadata_builder,
         )
+        # kvpool-l3swa: device-Full head pages (scheduler thread, before the query thread sees it).
+        operation.msfp_dev_head_pages = self.__dict__.pop("_msfp_l3swa_next_head", 0)
         self.prefetch_queue.put(operation)
         return operation
 
@@ -1754,7 +1758,25 @@ class HybridCacheController(BaseHiCacheController):
             return hash_value, kv_hit_pages * self.page_size
 
         extra_info = self._storage_read_extra_info(operation)
-        if operation.pool_transfers:
+        msfp_head = getattr(operation, "msfp_dev_head_pages", 0)
+        hit_result = None
+        if msfp_head > 0:
+            # kvpool-l3swa: the head is device-resident Full (never in L3 under excl);
+            # window pools are checked for real, so the TRAILING scan finds the window.
+            msfp_t = time.monotonic()
+            hit_result = _msfp_l3swa.backend_query(
+                self.storage_backend,
+                hash_value,
+                operation.pool_transfers,
+                extra_info,
+                msfp_head,
+            )
+            operation.msfp_l3swa_q_s = time.monotonic() - msfp_t
+            if hit_result is None:
+                operation.msfp_dev_head_pages = msfp_head = 0
+        if hit_result is not None:
+            pass
+        elif operation.pool_transfers:
             hit_result = self.storage_backend.batch_exists_v2(
                 hash_value, operation.pool_transfers, extra_info
             )
@@ -1779,6 +1801,10 @@ class HybridCacheController(BaseHiCacheController):
         for transfer in operation.pool_transfers or ():
             if transfer.name in pool_hits:
                 operation.query_pool_hit_pages[transfer.name] = pool_hits[transfer.name]
+        if msfp_head > 0:
+            # The head's KV "presence" is device residency, not L3 evidence: no pool
+            # learns from this query (an absent verdict skips the belief heal).
+            operation.query_pool_hit_pages = {}
 
         return (
             hash_value[:kv_hit_pages],

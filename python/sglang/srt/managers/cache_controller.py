@@ -86,6 +86,48 @@ def storage_model_name(
     return "-".join(part for part in parts if part)
 
 
+
+# ---- msfp kvpool-l3-pario helpers (env gate SGLANG_MSFP_L3_PARIO, default 4; 1 = stock serial loop) ----
+import os as _msfp_os
+from concurrent.futures import ThreadPoolExecutor as _MsfpTPE
+
+
+def _msfp_pario_threads() -> int:
+    try:
+        return max(1, int(_msfp_os.environ.get("SGLANG_MSFP_L3_PARIO", "4")))
+    except ValueError:
+        return 1
+
+
+def _msfp_pario_pool(ctrl, n: int):
+    pool = getattr(ctrl, "_msfp_pario_executor", None)
+    if pool is None:
+        pool = _MsfpTPE(max_workers=n, thread_name_prefix="hicache-l3-pario")
+        ctrl._msfp_pario_executor = pool
+        ctrl._msfp_pario_stats = [0, 0, 0.0, time.monotonic()]  # ops, pages, busy s, last log
+        logger.info("msfp kvpool-l3-pario: %d parallel L3 batches per rank", n)
+    return pool
+
+
+def _msfp_pario_account(ctrl, pages: int, secs: float) -> None:
+    # Per-rank L3 load rate while loading: bytes per page from the host pool
+    # (K+V, this rank's heads), logged at most every 60 s.
+    st = ctrl._msfp_pario_stats
+    st[0] += 1
+    st[1] += pages
+    st[2] += secs
+    now = time.monotonic()
+    if now - st[3] >= 60.0 and st[2] > 0:
+        # Mooncake's gb_per_page is the K size of one page (GiB); MHA stores K and V.
+        be = getattr(ctrl, "storage_backend", None)
+        gbpp = getattr(be, "gb_per_page", None) or 0.0
+        page_bytes = gbpp * (1 << 30) * (1 if getattr(be, "is_mla_backend", False) else 2)
+        logger.info(
+            "msfp kvpool-l3-pario: ops=%d pages=%d busy=%.2fs load_rate=%.2f GB/s/rank",
+            st[0], st[1], st[2], st[1] * page_bytes / st[2] / 1e9,
+        )
+        st[3] = now
+
 class LayerLoadingEvent:
     def __init__(self, num_layers: int):
         self._num_layers = num_layers
@@ -1457,6 +1499,98 @@ class HiCacheController:
         return positions[hits] if hits < len(positions) else len(hash_values)
 
     def _page_transfer(self, operation: PrefetchOperation) -> int:
+        # msfp kvpool-l3-pario: issue the L3 batches of one operation on a small
+        # thread pool (the Mooncake batch_get_into call releases the GIL), so one
+        # rank keeps several 32 MiB reads in flight instead of one. Acks are still
+        # emitted one per batch, in batch order, with the same cumulative
+        # completed_tokens as the serial loop: a batch after the first incomplete
+        # one never counts. Batches already in flight past a miss may write host
+        # pages beyond the completed region; those pages belong to this operation
+        # and are released only after its completed_req ack, which waits for them.
+        n = _msfp_pario_threads()
+        if n > 1 and len(operation.hash_value) > STORAGE_BATCH_SIZE:
+            return self._page_transfer_pario(operation, n)
+        return self._page_transfer_serial(operation)
+
+    def _page_transfer_pario(self, operation: PrefetchOperation, n: int) -> int:
+        t0 = time.perf_counter()
+        prefix_keys = operation.prefix_keys
+        kv_derived_transfers = [
+            transfer
+            for transfer in getattr(operation, "pool_transfers", None) or []
+            if transfer.indices_from_pool == PoolName.KV
+        ]
+        batches = []
+        for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
+            batch_hashes = operation.hash_value[i : i + STORAGE_BATCH_SIZE]
+            batch_host_indices = operation.host_indices[
+                i * self.page_size : (i + len(batch_hashes)) * self.page_size
+            ]
+            batches.append((batch_hashes, batch_host_indices, prefix_keys))
+            if prefix_keys is not None:
+                prefix_keys = prefix_keys + batch_hashes
+        # Lowest batch index that missed: later batches not yet started are skipped,
+        # earlier ones always run (so a miss never hides an earlier batch's pages).
+        stop_at = [len(batches)]
+        stop_lock = threading.Lock()
+
+        def run(j):
+            with stop_lock:
+                if j > stop_at[0]:
+                    return -1
+            if operation.is_terminated() or self.storage_stop_event.is_set():
+                return -1
+            batch_hashes, batch_host_indices, pk = batches[j]
+            try:
+                hit = self._page_transfer_kv_batch(
+                    operation,
+                    batch_hashes,
+                    batch_host_indices,
+                    HiCacheStorageExtraInfo(prefix_keys=pk),
+                    kv_derived_transfers,
+                )
+            except Exception:
+                logger.exception(
+                    "HiCache prefetch transfer failed for request %s",
+                    operation.request_id,
+                )
+                hit = 0
+            if hit != len(batch_hashes):
+                with stop_lock:
+                    stop_at[0] = min(stop_at[0], j)
+            return hit
+
+        pool = _msfp_pario_pool(self, n)
+        futures = [pool.submit(run, j) for j in range(len(batches))]
+        all_success = True
+        completed_pages = 0
+        for j, fut in enumerate(futures):
+            try:
+                hit = fut.result()
+            except Exception:
+                logger.exception(
+                    "HiCache prefetch transfer failed for request %s",
+                    operation.request_id,
+                )
+                hit = 0
+            if all_success:
+                if hit < 0:
+                    all_success = False
+                else:
+                    completed_pages += hit
+                    if hit != len(batches[j][0]):
+                        all_success = False
+            self.prefetch_sync_queue.put(
+                PrefetchAck(
+                    rid=operation.request_id,
+                    completed_tokens=completed_pages * self.page_size,
+                    operation=operation,
+                )
+            )
+        _msfp_pario_account(self, completed_pages, time.perf_counter() - t0)
+        return completed_pages
+
+    def _page_transfer_serial(self, operation: PrefetchOperation) -> int:
         # Transfer batch by batch
         prefix_keys = operation.prefix_keys
         kv_derived_transfers = [

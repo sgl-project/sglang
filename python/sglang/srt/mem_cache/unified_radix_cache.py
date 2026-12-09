@@ -166,6 +166,9 @@ from sglang.srt.utils.rank_consensus_checker import rank_consensus
 import os as _msfp_os
 import time as _msfp_time
 
+# msfp kvpool-l3swa (L3SWA-1): SGLANG_MSFP_L3_SWALOAD=1, see mem_cache/msfp_l3swa.py.
+from sglang.srt.mem_cache import msfp_l3swa as _msfp_l3swa
+
 # msfp kvpool-cap (KVPOOL-2), lever (i): SGLANG_MSFP_L3_TOUCH=<seconds> (0 = off).
 # Mooncake evicts by lease deadline (last put / exist / get). Pages a request hits
 # in device L1 are never queried in L3, so a live lane's L1-resident prefix ages
@@ -735,6 +738,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 # drop-newest and punch storage holes.
                 write_backlog_cap=2 * self.token_to_kv_pool_allocator.size_full,
             )
+            if _msfp_l3swa.ENABLED:
+                _msfp_l3swa.engage(self)
         # State initialization
         if self.buffer_pipeline is not None:
             self.cache_controller.host_write_staged_tokens_fn = lambda: (
@@ -3355,6 +3360,22 @@ class UnifiedRadixCache(BasePrefixCache):
 
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
+        msfp_l3swa_on = buffer_mode and _msfp_l3swa.active()
+        if msfp_l3swa_on:
+            # kvpool-l3swa: the device-Full head counts as KV-present in the L3 query.
+            msfp_drop = assume_stored and _msfp_l3swa._NO_ASSUME
+            if msfp_drop:
+                assume_stored = False
+            msfp_head = (
+                0
+                if assume_stored
+                else _msfp_l3swa.head_pages(
+                    self, prefetch_key, matched_prefix_tokens, extra_key, cache_salt,
+                    storage_start,
+                )
+            )
+            _msfp_l3swa.on_submit(self, msfp_head, msfp_drop)
+            self.cache_controller._msfp_l3swa_next_head = msfp_head
         # Built after the hit query, from its hit page keys; passed only when
         # this shard publishes, keeping every other call shape.
         event_kwargs = {}
@@ -3383,6 +3404,8 @@ class UnifiedRadixCache(BasePrefixCache):
             ),
             **event_kwargs,
         )
+        if msfp_l3swa_on:
+            self.cache_controller.__dict__.pop("_msfp_l3swa_next_head", None)
         operation = submission.operation
         if operation is None:
             assert submission.decision is not None
@@ -3694,6 +3717,8 @@ class UnifiedRadixCache(BasePrefixCache):
             request, operation, hash_value, host_indices
         ):
             # Hybrid all-or-nothing check failed; result already discarded.
+            if _msfp_l3swa.active():
+                _msfp_l3swa.on_staged(self, operation, ok=False)
             return
 
         allocated_tokens = len(host_indices)
@@ -3713,6 +3738,8 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.buffer_pipeline is not None:
             # No graft: release the rank-local tail beyond the synced usable
             # length, then park the bounce for admission-time consumption.
+            if _msfp_l3swa.active():
+                _msfp_l3swa.on_staged(self, operation, ok=True)
             return self.buffer_pipeline.stage_completed_prefetch(
                 request, completed_tokens, hash_value
             )
@@ -4490,6 +4517,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     parked.popleft()
             for operation in _drain_queue(cc.prefetch_hit_queue, n_storage_hit):
                 self._invalidate_absent_from_hit_query(operation)
+                if buffer_mode and _msfp_l3swa.active():
+                    _msfp_l3swa.on_hit(self, operation)
                 request = operation.handle
                 hit_tokens = operation.storage_hit_count
                 info = self.ongoing_prefetch.get(request)
@@ -5229,6 +5258,11 @@ class UnifiedRadixCache(BasePrefixCache):
         """None means admission retries without committing a load: buffer
         mode, or a host-only anchor whose previous load-back is still in flight."""
         if self.buffer_pipeline is not None:
+            if _msfp_l3swa.active():
+                msfp_pre = _msfp_l3swa.on_load_back_pre(self, params)
+                out = self.buffer_pipeline.init_load_back(params)
+                _msfp_l3swa.on_load_back_post(self, params, msfp_pre, out)
+                return out
             return self.buffer_pipeline.init_load_back(params)
         best_match_node_id = params.best_match_node
         mem_quota = params.mem_quota

@@ -42,6 +42,8 @@ SETUP_TIMEOUT = 600  # 10min
 DEFAULT_TENANT_ID = "default"
 
 logger = logging.getLogger(__name__)
+# msfp kvpool-l3res (KVPOOL-7): set-path residence counters (measurement only).
+_MSFP_L3RES_COUNT = os.environ.get("SGLANG_MSFP_L3RES_COUNT", "1") == "1"
 
 
 class MooncakeHostTensorAllocator(HostTensorAllocator):
@@ -1532,6 +1534,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             return {}
 
         exist_result = self._batch_exist(all_key_strs) if is_set else None
+        if exist_result is not None and _MSFP_L3RES_COUNT:
+            try:
+                self._msfp_l3res_count(transfers, prepared, exist_result)
+            except Exception as e:  # measurement only
+                logger.warning("msfp kvpool-l3res count failed: %r", e)
         for host_pool, host_indices, key_strs, key_multiplier, start in buffer_requests:
             pool_ptrs, pool_sizes = self._build_pool_buffer_meta(
                 host_pool=host_pool,
@@ -1852,6 +1859,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # its trace_id/span_id reach the bridge so backup spans correlate to
         # the (real or virtual) root.
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
+            msfp_page_hashes = list(keys)
             # Apply config prefix if available.
             keys = self._tag_keys(keys)
 
@@ -1865,6 +1873,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 else None
             )
             exist_result = self._batch_exist(key_strs)
+            if _MSFP_L3RES_COUNT:
+                try:
+                    self._msfp_l3res_kv(msfp_page_hashes, exist_result, key_multiplier)
+                except Exception as e:  # measurement only
+                    logger.warning("msfp kvpool-l3res count failed: %r", e)
 
             set_keys = []
             set_buffer_ptrs = []
@@ -2216,6 +2229,81 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             list(page_hashes), PoolTransfer(name=pool_name)
         )
         return self._tag_keys(comp)
+
+    # ---- msfp kvpool-l3res (KVPOOL-7): set-path residence counters ------------
+    # The set path exist-checks every object before the put, so a page that is
+    # present costs a lease refresh and no bytes. Per pool: pages written and pages
+    # found present; the KV pool split into rewrites of covered device victims
+    # (tagged by the pipeline, msfp_rw_tag) and fresh writes. rw_present / rw_pages
+    # = covered L3 copies still alive at their device eviction; fresh_present =
+    # fresh victims whose content was already stored (a belief miss).
+    def msfp_rw_tag(self, page_hashes) -> None:
+        tags = getattr(self, "_msfp_rw_tags", None)
+        if tags is None:
+            tags = self._msfp_rw_tags = {}
+        if len(tags) > 2_000_000:
+            tags.clear()
+        for h in page_hashes:
+            tags[h] = tags.get(h, 0) + 1
+
+    def _msfp_l3res_ctr_get(self):
+        c = getattr(self, "_msfp_l3res_ctr", None)
+        if c is None:
+            import time as _t
+
+            c = self._msfp_l3res_ctr = {"t_log": _t.monotonic(), "calls": 0}
+        return c
+
+    def _msfp_l3res_kv(self, page_hashes, exist, mult) -> None:
+        """KV pool (batch_set_v1 or v2): split pages into tagged rewrites and fresh writes."""
+        c = self._msfp_l3res_ctr_get()
+        tags = getattr(self, "_msfp_rw_tags", None)
+        mult = max(int(mult), 1)
+        for i, h in enumerate(page_hashes):
+            p = all(x == 1 for x in exist[i * mult : (i + 1) * mult])
+            k = "kv_fresh"
+            if tags:
+                r = tags.get(h)
+                if r is not None:
+                    k = "kv_rw"
+                    if r <= 1:
+                        tags.pop(h, None)
+                    else:
+                        tags[h] = r - 1
+            c[k + "_pages"] = c.get(k + "_pages", 0) + 1
+            c[k + "_present"] = c.get(k + "_present", 0) + int(p)
+        self._msfp_l3res_log(c)
+
+    def _msfp_l3res_count(self, transfers, prepared, exist) -> None:
+        c = self._msfp_l3res_ctr_get()
+        for t, (name, mult, start, end) in zip(transfers, prepared):
+            if name == PoolName.KV:
+                self._msfp_l3res_kv(t.keys, exist[start:end], mult)
+                continue
+            st = exist[start:end]
+            n = (end - start) // max(mult, 1)
+            present = sum(
+                all(x == 1 for x in st[i * mult : (i + 1) * mult]) for i in range(n)
+            )
+            k = str(getattr(name, "value", name))
+            c[k + "_pages"] = c.get(k + "_pages", 0) + n
+            c[k + "_present"] = c.get(k + "_present", 0) + present
+        self._msfp_l3res_log(c)
+
+    def _msfp_l3res_log(self, c) -> None:
+        import time as _t
+
+        c["calls"] += 1
+        now = _t.monotonic()
+        if now - c["t_log"] >= 60.0:
+            c["t_log"] = now
+            logger.info(
+                "msfp kvpool-l3res set: calls=%d %s",
+                c["calls"],
+                " ".join(
+                    f"{k}={v}" for k, v in sorted(c.items()) if k not in ("t_log", "calls")
+                ),
+            )
 
     def msfp_remove_pool_pages(self, pool_name, page_hashes) -> None:
         self._msfp_put("rm", self.msfp_pool_keys(pool_name, page_hashes))
