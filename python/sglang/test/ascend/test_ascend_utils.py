@@ -58,6 +58,10 @@ DBRX_INSTRUCT_WEIGHTS_PATH = os.path.join(
 DEEPSEEK_R1_0528_W8A8_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "vllm-ascend/DeepSeek-R1-0528-W8A8"
 )
+# A5 shared-disk checkpoint, kept outside MODEL_WEIGHTS_DIR.
+DEEPSEEK_V3_1_TERMINUS_W4A4C8_WEIGHTS_PATH = (
+    "/mnt/share/weight/DeepSeek-V3.1-Terminus-w4a4c8-mxfp-0902"
+)
 DEEPSEEK_V3_2_EXP_W8A8_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "DeepSeek-V3.2-Exp-W8A8"
 )
@@ -181,6 +185,13 @@ QWEN2_5_7B_INSTRUCT_WEIGHTS_PATH = os.path.join(
 )
 QWEN3_0_6B_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "Qwen/Qwen3-0.6B")
 QWEN3_5_27B_MODEL_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "Qwen/Qwen3.5-27B")
+# A5 shared-disk checkpoint, kept outside MODEL_WEIGHTS_DIR.
+QWEN3_6_27B_W8A8C8_LINEARALL_WEIGHTS_PATH = (
+    "/mnt/share/weights/Qwen3.6-27B-w8a8c8-linearall"
+)
+QWEN3_6_35B_A3B_FP8_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "Qwen/Qwen3.6-35B-A3B-FP8"
+)
 QWEN3_1_7B_GPTQ_INT8_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "Qwen/Qwen3-1.7B-GPTQ-Int8"
 )
