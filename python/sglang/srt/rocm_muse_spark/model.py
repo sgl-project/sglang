@@ -61,6 +61,7 @@ from sglang.kernels.ops.gemm.unpool_gemm_norm_residual import (
     unpool_gemm_norm_residual_tlx,
     unpool_gemm_norm_residual_tlx_supported,
 )
+from sglang.kernels.plugin_kernels.amd.spec import backend_of
 from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
     should_skip_weight_loading,
@@ -2040,7 +2041,8 @@ def _prepare_prefill_fp8_projections(moe: MuseSpark1xMoE) -> None:
 def _monokernel_backend() -> str | None:
     if not get_context().is_config_namespace_published("exec"):
         return None
-    return "amd" if get_exec().kernel.enable_amd_monokernel else None
+    implementation = get_exec().kernel.enable_amd_monokernel
+    return backend_of(implementation) if implementation else None
 
 
 def _a4w4_keeps_native(experts: list) -> bool:

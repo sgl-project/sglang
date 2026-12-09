@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from typing import (
     Any,
     Dict,
     List,
     Literal,
     Optional,
+    Union,
 )
 
 import msgspec
@@ -38,6 +40,20 @@ from sglang.srt.model_executor.cuda_graph_config import (
     parse_cuda_graph_config_arg,
 )
 from sglang.srt.utils.common import human_readable_int
+
+_AMD_MONOKERNEL_IMPLEMENTATION = re.compile(r"[a-z][a-z0-9_]*")
+
+
+def _amd_monokernel(value: str) -> Union[bool, str]:
+    """An implementation name, or ``true`` / ``false`` (a config file's boolean)."""
+    if value in ("true", "false"):
+        return value == "true"
+    if _AMD_MONOKERNEL_IMPLEMENTATION.fullmatch(value):
+        return value
+    raise argparse.ArgumentTypeError(
+        f"must be an implementation name (lowercase letters, digits and "
+        f"underscores, e.g. gluon), got {value!r}"
+    )
 
 
 def _paged_experts_num_resident(value: str) -> Optional[int]:
@@ -281,8 +297,13 @@ class ExecKernel(msgspec.Struct):
         "Enable the NVIDIA megakernel from the sgl-nvidia-mega package, or for MiniMax-M3.1 from the SGLang plugin of the MSA package. Supported decode and verify steps use its fused kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
     ] = False
     enable_amd_monokernel: A[
-        bool,
-        "Enable the AMD monokernels from the sgl-amd-mono package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
+        Union[bool, str],
+        Arg(
+            help="Enable the AMD monokernels from the sgl-amd-mono package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. Without a value, each model runs the package's default implementation of its monokernels; a value names another implementation the package provides for the model, e.g. `--enable-amd-monokernel gluon`. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
+            nargs="?",
+            const=True,
+            type_parser=_amd_monokernel,
+        ),
     ] = False
     prefill_attention_backend: A[
         Optional[str],
