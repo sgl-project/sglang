@@ -617,3 +617,25 @@ test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating
   assert.equal(precisionOpt.disabled(selection(mb, { source: "hub" })), true)
   assert.equal(precisionOpt.disabled(selection(mb, { source: "local" })), false)
 })
+
+test("Vidu S3 verification follows the measured GPU and variant", () => {
+  const config = get("GensPI/Vidu-S3.mdx");
+  for (const hw of ["b300", "b200", "rtxpro6000", "rtx5090"]) {
+    for (const weights of ["editing-mini", "avatar-mini", "editing-pro", "avatar-pro"]) {
+      for (const gpus of [1, 4]) {
+        const cell = resolve(config, { hw, weights, gpus_per_node: gpus });
+        const mini = weights.endsWith("-mini");
+        const oneGpuOnly = hw === "rtx5090" || hw === "rtxpro6000";
+        const valid = mini ? gpus === 1 || !oneGpuOnly : gpus === 4;
+        const measured = hw === "b300" || (hw === "b200" && gpus === 1) ||
+          (hw === "rtxpro6000" && mini) || (hw === "rtx5090" && weights === "editing-mini");
+        const expected = !valid ? "error" : measured ? "verified" : "unverified";
+        assert.deepEqual(cell.builder.verification, { serve: expected, request: expected });
+        assert.ok(!cell.flags.some((flag) => flag.startsWith("--revision")));
+        assert.deepEqual(cell.flags.filter((flag) => flag.startsWith("--attention-backend")),
+          hw === "b300" ? [] : ["--attention-backend torch_sdpa"]);
+        assert.equal(cell.flags.includes("--text-encoder-cpu-offload true"), hw === "rtx5090");
+      }
+    }
+  }
+});
