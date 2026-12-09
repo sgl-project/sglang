@@ -1,4 +1,5 @@
 from __future__ import annotations
+from sglang.srt.managers.msfp_lengthblind import sched_max_new as _lb_max_new  # msfp lengthblind
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Sequence
@@ -40,7 +41,7 @@ class NewTokenRatioTracker:
     @staticmethod
     def estimate_new_token_ratio_after_retract(reqs: Sequence[Req]) -> float:
         total_decoded_tokens = sum(len(r.output_ids) for r in reqs)
-        total_max_new_tokens = sum(r.sampling_params.max_new_tokens for r in reqs)
+        total_max_new_tokens = sum(_lb_max_new(r) for r in reqs)
 
         new_estimate_ratio = (
             total_decoded_tokens + envs.SGLANG_RETRACT_DECODE_STEPS.get() * len(reqs)

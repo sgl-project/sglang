@@ -1,4 +1,5 @@
 from __future__ import annotations
+from sglang.srt.managers.msfp_lengthblind import sched_max_new as _lb_max_new  # msfp lengthblind
 
 import logging
 import math
@@ -1105,11 +1106,11 @@ class SchedulePolicy:
             waiting_queue.sort(
                 key=lambda x: (
                     x.priority * priority_sign,
-                    -x.sampling_params.max_new_tokens,
+                    -_lb_max_new(x),
                 )
             )
         else:
-            waiting_queue.sort(key=lambda x: -x.sampling_params.max_new_tokens)
+            waiting_queue.sort(key=lambda x: -_lb_max_new(x))
 
     @staticmethod
     def _sort_randomly(waiting_queue: List[Req]) -> None:
@@ -1489,12 +1490,12 @@ class PrefillAdder:
         )
 
     def _get_running_request_total_token_offset(self, req: Req) -> int:
-        # Fixed-length requests cannot benefit from the early-EOS estimate.
-        ratio = 1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
+        # lengthblind (AUDIT-10 #8): constant ratio; admission never reads ignore_eos (an output-length flag).
+        ratio = 1.0
         return beam_decode_budget(
             req,
             min(
-                (req.sampling_params.max_new_tokens - len(req.output_ids)),
+                (_lb_max_new(req) - len(req.output_ids)),
                 CLIP_MAX_NEW_TOKENS,
             )
             * ratio,
@@ -1516,7 +1517,7 @@ class PrefillAdder:
         return beam_decode_budget(
             req,
             min(
-                max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
+                max(_lb_max_new(req) - len(req.output_ids), 0),
                 CLIP_MAX_NEW_TOKENS,
             ),
         )
@@ -1956,7 +1957,7 @@ class PrefillAdder:
             max_new_tokens = min(
                 max(
                     len(req.origin_input_ids)
-                    + req.sampling_params.max_new_tokens
+                    + _lb_max_new(req)
                     - req.extend_end,
                     0,
                 ),
@@ -1964,7 +1965,7 @@ class PrefillAdder:
             )
         else:
             max_new_tokens = min(
-                req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
+                _lb_max_new(req), CLIP_MAX_NEW_TOKENS
             )
         self._update_prefill_budget(
             0,
@@ -2093,7 +2094,7 @@ class PrefillAdder:
             req.extend_len,
             (
                 beam_decode_budget(
-                    req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+                    req, min(_lb_max_new(req), CLIP_MAX_NEW_TOKENS)
                 )
                 if not truncated
                 else 0
@@ -2109,7 +2110,7 @@ class PrefillAdder:
             unfinished_input_len=cand_extend_input_len - new_len,
             deferred_max_new_tokens=(
                 beam_decode_budget(
-                    req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+                    req, min(_lb_max_new(req), CLIP_MAX_NEW_TOKENS)
                 )
                 if truncated
                 else 0
@@ -2156,7 +2157,7 @@ class PrefillAdder:
         request_slot_reserve = self._request_slot_reserve_for_req(req)
         paged_input += request_slot_reserve
         max_new = min(
-            max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
+            max(_lb_max_new(req) - len(req.output_ids), 0),
             CLIP_MAX_NEW_TOKENS,
         )
         # The chunk limit this request runs and commits at.
@@ -2192,10 +2193,9 @@ class PrefillAdder:
             return AddReqResult.NO_TOKEN
 
         def add_req_state(r, insert_sort=False):
-            new_token_ratio = (
-                1.0 if r.sampling_params.ignore_eos else self.new_token_ratio
-            )
-            tokens_left = r.sampling_params.max_new_tokens * new_token_ratio - len(
+            # lengthblind (AUDIT-10 #8): constant ratio, never read from ignore_eos.
+            new_token_ratio = 1.0
+            tokens_left = _lb_max_new(r) * new_token_ratio - len(
                 r.output_ids
             )
             tokens_occupied = len(r.origin_input_ids) + len(r.output_ids)
@@ -2280,7 +2280,7 @@ class PrefillAdder:
             self._update_prefill_budget(
                 0,
                 req.extend_len,
-                min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS),
+                min(_lb_max_new(req), CLIP_MAX_NEW_TOKENS),
                 req.retracted_stain,
                 state_slots=self._state_slots_for_req(req),
                 request_rows=self._request_rows_for_req(req),
@@ -2323,7 +2323,7 @@ class PrefillAdder:
                 # A budget that admitted the whole request commits the rest.
                 unfinished_input_len=cand_extend_input_len - trunc_len,
                 deferred_max_new_tokens=min(
-                    req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
+                    _lb_max_new(req), CLIP_MAX_NEW_TOKENS
                 ),
                 admitted_chunk_limit=chunk_limit,
                 cached_tokens=req.prefix_len,
@@ -2497,7 +2497,7 @@ class PrefillAdder:
                     max_new_tokens = admission.max_new_tokens
                     if admission.is_chunked and not is_chunked:
                         max_new_tokens = min(
-                            req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
+                            _lb_max_new(req), CLIP_MAX_NEW_TOKENS
                         )
                     admission = _PrefillAdmission(
                         prefix_len,
@@ -2653,7 +2653,7 @@ class PrefillAdder:
             return AddReqResult.OTHER
 
         is_chunked = False
-        max_new_tokens = min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+        max_new_tokens = min(_lb_max_new(req), CLIP_MAX_NEW_TOKENS)
         tile_tokens = input_tokens
         if self.dllm_config is not None:
             assert truncation_align_size is None, (
@@ -2761,7 +2761,7 @@ class PrefillAdder:
             ),
             deferred_max_new_tokens=(
                 beam_decode_budget(
-                    req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+                    req, min(_lb_max_new(req), CLIP_MAX_NEW_TOKENS)
                 )
                 if admission.is_chunked
                 else 0
@@ -2806,7 +2806,7 @@ class PrefillAdder:
         min_tokens_to_remove = (
             len(req.full_untruncated_fill_ids)
             - req.prefix_len
-            + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+            + min(_lb_max_new(req), CLIP_MAX_NEW_TOKENS)
             + self._request_slot_reserve_for_req(req)
             - self.rem_total_tokens
         )
