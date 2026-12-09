@@ -191,13 +191,20 @@ table and output file. If the benchmark points at another directory, it may show
 unrelated stale metrics or client wall-clock values. Use the same fresh path in
 both terminals for every run.
 
-The simulator always runs the SGLang runtime with `tp_size=ep_size=dp_size=pp_size=1`
-and both attention/decode context-parallel sizes set to `1`. Parallel CLI options
-accepted by SGLang are therefore ignored by this simulator entry point. This keeps
-simulator-only CPU work single-process; it does not change the modeled deployment.
-Set the real deployment topology under `scheduler` in `--sim-config-path`. That
-topology drives predictor and cache-resource modeling without launching physical
-parallel workers.
+Pass deployment parallelism as ordinary SGLang options, for example
+`--tp-size 4 --ep-size 4`, or use the native `--config deployment.yaml`.
+Python callers can pass the same fields to `SGLangSimulationEngine` or pass
+a `ServerArgs` to `SGLangBenchmarkRunner`. Single-replica TP/EP uses one
+scheduler process. The runner constructs the checkpoint architecture on the
+meta device with the target rank's group sizes and quantization. The native
+pool configurator budgets against the simulated accelerator, accounts for
+rank-local parameter and buffer storage, and constructs the native KV layout.
+Requests, page allocation, and cache eviction operate on normal scheduler state.
+
+ModelRunner predicts a duration from each forward's extend and past-KV lengths.
+The native overlap loop can submit another forward while an earlier result is
+pending. Each result retains its own completion time. Use
+`--disable-overlap-schedule` to select the serial scheduler.
 
 Other server options are normal SGLang command-line arguments. For direct Python
 integration, see
@@ -237,12 +244,6 @@ A simulator configuration has three sections:
     "database_path": "/absolute/path/to/replay_table.json"
   },
   "scheduler": {
-    "tp_size": 4,
-    "ep_size": 4,
-    "dp_size": 1,
-    "pp_size": 1,
-    "cp_size": 1,
-    "cp_style": "none",
     "data_type": "BF16",
     "kv_cache_data_type": "BF16",
     "backend_name": "sglang"
@@ -252,24 +253,23 @@ A simulator configuration has three sections:
 
 - `platform` describes the simulated accelerator and storage bandwidth.
 - `predictor` selects forward-latency prediction.
-- `scheduler` describes the real target deployment topology and backend metadata.
-  `tp_size`, `ep_size`, `dp_size`, `pp_size`, and `cp_size` are modeled values;
-  they do not launch physical workers. For the AISimulate predictor, `tp_size`
-  is converted to attention TP after removing modeled DP and CP, while
-  `cp_size` is passed as AISimulate context parallelism. `cp_style` uses the
-  AISimulate values such as `none`, `allgather`, `ulysses`, or `ring`.
-  Decode-only `dcp_size` has no separate AISimulate field and is not modeled
-  yet.
+- `scheduler` supplies predictor backend metadata and simulator timing options.
+  Set TP and EP through the native SGLang options `--tp-size` and `--ep-size`.
+  The simulator rejects parallel sizes in this JSON section, including the old
+  `cp_size`. It supports single-node, single-replica TP/EP. Enabling PP, DP
+  (including attention DP, MoE DP and DWDP), context parallelism, or multi-node
+  execution raises an error at startup.
+  The ML regressor uses batch features. Select a bundle trained for the
+  deployment topology when changing these widths.
 
 ### Prefix-cache accuracy
 
-Prefix-cache hit accuracy is highly sensitive to `max_total_tokens`. It controls
-the simulated device KV-cache capacity and participates in hierarchical host-cache
-sizing, so a mismatch changes eviction timing and device, host, and storage hit
-attribution. For deployment-faithful results, copy `max_total_num_tokens=N` from
-the real SGLang server startup log and launch the simulator with
-`--max-total-tokens N`. Avoid relying on a separately estimated capacity when
-comparing the simulator with production traces.
+The native memory planner estimates KV capacity from the target accelerator's
+HBM capacity, rank-local model storage, and MoE expert location maps. To compare
+eviction and host-cache hits with a deployment, read `max_total_num_tokens`
+from its `/server_info`, pass that value to the simulator's `--max-total-tokens`,
+and verify that the simulator reports the same capacity. Set the host-to-device
+cache size ratio with the native `--hicache-ratio` option.
 
 Supported predictors:
 
@@ -492,8 +492,8 @@ send on the deployment you simulate; a send takes as long as its slowest rank.
 3. Set `later_wave_exc_scale` to the mean excursion of later waves divided by
    that of first waves.
 
-For a DeepSeek-V4 model, the KV bytes per token are measured from the KV pool,
-whose padded c4, c128 and indexer sub-pools the model config cannot describe.
+For a DeepSeek-V4 model, the simulator sums the registered PD KV bytes per page
+on the prefill rank and divides by its page size in tokens.
 Other models keep the size derived from the model config.
 
 The `ml` predictor makes two independent choices. By instance role, a prefill
@@ -505,6 +505,11 @@ token and `prefill` for every other batch; `prefill_scale_factor` and
 Set `scheduler.ignore_cpu_overhead` to `true` to keep the simulator's own host
 time off the simulated clock. It requires the default `OFFLINE` simulation mode;
 `BLOCKING` times forwards on the wall clock and rejects it.
+Both modes exclude feature construction and predictor execution from host
+overhead. OFFLINE also excludes that cost from its logical clock. BLOCKING
+starts the device deadline at forward submission and sleeps only for the
+remaining time. A prediction that overruns that deadline can still delay
+client-visible completion.
 
 ## Workload formats
 
