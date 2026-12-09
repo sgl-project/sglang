@@ -122,6 +122,7 @@ from sglang.srt.runtime_context import (
     get_platform,
 )
 from sglang.srt.utils import (
+    ceil_div,
     cpu_has_amx_support,
     get_bool_env_var,
     get_device_capability,
@@ -3126,13 +3127,22 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         w13_weight = torch.empty_like(layer.w13_weight.data, dtype=fp8_dtype)
         w2_weight = torch.empty_like(layer.w2_weight.data, dtype=fp8_dtype)
 
-        # Re-initialize w13_scale because we directly quantize
-        # merged w13 weights and generate a single scaling factor.
+        # Re-initialize w13_scale and w2_scale because we directly quantize
+        # merged w13 and w2 weights and generate a single float32 scale per
+        # expert (a prior DeepGEMM UE8M0 pass may have packed them to int32).
         layer.w13_weight_scale = torch.nn.Parameter(
             torch.ones(
                 layer.num_local_experts,
                 dtype=torch.float32,
                 device=w13_weight.device,
+            ),
+            requires_grad=False,
+        )
+        layer.w2_weight_scale = torch.nn.Parameter(
+            torch.ones(
+                layer.num_local_experts,
+                dtype=torch.float32,
+                device=w2_weight.device,
             ),
             requires_grad=False,
         )
@@ -3288,6 +3298,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
                 align_fp8_moe_weights_for_flashinfer_trtllm(layer)
 
+        if not self.block_quant and not (_is_hip and _use_hip_int4):
+            self._requant_per_tensor_weights_ue8m0_for_deepgemm(layer)
+
         # The runner backend is global, so it is also true for a borrowed delegate,
         # which has no moe_runner_config and whose kernel ignores these params.
         if (
@@ -3328,6 +3341,93 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     "use_mxfp8": self.use_mxfp8,
                 }
             )
+
+    @staticmethod
+    def _is_packed_ue8m0_scale(scale: torch.Tensor) -> bool:
+        """Detect packed DeepGEMM UE8M0 scales using tensor invariants that
+        survive functional_call / offloader parameter re-wrapping."""
+        return getattr(scale, "format_ue8m0", False) or (
+            scale.ndim == 3 and scale.dtype == torch.int32
+        )
+
+    def _requant_per_tensor_weights_ue8m0_for_deepgemm(self, layer: Module) -> None:
+        """Requantize per-tensor FP8 expert weights/scales to packed UE8M0 for DeepGEMM.
+
+        SM100/SM120 DeepGEMM grouped GEMM kernels require packed int32 UE8M0
+        block scales (power-of-two scales matched to the FP8 weight values).
+        Per-tensor checkpoints carry arbitrary float32 per-expert scales; expand
+        and requantize them into 128x128 UE8M0 blocks at load time so both
+        masked and contiguous DeepGEMM runners consume the exact same layout as
+        block-FP8 checkpoints (and EPLB/Elastic EP migrate the Parameter as-is).
+        """
+        runner_backend = (
+            self.runner.runner_backend
+            if getattr(self, "runner", None) is not None
+            else getattr(self, "_moe_runner_backend", None)
+        )
+        if runner_backend is not None:
+            will_use_deepgemm = runner_backend.is_deep_gemm()
+        elif not getattr(self, "_owns_moe_runner", False):
+            # Borrowed delegate (e.g. MxFP4 wrapper) owns no MoE runner; do not
+            # mutate its scales based on the global runner backend.
+            return
+        else:
+            will_use_deepgemm = self.is_deepgemm_moe_runner_backend_enabled()
+        if not will_use_deepgemm:
+            return
+
+        from sglang.srt.model_loader.utils import should_deepgemm_weight_requant_ue8m0
+
+        scale_block_size = [128, 128]
+        weight_scale_pairs = (
+            (layer.w13_weight, layer.w13_weight_scale),
+            (layer.w2_weight, layer.w2_weight_scale),
+        )
+        if any(weight.shape[0] == 0 for weight, _ in weight_scale_pairs):
+            return
+
+        # Requantize only when both w13 and w2 satisfy DeepGEMM's UE8M0 checks
+        # so the layer never ends up in a half-converted state.
+        if not all(
+            not self._is_packed_ue8m0_scale(weight_scale)
+            and should_deepgemm_weight_requant_ue8m0(
+                weight_block_size=scale_block_size,
+                output_dtype=torch.bfloat16,
+                weight_shape=weight.shape[-2:],
+                grouped_moe=True,
+            )
+            for weight, weight_scale in weight_scale_pairs
+        ):
+            return
+
+        # Validate both scale shapes before mutating either weight/scale pair.
+        for weight, weight_scale in weight_scale_pairs:
+            assert weight_scale.shape == (weight.shape[0],), (
+                f"Expected 1D per-expert weight scale ({weight.shape[0]},), "
+                f"got {tuple(weight_scale.shape)}"
+            )
+
+        for weight, weight_scale in weight_scale_pairs:
+            scale_n = ceil_div(weight.shape[1], scale_block_size[0])
+            scale_k = ceil_div(weight.shape[2], scale_block_size[1])
+            expanded_scale = (
+                weight_scale.data.view(-1, 1, 1)
+                .expand(-1, scale_n, scale_k)
+                .contiguous()
+            )
+            scale_param = torch.nn.Parameter(expanded_scale, requires_grad=False)
+            scale_param.format_ue8m0 = False
+            if requant_block_scale_ue8m0_for_deepgemm(
+                weight,
+                scale_param,
+                scale_block_size,
+                use_deepgemm_runner=True,
+                output_dtype=torch.bfloat16,
+                weight_shape=weight.shape[-2:],
+                grouped_moe=True,
+            ):
+                weight_scale.data = scale_param.data
+                weight_scale.format_ue8m0 = True
 
     def _prepare_flashinfer_trtllm_activation_params(self, layer: Module) -> None:
         """Materialize optional TRT-LLM SwiGLU parameters once per expert."""
@@ -3643,6 +3743,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             block_shape = self.quant_config.weight_block_size
             w13_scale = layer.w13_weight_scale_inv
             w2_scale = layer.w2_weight_scale_inv
+        elif self._is_packed_ue8m0_scale(
+            layer.w13_weight_scale
+        ) and self._is_packed_ue8m0_scale(layer.w2_weight_scale):
+            block_shape = [128, 128]
+            w13_scale = layer.w13_weight_scale
+            w2_scale = layer.w2_weight_scale
         else:
             # Convert per-tensor quant to per-block quant by repeating scales for forward_deepgemm
             scale_block_size = 128
