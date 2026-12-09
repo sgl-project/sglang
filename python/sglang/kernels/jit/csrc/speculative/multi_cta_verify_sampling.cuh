@@ -28,7 +28,7 @@ using namespace cub;
 constexpr uint32_t kTreeThreads = 1024;  // the stock launcher's block_threads
 using TreeTempStorage = SamplingTempStorage<kTreeThreads, SCAN_ALGO, REDUCE_ALGO>;
 
-// The walk's results per request: [0] cur_prob_offset (the stock uint32 value), [1] num_accepted_tokens,
+// The walk's results per request: [0] cur_prob_offset (uint32 in this kernel), [1] num_accepted_tokens,
 // [2] last_accepted_retrive_idx.
 constexpr int kMetaWords = 3;
 // Chunks of 1024 * VEC residual values per request staged in shared memory by the final pass (V <= 512K).
@@ -329,7 +329,7 @@ struct MultiCtaVerifyTree {
     CHECK_HOST(nchunks.unwrap() <= kMaxChunks);
     CHECK_HOST(threshold_single >= 0 && threshold_single <= 1);
     CHECK_HOST(threshold_acc >= 0 && threshold_acc <= 1);
-    // the stock kernel's uint32 row offsets
+    // this kernel's uint32 row offsets (the stock kernel's are int64)
     CHECK_HOST(batch_size.unwrap() * draft_tokens.unwrap() * vocab_size.unwrap() < (int64_t{1} << 32));
     if (batch_size.unwrap() == 0) return;
 

@@ -53,6 +53,12 @@ class TestApplies(CustomTestCase):
             self.assertGreater(mcta._num_chunks(vocab), mcta._MAX_CHUNKS)
             self.assertFalse(self._applies(_probs(vocab=vocab)), vocab)
 
+    def test_vocabs_off_the_checked_vector_width_take_the_stock_kernel(self):
+        # within the chunk scratch, but VEC 1 / VEC 2 have no parity coverage
+        for vocab in (128001, 128002):
+            self.assertLessEqual(mcta._num_chunks(vocab), mcta._MAX_CHUNKS)
+            self.assertFalse(self._applies(_probs(vocab=vocab)), vocab)
+
     def test_only_on_the_checked_architecture(self):
         self.assertFalse(self._applies(_probs(), arch_checked=False))
 

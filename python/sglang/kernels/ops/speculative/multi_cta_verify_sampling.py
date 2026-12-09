@@ -80,6 +80,8 @@ def applies(target_probs: torch.Tensor) -> bool:
         and target_probs.dim() == 3
         and 0 < target_probs.shape[0] * target_probs.shape[1] <= MAX_ROWS
         and target_probs.shape[2] >= _MIN_VOCAB
+        # the parity test checks only the 4-wide vector loads (VEC 4)
+        and target_probs.shape[2] % 4 == 0
         and _num_chunks(target_probs.shape[2]) <= _MAX_CHUNKS
         and _arch_checked()
         # the first call builds the kernels and the scratch, which must not happen in a capture
