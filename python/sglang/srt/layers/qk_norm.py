@@ -295,6 +295,14 @@ def fused_qk_gemma_rmsnorm(
     """Gemma RMSNorm of q and k in one launch; strided inputs are read in place."""
     q_flat = q.reshape(-1, head_dim)
     k_flat = k.reshape(-1, head_dim)
+    if q_flat.stride(-1) != 1:
+        q_flat = q_flat.contiguous()
+    if k_flat.stride(-1) != 1:
+        k_flat = k_flat.contiguous()
+    if q_weight.stride(-1) != 1:
+        q_weight = q_weight.contiguous()
+    if k_weight.stride(-1) != 1:
+        k_weight = k_weight.contiguous()
 
     q_rows = q_flat.shape[0]
     k_rows = k_flat.shape[0]
@@ -390,6 +398,14 @@ def fused_qk_gemma_rmsnorm_with_gate(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``q_gate`` is (seq, 2*q_size), interleaved per head as [q_h0, gate_h0, q_h1, ...].
     Returns contiguous (q_out, k_out, gate_out), each (seq*heads, head_dim)."""
+    if q_gate.stride(-1) != 1:
+        q_gate = q_gate.contiguous()
+    if k.stride(-1) != 1:
+        k = k.contiguous()
+    if q_weight.stride(-1) != 1:
+        q_weight = q_weight.contiguous()
+    if k_weight.stride(-1) != 1:
+        k_weight = k_weight.contiguous()
     seq_len = q_gate.shape[0]
     qg_3d = q_gate.view(seq_len, num_heads, 2 * head_dim)
     num_kv_heads = k.shape[-1] // head_dim

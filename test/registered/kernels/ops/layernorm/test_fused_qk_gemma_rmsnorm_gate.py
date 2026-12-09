@@ -4,7 +4,10 @@ import sys
 import pytest
 import torch
 
-from sglang.srt.layers.qk_norm import fused_qk_gemma_rmsnorm_with_gate
+from sglang.srt.layers.qk_norm import (
+    fused_qk_gemma_rmsnorm,
+    fused_qk_gemma_rmsnorm_with_gate,
+)
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -83,6 +86,49 @@ def test_fused_qk_gemma_rmsnorm_with_gate(
     torch.testing.assert_close(q_out, q_ref, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(k_out, k_ref, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(gate_out, gate_ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "layout", ["row_strided", "transposed_2d", "col_strided", "strided_weight"]
+)
+def test_fused_qk_gemma_rmsnorm_strided_layouts(layout: str):
+    torch.manual_seed(42)
+    rows, kv_rows, head_dim = 16, 8, 64
+    eps = 1e-6
+
+    if layout == "row_strided":
+        q = torch.randn(rows, head_dim * 2, device=DEVICE, dtype=DTYPE)[:, :head_dim]
+        k = torch.randn(kv_rows, head_dim * 2, device=DEVICE, dtype=DTYPE)[:, :head_dim]
+        q_weight = torch.randn(head_dim, device=DEVICE, dtype=DTYPE)
+        k_weight = torch.randn(head_dim, device=DEVICE, dtype=DTYPE)
+    elif layout == "transposed_2d":
+        q = torch.randn(head_dim, rows, device=DEVICE, dtype=DTYPE).transpose(0, 1)
+        k = torch.randn(head_dim, kv_rows, device=DEVICE, dtype=DTYPE).transpose(0, 1)
+        q_weight = torch.randn(head_dim, device=DEVICE, dtype=DTYPE)
+        k_weight = torch.randn(head_dim, device=DEVICE, dtype=DTYPE)
+    elif layout == "col_strided":
+        q = torch.randn(rows, head_dim * 2, device=DEVICE, dtype=DTYPE)[:, ::2]
+        k = torch.randn(kv_rows, head_dim * 2, device=DEVICE, dtype=DTYPE)[:, ::2]
+        q_weight = torch.randn(head_dim, device=DEVICE, dtype=DTYPE)
+        k_weight = torch.randn(head_dim, device=DEVICE, dtype=DTYPE)
+    else:
+        q = torch.randn(rows, head_dim, device=DEVICE, dtype=DTYPE)
+        k = torch.randn(kv_rows, head_dim, device=DEVICE, dtype=DTYPE)
+        q_weight = torch.randn(head_dim * 2, device=DEVICE, dtype=DTYPE)[::2]
+        k_weight = torch.randn(head_dim * 2, device=DEVICE, dtype=DTYPE)[::2]
+
+    q_out, k_out = fused_qk_gemma_rmsnorm(q, k, q_weight, k_weight, eps, head_dim)
+    q_ref, k_ref = fused_qk_gemma_rmsnorm(
+        q.contiguous(),
+        k.contiguous(),
+        q_weight.contiguous(),
+        k_weight.contiguous(),
+        eps,
+        head_dim,
+    )
+
+    torch.testing.assert_close(q_out, q_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(k_out, k_ref, atol=1e-2, rtol=1e-2)
 
 
 if __name__ == "__main__":
