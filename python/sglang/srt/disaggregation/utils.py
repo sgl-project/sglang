@@ -2137,9 +2137,9 @@ def setup_state_kv_args(
     kv_args.is_hybrid_mla_backend = (
         is_mla_backend(owner_view) and StateType.MAMBA in kv_args.state_types
     )
+    kv_args.hidden_kv_layers = total_kv_layers
     if isinstance(owner_view, NPUMLATokenToKVPool):
         kv_args.kv_buf_groups = 3 if owner_view.index_head_dim is not None else 2
-        kv_args.hidden_kv_layers = total_kv_layers
         kv_args.draft_kv_layers = (
             _token_kv_view(draft_token_to_kv_pool).layer_num
             if draft_token_to_kv_pool is not None
