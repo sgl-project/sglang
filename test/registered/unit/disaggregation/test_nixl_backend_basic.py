@@ -1516,7 +1516,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr.enable_unified_memory = True
         self.agent = StagingFakeAgent()
         mgr.attn_tp_size = mgr.state_tp_size = mgr.pp_size = 1
-        mgr.is_mla_backend = False
+        mgr.is_mla_backend = mgr.is_hybrid_mla_backend = False
         mgr.kv_args = SimpleNamespace(
             gpu_id=0,
             page_size=16,
@@ -1556,10 +1556,38 @@ class TestNixlUnifiedMemory(CustomTestCase):
             staging_base_ptr=0,
             dst_kv_ptrs=[0x40000],
             dst_kv_item_lens=[256],
+            dst_kv_layer_ids=[],
             dst_kv_mem_kinds=["VRAM"],
             dst_state_item_lens=[[128], [512]],
             dst_state_data_ptrs=[[0x40000], [0x40000]],
         )
+
+    def test_plain_layout_rejection_does_not_prevent_next_peer(self):
+        """A mismatched raw/packed row must not kill registration for other peers."""
+        mgr = self._manager()
+        mgr.enable_unified_memory = False
+        mgr.is_hybrid_mla_backend = False
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.requires_dcp_relayout = MagicMock(return_value=False)
+        mgr.decode_kv_args_table = {}
+        mgr.check_peer_aux_buffer_count = MagicMock()
+        mgr._prepare_payload_xfer = MagicMock()
+        mgr._prepare_state_xfer = MagicMock()
+        for stride in (128, 512, 256):
+            with self.subTest(stride=stride):
+                peer = self._peer(mgr)
+                peer.agent_name = f"peer-{stride}"
+                peer.agent_metadata = b"metadata"
+                peer.dst_aux_ptrs = [0x30000]
+                peer.dst_kv_item_lens = [stride]
+                mgr._add_remote_peer(peer)
+                if stride != 256:
+                    self.assertIn("KV", peer.layout_error)
+                    self.assertNotIn(peer.agent_name, mgr._peers)
+                else:
+                    self.assertIsNone(peer.layout_error)
+                    self.assertIn(peer.agent_name, mgr._peers)
+        mgr._prepare_payload_xfer.assert_called_once()
 
     def test_registration_roundtrip_and_legacy_marker(self):
         mgr = self._manager()
@@ -1583,7 +1611,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr.enable_unified_memory = False
         self.assertEqual(mgr.build_receiver_registration_message()[1:], message[:-1])
         mgr.local_shm_descriptor = {"version": 1}
-        shm_peer = KVArgsRegisterInfo.from_zmq(
+        shm_peer = nixl_legacy.parse_register(
             mgr.build_receiver_registration_message()[1:]
         )
         self.assertEqual(shm_peer.local_shm, mgr.local_shm_descriptor)

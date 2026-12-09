@@ -267,6 +267,7 @@ class TestLocalShm(CustomTestCase):
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
         manager.attn_tp_size = 4
+        manager.pp_size = 1
         manager.decode_kv_args_table = {}
         manager._peers = {}
         manager.requires_dcp_relayout = Mock(return_value=False)
@@ -320,6 +321,17 @@ class TestLocalShm(CustomTestCase):
             self.assertIsNone(manager._get_local_shm_peer("peer").retry_at)
             self.assertIs(manager._ensure_local_shm_mapping(info), mapping)
             self.assertEqual(create.call_count, 2)
+
+    def test_registration_does_not_wait_for_fd_import(self):
+        """FD exchange must not block the thread receiving other rooms and aborts."""
+        manager, info = self.mapping_manager()
+        manager._ensure_local_shm_mapping = Mock(
+            side_effect=AssertionError("blocking FD import during registration")
+        )
+        with patch("sglang.srt.disaggregation.nixl.conn.same_host", return_value=True):
+            manager._add_remote_peer(info)
+        self.assertIsNone(info.layout_error)
+        self.assertIn("peer", manager._peers)
 
     def test_layout_failure_is_not_retried(self):
         module = "sglang.srt.disaggregation.nixl.conn"

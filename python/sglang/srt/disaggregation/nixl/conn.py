@@ -1081,6 +1081,27 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     peer.error = RuntimeError("Local SHM manager has shut down")
                     peer.retry_at = None
 
+    def _validate_local_shm_peer(self, decode_kv_args: KVArgsRegisterInfo) -> bool:
+        if not self.local_shm_enabled or decode_kv_args.local_shm is None:
+            return False
+        if not same_host(decode_kv_args.local_shm):
+            return False
+        if (
+            not (self.is_mla_backend or self.is_hybrid_mla_backend)
+            or self.attn_tp_size != decode_kv_args.decode_tp_size
+            or decode_kv_args.dst_dcp_size != 1
+            or decode_kv_args.staging_base_ptr
+            or decode_kv_args.dst_kv_mem_kinds
+            != ["DRAM"] * len(self.kv_args.kv_data_ptrs)
+            or decode_kv_args.dst_kv_item_lens != self.kv_args.kv_item_lens
+            or decode_kv_args.local_shm["items"] != self.kv_args.kv_item_lens
+            or decode_kv_args.dst_kv_layer_ids != self.kv_args.kv_layer_ids
+        ):
+            raise ValueError(
+                "Local SHM requires matching flat MLA KV layouts and TP sizes"
+            )
+        return True
+
     def _ensure_local_shm_mapping(
         self, decode_kv_args: KVArgsRegisterInfo
     ) -> Optional[LocalShmMapping]:
@@ -1100,22 +1121,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if retry_at is None or time.monotonic() < retry_at:
                     raise RuntimeError(str(error)) from error
             try:
-                if not same_host(decode_kv_args.local_shm):
+                if not self._validate_local_shm_peer(decode_kv_args):
                     return None
-                if (
-                    not (self.is_mla_backend or self.is_hybrid_mla_backend)
-                    or self.attn_tp_size != decode_kv_args.decode_tp_size
-                    or decode_kv_args.dst_dcp_size != 1
-                    or decode_kv_args.staging_base_ptr
-                    or decode_kv_args.dst_kv_mem_kinds
-                    != ["DRAM"] * len(self.kv_args.kv_data_ptrs)
-                    or decode_kv_args.dst_kv_item_lens != self.kv_args.kv_item_lens
-                    or decode_kv_args.local_shm["items"] != self.kv_args.kv_item_lens
-                    or decode_kv_args.dst_kv_layer_ids != self.kv_args.kv_layer_ids
-                ):
-                    raise ValueError(
-                        "Local SHM requires matching flat MLA KV layouts and TP sizes"
-                    )
                 mapping = LocalShmMapping(decode_kv_args.local_shm, self.kv_args.gpu_id)
             except Exception as exc:
                 peer.error = exc
@@ -2203,18 +2210,27 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         decode_kv_args.layout_error = None
         try:
             self._validate_unified_peer(decode_kv_args)
-        except ValueError as exc:
+            self._validate_local_shm_peer(decode_kv_args)
+            if not decode_kv_args.requires_dcp_relayout and (
+                self.is_mla_backend
+                or self.is_hybrid_mla_backend
+                or self.attn_tp_size == decode_kv_args.decode_tp_size
+            ):
+                src = self.kv_args.kv_item_lens
+                indices = self._build_transfer_dst_indices(
+                    peer_info=decode_kv_args,
+                    n_src=len(src),
+                    n_dst=len(decode_kv_args.dst_kv_item_lens),
+                )
+                dst = [decode_kv_args.dst_kv_item_lens[i] for i in indices]
+                if list(src) != dst:
+                    raise ValueError(
+                        f"NIXL KV layout mismatch: prefill item strides {src}, "
+                        f"decode item strides {dst}. Configure compatible DSA "
+                        "backends and KV layouts on both peers."
+                    )
+        except (ValueError, RuntimeError, NotImplementedError) as exc:
             decode_kv_args.layout_error = str(exc)
-        if decode_kv_args.layout_error is None:
-            try:
-                self._ensure_local_shm_mapping(decode_kv_args)
-            except RuntimeError as exc:
-                peer = self._get_local_shm_peer(agent_name)
-                with peer.lock:
-                    # Socket failures can recover after backoff. A permanent
-                    # incompatibility must not import or prepare any buffers.
-                    if peer.retry_at is None:
-                        decode_kv_args.layout_error = str(exc)
         # Retain rejected metadata only to report the error to later requests;
         # it must never produce KV, state, or aux writes.
         self.decode_kv_args_table[agent_name] = decode_kv_args
@@ -3807,8 +3823,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         elif isinstance(body, AbortNotification):
             self._on_abort_notification(body)
         elif isinstance(body, KVArgsRegisterInfo):
-            self._add_remote_peer(body)
-            logger.debug(f"Register KVArgs from {body.agent_name} successfully")
+            try:
+                self._add_remote_peer(body)
+            except Exception as exc:
+                # Keep partially registered buffers ineligible for writes while
+                # the listener continues serving other peers and ABORTs.
+                peer_info = self.decode_kv_args_table.get(body.agent_name)
+                if peer_info is not None:
+                    peer_info.layout_error = f"NIXL peer registration failed: {exc}"
+                logger.exception("Failed NIXL registration from %s", body.agent_name)
         elif isinstance(body, TransferInfo):
             self._on_transfer(body)
         else:
