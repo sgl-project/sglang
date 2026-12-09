@@ -280,16 +280,18 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether eviction walks every component in one joint LRU order; set from the
     # eviction policy at construction (a cache built piecemeal walks per component).
     evicts_by_joint_lru: bool = False
-    # Cache-mode PP only: replicates each stage's storage-queue totals to PP0;
-    # the per-queue counts every stage drained in lockstep this epoch. Opened in
-    # the first tick with storage on and kept across detach / attach: a stage's
-    # close can block in zmq term once PP0's store is gone, so like the PD store
-    # it ends with the process.
+    # Cache-mode PP only: replicates each stage's storage-queue totals to PP0.
+    # Kept across detach: a stage's close can block in zmq term once PP0's is gone.
     _pp_ready_store: Optional[PPConsensusStore] = None
+    # Whether this cache opens that store, in the first tick with storage on.
     _pp_store_expected: bool = False
+    # PP0's failed store opens in a row, for one warning and one later error.
     _pp_store_open_failures: int = 0
+    # Per-queue counts every stage drained in lockstep this epoch.
     _storage_drained: tuple[int, ...] = ()
+    # Bumped by each reset and rank-local drain on every stage; part of each store key.
     _storage_epoch: int = 0
+    # PP0's rounds in a row with a silent stage while it has items queued.
     _storage_unreported_rounds: int = 0
     # Whether storage can hold Full KV past its last SWA window, a gap the cache
     # then heals: a buffer-mode Full + SWA cache, resolved in init_hicache.
