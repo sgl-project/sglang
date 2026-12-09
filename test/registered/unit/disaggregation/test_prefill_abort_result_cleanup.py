@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from sglang.srt.disaggregation.base import KVPoll
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import (
     LOCAL_RESULT_NEEDS_NO_PP_DECODE,
@@ -309,6 +309,95 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertEqual(req.output_ids, [])
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
         req.disagg_kv_sender.mark_prefill_complete.assert_not_called()
+
+    def _resolve_parked(
+        self, *, leaves_aux, bootstrap_host="10.0.0.1", decode_pulls_last=True
+    ):
+        """A PP2 stage processes a request's last result, which parks it on its
+        bootstrap, and sends its KV when the bootstrap completes. ``leaves_aux``:
+        an earlier stage with SGLANG_ENABLE_PP_PD_LOCAL_RESULT on."""
+        scheduler = _Scheduler()
+        scheduler.model_config = SimpleNamespace(num_hidden_layers=4)
+        del scheduler.send_kv  # the real one, over a stub transfer
+        scheduler._send_kv = Mock()
+        scheduler.kv_checksum_computer = None
+        scheduler.tree_cache = Mock(spec=RadixCache)
+        scheduler.disagg_prefill_leaves_aux_to_last_stage = leaves_aux
+
+        def finalize(req):
+            req.pending_bootstrap = False
+            return True
+
+        scheduler.disagg_prefill_bootstrap_queue.finalize_bootstrap = finalize
+        req = _Req()
+        req.to_finish = None
+        req.extend_end = len(req.origin_input_ids)
+        req.bootstrap_host = bootstrap_host
+        req.disagg_kv_sender = SimpleNamespace(
+            bootstrap_room=7,
+            mark_prefill_complete=Mock(),
+            abort=Mock(),
+            kv_mgr=SimpleNamespace(
+                transfer_infos={7: {}},
+                decode_pulls_last_pp_stage=Mock(return_value=decode_pulls_last),
+            ),
+        )
+        req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+        # Off the output ring an earlier stage's result holds a placeholder token;
+        # a request no decode reads keeps the ring.
+        off_ring = leaves_aux and bootstrap_host not in (None, FAKE_BOOTSTRAP_HOST)
+        result = GenerationBatchResult(
+            next_token_ids=torch.tensor([0 if off_ring else 11]),
+            skipped_output_comm=off_ring,
+        )
+        move([req], scheduler.prefill_launched_reqs)
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="prefill_complete", pp_size=2
+        ):
+            scheduler.process_batch_result_disagg_prefill(_batch(req), result)
+            req.disagg_kv_sender.mark_prefill_complete.assert_called_once_with()
+            # Under PP the parked request's last send waits for the stages' poll.
+            scheduler._send_kv.assert_not_called()
+            scheduler._resolve_parked_bootstrap(
+                parked=[req], polls=[KVPoll.WaitingForInput]
+            )
+        self.assertFalse(req.pending_bootstrap)
+        return scheduler, req
+
+    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
+    def test_parked_request_leaves_the_aux_to_the_last_pp_stage(self, _):
+        """SGLANG_ENABLE_PP_PD_LOCAL_RESULT: an earlier PP stage may hold a
+        placeholder for a parked request's first token, so only the last stage
+        writes decode's aux once the bootstrap completes."""
+        for leaves_aux, bootstrap_host, send_aux in (
+            (True, "10.0.0.1", False),
+            # The last stage, or any stage with the switch off.
+            (False, "10.0.0.1", True),
+            # No decode reads the aux, and the fake sender takes no ``send_aux``.
+            (True, FAKE_BOOTSTRAP_HOST, True),
+            (True, None, True),
+        ):
+            with self.subTest(leaves_aux=leaves_aux, bootstrap_host=bootstrap_host):
+                scheduler, req = self._resolve_parked(
+                    leaves_aux=leaves_aux, bootstrap_host=bootstrap_host
+                )
+                scheduler._send_kv.assert_called_once_with(
+                    req, len(req.origin_input_ids), send_aux=send_aux
+                )
+                req.disagg_kv_sender.abort.assert_not_called()
+
+    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
+    def test_parked_request_fails_where_its_decode_runs_pp(self, _):
+        """As from a result off the output ring: no stage sends the aux of a decode
+        rank that does not pull the last prefill stage."""
+        scheduler, req = self._resolve_parked(leaves_aux=True, decode_pulls_last=False)
+        req.disagg_kv_sender.kv_mgr.decode_pulls_last_pp_stage.assert_called_once_with(
+            7, range(2, 4)
+        )
+        req.disagg_kv_sender.abort.assert_called_once_with(
+            LOCAL_RESULT_NEEDS_NO_PP_DECODE
+        )
+        scheduler._send_kv.assert_not_called()
 
 
 class TestEarlySentLastChunkResult(CustomTestCase):

@@ -497,10 +497,6 @@ class SchedulerPPMixin:
             envs.SGLANG_ENABLE_PP_PD_LOCAL_RESULT.get()
             and get_parallel().pp_size > 1
             and get_disagg().disaggregation_transfer_backend == "mooncake"
-            # A request parked on its bootstrap sends its last chunk, with the aux,
-            # outside its result.
-            and get_disagg().disaggregation_decode_allocation_policy
-            != "prefill_complete"
             # Each stage's checksum travels in its own aux.
             and self.kv_checksum_computer is None
             and not self._pp_spec_relay
@@ -659,6 +655,9 @@ class SchedulerPPMixin:
         early_send = all(vote[0] for vote in votes)
         if all(vote[1] for vote in votes):
             self._pp_pd_local_result_on = True
+            self.disagg_prefill_leaves_aux_to_last_stage = (
+                not self.pp_group.is_last_rank
+            )
             logger.info(
                 "PP PD prefill: a micro-batch's result stays on each stage, and "
                 "only the last stage sends decode's aux "
