@@ -610,5 +610,6 @@ POSITIONAL_FIELD_ORDER = (
     "training_free_loop",
     "shared_experts_dwdp_size",
     "max_running_requests_cap",
+    "kda_o_proj_tp_size",
 )
 # fmt: on

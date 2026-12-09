@@ -19,7 +19,12 @@ from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.cp import interleave as dsa_cp
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
 from sglang.srt.runtime_context import ForwardFlags
-from sglang.test.boundary_fixtures import finish_exit, make_test_stages, prepare_input
+from sglang.test.boundary_fixtures import (
+    build_stages,
+    finish_exit,
+    make_test_stages,
+    prepare_input,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
@@ -305,6 +310,75 @@ class TestAttentionCpBoundary(CustomTestCase):
                     torch.testing.assert_close(
                         back[cp], self.values[cp] + self.residuals[cp], rtol=0, atol=0
                     )
+
+    def test_head_all_to_all_leaves_complete_local_ffn_input(self):
+        # Five tokens occupy six rows after interleaving. The full-weight path
+        # must line up with the old partial-weight sum and the local residual.
+        heads = torch.arange(20).reshape(5, 4).double()
+        weights = torch.arange(1, 17).reshape(4, 4).double()
+        forward_batch = self.cp_extend()
+        forward_batch.attn_cp_metadata = dsa_cp.InterleaveContextParallelMetadata(
+            total_seq_lens=5
+        )
+        self.sparse = False  # replicated dense FFN consumes its CP rows
+
+        def unexpected(*args, **kwargs):
+            raise AssertionError("the FFN entry should receive complete CP rows")
+
+        for cp in range(CP_SIZE):
+            with (
+                self.as_rank(
+                    cp, dict(gather=unexpected, reduce_scatter=unexpected)
+                ) as rank,
+                patch_communicator("sum_output", unexpected),
+                patch_communicator(
+                    "get_exec",
+                    lambda: SimpleNamespace(
+                        comm=SimpleNamespace(boundary_reduction="rs"),
+                        overlap=SimpleNamespace(enable_two_batch_overlap=False),
+                    ),
+                ),
+            ):
+
+                def pack(rows):
+                    return dsa_cp.cp_sequence_to_interleave_order(
+                        rows, forward_batch, CP_SIZE * ROWS
+                    )
+
+                head_shards = heads.chunk(CP_SIZE, dim=1)
+                sends = [pack(shard).chunk(CP_SIZE) for shard in head_shards]
+
+                def exchange(output, local):
+                    torch.testing.assert_close(local, torch.stack(sends[cp]))
+                    output.copy_(torch.stack([send[cp] for send in sends]))
+
+                rank.parallel.attn_cp_group.world_size = CP_SIZE
+                rank.parallel.attn_cp_group.all_to_all_single = exchange
+                full_heads = dsa_cp.cp_interleave_heads_all_to_all(
+                    pack(head_shards[cp])
+                )
+                projected = full_heads @ weights.T
+                partials = [
+                    shard @ weight.T
+                    for shard, weight in zip(head_shards, weights.chunk(CP_SIZE, dim=1))
+                ]
+                expected = pack(sum(partials)).chunk(CP_SIZE)[cp]
+
+                rank.parallel.moe_dense_tp_size = 1
+                _, ffn = build_stages(
+                    (
+                        comm.declare_attn(
+                            tp_group=comm.SumGroup.TP, output_on_cp_shards=True
+                        ),
+                        layernorm,
+                    ),
+                    (comm.declare_ffn(), layernorm),
+                    terminal=True,
+                )
+                local, _ = prepare_input(
+                    ffn, projected, self.residuals[cp], forward_batch
+                )
+                torch.testing.assert_close(local, expected + self.residuals[cp])
 
     def test_gather_uses_actual_rows_with_attention_dp(self):
         # CP partners belong to one DP replica. Neither DP buffer padding nor

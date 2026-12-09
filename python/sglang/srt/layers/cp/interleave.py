@@ -160,6 +160,23 @@ def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows)
     )
 
 
+def cp_interleave_heads_all_to_all(rank_major_heads: torch.Tensor) -> torch.Tensor:
+    """Exchange [all CP rows, local head width] for [local CP rows, full width].
+
+    The caller shards heads over the same rank order as CP. Each destination
+    receives its padded rows from every source, in global head order.
+    """
+    group = get_parallel().attn_cp_group
+    size = group.world_size
+    rows, width = rank_major_heads.shape
+    local_rows = rows // size
+    send = rank_major_heads.reshape(size, local_rows, width).contiguous()
+    recv = torch.empty_like(send)
+    if local_rows:
+        group.all_to_all_single(recv, send)
+    return recv.transpose(0, 1).reshape(local_rows, size * width)
+
+
 class InterleaveCPStrategy(ContextParallelStrategy):
     name = "interleave"
     kind = ContextParallelStrategyKind.INTERLEAVE

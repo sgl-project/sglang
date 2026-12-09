@@ -324,15 +324,11 @@ class StageDeclaration:
         exit_rows: Required FFN output rows at the layer or branch exit.
         writes_at_handoff: Whether this FFN writes its output into the residual
             at its exit because the next stage is on another pipeline rank.
-        output_complete: Whether the FFN's compute completes its own output
-            sum, so the exit owes none. For an FFN whose output sum is fused
-            with a reduction its computation needs anyway.
-        output_on_cp_shards: Whether, on a CP extend whose FFN input is
-            gathered over attention CP, the compute returns only this rank's
-            CP rows, every one valid, with the sum complete (how is its own
-            choice). The output then lands on the residual's rows with no
-            take-back. Requires a complete sparse output; every other path
-            keeps the gathered-rows output.
+        output_complete: Whether compute completes its own output sum.
+        output_on_cp_shards: Whether compute with gathered CP input returns
+            only this rank's CP rows, with the sum complete. The output lands
+            on the residual's rows with no take-back. Supported by full-TP
+            attention and sparse FFNs.
         sum_impl: Optional implementation of the declared output sum using
             the model's custom collective. Its batch predicate, when supplied,
             preserves eligibility for carrying that sum to the consumer.
@@ -390,16 +386,20 @@ class StageDeclaration:
         _check_update(self.update)
         _check_read(self.read)
         if self.output_on_cp_shards and not (
-            self.kind is StageKind.FFN
-            and self.sparse
+            (
+                (self.kind is StageKind.FFN and self.sparse)
+                or (self.kind is StageKind.ATTENTION and self.tp_group is SumGroup.TP)
+            )
             and self.output_complete
             and self.sum_impl is None
             and self.row_transport is None
             and self.output_transform is None
+            and not self.in_token_order
         ):
             raise ValueError(
-                "output_on_cp_shards needs a sparse FFN whose compute completes "
-                "its output, with no custom sum, transport or output transform"
+                "output_on_cp_shards needs full-TP attention or a sparse FFN "
+                "whose compute completes its output on rank-major rows, with "
+                "no custom sum, transport or output transform"
             )
 
 
@@ -485,6 +485,7 @@ def declare_attn(
     ordinary_tp_group=None,
     attn_tp_gather=None,
     in_token_order=False,
+    output_on_cp_shards=False,
     sum_impl=None,
     row_transport=None,
 ):
@@ -509,6 +510,8 @@ def declare_attn(
             CP extend its input is gathered into that order, and the next
             stage's input completes the sum and takes this rank's shard back.
             Requires ALWAYS_PARTIAL.
+        output_on_cp_shards: Full-TP compute completes its own output and
+            returns this rank's CP rows when CP is active.
         sum_impl: Model-specific implementation of the declared output sum.
 
 
@@ -521,6 +524,8 @@ def declare_attn(
         raise ValueError(
             "an attention output transform or token-order input requires ALWAYS_PARTIAL"
         )
+    if output_on_cp_shards and reduction is not ProducerReduction.ALWAYS_PARTIAL:
+        raise ValueError("output_on_cp_shards requires an update at the next entry")
     return StageDeclaration(
         StageKind.ATTENTION,
         read,
@@ -532,6 +537,8 @@ def declare_attn(
         ordinary_tp_group=ordinary_tp_group,
         attn_tp_gather=attn_tp_gather,
         in_token_order=in_token_order,
+        output_complete=output_on_cp_shards,
+        output_on_cp_shards=output_on_cp_shards,
         sum_impl=sum_impl,
         row_transport=row_transport,
     )
@@ -813,6 +820,10 @@ def _resolve_stage(
         if get_parallel().attn_dp_size > 1:
             raise NotImplementedError("a token-order attention under attention DP")
         compute_rows = full
+    owes = owes and not stage.output_complete
+    output_rows = compute_rows
+    if stage.output_on_cp_shards and variant is BatchVariant.CONTEXT_PARALLEL:
+        output_rows = attention
     declaration = StageContract(
         InputContract(
             compute_rows,
@@ -821,7 +832,7 @@ def _resolve_stage(
             in_token_order=in_token_order,
         ),
         OutputContract(
-            local if sp else compute_rows,
+            local if sp else output_rows,
             group=group if owes else None,
             always_partial=owes
             and (
@@ -859,7 +870,7 @@ def _arrival(producer, flow, variant):
         producer.kind is StageKind.ATTENTION
         and producer.reduction is ProducerReduction.ALWAYS_PARTIAL
     ):
-        # The output owes its sum, and the residual is where it ran.
+        # Leave the output and its pending residual update at the next entry.
         return _Arrival(output, flow.during, None, False)
     if (
         producer.kind is StageKind.ATTENTION
