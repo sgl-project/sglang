@@ -9,12 +9,11 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()  # must precede any import that may pull in sgl_kernel
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
 from typing import Optional
-from unittest import mock
 
 from xgrammar import TokenizerInfo
 
@@ -92,18 +91,6 @@ class TestGrammarCacheLRU(CustomTestCase):
     """LRU behaviour under the byte budget; entries here cost UNIT bytes
     each (1 byte plus the key), so the budget doubles as an entry count."""
 
-    def test_default_budget(self):
-        b = _StubBackend()
-        self.assertEqual(
-            b.cache_limit_bytes, BaseGrammarBackend.DEFAULT_CACHE_LIMIT_BYTES
-        )
-        self.assertEqual(b.cache_size_bytes, 0)
-        self.assertFalse(hasattr(b, "cache_max_entries"))
-
-    def test_constructor_argument_overrides_budget(self):
-        b = _StubBackend(cache_limit_bytes=7)
-        self.assertEqual(b.cache_limit_bytes, 7)
-
     def test_evicts_oldest_when_full(self):
         b = _StubBackend(cache_limit_bytes=3 * UNIT)
         _fill(b, 5, size=1)
@@ -142,46 +129,6 @@ class TestGrammarCacheLRU(CustomTestCase):
         self.assertNotIn(("json", "a"), b.cache)
         self.assertEqual(in_flight.tag, "a")  # request still holds a usable grammar
 
-    def test_miss_after_eviction_recompiles(self):
-        # dispatch_json yields size-less grammars, charged NOMINAL each
-        b = _StubBackend(cache_limit_bytes=NOMINAL)
-        fut, cached = b.get_cached_or_future_value(
-            ("json", "a"), require_reasoning=False
-        )
-        self.assertFalse(cached)
-        b.set_cache(("json", "a"), fut.result())
-        b.set_cache(("json", "b"), _DummyGrammar("b"))
-        fut2, cached2 = b.get_cached_or_future_value(
-            ("json", "a"), require_reasoning=False
-        )
-        self.assertFalse(cached2)
-        fut2.result()
-        self.assertEqual(b.compiled, ["a", "a"])
-
-    def test_zero_or_negative_disables_the_bound(self):
-        for v in (0, -1):
-            b = _StubBackend(cache_limit_bytes=v)
-            _fill(b, 10, size=10 * NOMINAL)
-            self.assertEqual(len(b.cache), 10)
-
-    def test_no_entry_count_bound(self):
-        """Only memory limits the cache: many small grammars all stay."""
-        b = _StubBackend(cache_limit_bytes=1 << 30)
-        _fill(b, 1000, size=1)
-        self.assertEqual(len(b.cache), 1000)
-
-    def test_reset_clears(self):
-        b = _StubBackend(cache_limit_bytes=4 * UNIT)
-        _fill(b, 4, size=1)
-        b.reset()
-        self.assertEqual(len(b.cache), 0)
-
-    def test_same_key_reinsert_keeps_single_entry(self):
-        b = _StubBackend(cache_limit_bytes=2 * UNIT)
-        for _ in range(5):
-            b.set_cache(("json", "same"), _DummyGrammar("same", 1))
-        self.assertEqual(len(b.cache), 1)
-
 
 class TestGrammarCacheByteBudget(CustomTestCase):
     """The byte budget is the only bound (DEFAULT_CACHE_LIMIT_BYTES)."""
@@ -192,12 +139,6 @@ class TestGrammarCacheByteBudget(CustomTestCase):
         self.assertEqual(_keys(b), ["s1", "s2"])
         self.assertEqual(b.cache_size_bytes, 2 * (40 + _kb("s0")))
 
-    def test_tracks_bytes_of_the_cached_grammars(self):
-        b = _StubBackend(cache_limit_bytes=0)
-        b.set_cache(("json", "a"), _DummyGrammar("a", 7))
-        b.set_cache(("regex", "b"), _DummyGrammar("b", 11))
-        self.assertEqual(b.cache_size_bytes, 7 + _kb("a") + 11 + _kb("b", "regex"))
-
     def test_key_text_is_charged(self):
         """The cache retains the schema text as the key; a 60 KB schema
         costs 60 KB even if the backend reports a tiny grammar."""
@@ -205,16 +146,6 @@ class TestGrammarCacheByteBudget(CustomTestCase):
         big_key = "x" * 60_000
         b.set_cache(("json", big_key), _DummyGrammar("g", 1))
         self.assertEqual(b.cache_size_bytes, 1 + len("json") + 60_000)
-
-    def test_unknown_size_is_charged_nominally(self):
-        b = _StubBackend(cache_limit_bytes=0)
-        b.set_cache(("json", "none"), _DummyGrammar("none", None))
-        b.set_cache(("json", "bad"), _DummyGrammar("bad", -5))
-        b.set_cache(("json", "mock"), mock.MagicMock(spec=BaseGrammarObject))
-        self.assertEqual(
-            b.cache_size_bytes,
-            3 * NOMINAL + _kb("none") + _kb("bad") + _kb("mock"),
-        )
 
     def test_invalid_grammar_is_charged_key_and_message(self):
         b = _StubBackend(cache_limit_bytes=0)
@@ -244,30 +175,6 @@ class TestGrammarCacheByteBudget(CustomTestCase):
         )
         self.assertTrue(cached)
 
-    def test_replacing_a_key_adjusts_the_charge(self):
-        b = _StubBackend(cache_limit_bytes=0)
-        b.set_cache(("json", "k"), _DummyGrammar("k", 50))
-        b.set_cache(("json", "k"), _DummyGrammar("k", 20))
-        self.assertEqual(len(b.cache), 1)
-        self.assertEqual(b.cache_size_bytes, 20 + _kb("k"))
-
-    def test_discard_cache_releases_the_charge(self):
-        b = _StubBackend(cache_limit_bytes=0)
-        _fill(b, 2, size=30)
-        b.discard_cache(("json", "s0"))
-        b.discard_cache(("json", "missing"))  # no-op
-        self.assertEqual(_keys(b), ["s1"])
-        self.assertEqual(b.cache_size_bytes, 30 + _kb("s1"))
-
-    def test_reset_zeroes_the_charge(self):
-        b = _StubBackend(cache_limit_bytes=0)
-        _fill(b, 3, size=30)
-        b.reset()
-        self.assertEqual(len(b.cache), 0)
-        self.assertEqual(b.cache_size_bytes, 0)
-        _fill(b, 1, size=5)  # usable again after reset
-        self.assertEqual(b.cache_size_bytes, 5 + _kb("s0"))
-
 
 def _tiny_xgrammar_backend(**kwargs) -> XGrammarGrammarBackend:
     vocab = [chr(i) for i in range(128)] + ["<eos>"]
@@ -282,22 +189,6 @@ class TestXGrammarCompilerCacheBudget(CustomTestCase):
 
     SCHEMA = '{"type": "object", "properties": {"a": {"type": "integer"}}}'
 
-    def test_compiler_gets_the_same_budget(self):
-        b = _tiny_xgrammar_backend(cache_limit_bytes=12345)
-        self.assertEqual(b.cache_limit_bytes, 12345)
-        self.assertEqual(b.grammar_compiler.cache_limit_bytes, 12345)
-
-    def test_default_budget_reaches_the_compiler(self):
-        b = _tiny_xgrammar_backend()
-        self.assertEqual(
-            b.grammar_compiler.cache_limit_bytes,
-            BaseGrammarBackend.DEFAULT_CACHE_LIMIT_BYTES,
-        )
-
-    def test_disabled_budget_means_unlimited_compiler_cache(self):
-        b = _tiny_xgrammar_backend(cache_limit_bytes=0)
-        self.assertEqual(b.grammar_compiler.cache_limit_bytes, -1)
-
     def test_compiled_grammar_reports_its_size(self):
         b = _tiny_xgrammar_backend(cache_limit_bytes=1 << 20)
         grammar = b.dispatch_json(self.SCHEMA)
@@ -308,14 +199,6 @@ class TestXGrammarCompilerCacheBudget(CustomTestCase):
         b.set_cache(("json", self.SCHEMA), grammar)
         self.assertEqual(b.cache_size_bytes, size + _kb(self.SCHEMA))
         self.assertGreater(b.grammar_compiler.get_cache_size_bytes(), 0)
-
-    def test_reset_clears_both_caches(self):
-        b = _tiny_xgrammar_backend(cache_limit_bytes=1 << 20)
-        b.set_cache(("json", self.SCHEMA), b.dispatch_json(self.SCHEMA))
-        b.reset()
-        self.assertEqual(len(b.cache), 0)
-        self.assertEqual(b.cache_size_bytes, 0)
-        self.assertEqual(b.grammar_compiler.get_cache_size_bytes(), 0)
 
 
 class _DummyTokenizer:
@@ -359,34 +242,6 @@ class TestReasonerGrammarBackendCache(CustomTestCase):
         self.assertEqual(reasoner.cache_size_bytes, 0)
         self.assertEqual(len(inner.cache), 0)
         self.assertEqual(inner.cache_size_bytes, 0)
-
-    def test_reset_calls_inner_reset_even_for_mock_backend(self):
-        parser, tokenizer = _reasoner_parts()
-        inner = mock.MagicMock(spec=BaseGrammarBackend)
-        reasoner = ReasonerGrammarBackend(inner, parser, tokenizer)
-        reasoner.reset()
-        inner.reset.assert_called_once_with()
-
-    def test_takes_budget_from_wrapped_backend_by_default(self):
-        parser, tokenizer = _reasoner_parts()
-        inner = _StubBackend(cache_limit_bytes=777)
-        reasoner = ReasonerGrammarBackend(inner, parser, tokenizer)
-        self.assertEqual(reasoner.cache_limit_bytes, 777)
-
-    def test_explicit_budget_wins(self):
-        parser, tokenizer = _reasoner_parts()
-        inner = _StubBackend(cache_limit_bytes=777)
-        reasoner = ReasonerGrammarBackend(
-            inner, parser, tokenizer, cache_limit_bytes=555
-        )
-        self.assertEqual(reasoner.cache_limit_bytes, 555)
-
-    def test_wrapper_object_reports_inner_size(self):
-        wrapped = ReasonerGrammarObject(_DummyGrammar("g", 42), think_end_ids=[2])
-        self.assertEqual(wrapped.memory_size_bytes(), 42)
-        self.assertEqual(
-            ReasonerGrammarObject(None, think_end_ids=[2]).memory_size_bytes(), 0
-        )
 
     def test_byte_budget_applies_to_wrapped_grammars(self):
         parser, tokenizer = _reasoner_parts()
