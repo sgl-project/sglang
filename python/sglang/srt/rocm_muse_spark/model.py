@@ -29,7 +29,9 @@ from torch import nn
 from sglang.kernels.ops.attention.verify_reduce_norm_gate import (
     DEFERRAL as VERIFY_REDUCE_DEFERRAL,
 )
-from sglang.kernels.ops.attention.verify_reduce_norm_gate import FUSED_NORM_GATE_DONE
+from sglang.kernels.ops.attention.verify_reduce_norm_gate import (
+    FUSED_NORM_GATE_DONE,
+)
 from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import LAYOUT as TILED_GEMM_LAYOUT
 from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     prepare_tiled_weight,
