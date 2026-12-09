@@ -135,7 +135,7 @@ class Spec(msgspec.Struct):
     speculative_token_map_size: A[
         int,
         "Number of token ids in the table built from a token frequency record "
-        "passed as --speculative-token-map.",
+        "passed as --speculative-token-map (at most the vocabulary).",
     ] = 65536
     enable_token_frequency_recorder: A[
         bool,

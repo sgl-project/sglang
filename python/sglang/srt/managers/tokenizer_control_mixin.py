@@ -509,15 +509,13 @@ class TokenizerControlMixin:
         await self.expert_distribution_communicator(req)
 
     def start_token_frequency_record(self: TokenizerManager):
-        from sglang.srt.speculative.token_frequency import (
-            TokenFrequencyRecorder,
-            tokenizer_special_ids,
-        )
+        from sglang.srt.speculative.token_frequency import create_recorder
 
         if self.token_frequency_recorder is None:
-            self.token_frequency_recorder = TokenFrequencyRecorder(
+            self.token_frequency_recorder = create_recorder(
                 self.model_config.token_id_vocab_size,
-                tokenizer_special_ids(self.tokenizer),
+                self.tokenizer,
+                get_serving().tokenizer_worker_num,
             )
         self.token_frequency_recorder.start()
 

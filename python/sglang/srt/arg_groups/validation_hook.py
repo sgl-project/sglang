@@ -154,6 +154,9 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     # Chat responses would lack the server-default sglext token ids.
     "return_input_ids",
     "return_output_ids",
+    # Rust-server generation bypasses the TokenizerManager that records, and it
+    # serves no /dump_token_frequency_record route.
+    "enable_token_frequency_recorder",
 )
 
 

@@ -399,7 +399,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 )
             self.hot_token_id = None
         elif get_spec().speculative_token_map is not None:
-            self.hot_token_id = load_token_map(get_spec().speculative_token_map)
+            self.hot_token_id = load_token_map(
+                get_spec().speculative_token_map,
+                self.target_worker.model_config.vocab_size,
+            )
         else:
             self.hot_token_id = None
 

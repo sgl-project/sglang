@@ -17,6 +17,8 @@ Merge records from several servers, or blend in a corpus record, offline::
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import logging
 import time
 from pathlib import Path
@@ -33,11 +35,14 @@ _RECORD_KEY = "token_frequency"
 
 
 class TokenFrequencyRecorder:
-    def __init__(self, vocab_size: int, special_ids: Iterable[int] = ()):
+    def __init__(
+        self, vocab_size: int, special_ids: Iterable[int] = (), tokenizer_id: str = ""
+    ):
         self.vocab_size = vocab_size
         self.special_ids = sorted(
             {int(i) for i in special_ids if 0 <= int(i) < vocab_size}
         )
+        self.tokenizer_id = tokenizer_id
         self.counts = np.zeros(vocab_size, dtype=np.int64)
         self.recording = False
 
@@ -55,8 +60,19 @@ class TokenFrequencyRecorder:
         ids = ids[(ids >= 0) & (ids < self.vocab_size)]
         np.add.at(self.counts, ids, 1)
 
+    def add_output(self, req_obj, delta_ids, beam_output) -> None:
+        """Count one output row. A beam group's rows carry length placeholders, so
+        it is counted once, from the sequences it returns when it finishes."""
+        if beam_output is not None:
+            for seq in beam_output.sequences:
+                self.add(seq.tokens)
+        elif delta_ids and not _is_beam_request(req_obj):
+            self.add(delta_ids)
+
     def record(self) -> dict:
-        return make_record(torch.from_numpy(self.counts.copy()), self.special_ids)
+        return make_record(
+            torch.from_numpy(self.counts.copy()), self.special_ids, self.tokenizer_id
+        )
 
     def dump(self) -> dict:
         save_dir = Path(envs.SGLANG_TOKEN_FREQUENCY_RECORDER_DIR.get())
@@ -74,24 +90,68 @@ class TokenFrequencyRecorder:
         return info
 
 
+def _is_beam_request(req_obj) -> bool:
+    params = getattr(req_obj, "sampling_params", None)
+    return isinstance(params, dict) and (params.get("beam_width") or 1) > 1
+
+
+def create_recorder(
+    vocab_size: int, tokenizer, tokenizer_worker_num: int
+) -> TokenFrequencyRecorder:
+    """Raises ValueError when the record would be partial or miss special tokens."""
+    if tokenizer_worker_num > 1:
+        raise ValueError(
+            "Token frequency recording needs a single tokenizer worker: with "
+            f"--tokenizer-worker-num {tokenizer_worker_num} each worker would "
+            "record only its own requests."
+        )
+    if tokenizer is None:
+        raise ValueError(
+            "Token frequency recording needs the tokenizer to keep special tokens "
+            "in the map; it is unavailable with --skip-tokenizer-init."
+        )
+    special_ids = tokenizer_special_ids(tokenizer)
+    if not special_ids:
+        raise ValueError(
+            f"Cannot read the special tokens of {type(tokenizer).__name__}; "
+            "a map built without them could drop stop tokens."
+        )
+    return TokenFrequencyRecorder(
+        vocab_size, special_ids, tokenizer_fingerprint(tokenizer)
+    )
+
+
 def maybe_create_recorder(
-    enabled: bool, vocab_size: int, tokenizer
+    enabled: bool, vocab_size: int, tokenizer, tokenizer_worker_num: int
 ) -> Optional[TokenFrequencyRecorder]:
     if not enabled:
         return None
-    recorder = TokenFrequencyRecorder(vocab_size, tokenizer_special_ids(tokenizer))
+    recorder = create_recorder(vocab_size, tokenizer, tokenizer_worker_num)
     recorder.start()
     return recorder
 
 
-def make_record(counts: torch.Tensor, special_ids: Iterable[int]) -> dict:
+def make_record(
+    counts: torch.Tensor, special_ids: Iterable[int], tokenizer_id: str = ""
+) -> dict:
     return {
         _RECORD_KEY: 1,
         "counts": counts.to(torch.int64),
         "special_ids": torch.tensor(
             sorted({int(i) for i in special_ids}), dtype=torch.int64
         ),
+        "tokenizer": tokenizer_id,
     }
+
+
+def check_compatible(records: Sequence[dict]) -> None:
+    """Token ids mean different things under different tokenizers."""
+    kinds = {(r["counts"].numel(), r.get("tokenizer", "")) for r in records}
+    if len(kinds) > 1:
+        raise ValueError(
+            "Token frequency records come from different tokenizers "
+            f"(vocabulary size, tokenizer fingerprint): {sorted(kinds)}"
+        )
 
 
 def is_token_frequency_record(obj) -> bool:
@@ -109,16 +169,32 @@ def load_record(path: str) -> dict:
 
 
 def merge_records(records: Sequence[dict]) -> dict:
-    size = max(r["counts"].numel() for r in records)
-    counts = torch.zeros(size, dtype=torch.int64)
+    check_compatible(records)
+    counts = torch.zeros_like(records[0]["counts"], dtype=torch.int64)
     special: set[int] = set()
     for r in records:
-        counts[: r["counts"].numel()] += r["counts"]
+        counts += r["counts"]
         special.update(r["special_ids"].tolist())
-    return make_record(counts, special)
+    return make_record(counts, special, records[0].get("tokenizer", ""))
 
 
-def token_map_from_record(record: dict, size: int) -> torch.Tensor:
+def token_map_from_record(
+    record: dict, size: int, vocab_size: Optional[int] = None
+) -> torch.Tensor:
+    """``size`` ids, at most the record's vocabulary; ``vocab_size`` is the target's."""
+    record_vocab = record["counts"].numel()
+    if vocab_size is not None and record_vocab != vocab_size:
+        raise ValueError(
+            f"The token frequency record covers {record_vocab} token ids but the "
+            f"target vocabulary has {vocab_size}; it was recorded on another tokenizer."
+        )
+    if size > record_vocab:
+        logger.info(
+            "Token map size %d exceeds the vocabulary; using all %d ids.",
+            size,
+            record_vocab,
+        )
+        size = record_vocab
     return build_token_map(record["counts"], size, record["special_ids"].tolist())
 
 
@@ -165,7 +241,30 @@ def tokenizer_special_ids(tokenizer) -> list[int]:
         return []
     ids = set(getattr(tokenizer, "all_special_ids", []) or [])
     ids |= set((getattr(tokenizer, "added_tokens_decoder", None) or {}).keys())
+    # TiktokenTokenizer keeps its special-token table in the wrapped encoding.
+    encoding = getattr(tokenizer, "tokenizer", None)
+    ids |= set((getattr(encoding, "_special_tokens", None) or {}).values())
+    for name in ("eos_token_id", "bos_token_id"):
+        if isinstance(getattr(tokenizer, name, None), int):
+            ids.add(getattr(tokenizer, name))
+    ids |= set(getattr(tokenizer, "additional_stop_token_ids", None) or ())
     return sorted(int(i) for i in ids)
+
+
+def tokenizer_fingerprint(tokenizer) -> str:
+    """Identifies the id-to-token assignment, so records from other tokenizers are rejected."""
+    get_vocab = getattr(tokenizer, "get_vocab", None)
+    if callable(get_vocab):
+        items = sorted(get_vocab().items(), key=lambda kv: kv[1])
+    else:
+        encoding = getattr(tokenizer, "tokenizer", None)
+        items = [
+            getattr(encoding, "name", type(tokenizer).__name__),
+            getattr(tokenizer, "vocab_size", None),
+            sorted((getattr(encoding, "_special_tokens", None) or {}).items()),
+        ]
+    data = json.dumps(items, ensure_ascii=False, default=str)
+    return hashlib.sha256(data.encode()).hexdigest()[:16]
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -181,16 +280,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     record = merge_records([load_record(p) for p in args.records])
     if args.prior:
         prior = load_record(args.prior)
+        check_compatible([record, prior])
         counts = record["counts"].double()
         counts = counts / max(float(counts.sum()), 1.0)
         p = torch.zeros_like(counts)
-        n = min(p.numel(), prior["counts"].numel())
-        p[:n] = prior["counts"][:n].double()
+        p[:] = prior["counts"].double()
         counts += args.prior_weight * p / max(float(p.sum()), 1.0)
         # Integer counts keep the record format; 1e9 keeps the shares' precision.
         record = make_record(
             torch.round(counts * 1e9).to(torch.int64),
             record["special_ids"].tolist() + prior["special_ids"].tolist(),
+            record.get("tokenizer", ""),
         )
     torch.save(record, args.output)
     c = record["counts"]

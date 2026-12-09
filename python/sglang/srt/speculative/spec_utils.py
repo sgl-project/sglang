@@ -4,7 +4,7 @@ import contextlib
 import logging
 import os
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Literal, Optional, Tuple
 
 import torch
 from huggingface_hub import snapshot_download
@@ -734,7 +734,9 @@ def generate_simulated_accept_index_device(
     return sim_accept_index
 
 
-def load_token_map(token_map_path: str) -> List[int]:
+def load_token_map(
+    token_map_path: str, vocab_size: Optional[int] = None
+) -> torch.Tensor:
     if not os.path.exists(token_map_path):
         repo_id = os.path.dirname(token_map_path)
         file_name = os.path.basename(token_map_path)
@@ -761,11 +763,24 @@ def load_token_map(token_map_path: str) -> List[int]:
 
         token_map_path = os.path.join(cache_dir, file_name)
     hot_token_id = torch.load(token_map_path, weights_only=True)
+    spec = get_spec()
     if is_token_frequency_record(hot_token_id):
-        return token_map_from_record(
-            hot_token_id, get_spec().speculative_token_map_size
+        ids = token_map_from_record(
+            hot_token_id, spec.speculative_token_map_size, vocab_size
         )
-    return torch.tensor(hot_token_id, dtype=torch.int64)
+    else:
+        ids = torch.as_tensor(hot_token_id, dtype=torch.int64)
+    min_size = spec.speculative_eagle_topk or 1
+    if ids.dim() != 1 or ids.numel() < min_size:
+        raise ValueError(
+            f"--speculative-token-map {token_map_path} has {ids.numel()} ids; the "
+            f"draft top-k needs at least {min_size}."
+        )
+    if vocab_size is not None and not bool(((ids >= 0) & (ids < vocab_size)).all()):
+        raise ValueError(
+            f"--speculative-token-map {token_map_path} has ids outside [0, {vocab_size})."
+        )
+    return ids
 
 
 @contextmanager

@@ -1358,7 +1358,10 @@ async def dump_expert_distribution_record_async():
 @app.api_route("/start_token_frequency_record", methods=["GET", "POST"])
 async def start_token_frequency_record_async():
     """Start counting emitted token ids for --speculative-token-map. Clears the previous record."""
-    _global_state.tokenizer_manager.start_token_frequency_record()
+    try:
+        _global_state.tokenizer_manager.start_token_frequency_record()
+    except ValueError as e:
+        return ORJSONResponse({"error": str(e)}, status_code=HTTPStatus.BAD_REQUEST)
     return Response(content="Start recording token frequencies.\n", status_code=200)
 
 
