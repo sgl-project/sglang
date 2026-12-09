@@ -5,11 +5,15 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
     BlockReqInput,
@@ -154,6 +158,7 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
         return receiver_type(**kwargs)
 
     def _scheduler(self, receiver):
+        enter_scope(self, published_topology())
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
         scheduler.dllm_manager = SimpleNamespace(any_staging_reqs=lambda: False)
@@ -165,7 +170,6 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
         scheduler.request_lists = lambda: {}
         scheduler.request_receiver = receiver
         scheduler.uocr_runtime = None
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.enable_hierarchical_cache = False
         scheduler.enable_lmcache = False
         scheduler.enable_unified_cache_external_linker = False
@@ -270,7 +274,7 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
                         scheduler.grammar_manager = Mock()
                         scheduler.metrics_reporter = Mock()
                         scheduler.invariant_checker = Mock()
-                        scheduler.gc_freezer = Mock()
+                        scheduler.gc_controller = Mock()
                         scheduler.draft_worker = None
                         reply = Mock()
                         wrapper = SchedulerFlushWrapper(
