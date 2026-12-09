@@ -38,7 +38,7 @@ def raw(size, per_iteration_us, calls=1, rel_l2=0.003, arrival_skew_us=0.0):
             rows.append(
                 {"it": it, "rank": rank, "size": size, "t0": t0, "t1": t1, "calls": calls, "rel_l2": rel_l2, "max_abs": 0.1}
             )
-    return pd.DataFrame(rows, columns=list(COLUMNS))
+    return pd.DataFrame(rows, columns=[c for c in COLUMNS if c != "timestamp"])
 
 
 def flat(size, us, iterations=3, **kwargs):
@@ -76,6 +76,19 @@ class RawResultsTest(unittest.TestCase):
     def test_a_frame_without_the_columns_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
             RawResults.write(pd.DataFrame({"it": [0]}), tmp, CLASS_A, "eager")
+
+    def test_write_stamps_every_row_when_the_frame_has_no_timestamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = time.mktime((2026, 12, 8, 13, 5, 9, 0, 0, -1)) + 0.25
+            frame = pd.read_csv(RawResults.write(raw(1024, [[5.0, 6.0]]), tmp, CLASS_A, "eager", now=now))
+            self.assertEqual(list(frame["timestamp"]), ["2026-12-08T13:05:09.250"] * 2)
+
+    def test_write_keeps_the_timestamps_of_a_frame_that_has_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rounds = [raw(1024, [[5.0]]).assign(timestamp=stamp) for stamp in ("2026-12-09T10:00:00.001", "2026-12-09T10:00:05.002")]
+            frame = pd.read_csv(RawResults.write(pd.concat(rounds, ignore_index=True), tmp, CLASS_A, "eager", now=1_800_000_000))
+            self.assertEqual(list(frame["timestamp"]), ["2026-12-09T10:00:00.001", "2026-12-09T10:00:05.002"])
+            self.assertEqual(list(frame.columns), list(COLUMNS))
 
     def test_read_takes_the_raw_dir_or_one_backend_directory_and_skips_other_directories(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -128,8 +141,19 @@ class SummaryTest(unittest.TestCase):
             self.assertEqual(row["size"], 1024)
             self.assertAlmostEqual(row["timing"], 15.5, places=5)
             self.assertAlmostEqual(row["p90"], 25.0, places=5)  # between 20 and 30
-            self.assertEqual(row["runs"], 2)
-            self.assertEqual(list(summary.columns), ["backend", "size", "timing", "p90", "runs", "rel_l2", "lossy"])
+            self.assertEqual((row["n_runs"], row["n_iter"]), (2, 1))  # two CSVs, an old-format CSV is one iteration
+            self.assertEqual(
+                list(summary.columns), ["backend", "size", "timing", "p90", "n_runs", "n_iter", "rel_l2", "lossy"]
+            )
+
+    def test_the_sessions_of_one_csv_are_kept_apart_although_their_iteration_numbers_repeat(self):
+        sessions = [raw(1024, [[10.0], [11.0]]).assign(timestamp=stamp) for stamp in ("t1", "t2")]
+        both = pd.concat(sessions, ignore_index=True)
+        self.assertEqual(len(Summary.per_iteration(both)), 4)
+        with tempfile.TemporaryDirectory() as tmp:
+            RawResults.write(both, tmp, CLASS_A, "eager", now=1_800_000_000)
+            (row,) = Summary.summaries([tmp])["eager"].to_dict("records")
+            self.assertEqual((row["n_runs"], row["n_iter"]), (1, 2))  # one CSV, two iterations
 
     def test_modes_stay_apart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,8 +192,8 @@ class ChampionsTest(unittest.TestCase):
     def summary(self, rows):
         """rows: (backend, size, timing[, rel_l2]) -> a summary frame."""
         frame = pd.DataFrame(
-            [(r[0], r[1], r[2], r[2], 1, r[3] if len(r) > 3 else 0.003) for r in rows],
-            columns=["backend", "size", "timing", "p90", "runs", "rel_l2"],
+            [(r[0], r[1], r[2], r[2], 1, 1, r[3] if len(r) > 3 else 0.003) for r in rows],
+            columns=["backend", "size", "timing", "p90", "n_runs", "n_iter", "rel_l2"],
         )
         frame["lossy"] = frame["rel_l2"] > 0.02
         return frame
