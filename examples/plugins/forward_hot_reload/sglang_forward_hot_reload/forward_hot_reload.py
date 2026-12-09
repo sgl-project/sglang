@@ -258,14 +258,13 @@ def _recapture(
 
 
 def _captured_decode_bs(runner) -> list:
-    return list(getattr(runner, "decode_cuda_graph_capture_bs", None) or [])
+    return list(runner.decode_cuda_graph_capture_bs)
 
 
 def _captured_prefill_tokens(runner) -> list:
-    graph = getattr(runner, "prefill_cuda_graph_runner", None)
-    if graph is None or graph is getattr(runner, "eager_runner", None):
+    if not _has_prefill_graph(runner):
         return []
-    return list(getattr(graph, "capture_num_tokens", None) or [])
+    return list(runner.prefill_cuda_graph_runner.capture_num_tokens)
 
 
 def _all_ranks(scheduler, check, *, collective=False):
@@ -376,13 +375,13 @@ def _preflight(scheduler, runner, slot, *, prefill_graphs=False):
                 "forward hot reload needs eager prefill unless "
                 "prefill_graphs=True (experimental)"
             )
-        backend = validate_prefill_backend(runner)
+        prefill_backend = validate_prefill_backend(runner)
         owner = runner.prefill_cuda_graph_runner.layer_model
         if slot.layer_owner is None:
             slot.layer_owner = owner
             slot.original_layer_forward = owner.forward
-            slot.prefill_backend = backend
-        elif owner is not slot.layer_owner or backend != slot.prefill_backend:
+            slot.prefill_backend = prefill_backend
+        elif owner is not slot.layer_owner or prefill_backend != slot.prefill_backend:
             raise RuntimeError("prefill layer owner/backend changed since admission")
     elif prefill_graphs and slot.prefill_backend is not None:
         raise RuntimeError("prefill graph disappeared since prior admission")

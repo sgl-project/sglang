@@ -98,6 +98,7 @@ def _scheduler(graph: _DecodeGraph, tp_group):
     runner.model = graph.model
     runner.eager_runner = None
     runner.prefill_cuda_graph_runner = None
+    runner.decode_cuda_graph_capture_bs = []
     runner.recapture_decode_cuda_graph.side_effect = graph.capture
     scheduler = create_autospec(Scheduler, instance=True)
     scheduler.tp_group = tp_group

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import sys
 import types
 from pathlib import Path
@@ -63,16 +62,12 @@ def setup_stubs(events):
         events.append("cleanup-decode")
 
     setup.release_decode_cuda_graph = release_decode_cuda_graph
-    pool = types.ModuleType("sglang.srt.model_executor.runner_utils.pool")
-    pool.set_global_graph_memory_pool = lambda val: events.append(("reset-pool", val))
-    return {setup.__name__: setup, pool.__name__: pool}
+    return {setup.__name__: setup}
 
 
-def _recapture(runner, backend, *, env=None, capture_mode=None, core_fix=True):
+def _recapture(runner, backend, *, capture_mode=None):
     with (
-        patch.dict(os.environ, env or {}),
         patch.dict(sys.modules, setup_stubs(runner.events)),
-        patch.object(p, "breakable_cleanup_releases_pool", return_value=core_fix),
         patch.object(p.custom_allreduce, "capture_mode", return_value=capture_mode),
         patch("torch.cuda.synchronize"),
         patch("sglang_forward_hot_reload.prefill_recapture.gc.collect"),
@@ -90,28 +85,10 @@ def test_backend_detection_and_rejection():
         p.validate_prefill_backend(runner)
 
 
-def test_full_recapture_order():
-    runner = Runner()
-    _recapture(runner, "full")
-    assert runner.events == [
-        "cleanup-decode",
-        "cleanup-prefill",
-        ("reset-pool", None),
-        "init-prefill",
-        "recapture-decode",
-    ]
-
-
-def test_full_graph_pool_kept_on_request_and_under_registered_custom_allreduce():
-    for env, mode in (({p.KEEP_POOL_OPT_IN: "1"}, None), ({}, "registered")):
-        runner = Runner()
-        _recapture(runner, "full", env=env, capture_mode=mode)
-        assert ("reset-pool", None) not in runner.events, (env, mode)
-
-
-def test_breakable_recapture_leaves_segments_and_pool_to_cleanup():
-    runner = Runner("breakable")
-    _recapture(runner, "breakable")
+@pytest.mark.parametrize("backend", ["full", "breakable"])
+def test_recapture_releases_both_phases_before_capturing_prefill_first(backend):
+    runner = Runner(backend)
+    _recapture(runner, backend)
     assert runner.events == [
         "cleanup-decode",
         "cleanup-prefill",
@@ -120,22 +97,11 @@ def test_breakable_recapture_leaves_segments_and_pool_to_cleanup():
     ]
 
 
-def test_breakable_needs_the_core_reset():
-    runner = Runner("breakable")
-    with patch.object(p, "breakable_cleanup_releases_pool", return_value=False):
-        with pytest.raises(RuntimeError, match="reset on cleanup"):
-            p.validate_prefill_backend(runner)
-    with pytest.raises(RuntimeError, match="reset on cleanup"):
-        _recapture(runner, "breakable", core_fix=False)
-    assert runner.events == []
-    with patch.object(p, "breakable_cleanup_releases_pool", return_value=True):
-        assert p.validate_prefill_backend(runner) == "breakable"
-
-
-def test_breakable_refused_under_registered_custom_allreduce():
-    runner = Runner("breakable")
+@pytest.mark.parametrize("backend", ["full", "breakable"])
+def test_refused_under_registered_custom_allreduce(backend):
+    runner = Runner(backend)
     with pytest.raises(RuntimeError, match="registered capture"):
-        _recapture(runner, "breakable", capture_mode="registered")
+        _recapture(runner, backend, capture_mode="registered")
     assert runner.events == []
 
 
@@ -161,4 +127,8 @@ def test_mismatch_and_unsupported_backends_rejected():
     runner = Runner("full")
     runner.is_draft_worker = True
     with pytest.raises(RuntimeError, match="draft-worker"):
+        p.validate_prefill_backend(runner)
+    runner = Runner("full")
+    runner.prefill_cuda_graph_runner.layer_model = None
+    with pytest.raises(RuntimeError, match="layer_model"):
         p.validate_prefill_backend(runner)
