@@ -1909,20 +1909,20 @@ class KimiK3MoE(nn.Module):
         return _add3(out, shared_output, prefix_sum, prefetch_bc=True)
 
     def ar_fusion_buffer_width(self, hidden_size: int) -> Optional[int]:
-        """Width of the ``k3_ar_fusion.MOE_LATENT_SHARED`` buffer that
-        :meth:`_forward_fused` reads outside SP, or None when it never runs."""
         if not self._eligible_for_fused_front:
             return None
         return self.moe_hidden_size + hidden_size
 
+    @property
+    def _sp_scatters_fused_front(self) -> bool:
+        return (
+            not _uses_ep_a2a()
+            and self.routed_expert_up_proj is not None
+            and self._eligible_for_fused_front
+        )
+
     def sp_partial_widths(self, hidden_size: int) -> dict[str, int]:
-        """``k3_sp_collective.sp_partial_rows`` buffers (name -> width) that
-        :meth:`_forward_sp_rows` reads: those of ``_forward_fused(scatters=True)``."""
-        if (
-            _uses_ep_a2a()
-            or self.routed_expert_up_proj is None
-            or not self._eligible_for_fused_front
-        ):
+        if not self._sp_scatters_fused_front:
             return {}
         return {
             k3_sp_collective.SP_MOE_LATENT: self.moe_hidden_size,
@@ -1948,13 +1948,13 @@ class KimiK3MoE(nn.Module):
             full = k3_sp_collective.sp_all_gather(
                 hidden_states, layernorm_sp.sp_num_tokens()
             )
+            if self._sp_scatters_fused_front:
+                return self._forward_fused(full, prefix_sum=prefix_sum, scatters=True)
             if self.routed_expert_up_proj is None:
                 # Not a latent MoE: the output is a TP-partial sum.
                 return k3_sp_collective.sp_reduce_scatter(self.forward(full))
-            if not self._eligible_for_fused_front:
-                out = layernorm_sp.shard_token_rows(self.forward(full))
-                return out if prefix_sum is None else out + prefix_sum
-            return self._forward_fused(full, prefix_sum=prefix_sum, scatters=True)
+            out = layernorm_sp.shard_token_rows(self.forward(full))
+            return out if prefix_sum is None else out + prefix_sum
 
     def _forward_cp_shard_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's CP rows of the complete output, for rows gathered
@@ -4433,7 +4433,6 @@ class KimiK3LinearForCausalLM(nn.Module):
             self._reserve_layernorm_sp_buffers()
 
     def _reserve_layernorm_sp_buffers(self) -> None:
-        """Create LayerNorm SP's multicast buffers before the KV cache is sized."""
         hidden_size = self.config.hidden_size
         fusion_widths: dict[str, int] = {}
         partial_widths: dict[str, int] = {}
@@ -4450,13 +4449,12 @@ class KimiK3LinearForCausalLM(nn.Module):
             if moe_width is not None:
                 fusion_widths[k3_ar_fusion.MOE_LATENT_SHARED] = moe_width
             partial_widths.update(layer.mlp.sp_partial_widths(hidden_size))
-        # The TP workspace and the all-reduce fusion buffers bind first: they have
-        # no NCCL fallback, and the SP buffers that can fall back would otherwise
-        # bind ahead of them.
+        # Bind what has no NCCL fallback before the SP buffers that have one.
         if k3_ar_fusion.enabled():
             k3_ar_fusion.finalize_workspace()
             for name, width in fusion_widths.items():
-                k3_ar_fusion.symm_buffer(name, 1, width, torch.bfloat16)
+                if not k3_ar_fusion.reserve_buffer(name, width, torch.bfloat16):
+                    raise RuntimeError(f"K3 symm buffer {name!r} has no multicast")
         k3_sp_collective.reserve_sp_buffers(
             gather_width=hidden_size, partial_widths=partial_widths
         )

@@ -38,8 +38,6 @@ _O_PROJ = "sp_o_proj"  # TP-partial o_proj output, read by the pull RS
 _ALL_GATHER = "sp_all_gather"  # full-batch output of the direct AG
 _ATTN_RES_AG = "sp_attn_res_ag"  # ... and of its attention-residual fusion
 
-# sp_partial_rows names of the SP MoE's two TP-partial sums; reserve_sp_buffers
-# callers pass the same names, or the reservation creates buffers nothing reads.
 SP_MOE_LATENT = "moe_latent"
 SP_MOE_SHARED = "moe_shared"
 
@@ -554,22 +552,14 @@ def reserve_sp_buffers(
     partial_widths: dict[str, int],
     dtype: torch.dtype = torch.bfloat16,
 ) -> None:
-    """Create the buffers :func:`sp_all_gather` (``gather_width``) and
-    :func:`sp_partial_rows` (name -> width) use, at their full reserved rows.
-
-    Call before the KV cache is sized, so its budget counts them like the weights
-    instead of meeting them at the first SP pass. Collective: every TP rank calls
-    it with the same arguments.
-    """
     if not _sp_multicast():
         return
     names = {_sp_gather_name(gather_width): gather_width}
     names.update((_sp_partial_name(n), w) for n, w in partial_widths.items())
-    # One row requested; each buffer reserves k3_ar_fusion's full row count.
     reserved = [
         name
         for name, width in names.items()
-        if k3_ar_fusion.try_symm_buffer(name, 1, width, dtype) is not None
+        if k3_ar_fusion.reserve_buffer(name, width, dtype)
     ]
     missing = sorted(set(names) - set(reserved))
     logger.info(

@@ -164,11 +164,9 @@ def enabled() -> bool:
 
 
 def finalize_workspace() -> None:
-    """Allocate the TP symmetric workspace now (collective) instead of at warmup.
-    It has no fallback without multicast, so it must bind before buffers that do."""
     state = _get_state()
     assert state is not None
-    _ = state.lease.capacity  # the first access allocates
+    state.lease.finalize()
 
 
 class _Buffer(NamedTuple):
@@ -193,15 +191,13 @@ def _max_buffer_rows() -> int:
     return int(schedule.max_prefill_tokens or 0)
 
 
-# Cached in place of a buffer whose rendezvous got no multicast mapping on some
-# rank, so the collective rendezvous is attempted once per name, not per call.
+# Cached for a name without multicast, so its rendezvous runs once.
 _NO_MULTICAST = object()
 
 
 def _create_buffer(name: str, width: int, dtype: torch.dtype, group_name: str):
-    """One symmetric buffer, rendezvoused once, or ``_NO_MULTICAST``.
-    ``empty_strided_p2p`` skips the caching allocator, so this is right for a
-    persistent buffer only. Collective over ``group_name``."""
+    """One symmetric buffer, rendezvoused once. ``empty_strided_p2p`` skips the
+    caching allocator, so this is right for a persistent buffer only."""
     import torch.distributed as dist
     from torch._C._distributed_c10d import _SymmetricMemory
     from torch.distributed.distributed_c10d import _resolve_process_group
@@ -219,9 +215,7 @@ def _create_buffer(name: str, width: int, dtype: torch.dtype, group_name: str):
             group_name,
         ).view(max_rows, width)
     handle = _SymmetricMemory.rendezvous(region)
-    # torch maps the buffer without a multicast address when the driver refuses the
-    # binding (e.g. CUDA_ERROR_OUT_OF_MEMORY from cuMulticastBindMem); every rank
-    # must take the same branch, so vote on it
+    # The driver can refuse the multicast binding on some ranks; vote so all agree.
     mapped = handle is not None and handle.multicast_ptr != 0
     group = _resolve_process_group(group_name)
     votes: List[object] = [None] * dist.get_world_size(group=group)
@@ -284,8 +278,6 @@ def symm_buffer(
 def _get_buffer(
     name: str, width: int, dtype: torch.dtype, group_name: Optional[str]
 ) -> Optional[_Buffer]:
-    """The named buffer, created on first use (collective), or None when its
-    rendezvous got no multicast mapping."""
     if group_name is None:
         from sglang.srt.runtime_context import get_parallel
 
@@ -343,15 +335,24 @@ def extend_rows(x: torch.Tensor, rows: int) -> Optional[torch.Tensor]:
 def try_symm_buffer(
     name: str, rows: int, width: int, dtype: torch.dtype
 ) -> Optional[torch.Tensor]:
-    """TP-group :func:`symm_buffer`, or None, for the caller's non-multicast path,
-    when ``rows`` exceeds its reserved rows, the name was created with another width
-    or dtype, or its rendezvous got no multicast mapping."""
-    if not 0 < rows <= _max_buffer_rows():
+    """TP-group :func:`symm_buffer`, or None when ``rows`` exceeds its reserved rows
+    or it has no multicast mapping."""
+    if rows > _max_buffer_rows():
         return None
     buf = _get_buffer(name, width, dtype, None)
-    if buf is None or width != buf.width or dtype != buf.region.dtype:
+    if buf is None:
         return None
+    assert 0 < rows and width == buf.width and dtype == buf.region.dtype
     return buf.region[:rows]
+
+
+def reserve_buffer(name: str, width: int, dtype: torch.dtype) -> bool:
+    """Create the TP-group buffer ``name`` now; False when it has no multicast."""
+    buf = _get_buffer(name, width, dtype, None)
+    if buf is None:
+        return False
+    assert width == buf.width and dtype == buf.region.dtype
+    return True
 
 
 def all_reduce(
