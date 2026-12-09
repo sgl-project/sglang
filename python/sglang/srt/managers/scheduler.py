@@ -84,6 +84,7 @@ import traceback
 
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
+from sglang.srt.configs.hybrid_arch import tracks_exact_state_depth
 from sglang.srt.configs.model_config import (
     ModelConfig,
     ModelImpl,
@@ -673,6 +674,8 @@ class Scheduler(
         if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
             time.sleep(t)
 
+        self.maybe_init_hccl_dp_prewarm()
+
         # Init cache and memory pool
         self.init_kv_event_lora_names()
         result = kv_cache_builder.build_kv_cache(
@@ -737,7 +740,6 @@ class Scheduler(
                 )
         self.maybe_init_retraction_backup_fence()
         self.emit_metrics_constants()
-        self.maybe_init_hccl_dp_prewarm()
 
         if (c := self.tp_worker.model_runner.canary_manager) is not None:
             c.attach_radix_cache(self.tree_cache)
@@ -906,6 +908,16 @@ class Scheduler(
             device_module=tp_group.device_module,
         )
         logger.info("HCCL DP prewarm done: rank=%s", rank)
+        if self.server_args.hicache_storage_backend == "mooncake":
+            from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
+                prewarm_dsv4_aicpu,
+            )
+
+            logger.info("DSV4 AiCPU prewarm start: rank=%s", rank)
+            prewarm_dsv4_aicpu(
+                self.tp_worker.model_runner.attn_backend, tp_group.device
+            )
+            logger.info("DSV4 AiCPU prewarm done: rank=%s", rank)
 
     def init_zbal_on_npu(self):
         if _is_npu:
@@ -1548,7 +1560,13 @@ class Scheduler(
             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
         )
         self._last_logged_elastic_radix_namespace: Optional[str] = None
-        self.session_controller = SessionController(self.tree_cache)
+        self.session_controller = SessionController(
+            self.tree_cache,
+            # Publishing a streaming turn needs the recurrent state saved at an
+            # exact depth off the page grid.
+            share_history_supported=not self.is_hybrid_ssm
+            or tracks_exact_state_depth(self.model_config),
+        )
         self.forward_sleep_time = None
 
     def init_pause_state(self):

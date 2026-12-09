@@ -43,8 +43,10 @@ class Session:
         session_id: Optional[str] = None,
         streaming: bool = False,
         timeout: Optional[float] = None,
+        share_history_supported: bool = False,
     ):
         self.session_id = session_id if session_id is not None else uuid.uuid4().hex
+        self.share_history_supported = share_history_supported
         self.capacity_of_str_len = capacity_of_str_len
         self.streaming = streaming
         self.timeout = timeout
@@ -213,6 +215,16 @@ class Session:
                 "Prompt readouts (token_indices_to_pool, multi_item_delimiter_indices) "
                 "are not supported with sessions."
             )
+        elif session_params.share_history and not self.streaming:
+            abort = True
+            abort_message = "Only a streaming session shares its history."
+        elif session_params.share_history and not self.share_history_supported:
+            abort = True
+            abort_message = (
+                "This model cannot share a streaming session's history "
+                "(SessionParams.share_history): its recurrent state cannot be saved "
+                "on the page boundaries a streaming turn crosses."
+            )
         elif self.streaming:
             # Streaming sessions: only simple appends allowed; reject otherwise.
             if self._inflight:
@@ -352,6 +364,7 @@ class Session:
             self.last_active_time = time.monotonic()
             # turns is NOT updated here; finish_req() handles it.
             self._inflight = True
+            new_req.shares_history = bool(session_params.share_history)
         else:
             self.last_active_time = time.monotonic()
             self.turns[req.rid] = new_req
@@ -397,8 +410,11 @@ class Session:
 
 
 class SessionController:
-    def __init__(self, tree_cache: BasePrefixCache):
+    def __init__(
+        self, tree_cache: BasePrefixCache, share_history_supported: bool = False
+    ):
         self.sessions: Dict[str, Session] = {}
+        self.share_history_supported = share_history_supported
         self._last_reap_time: float = 0.0
         self.tree_cache = tree_cache
 
@@ -422,6 +438,7 @@ class SessionController:
                 session_id,
                 streaming=bool(recv_req.streaming),
                 timeout=recv_req.timeout,
+                share_history_supported=self.share_history_supported,
             )
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"
