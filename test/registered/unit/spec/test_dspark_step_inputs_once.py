@@ -216,6 +216,108 @@ class _Stream:
         self.waited.append(event)
 
 
+@unittest.skipUnless(_TRITON_OK, "needs CUDA or TRITON_INTERPRET=1")
+class TestDraftSlots(unittest.TestCase):
+    """The draft graph input slots the step-input launch writes hold what the draft
+    replay's copy would have put there:
+    the anchor rows, the window's first draft_len positions and write ids, the pool
+    indices and the lengths (from the relay too), bit for bit, in the slots' dtypes."""
+
+    def _run(self, *, bs, width, draft_len, relay, loc_dtype, seq_dtype):
+        from sglang.kernels.ops.speculative.cache_locs import (
+            DraftSlots,
+            assign_extend_cache_locs_uniform_func,
+        )
+
+        dev = _device()
+        g = torch.Generator().manual_seed(bs * 1000 + width * 10 + draft_len)
+        pool_len = 512
+        req_to_token = torch.randint(
+            0, 1 << 20, (bs + 3, pool_len), generator=g, dtype=torch.int32
+        ).to(dev)
+        req_pool_indices = torch.randperm(bs + 3, generator=g)[:bs].to(dev)
+        seq_lens = torch.randint(0, pool_len - width, (bs,), generator=g).to(dev)
+        bonus = torch.randint(0, 1000, (bs,), generator=g).to(dev)
+        mask_id = 77
+        anchor = torch.full((bs, draft_len), mask_id, dtype=torch.int64, device=dev)
+        positions = torch.empty((bs, width), dtype=torch.int64, device=dev)
+        # Larger than the rows (the graph's max-bs buffers), poisoned past them.
+        n = bs * draft_len
+        slots = DraftSlots(
+            input_ids=torch.full((n + 5,), -1, dtype=torch.int64, device=dev)[:n],
+            positions=torch.full((n + 5,), -1, dtype=torch.int64, device=dev)[:n],
+            out_cache_loc=torch.full((n + 5,), -1, dtype=loc_dtype, device=dev)[:n],
+            req_pool_indices=torch.full((bs + 2,), -1, dtype=torch.int64, device=dev)[
+                :bs
+            ],
+            seq_lens=torch.full((bs + 2,), -1, dtype=seq_dtype, device=dev)[:bs],
+        )
+        kw = {}
+        start = seq_lens.clone()
+        anchor_src = bonus.clone()
+        if relay:
+            relay_seq_lens = torch.full((bs + 3,), -3, dtype=torch.int64, device=dev)
+            relay_tokens = torch.full((bs + 3,), -4, dtype=torch.int64, device=dev)
+            relay_seq_lens[req_pool_indices] = seq_lens
+            relay_tokens[req_pool_indices] = bonus
+            start = torch.full_like(seq_lens, -5)
+            anchor_src = torch.full_like(bonus, -6)
+            kw = dict(
+                relay_index=req_pool_indices,
+                relay_seq_lens=relay_seq_lens,
+                relay_output_tokens=relay_tokens,
+            )
+        out = assign_extend_cache_locs_uniform_func(
+            req_pool_indices=req_pool_indices,
+            req_to_token=req_to_token,
+            start_offset=start,
+            batch_size=bs,
+            draft_token_num=width,
+            device=dev,
+            positions_out=positions,
+            anchor_src=anchor_src,
+            anchor_out=anchor,
+            draft_slots=slots,
+            **kw,
+        )
+        return out, positions, anchor, start, req_pool_indices, slots
+
+    def test_slots_equal_the_replay_copy(self):
+        for bs, width, draft_len in ((1, 6, 6), (3, 7, 6), (8, 7, 7), (64, 9, 4)):
+            for relay in (False, True):
+                for loc_dtype, seq_dtype in (
+                    (torch.int64, torch.int64),
+                    (torch.int32, torch.int32),
+                ):
+                    with self.subTest(
+                        bs=bs, width=width, q=draft_len, relay=relay, loc=loc_dtype
+                    ):
+                        out, positions, anchor, seq, req, slots = self._run(
+                            bs=bs,
+                            width=width,
+                            draft_len=draft_len,
+                            relay=relay,
+                            loc_dtype=loc_dtype,
+                            seq_dtype=seq_dtype,
+                        )
+                        # The draft batch's tensors as the eager path builds them,
+                        # copied into the slots' dtypes as the replay's fill does.
+                        ref = dict(
+                            input_ids=anchor.flatten(),
+                            positions=positions[:, :draft_len].reshape(-1),
+                            out_cache_loc=out.view(bs, width)[:, :draft_len]
+                            .reshape(-1)
+                            .to(loc_dtype),
+                            req_pool_indices=req,
+                            seq_lens=seq.to(seq_dtype),
+                        )
+                        for name, want in ref.items():
+                            got = getattr(slots, name)
+                            self.assertEqual(got.dtype, want.dtype, name)
+                            self.assertTrue(torch.equal(got, want), name)
+                        self.assertTrue(bool((anchor[:, 1:] == 77).all()))
+
+
 class TestFusedStepInputsRelay(unittest.TestCase):
     """With an adopted verify relay, an eligible decode step's resolve leaves
     seq_lens and the bonus to the step-input launch,
@@ -425,6 +527,240 @@ class TestRelayStepInputConsumers(unittest.TestCase):
         worker._note_relay_step_inputs(seq_lens_relay=None, bonus_relay=object())
         self.assertEqual(written.records, 1)
         self.assertEqual(worker.num_relay_bonus_steps, 2)
+
+
+class TestStockRoundTakesTheDraftSlots(unittest.TestCase):
+    """The stock round asks the proposer for the draft graph's input slots and hands
+    them to its step-input launch (prepare-once, no DP coordination plan), and the
+    replay's load then copies nothing into a slot its source already is."""
+
+    class _Stop(Exception):
+        pass
+
+    def _alloc_kwargs(self, *, prepare_once=True, plan=None):
+        from unittest import mock
+
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+        from sglang.srt.speculative.dspark_components import dspark_worker_v2
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            DSparkWorkerV2,
+        )
+
+        seen, asked = [], []
+        slots = object()
+
+        def alloc(**kw):
+            seen.append(kw)
+            raise self._Stop
+
+        stream = SimpleNamespace(wait_event=lambda e: None)
+        for target, name, value in (
+            (dspark_worker_v2, "alloc_verify_window", alloc),
+            (
+                dspark_worker_v2,
+                "get_parallel",
+                lambda: SimpleNamespace(attn_dp_enabled=True, attn_dp_rank=0),
+            ),
+            (
+                torch,
+                "get_device_module",
+                mock.Mock(return_value=SimpleNamespace(current_stream=lambda: stream)),
+            ),
+            (torch.Tensor, "record_stream", lambda *a: None),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        worker = DSparkWorkerV2.__new__(DSparkWorkerV2)
+        worker.device = "cpu"
+        worker._prepare_inputs_once = prepare_once
+        worker._draft_is_moe = False
+        worker.verify_num_draft_tokens = 3
+        worker._block_pos_offsets = torch.arange(3)
+        worker.model_runner = SimpleNamespace()
+        worker._observers = SimpleNamespace(begin_step=lambda: None)
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(model=object())
+        )
+        worker.draft_parallel_layout = SimpleNamespace(local_dp=False)
+        worker._proposer = SimpleNamespace(
+            draft_block_ids_view=lambda bs, device: torch.zeros(
+                bs, 3, dtype=torch.long
+            ),
+            fused_input_slots=lambda **kw: asked.append(kw) or slots,
+        )
+        lens = torch.tensor([5, 7])
+        batch = SimpleNamespace(
+            spec_info=DFlashDraftInputV2.create_idle_input(device="cpu"),
+            forward_mode=ForwardMode.DECODE,
+            is_extend_in_batch=False,
+            seq_lens=lens,
+            seq_lens_cpu=lens,
+            req_pool_indices=torch.tensor([1, 2]),
+            global_num_tokens=[2, 2],
+        )
+        batch.spec_info.bonus_tokens = torch.tensor([3, 4])
+        with self.assertRaises(self._Stop):
+            worker._forward_decode(batch, on_publish=None, coordination_plan=plan)
+        (kw,) = seen
+        return kw, asked, slots, batch
+
+    def test_an_eligible_round_hands_its_launch_the_slots(self):
+        kw, asked, slots, batch = self._alloc_kwargs()
+        self.assertIs(kw["draft_slots"], slots)
+        self.assertIsNotNone(kw["anchor_ids"])
+        (ask,) = asked
+        self.assertEqual(ask["bs"], 2)
+        self.assertIs(ask["req_pool_indices"], batch.req_pool_indices)
+        self.assertIs(ask["seq_lens"], batch.seq_lens)
+
+    def test_other_rounds_keep_the_copies(self):
+        plan = SimpleNamespace(apply=lambda *a, **kw: None)
+        for name, kwargs in (
+            ("prepare_once_off", dict(prepare_once=False)),
+            ("coordination_plan", dict(plan=plan)),
+        ):
+            with self.subTest(name):
+                kw, asked, _, _ = self._alloc_kwargs(**kwargs)
+                self.assertIsNone(kw["draft_slots"])
+                self.assertEqual(asked, [])
+
+    def test_the_load_copies_nothing_into_a_slot_its_source_is(self):
+        from unittest import mock
+
+        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+            build_decode_registry,
+        )
+        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.speculative.dspark_components.dspark_draft import (
+            FUSED_INPUT_SLOTS,
+        )
+
+        self.enterContext(get_parallel().override(max_ep_size=None, num_dp_ranks=1))
+        bs, width = 3, 4
+        registry = build_decode_registry(
+            device=torch.device("cpu"),
+            max_bs=8,
+            max_num_token=8 * width,
+            seq_len_fill_value=1,
+            cache_loc_dtype=torch.int64,
+            share_pool=False,
+        )
+        rows = {"req_pool_indices": bs, "seq_lens": bs}
+        views = {
+            name: registry.get_slot(name).buffer[: rows.get(name, bs * width)]
+            for name in FUSED_INPUT_SLOTS
+        }
+        for name in FUSED_INPUT_SLOTS:
+            self.assertTrue(registry.has_slot(name), name)
+
+        def load(fields):
+            copied = []
+            real_copy = torch.Tensor.copy_
+            depth = [0]
+
+            def copy_(dst, src, *a, **kw):
+                # count the load's own copies: a copy_ that re-enters Tensor.copy_
+                # (a wrapped implementation) is still one copy
+                if not depth[0]:
+                    copied.append(dst.data_ptr())
+                depth[0] += 1
+                try:
+                    return real_copy(dst, src, *a, **kw)
+                finally:
+                    depth[0] -= 1
+
+            fb = SimpleNamespace(**fields)
+            with mock.patch.object(torch.Tensor, "copy_", copy_):
+                registry.fill_from(
+                    fb,
+                    raw_bs=bs,
+                    padded_bs=bs,
+                    raw_num_tokens=bs * width,
+                    padded_num_tokens=bs * width,
+                )
+            ptrs = {v.data_ptr() for v in views.values()}
+            return [p for p in copied if p in ptrs]
+
+        # Fresh tensors are copied in; the slots' own views are not.
+        fresh = {name: torch.ones_like(v) for name, v in views.items()}
+        self.assertEqual(len(load(fresh)), len(FUSED_INPUT_SLOTS))
+        self.assertEqual(load(views), [])
+
+
+class TestFusedInputSlotsRunner(unittest.TestCase):
+    """DraftBlockProposer.fused_input_slots asks the draft's decode runner for slots
+    only when that runner is a decode graph runner."""
+
+    Q = 4
+
+    def _proposer(self, graph_runner):
+        from sglang.srt.speculative.dspark_components.dspark_draft import (
+            DraftBlockProposer,
+        )
+
+        proposer = DraftBlockProposer.__new__(DraftBlockProposer)
+        proposer.query_token_num = self.Q
+        proposer.draft_model_runner = SimpleNamespace(
+            decode_cuda_graph_runner=graph_runner,
+            runner_ids=SimpleNamespace(space=lambda kind: SimpleNamespace(write=None)),
+        )
+        return proposer
+
+    def _ask(self, graph_runner, bs):
+        return self._proposer(graph_runner).fused_input_slots(
+            bs=bs,
+            req_pool_indices=torch.zeros(bs, dtype=torch.int64),
+            seq_lens=torch.zeros(bs, dtype=torch.int64),
+        )
+
+    def test_the_eager_runner_of_a_server_without_decode_graphs_gives_none(self):
+        # --disable-cuda-graph / --disable-decode-cuda-graph: SGLang installs its
+        # EagerRunner as the decode runner; it has no captured sizes or slots.
+        from sglang.srt.model_executor.runner.eager_runner import EagerRunner
+
+        self.assertIsNone(self._ask(EagerRunner.__new__(EagerRunner), bs=2))
+        self.assertIsNone(self._ask(None, bs=2))
+
+    def test_a_decode_graph_runner_gives_its_slots_at_a_captured_size(self):
+        from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
+
+        max_bs = 8
+        rows = {"input_ids", "positions", "out_cache_loc"}
+        buffers = {
+            name: torch.zeros(
+                max_bs * (self.Q if name in rows else 1), dtype=torch.int64
+            )
+            for name in (
+                "input_ids",
+                "positions",
+                "out_cache_loc",
+                "req_pool_indices",
+                "seq_lens",
+            )
+        }
+        graph_runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        graph_runner.capture_bs = [1, 2, 4, 8]
+        graph_runner.require_mlp_tp_gather = False
+        graph_runner.enable_two_batch_overlap = False
+        graph_runner.ragged_verify_mode = False
+        graph_runner.captured_req_width = self.Q
+        graph_runner.buffer_registry = SimpleNamespace(
+            has_slot=lambda name: name in buffers,
+            get_slot=lambda name: SimpleNamespace(buffer=buffers[name]),
+        )
+
+        slots = self._ask(graph_runner, bs=2)
+        self.assertIsNotNone(slots)
+        for name in ("input_ids", "positions", "out_cache_loc"):
+            view = getattr(slots, name)
+            self.assertEqual(view.data_ptr(), buffers[name].data_ptr())
+            self.assertEqual(view.numel(), 2 * self.Q)
+        for name in ("req_pool_indices", "seq_lens"):
+            self.assertEqual(getattr(slots, name).numel(), 2)
+        self.assertIsNone(self._ask(graph_runner, bs=3))
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.speculative.cache_locs import DraftSlots
 from sglang.kernels.ops.speculative.dspark.draft_params import (
     resolve_draft_params_by_slot_triton,
 )
@@ -25,11 +26,13 @@ from sglang.srt.configs.model_execution import in_draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
@@ -51,6 +54,12 @@ if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
 
 _is_npu = is_npu()
+
+# The draft graph's input slots the step-input launch writes in place of the
+# replay's copy.
+FUSED_INPUT_SLOTS = frozenset(
+    {"input_ids", "positions", "out_cache_loc", "req_pool_indices", "seq_lens"}
+)
 
 
 # Draft step logits: NaN is a bug, but -inf is legitimate (masking).
@@ -684,6 +693,55 @@ class DraftBlockProposer:
         with torch.inference_mode():
             self.draft_model_runner.forward(idle_batch)
 
+    def fused_input_slots(
+        self, *, bs: int, req_pool_indices: torch.Tensor, seq_lens: torch.Tensor
+    ) -> Optional[DraftSlots]:
+        """The draft graph's input slots for ``bs`` rows, for the step-input launch
+        to fill in place of the replay's copy, or None: no decode graph runner, no
+        graph at ``bs`` unpadded, a DP gather, two-batch overlap, a ragged runner,
+        write ids the draft's pool translates, or a slot whose dtype differs from the
+        tensor the draft batch would carry."""
+        runner = self.draft_model_runner
+        graph_runner = runner.decode_cuda_graph_runner
+        # With decode CUDA graphs disabled the draft's decode runner is the
+        # EagerRunner, which has no captured sizes or slots.
+        if (
+            not isinstance(graph_runner, DecodeCudaGraphRunner)
+            or bs not in graph_runner.capture_bs
+            or graph_runner.require_mlp_tp_gather
+            or graph_runner.enable_two_batch_overlap
+            or graph_runner.ragged_verify_mode
+            or graph_runner.captured_req_width != self.query_token_num
+        ):
+            return None
+        full = runner.runner_ids.space(IdSpaceKind.FULL)
+        if full is None or full.write is not None:
+            return None
+        registry = graph_runner.buffer_registry
+        if not all(registry.has_slot(name) for name in FUSED_INPUT_SLOTS):
+            return None
+        n = bs * self.query_token_num
+
+        def view(name: str, rows: int) -> torch.Tensor:
+            return registry.get_slot(name).buffer[:rows]
+
+        slots = DraftSlots(
+            input_ids=view("input_ids", n),
+            positions=view("positions", n),
+            out_cache_loc=view("out_cache_loc", n),
+            req_pool_indices=view("req_pool_indices", bs),
+            seq_lens=view("seq_lens", bs),
+        )
+        # The draft batch carries the slot views in place of the int64 input ids,
+        # positions and write ids it builds otherwise, and of the batch's pool
+        # indices and lengths.
+        dtypes = (torch.int64,) * 3 + (req_pool_indices.dtype, seq_lens.dtype)
+        if any(
+            slot.dtype != dtype or slot.dim() != 1 for slot, dtype in zip(slots, dtypes)
+        ):
+            return None
+        return slots
+
     def draft_block_ids_view(self, *, bs: int, device) -> torch.Tensor:
         """The ``[bs, query_token_num]`` draft input ids: mask tokens past column 0."""
         buf = self._draft_block_ids_buf
@@ -718,7 +776,20 @@ class DraftBlockProposer:
         draft_block_ids = self.draft_block_ids_view(bs=bs, device=prefix_lens.device)
         if not anchor_prepared:
             draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
-        draft_positions = positions_2d[:, :query_token_num].reshape(-1)
+        # The step-input launch wrote the draft graph's input slots: the batch is
+        # built on them, so the replay's load finds each source already in its
+        # slot and copies nothing.
+        slots = verify_window.draft_slots if anchor_prepared else None
+        if slots is not None:
+            draft_input_ids = slots.input_ids
+            draft_positions = slots.positions
+            draft_req_pool_indices = slots.req_pool_indices
+            draft_seq_lens = slots.seq_lens
+        else:
+            draft_input_ids = draft_block_ids.flatten()
+            draft_positions = positions_2d[:, :query_token_num].reshape(-1)
+            draft_req_pool_indices = batch.req_pool_indices
+            draft_seq_lens = prefix_lens
 
         draft_owns_embed = envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get() and hasattr(
             self.draft_model, "forward_embed"
@@ -741,9 +812,9 @@ class DraftBlockProposer:
         draft_forward_batch = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=bs,
-            input_ids=draft_block_ids.flatten(),
-            req_pool_indices=batch.req_pool_indices,
-            seq_lens=prefix_lens,
+            input_ids=draft_input_ids,
+            req_pool_indices=draft_req_pool_indices,
+            seq_lens=draft_seq_lens,
             out_cache_loc=None,
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=draft_seq_lens_cpu,
@@ -766,11 +837,19 @@ class DraftBlockProposer:
             draft_forward_batch.compute_spec_mrope_positions(
                 self.draft_model_runner, batch, seq_positions=draft_positions
             )
-        verify_window.iteration_ids.bind(
-            draft_forward_batch,
-            self.draft_model_runner.runner_ids,
-            cols=slice(0, query_token_num),
-        )
+        if slots is not None:
+            verify_window.iteration_ids.bind_written(
+                draft_forward_batch,
+                self.draft_model_runner.runner_ids,
+                cols=slice(0, query_token_num),
+                write_ids=slots.out_cache_loc,
+            )
+        else:
+            verify_window.iteration_ids.bind(
+                draft_forward_batch,
+                self.draft_model_runner.runner_ids,
+                cols=slice(0, query_token_num),
+            )
         self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)
         graph_runner = self.draft_model_runner.decode_cuda_graph_runner
         runs_graph = graph_runner is not None and graph_runner.can_run_graph(

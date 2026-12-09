@@ -492,6 +492,7 @@ class RunnerIds:
         relay_index: Optional[torch.Tensor] = None,
         relay_seq_lens: Optional[torch.Tensor] = None,
         relay_output_tokens: Optional[torch.Tensor] = None,
+        draft_slots=None,
     ) -> IterationIds:
         """Gather one fixed-width speculative window, translating at its producer.
 
@@ -500,7 +501,9 @@ class RunnerIds:
         non-CUDA devices retain the plan's ordinary write translation.
         With ``relay_seq_lens`` / ``relay_output_tokens`` the same launch first
         fills ``seq_lens`` / ``anchor_src`` from those relays at ``relay_index``
-        (assign_extend_cache_locs_uniform_func).
+        (assign_extend_cache_locs_uniform_func). ``draft_slots`` (a pass-through
+        reader's graph input slots, `DraftSlots`) get the draft's inputs from the
+        same launch; the window must then be untranslated.
         """
         from sglang.kernels.ops.speculative.cache_locs import (
             assign_extend_cache_locs_uniform_func,
@@ -520,6 +523,7 @@ class RunnerIds:
                         device=req_pool_indices.device,
                     )
         writes = translated or {}
+        assert draft_slots is None or not writes
         virtual = assign_extend_cache_locs_uniform_func(
             req_pool_indices=req_pool_indices,
             req_to_token=self.req_to_token,
@@ -538,6 +542,7 @@ class RunnerIds:
             relay_index=relay_index,
             relay_seq_lens=relay_seq_lens,
             relay_output_tokens=relay_output_tokens,
+            draft_slots=draft_slots,
         )
         return self.plan(
             req_pool_indices=req_pool_indices,

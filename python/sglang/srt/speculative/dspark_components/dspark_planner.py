@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import msgspec
 import torch
@@ -64,6 +64,9 @@ class VerifyWindow(msgspec.Struct, frozen=True):
     # The iteration's plan of `verify_cache_loc`: the draft block, the verify
     # and the target-hidden KV writes all take their ids from it.
     iteration_ids: IterationIds
+    # The draft graph's input slots the step-input launch filled (`DraftSlots`), or
+    # None.
+    draft_slots: Optional[Any] = None
 
 
 class VerifyTierResolution(msgspec.Struct, frozen=True):
@@ -889,13 +892,15 @@ def alloc_verify_window(
     relay_index: Optional[torch.Tensor] = None,
     relay_seq_lens: Optional[torch.Tensor] = None,
     relay_output_tokens: Optional[torch.Tensor] = None,
+    draft_slots=None,
 ) -> VerifyWindow:
     """``seq_lens_cpu``: a host bound on ``batch.seq_lens``, which sizes the
     plan's read table. ``anchor_ids``, when given, gets ``bonus`` in column 0
     by the same launch (SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE). With
     ``relay_seq_lens`` (``relay_output_tokens``) that launch first fills
     ``batch.seq_lens`` (``bonus``) from the verify relay rows at ``relay_index``,
-    the FutureMap's gathers."""
+    the FutureMap's gathers. ``draft_slots`` (with ``anchor_ids``) get the draft
+    graph's inputs from that launch too, so its replay copies none of them."""
     prefix_lens = batch.seq_lens
     verify_w = verify_num_draft_tokens
     positions_2d = None
@@ -914,6 +919,7 @@ def alloc_verify_window(
         relay_index=relay_index,
         relay_seq_lens=relay_seq_lens,
         relay_output_tokens=relay_output_tokens,
+        draft_slots=draft_slots,
     )
     if positions_2d is None:
         positions_2d = prefix_lens.unsqueeze(1) + block_pos_offsets
@@ -923,6 +929,7 @@ def alloc_verify_window(
         verify_cache_loc=verify_cache_loc,
         verify_cache_loc_2d=verify_cache_loc.view(bs, verify_w),
         iteration_ids=plan,
+        draft_slots=draft_slots,
     )
 
 

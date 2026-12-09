@@ -183,6 +183,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     _draft_weight_update_error = None
     num_relay_bonus_steps = 0
     num_relay_seq_lens_steps = 0
+    num_draft_slot_steps = 0
     num_eager_step_input_gathers = 0
     _runtime = None
     _result_readback = None
@@ -1204,6 +1205,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             if batch.seq_lens_cpu is not None
             else draft_input.nxt_kv_lens_cpu
         )
+        # The step-input launch also writes the draft graph's input slots, so the
+        # draft replay's load finds every input already in its slot.
+        draft_slots = (
+            self._proposer.fused_input_slots(
+                bs=bs, req_pool_indices=batch.req_pool_indices, seq_lens=batch.seq_lens
+            )
+            if anchor_ids is not None and coordination_plan is None
+            else None
+        )
         verify_window = alloc_verify_window(
             batch=batch,
             bs=bs,
@@ -1221,7 +1231,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             ),
             relay_seq_lens=None if seq_lens_relay is None else seq_lens_relay.source,
             relay_output_tokens=bonus_relay,
+            draft_slots=draft_slots,
         )
+        if draft_slots is not None:
+            self.num_draft_slot_steps += 1
+            if self.num_draft_slot_steps == 1:
+                logger.info(
+                    "The step-input launch writes the draft graph's input slots "
+                    "(first step)."
+                )
         if seq_lens_relay is not None or bonus_relay is not None:
             self._note_relay_step_inputs(
                 seq_lens_relay=seq_lens_relay, bonus_relay=bonus_relay
