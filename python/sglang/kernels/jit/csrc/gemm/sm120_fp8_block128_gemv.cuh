@@ -27,7 +27,7 @@ static_assert(kFp8x4PerGroup == kWarpThreads, "one fp8x4 per lane covers a 128-w
 constexpr uint32_t kReduceThreads = 256;
 
 template <uint32_t kNumWarps, uint32_t kGroupsPerSplit>
-__global__ void __launch_bounds__(kNumWarps * kWarpThreads) sm120_fp8_block128_gemv_kernel(
+__global__ void __launch_bounds__(kNumWarps* kWarpThreads) sm120_fp8_block128_gemv_kernel(
     bf16_t* __restrict__ out,
     float* __restrict__ partial,
     const fp8x4_e4m3_t* __restrict__ xq,

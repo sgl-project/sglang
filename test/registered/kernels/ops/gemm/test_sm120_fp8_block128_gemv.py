@@ -20,9 +20,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 if not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)):
-    pytest.skip(
-        "SM120 FP8 block-128 GEMV requires CUDA SM120", allow_module_level=True
-    )
+    pytest.skip("SM120 FP8 block-128 GEMV requires CUDA SM120", allow_module_level=True)
 
 _BLOCK = 128
 _FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
@@ -61,9 +59,7 @@ def _make_weight(n: int, k: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]
     return wq, ws.contiguous()
 
 
-def _make_activation(
-    kind: str, k: int, seed: int
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _make_activation(kind: str, k: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
     gen = torch.Generator(device="cuda").manual_seed(seed)
     x = torch.randn((1, k), generator=gen, dtype=torch.float32, device="cuda")
     if kind == "outlier":
