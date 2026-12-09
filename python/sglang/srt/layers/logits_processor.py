@@ -19,7 +19,7 @@ import logging
 import os
 from contextlib import contextmanager
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -559,6 +559,26 @@ def row_gather(group):
     return make_vocab_gather(group, local_width=4, symm_rows=0)
 
 
+def lm_head_vp_max_rows_for_group(
+    *,
+    local_rows: int,
+    counts: Sequence[int],
+    first_replica: int,
+    replicas_per_group: int,
+    attn_tp_size: int,
+    is_extend_in_batch: bool,
+) -> int:
+    """Rank-uniform row count for an LM-head VP group's hidden all-gather."""
+    group_rows = max(
+        ceil_align(count, attn_tp_size)
+        for count in counts[first_replica : first_replica + replicas_per_group]
+    )
+    if is_extend_in_batch:
+        return group_rows
+    # Decode rows arrive padded by prepare_mlp_sync_batch: to attn_tp_size, or all to the max.
+    return max(local_rows, group_rows)
+
+
 class LogitsProcessor(nn.Module):
     # Override point: a subclass serving input candidate selectors names its
     # InputLogprobProcessor subclass here.
@@ -580,9 +600,15 @@ class LogitsProcessor(nn.Module):
         self._lm_head_vp_group = lm_head_vp_group()
         self._lm_head_vp_spans_replicas = lm_head_vp_spans_replicas()
         # The hidden rows of the largest captured decode step take the NVLink push.
+        cuda_graph_config = get_exec().graph.cuda_graph_config
+        decode_max_bs = (
+            cuda_graph_config.decode.max_bs or 0 if cuda_graph_config is not None else 0
+        )
         self._lm_head_vp_slot_rows = (
-            get_exec().graph.cuda_graph_config.decode.max_bs or 0
-        ) * (get_spec().speculative_num_draft_tokens or 1)
+            decode_max_bs * (get_spec().speculative_num_draft_tokens or 1)
+            if self._lm_head_vp_spans_replicas
+            else 0
+        )
         self.use_attn_tp_group = get_parallel().enable_dp_lm_head
         self.use_tp_lm_head_all_to_all = get_parallel().enable_tp_lm_head_all_to_all
         self.use_fp32_lm_head = get_exec().features.enable_fp32_lm_head or getattr(
@@ -1345,15 +1371,14 @@ class LogitsProcessor(nn.Module):
             parallel.attn_tp_size * parallel.attn_cp_size
         )
         first = parallel.attn_dp_rank // replicas_per_group * replicas_per_group
-        counts = logits_metadata.global_num_tokens_for_logprob_cpu
-        group_rows = max(
-            ceil_align(count, parallel.attn_tp_size)
-            for count in counts[first : first + replicas_per_group]
+        return lm_head_vp_max_rows_for_group(
+            local_rows=local_rows,
+            counts=logits_metadata.global_num_tokens_for_logprob_cpu,
+            first_replica=first,
+            replicas_per_group=replicas_per_group,
+            attn_tp_size=parallel.attn_tp_size,
+            is_extend_in_batch=get_is_extend_in_batch(),
         )
-        if get_is_extend_in_batch():
-            return group_rows
-        # Decode rows arrive padded by prepare_mlp_sync_batch: to attn_tp_size, or all to the max.
-        return max(local_rows, group_rows)
 
     def _get_logits(
         self,
