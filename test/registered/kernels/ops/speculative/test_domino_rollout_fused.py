@@ -22,8 +22,7 @@ from sglang.srt.speculative.domino_corrector import TransformerCorrector, _rms_n
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
-# backend-specific: the fused launches are built for ROCm, where Triton lowers
-# tl.dot on BF16 operands with an FP32 accumulator through its own backend.
+# backend-specific: ROCm's Triton lowers a BF16 tl.dot with an FP32 accumulator its own way.
 register_amd_ci(est_time=90, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(
@@ -31,11 +30,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 EPS = 1e-5
-# Both paths round the same FP32 sums, taken in different orders, to BF16: a sum
-# on a rounding boundary lands one BF16 ulp apart, at most 2^-7 of the value.
+# Two orders of one FP32 sum can round to BF16 values one ulp, 2^-7 of the value, apart.
 BF16_ULP = 2.0**-7
-# A GEMM also reads inputs rounded that way: one ulp off moves an output by at most
-# 2^-7 * |input * weight|, and the bound allows this many of the largest such terms.
+# An input one ulp off moves a GEMM output by up to 2^-7 * |input * weight|; allow this many.
 GEMM_INPUT_FLIPS = 4
 # This GPU's widest covered streams: 512 or 256, by its shared memory.
 MAX_WIDTH = (
@@ -63,18 +60,14 @@ def _streams(rows, width, gen):
 
 
 def _fp32_sum_atol(lhs, rhs):
-    """How far two FP32 summation orders of ``lhs @ rhs`` can be apart."""
+    """How far two FP32 summation orders of lhs @ rhs can be apart."""
     terms = lhs.float().abs() @ rhs.float().abs()
     return 2 * rhs.shape[0] * 2.0**-24 * terms.amax().item()
 
 
 def _assert_one_rounding(out, x, lhs, rhs):
-    """``out`` must be ``x + lhs @ rhs`` summed in FP32 and rounded to BF16 once.
-
-    The reference is the exact sum rounded once, not ``addmm_``: on CUDA a BF16
-    GEMM may round its split-K partials to BF16, so where the sum cancels,
-    ``addmm_`` is off by an ulp of a partial, far more than an ulp of the result.
-    """
+    """out must be x + lhs @ rhs summed in FP32 and rounded to BF16 once."""
+    # The exact sum, not addmm_: a CUDA BF16 GEMM may round its split-K partials to BF16.
     ref = torch.addmm(x.double(), lhs.double(), rhs.double()).to(out.dtype)
     atol = _fp32_sum_atol(lhs, rhs)
     torch.testing.assert_close(out.float(), ref.float(), rtol=BF16_ULP, atol=atol)
@@ -132,9 +125,7 @@ def test_down_projection_residual_rounds_once(rows, width):
 
 
 def test_gathered_streams_are_bitwise_for_strided_tokens_and_slots():
-    """The gather must honor the strides of ``previous`` and of the slot's inputs:
-    ``propose`` passes column views, and read as unit-stride every request after
-    the first gets another request's token."""
+    """Read as unit-stride, propose's column views give a request another's token."""
     bs, width, vocab, slots, slot = MAX_ROWS // 2, MIN_WIDTH, 97, 5, 3
     gen = torch.Generator(device="cuda").manual_seed(bs)
     norm = _norm(width, gen)
@@ -164,8 +155,7 @@ def test_head_correction_matches_the_unfused_head(bs, width, emb):
     gen = torch.Generator(device="cuda").manual_seed(bs * 1000 + width + emb)
     norm = _norm(width, gen)
     streams = _randn((bs, 2, width), gen)
-    # As propose passes them: one slot of [batch, slots, emb] and a transposed
-    # column block of the head's first weight.
+    # Strided as propose passes them: one slot of hidden_part, a transposed weight block.
     hidden_part = torch.randn((bs, slots, emb), device="cuda", generator=gen)[:, slot]
     head_weight = torch.randn(
         (emb, hidden_size + width), device="cuda", generator=gen
@@ -174,18 +164,13 @@ def test_head_correction_matches_the_unfused_head(bs, width, emb):
     out = corrector_head_correction(streams, norm.weight, EPS, hidden_part, state_t)
     state = _rms_norm(streams[:, 1].float(), norm)
     ref = nn.functional.silu(torch.addmm(hidden_part, state, state_t))
-    # FP32 throughout: reordering a sum of width products moves it by about
-    # width * 2^-24 of the sum of their magnitudes.
+    # FP32 throughout: reordering width products moves the sum by width * 2^-24 of |terms|.
     atol = width * 2.0**-24 * (state.abs() @ state_t.abs()).amax().item()
     torch.testing.assert_close(out, ref, rtol=1e-5, atol=atol)
 
 
 def _propose(bs, width, layers, *, heads=2, emb=64, table_view=False):
-    """The last slot's correction of a rollout whose other slots keep unary picks.
-
-    The picks before it are fixed, so the fused and unfused rollouts walk the same
-    tokens and the correction carries every slot's and block's streams.
-    """
+    """The last slot's correction; fixed unary picks before it keep both rollouts aligned."""
     hidden_size, slots, vocab, window = 48, 4, 97, 5
     dtype = torch.bfloat16
     torch.manual_seed(bs * 1000 + width + layers)
@@ -227,9 +212,7 @@ def _propose(bs, width, layers, *, heads=2, emb=64, table_view=False):
     return correction, picks, slots
 
 
-# A slot's streams pass 4 rounded steps a block and each can land one BF16 ulp
-# (2^-7) off the unfused one; 8 independent steps of 2 blocks add up to about
-# 2^-7 * sqrt(8) = 2.2%. Measured on gfx950 over 72 seeded rollouts: at most 0.8%.
+# 8 rounded steps over 2 blocks, each up to a BF16 ulp off: about 2^-7 * sqrt(8) = 2.2%.
 ROLLOUT_ATOL_OF_MAX = 0.04
 
 
@@ -282,9 +265,7 @@ def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
     ],
 )
 def test_rollout_outside_the_fused_coverage_stays_unfused(kwargs):
-    """A launch holds MAX_ROWS rows of one tile layout: more requests, another
-    width, or a strided table must run the unfused ops, not a truncated
-    or misread fused launch."""
+    """A shape a launch cannot hold must run unfused, not as a truncated or misread launch."""
     with envs.SGLANG_DOMINO_FUSED_ROLLOUT.override(False):
         ref, ref_picks, _ = _propose(layers=1, **kwargs)
     outside = AssertionError("fused launch outside its coverage")
