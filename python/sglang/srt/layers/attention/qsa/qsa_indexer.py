@@ -219,7 +219,7 @@ class QSAIndexer(MultiPlatformOp):
                     self._rope_axis_map(qk.device),
                     self.q_layernorm.weight.data,
                     cache_loc[: qk.shape[0]].long(),
-                    key_state_buffer.view(key_state_buffer.shape[0], -1),
+                    key_state_buffer,
                     pool.qsa_rope_position_buffer,
                     self.index_n_heads,
                     self.rotary_emb.rotary_dim,
@@ -317,16 +317,14 @@ class QSAIndexer(MultiPlatformOp):
             )
             return
         qsa_index_k_compress_store(
-            source_keys.reshape(source_keys.shape[0], -1)
-            .contiguous()
-            .to(pool.index_state_dtype),
+            source_keys.to(pool.index_state_dtype),
             group_locs.to(torch.int32),
             source_rope,
             self.rotary_emb.cos_sin_cache,
             self._rope_axis_map(source_keys.device),
             self.k_layernorm.weight.data,
             write_locs.to(torch.int32),
-            compressed_buffer.view(compressed_buffer.shape[0], -1),
+            compressed_buffer,
             self.compress_ratio,
             self.rotary_emb.rotary_dim,
             self.k_layernorm.variance_epsilon,
@@ -336,21 +334,33 @@ class QSAIndexer(MultiPlatformOp):
     def _pending_ring_slots(
         self, metadata, logical_positions: torch.Tensor, is_extend: bool
     ) -> torch.Tensor:
+        pending_ring_indices = getattr(metadata, "pending_ring_indices", None)
+        padding_unit = getattr(metadata, "pending_ring_padding_unit", None)
         return build_pending_ring_slots(
             token_to_batch_idx=metadata.token_to_batch_idx,
-            req_pool_indices=metadata.req_pool_indices,
+            req_pool_indices=(
+                pending_ring_indices
+                if pending_ring_indices is not None
+                else metadata.req_pool_indices
+            ),
             sequence_lengths=metadata.sequence_lengths,
             logical_positions=logical_positions,
             compress_ratio=self.compress_ratio,
             ring_size=metadata.token_to_kv_pool.qsa_ring_size,
             is_extend=is_extend,
+            padding_request_id=0 if padding_unit is None else padding_unit,
         )
 
     def _group_ring_slots(
         self, metadata, group_end_positions: torch.Tensor, sequence_ids: torch.Tensor
     ) -> torch.Tensor:
+        pending_ring_indices = getattr(metadata, "pending_ring_indices", None)
         return build_group_ring_slots(
-            req_pool_indices=metadata.req_pool_indices,
+            req_pool_indices=(
+                pending_ring_indices
+                if pending_ring_indices is not None
+                else metadata.req_pool_indices
+            ),
             group_end_positions=group_end_positions,
             sequence_ids=sequence_ids,
             compress_ratio=self.compress_ratio,
@@ -455,10 +465,18 @@ class QSAIndexer(MultiPlatformOp):
                 source_rope=source_rope,
             )
             return
-        key_groups = source_keys[group_locs]
+        unit_ring = source_keys.ndim == 4
+        ring_size = source_keys.shape[1]
+        key_groups = (
+            source_keys[group_locs // ring_size, group_locs % ring_size]
+            if unit_ring
+            else source_keys[group_locs]
+        )
         pooled = average_pool_qsa_keys(key_groups)
         compressed_rope_positions = self._rope_from_matrix(
-            source_rope[group_locs[:, 0]]
+            source_rope[group_locs[:, 0] // ring_size, group_locs[:, 0] % ring_size]
+            if unit_ring
+            else source_rope[group_locs[:, 0]]
         )
         normalized = self.normalize_compressed_keys(pooled, compressed_rope_positions)
         pool.set_qsa_compressed_k_buffer(self.layer_id, compressed_locs, normalized)
@@ -482,16 +500,26 @@ class QSAIndexer(MultiPlatformOp):
                 metadata.graph_write_locs,
             )
             return
-        key_groups = pool.get_qsa_key_state_buffer(self.layer_id)[group_locs]
+        source_keys = pool.get_qsa_key_state_buffer(self.layer_id)
+        source_rope = pool.qsa_rope_position_buffer
+        unit_ring = source_keys.ndim == 4
+        ring_size = source_keys.shape[1]
+        key_groups = (
+            source_keys[group_locs // ring_size, group_locs % ring_size]
+            if unit_ring
+            else source_keys[group_locs]
+        )
         compressed = average_pool_qsa_keys(key_groups)
         compressed_rope_positions = self._rope_from_matrix(
-            pool.qsa_rope_position_buffer[group_locs[:, 0]]
+            source_rope[group_locs[:, 0] // ring_size, group_locs[:, 0] % ring_size]
+            if unit_ring
+            else source_rope[group_locs[:, 0]]
         )
         compressed = self.normalize_compressed_keys(
             compressed, compressed_rope_positions
         )
         pool.set_qsa_compressed_k_buffer(
-            self.layer_id, metadata.graph_write_locs, compressed.contiguous()
+            self.layer_id, metadata.graph_write_locs, compressed
         )
 
     def _rope_from_matrix(self, positions: torch.Tensor) -> torch.Tensor:
