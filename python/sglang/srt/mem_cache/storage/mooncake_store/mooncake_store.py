@@ -2141,6 +2141,88 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     def _batch_exist(self, key_strs: List[str]) -> List[int]:
         return self.store.batch_is_exist(key_strs)
 
+    # ---- msfp kvpool-cap (KVPOOL-2): async L3 remove / touch helpers ----------
+    # One daemon thread per rank drains a bounded queue so the scheduler never
+    # waits on a master RPC. Remove is non-forced (an object under a live read
+    # lease is skipped and ages out by LRU). Touch is batch_is_exist, which
+    # grants a read lease and so refreshes the object's LRU deadline.
+    def _msfp_bg(self):
+        q = getattr(self, "_msfp_q", None)
+        if q is not None:
+            return q
+        import queue as _q
+        import threading as _th
+
+        q = self._msfp_q = _q.Queue(maxsize=4096)
+        self._msfp_ctr = {"rm_keys": 0, "rm_ok": 0, "touch_keys": 0, "touch_hit": 0,
+                          "drop": 0, "t_log": 0.0}
+
+        def _run():
+            import time as _t
+
+            while True:
+                op, keys = q.get()
+                try:
+                    if op == "rm":
+                        res = self.store.batch_remove(keys, False)
+                        self._msfp_ctr["rm_keys"] += len(keys)
+                        self._msfp_ctr["rm_ok"] += sum(1 for r in res if r == 0)
+                    else:
+                        res = self.store.batch_is_exist(keys)
+                        self._msfp_ctr["touch_keys"] += len(keys)
+                        self._msfp_ctr["touch_hit"] += sum(1 for r in res if r == 1)
+                except Exception as e:  # never kill the worker
+                    logger.warning("msfp kvpool-cap %s failed: %r", op, e)
+                now = _t.monotonic()
+                if now - self._msfp_ctr["t_log"] >= 60.0:
+                    self._msfp_ctr["t_log"] = now
+                    c = self._msfp_ctr
+                    logger.info(
+                        "msfp kvpool-cap l3: rm_keys=%d rm_ok=%d touch_keys=%d touch_hit=%d drop=%d qsize=%d",
+                        c["rm_keys"], c["rm_ok"], c["touch_keys"], c["touch_hit"], c["drop"], q.qsize(),
+                    )
+
+        _th.Thread(target=_run, name="msfp-kvpool-cap", daemon=True).start()
+        return q
+
+    def _msfp_put(self, op, keys):
+        if not keys:
+            return
+        q = self._msfp_bg()
+        try:
+            q.put_nowait((op, keys))
+        except Exception:
+            self._msfp_ctr["drop"] += 1
+
+    def msfp_pool_keys(self, pool_name, page_hashes) -> List[str]:
+        """The exact Mooncake object keys this rank writes for ``page_hashes``
+        of ``pool_name`` (same builders as batch_set / batch_exists)."""
+        if pool_name == PoolName.KV:
+            keys = self._tag_keys(list(page_hashes))
+            if self.is_mla_backend:
+                return [f"{k}_{self.mla_suffix}_k" for k in keys]
+            out = []
+            if self.should_split_heads:
+                for k in keys:
+                    for suffix in self.mha_suffix:
+                        out.append(f"{k}_{suffix}_k")
+                        out.append(f"{k}_{suffix}_v")
+            else:
+                for k in keys:
+                    out.append(f"{k}_{self.mha_suffix}_k")
+                    out.append(f"{k}_{self.mha_suffix}_v")
+            return out
+        comp, _ = self._get_hybrid_page_component_keys(
+            list(page_hashes), PoolTransfer(name=pool_name)
+        )
+        return self._tag_keys(comp)
+
+    def msfp_remove_pool_pages(self, pool_name, page_hashes) -> None:
+        self._msfp_put("rm", self.msfp_pool_keys(pool_name, page_hashes))
+
+    def msfp_touch_pool_pages(self, pool_name, page_hashes) -> None:
+        self._msfp_put("touch", self.msfp_pool_keys(pool_name, page_hashes))
+
     def _batch_exist_pool_pages(
         self, keys: List[str], prepared: list, kv_pages: int, probe: bool
     ) -> List[int]:

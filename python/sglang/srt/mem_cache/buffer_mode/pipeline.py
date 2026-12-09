@@ -86,6 +86,57 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+import os as _msfp_os
+import time as _msfp_time
+from collections import OrderedDict as _MsfpOrderedDict
+
+# msfp kvpool-cap (KVPOOL-2), lever (b) P6/P7: SGLANG_MSFP_SWA_PRUNE=1 deletes L3
+# SWA window pages that are two chain generations old (a window superseded by a
+# child window that has itself been superseded), so only the current and the
+# previous window of each chain stay in the pool. A divergence inside the last
+# node then still falls back to the previous window. Pure cache policy (Q1).
+_MSFP_SWA_PRUNE = _msfp_os.environ.get("SGLANG_MSFP_SWA_PRUNE", "0") == "1"
+_MSFP_SWA_PRUNE_MAX = int(_msfp_os.environ.get("SGLANG_MSFP_SWA_PRUNE_MAX", "60000"))
+_MSFP_SWA_PRUNE_LOG_S = 60.0
+# msfp kvpool-excl (KVPOOL-4): SGLANG_MSFP_L3_EXCL=1 makes the L3 pool exclusive of
+# the device tier for Full KV. Insert-time write-through stages only the SWA /
+# window pools (tips, with SGLANG_MSFP_SWA_PRUNE); a node's Full KV (and its KV
+# sidecars, e.g. the draft pool) is written when the device evicts it
+# (UnifiedRadixCache._msfp_excl_pre_evict), so L3 holds what the device dropped
+# instead of a second copy of what it holds. A parent still resident on the
+# device covers its child: leaf-first eviction writes the parent later. Pure
+# cache placement (Q1); a hit is the same bytes as with write-through.
+_MSFP_L3_EXCL = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL", "0") == "1"
+# v1.1: SGLANG_MSFP_L3_EXCL_ASYNC=1 replaces the blocking host drain of each
+# victim's D2H with GPU-side ordering: the victim is unlocked as soon as it is
+# staged, and the forward stream waits on the D2H finish event, so the next
+# forward (and any load-back H2D, fenced on the forward stream) cannot touch the
+# freed slots before the copy has read them. The ack and the L3 put are then
+# handled by the normal writing_check poll. Default off (v1 blocking drain).
+_MSFP_L3_EXCL_ASYNC = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_ASYNC", "0") == "1"
+# kvpool-excl tips v2: SGLANG_MSFP_SWA_PRUNE_NOREWRITE=1 (with SGLANG_MSFP_SWA_PRUNE=1)
+# remembers the window pages the prune deleted and treats them as covered for
+# backup admission, so a later hit through that (still device-resident) node does
+# not re-write the window the prune just removed (measured 12-03: pruned 115-131
+# GB = the extra SWA written vs control, i.e. v1 prune was undone by re-backup).
+# Lookups still see the pages as absent (a match ending at a pruned node misses
+# its window and recomputes). Pure cache placement (Q1).
+_MSFP_SWA_PRUNE_NOREWRITE = _msfp_os.environ.get("SGLANG_MSFP_SWA_PRUNE_NOREWRITE", "0") == "1"
+_MSFP_SWA_PRUNED_MAX = int(_msfp_os.environ.get("SGLANG_MSFP_SWA_PRUNED_MAX", "1000000"))
+# kvpool-excl v1.2 (KVPOOL-6): SGLANG_MSFP_L3_EXCL_NOFENCE=1 stages only the
+# victim's own intents (every pool), copies them on a dedicated high-priority D2H
+# stream without the forward-stream fence, and drains only those acks (v1 waited on
+# the fence, i.e. on the in-flight forward, plus every other queued buffer ack).
+# The fence exists because an in-flight forward can still write a just-cached
+# node (overlap: the finished request's last token; an unfinished SWA checkpoint).
+# An excl victim is an unlocked finished prefix; as a guard, a victim admitted at
+# insert less than SGLANG_MSFP_L3_EXCL_FENCE_AGE_S ago (default 2 s) keeps the
+# fence. Locking is v1's (unlock at ack). Pure scheduling of the same copy (Q1).
+# The copy still waits behind queued prefill graphs that capture stream memops
+# (layernorm-SP cuBLAS AG, KVPOOL-5): pair with overlay kvpool5-agev.
+_MSFP_L3_EXCL_NOFENCE = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_NOFENCE", "0") == "1"
+_MSFP_L3_EXCL_FENCE_AGE_S = float(_msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_FENCE_AGE_S", "2.0"))
 # Prefetch declines log under the cache's category, with its other outcomes.
 prefetch_logger = logging.getLogger("sglang.srt.mem_cache.unified_radix_cache")
 
@@ -277,6 +328,74 @@ def validate_buffer_only_stack(
             )
 
 
+# kvpool-excl v1.4 (POOLIMA-1): the v1.2 victim flush ran its staging (index
+# gathers / merges / transfer build) on the victim stream with the start event
+# recorded there, so nothing ordered it after the scheduler stream: it read id
+# tensors whose producer kernels were still queued on the scheduler stream (or
+# whose blocks the scheduler stream had already freed and reused). The copy then
+# used stale ids: out-of-range ones fault in the SWA host write-back
+# (hicache_relayout_kernel IMA on the TP4 prefill), in-range ones silently copy
+# the wrong rows to host / L3. SGLANG_MSFP_L3_EXCL_SCHED_STAGE=1 (default)
+# stages on the current (scheduler) stream and records the start event there,
+# exactly as stock start_writing does; only the copies run on the victim stream
+# (it waits on that event, and _submission record_streams the ids onto it), and
+# the forward-stream fence stays reserved for young victims. 0 = v1.2 (unsafe;
+# A/B only). Pure ordering of the same copy (Q1).
+_MSFP_L3_EXCL_SCHED_STAGE = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_SCHED_STAGE", "1") == "1"
+
+
+def _msfp_excl_start_writing(cc, stream, fence: bool) -> None:
+    """kvpool-excl v1.2: ``cache_controller.start_writing`` for one victim's
+    queued copy, submitted on ``stream``: same merge, transfers, storage record
+    and ack; the forward-stream fence only when ``fence`` (young victim).
+    v1.4 (SGLANG_MSFP_L3_EXCL_SCHED_STAGE=1): the caller runs it on the
+    scheduler stream, and ``start`` is recorded there, so ``stream`` waits for
+    the producers of every id the copy reads (v1.2: the caller made ``stream``
+    current and recorded ``start`` on it -> unordered, stale ids)."""
+    if len(cc.write_queue) == 0:
+        return
+    from sglang.srt.managers.cache_controller import CacheOperation, HiCacheAck
+
+    op = CacheOperation.merge_ops(cc.write_queue)
+    host_indices, device_indices, pool_transfers = cc._move_write_operation(op)
+    cc.write_queue.clear()
+    if fence and cc.write_fence_stream is not None:
+        stream.wait_stream(cc.write_fence_stream)
+    transfers = cc._l2_transfers(host_indices, device_indices, pool_transfers)
+    eng = cc.l2_transfer_engine
+    start = torch.cuda.Event()
+    if _MSFP_L3_EXCL_SCHED_STAGE:
+        start.record()  # the scheduler stream, after the staging above
+    else:
+        start.record(stream)
+    with eng._submission(transfers, stream, "device_to_host", start) as (
+        prepared,
+        completion,
+    ):
+        for transfer in prepared:
+            transfer.host_pool.backup_from_device_all_layer_physical(
+                transfer.device_pool,
+                transfer.host_indices,
+                transfer.device_indices,
+                eng.io_backend,
+            )
+    if cc.kv_storage is not None:
+        cc.kv_storage.record_host_transfer(
+            completion.finish_event, transfers, writes=False
+        )
+    cc.ack_write_queue.append(
+        HiCacheAck(
+            start_event=completion.start_event,
+            finish_event=completion.finish_event,
+            node_ids=op.node_ids,
+            num_tokens=len(op.device_indices),
+            timing_enabled=completion.timing_enabled,
+            num_tokens_by_pool=cc._num_tokens_by_pool(op),
+            num_bytes=cc._transfer_num_bytes(op),
+        )
+    )
+
+
 class BufferModePipeline:
     """All buffer-mode state plus the backup and load-back pipelines.
 
@@ -370,6 +489,22 @@ class BufferModePipeline:
         # pools in flight per node (admission to storage ack).
         self.pending_write_queue: deque[_UnifiedBackupIntent] = deque()
         self._queued_span_refs: dict[tuple[NodeId, int], int] = {}
+        # msfp kvpool-excl: set while a device victim's Full KV intent is admitted;
+        # stats = staged victims, covered victims, unstaged victims, calls,
+        # drain s, last log, staged tokens.
+        self._msfp_excl_evicting = False
+        self._msfp_excl_stats = None
+        # v1.2: node -> monotonic time of its last insert-time admission (fence guard),
+        # the victim D2H stream, and counters (nofence, young_fenced, async_aux,
+        # async_fallback, wintouch_pages, covered_touch_pages).
+        self._msfp_excl_young: "_MsfpOrderedDict" = _MsfpOrderedDict()
+        self._msfp_excl_stream = None
+        self._msfp_excl_v12 = [0, 0, 0, 0, 0, 0]
+        if _MSFP_L3_EXCL:
+            logger.info(
+                "msfp kvpool-excl: engaged (L3 exclusive for Full KV, v1.1 async=%d, v1.2 nofence=%d)",
+                int(_MSFP_L3_EXCL_ASYNC), int(_MSFP_L3_EXCL_NOFENCE),
+            )
         self.inflight_backup_pools: dict[NodeId, set[PoolName]] = {}
         # Nodes admitted during the current insert walk (None outside one).
         self._walk_admitted: Optional[set[NodeId]] = None
@@ -545,6 +680,10 @@ class BufferModePipeline:
             state.parent_node_id, ()
         ):
             return True
+        if _MSFP_L3_EXCL:
+            # Exclusive: the parent's Full KV is on the device (eviction is
+            # leaf-first) and is written to L3 when it is evicted in turn.
+            return True
         # A head split off a node in flight has no in-flight entry of its own:
         # its pages ride the original node's write.
         if state.parent_last_hash is not None and self._pool_covered(
@@ -564,7 +703,18 @@ class BufferModePipeline:
     def _pool_covered(self, pool: PoolName, keys: list[str]) -> bool:
         """Beliefs plus content past a D2H launch (republished content must
         not re-write while the original write drains)."""
-        return self._cache.storage_existence_cache.pool(pool).covered(keys)
+        beliefs = self._cache.storage_existence_cache.pool(pool)
+        if beliefs.covered(keys):
+            return True
+        pruned = getattr(self, "_msfp_swa_pruned", None)
+        if pruned and pool != PoolName.KV:
+            missing = [k for k in keys if (pool, k) not in pruned]
+            if len(missing) < len(keys):
+                st = self._msfp_swa_stats
+                if st is not None and len(st) > 4:
+                    st[4] += 1
+                return not missing or beliefs.covered(missing)
+        return False
 
     def _transfer_keys(
         self, transfer: PoolTransfer, hash_values: list[str]
@@ -735,6 +885,17 @@ class BufferModePipeline:
         are counted and the node re-triggers on a later hit."""
         if not self._cache.enable_storage:
             return
+        if _MSFP_L3_EXCL_NOFENCE and not self._msfp_excl_evicting:
+            # v1.2 fence guard: an insert-time admission marks the node young.
+            young = self._msfp_excl_young
+            now = _msfp_time.monotonic()
+            young[node_id] = now
+            young.move_to_end(node_id)
+            while young:
+                first = next(iter(young.values()))
+                if now - first < _MSFP_L3_EXCL_FENCE_AGE_S and len(young) < 200000:
+                    break
+                young.popitem(last=False)
         admitted = self._walk_admitted
         if admitted is not None:
             if node_id in admitted:
@@ -761,6 +922,9 @@ class BufferModePipeline:
         span = (snapshot.node_id, len(snapshot.key))
         for pool, keys in intents:
             if pool in pending:
+                continue
+            if _MSFP_L3_EXCL and pool == PoolName.KV and not self._msfp_excl_evicting:
+                # Exclusive: Full KV is written at device eviction only.
                 continue
             intent_tokens = len(keys) * page_size
             if (
@@ -931,7 +1095,169 @@ class BufferModePipeline:
         self._log_backup_dropped(swept_tokens)
         return states
 
-    def flush_pending_writes(self) -> None:
+    def msfp_excl_stage(self, node_id: NodeId) -> int:
+        """kvpool-excl: admit and stage ``node_id``'s Full KV (plus its KV
+        sidecars, e.g. the draft pools) ahead of its device eviction.
+
+        Returns >0 (KV intents staged), 0 (storage off, or the victim's KV could
+        not be staged and was dropped), or -1 (already covered in L3: nothing to
+        write). The caller drains the D2H (blocking) on every rank before the
+        device pages are freed. An intent that could not stage is removed here,
+        before the eviction frees its source pages, so no later flush can copy
+        reused slots under this node's keys."""
+        if not self._cache.enable_storage:
+            return 0
+        st = self._msfp_excl_stats
+        if st is None:
+            st = self._msfp_excl_stats = [0, 0, 0, 0, 0.0, _msfp_time.monotonic(), 0]
+        st[3] += 1
+        n0 = len(self.pending_write_queue)
+        self._msfp_excl_evicting = True
+        try:
+            self.enqueue_backup_intent(node_id)
+        finally:
+            self._msfp_excl_evicting = False
+        mine = [
+            it for it in list(self.pending_write_queue)[n0:]
+            if it.pool == PoolName.KV and it.snapshot.node_id == node_id
+        ]
+        if not mine:
+            st[1] += 1
+            return -1
+        page_size = self._cache.page_size
+        if _MSFP_L3_EXCL_NOFENCE:
+            self._msfp_excl_flush_victim(node_id)
+        else:
+            self.flush_pending_writes()
+        # flush may rebuild the deque (stale sweep): read it again.
+        mine_ids = {id(it) for it in mine}
+        leftover = [it for it in self.pending_write_queue if id(it) in mine_ids]
+        if leftover:
+            st[2] += 1
+            left_ids = {id(it) for it in leftover}
+            self.pending_write_queue = deque(
+                it for it in self.pending_write_queue if id(it) not in left_ids
+            )
+            for it in leftover:
+                self._finish_inflight(it.snapshot.node_id, it.pool)
+                self._release_queued_span(it)
+            self._log_backup_dropped(sum(len(it.keys) for it in leftover) * page_size)
+            return 0
+        st[0] += 1
+        st[6] += sum(len(it.keys) for it in mine) * page_size
+        if _MSFP_L3_EXCL_ASYNC:
+            self._msfp_excl_release_async(node_id)
+        return len(mine)
+
+    def msfp_excl_victim_ack_ids(self, node_id: NodeId) -> set:
+        """Ack ids of every staged entry whose source is ``node_id`` (any pool)."""
+        return {
+            ack_id
+            for ack_id, entry in self.ongoing_write_through.items()
+            if entry.intent.snapshot.node_id == node_id
+        }
+
+    def _msfp_excl_flush_victim(self, node_id: NodeId) -> None:
+        """v1.2: stage only ``node_id``'s queued intents (every pool) and submit
+        their D2H on the dedicated victim stream (v1.4: staged on the scheduler
+        stream, the copy ordered after it), without the forward-stream
+        fence unless the victim is young (admitted at insert within the guard).
+        Other nodes' intents keep their FIFO place for the normal fenced flush."""
+        c = self._msfp_excl_v12
+        q = self.pending_write_queue
+        mine = deque(it for it in q if it.snapshot.node_id == node_id)
+        others = [it for it in q if it.snapshot.node_id != node_id]
+        t_young = self._msfp_excl_young.get(node_id)
+        fence = (
+            t_young is not None
+            and _msfp_time.monotonic() - t_young < _MSFP_L3_EXCL_FENCE_AGE_S
+        )
+        c[1 if fence else 0] += 1
+        stream = self._msfp_excl_stream
+        if stream is None:
+            # Lower is higher priority; out-of-range maps to the highest.
+            stream = self._msfp_excl_stream = torch.cuda.Stream(priority=-16)
+        cc = self._cache.cache_controller
+        self.pending_write_queue = mine
+        try:
+            if _MSFP_L3_EXCL_SCHED_STAGE:
+                # v1.4: stage on the scheduler stream; only the copies go to the victim stream.
+                self.flush_pending_writes(
+                    _msfp_submit=lambda: _msfp_excl_start_writing(cc, stream, fence)
+                )
+            else:
+                with torch.cuda.stream(stream):
+                    self.flush_pending_writes(
+                        _msfp_submit=lambda: _msfp_excl_start_writing(cc, stream, fence)
+                    )
+        finally:
+            # Unstaged victim intents (and any split pieces) go back behind the rest.
+            self.pending_write_queue = deque(others + list(self.pending_write_queue))
+
+    def _msfp_excl_release_async(self, node_id: NodeId) -> None:
+        """v1.1: unlock the staged victim now (its eviction follows at once) and
+        order the forward stream after the D2H, instead of a host-side drain.
+        ``finish_backup_ack`` skips the dec for an entry whose lock_params is
+        None.
+
+        v1.3 fix (KVPOOL-6): unlock every entry whose source is the victim, not
+        only its KV intents. The flush in msfp_excl_stage also stages the
+        victim's own SWA / window intents (queued at insert behind staging
+        back-pressure, or admitted at eviction); v1.1 left those locked, so the
+        tree core found a locked node in the walk ("node N is not a D-leaf").
+        The victim's copies are the newest on their stream (all of v1.1's on
+        the one D2H stream; v1.2's on the victim stream), so the newest ack's
+        finish event covers them."""
+        cache = self._cache
+        cc = cache.cache_controller
+        c = self._msfp_excl_v12
+        if not _MSFP_L3_EXCL_NOFENCE:
+            cc.start_writing()
+        vids = self.msfp_excl_victim_ack_ids(node_id)
+        for ack_id in vids:
+            entry = self.ongoing_write_through[ack_id]
+            if entry.lock_params is not None:
+                cache.dec_lock_ref(node_id, entry.lock_params)
+                entry.lock_params = None
+                if entry.intent.pool != PoolName.KV:
+                    c[2] += 1
+        ev = None
+        for ack in reversed(cc.ack_write_queue):
+            if vids.intersection(ack.node_ids):
+                ev = ack.finish_event
+                break
+        if ev is None and cc.ack_write_queue:
+            ev = cc.ack_write_queue[-1].finish_event
+        fence = cc.write_fence_stream
+        if ev is not None:
+            if fence is not None:
+                fence.wait_event(ev)
+            else:
+                torch.cuda.current_stream().wait_event(ev)
+
+    def msfp_excl_log(self, drain_s: float) -> None:
+        st = self._msfp_excl_stats
+        if st is None:
+            return
+        st[4] += drain_s
+        mx = getattr(self, "_msfp_excl_max_s", 0.0)
+        if drain_s > mx:
+            self._msfp_excl_max_s = mx = drain_s
+        now = _msfp_time.monotonic()
+        if now - st[5] >= _MSFP_SWA_PRUNE_LOG_S:
+            st[5] = now
+            c = self._msfp_excl_v12
+            logger.info(
+                "msfp kvpool-excl evict-write: staged_victims=%d staged_tokens=%d "
+                "covered_victims=%d unstaged_victims=%d calls=%d drain_s=%.3f "
+                "nofence=%d young_fenced=%d async_aux_unlocked=%d async_fallback=%d "
+                "wintouch_pages=%d covered_touch_pages=%d max_call_ms=%.1f",
+                st[0], st[6], st[1], st[2], st[3], st[4],
+                c[0], c[1], c[2], c[3], c[4], c[5], mx * 1e3,
+            )
+            self._msfp_excl_max_s = 0.0
+
+    def flush_pending_writes(self, _msfp_submit=None) -> None:
         """Stage admitted intents, then submit their D2H as one operation.
 
         Preparation must not allocate or free L1 KV slots: it only allocates
@@ -1013,7 +1339,10 @@ class BufferModePipeline:
 
         # Submit earlier successes even if a later intent ran out of staging.
         # Do not leave prepared copies deferred across scheduler admission.
-        cc.start_writing()
+        if _msfp_submit is None:
+            cc.start_writing()
+        else:  # kvpool-excl v1.2: one victim's copy on its own stream
+            _msfp_submit()
 
     def _drop_queue_head(self, intent_tokens: int, *, dropped: bool) -> None:
         """Retire the FIFO head without a D2H launch; ``dropped`` feeds the
@@ -1213,7 +1542,8 @@ class BufferModePipeline:
         entry = self.ongoing_write_through.pop(ack_id)
         intent = entry.intent
         snapshot = intent.snapshot
-        self._cache.dec_lock_ref(snapshot.node_id, entry.lock_params)
+        if entry.lock_params is not None:  # None: kvpool-excl v1.1 unlocked it at stage
+            self._cache.dec_lock_ref(snapshot.node_id, entry.lock_params)
 
         storage_xfers = self._storage_transfers(entry.aux_xfers)
         # Another pool's write carries no KV pages; its keys ride the transfer.
@@ -1273,6 +1603,82 @@ class BufferModePipeline:
             )
         return list(merged.values())
 
+    def _msfp_swa_prune(self, entry, written_pages, beliefs) -> None:
+        """Lever (b): record the SWA window each chain end holds in L3; on a new
+        window, delete the window two generations up (minus pages still inside
+        the two newest windows). Rank-deterministic: every rank sees the same
+        acks and deletes its own rank-suffixed keys."""
+        intent = entry.intent
+        pool = intent.pool
+        comps = {c.pool_name: c for c in self._swa_components()}
+        comp = comps.get(pool)
+        if comp is None:
+            return
+        snap = intent.snapshot
+        written = entry.keys_by_pool.get(pool) or []
+        if written_pages is not None:
+            written = written[:written_pages]
+        if not written or not snap.hash_values:
+            return
+        page = self._cache.page_size
+        win = -(-int(comp.sliding_window_size) // page) + 1
+        rec = getattr(self, "_msfp_swa_rec", None)
+        if rec is None:
+            rec = self._msfp_swa_rec = _MsfpOrderedDict()
+            self._msfp_swa_stats = [0, 0, 0, _msfp_time.monotonic(), 0]
+        st = self._msfp_swa_stats
+        parent_key = (pool, snap.parent_last_hash) if snap.parent_last_hash else None
+        parent = rec.get(parent_key) if parent_key is not None else None
+        parent_pages = parent[0] if parent is not None else []
+        # Window ending at this node's end, over pages known to be in L3.
+        known = set(written)
+        known.update(parent_pages)
+        path_tail = list(parent_pages) + list(snap.hash_values)
+        window = [h for h in path_tail[-win:] if h in known]
+        mine = list(dict.fromkeys(list(written) + window))
+        end_key = (pool, snap.hash_values[-1])
+        rec[end_key] = (mine, parent_key)
+        rec.move_to_end(end_key)
+        st[0] += 1
+        dead = []
+        if parent is not None and parent[1] is not None:
+            grand = rec.pop(parent[1], None)
+            if grand is not None:
+                keep = set(window)
+                keep.update(parent_pages)
+                dead = [h for h in grand[0] if h not in keep]
+                # the grandparent's own parent link is dropped with it
+        while len(rec) > _MSFP_SWA_PRUNE_MAX:
+            rec.popitem(last=False)
+            st[2] += 1
+        if dead:
+            backend = getattr(self._cache.cache_controller, "storage_backend", None)
+            for _ in range(3):
+                if backend is None or hasattr(backend, "msfp_remove_pool_pages"):
+                    break
+                backend = getattr(backend, "_backend", None)
+            remover = getattr(backend, "msfp_remove_pool_pages", None)
+            if remover is not None:
+                beliefs.pool(pool).invalidate_beyond(dead, 0)
+                remover(pool, dead)
+                st[1] += len(dead)
+                if _MSFP_SWA_PRUNE_NOREWRITE:
+                    pr = getattr(self, "_msfp_swa_pruned", None)
+                    if pr is None:
+                        pr = self._msfp_swa_pruned = _MsfpOrderedDict()
+                    for h in dead:
+                        pr[(pool, h)] = None
+                    while len(pr) > _MSFP_SWA_PRUNED_MAX:
+                        pr.popitem(last=False)
+        now = _msfp_time.monotonic()
+        if now - st[3] >= _MSFP_SWA_PRUNE_LOG_S:
+            st[3] = now
+            logger.info(
+                "msfp kvpool-cap swa prune: windows=%d pages_removed=%d rec=%d rec_dropped=%d win_pages=%d norewrite_hits=%d pruned_set=%d",
+                st[0], st[1], len(rec), st[2], win, st[4] if len(st) > 4 else 0,
+                len(getattr(self, "_msfp_swa_pruned", None) or ()),
+            )
+
     def finish_storage_write_ack(
         self, operation_id: int, written_pages: Optional[int] = None
     ) -> None:
@@ -1291,6 +1697,11 @@ class BufferModePipeline:
             pool_beliefs = beliefs.pool(pool)
             pool_beliefs.add(keys if written_pages is None else keys[:written_pages])
             pool_beliefs.untrack_inflight(keys)
+        if _MSFP_SWA_PRUNE:
+            try:
+                self._msfp_swa_prune(entry, written_pages, beliefs)
+            except Exception as e:  # never break the ack path
+                logger.warning("msfp kvpool-cap swa prune failed: %r", e)
         self._free_staging_now(entry.host_indices, entry.aux_xfers)
         self.write_staged_tokens_ -= entry.occupied_units
         self._finish_inflight(entry.intent.snapshot.node_id, entry.intent.pool)
