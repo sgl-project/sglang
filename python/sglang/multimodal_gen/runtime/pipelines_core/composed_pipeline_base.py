@@ -203,12 +203,17 @@ class ComposedPipelineBase(ABC):
         self.__post_init__()
 
     def build_executor(self, server_args: ServerArgs):
-        # TODO
+        if server_args.num_gpus == 1:
+            from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import (
+                SyncExecutor,
+            )
+
+            return SyncExecutor(server_args=server_args)
+
         from sglang.multimodal_gen.runtime.pipelines_core.executors.parallel_executor import (
             ParallelExecutor,
         )
 
-        # return SyncExecutor(server_args=server_args)
         return ParallelExecutor(server_args=server_args)
 
     def __post_init__(self) -> None:
