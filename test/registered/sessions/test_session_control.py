@@ -471,6 +471,8 @@ class TestSessionControlVision(CustomTestCase):
             cls.model,
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+            # Compare exact generations across different prefill/decode partitions.
+            other_args=["--enable-deterministic-inference"],
         )
 
     @classmethod

@@ -18,6 +18,8 @@ import unittest
 from typing import Any, Dict
 from unittest import mock
 
+import msgspec
+
 from sglang.srt.weight_cache.peer import (
     PEER_PROTOCOL_VERSION,
     PeerIdentity,
@@ -33,7 +35,8 @@ from sglang.srt.weight_cache.peer import (
     serve_peer_identity,
     serve_peer_shard,
 )
-from sglang.srt.weight_cache.protocol import CacheConfig, recv_msg, send_msg
+from sglang.srt.weight_cache.protocol import recv_msg, send_msg
+from sglang.srt.weight_cache.schema import LoadSpec
 from sglang.srt.weight_cache.transport import VMM_FD_BACKEND
 from sglang.srt.weight_cache.vmm_layout import LAYOUT_VERSION
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -42,35 +45,52 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-def _make_cache_config(**overrides) -> CacheConfig:
+def _make_load_spec(**overrides) -> dict:
+    """A daemon's LoadSpec in the dict form it keeps and sends."""
     base = dict(
-        model_path="/models/demo",
+        checkpoint_id='["/models/demo",null]',
         model_arch="LlamaForCausalLM",
+        model_class="sglang.srt.models.llama.LlamaForCausalLM",
+        hf_config_hash="",
+        dtype="torch.float16",
+        role="target",
+        draft_model_idx=None,
+        quant_method="",
+        quant_config_hash="",
+        quant_files_hash="",
+        weight_files="",
         tp_size=2,
-        tp_rank=0,
         pp_size=1,
-        pp_rank=0,
         dp_size=1,
         ep_size=1,
         moe_dp_size=1,
+        attn_dp_size=1,
+        attn_cp_size=1,
+        moe_cp_size=1,
+        moe_dense_tp_size=None,
+        enable_dp_lm_head=False,
+        pp_layer_partition=None,
+        tp_rank=0,
+        pp_rank=0,
         moe_dp_rank=0,
         moe_ep_rank=0,
-        attn_dp_size=1,
-        enable_dp_lm_head=False,
-        attn_cp_size=1,
-        moe_dense_tp_size=None,
+        ep_num_redundant_experts=0,
+        enable_eplb=False,
+        init_expert_location=None,
+        expert_placement="",
         moe_a2a_backend="none",
         moe_runner_backend="triton",
-        quant_method="",
-        quant_config_hash="",
-        dtype="torch.float16",
-        revision="",
+        fp4_gemm_runner_backend="auto",
+        fp8_gemm_runner_backend="auto",
+        bf16_gemm_backend="auto",
+        flashinfer_cutedsl_swap_ab=None,
+        enable_fp32_lm_head=False,
         device_capability="8.0",
         torch_version="2.5.1",
         platform_env="",
     )
     base.update(overrides)
-    return CacheConfig(**base)
+    return msgspec.to_builtins(LoadSpec(**base))
 
 
 def _identity(**overrides) -> PeerIdentity:
@@ -136,26 +156,26 @@ class TestCheckpointFingerprint(CustomTestCase):
     def test_it_ignores_the_layout_so_a_tp2_peer_can_serve_a_tp4_one(self):
         """The whole point of a peer fetch is to cross layouts, so a
         fingerprint that covered tp_size would reject every useful transfer."""
-        source = _make_cache_config(tp_size=2, tp_rank=1)
-        target = _make_cache_config(tp_size=4, tp_rank=3)
+        source = _make_load_spec(tp_size=2, tp_rank=1)
+        target = _make_load_spec(tp_size=4, tp_rank=3)
         self.assertEqual(checkpoint_fingerprint(source), checkpoint_fingerprint(target))
 
     def test_it_separates_weights_that_are_actually_different(self):
-        base = checkpoint_fingerprint(_make_cache_config())
+        base = checkpoint_fingerprint(_make_load_spec())
         for field, value in (
-            ("model_path", "/models/other"),
+            ("checkpoint_id", '["/models/other",null]'),  # another path
             ("model_arch", "Qwen2ForCausalLM"),
-            ("revision", "refs/pr/1"),
+            ("checkpoint_id", '["/models/demo","refs/pr/1"]'),  # another revision
             ("dtype", "torch.bfloat16"),
             ("quant_method", "fp8"),
             ("quant_config_hash", "deadbeef"),
         ):
             with self.subTest(field=field):
-                other = checkpoint_fingerprint(_make_cache_config(**{field: value}))
+                other = checkpoint_fingerprint(_make_load_spec(**{field: value}))
                 self.assertNotEqual(base, other)
 
     def test_it_is_stable_across_calls(self):
-        config = _make_cache_config()
+        config = _make_load_spec()
         self.assertEqual(checkpoint_fingerprint(config), checkpoint_fingerprint(config))
 
 
@@ -180,7 +200,7 @@ class TestPeerIdentity(CustomTestCase):
         self.assertNotEqual(first.daemon_id, second.daemon_id)
 
     def test_for_daemon_takes_its_fingerprint_from_the_config(self):
-        config = _make_cache_config()
+        config = _make_load_spec()
         with mock.patch(
             "sglang.srt.weight_cache.peer.current_platform",
             mock.Mock(device_type="xpu"),

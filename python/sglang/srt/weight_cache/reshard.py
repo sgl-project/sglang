@@ -200,9 +200,9 @@ def _layout_fingerprint(spec: TensorSpec) -> str:
     return f"row-major-contiguous:{spec.dtype_name}"
 
 
-# The planner requires a non-empty revision, and SGLang's CacheConfig leaves
-# it empty when the checkpoint names none. It only participates in identity, so
-# an explicit placeholder is better than refusing to plan.
+# The planner requires a non-empty revision, and a checkpoint that names none
+# has none to give. It only participates in identity, so an explicit
+# placeholder is better than refusing to plan.
 UNSET_REVISION = "unset"
 
 

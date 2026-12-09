@@ -36,7 +36,7 @@ import torch
 
 from sglang.srt.platforms import current_platform
 
-from .protocol import CacheConfig, recv_msg, send_msg
+from .protocol import recv_msg, send_msg
 from .transport import VMM_FD_BACKEND, VmmFdTransportBackend, recv_fds, send_fds
 from .vmm_layout import LAYOUT_VERSION, check_layout_device, check_layout_version
 
@@ -52,9 +52,8 @@ PEER_FETCH_SHARD_REQUEST = "peer_fetch_shard"
 # the point of a peer fetch, so a fingerprint that included them would reject
 # every transfer worth making.
 _FINGERPRINT_FIELDS = (
-    "model_path",
+    "checkpoint_id",  # the requested model path and revision
     "model_arch",
-    "revision",
     "dtype",
     "quant_method",
     "quant_config_hash",
@@ -77,17 +76,17 @@ class PeerShardMismatchError(PeerTransferError):
     """The peer holds the tensor but not in the shape the caller asked for."""
 
 
-def checkpoint_fingerprint(config: CacheConfig) -> str:
+def checkpoint_fingerprint(config: Mapping[str, Any]) -> str:
     """Identify the weights a daemon holds, independent of how they are split.
 
-    Two daemons with the same fingerprint are holding the same numbers, so one
-    may serve the other whatever its own TP/EP layout is.
+    ``config`` is the daemon's LoadSpec as a dict. Two daemons with the same
+    fingerprint are holding the same numbers, so one may serve the other
+    whatever its own TP/EP layout is.
     """
-    source = config.to_dict()
-    missing = [field for field in _FINGERPRINT_FIELDS if field not in source]
+    missing = [field for field in _FINGERPRINT_FIELDS if field not in config]
     if missing:
-        raise ValueError(f"cache config is missing {missing}")
-    content = {field: source[field] for field in _FINGERPRINT_FIELDS}
+        raise ValueError(f"load spec is missing {missing}")
+    content = {field: config[field] for field in _FINGERPRINT_FIELDS}
     encoded = json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
@@ -133,7 +132,7 @@ class PeerIdentity(msgspec.Struct, frozen=True):
     def for_daemon(
         cls,
         *,
-        config: CacheConfig,
+        config: Mapping[str, Any],
         device_uuid: str,
         transport_backend: str,
         daemon_id: Optional[str] = None,
@@ -146,12 +145,12 @@ class PeerIdentity(msgspec.Struct, frozen=True):
             checkpoint_fingerprint=checkpoint_fingerprint(config),
             layout_version=LAYOUT_VERSION,
             transport_backend=transport_backend,
-            tp_size=config.tp_size,
-            tp_rank=config.tp_rank,
-            pp_size=config.pp_size,
-            pp_rank=config.pp_rank,
-            ep_size=config.ep_size,
-            moe_ep_rank=config.moe_ep_rank,
+            tp_size=config["tp_size"],
+            tp_rank=config["tp_rank"],
+            pp_size=config["pp_size"],
+            pp_rank=config["pp_rank"],
+            ep_size=config["ep_size"],
+            moe_ep_rank=config["moe_ep_rank"],
             pid=os.getpid(),
         )
 
