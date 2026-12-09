@@ -1519,7 +1519,12 @@ class SchedulerDisaggregationPrefillMixin:
                         disaggregation_mode=self.disaggregation_mode,
                         transfer_backend=self.transfer_backend,
                     ):
-                        self.send_kv(req)
+                        if result.skipped_output_comm:
+                            # Off the PP output ring the token is a placeholder;
+                            # the last stage alone writes decode's aux.
+                            self.send_kv(req, send_aux=False)
+                        else:
+                            self.send_kv(req)
                     else:
                         held_final_sends.append(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
@@ -2114,7 +2119,9 @@ class SchedulerDisaggregationPrefillMixin:
         self.disagg_prefill_early_sent_rids.discard(req.rid)
         return True
 
-    def send_kv(self, req: Req, end_idx: Optional[int] = None) -> None:
+    def send_kv(
+        self, req: Req, end_idx: Optional[int] = None, send_aux: bool = True
+    ) -> None:
         """Send the request's KV computed so far, or up to end_idx. The send that
         reaches the end of the input is the request's last."""
         if end_idx is None:
@@ -2140,7 +2147,7 @@ class SchedulerDisaggregationPrefillMixin:
                 digest = computer.compute(page_indices_gpu, state_indices)
                 signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
             self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
-        self._send_kv(req, end_idx)
+        self._send_kv(req, end_idx, send_aux=send_aux)
 
     def _send_kv(
         self: Scheduler,

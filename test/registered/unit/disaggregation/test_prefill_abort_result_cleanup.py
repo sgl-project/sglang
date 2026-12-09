@@ -320,7 +320,7 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-    def _process_result(self, early_sent, tree_cache, early_send_on=True):
+    def _process_result(self, early_sent, tree_cache, early_send_on=True, result=None):
         scheduler = _Scheduler()
         del scheduler.send_kv  # the real one, over a stub transfer
         scheduler._send_kv = Mock()
@@ -345,7 +345,9 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         if early_sent:
             scheduler.disagg_prefill_early_sent_rids = {req.rid}
         move([req], scheduler.prefill_launched_reqs)
-        scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
+        scheduler.process_batch_result_disagg_prefill(
+            _batch(req), _result() if result is None else result
+        )
         self.assertIn(req, scheduler.disagg_prefill_transfer_queue)
         # A stage that did not send early sends the last chunk from the result.
         self.assertEqual(scheduler._send_kv.called, not early_sent)
@@ -360,6 +362,22 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         checkpoint.assert_called_once_with(req, cache)
         self.assertEqual(scheduler.disagg_prefill_early_send_stats["deferred"], 0)
         self.assertFalse(scheduler.disagg_prefill_deferred_frees)
+
+    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
+    def test_result_off_the_output_ring_leaves_the_aux_to_the_last_stage(self, _):
+        """SGLANG_ENABLE_PP_PD_LOCAL_RESULT: an earlier PP stage's result holds a
+        placeholder token, which must never reach decode's aux."""
+        placeholder = GenerationBatchResult(
+            next_token_ids=torch.zeros(1, dtype=torch.int64), skipped_output_comm=True
+        )
+        for result, send_aux in ((placeholder, False), (_result(), True)):
+            with self.subTest(send_aux=send_aux):
+                scheduler, req = self._process_result(
+                    False, Mock(spec=RadixCache), early_send_on=False, result=result
+                )
+                scheduler._send_kv.assert_called_once_with(
+                    req, len(req.origin_input_ids), send_aux=send_aux
+                )
 
     def test_stages_that_disagree_on_early_send_hold_and_free_alike(self):
         # Stage A sent the last chunk early, stage B kept the result path (e.g. a
