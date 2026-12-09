@@ -850,6 +850,9 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
     disagg_prefill_deferred_frees: Mapping[Req, list] = MappingProxyType({})
+    # Event of the newest forward launched before the current iteration of the PP
+    # prefill loop, which sets it; result sends wait for it.
+    disagg_prefill_result_wait_event: Optional[object] = None
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1512,6 +1515,13 @@ class SchedulerDisaggregationPrefillMixin:
                         self.send_kv_on_transfer_info(req)
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
+                    if get_parallel().pp_size > 1:
+                        # The checkpoint may have rebound the row to the slots of
+                        # a chunk launched after this request, whose forward the
+                        # wait for this result does not cover.
+                        req.disagg_kv_sender._next_send_wait_event = (
+                            self.disagg_prefill_result_wait_event
+                        )
                     # A request prefill answers by itself writes no metadata
                     # row, so its send has nothing to wait for.
                     if auxiliary_output is None or answered_by_prefill(
