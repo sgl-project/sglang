@@ -235,6 +235,31 @@ def _transfer_start_layer(*, pool, hf_text_config, split_layer_ids=None) -> int:
     return sum(1 for lid in split_layer_ids if lid < pool.start_layer)
 
 
+def _set_stage_list_offsets(kv_args, *, pool, model_config, layer_shard_enabled):
+    # Where this PP stage's entries sit in the lists of a peer holding the model.
+    if layer_shard_enabled:
+        kv_args.prefill_start_layer = kv_args.prefill_swa_start_layer = getattr(
+            pool, "layer_shard_start", pool.start_layer
+        )
+        return
+    full_layer_ids = model_config.full_attention_layer_ids
+    swa_layer_ids = model_config.swa_attention_layer_ids
+    kv_args.prefill_start_layer = _transfer_start_layer(
+        pool=pool,
+        hf_text_config=model_config.hf_text_config,
+        split_layer_ids=full_layer_ids,
+    )
+    kv_args.prefill_swa_start_layer = kv_args.prefill_start_layer
+    if swa_layer_ids is not None:
+        kv_args.prefill_swa_start_layer = _transfer_start_layer(
+            pool=pool,
+            hf_text_config=model_config.hf_text_config,
+            split_layer_ids=swa_layer_ids,
+        )
+        kv_args.hidden_full_kv_layers = len(full_layer_ids)
+        kv_args.hidden_swa_kv_layers = len(swa_layer_ids)
+
+
 class _DeviceRows:
     """Device state rows for a host-index sender: the send takes an async host
     copy, and the page-move ledger takes the device ids."""
@@ -455,28 +480,11 @@ class PrefillBootstrapQueue:
             or not draft_shares_target_components
             or layer_shard_rank == layer_shard_size - 1
         )
-        model_config = self.scheduler.model_config
-        kv_args.prefill_start_layer = (
-            getattr(
-                self.token_to_kv_pool,
-                "layer_shard_start",
-                self.token_to_kv_pool.start_layer,
-            )
-            if layer_shard_enabled
-            else _transfer_start_layer(
-                pool=self.token_to_kv_pool,
-                hf_text_config=model_config.hf_text_config,
-                split_layer_ids=model_config.full_attention_layer_ids,
-            )
-        )
-        kv_args.prefill_swa_start_layer = (
-            kv_args.prefill_start_layer
-            if layer_shard_enabled or model_config.swa_attention_layer_ids is None
-            else _transfer_start_layer(
-                pool=self.token_to_kv_pool,
-                hf_text_config=model_config.hf_text_config,
-                split_layer_ids=model_config.swa_attention_layer_ids,
-            )
+        _set_stage_list_offsets(
+            kv_args,
+            pool=self.token_to_kv_pool,
+            model_config=self.scheduler.model_config,
+            layer_shard_enabled=layer_shard_enabled,
         )
         storage = kv_storage_of(
             self.scheduler.req_to_token_pool,

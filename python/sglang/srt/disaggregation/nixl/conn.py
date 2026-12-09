@@ -2393,7 +2393,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 ]
         else:
             src_k, src_v, dst_k, dst_v, layers_current_pp_stage = (
-                self.get_mha_kv_ptrs_with_pp(src_entries, dst_entries, state_type)
+                self.get_mha_kv_ptrs_with_pp(src_entries, dst_entries)
             )
 
             layers_params = [

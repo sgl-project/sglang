@@ -1095,7 +1095,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             for i in range(num_layers):
                 if src[i] != dst[i]:
                     return (
-                        f"KV {kind} item length mismatch for layer "
+                        f"KV {kind} item length mismatch for decode entry "
                         f"{start_layer + i}: prefill={src[i]} decode={dst[i]}"
                     )
         return None

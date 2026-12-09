@@ -6,10 +6,13 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
-from sglang.srt.disaggregation.prefill import _transfer_start_layer
+from sglang.srt.disaggregation.prefill import (
+    _set_stage_list_offsets,
+    _transfer_start_layer,
+)
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
     build_transfer_entry_pairs,
@@ -87,7 +90,8 @@ class TestSwaHybridStageOffsets(CustomTestCase):
     pp_size=4 sliced the decode's lists by each stage's global start layer:
     stage 1 wrote its layers 3-5 onto 6-8 of either list, and stages 2 and 3 ran
     past the V block (IndexError in the transfer thread on the first request).
-    A stage starts at the count of its own kind of layer before it."""
+    A stage starts at the count of its own kind of layer before it, and a
+    list's V block after the model's layers of that kind."""
 
     # (model layers, one full-attention layer per this many, layers per stage,
     #  each stage's start in the full-attention list, in the sliding-window list)
@@ -100,6 +104,10 @@ class TestSwaHybridStageOffsets(CustomTestCase):
         (24, 2, (5, 6, 6, 7), (0, 2, 5, 8), (0, 3, 6, 9)),
         (24, 2, (5, 7, 12), (0, 2, 6), (0, 3, 6)),
         (48, 4, (12, 12, 12, 12), (0, 3, 6, 9), (0, 9, 18, 27)),
+        # Stages whose entries do not divide the decode's list: the default
+        # split of gpt-oss-120b's 36 layers, and an uneven one.
+        (36, 2, (9, 9, 9, 9), (0, 4, 9, 13), (0, 5, 9, 14)),
+        (24, 2, (7, 8, 9), (0, 3, 7), (0, 4, 8)),
     )
 
     def _stages(self):
@@ -138,24 +146,99 @@ class TestSwaHybridStageOffsets(CustomTestCase):
                         expected,
                     )
 
+    def _kv_args(self, stage, **fields):
+        kv_args = SimpleNamespace(**fields)
+        pool = _plain_pool(layer_num=len(stage.owned))
+        pool.start_layer = stage.start_layer
+        _set_stage_list_offsets(
+            kv_args,
+            pool=pool,
+            model_config=SimpleNamespace(
+                hf_text_config=None,
+                full_attention_layer_ids=stage.full,
+                swa_attention_layer_ids=stage.swa,
+            ),
+            layer_shard_enabled=False,
+        )
+        return kv_args
+
+    def test_stage_is_placed_in_both_lists(self):
+        for stage in self._stages():
+            kv_args = self._kv_args(stage)
+            with self.subTest(stage=stage.label):
+                self.assertEqual(
+                    (kv_args.prefill_start_layer, kv_args.prefill_swa_start_layer),
+                    (stage.full_start, stage.swa_start),
+                )
+                self.assertEqual(
+                    (kv_args.hidden_full_kv_layers, kv_args.hidden_swa_kv_layers),
+                    (len(stage.full), len(stage.swa)),
+                )
+
+    def test_other_models_keep_one_start_and_no_split(self):
+        full = _full_attention_ids(num_layers=60, interval=4)
+        swa = [i for i in range(60) if i not in full]
+        no_lists = SimpleNamespace(
+            hf_text_config=SimpleNamespace(full_attention_layer_ids=full),
+            full_attention_layer_ids=None,
+            swa_attention_layer_ids=None,
+        )
+        swa_hybrid = SimpleNamespace(
+            hf_text_config=None,
+            full_attention_layer_ids=full,
+            swa_attention_layer_ids=swa,
+        )
+        shard_pool = _plain_pool(layer_num=6)
+        shard_pool.layer_shard_start = 12
+        for pool, model_config, layer_shard_enabled, expected in (
+            (_plain_pool(layer_num=6), no_lists, False, 30),
+            # A pool wrapping one view keeps its own full-attention list.
+            (_hybrid_pool(start_layer=30), no_lists, False, 7),
+            # A layer shard is placed by its shard start, whatever the model.
+            (shard_pool, swa_hybrid, True, 12),
+            (_plain_pool(layer_num=6), swa_hybrid, True, 30),
+        ):
+            pool.start_layer = 30
+            kv_args = KVArgs()
+            _set_stage_list_offsets(
+                kv_args,
+                pool=pool,
+                model_config=model_config,
+                layer_shard_enabled=layer_shard_enabled,
+            )
+            with self.subTest(pool=type(pool).__name__, shard=layer_shard_enabled):
+                self.assertEqual(
+                    (kv_args.prefill_start_layer, kv_args.prefill_swa_start_layer),
+                    (expected, expected),
+                )
+                self.assertIsNone(kv_args.hidden_full_kv_layers)
+                self.assertIsNone(kv_args.hidden_swa_kv_layers)
+
     def test_stage_entries_land_on_their_own_layers(self):
         for stage in self._stages():
-            for state_type, ids in (
-                (None, stage.full),
-                (StateType.BLOCK_SCALE, stage.full),
-                (StateType.SWA, stage.swa),
-                (StateType.BLOCK_SCALE_SWA, stage.swa),
+            for state_type, ids, draft_layers in (
+                (None, stage.full, 0),
+                # A decode with draft KV lists it after the target's V block.
+                (None, stage.full, 1),
+                (None, stage.full, len(stage.swa)),
+                (StateType.BLOCK_SCALE, stage.full, 0),
+                (StateType.SWA, stage.swa, 0),
+                (StateType.BLOCK_SCALE_SWA, stage.swa, 0),
             ):
                 local = [lid for lid in ids if lid in stage.owned]
                 # Both peers list a kind's K entries, then its V entries.
                 src = [("k", lid) for lid in local] + [("v", lid) for lid in local]
                 dst = [("k", lid) for lid in ids] + [("v", lid) for lid in ids]
+                dst += [("draft", i) for i in range(2 * draft_layers)]
                 manager = _RecordingKVManager(
-                    prefill_start_layer=stage.full_start, pp_size=stage.pp_size
+                    prefill_start_layer=None, pp_size=stage.pp_size
                 )
-                manager.kv_args.prefill_swa_start_layer = stage.swa_start
-                manager.kv_args.hidden_kv_layers = stage.num_layers
-                with self.subTest(stage=stage.label, state_type=state_type):
+                manager.kv_args = self._kv_args(
+                    stage, hidden_kv_layers=stage.num_layers
+                )
+                with self.subTest(
+                    stage=stage.label, state_type=state_type, draft=draft_layers
+                ):
                     _, _, dst_k, dst_v, num_layers = manager.get_mha_kv_ptrs_with_pp(
                         src, dst, state_type
                     )
@@ -190,7 +273,11 @@ class _RecordingKVManager:
         self.enable_custom_mem_pool = False
         self.max_transfer_batch_indices = 0
         self.pp_size = pp_size
-        self.kv_args = SimpleNamespace(prefill_start_layer=prefill_start_layer)
+        self.kv_args = SimpleNamespace(
+            prefill_start_layer=prefill_start_layer,
+            hidden_full_kv_layers=None,
+            hidden_swa_kv_layers=None,
+        )
         self.blocks = []
 
     def attach(self, **buffers):
@@ -224,7 +311,10 @@ def _mha_stage_manager(*, pp_size: int, start_layer: int, model_layers: int):
     return SimpleNamespace(
         pp_size=pp_size,
         kv_args=SimpleNamespace(
-            prefill_start_layer=start_layer, hidden_kv_layers=model_layers
+            prefill_start_layer=start_layer,
+            hidden_kv_layers=model_layers,
+            hidden_full_kv_layers=None,
+            hidden_swa_kv_layers=None,
         ),
     )
 
