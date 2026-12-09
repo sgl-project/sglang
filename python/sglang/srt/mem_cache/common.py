@@ -30,6 +30,11 @@ from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_disagg, get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
 
+import os as _msfp_os
+
+# msfp kvpool-cap (KVPOOL-2): SGLANG_MSFP_NO_OUTPUT_CACHE=1 -> lever (a)
+_MSFP_NO_OUTPUT_CACHE = _msfp_os.environ.get("SGLANG_MSFP_NO_OUTPUT_CACHE", "0") == "1"
+
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -443,6 +448,13 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         return
 
     owned_kv_len = req.owned_kv_len()
+    # msfp kvpool-cap (a): content- and length-blind no-insert of decoded output
+    # (strip_thinking_cache semantics without the reasoning-token condition): a
+    # finished request keeps only its prompt in the tree; the decoded suffix is
+    # freed with the overallocated range. Under AgentX replay the next turn
+    # carries the recorded assistant text, so decoded KV is never reused.
+    if _MSFP_NO_OUTPUT_CACHE and req.finished():
+        owned_kv_len = min(owned_kv_len, len(req.origin_input_ids))
     checkpoint = checkpoint and not req.skip_radix_cache_insert
     if checkpoint:
         # A tree that takes over component state (mamba) must see the request
@@ -482,6 +494,7 @@ def _release_overallocated_kv_indices(
         spec_algo is None
         and not get_serving().strip_thinking_cache
         and not get_disagg().disaggregation_decode_radix_cache_prompt_only
+        and not _MSFP_NO_OUTPUT_CACHE
     ):
         # A stop landing before the last committed token does the same, via
         # effective_kv_committed_len().

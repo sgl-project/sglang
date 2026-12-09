@@ -163,6 +163,41 @@ if TYPE_CHECKING:
 
 from sglang.srt.utils.rank_consensus_checker import rank_consensus
 
+import os as _msfp_os
+import time as _msfp_time
+
+# msfp kvpool-cap (KVPOOL-2), lever (i): SGLANG_MSFP_L3_TOUCH=<seconds> (0 = off).
+# Mooncake evicts by lease deadline (last put / exist / get). Pages a request hits
+# in device L1 are never queried in L3, so a live lane's L1-resident prefix ages
+# in the pool exactly like dead data and is evicted first once the pool is full.
+# On a device hit, refresh (batch_is_exist = read lease) the L3 objects of the
+# matched path at most once per <seconds> per tree node, on a background thread.
+_MSFP_L3_TOUCH_S = float(_msfp_os.environ.get("SGLANG_MSFP_L3_TOUCH", "0") or 0)
+_MSFP_TOUCH_STATS = [0, 0, 0.0]  # touches, pages, last log
+# msfp kvpool-excl (KVPOOL-4): SGLANG_MSFP_L3_EXCL=1, see buffer_mode/pipeline.py.
+_MSFP_L3_EXCL = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL", "0") == "1"
+_MSFP_L3_EXCL_ASYNC = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_ASYNC", "0") == "1"
+_MSFP_L3_EXCL_TOUCH = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_TOUCH", "1") == "1"
+# kvpool-excl v1.2 (KVPOOL-6), see buffer_mode/pipeline.py: victim-only, fence-free D2H.
+_MSFP_L3_EXCL_NOFENCE = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_NOFENCE", "0") == "1"
+# kvpool-excl v2 window-at-evict (KVPOOL-6): SGLANG_MSFP_L3_EXCL_WINTOUCH=1. Under
+# exclusive, a lane's tail SWA window is put at insert and its Full KV at device
+# eviction (~220-300 s later); L3 evicts by lease deadline (put / exist / get), so the
+# window ages out first and the Full copy is unservable (12-03: 88.5% miss at idle
+# gaps 300-400 s). At each Full victim's eviction, refresh (batch_is_exist = read
+# lease, no bytes) the victim's tail window pages in every window pool and their
+# sidecars, so both clocks start at eviction. Cache placement only (Q1).
+_MSFP_L3_EXCL_WINTOUCH = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_WINTOUCH", "0") == "1"
+
+
+def _msfp_resolve_backend(cc):
+    b = getattr(cc, "storage_backend", None)
+    for _ in range(3):
+        if b is None or hasattr(b, "msfp_touch_pool_pages"):
+            return b
+        b = getattr(b, "_backend", None)
+    return b
+
 T = TypeVar("T")
 
 
@@ -784,7 +819,63 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.session.try_match_prefix(params)
         if result is not None:
             return result
-        return self._match_tree(params)
+        result = self._match_tree(params)
+        if (
+            _MSFP_L3_TOUCH_S > 0
+            and self.enable_storage
+            and params.req is not None
+            and result.device_prefix_len > 0
+        ):
+            try:
+                self._msfp_touch_l3(result)
+            except Exception as e:  # never break matching
+                logger.warning("msfp kvpool-cap l3 touch failed: %r", e)
+        return result
+
+    def _msfp_touch_l3(self, result: MatchResult) -> None:
+        backend = _msfp_resolve_backend(self.cache_controller)
+        if backend is None or not hasattr(backend, "msfp_touch_pool_pages"):
+            return
+        tc = self.tree_core
+        node = tc.node_by_id(result.last_device_node)
+        root = tc.root_node
+        now = _msfp_time.monotonic()
+        stale_pages: list = []
+        tail: list = []  # last page hashes of the matched path, deepest first
+        deepest_stale = None
+        while node is not None and node is not root:
+            hv = node.hash_value
+            if hv:
+                if len(tail) < 64:
+                    tail.extend(reversed(hv[-(64 - len(tail)):]))
+                if now - getattr(node, "_msfp_l3t", 0.0) >= _MSFP_L3_TOUCH_S:
+                    node._msfp_l3t = now
+                    stale_pages.extend(hv)
+                    if deepest_stale is None:
+                        deepest_stale = True
+                elif deepest_stale is None:
+                    deepest_stale = False
+            node = node.parent
+        if not stale_pages:
+            return
+        pools = getattr(backend, "registered_pools", {}) or {}
+        backend.msfp_touch_pool_pages(PoolName.KV, stale_pages)
+        if deepest_stale:
+            win_tail = list(reversed(tail))
+            for name in pools:
+                sname = str(getattr(name, "value", name))
+                if name == PoolName.KV:
+                    continue
+                if sname == "swa" or sname.startswith("window") or name == PoolName.DRAFT_SWA:
+                    backend.msfp_touch_pool_pages(name, win_tail[-48:])
+                elif name == PoolName.DRAFT:
+                    backend.msfp_touch_pool_pages(name, stale_pages)
+        st = _MSFP_TOUCH_STATS
+        st[0] += 1
+        st[1] += len(stale_pages)
+        if now - st[2] >= 60.0:
+            st[2] = now
+            logger.info("msfp kvpool-cap l3 touch: touches=%d pages=%d", st[0], st[1])
 
     def _match_tree(self, params: MatchPrefixParams) -> MatchResult:
         if self.disable:
@@ -1461,6 +1552,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     if node_id in copied and self.tree_core.is_backuped(node_id):
                         # Land the batch first: a demote frees slots its copies read.
                         demote_queued()
+                    if _MSFP_L3_EXCL and ct == BASE_COMPONENT_TYPE:
+                        self._msfp_excl_pre_evict(node_id)
                     backup_kv = self._evict_device_leaf(node_id, tracker)
                     if backup_kv is not None:
                         written = self._execute_and_commit_kv_backup(
@@ -1575,9 +1668,112 @@ class UnifiedRadixCache(BasePrefixCache):
         finally:
             self.tree_core.end_joint_eviction()
 
+    def _msfp_excl_pre_evict(self, node_id: NodeId) -> None:
+        """kvpool-excl: write a device victim's Full KV to L3 before its pages
+        are freed. Every TP rank evicts the same victims, so every rank runs
+        the blocking D2H drain here; a rank whose staging is full just leaves
+        that victim out of L3 (the cross-rank existence check turns it into a
+        miss), so tree decisions never depend on per-rank staging state.
+
+        v1: drain every buffer ack. v1.2 (NOFENCE): drain only the victim's
+        acks (its copy ran fence-free on the victim stream). v1.1/v1.3 (ASYNC):
+        no host drain; the victim's entries were unlocked at stage."""
+        bp = self.buffer_pipeline
+        if bp is None or not self.enable_storage:
+            return
+        t0 = _msfp_time.perf_counter()
+        staged = 0
+        try:
+            staged = bp.msfp_excl_stage(node_id)
+        finally:
+            if _MSFP_L3_EXCL_ASYNC:
+                pass  # v1.3: entries unlocked at stage (pipeline._msfp_excl_release_async)
+            elif _MSFP_L3_EXCL_NOFENCE:
+                vids = bp.msfp_excl_victim_ack_ids(node_id)
+                if vids:
+                    self._msfp_excl_drain(only=vids)
+            else:
+                self._msfp_excl_drain()
+        if _MSFP_L3_EXCL_WINTOUCH or (staged < 0 and _MSFP_L3_EXCL_TOUCH):
+            self._msfp_excl_touch(node_id, covered=staged < 0)
+        bp.msfp_excl_log(_msfp_time.perf_counter() - t0)
+
+    def _msfp_excl_touch(self, node_id: NodeId, covered: bool) -> None:
+        """Refresh L3 leases at eviction: a covered victim's Full KV and its KV
+        sidecars (TOUCH; its L3 copy is now the only one), and under WINTOUCH
+        the victim's tail window in every window pool plus their sidecars.
+        Async (background queue in the Mooncake backend); measurement-safe."""
+        backend = _msfp_resolve_backend(self.cache_controller)
+        if backend is None or not hasattr(backend, "msfp_touch_pool_pages"):
+            return
+        bp = self.buffer_pipeline
+        c = bp._msfp_excl_v12
+        try:
+            own = list(self.tree_core.get_hash_values(node_id) or ())
+            specs = list(self.sidecar_pool_specs)
+            if covered and _MSFP_L3_EXCL_TOUCH and own:
+                backend.msfp_touch_pool_pages(PoolName.KV, own)
+                for spec in specs:
+                    if spec.indices_from_pool == PoolName.KV:
+                        backend.msfp_touch_pool_pages(spec.pool_name, own)
+                c[5] += len(own)
+            if _MSFP_L3_EXCL_WINTOUCH:
+                comps = list(bp._swa_components())
+                need = max((comp.full_window_pages for comp in comps), default=0)
+                if need <= 0:
+                    return
+                tail = own[-need:]
+                if len(tail) < need:
+                    pre = self.tree_core.get_prefix_hash_values(node_id) or ()
+                    if pre:
+                        tail = list(pre[-(need - len(tail)):]) + tail
+                if not tail:
+                    return
+                for comp in comps:
+                    pages = tail[-comp.full_window_pages:]
+                    backend.msfp_touch_pool_pages(comp.pool_name, pages)
+                    for spec in specs:
+                        if spec.indices_from_pool == comp.pool_name:
+                            backend.msfp_touch_pool_pages(spec.pool_name, pages)
+                c[4] += len(tail)
+        except Exception as e:  # measurement only
+            logger.warning("msfp kvpool-excl touch failed: %r", e)
+
+    def _msfp_excl_drain(self, only: Optional[set] = None) -> None:
+        """Blocking D2H drain of staged buffer-mode backups on this rank
+        (writing_check(write_back=True) waits on the host-mode dict, which is
+        empty in buffer mode). Each finished ack unlocks its source node and
+        submits the storage put from staging. ``only``: just the acks carrying
+        these ack ids (v1.2: the victim's own copy); None: every buffer ack (v1)."""
+        cc = self.cache_controller
+        bp = self.buffer_pipeline
+        if only is None:
+            cc.start_writing()
+        for _ in range(4):
+            if not bp.ongoing_write_through or not cc.ack_write_queue:
+                break
+            keep = []
+            for ack in cc.ack_write_queue:
+                if not all(a in bp.ongoing_write_through for a in ack.node_ids) or (
+                    only is not None and not only.intersection(ack.node_ids)
+                ):
+                    keep.append(ack)  # not ours: leave it to writing_check
+                    continue
+                ack.finish_event.synchronize()
+                for ack_id in ack.node_ids:
+                    self._finish_write_through_ack(ack_id)
+                self._log_write_ack_metrics(ack)
+            if len(keep) == len(cc.ack_write_queue):
+                break
+            cc.ack_write_queue[:] = keep
+            if only is not None:
+                break
+
     def _evict_leaf_with_backup(
         self, node_id: NodeId, tracker: dict[ComponentType, int]
     ) -> None:
+        if _MSFP_L3_EXCL:
+            self._msfp_excl_pre_evict(node_id)
         backup_kv = self._evict_device_leaf(node_id, tracker)
         if backup_kv is None:
             return
