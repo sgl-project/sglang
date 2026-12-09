@@ -81,6 +81,8 @@ if _is_npu:
 _is_gfx95 = is_hip() and is_gfx95_supported()
 if muse_gfx95_like:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+        rowmajor_gate_up_silu_mul,
+        rowmajor_gate_up_silu_mul_applies,
         rowmajor_gemm,
         rowmajor_gemm_applies,
         rowmajor_gemm_partials,
@@ -96,7 +98,13 @@ if muse_gfx95_like:
 # gate/up [14336, 8192] weights on the row-major split-K GEMM at the widths it is tuned for (the ROW_MAJOR table);
 # the gate/up from 33 to 128 rows on hipBLASLt, since aiter's tuned table picks a slower split-K kernel there with
 # HBM-resident weights (63.5 vs 48.5 us at 64 rows, with the SiLU-and-mul).
-_GFX950_ROWMAJOR_WEIGHTS = ((2560, 8192), (8192, 7168), (14336, 8192))
+_GFX950_ROWMAJOR_WEIGHTS = (
+    (2560, 8192),
+    (8192, 7168),
+    (14336, 8192),
+    (8192, 3584),
+    (7168, 8192),
+)
 _GFX950_HIPBLASLT_WEIGHTS = ((14336, 8192),)
 _GFX950_HIPBLASLT_ROWS = range(33, 129)
 logger = logging.getLogger(__name__)
@@ -695,13 +703,25 @@ class DFlashMLP(nn.Module):
             and isinstance(self.gate_up_proj.quant_method, UnquantizedLinearMethod)
             and tuple(self.gate_up_proj.weight.shape) in _GFX950_HIPBLASLT_WEIGHTS
         )
+        self.fused_gate_up_silu = (
+            _is_gfx95
+            and envs.SGLANG_ROCM_MUSE_DFLASH_DENSE.get()
+            and isinstance(self.gate_up_proj.quant_method, UnquantizedLinearMethod)
+            and getattr(self.gate_up_proj, "bias", None) is None
+            and isinstance(self.act_fn, SiluAndMul)
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.gate_up_on_hipblaslt and x.shape[0] in _GFX950_HIPBLASLT_ROWS:
-            gate_up = F.linear(x, self.gate_up_proj.weight)
+        if self.fused_gate_up_silu and rowmajor_gate_up_silu_mul_applies(
+            x, self.gate_up_proj.weight
+        ):
+            x = rowmajor_gate_up_silu_mul(x, self.gate_up_proj.weight)
         else:
-            gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+            if self.gate_up_on_hipblaslt and x.shape[0] in _GFX950_HIPBLASLT_ROWS:
+                gate_up = F.linear(x, self.gate_up_proj.weight)
+            else:
+                gate_up, _ = self.gate_up_proj(x)
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
