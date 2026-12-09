@@ -132,7 +132,10 @@ class TestDcpLogicalCapacity(CustomTestCase):
 
     def test_decision_worker_reserves_one_output_token(self):
         """Decision keeps full context when KV fits and stays schedulable on a fixed pool."""
-        from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
+        from sglang.srt.mem_cache.allocator import (
+            PagedTokenToKVPoolAllocator,
+            TokenToKVPoolAllocator,
+        )
         from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 
         worker = self.make_worker(1)
@@ -143,15 +146,25 @@ class TestDcpLogicalCapacity(CustomTestCase):
             (262_144, 1, (131_073, 131_072)),
             (65_536, 1, (65_536, 65_534)),
             (4_096, 16, (4_096, 4_079)),
+            (4_100, 16, (4_100, 4_079)),
         ):
             with self.subTest(kv_capacity=kv_capacity, page_size=page_size):
-                allocator = object.__new__(TokenToKVPoolAllocator)
-                allocator.page_size = page_size
-                allocator.available_size = lambda c=kv_capacity: c
+                allocator_args = dict(
+                    size=kv_capacity,
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    kvcache=None,
+                    need_sort=False,
+                )
+                if page_size == 1:
+                    allocator = TokenToKVPoolAllocator(**allocator_args)
+                else:
+                    allocator = PagedTokenToKVPoolAllocator(
+                        page_size=page_size, **allocator_args
+                    )
                 worker.model_runner.max_total_num_tokens = kv_capacity
                 worker.model_runner.token_to_kv_pool_allocator = allocator
                 info = TpModelWorker.get_worker_info(worker)
-                self.assertEqual(info[4:6], expected)
                 budget = PrefillBudget(
                     allocator,
                     NS(evictable_size=lambda: 0, supports_mamba=lambda: False),
@@ -163,7 +176,8 @@ class TestDcpLogicalCapacity(CustomTestCase):
                     input_tokens=info[5],
                     chunk_limit=None,
                 )
-                self.assertTrue(admitted)
+                self.assertTrue(admitted, "The advertised prompt limit must fit")
+                self.assertEqual(info[4:6], expected)
                 self.assertTrue(
                     budget.can_allocate_prefill(
                         paged_input=budget.ceil_paged_tokens(info[5]) + page_size,

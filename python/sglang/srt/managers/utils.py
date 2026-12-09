@@ -361,12 +361,8 @@ def get_request_length_limits(
     """
     max_req_len = min(context_len, kv_capacity)
     if single_token_read:
-        kv_input_limit = kv_capacity - kv_page_overhead - 1
-        if kv_page_overhead > 1:
-            kv_input_limit = min(
-                kv_input_limit,
-                (kv_capacity // kv_page_overhead - 1) * kv_page_overhead,
-            )
+        aligned_capacity = kv_capacity // kv_page_overhead * kv_page_overhead
+        kv_input_limit = aligned_capacity - kv_page_overhead - 1
         max_req_input_len = (
             min(context_len - 1, kv_input_limit) - dllm_block_size - num_reserved_tokens
         )
