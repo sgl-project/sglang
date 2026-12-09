@@ -352,6 +352,86 @@ def test_kda_target_verify_flashinfer_fused_accept_request_rows():
     )
 
 
+@pytest.mark.parametrize("batch_size,num_spec", [(1, 3), (8, 7), (32, 3)])
+def test_kda_target_verify_flashinfer_flat_scratch_rows(batch_size, num_spec):
+    """Verify into one part of a multi-layer request entry at arbitrary rows,
+    padded rows at the row-0 sink, matches the contiguous identity-row verify
+    bit for bit and writes nothing outside its rows."""
+    from sglang.srt.mem_cache.kv.decl import TensorPartDecl
+    from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
+
+    torch.manual_seed(3000 + batch_size + num_spec)
+    T = 1 + num_spec
+    d = _make_verify_inputs(batch_size, T, allocated_steps=T + 1)
+    live = torch.ones(batch_size, dtype=torch.bool, device="cuda")
+    if batch_size > 1:
+        d["cache_indices"][-1] = -1
+        live[-1] = False
+    fi = FlashInferKDAKernel()
+
+    ref_scratch = d["intermediate_states"].clone()
+    ref_out = _verify(fi, d, d["ssm"].clone(), ref_scratch)
+
+    units = batch_size + 3
+    rows = (torch.randperm(units - 1, device="cuda")[:batch_size] + 1).to(torch.int32)
+    rows[~live] = 0
+    step = HV * V * K
+    layout = TensorEntryLayout(
+        (
+            TensorPartDecl(
+                name="ssm",
+                shape=(T + 1, HV, V, K),
+                dtype=torch.bfloat16,
+                layer_ids=(0, 1),
+            ),
+            TensorPartDecl(
+                name="conv", shape=(T, 3, 136), dtype=torch.bfloat16, layer_ids=(0, 1)
+            ),
+        ),
+        row_alignments={"ssm": 32},
+        pitch_multiple=step * torch.bfloat16.itemsize,
+    )
+    raw = torch.randint(
+        0, 256, (units * layout.entry_bytes,), dtype=torch.uint8, device="cuda"
+    )
+    scratch = layout.views(raw, units)["ssm"][1]
+    assert scratch.stride(0) > (T + 1) * step
+    raw_before = raw.clone()
+
+    out = fi.target_verify(
+        A_log=d["A_log"],
+        dt_bias=d["dt_bias"],
+        q=d["q"],
+        k=d["k"],
+        v=d["v"],
+        a=d["a"],
+        b=d["b"],
+        ssm_states=d["ssm"].clone(),
+        cache_indices=d["cache_indices"],
+        query_start_loc=d["qsl"],
+        intermediate_states_buffer=scratch,
+        intermediate_state_indices=rows,
+        cache_steps=T,
+        retrieve_parent_token=None,
+        flat_scratch_rows=True,
+    )
+    torch.cuda.synchronize()
+
+    tokens = live.repeat_interleave(T)
+    assert torch.equal(out.reshape(d["seq"], HV, V)[tokens], ref_out[tokens])
+    assert torch.equal(scratch[rows[live].long(), :T], ref_scratch[live, :T])
+    after, before = raw.view(units, -1), raw_before.view(units, -1)
+    begin = scratch.storage_offset() * 2
+    end = begin + T * step * 2
+    written = set(rows.tolist())
+    for unit in range(units):
+        if unit in written:
+            assert torch.equal(after[unit, :begin], before[unit, :begin])
+            assert torch.equal(after[unit, end:], before[unit, end:])
+        else:
+            assert torch.equal(after[unit], before[unit])
+
+
 def test_kda_target_verify_flashinfer_rejects_tree_spec():
     """Tree speculation (retrieve_parent_token != None) is unsupported (topk=1
     linear chain only) and must raise, not silently miscompute."""

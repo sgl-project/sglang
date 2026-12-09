@@ -13,6 +13,7 @@ from sglang.srt.mem_cache.kv.decl import (
     with_state_replay,
 )
 from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
+from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec, StateView
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
@@ -216,6 +217,45 @@ class TestStateEntryAlignment(CustomTestCase):
         aligned.fill_(5)
         self.assertEqual(aligned.data_ptr(), raw.data_ptr() + 64)
         self.assertTrue(torch.all(raw[:64] == 0))
+
+    def test_pitch_multiple_is_not_a_base_alignment(self):
+        # A 1.5 MiB fp32 state step: a multiple of 32 bytes, not a power of two.
+        state = (24, 128, 128)
+        step_bytes = 4 * 24 * 128 * 128
+        parts = (
+            TensorPartDecl(
+                name="ssm", shape=(4, *state), dtype=torch.float32, layer_ids=(0, 1, 2)
+            ),
+            TensorPartDecl(
+                name="conv", shape=(4, 8, 3), dtype=torch.bfloat16, layer_ids=(0, 1, 2)
+            ),
+            TensorPartDecl(name="cursor", shape=(), dtype=torch.int32),
+        )
+        spec = RequestSubPoolSpec(
+            name="request",
+            layer_num=3,
+            grow_direction="float",
+            parts=parts,
+            pitch_multiple=step_bytes,
+        )
+        self.assertEqual(spec.entry_bytes() % step_bytes, 0)
+        self.assertEqual(spec.entry_bytes() % 32, 0)
+        unpadded = TensorEntryLayout(parts)
+        self.assertNotEqual(unpadded.entry_bytes % step_bytes, 0)
+
+        layout = spec.entry_layout()
+        units = 3
+        raw = torch.empty(256 + units * spec.entry_bytes(), dtype=torch.uint8)
+        # The base is 256-byte aligned, far below the step.
+        base = raw[(-raw.data_ptr()) % 256 :]
+        self.assertNotEqual(base.data_ptr() % step_bytes, 0)
+        ssm = layout.views(base, units, entry_bytes=spec.entry_bytes())["ssm"]
+        state_numel = 24 * 128 * 128
+        for layer in range(3):
+            self.assertEqual(ssm[layer].stride(0) % state_numel, 0)
+            self.assertEqual(ssm[layer].stride()[1:], (state_numel, 128 * 128, 128, 1))
+        with self.assertRaisesRegex(ValueError, "multiple of its pitch"):
+            layout.views(base, units - 1, entry_bytes=spec.entry_bytes() + 32)
 
 
 if __name__ == "__main__":

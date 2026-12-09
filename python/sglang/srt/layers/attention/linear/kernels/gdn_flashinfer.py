@@ -15,8 +15,11 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
 from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
+    flat_scratch_indices,
+    flat_scratch_pool,
     gather_pool_states,
     scatter_pool_states,
+    seed_flat_scratch,
 )
 from sglang.srt.layers.attention.linear.selection import (
     flashinfer_gdn_verify_supported,
@@ -795,8 +798,13 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         cache_steps: int,
         retrieve_parent_token: torch.Tensor,
         stable_rows: bool = False,
+        flat_scratch_rows: bool = False,
         **kwargs,
     ) -> torch.Tensor:
+        """``flat_scratch_rows`` treats ``intermediate_state_indices`` as any
+        scratch rows (a padded request at the row-0 sink) of a scratch whose
+        row stride may hold other tensors; the kernel then writes each step to
+        its row through the flat pool instead of a batch-positional buffer."""
         # MTP verify using FlashInfer gated_delta_rule_mtp kernel (SM90 and SM100).
         if retrieve_parent_token is not None:
             raise RuntimeError(
@@ -816,6 +824,25 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         if a is None or b is None or A_log is None or dt_bias is None:
             raise RuntimeError(
                 "FlashInfer GDN MTP kernel requires a, b, A_log, dt_bias."
+            )
+
+        if flat_scratch_rows:
+            return self._target_verify_flat_scratch(
+                A_log=A_log,
+                dt_bias=dt_bias,
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                intermediate_states_buffer=intermediate_states_buffer,
+                intermediate_state_indices=intermediate_state_indices,
+                cache_steps=cache_steps,
+                retrieve_parent_token=retrieve_parent_token,
+                **kwargs,
             )
 
         intermediate_states_buffer_mtp = intermediate_states_buffer
@@ -907,4 +934,98 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 intermediate_states_buffer_mtp[: intermediate_states_buffer.shape[0]]
             )
 
+        return output_fi.view(1, seq_len, num_v_heads, head_v_dim)
+
+    def _target_verify_flat_scratch(
+        self,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        intermediate_states_buffer: torch.Tensor,
+        intermediate_state_indices: torch.Tensor,
+        cache_steps: int,
+        retrieve_parent_token: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        seq_len = q.shape[1]
+        batch_size = query_start_loc.shape[0] - 1
+        draft_token_num = seq_len // batch_size
+        num_heads = q.shape[2]
+        head_k_dim = q.shape[3]
+        num_v_heads = v.shape[2]
+        head_v_dim = v.shape[3]
+
+        pool, pitch = flat_scratch_pool(intermediate_states_buffer)
+        if not self._mutable_inputs_are_aligned(
+            ("ssm_states", ssm_states), ("intermediate_states_buffer", pool)
+        ):
+            return self._alignment_fallback_kernel.target_verify(
+                A_log=A_log,
+                dt_bias=dt_bias,
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                intermediate_states_buffer=intermediate_states_buffer,
+                intermediate_state_indices=intermediate_state_indices,
+                cache_steps=cache_steps,
+                retrieve_parent_token=retrieve_parent_token,
+                **kwargs,
+            )
+
+        # Step 0 of each row holds the seed: every thread reads its part of
+        # h_0 before the kernel writes h_1 to the same slot.
+        rows = intermediate_state_indices[:batch_size]
+        slots = flat_scratch_indices(rows, pitch, draft_token_num)
+        seed_slots = rows.to(torch.int32) * pitch
+        seed_flat_scratch(pool, seed_slots, ssm_states, cache_indices[:batch_size])
+
+        query_mtp = self._prepare_dynamic_input(
+            "verify_q", q.view(batch_size, draft_token_num, num_heads, head_k_dim)
+        )
+        key_mtp = self._prepare_dynamic_input(
+            "verify_k", k.view(batch_size, draft_token_num, num_heads, head_k_dim)
+        )
+        value_mtp = self._prepare_dynamic_input(
+            "verify_v", v.view(batch_size, draft_token_num, num_v_heads, head_v_dim)
+        )
+        a_mtp = self._prepare_dynamic_input(
+            "verify_a", a.view(batch_size, draft_token_num, num_v_heads)
+        )
+        b_mtp = self._prepare_dynamic_input(
+            "verify_b", b.view(batch_size, draft_token_num, num_v_heads)
+        )
+        A_log_fi, dt_bias_fi = self._prepare_gate_parameters(A_log, dt_bias)
+
+        # Per-step scatter needs T >= 2; at T == 1 the final-state writeback
+        # to the seed slot leaves h_1 at step 0.
+        output_fi, _ = self._mtp_fn(
+            q=query_mtp,
+            k=key_mtp,
+            v=value_mtp,
+            initial_state=pool,
+            initial_state_indices=seed_slots,
+            A_log=A_log_fi,
+            a=a_mtp,
+            dt_bias=dt_bias_fi,
+            b=b_mtp,
+            scale=None,
+            output=None,
+            intermediate_states_buffer=None,
+            ssm_state_indices=slots if draft_token_num > 1 else None,
+            disable_state_update=False,
+            use_qk_l2norm=True,
+        )
         return output_fi.view(1, seq_len, num_v_heads, head_v_dim)

@@ -1,7 +1,13 @@
 """Fixed-shape state I/O for kernels without a masked pool-index interface."""
 
+import math
+
 import msgspec
 import torch
+
+from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+    fused_mamba_state_scatter_with_mask,
+)
 
 
 def state_pool_indices(
@@ -28,6 +34,61 @@ def scatter_pool_states(
 ) -> None:
     # Every padded lane writes the same zero row, independent of kernel output.
     states.index_copy_(0, indices, torch.where(live_rows, updates.to(states.dtype), 0))
+
+
+def flat_scratch_pool(scratch: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """A ``[rows, steps, *state]`` verify scratch whose row stride may exceed
+    ``steps`` states, as a flat ``[slots, *state]`` pool plus the row pitch in
+    states: step ``t`` of row ``r`` is slot ``r * pitch + t``. The pool also
+    spans the bytes between rows, which belong to other tensors."""
+    state_shape = scratch.shape[2:]
+    state_numel = math.prod(state_shape)
+    state_strides = tuple(
+        math.prod(state_shape[i + 1 :]) for i in range(len(state_shape))
+    )
+    if scratch.stride()[1:] != (state_numel, *state_strides):
+        raise ValueError(
+            f"verify scratch must be contiguous within a row; got "
+            f"shape={tuple(scratch.shape)} strides={scratch.stride()}"
+        )
+    if scratch.stride(0) % state_numel:
+        raise ValueError(
+            f"verify scratch row stride {scratch.stride(0)} is not a whole "
+            f"number of {state_numel}-element states"
+        )
+    pitch = scratch.stride(0) // state_numel
+    rows, steps = scratch.shape[:2]
+    pool = scratch.as_strided(
+        (max(0, rows - 1) * pitch + steps, *state_shape),
+        (state_numel, *state_strides),
+        scratch.storage_offset(),
+    )
+    return pool, pitch
+
+
+def flat_scratch_indices(
+    rows: torch.Tensor, pitch: int, num_steps: int
+) -> torch.Tensor:
+    """``[B, num_steps]`` int32 slots of :func:`flat_scratch_pool` for ``rows``."""
+    steps = torch.arange(num_steps, device=rows.device, dtype=torch.int32)
+    return (rows.to(torch.int32)[:, None] * pitch + steps[None, :]).contiguous()
+
+
+def seed_flat_scratch(
+    pool: torch.Tensor,
+    seed_slots: torch.Tensor,
+    states: torch.Tensor,
+    state_indices: torch.Tensor,
+) -> None:
+    """``pool[seed_slots[i]] = states[state_indices[i]]`` in one pass; a padded
+    request (negative index) is seeded from the sink, slot 0."""
+    fused_mamba_state_scatter_with_mask(
+        pool.unsqueeze(0),
+        states.unsqueeze(0).unsqueeze(2),
+        seed_slots,
+        torch.zeros_like(seed_slots),
+        state_indices.clamp(min=0),
+    )
 
 
 class PoolStaging(msgspec.Struct, frozen=True):

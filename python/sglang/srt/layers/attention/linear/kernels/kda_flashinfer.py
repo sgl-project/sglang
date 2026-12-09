@@ -20,6 +20,11 @@ import torch
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
+from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
+    flat_scratch_indices,
+    flat_scratch_pool,
+    seed_flat_scratch,
+)
 from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
@@ -267,8 +272,12 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
         lower_bound: Optional[float] = None,
         fused_accept_state_indices: Optional[torch.Tensor] = None,
         fused_accept_num_accepted: Optional[torch.Tensor] = None,
+        flat_scratch_rows: bool = False,
         **kwargs,
     ) -> torch.Tensor:
+        """``flat_scratch_rows`` treats ``intermediate_state_indices`` as any
+        scratch rows (a padded request at the row-0 sink) and builds the flat
+        indices per call instead of requiring an identity row map."""
         if retrieve_parent_token is not None:
             raise RuntimeError(
                 "FlashInfer KDA verify kernel only supports topk=1 "
@@ -308,6 +317,8 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
         # matching slot in SGLang's [scratch_row, allocated_step, HV, V, K] buffer.
         scratch = intermediate_states_buffer  # [N_scratch, T, HV, V, K]
         scratch_steps = scratch.shape[1]
+        # Same storage as scratch; slot r * pitch + t is step t of row r.
+        state_pool, pitch = flat_scratch_pool(scratch)
         if draft_token_num > scratch_steps:
             raise RuntimeError(
                 f"KDA verify needs {draft_token_num} scratch steps, "
@@ -328,6 +339,17 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
             # KDA layers of a step share one build.
             ssm_state_indices = fused_accept_state_indices
             num_accepted_tokens = fused_accept_num_accepted
+        elif flat_scratch_rows:
+            num_accepted_tokens = None
+            rows = intermediate_state_indices[:batch_size]
+            ssm_state_indices = flat_scratch_indices(rows, pitch, draft_token_num)
+            # Seed step 0, which recurrent_kda overwrites with the token-0 state.
+            seed_flat_scratch(
+                state_pool,
+                rows.to(torch.int32) * pitch,
+                ssm_states,
+                cache_indices[:batch_size],
+            )
         else:
             num_accepted_tokens = None
             base_rows = intermediate_state_indices[:batch_size]
@@ -362,11 +384,6 @@ class FlashInferKDAKernel(LinearAttnKernelBase):
                 0, cache_indices[:batch_size].clamp(min=0).to(torch.int64)
             )
             scratch[:batch_size, 0].copy_(base_state)
-
-        # Same storage as scratch, flattened over the allocated step stride.
-        state_pool = scratch.view(
-            scratch.shape[0] * scratch_steps, num_v_heads, head_v_dim, head_k_dim
-        )
 
         output_fi, _ = self._recurrent_kda(
             q=q_fi,
