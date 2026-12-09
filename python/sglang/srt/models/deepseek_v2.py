@@ -160,7 +160,10 @@ from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     maybe_fuse_routed_scale_and_shared_add,
     routed_hidden_size,
 )
-from sglang.srt.layers.quantization.unquant import prefer_bf16_splitk_over_fused_a
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
+    prefer_bf16_splitk_over_fused_a,
+)
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.layers.utils import PPMissingLayer
@@ -388,6 +391,11 @@ class DeepseekV2MLP(nn.Module):
             out, _ = self.down_proj((out_fp4, out_scale))
             return out
 
+        if gateup_pre_quant is None and not isinstance(x, tuple):
+            act = _megakernel_gate_up_act(self, x)
+            if act is not None:
+                return self.down_proj(act)[0]
+
         if gateup_pre_quant is not None:
             # SGLANG_OPT_MOE_QUANT_ONCE: reuse the caller's per-token-group-128
             # fp8 (q, scale) of x for the gate_up GEMM instead of re-quantizing
@@ -518,6 +526,24 @@ class DeepseekV2MLP(nn.Module):
             x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
+
+
+def _megakernel_gate_up_act(
+    mlp: DeepseekV2MLP, x: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """A covered megakernel step's SiLU-mul of the gate_up projection, on the plain
+    unquantized gate_up + SiLU-mul path, or None."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.mlp_gate_up_act is None:
+        return None
+    if not (
+        isinstance(mlp.gate_up_proj.quant_method, UnquantizedLinearMethod)
+        and isinstance(mlp.act_fn, SiluAndMul)
+        and mlp.swiglu_limit is None
+        and not (_is_sail and mlp.allow_fused_down)
+    ):
+        return None
+    return slots.mlp_gate_up_act(mlp, x)
 
 
 def routes_with_fp32_correction_bias(config) -> bool:
