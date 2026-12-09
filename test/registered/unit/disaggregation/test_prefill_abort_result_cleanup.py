@@ -72,6 +72,12 @@ class _Req(FakeReq):
         self.finished_reason = self.to_finish
         self.to_finish = None
 
+    def request_finish(self, reason):
+        self.to_finish = reason
+
+    def request_discard(self, reason):
+        self.discard_output_reason = reason
+
 
 class _Scheduler(SchedulerDisaggregationPrefillMixin):
     def __init__(self):
@@ -351,6 +357,36 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         self.assertEqual(scheduler._send_kv.called, not early_sent)
         self.assertFalse(scheduler.disagg_prefill_early_sent_rids)
         return scheduler, req
+
+    @patch(
+        "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
+        side_effect=_free_req,
+    )
+    def test_failed_linker_load_retires_a_row_whose_last_chunk_left_early(
+        self, release
+    ):
+        """A stage before the one whose external load failed sent the row's last
+        chunk when its forward ended; the verdict then marks the row. Its result
+        aborts that send and frees the KV uncached: nothing is sent or queued."""
+        scheduler = _Scheduler()
+        del scheduler.send_kv  # the real one, over a stub transfer
+        scheduler._send_kv = Mock()
+        scheduler.disagg_prefill_early_send_on = True
+        req = _Req()
+        req.to_finish = None
+        req.extend_end = len(req.origin_input_ids)
+        req.pending_bootstrap = False
+        scheduler.disagg_prefill_early_sent_rids = {req.rid}
+        UnifiedRadixCache.mark_failed_linker_loads([req], [req.rid])
+        scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
+        self.assertEqual(req.finished_reason.status_code, 503)
+        self.assertEqual(req.output_ids, [])
+        self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
+        scheduler._send_kv.assert_not_called()
+        self.assertFalse(scheduler.disagg_prefill_early_sent_rids)
+        req.disagg_kv_sender.abort.assert_called_once_with()
+        release.assert_called_once_with(req, scheduler.tree_cache, checkpoint=False)
+        self.assertFalse(req.kv.holds_kv)
 
     @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
     def test_disabled_early_send_keeps_the_regular_cache_checkpoint(self, checkpoint):

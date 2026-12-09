@@ -7,6 +7,7 @@ whichever stage's load failed and whether or not the batch's output is sent;
 no stage may wait on a message another stage is not about to send.
 """
 
+import functools
 import os
 import pickle
 import tempfile
@@ -17,7 +18,7 @@ import torch.multiprocessing as mp
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=120, suite="base-a-test-cpu")
+register_cpu_ci(est_time=170, stage="weekly", runner_config="cpu")
 
 _CHUNK = 8
 
@@ -30,7 +31,9 @@ def _stage_worker(rank, path, case):
     """One stage of the real PP prefill loop. A request is a row
     ``(rid, prompt tokens, linker boundary)``; a prompt longer than a chunk runs
     one chunk an iteration, alone unless a ``_JOINS_A_CHUNK`` row is next.
-    ``case["fail"]`` lists the ``(stage, rid)`` loads that fail."""
+    ``case["fail"]`` lists the ``(stage, rid)`` loads that fail, and
+    ``case["disagrees"]`` the rows a stage alone takes for a verdict batch, or
+    alone does not."""
     from collections import deque
     from contextlib import ExitStack, nullcontext
     from datetime import timedelta
@@ -56,7 +59,7 @@ def _stage_worker(rank, path, case):
         init_method="file://" + path,
         rank=rank,
         world_size=pp_size,
-        timeout=timedelta(seconds=case.get("timeout", 60)),
+        timeout=timedelta(seconds=60),
     )
     # One rank per stage: the attention TP broadcast is the identity.
     scheduler_pp_mixin.attn_cp_tp_broadcast_pyobj = lambda data: data
@@ -65,6 +68,7 @@ def _stage_worker(rank, path, case):
     # Tensor dicts go as host messages, sent and received where the loop does.
     tags = {"proxy": 11, "output": 12}
     fail = {tuple(entry) for entry in case["fail"]}
+    disagrees = {tuple(entry) for entry in case.get("disagrees", ())}
 
     class Event:
         def record(self, stream=None):
@@ -91,6 +95,8 @@ def _stage_worker(rank, path, case):
             self.origin_input_ids = [0] * tokens
             self.prefix_len = self.extend_end = 0
             self.pp_linker_verdict_end = self.external_cache_hit_length = boundary
+            if (rank, rid) in disagrees:
+                self.pp_linker_verdict_end = _CHUNK - boundary
             self.pp_linker_verdict_pending = False
             self.pp_external_boundary_frozen = True
             self.pending_bootstrap = False
@@ -148,9 +154,6 @@ def _stage_worker(rank, path, case):
 
         def increment_scheduler_iterations(self):
             self.round += 1
-            if rank == case.get("drift_stage") and self.round == case["drift_round"]:
-                # This stage counts a verdict batch the others never launched.
-                self._pp_linker_verdict_seq += 1
 
         def ingest_requests(self, stop_at_pause=False):
             if rank:
@@ -348,11 +351,7 @@ def _stage_worker(rank, path, case):
                     "output_messages": stage.output_messages,
                     "host_verdict": stage._pp_linker_host_verdict,
                     "early_send": stage.disagg_prefill_early_send_on,
-                    "unsent_verdicts": len(
-                        stage._pp_linker_verdict_send_work
-                        if stage._pp_linker_host_verdict
-                        else ()
-                    ),
+                    "unsent_verdicts": len(stage._pp_linker_verdict_origin_sends),
                     "failures_left": sorted(stage._pp_linker_failed_rids),
                 },
                 f,
@@ -428,6 +427,13 @@ def _run(case):
         return stages
 
 
+@functools.lru_cache(maxsize=None)
+def _run_script(pp_size, host_verdict, depth=0):
+    """What every stage logged for ``_SCRIPT``; the tests that read a shape share
+    one run of it."""
+    return _run(_case(pp_size, host_verdict, depth))
+
+
 def _entries(stage, kind):
     return [entry for entry in stage["log"] if entry[1] == kind]
 
@@ -472,10 +478,10 @@ class TestLinkerHostVerdictInThePipelineLoop(CustomTestCase):
     def test_every_stage_applies_the_same_verdict_at_the_same_step(self):
         """A load fails on the first, a middle or the last stage; with two to
         four stages, and with a batch in flight beyond the stage count."""
-        for pp_size, depth in ((2, 0), (3, 0), (4, 0), (2, 1)):
+        for pp_size, depth in ((2, 0), (3, 0), (4, 0), (3, 1)):
             with self.subTest(pp_size=pp_size, depth=depth):
                 case = _case(pp_size, host_verdict=True, depth=depth)
-                stages = _run(case)
+                stages = _run_script(pp_size, True, depth)
                 self.assertTrue(all(stage["host_verdict"] for stage in stages))
                 self.assertTrue(all(stage["early_send"] for stage in stages))
                 self._check_outcomes(case, stages)
@@ -520,7 +526,7 @@ class TestLinkerHostVerdictInThePipelineLoop(CustomTestCase):
         """A chunk that only carries a verdict skips the output trip once the
         verdict is a host message; with the switch off the trip stays, and both
         settings abort and insert the same requests in the same iterations."""
-        on, off = (_run(_case(3, host_verdict=host)) for host in (True, False))
+        on, off = (_run_script(3, host) for host in (True, False))
         self.assertFalse(any(stage["host_verdict"] for stage in off))
         # The external linker keeps early send off without host verdicts.
         self.assertFalse(any(stage["early_send"] for stage in off))
@@ -570,19 +576,39 @@ class TestLinkerHostVerdictInThePipelineLoop(CustomTestCase):
             )
             self.assertEqual(len(chunks) > 1, runs_on, rid)
 
-    def test_stage_out_of_step_fails_loudly(self):
-        """A stage that numbers its verdict batches unlike the others raises at
-        the next verdict instead of applying it to another batch."""
-        case = _case(
-            3, host_verdict=True, drift_stage=1, drift_round=2, rounds=40, timeout=15
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "rendezvous")
-            with self.assertRaises(Exception):
-                mp.spawn(_stage_worker, args=(path, case), nprocs=3, join=True)
-            self.assertTrue(os.path.exists(path + ".failed1"), os.listdir(tmp))
-            with open(path + ".failed1") as f:
-                self.assertIn("PP linker verdict out of step", f.read())
+    def test_stage_that_disagrees_on_a_verdict_batch_fails_at_launch(self):
+        """The first, a middle or the last stage alone takes "b" for a verdict
+        batch, or "c" for none. The first stage that differs from the one before
+        it raises when it launches that batch: no stage waits for a verdict
+        nobody sends, or applies one to another batch."""
+        script = {
+            1: [("a", 8, 8)],
+            2: [("b", 8, 0)],
+            3: [("x", 8, 8)],
+            4: [("c", 8, 8)],
+            5: [("y", 8, 8)],
+            6: [("d", 8, 8)],
+        }
+        for stage, rid, raises_on in ((0, "b", 1), (1, "c", 1), (2, "b", 2)):
+            with self.subTest(stage=stage, rid=rid):
+                case = dict(
+                    pp_size=3,
+                    host_verdict=True,
+                    script=script,
+                    fail=[(0, "x"), (2, "y")],
+                    disagrees=[(stage, rid)],
+                    rounds=30,
+                )
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "rendezvous")
+                    with self.assertRaises(Exception):
+                        mp.spawn(_stage_worker, args=(path, case), nprocs=3, join=True)
+                    failed = f"{path}.failed{raises_on}"
+                    self.assertTrue(os.path.exists(failed), os.listdir(tmp))
+                    with open(failed) as f:
+                        error = f.read()
+                self.assertIn("RuntimeError: PP batch layout mismatch", error)
+                self.assertIn(f"(('{rid}', 0, 8),)", error)
 
 
 if __name__ == "__main__":

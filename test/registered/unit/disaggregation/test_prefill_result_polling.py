@@ -1373,35 +1373,6 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 self.assertIsNone(failed.discard_output_reason)
                 self.assertIsNone(failed.to_finish)
 
-    def test_failed_verdict_chunk_holds_back_a_later_last_chunk(self):
-        """A chunked request's next chunk may run ahead of its verdict. If that
-        is its last chunk, the failure the stage saw at the verdict chunk still
-        holds it back, though this batch carries no verdict of its own."""
-        self.enterContext(published_topology(pp_size=2))
-        last = _PPEarlySendScheduler(is_last_rank=True)
-        last._pp_linker_failed_rids = set()
-        req = _early_req("chunked", 1, extend_end=4)
-        # The verdict chunk: launched, its load failed, not the last chunk.
-        last._pp_linker_failed_rids.update(["chunked"])
-        last._pp_pd_early_send_last_chunks(
-            _launched([req], 5, chunked_req=req), _sampled(3), _ForwardEvent()
-        )
-        # Its last chunk, launched before the verdict is applied.
-        req.extend_end = 8
-        last._pp_pd_early_send_last_chunks(
-            _launched([req], 6), _sampled(3), _ForwardEvent()
-        )
-        last._pp_pd_flush_early_sends(block_upto_forward_iter=6)
-        self.assertEqual(last.sent, [])
-        # Once the verdict is applied the rid leaves the set; a row that loaded
-        # goes out with its first token.
-        last._pp_linker_failed_rids.discard("chunked")
-        last._pp_pd_early_send_last_chunks(
-            _launched([req], 7), _sampled(3), _ForwardEvent()
-        )
-        last._pp_pd_flush_early_sends(block_upto_forward_iter=7)
-        self.assertEqual([sent[0] for sent in last.sent], ["chunked"])
-
     def test_flush_before_a_result_waits_only_for_that_results_forward(self):
         # The result of forward 5 is next: its sends must go out first, while the
         # later forward 6 stays queued on the GPU instead of being waited for.

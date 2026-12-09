@@ -119,9 +119,7 @@ def _pp_validate_batch_layout(
     )
 
 
-def _pp_can_skip_output_comm(
-    batch: ScheduleBatch, linker_host_verdict: bool = False
-) -> bool:
+def _pp_can_skip_output_comm(batch: ScheduleBatch, linker_host_verdict: bool) -> bool:
     """Check if output send/recv can be skipped for this batch."""
     return (
         envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.get()
@@ -174,10 +172,8 @@ class PPBatchMetadata:
     can_run_cuda_graph: bool
     # Rows a linker verdict names, as launched.
     linker_load_reqs: Optional[Tuple[Req, ...]] = None
-    # Host verdict: the batch's number among this stage's verdict batches, and
-    # the rids every stage's verdict fails: set at launch on the last stage,
-    # on receipt elsewhere.
-    linker_verdict_seq: int = 0
+    # Host verdict: the rids every stage's verdict fails, set at launch on the
+    # last stage and on receipt elsewhere.
     linker_failed_rids: Tuple[str, ...] = ()
     # PP+spec: forward-time snapshot of the microbatch (ScheduleBatch.copy()).
     # The live mb object can be merged/filtered in place before its relayed
@@ -210,7 +206,6 @@ class SchedulerPPMixin:
     # Linker load verdicts travel as host messages, not with the output
     # (SGLANG_ENABLE_PP_LINKER_HOST_VERDICT); the PP prefill loop sets it.
     _pp_linker_host_verdict: bool = False
-    _pp_linker_verdict_seq: int = 0
     # Rids this stage knows failed a load whose verdict it has not applied yet;
     # they only keep a last chunk off the early-send path. A real set when on.
     _pp_linker_failed_rids: frozenset = frozenset()
@@ -540,7 +535,6 @@ class SchedulerPPMixin:
             if all(votes):
                 self._pp_linker_host_verdict = True
                 self._pp_linker_failed_rids = set()
-                self._pp_linker_verdict_send_work = deque()
                 logger.info(
                     "PP PD prefill: the last stage sends each linker load verdict "
                     "as a host message (SGLANG_ENABLE_PP_LINKER_HOST_VERDICT)."
@@ -582,7 +576,7 @@ class SchedulerPPMixin:
                 self._pp_mark_capacity_digest()
                 recv_reqs = self._pp_ingest_requests()
                 self._pp_check_capacity_digest()
-                linker_verdict = self._pp_take_linker_host_verdict(next_mb_id)
+                linker_verdict_meta = self._pp_take_linker_host_verdict(next_mb_id)
 
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
@@ -654,9 +648,9 @@ class SchedulerPPMixin:
                         # Its early sends must be made first; the queue is in
                         # launch order, so later forwards stay queued on the GPU.
                         self._pp_pd_flush_early_sends(self.mbs[next_mb_id].forward_iter)
-                    if linker_verdict is not None:
+                    if linker_verdict_meta is not None:
                         self._pp_apply_linker_host_verdict(
-                            self.mbs[next_mb_id], linker_verdict
+                            self.mbs[next_mb_id], linker_verdict_meta
                         )
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],
@@ -1056,6 +1050,8 @@ class SchedulerPPMixin:
         ] = defaultdict(deque)
         self._pp_capacity_send_work: List[P2PWork] = []
         self._pp_verdict_send_work: List[P2PWork] = []
+        # Last stage: the send of each linker load verdict it launched, oldest first.
+        self._pp_linker_verdict_origin_sends: deque[List[P2PWork]] = deque()
         # Like the bootstrap poll forwards, the transfer-queue release decision
         # forwards stay un-waited for the PP loop's depth.
         self.pp_transfer_poll_send_window = PPSyncSendWindow(self.pp_loop_size)
@@ -1570,16 +1566,14 @@ class SchedulerPPMixin:
     def _pp_start_linker_host_verdict(
         self: Scheduler, result: GenerationBatchResult, mb_metadata: PPBatchMetadata
     ) -> None:
-        """Number a launched verdict batch. The last stage holds every stage's
+        """At a verdict batch's launch. The last stage holds every stage's
         failures by now and sends them to the first stage as a host message."""
-        self._pp_linker_verdict_seq += 1
-        mb_metadata.linker_verdict_seq = self._pp_linker_verdict_seq
         self._pp_linker_failed_rids.update(result.pp_failed_load_rids)
         if self.pp_group.is_last_rank:
             mb_metadata.linker_failed_rids = result.pp_failed_load_rids
-            self._pp_linker_verdict_send_work.append(
+            self._pp_linker_verdict_origin_sends.append(
                 self._pp_send_pyobj_to_next_stage(
-                    [mb_metadata.linker_verdict_seq, result.pp_failed_load_rids],
+                    list(result.pp_failed_load_rids),
                     async_send=True,
                     tag=_LINKER_VERDICT_TAG,
                 )
@@ -1589,28 +1583,22 @@ class SchedulerPPMixin:
         self: Scheduler, mb_metadata: PPBatchMetadata
     ) -> None:
         """Receive a batch's verdict from the stage before this one (for the
-        first stage, the last) and send it on to every stage but the last."""
-        seq, failed_rids = self._pp_recv_pyobj_from_prev_stage(tag=_LINKER_VERDICT_TAG)
-        if seq != mb_metadata.linker_verdict_seq:
-            raise RuntimeError(
-                f"PP linker verdict out of step: received #{seq}, this stage "
-                f"expects #{mb_metadata.linker_verdict_seq}"
-            )
-        mb_metadata.linker_failed_rids = failed_rids
+        first stage, the last) and send it on to every stage but the last. It
+        names no batch: the stages agreed at launch which batches have one."""
+        failed_rids = self._pp_recv_pyobj_from_prev_stage(tag=_LINKER_VERDICT_TAG)
+        mb_metadata.linker_failed_rids = tuple(failed_rids)
         if get_parallel().pp_rank + 2 < get_parallel().pp_size:
             # Committed with this iteration's requests, like a control verdict.
             self._pp_verdict_send_work += self._pp_send_pyobj_to_next_stage(
-                [seq, failed_rids], async_send=True, tag=_LINKER_VERDICT_TAG
+                failed_rids, async_send=True, tag=_LINKER_VERDICT_TAG
             )
 
     def _pp_take_linker_host_verdict(
         self: Scheduler, mb_id: int
     ) -> Optional[PPBatchMetadata]:
         """At the start of an iteration: the metadata of the batch it processes
-        (slot mb_id) if a host message carries that batch's linker verdict. A
-        stage after the first receives it here, right after the requests the
-        previous stage sent behind it; the first stage receives it before the
-        result, so that it waits on the last stage's launch no earlier."""
+        (slot mb_id) if that batch has a host verdict. A middle stage receives
+        the verdict here; the first stage right before the result."""
         if not self._pp_linker_host_verdict or self.mbs[mb_id] is None:
             return None
         mb_metadata = self.mb_metadata[mb_id]
@@ -1619,7 +1607,7 @@ class SchedulerPPMixin:
         if self.pp_group.is_last_rank:
             # The first stage received it in the iteration whose requests just
             # arrived, so this send has completed.
-            self._pp_commit_comm_work(self._pp_linker_verdict_send_work.popleft())
+            self._pp_commit_comm_work(self._pp_linker_verdict_origin_sends.popleft())
         elif not self.pp_group.is_first_rank:
             self._pp_recv_linker_host_verdict(mb_metadata)
         return mb_metadata
@@ -2276,7 +2264,9 @@ class SchedulerPPMixin:
             if target_send is not None:
                 q_event, pp_outputs_to_send = last_rank_comm_queue.popleft()
                 if not target_send.forward_mode.is_prebuilt():
-                    if _pp_can_skip_output_comm(target_send):
+                    if _pp_can_skip_output_comm(
+                        target_send, self._pp_linker_host_verdict
+                    ):
                         send_dict = {"__msg_type__": "output", "__skip__": True}
                     else:
                         self.device_module.current_stream().wait_event(q_event)
@@ -2355,8 +2345,8 @@ class SchedulerPPMixin:
         mb_metadata: List[Optional[PPBatchMetadata]],
         last_rank_comm_queue: deque,
     ):
-        layout = self._pp_check_batch_layout(cur_batch, pp_proxy_tensors)
         verdict_chunked_req = self._pp_mark_linker_verdict_batch(cur_batch)
+        layout = self._pp_check_batch_layout(cur_batch, pp_proxy_tensors)
         earlier_failures = ()
         if pp_proxy_tensors is not None:
             earlier_failures = pp_proxy_tensors.tensors.pop(_PP_FAILED_LOAD_KEY, ())
@@ -2432,6 +2422,10 @@ class SchedulerPPMixin:
             return None
         self._pp_layout_launch_seq += 1
         layout = _pp_batch_layout(cur_batch, self._pp_layout_launch_seq)
+        if self._pp_linker_host_verdict:
+            # Verdict messages match batches by order: a stage that marks another
+            # batch would wait for, or apply, a message that is not its batch's.
+            layout += (cur_batch.pp_linker_load,)
         if not self.pp_group.is_first_rank:
             _pp_validate_batch_layout(pp_proxy_tensors, layout, cur_batch)
         return layout

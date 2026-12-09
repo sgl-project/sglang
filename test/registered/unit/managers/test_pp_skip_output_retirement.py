@@ -184,7 +184,8 @@ class _Row:
 
     def __init__(self, rid):
         self.rid = rid
-        self.pp_linker_verdict_end = 4
+        self.pp_linker_verdict_end = self.external_cache_hit_length = 4
+        self.pp_external_boundary_frozen = True
         self.extend_end = 8
         self.pp_linker_verdict_pending = False
         self.skip_radix_cache_insert = False
@@ -205,10 +206,10 @@ def _verdict_stage(pp_rank, pp_size, host_verdict=True):
     stage.chunked_req = None
     stage.future_map = SimpleNamespace(stash=lambda *args: None)
     stage._pp_verdict_send_work = []
+    stage._pp_linker_verdict_origin_sends = deque()
     if host_verdict:
         stage._pp_linker_host_verdict = True
         stage._pp_linker_failed_rids = set()
-        stage._pp_linker_verdict_send_work = deque()
     stage.sent, stage.inbox, stage.committed = [], deque(), []
 
     def send(data, async_send=False, tag=0):
@@ -221,9 +222,12 @@ def _verdict_stage(pp_rank, pp_size, host_verdict=True):
     return stage
 
 
-def _launch_verdict_batch(stage, rows, failed_here=(), failed_earlier=()):
-    """Launch a batch whose rows all cover their boundary; the stages before
-    this one reported ``failed_earlier`` and this one's loads ``failed_here``."""
+def _launch_verdict_batch(
+    stage, rows, failed_here=(), failed_earlier=(), earlier_marked=True
+):
+    """Launch a batch of rows; the stages before this one reported
+    ``failed_earlier`` and this one's loads ``failed_here``. ``earlier_marked``:
+    whether the stage before this one saw a verdict batch."""
     stage.forward_stream_ctx = stage.device_module.stream(_Stream("forward"))
     stage._pp_wait_forward_dependencies = lambda: None
     result = GenerationBatchResult(
@@ -247,6 +251,8 @@ def _launch_verdict_batch(stage, rows, failed_here=(), failed_earlier=()):
         layout = scheduler_pp_mixin._pp_batch_layout(
             batch, stage._pp_layout_launch_seq + 1
         )
+        if stage._pp_linker_host_verdict:
+            layout += (earlier_marked,)
         proxy = PPProxyTensors(
             {
                 scheduler_pp_mixin._PP_BATCH_LAYOUT_KEY: layout,
@@ -280,12 +286,10 @@ class TestLinkerHostVerdict(CustomTestCase):
             stage, rows, failed_here=["b"], failed_earlier=["a"]
         )
         tag = scheduler_pp_mixin._LINKER_VERDICT_TAG
-        self.assertEqual(stage.sent, [([1, ("a", "b")], True, tag)])
-        self.assertEqual(
-            (meta.linker_verdict_seq, meta.linker_failed_rids), (1, ("a", "b"))
-        )
+        self.assertEqual(stage.sent, [(["a", "b"], True, tag)])
+        self.assertEqual(meta.linker_failed_rids, ("a", "b"))
         # The send is waited for only once the first stage has received it.
-        self.assertEqual(list(stage._pp_linker_verdict_send_work), [["send1"]])
+        self.assertEqual(list(stage._pp_linker_verdict_origin_sends), [["send1"]])
         self.assertEqual(stage.committed, [])
         # The output no longer carries the verdict.
         ((_, output),) = outputs
@@ -293,12 +297,11 @@ class TestLinkerHostVerdict(CustomTestCase):
         # Known failures only hold back sends; the verdict is applied later.
         self.assertEqual(stage._pp_linker_failed_rids, {"a", "b"})
         self.assertTrue(_unchanged(rows))
-        # The next verdict batch takes the next number.
-        _, meta, _, _ = _launch_verdict_batch(stage, [_Row("d")])
-        self.assertEqual(stage.sent[-1], ([2, ()], True, tag))
-        self.assertEqual(meta.linker_verdict_seq, 2)
+        # A batch whose loads all landed sends its (empty) verdict too.
+        _launch_verdict_batch(stage, [_Row("d")])
+        self.assertEqual(stage.sent[-1], ([], True, tag))
 
-    def test_earlier_stage_numbers_the_batch_and_passes_failures_forward(self):
+    def test_earlier_stage_passes_failures_forward_and_sends_no_verdict(self):
         stage = _verdict_stage(pp_rank=1, pp_size=3)
         rows = [_Row("a"), _Row("b")]
         _, meta, result, _ = _launch_verdict_batch(
@@ -306,7 +309,7 @@ class TestLinkerHostVerdict(CustomTestCase):
         )
         self.assertEqual(stage.sent, [])
         # Not the verdict yet: later stages may fail more rows.
-        self.assertEqual((meta.linker_verdict_seq, meta.linker_failed_rids), (1, ()))
+        self.assertEqual(meta.linker_failed_rids, ())
         self.assertEqual(stage._pp_linker_failed_rids, {"a", "b"})
         self.assertEqual(
             result.pp_hidden_states_proxy_tensors.tensors[
@@ -316,8 +319,7 @@ class TestLinkerHostVerdict(CustomTestCase):
         )
         self.assertTrue(_unchanged(rows))
         # Known until their own verdict is applied, whatever launches meanwhile.
-        _, meta, _, _ = _launch_verdict_batch(stage, [_Row("c")])
-        self.assertEqual(meta.linker_verdict_seq, 2)
+        _launch_verdict_batch(stage, [_Row("c")])
         self.assertEqual(stage._pp_linker_failed_rids, {"a", "b"})
 
     def test_switch_off_keeps_the_verdict_on_the_output(self):
@@ -325,7 +327,7 @@ class TestLinkerHostVerdict(CustomTestCase):
         rows = [_Row("a"), _Row("b")]
         batch, meta, _, outputs = _launch_verdict_batch(stage, rows, failed_here=["b"])
         self.assertEqual(stage.sent, [])
-        self.assertEqual((meta.linker_verdict_seq, meta.linker_failed_rids), (0, ()))
+        self.assertEqual(meta.linker_failed_rids, ())
         ((_, output),) = outputs
         self.assertEqual(output.tensors[scheduler_pp_mixin._PP_FAILED_LOAD_KEY], ("b",))
         # Preparing the received output applies it.
@@ -340,28 +342,45 @@ class TestLinkerHostVerdict(CustomTestCase):
         for pp_rank, relays in ((0, True), (1, True), (2, False)):
             with self.subTest(pp_rank=pp_rank):
                 stage = _verdict_stage(pp_rank, pp_size=4)
-                meta = PPBatchMetadata(
-                    can_run_cuda_graph=False, linker_load_reqs=(), linker_verdict_seq=3
-                )
-                stage.inbox.append({tag: [3, ("a",)]})
+                meta = PPBatchMetadata(can_run_cuda_graph=False, linker_load_reqs=())
+                stage.inbox.append({tag: ["a"]})
                 self._recv(stage, meta)
                 self.assertEqual(meta.linker_failed_rids, ("a",))
-                self.assertEqual(
-                    stage.sent, [([3, ("a",)], True, tag)] if relays else []
-                )
+                self.assertEqual(stage.sent, [(["a"], True, tag)] if relays else [])
                 # Waited for with this iteration's requests.
                 self.assertEqual(
                     stage._pp_verdict_send_work, ["send1"] if relays else []
                 )
 
-    def test_verdict_for_another_launch_fails_loudly(self):
-        stage = _verdict_stage(pp_rank=0, pp_size=2)
-        meta = PPBatchMetadata(
-            can_run_cuda_graph=False, linker_load_reqs=(), linker_verdict_seq=3
-        )
-        stage.inbox.append({scheduler_pp_mixin._LINKER_VERDICT_TAG: [4, ()]})
-        with self.assertRaisesRegex(RuntimeError, "received #4.*expects #3"):
-            self._recv(stage, meta)
+    def test_stage_that_marks_another_verdict_batch_fails_at_launch(self):
+        """Verdict messages match batches by order, so a stage whose batch
+        carries a verdict where the stage before it saw none (or the reverse)
+        stops before it runs, sends or records anything for that batch."""
+        for pp_rank in (1, 2):
+            for marks_here in (True, False):
+                with self.subTest(pp_rank=pp_rank, marks_here=marks_here):
+                    stage = _verdict_stage(pp_rank, pp_size=3)
+                    row = _Row("a")
+                    if not marks_here:
+                        row.pp_linker_verdict_end = 0
+                    with self.assertRaisesRegex(
+                        RuntimeError, "PP batch layout mismatch"
+                    ):
+                        _launch_verdict_batch(
+                            stage,
+                            [row],
+                            failed_here=["a"],
+                            earlier_marked=not marks_here,
+                        )
+                    self.assertEqual(stage.sent, [])
+                    self.assertEqual(stage._pp_linker_failed_rids, set())
+                    # The stages agree: it launches.
+                    stage = _verdict_stage(pp_rank, pp_size=3)
+                    row.pp_linker_verdict_end = 4 * marks_here
+                    _, meta, _, _ = _launch_verdict_batch(
+                        stage, [row], earlier_marked=marks_here
+                    )
+                    self.assertEqual(meta.linker_load_reqs is not None, marks_here)
 
     def test_each_stage_takes_the_verdict_where_it_cannot_stall_another(self):
         tag = scheduler_pp_mixin._LINKER_VERDICT_TAG
@@ -370,16 +389,14 @@ class TestLinkerHostVerdict(CustomTestCase):
 
         def stage_with_a_launched_verdict_batch(pp_rank):
             stage = _verdict_stage(pp_rank, pp_size=3)
-            meta = PPBatchMetadata(
-                can_run_cuda_graph=False, linker_load_reqs=(row,), linker_verdict_seq=1
-            )
+            meta = PPBatchMetadata(can_run_cuda_graph=False, linker_load_reqs=(row,))
             stage.mbs = [SimpleNamespace(reqs=[row]), None]
             stage.mb_metadata = [meta, None]
             return stage, meta
 
         # A middle stage: at the start of the iteration, behind the requests.
         stage, meta = stage_with_a_launched_verdict_batch(1)
-        stage.inbox.append({tag: [1, ("a",)]})
+        stage.inbox.append({tag: ["a"]})
         with mock.patch.object(
             scheduler_pp_mixin, "get_parallel", return_value=stage.topology
         ):
@@ -395,13 +412,13 @@ class TestLinkerHostVerdict(CustomTestCase):
         # send, which is only then waited for.
         stage, meta = stage_with_a_launched_verdict_batch(2)
         meta.linker_failed_rids = ("a",)
-        stage._pp_linker_verdict_send_work.append(["send1"])
+        stage._pp_linker_verdict_origin_sends.append(["send1"])
         self.assertIs(stage._pp_take_linker_host_verdict(0), meta)
         self.assertEqual(stage.committed, [["send1"]])
 
         # The first stage: not before the result, the only wait on the last stage.
         stage, meta = stage_with_a_launched_verdict_batch(0)
-        stage.inbox.append({tag: [1, ("a",)]})
+        stage.inbox.append({tag: ["a"]})
         stage._pp_linker_failed_rids = {"a", "other"}
         with mock.patch.object(
             scheduler_pp_mixin, "get_parallel", return_value=stage.topology

@@ -153,7 +153,8 @@ class TestPPOutputSkipWhileCapturingRoutedExperts(CustomTestCase):
                     ),
                 ):
                     self.assertEqual(
-                        pp_mod._pp_can_skip_output_comm(middle_chunk), not capturing
+                        pp_mod._pp_can_skip_output_comm(middle_chunk, False),
+                        not capturing,
                     )
 
 
@@ -177,7 +178,6 @@ class TestPPOutputSkipWithLinkerVerdict(CustomTestCase):
     def test_verdict_chunk_keeps_its_output_message_unless_a_host_message_has_it(self):
         """The output message carries a linker load verdict to every stage; a
         verdict sent as a host message leaves a middle chunk nothing to carry."""
-        self.assertFalse(pp_mod._pp_can_skip_output_comm(self.verdict_chunk))
         self.assertFalse(pp_mod._pp_can_skip_output_comm(self.verdict_chunk, False))
         self.assertTrue(pp_mod._pp_can_skip_output_comm(self.verdict_chunk, True))
 
