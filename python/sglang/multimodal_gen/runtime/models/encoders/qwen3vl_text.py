@@ -11,7 +11,6 @@ attention backends, and the outputs keep the Hugging Face text model's shape.
 from __future__ import annotations
 
 import copy
-import re
 from types import SimpleNamespace
 from typing import Iterable, Optional
 
@@ -234,20 +233,6 @@ def fused_text_target(name: str) -> Optional[tuple[str, object, set]]:
             fused_name = name.replace(checkpoint_part, fused_part)
             return fused_name, shard_id, _FUSED_SHARDS[fused_part]
     return None
-
-
-def fused_text_names_mapping(prefix: str) -> dict:
-    """``param_names_mapping`` entries for the split checkpoint projections
-    under ``prefix``, so live weight updates resolve the fused srt parameters
-    and shard ids the startup loader uses."""
-    return {
-        rf"^({re.escape(prefix)}.*){re.escape(part)}": (
-            rf"\1{fused}",
-            shard_id,
-            len(_FUSED_SHARDS[fused]),
-        )
-        for part, fused, shard_id in _STACKED_PARAMS
-    }
 
 
 class SrtTextWeightLoader:

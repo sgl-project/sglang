@@ -247,7 +247,10 @@ def test_mapped_h3_encoder_keeps_a_whole_table_in_checkpoint_storage(whole):
     )
 
     config = _text_config(1)
-    table = torch.randn(config.vocab_size, config.hidden_size).to(torch.bfloat16)
+    # the same table and ids on both ranks
+    gen = torch.Generator().manual_seed(3)
+    table = torch.randn(config.vocab_size, config.hidden_size, generator=gen)
+    table = table.to(torch.bfloat16)
     text = Qwen3VLTextModel(config).to(torch.bfloat16)
     if whole:
         text.keep_whole_embedding()
@@ -262,6 +265,6 @@ def test_mapped_h3_encoder_keeps_a_whole_table_in_checkpoint_storage(whole):
     # the sharded table is a copy of this rank's rows
     weight = text.embed_tokens.weight
     assert (weight.data_ptr() == table.data_ptr()) == whole
-    ids = torch.randint(config.vocab_size, (2, 37))
+    ids = torch.randint(config.vocab_size, (2, 37), generator=gen)
     with torch.no_grad():
         assert torch.equal(text.cuda().embed_tokens(ids.cuda()), table.cuda()[ids])

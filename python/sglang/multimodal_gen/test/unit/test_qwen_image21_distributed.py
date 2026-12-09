@@ -85,9 +85,10 @@ def distributed():
     torch.backends.cudnn.allow_tf32 = cudnn_tf32
 
 
-def _encoder_config(**kwargs):
+def _encoder_config(attention_bias=False, **kwargs):
     arch = HFQwen3VLConfig(
         text_config=dict(
+            attention_bias=attention_bias,
             hidden_size=64,
             intermediate_size=128,
             num_hidden_layers=2,
@@ -218,45 +219,111 @@ def test_encoder_tp_shards_weights_and_preserves_conditioning(edit):
     assert (actual - expected).norm() / expected.norm() < 1e-2
 
 
-@requires_ranks
-@pytest.mark.usefixtures("distributed")
-@pytest.mark.parametrize("offloaded", [False, True])
-@torch.no_grad()
-def test_live_update_of_separate_projections_matches_a_fresh_load(offloaded):
+_TEXT = "model.language_model."
+_Q = f"{_TEXT}layers.0.self_attn.q_proj.weight"
+
+
+def _update(case, old):
+    """The checkpoint after an update, and the tensors the update sends."""
+    torch.manual_seed(7)
+    new, sent = dict(old), {}
+    if case == "packed":
+        # one full-width tensor for the fused projection, split by the TP loader
+        new[_Q] = torch.randn_like(old[_Q]) * 0.02
+        k, v = (old[_Q.replace(".q_proj.", f".{part}_proj.")] for part in "kv")
+        sent[_Q.replace(".q_proj.", ".qkv_proj.")] = torch.cat([new[_Q], k, v])
+        return new, sent
+    names = {
+        # k_proj and v_proj stay out of the update and must survive it
+        "split": (_Q, f"{_TEXT}layers.1.mlp.gate_proj.weight"),
+        "parked": (_Q, f"{_TEXT}layers.1.mlp.gate_proj.weight", f"{_TEXT}norm.weight"),
+        "bias": (_Q.replace(".weight", ".bias"),),
+        "tied": (f"{_TEXT}embed_tokens.weight",),
+    }[case]
+    for name in names:
+        sent[name] = new[name] = torch.randn_like(old[name]) * 0.02
+    return new, sent
+
+
+def _changed(case, live):
+    fused = isinstance(live.model.language_model, SrtQwen3VLTextModel)
+    qkv = "qkv_proj" if fused else "q_proj"
+    split = {
+        f"{_TEXT}layers.0.self_attn.{qkv}.weight",
+        f"{_TEXT}layers.1.mlp.{'gate_up_proj' if fused else 'gate_proj'}.weight",
+    }
+    return {
+        "split": split,
+        "parked": split | {f"{_TEXT}norm.weight"},
+        "packed": {f"{_TEXT}layers.0.self_attn.qkv_proj.weight"},
+        "bias": {f"{_TEXT}layers.0.self_attn.{qkv}.bias"},
+        # this rank's slice of the padded table may hold only padding rows
+        "tied": (
+            {f"{_TEXT}embed_tokens.weight"}
+            if live.model.get_input_embeddings().shard_indices.num_org_elements
+            else set()
+        )
+        | ({"lm_head.weight"} if live._lm_head_from_embedding else set()),
+    }[case]
+
+
+def _offload(model, config):
     from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
         LayerwiseOffloadManager,
     )
 
-    config = _encoder_config()
+    manager = LayerwiseOffloadManager(
+        model,
+        layers_attr_str="model.language_model.layers",
+        num_layers=config.arch_config.text_config.num_hidden_layers,
+        enabled=True,
+        pin_cpu_memory=False,
+    )
+    model.layerwise_offload_managers = [manager]
+    torch.cuda.synchronize()
+    return manager
+
+
+def _weights(model, manager=None):
+    """Every parameter's real value; an offloaded one's is in its host buffer."""
+    weights = {name: param.cpu() for name, param in model.named_parameters()}
+    if manager is not None:
+        weights.update((name, w.cpu()) for name, w in manager.iter_cpu_weights())
+    return weights
+
+
+@requires_ranks
+@pytest.mark.usefixtures("distributed")
+@pytest.mark.parametrize("offloaded", [False, True])
+@pytest.mark.parametrize("case", ["split", "packed", "bias", "tied", "parked"])
+@torch.no_grad()
+def test_live_update_matches_a_fresh_load(case, offloaded):
+    if case == "parked" and not offloaded:
+        pytest.skip("only a layerwise-offloaded encoder parks its other weights")
+    config = _encoder_config(
+        attention_bias=case == "bias", tie_word_embeddings=case == "tied"
+    )
     old = _checkpoint(_reference_encoder(config), config.arch_config.text_config)
-    new = dict(old)
-    for name in (
-        "model.language_model.layers.0.self_attn.q_proj.weight",
-        "model.language_model.layers.1.mlp.gate_proj.weight",
-    ):
-        new[name] = torch.randn_like(old[name]) * 0.02
+    if case == "tied":
+        # a tied checkpoint may leave the head out
+        old.pop("lm_head.weight", None)
     live = _tp_encoder(config)
     live.load_weights(old.items())
-    before = {name: param.cpu() for name, param in live.named_parameters()}
-    fused = isinstance(live.model.language_model, SrtQwen3VLTextModel)
+    if case == "packed" and not isinstance(
+        live.model.language_model, SrtQwen3VLTextModel
+    ):
+        pytest.skip("the in-tree stack has no fused projection")
+    new, sent = _update(case, old)
+    before = _weights(live)
 
-    manager = None
-    if offloaded:
-        # the update lands in the host buffers that hold this rank's shards
-        manager = LayerwiseOffloadManager(
-            live,
-            layers_attr_str="model.language_model.layers",
-            num_layers=config.arch_config.text_config.num_hidden_layers,
-            enabled=True,
-            pin_cpu_memory=False,
-        )
-        live.layerwise_offload_managers = [manager]
-        torch.cuda.synchronize()
+    manager = _offload(live, config) if offloaded else None
     try:
-        _load_weights_into_module(live, iter(new.items()))
-        actual = {name: param.cpu() for name, param in live.named_parameters()}
-        if manager is not None:
-            actual.update((name, w.cpu()) for name, w in manager.iter_cpu_weights())
+        if case == "parked":
+            live.park_non_layer_weights(force=True)
+        _load_weights_into_module(live, iter(sent.items()))
+        if case == "parked":
+            live.restore_non_layer_weights()
+        actual = _weights(live, manager)
     finally:
         if manager is not None:
             manager.release_all()
@@ -264,14 +331,53 @@ def test_live_update_of_separate_projections_matches_a_fresh_load(offloaded):
 
     fresh = _tp_encoder(config)
     fresh.load_weights(new.items())
-    changed = set()
-    for name, want in fresh.named_parameters():
-        assert torch.equal(actual[name], want.cpu()), name
-        if not torch.equal(actual[name], before[name]):
-            changed.add(name.split(".")[-2])
-    assert changed == (
-        {"qkv_proj", "gate_up_proj"} if fused else {"q_proj", "gate_proj"}
-    )
+    expected = _weights(fresh)
+    assert actual.keys() == expected.keys()
+    for name, want in expected.items():
+        assert torch.equal(actual[name], want), name
+    changed = {name for name, w in expected.items() if not torch.equal(w, before[name])}
+    assert changed == _changed(case, live)
+    if not offloaded:
+        inputs = _text_inputs([1, 2, 3, 4])
+        with set_forward_context(
+            current_timestep=None, attn_metadata=None, forward_batch=Req(prompt="test")
+        ):
+            assert torch.equal(live(**inputs).logits, fresh(**inputs).logits)
+
+
+@requires_ranks
+@pytest.mark.usefixtures("distributed")
+@pytest.mark.parametrize("offloaded", [False, True])
+@torch.no_grad()
+def test_live_update_that_fails_writes_nothing(offloaded):
+    config = _encoder_config()
+    old = _checkpoint(_reference_encoder(config), config.arch_config.text_config)
+    live = _tp_encoder(config)
+    live.load_weights(old.items())
+    before = _weights(live)
+    manager = _offload(live, config) if offloaded else None
+    gate = f"{_TEXT}layers.1.mlp.gate_proj.weight"
+    try:
+        # the first tensor is valid, the second has the wrong shape
+        update = [(_Q, old[_Q] + 1), (gate, old[gate][:, :-1])]
+        with pytest.raises(Exception):
+            _load_weights_into_module(live, iter(update))
+        after = _weights(live, manager)
+        for name, value in before.items():
+            assert torch.equal(after[name], value), name
+        # a tensor with no parameter is skipped, as the updater always did
+        unread = f"{_TEXT}layers.9.mlp.down_proj.weight"
+        _load_weights_into_module(live, iter([(_Q, old[_Q] + 1), (unread, old[gate])]))
+        after = _weights(live, manager)
+    finally:
+        if manager is not None:
+            manager.release_all()
+            torch.cuda.synchronize()
+    fused = isinstance(live.model.language_model, SrtQwen3VLTextModel)
+    changed = {
+        name for name, value in before.items() if not torch.equal(after[name], value)
+    }
+    assert changed == {_Q.replace(".q_proj.", ".qkv_proj.") if fused else _Q}
 
 
 @requires_ranks
