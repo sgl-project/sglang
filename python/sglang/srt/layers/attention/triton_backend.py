@@ -852,6 +852,11 @@ class TritonAttnBackend(AttentionBackend):
         req_pool_indices: torch.Tensor,
     ):
         """Fill all cuda-graph buffers for target_verify mode."""
+        if self.mla_dcp_window_verify is not None:
+            # It reads its window rows from req_to_token (or the draft ring) and
+            # the batch's positions; none of these buffers, and a DCP extend
+            # takes no custom mask.
+            return None, None, None, None
         num_tokens_per_req = self._target_verify_num_tokens_per_req(spec_info)
         qo_indptr = self.qo_indptr[: bs + 1]
         qo_indptr[: bs + 1] = torch.arange(
