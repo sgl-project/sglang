@@ -31,12 +31,25 @@ register_cpu_ci(est_time=7200, suite="nightly-test-cpu-intel")
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_BENCH_DIR = _REPO_ROOT / "olmOCR-bench" / "bench_data"
 
+_ALL_SPLITS = {
+    "arxiv_math",
+    "old_scans_math",
+    "table_tests",
+    "old_scans",
+    "headers_footers",
+    "multi_column",
+    "long_tiny_text",
+}
+
 
 class TestDeepSeekOCR2OlmBenchXeon(CustomTestCase):
     model = "deepseek-ai/DeepSeek-OCR-2"
     # Aggregate score (total_passed / total_tests) must clear this.
     accuracy = 0.75
-    concurrency = int(os.environ.get("OLMOCR_BENCH_CONCURRENCY", "4"))
+    # Errored samples are dropped from the score, so cap how many may be dropped.
+    max_error_rate = 0.01
+    # Full run at concurrency 4 took ~3.6h, over the 3h per-file limit.
+    concurrency = int(os.environ.get("OLMOCR_BENCH_CONCURRENCY", "8"))
     split = os.environ.get("OLMOCR_BENCH_SPLIT", "all")
     max_samples = int(os.environ.get("OLMOCR_BENCH_MAX_SAMPLES", "-1"))
 
@@ -45,17 +58,22 @@ class TestDeepSeekOCR2OlmBenchXeon(CustomTestCase):
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.bench_dir = Path(os.environ.get("OLMOCR_BENCH_DIR", _DEFAULT_BENCH_DIR))
         cls.output_dir = _REPO_ROOT / "ocr_bench_results_full"
+        cls.output_dir.mkdir(parents=True, exist_ok=True)
+        # Keep the server log so a mid-run crash can be diagnosed afterwards.
+        cls.server_log = open(cls.output_dir / "server.log", "w", encoding="utf-8")
         cls.process = popen_launch_server(
             cls.model,
             cls.base_url,
             timeout=CPU_LAUNCH_TIMEOUT,
             other_args=list(CPU_BASE_ARGS),
+            return_stdout_stderr=(cls.server_log, cls.server_log),
         )
 
     @classmethod
     def tearDownClass(cls):
         if getattr(cls, "process", None):
-            terminate_and_kill_process_tree(cls.process.pid)
+            terminate_and_kill_process_tree(cls.process)
+        cls.server_log.close()
 
     def test_olmocr_bench(self):
         if not self.bench_dir.exists():
@@ -95,12 +113,15 @@ class TestDeepSeekOCR2OlmBenchXeon(CustomTestCase):
         if self.max_samples > 0:
             cmd += ["--max-samples", str(self.max_samples)]
 
+        # The output dir is reused across runs; never score a stale summary.
+        summary_path = self.output_dir / "summary.json"
+        summary_path.unlink(missing_ok=True)
+
         try:
             subprocess.run(cmd, check=True, cwd=str(_REPO_ROOT))
         except subprocess.CalledProcessError as e:
             self.fail(f"olmOCR-bench run failed for {self.model}: {e}")
 
-        summary_path = self.output_dir / "summary.json"
         if not summary_path.exists():
             self.fail(f"Benchmark produced no summary at {summary_path}")
         with open(summary_path, encoding="utf-8") as f:
@@ -109,7 +130,9 @@ class TestDeepSeekOCR2OlmBenchXeon(CustomTestCase):
         total_tests = sum(r.get("total_tests", 0) for r in results.values())
         total_passed = sum(r.get("total_passed", 0) for r in results.values())
         total_errored = sum(r.get("error_samples", 0) for r in results.values())
+        total_samples = sum(r.get("total_samples", 0) for r in results.values())
         score = total_passed / total_tests if total_tests else 0.0
+        expected_splits = _ALL_SPLITS if self.split == "all" else {self.split}
 
         lines = [
             f"## DeepSeek-OCR-2 olmOCR-bench (Xeon, concurrency {self.concurrency})",
@@ -128,6 +151,21 @@ class TestDeepSeekOCR2OlmBenchXeon(CustomTestCase):
             f"**{100.0 * score:.1f}%** | {total_errored} |"
         )
         write_github_step_summary("\n".join(lines) + "\n")
+
+        # bench_sglang skips missing splits with only a warning.
+        self.assertEqual(
+            set(results),
+            expected_splits,
+            f"olmOCR-bench split coverage mismatch for {self.model}",
+        )
+        empty_splits = [s for s, r in results.items() if r.get("total_tests", 0) == 0]
+        self.assertEqual(empty_splits, [], f"Splits scored 0 tests: {empty_splits}")
+        self.assertLessEqual(
+            total_errored / total_samples,
+            self.max_error_rate,
+            f"{total_errored}/{total_samples} samples errored for {self.model}, "
+            f"above the {100.0 * self.max_error_rate:.1f}% limit; see server.log",
+        )
 
         self.assertGreater(
             total_tests, 0, f"olmOCR-bench scored 0 tests for {self.model}"
