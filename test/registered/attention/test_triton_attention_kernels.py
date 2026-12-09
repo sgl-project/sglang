@@ -1150,6 +1150,79 @@ class TestTritonAttention(CustomTestCase):
                     f"(stop_at_request_splits={stop})",
                 )
 
+    def test_grouped_decode_attention_default_budget_bitwise(self):
+        """At or below _MAX_SPLIT_PROGRAMS splits (the normal-mode budget) stage 1 runs
+        one block per split, with constant bounds on its split loop. The output must
+        be bitwise the same as with blocks that loop over the splits."""
+        from sglang.kernels.ops.attention import decode_attention as da
+
+        device = get_device()
+        dtype = torch.bfloat16
+        # GQA with head_dim 256 and an uneven batch, at the default budget of 8
+        H_Q, H_KV, D, tile, max_kv_splits = 32, 4, 256, 256, 8
+        seq_lens = [1, 255, 1500, 2049, 9000]
+        B = len(seq_lens)
+        lens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+        total = int(lens.sum())
+        kv_indptr = torch.zeros((B + 1,), dtype=torch.int32, device=device)
+        kv_indptr[1:] = torch.cumsum(lens, dim=0)
+        num_kv_splits = torch.clamp((lens + tile - 1) // tile, max=max_kv_splits).to(
+            torch.int32
+        )
+
+        for kv_dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            for page_size in (1, 16):
+                torch.manual_seed(0)
+                q = torch.randn(B, H_Q, D, dtype=dtype, device=device)
+                k_buffer = torch.randn(total + page_size, H_KV, D, device=device)
+                v_buffer = torch.randn(total + page_size, H_KV, D, device=device)
+                k_buffer, v_buffer = k_buffer.to(kv_dtype), v_buffer.to(kv_dtype)
+                kv_indices = torch.arange(
+                    page_size, page_size + total, dtype=torch.int64, device=device
+                )
+
+                def run(max_split_programs):
+                    old = da._MAX_SPLIT_PROGRAMS, da._device_core_count
+                    # One core: the block count is _MAX_SPLIT_PROGRAMS, whatever the device.
+                    da._MAX_SPLIT_PROGRAMS = max_split_programs
+                    da._device_core_count = lambda device_index: 1
+                    try:
+                        o = torch.zeros(B, H_Q, D, dtype=dtype, device=device)
+                        attn_logits = torch.zeros(
+                            (B, H_Q, max_kv_splits, D),
+                            dtype=torch.float32,
+                            device=device,
+                        )
+                        attn_lse = torch.zeros(
+                            (B, H_Q, max_kv_splits), dtype=torch.float32, device=device
+                        )
+                        decode_attention_fwd_grouped(
+                            q,
+                            k_buffer,
+                            v_buffer,
+                            o,
+                            kv_indptr,
+                            kv_indices,
+                            attn_logits,
+                            attn_lse,
+                            num_kv_splits,
+                            max_kv_splits,
+                            D**-0.5,
+                            1.0,
+                            page_size=page_size,
+                        )
+                        return o
+                    finally:
+                        da._MAX_SPLIT_PROGRAMS, da._device_core_count = old
+
+                one_block_per_split = run(32)
+                for programs in (1, 2, 4):
+                    self.assertTrue(
+                        torch.equal(run(programs), one_block_per_split),
+                        f"{programs} blocks per request and head tile differ "
+                        f"(kv_dtype={kv_dtype}, page_size={page_size})",
+                    )
+
     def test_grouped_decode_split_programs_cover_the_device(self):
         """Stage 1 loops over splits only while the blocks still cover the device: a
         budget sized by the core count (normal-mode MLA) keeps one block per split at
