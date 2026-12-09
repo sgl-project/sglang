@@ -82,6 +82,7 @@ def _resolve_mm_attention_backend(
     max_seqlen: int,
     total_tokens: int,
     device: torch.device,
+    dtype: torch.dtype,
     fa4_available: Optional[bool] = None,
 ) -> str:
     if configured_backend != "auto":
@@ -98,6 +99,9 @@ def _resolve_mm_attention_backend(
         or max_seqlen * total_tokens >= _SM103_FA4_MIN_ATTENTION_WORK
     )
     if use_fa4:
+        # FA4 takes fp16 and bf16 only; an fp32 tower stays on SDPA.
+        if dtype not in (torch.float16, torch.bfloat16):
+            return "sdpa"
         if fa4_available is None:
             fa4_available = _is_fa4_available()
         return "fa4" if fa4_available else "sdpa"
@@ -580,6 +584,7 @@ class MoonViT3dEncoder(nn.Module):
             or device.type != "cuda"
             or _is_hip
             or torch.cuda.get_device_capability(device)[0] != 10
+            or dtype not in (torch.float16, torch.bfloat16)
             or not _is_fa4_available()
         ):
             return False
@@ -651,6 +656,7 @@ class MoonViT3dEncoder(nn.Module):
             max_seqlen=attention.max_seqlen,
             total_tokens=total_tokens,
             device=device,
+            dtype=dtype,
         )
         return KimiK3VisionForwardMetadata(
             grid_thw_list=shapes,

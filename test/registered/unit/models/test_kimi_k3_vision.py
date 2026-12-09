@@ -151,9 +151,26 @@ def test_resolve_mm_attention_backend_sm10x(
         max_seqlen=max_seqlen,
         total_tokens=total_tokens,
         device=torch.device(device_type),
+        dtype=torch.bfloat16,
         fa4_available=fa4_available,
     )
     assert actual == expected
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+def test_fp32_vision_tower_stays_on_sdpa(monkeypatch, capability):
+    """An fp32 tower (--dtype float32) must not select FA4, which asserts fp16/bf16."""
+    monkeypatch.setattr(kimi_k3_vl, "_is_hip", False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: capability)
+    actual = _resolve_mm_attention_backend(
+        "auto",
+        max_seqlen=2048,
+        total_tokens=2048,
+        device=torch.device("cuda"),
+        dtype=torch.float32,
+        fa4_available=True,
+    )
+    assert actual == "sdpa"
 
 
 if __name__ == "__main__":
