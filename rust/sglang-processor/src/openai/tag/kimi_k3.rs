@@ -5,7 +5,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::Unsupported;
+use crate::openai::Unsupported;
 
 use crate::kimi_k3_format::{
     CALL_CLOSE, CALL_OPEN, THINK_CLOSE, THINK_OPEN, TOOLS_CLOSE, TOOLS_OPEN,
@@ -43,7 +43,7 @@ const MAX_SCHEMA_STEPS: usize = 10_000;
 /// The auto tag over `tools` (request tool definitions), without the `strip`
 /// tokens `strip_structural_tag_excludes` removes; `None` without tools. Only
 /// the trigger's excludes hold think tokens.
-pub(super) fn auto_tool_call_tag(
+pub(in crate::openai) fn auto_tool_call_tag(
     tools: &[Value],
     parallel_tool_calls: bool,
     strip: &[&str],
