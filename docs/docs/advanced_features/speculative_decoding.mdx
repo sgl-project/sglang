@@ -392,7 +392,7 @@ python -m sglang.srt.speculative.token_frequency --model-path <model> \
 python3 -m sglang.launch_server ... --speculative-token-map record.pt --speculative-token-map-size 32768
 ```
 
-The table holds `--speculative-token-map-size` ids (default 65536, at most the vocabulary) and must hold at least `--speculative-eagle-topk`. Records from several servers merge with `--records`, and a record counted over a corpus can be blended in with `--prior corpus.pt --prior-weight 0.5` so tokens your traffic never produced still qualify. Records from a different tokenizer are rejected at merge and load. Requests served with `--incremental-streaming-output` keep only their last chunk in dumps and logs, so the counter skips them and reports how many.
+The table holds `--speculative-token-map-size` ids (default 65536, at most the vocabulary) and must hold at least `--speculative-eagle-topk`. Records from several servers merge with `--records`, and a record counted over a corpus can be blended in with `--prior corpus.pt --prior-weight 0.5` so tokens your traffic never produced still qualify. Records from a different tokenizer are rejected at merge and load. Requests served with `--incremental-streaming-output` keep only their last chunk in dumps and logs, so the counter skips them and reports how many. Requests the server sends itself are skipped too: its warm-up request (between a launch's `server_args=` log line and its ready line) and health checks.
 
 ### EAGLE-3 Decoding
 

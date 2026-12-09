@@ -139,6 +139,38 @@ def test_reads_request_dumps_and_json_request_logs(tmp_path):
     ]
 
 
+def test_logs_skip_warmup_and_health_checks(tmp_path):
+    from sglang.srt.speculative.token_frequency import CountStats
+
+    def finished(rid, ids):
+        return json.dumps(
+            {
+                "event": "request.finished",
+                "obj": {"rid": rid},
+                "out": _out(ids, len(ids)),
+            }
+        )
+
+    log = tmp_path / "server.log"
+    log.write_text(
+        "[t] server_args={'model_path': 'm'}\n"
+        f"[t] {finished('warm', [5, 5])}\n"
+        "[t] The server is fired up and ready to roll!\n"
+        f"[t] {finished('a', [1])}\n"
+        f"[t] {finished('HEALTH_CHECK_x', [6])}\n"
+        "[t] server_args={'model_path': 'm'}\n"  # a restart in the same file
+        f"[t] {finished('warm2', [5])}\n"
+        "[t] The server is fired up and ready to roll!\n"
+        f"[t] {finished('b', [2])}\n"
+    )
+    stats = CountStats()
+    counts, stats = count_outputs(
+        iter_request_log_outputs([str(log)], stats), 8, stats=stats
+    )
+    assert counts.tolist() == [0, 1, 1, 0, 0, 0, 0, 0]
+    assert stats.skipped_warmup == 3 and stats.requests == 2
+
+
 def test_special_ids_include_added_and_tiktoken_tokens():
     hf = SimpleNamespace(
         all_special_ids=[2, 0], added_tokens_decoder={7: None, 2: None}

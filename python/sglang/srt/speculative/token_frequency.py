@@ -31,6 +31,8 @@ from typing import Iterable, Iterator, List, Optional, Sequence
 
 import torch
 
+from sglang.srt.constants import is_health_check_request
+
 logger = logging.getLogger(__name__)
 
 _RECORD_KEY = "token_frequency"
@@ -43,6 +45,7 @@ class CountStats:
     skipped_partial: int = 0
     skipped_no_ids: int = 0
     skipped_aborted: int = 0
+    skipped_warmup: int = 0
 
 
 def output_token_ids(out: dict) -> Optional[List[List[int]]]:
@@ -101,22 +104,40 @@ def iter_request_dump_outputs(paths: Sequence[str]) -> Iterator[tuple]:
             yield req[0], req[1], defaults
 
 
-def iter_request_log_outputs(paths: Sequence[str]) -> Iterator[tuple]:
-    """``(request, output dict, None)``: logs carry no server settings."""
+# The server's own warm-up request finishes between these two lines of its log.
+_LAUNCH_MARK = "server_args="
+_READY_MARK = "The server is fired up and ready to roll"
+
+
+def iter_request_log_outputs(
+    paths: Sequence[str], stats: Optional[CountStats] = None
+) -> Iterator[tuple]:
+    """``(request, output dict, None)``: logs carry no server settings. Requests
+    finished between a launch's ``server_args=`` line and its ready line are the
+    server's warm-up and are skipped (counted in ``stats.skipped_warmup``)."""
     for path in _expand(paths, "*"):
+        warming_up = False
         with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
-                start = line.find("{")
-                if start < 0 or '"request.finished"' not in line:
+                if '"request.finished"' not in line:
+                    if _LAUNCH_MARK in line:
+                        warming_up = True
+                    elif _READY_MARK in line:
+                        warming_up = False
                     continue
                 try:
-                    entry = json.loads(line[start:])
+                    entry = json.loads(line[line.find("{") :])
                 except json.JSONDecodeError:
                     continue
-                if entry.get("event") == "request.finished" and isinstance(
+                if entry.get("event") != "request.finished" or not isinstance(
                     entry.get("out"), dict
                 ):
-                    yield entry.get("obj"), entry["out"], None
+                    continue
+                if warming_up:
+                    if stats is not None:
+                        stats.skipped_warmup += 1
+                    continue
+                yield entry.get("obj"), entry["out"], None
 
 
 def _expand(paths: Sequence[str], pattern: str) -> List[str]:
@@ -128,14 +149,28 @@ def _expand(paths: Sequence[str], pattern: str) -> List[str]:
     return [f for f in files if os.path.isfile(f)]
 
 
+def _rid(req_obj):
+    return (
+        req_obj.get("rid")
+        if isinstance(req_obj, dict)
+        else getattr(req_obj, "rid", None)
+    )
+
+
 def count_outputs(
-    items: Iterable[tuple], vocab_size: int, default_params: Optional[dict] = None
+    items: Iterable[tuple],
+    vocab_size: int,
+    default_params: Optional[dict] = None,
+    stats: Optional[CountStats] = None,
 ) -> tuple:
     """``items`` are ``(request, output dict, server defaults)``. ``default_params``
     stands in for the server's preferred_sampling_params when a source lacks them."""
     counts = torch.zeros(vocab_size, dtype=torch.int64)
-    stats = CountStats()
+    stats = stats if stats is not None else CountStats()
     for req_obj, out, defaults in items:
+        if is_health_check_request(_rid(req_obj)):
+            stats.skipped_warmup += 1
+            continue
         beam = request_beam_width(req_obj, defaults or default_params) > 1
         has_beams = bool(
             out.get("beam_results") or (out.get("meta_info") or {}).get("beam_results")
@@ -393,11 +428,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         )
     vocab_size = args.vocab_size or model_vocab_size(args.model_path)
 
+    stats = CountStats()
+
     def outputs():
         yield from iter_request_dump_outputs(args.request_dumps)
-        yield from iter_request_log_outputs(args.request_logs)
+        yield from iter_request_log_outputs(args.request_logs, stats)
 
-    counts, stats = count_outputs(outputs(), vocab_size, args.preferred_sampling_params)
+    counts, stats = count_outputs(
+        outputs(), vocab_size, args.preferred_sampling_params, stats
+    )
     records = [make_record(counts, special_ids, tokenizer_fingerprint(tokenizer))]
     records += [load_record(p) for p in args.records]
     record = merge_records(records)
@@ -407,7 +446,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     print(
         f"{args.output}: {stats.requests} requests, {stats.tokens} tokens, "
         f"{int((record['counts'] > 0).sum())} distinct ids, "
-        f"{len(record['special_ids'])} special; skipped {stats.skipped_aborted} "
+        f"{len(record['special_ids'])} special; skipped {stats.skipped_warmup} "
+        f"warm-up or health-check, {stats.skipped_aborted} "
         f"aborted, {stats.skipped_partial} partial and {stats.skipped_no_ids} "
         "without output ids"
     )
