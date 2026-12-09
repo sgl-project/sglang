@@ -482,7 +482,7 @@ def test_corrector_candidate_pool_agrees_across_tp_ranks():
 @pytest.mark.parametrize(
     "in_cuda_graph", [True, False], ids=["tp_candidate_pool", "full_vocabulary"]
 )
-def test_corrector_candidate_pool_does_not_follow_the_device_topk_order(
+def test_corrector_candidate_pool_ignores_per_rank_topk_order(
     monkeypatch, in_cuda_graph
 ):
     """Per-rank topk order must not change the pool, or summed logits mix tokens."""
@@ -493,7 +493,7 @@ def test_corrector_candidate_pool_does_not_follow_the_device_topk_order(
     group, results = _TwoRankGroup(), {}
     real_topk = torch.topk
 
-    def device_topk(input, k, dim=-1, largest=True, sorted=True):
+    def per_rank_topk(input, k, dim=-1, largest=True, sorted=True):
         if sorted:
             return real_topk(input, k, dim=dim, largest=largest, sorted=True)
         assert dim == -1 and largest
@@ -506,7 +506,7 @@ def test_corrector_candidate_pool_does_not_follow_the_device_topk_order(
             values, indices = values[..., :k].flip(-1), indices[..., :k].flip(-1)
         return torch.return_types.topk((values[..., :k], indices[..., :k]))
 
-    monkeypatch.setattr(torch, "topk", device_topk)
+    monkeypatch.setattr(torch, "topk", per_rank_topk)
 
     def run(rank):
         group.bind(rank)
