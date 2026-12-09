@@ -49,10 +49,10 @@ class TestSchedulerHiCacheEvents(unittest.TestCase):
             filter_batch=lambda: None,
         )
 
-    def test_scheduler_waits_for_prewarm_before_staging(self):
+    def _check_prewarm_wait_order(self, *, overlap, post_capture):
         worker = SimpleNamespace(
             model_runner=SimpleNamespace(
-                token_to_kv_pool=SimpleNamespace(post_capture_active=True)
+                token_to_kv_pool=SimpleNamespace(post_capture_active=post_capture)
             )
         )
         state = Mock(
@@ -61,13 +61,19 @@ class TestSchedulerHiCacheEvents(unittest.TestCase):
             enable_hierarchical_cache=True,
             enable_unified_memory=False,
         )
+        state.init_tp_model_worker = self.calls.load
+        worker.start_startup_weight_load = self.calls.start_overlap
+        state.maybe_init_draft_worker = self.calls.load_draft
         state.jit_prewarm.wait = self.calls.wait
+        state.init_memory_pools = self.calls.allocate
+        state.init_all_attention_backends = self.calls.attention
         state.init_all_cuda_graphs = self.calls.capture
+        state.init_streams = self.calls.streams
 
-        class EndOfStaging(Exception):
+        class EndOfWorkerSetup(Exception):
             pass
 
-        self.calls.stage.side_effect = EndOfStaging
+        self.calls.streams.side_effect = EndOfWorkerSetup
         with (
             patch.object(
                 scheduler,
@@ -77,23 +83,35 @@ class TestSchedulerHiCacheEvents(unittest.TestCase):
             patch.object(
                 scheduler,
                 "get_model",
-                return_value=SimpleNamespace(is_startup_weight_load_overlap=False),
+                return_value=SimpleNamespace(is_startup_weight_load_overlap=overlap),
             ),
             patch.object(
                 scheduler.kv_cache_builder, "prepare_hicache_staging", self.calls.stage
             ),
-            self.assertRaises(EndOfStaging),
+            self.assertRaises(EndOfWorkerSetup),
         ):
             Scheduler.init_model_worker(state)
 
-        self.assertEqual(
-            self.calls.mock_calls,
-            [
-                call.capture(),
-                call.wait(),
-                call.stage(tp_worker=worker, draft_plan=None),
-            ],
-        )
+        expected = [call.load()]
+        if overlap:
+            expected.append(call.start_overlap())
+        expected += [
+            call.load_draft(),
+            call.wait(),
+            call.allocate(),
+            call.attention(),
+            call.capture(),
+        ]
+        if post_capture:
+            expected.append(call.stage(tp_worker=worker, draft_plan=None))
+        expected.append(call.streams(worker.model_runner))
+        self.assertEqual(self.calls.mock_calls, expected)
+
+    def test_scheduler_waits_for_prewarm_before_staging(self):
+        self._check_prewarm_wait_order(overlap=False, post_capture=True)
+
+    def test_scheduler_waits_before_kv_allocation_with_weight_load_overlap(self):
+        self._check_prewarm_wait_order(overlap=True, post_capture=False)
 
     def test_unified_drains_when_prefill_is_deferred(self):
         s = self.scheduler

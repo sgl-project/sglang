@@ -680,7 +680,6 @@ class Scheduler(
 
         # Init cache and memory pool
         self.init_kv_event_lora_names()
-        self.jit_prewarm.wait()
         result = kv_cache_builder.build_kv_cache(
             server_args=self.server_args,
             model_config=self.model_config,
@@ -1321,6 +1320,9 @@ class Scheduler(
             self.tp_worker.start_startup_weight_load()
         self.maybe_init_draft_worker()
 
+        # Prewarm probes can use GPU memory and must not run during graph capture.
+        self.jit_prewarm.wait()
+
         # Prepare KV cache pools for all workers
         tic = time.perf_counter()
         self.init_memory_pools()
@@ -1336,11 +1338,6 @@ class Scheduler(
 
         model_runner = self.tp_worker.model_runner
         if model_runner.token_to_kv_pool.post_capture_active:
-            if self.enable_hierarchical_cache and get_memory().hicache_mem_layout in (
-                "page_first",
-                "page_unified",
-            ):
-                self.jit_prewarm.wait()
             kv_cache_builder.prepare_hicache_staging(
                 tp_worker=self.tp_worker,
                 draft_plan=(
