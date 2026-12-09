@@ -115,9 +115,18 @@ class PrefillAttentionBreaks(msgspec.Struct):
     """
 
     states: dict[object, list[PrefillAttentionState]] = {}
+    # Breaks across all layers, so a replay checks that it ran them all without
+    # walking the layers.
+    num_breaks: int = 0
+
+    def __post_init__(self) -> None:
+        self.num_breaks = sum(
+            len(layer_states) for layer_states in self.states.values()
+        )
 
     def note(self, layer: object, state: PrefillAttentionState) -> None:
         self.states.setdefault(layer, []).append(state)
+        self.num_breaks += 1
 
     def needs_restore(self) -> bool:
         """Whether a replay must write any field. A graph whose breaks all saw
@@ -137,6 +146,7 @@ class _PrefillAttentionReplay:
         self._breaks = breaks
         self._graph = graph
         self._next: dict[object, int] = {}
+        self._restored = 0
 
     def restore(self, layer: object, forward_batch: "ForwardBatch") -> None:
         states = self._breaks.states.get(layer)
@@ -155,11 +165,16 @@ class _PrefillAttentionReplay:
                 "break must belong to a layer without breaks of its own."
             )
         self._next[layer] = index + 1
+        self._restored += 1
         state = states[index]
         if state != PrefillAttentionState.of(forward_batch):
             state.apply(forward_batch)
 
     def check_complete(self) -> None:
+        # No layer can run more breaks than it registered, so equal totals mean
+        # every layer ran all of its breaks.
+        if self._restored == self._breaks.num_breaks:
+            return
         missed = [
             f"{_describe_layer(layer)}: {self._next.get(layer, 0)} of {len(states)}"
             for layer, states in self._breaks.states.items()

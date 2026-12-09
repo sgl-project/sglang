@@ -249,7 +249,7 @@ def test_breakable_replay_restores_each_captured_break_in_order():
         first: [MHA, PREFIX_PASS],
         second: [PrefillAttentionState()],
     }
-    assert len(capture.breaks) == 3
+    assert breaks.num_breaks == len(capture.breaks) == 3
 
     seen = []
     replay_batch = make_state_batch()
@@ -268,11 +268,26 @@ def test_breakable_replay_restores_each_captured_break_in_order():
 
 def test_breakable_replay_runs_exactly_the_captured_breaks():
     """A replay that runs more or fewer breaks of a layer than its capture
-    registered fails with what went wrong. An attention body that runs inside
-    another break, for a layer that registered none, reads the state the
-    replay left; outside a replay nothing is restored."""
+    registered fails with what went wrong, and a complete one checks only a
+    count. An attention body that runs inside another break, for a layer that
+    registered none, reads the state the replay left; outside a replay nothing
+    is restored."""
     layer = RadixAttention(2, 3, 1.0, 2, 7)
     nested = RadixAttention(2, 3, 1.0, 2, 9)
+
+    class _NoWalk(dict):
+        def items(self):
+            raise AssertionError("a complete replay walked the layers")
+
+    # A replay that ran every break checks its count, not each layer.
+    batch = make_state_batch()
+    with replay_prefill_attention_breaks(
+        PrefillAttentionBreaks(states=_NoWalk({layer: [MHA, PREFIX_PASS]})), "graph 4"
+    ):
+        restore_prefill_attention_state(layer, batch)
+        restore_prefill_attention_state(layer, batch)
+    assert PrefillAttentionState.of(batch) == PREFIX_PASS
+
     breaks = PrefillAttentionBreaks(states={layer: [MHA]})
     batch = make_state_batch()
     with pytest.raises(
