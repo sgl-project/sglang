@@ -1639,7 +1639,6 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         shared_output = None
-        shared_event = None
         defer_shared_down = (
             hidden_states.shape[0] > 0
             and self._npu_shared_down_stream is not None
@@ -1854,8 +1853,14 @@ class DeepseekV2MoE(nn.Module):
                 topk_output=topk_output,
             )
 
-        if shared_event is not None and not is_in_breakable_cuda_graph():
-            torch.cuda.current_stream().wait_event(shared_event)
+            if (
+                hidden_states.shape[0] > 0
+                and not sbo_enabled_flag
+                and self.num_fused_shared_experts == 0
+                and self.alt_stream is not None
+                and not is_in_breakable_cuda_graph()
+            ):
+                torch.cuda.current_stream().wait_event(shared_event)
 
         return _scale_routed_and_add_shared(
             final_hidden_states,
