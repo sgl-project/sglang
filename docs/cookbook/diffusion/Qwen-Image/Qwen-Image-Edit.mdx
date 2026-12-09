@@ -240,6 +240,22 @@ Use `--lora-path` at startup or the [LoRA management API](/docs/sglang-diffusion
 - [`ostris/qwen_image_edit_inpainting`](https://huggingface.co/ostris/qwen_image_edit_inpainting)
 - [`lightx2v/Qwen-Image-Edit-2511-Lightning`](https://huggingface.co/lightx2v/Qwen-Image-Edit-2511-Lightning)
 
+#### 4.2.4 Community GGUF weights
+
+Community GGUF files load with `--transformer-weights-path`; the base repository
+still supplies the text encoder, VAE and configs. See the [GGUF guide](/docs/sglang-diffusion/quantization#community-gguf-files).
+
+```bash
+sglang generate \
+  --model-path Qwen/Qwen-Image-Edit-2511 \
+  --transformer-weights-path unsloth/Qwen-Image-Edit-2511-GGUF/qwen-image-edit-2511-Q4_K_M.gguf \
+  --image-path input.png \
+  --prompt "<your prompt>" \
+  --save-output
+```
+
+Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) for a 1024x1024 edit: `Q4_K_M` (12.0 GiB) runs with the DiT resident at an 18.9 GB peak, 26.2 dB PSNR against BF16 with the same seed.
+
 ## 5. Benchmark
 
 Test Environment:

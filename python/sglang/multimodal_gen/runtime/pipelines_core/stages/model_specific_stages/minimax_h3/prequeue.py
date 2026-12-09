@@ -220,11 +220,7 @@ def _validate_reference_start_times(
                 )
 
 
-def _resolved_work_frame_count(
-    plan: MiniMaxH3ResolvedPlan,
-    shape: dict[str, Any],
-    probe_facts: dict[int, dict[str, Any]],
-) -> int:
+def _resolved_work_frame_count(shape: dict[str, Any]) -> int:
     if shape.get("frame_count") is not None:
         return int(shape["frame_count"])
     raise ValueError("MiniMax H3 target frame count remained unresolved before queue")
@@ -380,7 +376,7 @@ def minimax_h3_prepare_for_queue(batch: Any) -> MiniMaxH3ResolvedPlan:
             material_shapes[condition_index] = resolved
         batch.extra[MINIMAX_H3_RESOLVED_MATERIAL_SHAPES_EXTRA_KEY] = material_shapes
 
-        work_frames = _resolved_work_frame_count(plan, shape, probe_facts)
+        work_frames = _resolved_work_frame_count(shape)
         resolved_plan = _replace_plan_shape(plan, shape)
         batch.extra[MINIMAX_H3_RESOLVED_PLAN_EXTRA_KEY] = resolved_plan
         # Req delegates these fields to SamplingParams. Freezing them here makes
