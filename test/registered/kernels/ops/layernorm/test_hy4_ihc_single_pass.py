@@ -1,4 +1,4 @@
-"""SM90 single-pass Hy4-Flash iHC post + pre + RMSNorm against an fp32 reference."""
+"""SM80+ single-pass Hy4-Flash iHC post + pre + RMSNorm against an fp32 reference."""
 
 import sys
 
@@ -13,8 +13,8 @@ register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-l
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.cuda is None
-    or torch.cuda.get_device_capability() != (9, 0),
-    reason="the single-pass kernels are SM90-only",
+    or torch.cuda.get_device_capability() < (8, 0),
+    reason="the single-pass kernels need NVIDIA SM80+",
 )
 
 HIDDEN = sp.HIDDEN_SIZE
@@ -209,6 +209,54 @@ def test_supported_shapes_only():
     assert sp.hy4_ihc_single_pass_supported(**ok)
     for change in (dict(hidden_size=4096), dict(hc_mult=3), dict(dtype=torch.float16)):
         assert not sp.hy4_ihc_single_pass_supported(**{**ok, **change})
+
+
+class _FakeArch:
+    """Minimal `current_arch()` stand-in exposing the CUDA capability contract."""
+
+    def __init__(self, capability):
+        self.capability = capability
+
+    @property
+    def cuda(self):
+        return self if self.capability is not None else None
+
+    def is_sm(self, major, minor=None):
+        return self.capability is not None and (
+            self.capability[0] == major
+            and (minor is None or self.capability[1] == minor)
+        )
+
+    def is_sm_at_least(self, major, minor=0):
+        return self.capability is not None and self.capability >= (major, minor)
+
+
+@pytest.mark.parametrize(
+    "capability,expected",
+    [
+        # The SM90-only gate used to reject every one of these but (9, 0).
+        ((7, 5), False),   # Volta/Turing have no bf16 iHC kernels.
+        ((8, 0), True),    # A100.
+        ((8, 6), True),    # RTX 30 / A40.
+        ((8, 9), True),    # L4 / RTX 4090.
+        ((9, 0), True),    # H100 / H200 (baseline).
+        ((10, 0), True),   # B200 / GB300.
+        ((10, 3), True),   # B300 / SM103.
+    ],
+)
+def test_supported_archs_unlock_sm80_plus(monkeypatch, capability, expected):
+    """`is_sm_at_least(8, 0)` must flip the gate on SM80/SM89/SM100/SM103,
+    not just on the local SM90 box the tile tables were measured on."""
+    monkeypatch.setattr(sp, "current_arch", lambda: _FakeArch(capability))
+    ok = dict(hc_mult=HC, hidden_size=HIDDEN, dtype=torch.bfloat16)
+    assert sp.hy4_ihc_single_pass_supported(**ok) is expected
+
+
+def test_supported_archs_reject_non_cuda(monkeypatch):
+    """A CPU/ROCm arch has no CUDA capability and must stay on the generic path."""
+    monkeypatch.setattr(sp, "current_arch", lambda: _FakeArch(None))
+    ok = dict(hc_mult=HC, hidden_size=HIDDEN, dtype=torch.bfloat16)
+    assert not sp.hy4_ihc_single_pass_supported(**ok)
 
 
 def test_out_norm_without_output_is_rejected():
