@@ -77,7 +77,7 @@ def get_mxfp4_models() -> List[ModelConfig]:
                 "131072",
                 "--disable-radix-cache",
                 "--mem-fraction-static",
-                "0.85",
+                "0.72",
                 "--trust-remote-code",
                 "--enable-aiter-allreduce-fusion",
             ],

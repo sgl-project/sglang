@@ -44,7 +44,7 @@ COMMON_ARGS = [
     "131072",
     "--disable-radix-cache",
     "--mem-fraction-static",
-    "0.8",
+    "0.68",
     "--trust-remote-code",
 ]
 

@@ -85,7 +85,7 @@ class TestNightlyMiniMaxM27Performance(unittest.TestCase):
                 "--attention-backend",
                 "aiter",
                 "--mem-fraction-static",
-                "0.85",
+                "0.72",
                 "--model-loader-extra-config",
                 '{"enable_multithread_load": true}',
                 "--watchdog-timeout",

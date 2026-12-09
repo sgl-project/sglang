@@ -122,7 +122,7 @@ class TestDeepSeekV31EvalAMD(unittest.TestCase):
             "--chunked-prefill-size",
             "131072",
             "--mem-fraction-static",
-            "0.85",
+            "0.72",
             "--trust-remote-code",
         ]
 

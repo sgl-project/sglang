@@ -75,7 +75,7 @@ MI35X_MINIMAX_M25_MODELS = [
             "--attention-backend",
             "aiter",
             "--mem-fraction-static",
-            "0.85",
+            "0.72",
             "--model-loader-extra-config",
             '{"enable_multithread_load": true}',
             "--watchdog-timeout",

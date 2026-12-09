@@ -87,7 +87,7 @@ class TestDisaggregationAccuracy(PDDisaggregationServerBase):
             "--attention-backend",
             "aiter",
             "--mem-fraction-static",
-            "0.8",
+            "0.68",
             "--log-level",
             "debug",
         ]
@@ -292,7 +292,7 @@ class TestDisaggregationMooncakeFailure(PDDisaggregationServerBase):
             "--attention-backend",
             "aiter",
             "--mem-fraction-static",
-            "0.8",
+            "0.68",
             "--log-level",
             "debug",
         ]
@@ -404,7 +404,7 @@ class TestDisaggregationSimulatedRetract(PDDisaggregationServerBase):
             "--attention-backend",
             "aiter",
             "--mem-fraction-static",
-            "0.8",
+            "0.68",
             "--log-level",
             "debug",
         ]

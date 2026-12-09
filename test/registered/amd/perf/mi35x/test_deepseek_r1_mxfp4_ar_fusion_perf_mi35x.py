@@ -84,7 +84,7 @@ class TestDeepseekR1MXFP4ArFusionPerfMI35x(unittest.TestCase):
                     "131072",
                     "--disable-radix-cache",
                     "--mem-fraction-static",
-                    "0.85",
+                    "0.72",
                     "--enable-aiter-allreduce-fusion",
                 ],
             },

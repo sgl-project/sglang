@@ -99,7 +99,7 @@ MI35X_MINIMAX_M3_TP4_MODELS = [
             "--chunked-prefill-size",
             "8192",
             "--mem-fraction-static",
-            "0.80",
+            "0.68",
             "--watchdog-timeout",
             "1200",
         ],
