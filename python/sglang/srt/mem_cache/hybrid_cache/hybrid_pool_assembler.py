@@ -247,6 +247,25 @@ def _split_hicache_size(
     )
 
 
+def _effective_hicache_mamba_ratio() -> Optional[float]:
+    """Resolve the host Mamba-to-KV memory ratio, or None to follow device pools."""
+    ratio = get_memory().hicache_mamba_full_memory_ratio
+    if ratio is not None:
+        return ratio
+    from sglang.srt.mem_cache.kv_cache_configurator import host_only_mamba_checkpoint
+
+    if host_only_mamba_checkpoint():
+        return get_schedule().mamba_full_memory_ratio
+    return None
+
+
+def _pool_bytes(pool: Any) -> int:
+    size_bytes = pool.host_capacity_bytes
+    if size_bytes is None:
+        size_bytes = pool.get_kv_size_bytes()
+    return sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
+
+
 def _split_mamba_hicache_size(
     hicache_size: int,
     kv_pools: tuple[Any, ...],
@@ -254,27 +273,14 @@ def _split_mamba_hicache_size(
 ) -> tuple[float, ...]:
     """Split ``hicache_size`` across ``(*kv_pools, mamba_pool)``.
 
-    Uses ``--hicache-mamba-size`` when set so host Mamba capacity is decoupled
-    from device Mamba pool sizing. Under host-only Mamba checkpoints (where GPU
-    Mamba stores no radix states and is sized tightly for live requests), falls
-    back to ``mamba_full_memory_ratio`` so reclaiming idle GPU Mamba HBM does
-    not shrink the host Mamba pool.
+    Uses ``--hicache-mamba-full-memory-ratio`` when set so host Mamba capacity
+    is decoupled from device Mamba pool sizing. Under host-only Mamba
+    checkpoints (where GPU Mamba stores no radix states and is sized tightly
+    for live requests), falls back to ``mamba_full_memory_ratio`` so reclaiming
+    idle GPU Mamba HBM does not shrink the host Mamba pool.
     """
-    mamba_size_override = get_memory().hicache_mamba_size
-    if mamba_size_override > 0:
-        mamba_host_size = float(mamba_size_override)
-        kv_budget = float(hicache_size) - mamba_host_size
-        kv_shares = (
-            _split_hicache_size(kv_budget, kv_pools)
-            if len(kv_pools) > 1
-            else (kv_budget,)
-        )
-        return (*kv_shares, mamba_host_size)
-
-    from sglang.srt.mem_cache.kv_cache_configurator import host_only_mamba_checkpoint
-
-    if host_only_mamba_checkpoint():
-        ratio = get_schedule().mamba_full_memory_ratio
+    ratio = _effective_hicache_mamba_ratio()
+    if ratio is not None:
         mamba_host_size = float(hicache_size) * ratio / (1.0 + ratio)
         kv_budget = float(hicache_size) - mamba_host_size
         kv_shares = (
@@ -285,6 +291,19 @@ def _split_mamba_hicache_size(
         return (*kv_shares, mamba_host_size)
 
     return _split_hicache_size(hicache_size, (*kv_pools, mamba_pool))
+
+
+def _ratio_mode_mamba_host_size(kv_pools: tuple[Any, ...]) -> float:
+    """Host Mamba GB budget in --hicache-ratio mode when an explicit or
+    host-only Mamba ratio decouples host Mamba from device Mamba pool size."""
+    ratio = _effective_hicache_mamba_ratio()
+    if ratio is None:
+        return 0
+    hicache_ratio = get_memory().hicache_ratio
+    if not hicache_ratio:
+        return 0
+    kv_bytes = sum(_pool_bytes(p) for p in kv_pools)
+    return kv_bytes * float(hicache_ratio) * ratio / 1e9
 
 
 def build_pool_entry(
@@ -1594,6 +1613,8 @@ def build_hybrid_mamba_stack(
         kv_host_size, mamba_host_size = _split_mamba_hicache_size(
             get_memory().hicache_size, (kv_pool,), mamba_pool
         )
+    else:
+        mamba_host_size = _ratio_mode_mamba_host_size((kv_pool,))
     index_bytes = _kv_budget_index_bytes(config)
     if index_bytes and kv_host_size is not None:
         kv_bytes = sum(kv_pool.get_kv_size_bytes())
@@ -1667,6 +1688,8 @@ def build_hybrid_mamba_swa_stack(
         kv_host_size, swa_host_size, mamba_host_size = _split_mamba_hicache_size(
             get_memory().hicache_size, (full_kv_pool, swa_kv_pool), mamba_pool
         )
+    else:
+        mamba_host_size = _ratio_mode_mamba_host_size((full_kv_pool, swa_kv_pool))
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,
         full_kv_pool=full_kv_pool,

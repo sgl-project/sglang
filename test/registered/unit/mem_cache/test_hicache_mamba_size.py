@@ -1,4 +1,4 @@
-"""CPU-only unit tests for --hicache-mamba-size and host-only Mamba pool sizing."""
+"""CPU-only unit tests for --hicache-mamba-full-memory-ratio and host-only Mamba pool sizing."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+    _ratio_mode_mamba_host_size,
     _split_mamba_hicache_size,
 )
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -25,49 +26,43 @@ def _fake_pool(size_bytes: int):
     )
 
 
-class TestHicacheMambaSize(CustomTestCase):
+class TestHicacheMambaFullMemoryRatio(CustomTestCase):
     def test_cli_validation(self):
-        with self.assertRaises(ValueError):
-            ServerArgs(
-                model_path="dummy", hicache_size=100, hicache_mamba_size=-1
-            ).resolve_once()
-        with self.assertRaises(ValueError):
-            ServerArgs(
-                model_path="dummy", hicache_size=0, hicache_mamba_size=20
-            ).resolve_once()
-        with self.assertRaises(ValueError):
-            ServerArgs(
-                model_path="dummy", hicache_size=100, hicache_mamba_size=100
-            ).resolve_once()
-        with self.assertRaises(ValueError):
-            ServerArgs(
-                model_path="dummy", hicache_size=100, hicache_mamba_size=120
-            ).resolve_once()
+        for bad in (-0.5, 0.0, float("inf"), float("nan")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ServerArgs(
+                    model_path="dummy",
+                    hicache_mamba_full_memory_ratio=bad,
+                ).resolve_once()
 
-        sa = ServerArgs(model_path="dummy", hicache_size=120, hicache_mamba_size=28)
+        sa = ServerArgs(
+            model_path="dummy",
+            hicache_size=120,
+            hicache_mamba_full_memory_ratio=0.3,
+        )
         sa.resolve_once()
-        self.assertEqual(sa.hicache_mamba_size, 28)
+        self.assertEqual(sa.hicache_mamba_full_memory_ratio, 0.3)
 
-    def test_explicit_hicache_mamba_size_decouples_from_device_ratio(self):
+    def test_explicit_ratio_decouples_from_device_pool_split(self):
         kv_pool = _fake_pool(40 << 30)
         mamba_pool = _fake_pool(5 << 30)
         with get_context().override_server_args(
             enable_hierarchical_cache=True,
             hicache_size=120,
-            hicache_mamba_size=28,
+            hicache_mamba_full_memory_ratio=0.5,  # 0.5 / 1.5 = 1/3 -> 40 GB Mamba, 80 GB KV
         ):
             kv_gb, mamba_gb = _split_mamba_hicache_size(120, (kv_pool,), mamba_pool)
-        self.assertAlmostEqual(kv_gb, 92.0)
-        self.assertAlmostEqual(mamba_gb, 28.0)
+        self.assertAlmostEqual(kv_gb, 80.0)
+        self.assertAlmostEqual(mamba_gb, 40.0)
 
-    def test_explicit_hicache_mamba_size_preserves_full_swa_split(self):
+    def test_explicit_ratio_preserves_full_swa_split(self):
         full_pool = _fake_pool(30 << 30)
         swa_pool = _fake_pool(10 << 30)
         mamba_pool = _fake_pool(5 << 30)
         with get_context().override_server_args(
             enable_hierarchical_cache=True,
             hicache_size=120,
-            hicache_mamba_size=40,
+            hicache_mamba_full_memory_ratio=0.5,  # 40 GB Mamba, 80 GB split 3:1 across full/SWA
         ):
             full_gb, swa_gb, mamba_gb = _split_mamba_hicache_size(
                 120, (full_pool, swa_pool), mamba_pool
@@ -76,9 +71,20 @@ class TestHicacheMambaSize(CustomTestCase):
         self.assertAlmostEqual(swa_gb, 20.0)
         self.assertAlmostEqual(mamba_gb, 40.0)
 
-    def test_host_only_mamba_default_preserves_ratio_share(self):
-        """With host-only Mamba checkpoints and --hicache-mamba-size unset,
-        host Mamba stays anchored to mamba_full_memory_ratio even after device
+    def test_ratio_mode_computes_host_mamba_gb_from_kv_pool(self):
+        kv_pool = _fake_pool(50_000_000_000)  # 50 GB device KV
+        with get_context().override_server_args(
+            enable_hierarchical_cache=True,
+            hicache_size=0,
+            hicache_ratio=2.0,  # 100 GB host KV
+            hicache_mamba_full_memory_ratio=0.3,  # -> 30 GB host Mamba
+        ):
+            mamba_gb = _ratio_mode_mamba_host_size((kv_pool,))
+        self.assertAlmostEqual(mamba_gb, 30.0)
+
+    def test_host_only_mamba_default_preserves_mamba_full_memory_ratio(self):
+        """With host-only Mamba checkpoints and --hicache-mamba-full-memory-ratio unset,
+        host Mamba stays anchored to --mamba-full-memory-ratio even after device
         Mamba is shrunk tightly for live requests."""
         kv_pool = _fake_pool(50 << 30)
         mamba_pool = _fake_pool(5 << 30)
@@ -87,7 +93,7 @@ class TestHicacheMambaSize(CustomTestCase):
             get_context().override_server_args(
                 enable_hierarchical_cache=True,
                 hicache_size=186,
-                hicache_mamba_size=0,
+                hicache_mamba_full_memory_ratio=None,
                 mamba_full_memory_ratio=0.86,
             ),
         ):
@@ -103,7 +109,7 @@ class TestHicacheMambaSize(CustomTestCase):
             get_context().override_server_args(
                 enable_hierarchical_cache=True,
                 hicache_size=120,
-                hicache_mamba_size=0,
+                hicache_mamba_full_memory_ratio=None,
             ),
         ):
             kv_gb, mamba_gb = _split_mamba_hicache_size(120, (kv_pool,), mamba_pool)
