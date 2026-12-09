@@ -322,6 +322,16 @@ class TestWindowRingSizing(CustomTestCase):
         )
         self.assertEqual(filled[-1], ([3, 2], [9, 300]))
         self.assertEqual(len(joins), 2)
+        # A streaming session's later turn prefills into its held row 1 with the
+        # same generation; its new positions reach only the pool, so it refills.
+        ring.mark_unfilled([reqs[0]])
+        self.assertEqual(
+            ring.fill_new_requests(
+                reqs, torch.tensor([1, 3, 2]), torch.tensor([341, 9, 300]), generation
+            ),
+            1,
+        )
+        self.assertEqual(filled[-1], ([1], [341]))
 
 
 if __name__ == "__main__":

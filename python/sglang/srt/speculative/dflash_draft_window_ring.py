@@ -22,7 +22,9 @@ Writers, all into the same rows the attention reads:
   first draft position out of the pool (each rank gathers the window rows it
   owns, one DCP all-gather, every rank writes all of them). A slot counts as
   new once per allocation (``req_generation``): after a prefill, a PD transfer,
-  a prefix-cache hit or a retraction alike.
+  a prefix-cache hit or a retraction alike. A prefill into a held row (a
+  streaming session's later turn) keeps the generation, so it marks the slot
+  unfilled itself (``mark_unfilled``).
 
 The sharded pool stays the draft KV's source of truth (radix cache, HiCache, PD
 transfer), so the server's KV token capacity is the one without the ring, less
@@ -173,6 +175,15 @@ class DFlashDraftWindowRing:
         self, req_pool_indices: torch.Tensor, positions: torch.Tensor, block_size: int
     ) -> torch.Tensor:
         return self.ring.block_locs(req_pool_indices, positions, block_size)
+
+    def mark_unfilled(self, reqs: Sequence) -> None:
+        """A prefill wrote these requests' new draft KV only to the pool: refill
+        their windows on their next decode round."""
+        if reqs:
+            slots = torch.tensor(
+                [req.kv.req_pool_idx for req in reqs], dtype=torch.int64
+            )
+            self._filled_generation[slots] = -1
 
     def fill_new_requests(
         self,

@@ -3529,6 +3529,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
             )
 
+            if self.draft_window_ring is not None:
+                self.draft_window_ring.mark_unfilled(batch.reqs)
+
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
