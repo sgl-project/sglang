@@ -19,6 +19,7 @@ Life cycle of a request in the decode server
 """
 
 from __future__ import annotations
+from sglang.srt.managers.msfp_lengthblind import sched_max_new as _lb_max_new  # msfp lengthblind
 
 import contextlib
 import hashlib
@@ -691,7 +692,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             allocated_tokens + self.num_reserved_decode_tokens,
             pre_alloc_fill_len(req)
             - prefix_len
-            + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
+            + min(_lb_max_new(req), CLIP_MAX_NEW_TOKEN)
             - retractable_tokens,
         )
 
@@ -1929,7 +1930,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 _, window_required = self._prealloc_required(decode_req.req)
                 window_lens = self._window_tails(pre_alloc_fill_len(decode_req.req))
                 max_new_tokens = min(
-                    decode_req.req.sampling_params.max_new_tokens,
+                    _lb_max_new(decode_req.req),
                     CLIP_MAX_NEW_TOKEN,
                 )
                 # Each window grows by the request's decode until it is full,
@@ -2791,7 +2792,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         stats = self._host_staged_admission_stats
         if stats is None or stats.max_req_tokens is None:
             max_req_tokens = max(
-                min(x.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
+                min(_lb_max_new(x), CLIP_MAX_NEW_TOKEN)
                 + len(x.origin_input_ids)
                 for x in self.scheduler.running_batch.reqs
             )
@@ -2959,7 +2960,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if stats is None or stats.max_window_req_tokens is None:
                 max_window_req_tokens = {}
                 for x in running:
-                    max_new = min(x.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
+                    max_new = min(_lb_max_new(x), CLIP_MAX_NEW_TOKEN)
                     tails = self._window_tails(len(x.origin_input_ids))
                     for name, tail in tails.items():
                         max_window_req_tokens[name] = max(
