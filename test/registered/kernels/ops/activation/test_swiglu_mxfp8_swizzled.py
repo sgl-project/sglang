@@ -47,6 +47,37 @@ def _poison_scale_alloc(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(swiglu_mxfp8_swizzled, "_alloc", poisoned)
 
 
+@pytest.mark.parametrize("oai", [False, True], ids=["silu", "swiglu_oai"])
+def test_nonfinite_swizzled_scale(oai: bool) -> None:
+    hidden = torch.ones((1, 256), dtype=torch.bfloat16, device="cuda")
+    gate, up = hidden.chunk(2, dim=-1)
+    gate[0, 31] = -torch.inf
+    gate[0, 64] = torch.nan
+    up[0, 127] = torch.nan
+
+    if oai:
+        _, scales = swiglu_oai_mxfp8(hidden, 1.702, 7.0)
+    else:
+        _, scales = silu_mul_mxfp8(hidden)
+
+    assert scales[:4].tolist() == [0xFF, 119 if oai else 118, 0xFF, 0xFF]
+
+
+def test_deepgemm_nonfinite_scale_matches_group_quant() -> None:
+    hidden = torch.ones((2, 256), dtype=torch.bfloat16, device="cuda")
+    gate, up = hidden.chunk(2, dim=-1)
+    gate[0, 0] = -torch.inf
+    up[0, 32:64] = torch.nan
+    ref = swiglu_no_interleaved_with_alpha_and_limit(hidden, 1.702, 7.0)
+    _, expected = sglang_per_token_group_quant_fp8(
+        ref, 32, column_major_scales=True, scale_tma_aligned=True, scale_ue8m0=True
+    )
+
+    _, scales = swiglu_oai_mxfp8_deepgemm(hidden, 1.702, 7.0)
+
+    assert torch.equal(scales, expected)
+
+
 @pytest.mark.parametrize("rows", [1, 7, 128, 333])
 @pytest.mark.parametrize("n", [768, 1056])
 @pytest.mark.parametrize("scale", [1e-3, 1.0, 30.0])
