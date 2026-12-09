@@ -7716,6 +7716,24 @@ class TestQwen4Serving(CustomTestCase):
             [("Working on it. ", None)],
         )
 
+    def test_abort_while_arguments_stream_sends_no_empty_remainder(self):
+        """An aborted call is not a completed call with empty arguments."""
+        chat = self._chat(reasoning_parser=None)
+        request = self._tool_request(stream=True)
+        parser = FunctionCallParser(request.tools, "qwen4")
+        parser.parse_stream_chunk(
+            "Working on it. <tool_call>\n<function=run_shell>\n"
+            "<parameter=command>\necho hi\n"
+        )
+
+        # A graceful abort skips the terminal flush, so the call is still
+        # reserved when the final remainder check runs.
+        chunk = chat._check_for_unstreamed_tool_args(
+            parser, {"meta_info": {"id": "chatcmpl-test"}}, request, 0, 0
+        )
+
+        self.assertIsNone(chunk)
+
     def test_call_unfinished_at_a_natural_stop_is_a_typed_error(self):
         """A turn the model ended inside a call is not a silent `stop`."""
         chat = self._chat(reasoning_parser=None)

@@ -3933,6 +3933,19 @@ class OpenAIServingChat(OpenAIServingBase):
                     logger.warning("Request %s: %s", content["meta_info"]["id"], e)
                     raise
 
+        # A call first seen in the terminal chunk can still be dropped by the
+        # flush; emitting its name and prefix would leave an unusable call.
+        incomplete = (
+            _incomplete_tool_call_indices(parser)
+            if flush and self.tool_call_parser == "qwen4"
+            else set()
+        )
+        unseen_incomplete = {
+            call.tool_index
+            for _, calls in segments
+            for call in calls
+            if call.name and call.tool_index in incomplete
+        }
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
         for normal_text, calls in segments:
             # Yield normal text
@@ -3968,6 +3981,8 @@ class OpenAIServingChat(OpenAIServingBase):
 
             # Yield tool calls
             for call_item in calls:
+                if call_item.tool_index in unseen_incomplete:
+                    continue
                 # Mark that this choice has tool calls
                 has_tool_calls[index] = True
 

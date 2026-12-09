@@ -155,22 +155,13 @@ def _unicode_escape(buffer: str, i: int) -> Optional[Tuple[str, int]]:
     return chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)), i + 12
 
 
-def decode_custom_tool_input_prefix(buffer: str) -> str:
-    """Longest fully decodable prefix of the payload in a partial argument buffer.
-
-    Streaming tool-call parsers hand out argument JSON in fragments, so the
-    payload is un-escaped incrementally to keep ``custom_tool_call_input``
-    deltas in step with the value the item finally reports.
-    """
-    start = _payload_start(buffer)
-    if start is None:
-        return ""
+def _decode_json_string_prefix(buffer: str, start: int) -> Tuple[str, int, bool]:
     out = []
     i, n = start, len(buffer)
     while i < n:
         ch = buffer[i]
         if ch == '"':
-            break
+            return "".join(out), i + 1, True
         if ch != "\\":
             out.append(ch)
             i += 1
@@ -190,7 +181,45 @@ def decode_custom_tool_input_prefix(buffer: str) -> str:
             i = decoded[1]
             continue
         break
-    return "".join(out)
+    return "".join(out), i, False
+
+
+def decode_custom_tool_input_prefix(buffer: str) -> str:
+    """Longest fully decodable payload prefix in a partial argument buffer."""
+    start = _payload_start(buffer)
+    return "" if start is None else _decode_json_string_prefix(buffer, start)[0]
+
+
+class CustomToolInputDecoder:
+    """Decode only newly received shim-input characters across JSON fragments."""
+
+    def __init__(self) -> None:
+        self._markers = (f'"{CUSTOM_TOOL_INPUT_KEY}"', ":", '"')
+        self._marker_index = 0
+        self._pending = ""
+        self._closed = False
+
+    def feed(self, text: str) -> str:
+        """Return new payload characters, retaining incomplete JSON escapes."""
+        if self._closed:
+            return ""
+        buffer = self._pending + text
+        while self._marker_index < len(self._markers):
+            marker = self._markers[self._marker_index]
+            at = buffer.find(marker)
+            if at < 0:
+                self._pending = buffer[-(len(marker) - 1) :] if len(marker) > 1 else ""
+                return ""
+            buffer = buffer[at + len(marker) :]
+            self._marker_index += 1
+        decoded, consumed, closed = _decode_json_string_prefix(buffer, 0)
+        self._pending = buffer[consumed:]
+        # A surrogate pair is the longest JSON escape (12 characters). Beyond
+        # that, an undecodable fragment cannot become valid by appending text.
+        self._closed = closed or len(self._pending) >= 12
+        if self._closed:
+            self._pending = ""
+        return decoded
 
 
 DEVELOPER_BLOCK_LABEL = "Developer instructions:"

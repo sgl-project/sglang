@@ -1297,6 +1297,7 @@ class Qwen4Detector(BaseFormatDetector):
                     parameters=parameters,
                 )
                 self.prev_tool_call_arr[tool_index] = call
+                self.incomplete_tool_call_indices.discard(tool_index)
                 return item if item.name is not None or item.parameters else None
         # Serving logs the error with its request when it raises it.
         logger.debug("%s; the block is dropped", error)
@@ -1334,6 +1335,7 @@ class Qwen4Detector(BaseFormatDetector):
             self.current_tool_id += 1
             self.current_tool_name_sent = True
             self._reserve(self.current_tool_id)
+            self.incomplete_tool_call_indices.add(self.current_tool_id)
             calls.append(
                 ToolCallItem(
                     tool_index=self.current_tool_id,
