@@ -341,11 +341,7 @@ class TransformerCorrector(nn.Module):
                 res_in=attended.view(rows, width),
                 w_res=block.self_out_t,
                 x_out=after_self,
-                **(
-                    {"x_row_stride": 2 * width, "x_row_offset": width}
-                    if stream1_only
-                    else {}
-                ),
+                stream1_only=stream1_only,
             )
             if context_ring is not None:
                 attended = corrector_context_attention_ring(

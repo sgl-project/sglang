@@ -238,10 +238,10 @@ def corrector_norm_gemm(
     token_table: torch.Tensor | None = None,
     previous: torch.Tensor | None = None,
     slot_inputs: torch.Tensor | None = None,
-    x_row_stride: int | None = None,
-    x_row_offset: int = 0,
+    stream1_only: bool = False,
 ) -> torch.Tensor:
-    """rmsnorm(streams) @ w_out, [rows, out], after an optional residual or gather."""
+    """rmsnorm(streams) @ w_out, [rows, out], after an optional residual or gather;
+    with stream1_only, of stream 1 of x's [requests, 2, width] alone."""
     x_rows, width = _check_streams(x)
     out_width = w_out.shape[1]
     assert w_out.shape[0] == width and w_out.is_contiguous()
@@ -254,14 +254,11 @@ def corrector_norm_gemm(
     assert out_cols % out_tile == 0, out_width
     has_res, has_gather = res_in is not None, token_table is not None
     assert not (has_res and has_gather)
-    if x_row_stride is not None:
-        assert has_res and x_out is not None
-        rows = res_in.shape[0]
-        assert 0 < rows <= x_rows
+    if stream1_only:
+        assert has_res and x_rows % 2 == 0
+        rows, x_row_stride, x_row_offset = x_rows // 2, 2 * width, width
     else:
-        rows = x_rows
-        x_row_stride = width
-        assert x_row_offset == 0
+        rows, x_row_stride, x_row_offset = x_rows, width, 0
     out = x.new_empty((rows, out_cols))
     # The residual streams x + res_in @ w_res go to x_out.
     if has_res:
