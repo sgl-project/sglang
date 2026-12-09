@@ -1312,7 +1312,10 @@ class Scheduler(
         parallel = get_parallel()
         _, _, pp_size, tp_size = _calculate_rank_ranges(parallel.node_rank)
         ranks_per_replica = pp_size * tp_size
-        replica_rank = (parallel.dp_rank or 0) if parallel.dp_size > 1 else 0
+        # Only independent replicas on this node add local workers. Attention
+        # DP is already represented by the node's TP rank range.
+        local_dp_size = max(1, parallel.dp_size // parallel.nnodes)
+        replica_rank = (parallel.dp_rank or 0) % local_dp_size
         local_rank = local_worker_gpu_id(
             0,
             1,
@@ -1326,7 +1329,7 @@ class Scheduler(
             JitPrewarmInputs(model_config=self.model_config),
             gpu_id=get_device().gpu_id,
             local_rank=local_rank,
-            local_world_size=ranks_per_replica * parallel.dp_size,
+            local_world_size=ranks_per_replica * local_dp_size,
         )
 
     def init_model_worker(self):

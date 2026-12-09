@@ -23,6 +23,39 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestSchedulerHiCacheEvents(unittest.TestCase):
+    def test_prewarm_uses_node_local_ranks(self):
+        for nnodes, node_rank, dp_size, dp_rank, tp_size, tp_rank, rank, size in (
+            (1, 0, 2, 1, 2, 1, 3, 4),
+            (2, 1, 1, 1, 8, 4, 0, 4),
+            (2, 1, 2, 1, 8, 4, 0, 4),
+        ):
+            with (
+                self.subTest(nnodes=nnodes, dp_size=dp_size),
+                patch.object(
+                    scheduler,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        nnodes=nnodes,
+                        node_rank=node_rank,
+                        dp_size=dp_size,
+                        dp_rank=dp_rank,
+                        tp_size=tp_size,
+                        tp_rank=tp_rank,
+                        pp_size=1,
+                        pp_rank=0,
+                    ),
+                ) as parallel,
+                patch("sglang.srt.entrypoints.engine.get_parallel", parallel),
+                patch.object(
+                    scheduler, "get_device", return_value=SimpleNamespace(gpu_id=0)
+                ),
+                patch.object(scheduler.JitPrewarm, "start") as start,
+            ):
+                self.scheduler.model_config = object()
+                self.scheduler.init_jit_prewarm()
+                self.assertEqual(start.call_args.kwargs["local_rank"], rank)
+                self.assertEqual(start.call_args.kwargs["local_world_size"], size)
+
     def setUp(self):
         self.calls = Mock()
         self.scheduler = s = Scheduler.__new__(Scheduler)
