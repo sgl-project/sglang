@@ -490,6 +490,9 @@ def register_dispatcher(dispatcher, group) -> None:
     if not (moex_tail_enabled() or frecv_enabled()):
         return
     install_hooks()
+    from sglang.srt.layers.moe import sm103_moe_fc1_prefetch as _fc1_pf
+
+    _fc1_pf.warm()
     comm = getattr(dispatcher, "moe_a2a", None)
     if comm is None or not _comm_sentinel_enabled(comm):
         return
@@ -498,6 +501,9 @@ def register_dispatcher(dispatcher, group) -> None:
         _moex_module()
         _counters_for(torch.device("cuda", torch.cuda.current_device()), 512)
         _side_stream(torch.device("cuda", torch.cuda.current_device()))
+        from sglang.srt.layers.moe import sm103_moe_fc2_lamport_push as _fc2_push
+
+        _fc2_push.warm()
     if frecv_enabled() and _comm_sentinel_format(comm) == "NVFP4":
         _frecv_mcta_module()
         key = (comm.ep_rank, comm.ep_size, int(dispatcher.hidden_size))
@@ -625,7 +631,7 @@ def _hooked_moe_unpermute(
         if disp is not None:
             comm = getattr(disp, "active_moe_a2a", None)
             rnd = getattr(comm, "_round", None) if comm is not None else None
-            if rnd is not None and _fits_moex_tail(
+            _fits = rnd is not None and _fits_moex_tail(
                 permuted_input,
                 output,
                 expanded_idx_to_permuted_idx,
@@ -635,7 +641,13 @@ def _hooked_moe_unpermute(
                 input_is_expanded,
                 comm,
                 rnd,
-            ):
+            )
+            from sglang.srt.layers.moe import sm103_moe_fc2_lamport_push as _fc2_push
+
+            _fc2_push.on_moe_unpermute(
+                disp, permuted_input, expanded_idx_to_permuted_idx, fits_moex_tail=_fits
+            )
+            if _fits:
                 _STASHED_UNFINALIZED[id(disp)] = (
                     permuted_input,
                     expanded_idx_to_permuted_idx,
@@ -678,8 +690,16 @@ def _hooked_moe_sort(*args, **kwargs):
                 m,
                 tile_dim,
             )
-            return pending[3].routing()
-    return _ORIG_MOE_SORT(*args, **kwargs)
+            _sort_res = pending[3].routing()
+            from sglang.srt.layers.moe import sm103_moe_fc2_lamport_push as _fc2_push
+
+            _fc2_push.record_moe_sort_result(_sort_res[2], _sort_res[3])
+            return _sort_res
+    _sort_res = _ORIG_MOE_SORT(*args, **kwargs)
+    from sglang.srt.layers.moe import sm103_moe_fc2_lamport_push as _fc2_push
+
+    _fc2_push.record_moe_sort_result(_sort_res[2], _sort_res[3])
+    return _sort_res
 
 
 def install_hooks() -> None:
@@ -691,12 +711,16 @@ def install_hooks() -> None:
     import flashinfer.fused_moe.cute_dsl.blackwell.moe_finalize as fi_fin
     import flashinfer.fused_moe.cute_dsl.fused_moe as fi_fused
 
+    from sglang.srt.layers.moe import sm103_moe_fc2_lamport_push as _fc2_push
+
     if moex_tail_enabled() and _ORIG_MOE_UNPERMUTE is None:
         _ORIG_MOE_UNPERMUTE = fi_fin.moe_unpermute
         fi_fin.moe_unpermute = _hooked_moe_unpermute
-    if frecv_enabled() and _ORIG_MOE_SORT is None:
+    if (frecv_enabled() or _fc2_push.fc2_push_enabled()) and _ORIG_MOE_SORT is None:
         _ORIG_MOE_SORT = fi_fused.moe_sort
         fi_fused.moe_sort = _hooked_moe_sort
+    if moex_tail_enabled() and _fc2_push.fc2_push_enabled():
+        _fc2_push.install_fc2_push_hook()
     _HOOKS_INSTALLED = True
 
 
@@ -711,6 +735,9 @@ def set_active_dispatcher(dispatcher) -> None:
 def clear_active_dispatcher() -> None:
     _ACTIVE_DISPATCHER[0] = None
     _PENDING_CUTE_SLOT[0] = None
+    from sglang.srt.layers.moe import sm103_moe_fc2_lamport_push as _fc2_push
+
+    _fc2_push.clear_step_state()
 
 
 def has_stashed_unfinalized(dispatcher) -> bool:
@@ -828,6 +855,18 @@ def try_frecv_dispatch(
 
     x_u8 = x.view(torch.uint8) if x.dtype != torch.uint8 else x
     sf_u8 = x_sf.view(torch.uint8) if x_sf.dtype != torch.uint8 else x_sf
+
+    from sglang.srt.layers.moe import sm103_moe_fc1_prefetch as _fc1_pf
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+        is_in_breakable_cuda_graph as _is_brk_cg,
+    )
+
+    _fc1_pf.launch_for_dispatcher(
+        dispatcher,
+        T,
+        _PENDING_EV,
+        allow_side_stream=not _is_brk_cg(),
+    )
 
     r_ctas = frecv_mcta_route_ctas(ep)
     r_thr = frecv_mcta_threads()
@@ -974,31 +1013,71 @@ def try_fused_combine(
             _SHARED_FOLDED[0] = True
 
     sl = moex_source_lanes(comm.ep_size, T, H)
-    _moex_module().k1_moex_fin_push(
-        permuted_input,
-        topk_scales,
-        e2p,
-        own_out,
-        comm.workspace,
-        lay.combine_landing,
-        lay.mask,
-        counters,
-        comm.ep_rank,
-        comm.ep_size,
-        T,
-        1,  # KSPLIT=1: exact ascending k=0..7 FP32 FMA matching MoeFinalizeKernel
-        own_out,  # unused when dry=False
-        False,  # dry
-        enable_pdl and lay.pdl,
-        output,
-        local_num_tokens,
-        True,  # full=True (fused push + receive + reduce + optional shared add)
-        lay.state,
-        lay.ttr,
-        lay.timeout,
-        shared_tensor,
-        sl,
-    )
+    from sglang.srt.layers.moe import sm103_moe_fc2_lamport_push as _fc2_push
+
+    _fc2_push_info = _fc2_push.pop_stashed_fc2_push(dispatcher)
+    if _fc2_push_info is not None:
+        _fc2_push_own, _fc2_push_frecv = _fc2_push_info
+        if int(own_out.data_ptr()) != _fc2_push_own:
+            raise RuntimeError(
+                "sm103_moe_fc2_lamport_push: FC2 pushed own rows into a different combine input buffer"
+            )
+        _tail_kind = _fc2_push.run_fin_push_skip_single(
+            permuted_input=permuted_input,
+            topk_scales=topk_scales,
+            e2p=e2p,
+            own_out=own_out,
+            workspace=comm.workspace,
+            combine_landing=lay.combine_landing,
+            mask_offset=lay.mask,
+            counters=counters,
+            ep_rank=comm.ep_rank,
+            ep_size=comm.ep_size,
+            tokens_per_rank=T,
+            enable_pdl=enable_pdl and lay.pdl,
+            output=output,
+            local_num_tokens=local_num_tokens,
+            state_offset=lay.state,
+            ttr_offset=lay.ttr,
+            timeout_cycles=lay.timeout,
+            shared_tensor=shared_tensor,
+            skip_single=True,
+        )
+        _log_once(
+            f"fc2_push_tail_{T}_{_tail_kind}_{shared_tensor is not None}_{_fc2_push_frecv}",
+            "sm103_moe_fc2_lamport_push: skip_single finPush engaged (kind=%s, T=%d, local=%d, fold_shared=%s, frecv=%s)",
+            _tail_kind,
+            T,
+            local_num_tokens,
+            shared_tensor is not None,
+            _fc2_push_frecv,
+        )
+    else:
+        _moex_module().k1_moex_fin_push(
+            permuted_input,
+            topk_scales,
+            e2p,
+            own_out,
+            comm.workspace,
+            lay.combine_landing,
+            lay.mask,
+            counters,
+            comm.ep_rank,
+            comm.ep_size,
+            T,
+            1,  # KSPLIT=1: exact ascending k=0..7 FP32 FMA matching MoeFinalizeKernel
+            own_out,  # unused when dry=False
+            False,  # dry
+            enable_pdl and lay.pdl,
+            output,
+            local_num_tokens,
+            True,  # full=True (fused push + receive + reduce + optional shared add)
+            lay.state,
+            lay.ttr,
+            lay.timeout,
+            shared_tensor,
+            sl,
+        )
     _log_once(
         f"moex_tail_{T}_{H}_{shared_tensor is not None}_{'frecv' in rnd}_{sl}",
         "k1_moex_tail: fused finalize+combine engaged (ep=%d, T=%d, H=%d, local=%d, sl=%d, fold_shared=%s, frecv=%s)",
