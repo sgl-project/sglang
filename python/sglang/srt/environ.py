@@ -2678,6 +2678,8 @@ class Envs:
     # Sliding-layer verify on the FlyDSL kernel (fixed splits over the window), from 16 requests at 4 KV heads per
     # rank and 48 at 2; Triton below.
     SGLANG_ROCM_MUSE_VERIFY_SWA_FLYDSL = EnvBool(True)
+    # Single-kernel fused gfx950 HIP SWA verify (in-WG/cross-WG split-K + RMSNorm + sigmoid gate).
+    SGLANG_ROCM_MUSE_FUSED_SWA_VERIFY = EnvBool(True)
     # Verify kernels: sliding layers split-KV (<= 8 requests) / GQA-folded
     # (> 8); full layers two-KV-head kernel, else GQA-folded from 8 requests.
     SGLANG_ROCM_MUSE_VERIFY_SWA_SPLITKV = EnvBool(True)
