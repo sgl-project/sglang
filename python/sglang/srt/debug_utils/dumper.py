@@ -1,10 +1,12 @@
 import enum
 import functools
 import json
+import linecache
 import os
 import random
 import re
 import socket
+import sys
 import threading
 import time
 import traceback
@@ -149,6 +151,9 @@ class DumperConfig(_BaseConfig):
     collective_timeout: int = 60
     server_port: str = "-1"
     non_intrusive_mode: str = "core"
+    structure_enable: bool = False
+    structure_collect_stack: bool = True
+    structure_max_forwards: int = 1
     source_patcher_config: Optional[str] = None
     grafter_enable: bool = False
     grafter_role: str = ""  # required if enabled: "baseline" or "target"
@@ -440,6 +445,16 @@ class _Dumper:
         self._non_intrusives.clear()
         self._state = _DumperState()
 
+    def flush_structure(self) -> dict:
+        """Write the module-structure JSONs captured so far (also done
+        automatically once the per-model capture budget is spent)."""
+        dirs = [
+            str(path)
+            for non_intrusive in self._non_intrusives
+            if (path := non_intrusive.flush_structure(reason="manual", force=True))
+        ]
+        return {"dirs": dirs}
+
     @contextmanager
     def capture_output(self):
         assert self._state.captured_output_data is None
@@ -584,6 +599,7 @@ class _Dumper:
     ) -> None:
         self._ensure_exp_name()
         self._state.dump_index += 1
+        self._bind_structure_dump(dump_index=self._state.dump_index, name=tags["name"])
 
         rank = _get_rank()
         full_kwargs = dict(
@@ -637,6 +653,26 @@ class _Dumper:
 
     # ------------------------------- private :: misc ---------------------------------
 
+    def _bind_structure_dump(self, *, dump_index: int, name: str) -> None:
+        """Attribute a dump to whichever module is currently executing.
+
+        Resolved through the shared `_active_structure` claim stack, which the
+        root wrapper pushes and pops, so exactly one tracker can claim a dump.
+        Asking every tracker for its own `current_node` instead double-counts
+        whenever one registered model runs inside another, and mis-attributes
+        whenever a previous model's forward raised and left a stale module
+        stack behind (see `_ActiveStructure`).
+        """
+        tracker = _active_structure.tracker
+        if tracker is None:
+            return
+        tracker.bind_dump(dump_index=dump_index, name=name)
+
+    def _structure_out_dir(self) -> Optional[Path]:
+        if self._config.exp_name is None:
+            return None
+        return Path(self._config.dir) / self._config.exp_name
+
     @cached_property
     def _static_meta(self) -> dict:
         return _compute_static_meta()
@@ -648,6 +684,504 @@ class _Dumper:
             )
             self.configure(exp_name=name)
             _log(f"Choose exp_name={name}")
+
+
+# -------------------------------------- structure tracker ------------------------------------------
+
+# Frames belonging to the dumper itself or to torch's own module dispatch are
+# noise in a user-facing call stack.
+_STACK_FILTER = (
+    "/debug_utils/dumper.py",
+    "/torch/nn/modules/module.py",
+    "/torch/_dynamo/",
+    "/torch/_functorch/",
+)
+
+_STRUCTURE_SUBDIR = "_structure"
+
+
+def _build_node_key(module_name: str, cls_name: str) -> str:
+    """Return the call-count-free prefix of a node id (ends with a dot)."""
+    if module_name:
+        return f"{module_name}.{cls_name}."
+    return f"{cls_name}."
+
+
+def _is_name_ancestor(ancestor: str, name: str) -> bool:
+    """Whether dotted `ancestor` encloses dotted `name` in the module tree.
+
+    The root module's name is the empty string, which encloses everything.
+    """
+    if ancestor == "":
+        return True
+    return name == ancestor or name.startswith(ancestor + ".")
+
+
+_CONTAINER_TYPES = (
+    torch.nn.ModuleList,
+    torch.nn.ModuleDict,
+    torch.nn.ParameterList,
+    torch.nn.ParameterDict,
+)
+
+
+def _walk_module_tree(model) -> tuple:
+    """One pass over the model for the two name tables the tracker needs.
+
+    Returns `(module_types, aliases)`:
+
+    * `module_types`: `{dotted name: class name}`, used to rebuild an ancestor
+      that was invoked as `child.forward(x)` and so never got a hook. Pure
+      containers are left out -- their `forward` is never called, so minting a
+      node for one would invent a call that did not happen.
+    * `aliases`: `{(parent name, id(child)): child's name under that parent}`,
+      used to name a shared instance after the attribute its caller reached it
+      by. `None` marks a key with two candidate names, i.e. one parent holding
+      the same object under two attributes: torch reports nothing that tells
+      those calls apart, so the tracker keeps the hook's own name there.
+
+    The ids stay valid because the model owns these submodules for as long as
+    the hooks are installed.
+    """
+    module_types: dict = {}
+    aliases: dict = {}
+    for parent_name, parent in model.named_modules():
+        if not isinstance(parent, _CONTAINER_TYPES):
+            module_types[parent_name] = type(parent).__name__
+        for child_name, child in parent.named_children():
+            full = f"{parent_name}.{child_name}" if parent_name else child_name
+            key = (parent_name, id(child))
+            if key in aliases and aliases[key] != full:
+                aliases[key] = None
+            else:
+                aliases[key] = full
+    return module_types, aliases
+
+
+class _ActiveStructure(threading.local):
+    """Which tracker's root forward is executing on *this* thread.
+
+    Shared by every tracker in the process, deliberately: a dump belongs to
+    exactly one graph, and polling each tracker's own `current_node` is not a
+    safe way to decide which.
+
+    Two ways that polling goes wrong, both observed in testing:
+    * Nested models. A diffusion pipeline root calls a separately registered
+      sub-model; while the sub-model runs, the outer tracker's `current_node`
+      is still set, so every dump is recorded into *both* graphs.
+    * A forward that raised. Torch forward hooks do not fire when the wrapped
+      forward raises, so the tracker keeps a stale module stack -- and under
+      speculative decoding the next model runs on the same thread and its
+      dumps land in the crashed model's `node_index` too.
+
+    A stack rather than a single slot, because nesting is the normal case for
+    composed pipelines: the root wrapper pushes on entry and pops in a
+    `finally`, so an inner model's dumps go only to the inner graph and the
+    outer model gets the thread back -- even if the inner forward raised.
+    """
+
+    stack: Optional[list] = None
+
+    def push(self, tracker) -> None:
+        if self.stack is None:
+            self.stack = []
+        self.stack.append(tracker)
+
+    def pop(self) -> None:
+        if self.stack:
+            self.stack.pop()
+
+    @property
+    def tracker(self):
+        return self.stack[-1] if self.stack else None
+
+
+_active_structure = _ActiveStructure()
+
+
+class _StructureTracker:
+    """Records executed module nesting, call counts and Python call stacks.
+
+    The dumper answers "what tensor did module X produce"; this tracker answers
+    "who called X, how many times, and from which line of Python".
+
+    One instance per `_NonIntrusiveDumper` (i.e. per registered model, so a
+    speculative-decoding setup gets a separate tracker for target and draft).
+    All public methods are no-ops once the capture budget is spent, so the
+    hooks can call them unconditionally.
+
+    The emitted JSON files are:
+    * `construct_rank<R>.json`: `{child_node_id: parent_node_id_or_null}`
+    * `stack_rank<R>.json`: deduplicated Python call stacks
+    * `node_index_rank<R>.json`: graph nodes joined to their `.pt` files
+    """
+
+    def __init__(
+        self,
+        *,
+        out_dir: Callable[[], Optional[Path]],
+        label: str = "",
+        collect_stack: bool = True,
+        max_forwards: int = 4,
+        module_types: Optional[dict] = None,
+        aliases: Optional[dict] = None,
+    ):
+        self._out_dir = out_dir
+        self._label = label
+        self._collect_stack = collect_stack
+        self._max_forwards = max_forwards
+        # {dotted module name: class name}, from the one-time named_modules()
+        # walk at registration. Used to rebuild an ancestor that torch skipped
+        # because it was invoked as `child.forward(x)` instead of `child(x)`.
+        self._module_types: dict = module_types or {}
+        # {(parent module name, id(child module)): child's name under *that*
+        # parent}. `named_modules()` deduplicates shared instances, so a module
+        # reachable under several names is only ever hooked under the first of
+        # them (Qwen-style `rotary_emb`, tied heads, shared experts). This map
+        # restores the name that fits the caller. Keys with more than one
+        # candidate name are stored as None: when one parent reaches the same
+        # object twice under two attributes, nothing at the torch level
+        # distinguishes the calls, so we keep the hook's own name.
+        self._aliases: dict = aliases or {}
+
+        self._lock = threading.Lock()
+        self._local = threading.local()
+        self._armed = True
+        self._flushed = False
+        self._forward_seq = 0
+
+        # {child_node_id: parent_node_id_or_null}
+        self.module_node: dict[str, Optional[str]] = {}
+        # {stack_tuple: [node_id, ...]} -- reverse index, deduped by stack
+        self.cache_stack: dict[tuple, list] = {}
+        # {node_id: {"dump_indexes": [...], "dump_names": [...]}}
+        self.node_index: dict[str, dict] = {}
+        self._call_count: dict[str, int] = {}
+
+    # ------------------------------- state ---------------------------------
+
+    @property
+    def armed(self) -> bool:
+        """Whether runtime capture is still active."""
+        return self._armed
+
+    def disarm(self) -> None:
+        """Stop runtime capture (budget spent, or explicitly turned off)."""
+        self._armed = False
+
+    def reset_stack(self) -> None:
+        """Drop this thread's module stack.
+
+        Called from the root wrapper's `finally`, so a forward that raised
+        part-way cannot leave `current_node` pointing at a module that is no
+        longer executing. `new_forward` also clears the stack, but that only
+        helps the tracker that gets to run again; the one that raised may not
+        be the next to execute.
+        """
+        self._local.stack = []
+
+    @property
+    def _stack(self) -> list:
+        """Per-thread module stack (sglang runs forwards on worker threads).
+
+        Entries are `(node_id, module_name, synthetic, hook_name)` tuples.
+        `module_name` is the name this call is recorded under and may be an
+        alias of the name the hook was registered with; `hook_name` is the
+        registration name, which is what `leave_module` matches on, and is
+        None for synthetic entries so a real module can never pop one.
+        `synthetic` marks the nodes this tracker invented for an ancestor that
+        never got a hook (see `_rebuild_skipped_ancestors`).
+        """
+        stack = getattr(self._local, "stack", None)
+        if stack is None:
+            stack = []
+            self._local.stack = stack
+        return stack
+
+    @property
+    def current_node(self) -> Optional[str]:
+        """Node id of the module currently executing on this thread."""
+        stack = getattr(self._local, "stack", None)
+        return stack[-1][0] if stack else None
+
+    # ------------------------------- capture -------------------------------
+
+    def new_forward(self) -> None:
+        """Called from the root pre-hook: start a fresh, clean module stack.
+
+        Clearing here (rather than relying on balanced pop) means an exception
+        thrown mid-forward cannot leak a stale parent into the next forward.
+
+        The budget is also spent here, on the way *in*. Doing it on the way out
+        would leak it: the pre-hook always runs, the post-hook only runs when
+        the forward returns, so a model whose forward keeps raising (repeated
+        OOM, a bad shape, a failing kernel) would never disarm and never flush,
+        and the graph would keep growing one failed call at a time.
+        """
+        if not self._armed:
+            return
+        self._local.stack = []
+        with self._lock:
+            if self._forward_seq >= self._max_forwards:
+                spent = True
+            else:
+                self._forward_seq += 1
+                spent = False
+        if spent:
+            self._armed = False
+            self.flush(reason="budget")
+
+    def _new_node(self, module_name: str, cls_name: str, parent: Optional[str]) -> str:
+        """Mint a node id and record its parent edge. Caller holds `_lock`."""
+        key = _build_node_key(module_name, cls_name)
+        index = self._call_count.get(key, -1) + 1
+        self._call_count[key] = index
+        node_id = f"{key}forward.{index}"
+        self.module_node[node_id] = parent
+        return node_id
+
+    def _rebuild_skipped_ancestors(self, stack: list, module_name: str) -> None:
+        """Repair the stack when torch never saw an intervening ancestor.
+
+        torch's forward hooks fire from `Module.__call__` only, so a module
+        invoked as `self.mid.forward(x)` is invisible: without repair its
+        children attach to *its* parent, which is not a missing node but a
+        parent/child edge that never happened, and the consumer cannot tell.
+
+        Two steps, both deliberately conservative:
+
+        1. Drop synthetic tops that do not enclose the incoming module. They
+           are this tracker's own invention and have no post-hook to pop them,
+           so a real sibling called afterwards would otherwise inherit them.
+           Only synthetic entries are dropped -- a hook-derived frame is
+           evidence and is never discarded on the strength of a name.
+        2. If the top *strictly* encloses the incoming module by name yet is
+           not its parent, the names in between were bypassed: mint a node for
+           each and chain them. Strict enclosure is the only case treated as
+           evidence of a skip. A call from somewhere else in the tree (a layer
+           invoking `self.model.embed_tokens`, a shared expert) is a genuine
+           caller/callee edge, and names must not override it.
+        """
+        while (
+            stack and stack[-1][2] and not _is_name_ancestor(stack[-1][1], module_name)
+        ):
+            stack.pop()
+        if not stack:
+            return
+        top_name = stack[-1][1]
+        parent_name = module_name.rpartition(".")[0]
+        if top_name == parent_name or not _is_name_ancestor(top_name, module_name):
+            return
+        tail = module_name[len(top_name) :].lstrip(".") if top_name else module_name
+        missing = tail.split(".")[:-1]
+        prefix = top_name
+        for part in missing:
+            prefix = f"{prefix}.{part}" if prefix else part
+            cls_name = self._module_types.get(prefix)
+            if cls_name is None:
+                # Nothing hookable at this path segment -- a pure container
+                # (`ModuleList`/`ModuleDict`, whose `forward` is never called)
+                # or a plain attribute. There is no call to represent, so walk
+                # through it rather than invent a node that never ran.
+                continue
+            node_id = self._new_node(prefix, cls_name, stack[-1][0])
+            stack.append((node_id, prefix, True, None))
+
+    def _resolve_alias(self, stack: list, module_name: str, module) -> str:
+        """Name this call under the attribute the *caller* reached it by.
+
+        Needed because the hooks are registered from `named_modules()`, which
+        drops duplicate instances: a shared module carries whichever name came
+        first, so without this every layer's `rotary_emb` would be recorded as
+        layer 0's. Falls back to the registration name whenever the caller
+        cannot single out one attribute.
+        """
+        if module is None or not stack:
+            return module_name
+        alias = self._aliases.get((stack[-1][1], id(module)))
+        return alias or module_name
+
+    def enter(self, module_name: str, cls_name: str, module=None) -> Optional[str]:
+        """Push a module onto the stack; returns its node id.
+
+        Calls that arrive while *another* registered model owns this thread are
+        ignored. Two models can share a module instance -- sglang caches rotary
+        embeddings, so an EAGLE draft and its target hold the same
+        `RotaryEmbedding` object -- and each registration installs its own
+        hooks on it. Without this guard the draft's graph gains a node for a
+        call that happened inside the target's forward, with no hooked ancestor
+        on the draft's stack, i.e. a second root. The owning tracker records
+        that call under its own name either way, so nothing is lost.
+        """
+        if not self._armed:
+            return None
+        active = _active_structure.tracker
+        if active is not None and active is not self:
+            return None
+        with self._lock:
+            stack = self._stack
+            effective = self._resolve_alias(stack, module_name, module)
+            self._rebuild_skipped_ancestors(stack, effective)
+            # Parent is whoever is currently executing on this thread.
+            node_id = self._new_node(
+                effective, cls_name, stack[-1][0] if stack else None
+            )
+            if self._collect_stack:
+                frames = self._capture_stack()
+                self.cache_stack.setdefault(frames, []).append(node_id)
+            stack.append((node_id, effective, False, module_name))
+        return node_id
+
+    def leave_module(self, module_name: str, cls_name: str) -> None:
+        """Pop back to the innermost pending call of this module.
+
+        Matched on the *registration* name carried in the stack entry, not on
+        the node id: the node may have been recorded under an alias, and a
+        synthetic entry has no registration name, so neither can be popped by
+        the wrong module. Resolving by search (instead of carrying the node id
+        on the nn.Module) keeps the hooks free of side effects and stays
+        correct when a nested module raised and skipped its own post-hook.
+        """
+        if not self._armed:
+            return
+        stack = getattr(self._local, "stack", None)
+        if not stack:
+            return
+        for position in range(len(stack) - 1, -1, -1):
+            if stack[position][3] == module_name:
+                del stack[position:]
+                return
+
+    def bind_dump(self, *, dump_index: int, name: str) -> None:
+        """Associate a just-written `.pt` with the module now executing."""
+        if not self._armed:
+            return
+        node_id = self.current_node
+        if node_id is None:
+            return
+        with self._lock:
+            entry = self.node_index.setdefault(
+                node_id, {"dump_indexes": [], "dump_names": []}
+            )
+            entry["dump_indexes"].append(dump_index)
+            if name not in entry["dump_names"]:
+                entry["dump_names"].append(name)
+
+    def end_forward(self) -> None:
+        """Called from the root post-hook: disarm and flush once spent.
+
+        This is the prompt path -- the last budgeted forward's graph lands as
+        soon as that forward returns. It is not the only path: the budget is
+        charged in `new_forward`, so a forward that never returns its hook
+        still cannot run the capture past its budget (see `new_forward`).
+        """
+        if not self._armed:
+            return
+        if self._forward_seq >= self._max_forwards:
+            self._armed = False
+            self.flush(reason="budget")
+
+    def _capture_stack(self) -> tuple:
+        """User-code Python frames of the current call site."""
+        try:
+            frames = []
+            frame = sys._getframe(1)
+            while frame is not None:
+                path = frame.f_code.co_filename
+                if not any(skip in path for skip in _STACK_FILTER):
+                    source = linecache.getline(path, frame.f_lineno).strip()
+                    frames.append(
+                        f"File {path}, line {frame.f_lineno}, "
+                        f"in {frame.f_code.co_name}, \n {source}"
+                    )
+                frame = frame.f_back
+            return tuple(frames)
+        except Exception:
+            return ("Failed to retrieve call stack.",)
+
+    # ------------------------------- output --------------------------------
+
+    def flush(self, *, reason: str = "manual", force: bool = False) -> Optional[Path]:
+        """Write the structure JSONs. Idempotent; safe to call repeatedly.
+
+        Always rewrites (the files are small and the content is cumulative),
+        so an early flush is never a stale final answer. *force* only matters
+        once nothing has been captured yet and nothing was ever written.
+        """
+        if self._flushed and not force and not self._armed:
+            return None
+        base = self._out_dir()
+        if base is None:
+            return None
+        rank = _get_rank()
+        suffix = f"_rank{rank}" + (f"_{self._label}" if self._label else "")
+        out = base / _STRUCTURE_SUBDIR
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            _log(f"[Structure] mkdir failed for {out}: {exc}")
+            return None
+
+        # Snapshot under the lock so the serialization below cannot race a
+        # concurrent writer: `enter`/`bind_dump` mutate these under `_lock`,
+        # while `flush` may run on another thread (the HTTP control server
+        # calling `flush_structure` mid-inference). Copy *through* every
+        # mutable list -- `node_index` entries and `cache_stack` values are
+        # appended to -- so the snapshot shares no object a writer can still
+        # grow; a plain `dict()` would leave those inner lists aliased and
+        # `json.dump` could still raise "list changed size during iteration".
+        with self._lock:
+            module_node = dict(self.module_node)
+            node_index = {
+                node_id: {
+                    "dump_indexes": list(entry["dump_indexes"]),
+                    "dump_names": list(entry["dump_names"]),
+                }
+                for node_id, entry in self.node_index.items()
+            }
+            cache_stack = {
+                frames: list(nodes) for frames, nodes in self.cache_stack.items()
+            }
+
+        payloads: dict[str, Any] = {}
+        if module_node:
+            # flat {child: parent_or_null}
+            payloads[f"construct{suffix}.json"] = module_node
+            payloads[f"node_index{suffix}.json"] = node_index
+        if cache_stack:
+            # {idx: [[node_ids], stack_string]}
+            payloads[f"stack{suffix}.json"] = {
+                str(i): [nodes, "\n".join(frames)]
+                for i, (frames, nodes) in enumerate(cache_stack.items())
+            }
+
+        written = []
+        for filename, payload in payloads.items():
+            if self._write_json(out / filename, payload):
+                written.append(filename)
+        self._flushed = True
+        _log(
+            f"[Structure] reason={reason} rank={rank} "
+            f"forwards={self._forward_seq} nodes={len(module_node)} "
+            f"files={len(written)} dir={out}"
+        )
+        return out
+
+    def _write_json(self, path: Path, payload: Any) -> bool:
+        """Atomic write so a reader never sees a half-written file."""
+        tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
+        try:
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=1, ensure_ascii=False, default=str)
+            os.replace(tmp, path)
+            return True
+        except Exception as exc:
+            _log(f"[Structure] write failed for {path}: {exc}")
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return False
 
 
 # -------------------------------------- hook dumper ------------------------------------------
@@ -670,6 +1204,33 @@ class _NonIntrusiveDumper:
             *(p.core_fields() for p in _plugins)
         )
 
+        config = dumper._config
+        # Label distinguishes structure files when several models are
+        # registered in one process (target + draft under speculative
+        # decoding). Derived from the count of models registered *before* this
+        # one -- the caller appends to `_non_intrusives` only after __init__
+        # returns -- so the first model gets "" and the second "m1", without
+        # the caller passing anything. This stays unique regardless of whether
+        # the models share a class name (native EAGLE/MTP reuse one class).
+        structure_label = (
+            "" if not dumper._non_intrusives else f"m{len(dumper._non_intrusives)}"
+        )
+        module_types, aliases = (
+            _walk_module_tree(model) if config.structure_enable else ({}, {})
+        )
+        self._structure: Optional[_StructureTracker] = (
+            _StructureTracker(
+                out_dir=dumper._structure_out_dir,
+                label=structure_label,
+                collect_stack=config.structure_collect_stack,
+                max_forwards=config.structure_max_forwards,
+                module_types=module_types,
+                aliases=aliases,
+            )
+            if config.structure_enable
+            else None
+        )
+
         for module_name, module in model.named_modules():
             if ctx := self._detect_module_ctx(module_name, module):
                 self._register_ctx_hooks(module, ctx=ctx)
@@ -684,12 +1245,43 @@ class _NonIntrusiveDumper:
                 pre_hook=pre_hook,
                 hook=hook,
                 mode="replace_fn" if is_root else "hook",
+                scope=self._structure_claim if is_root else None,
             )
 
+    @contextmanager
+    def _structure_claim(self):
+        """Own the thread's structure attribution for one root forward.
+
+        Entered by the root wrapper *before* the pre-hook, so even the root's
+        own input dumps are attributed here, and exited in a `finally`, so a
+        forward that raised releases the claim like any other.
+        """
+        tracker = self._structure
+        if tracker is None:
+            yield
+            return
+        _active_structure.push(tracker)
+        try:
+            yield
+        finally:
+            _active_structure.pop()
+            # Only the outermost claim clears the module stack, so a model
+            # that legitimately re-enters itself keeps the outer invocation.
+            if tracker not in (_active_structure.stack or ()):
+                tracker.reset_stack()
+
     def remove(self) -> None:
+        self.flush_structure(reason="remove")
+        if self._structure is not None:
+            self._structure.disarm()
         for handle in self._handles:
             handle.remove()
         self._handles.clear()
+
+    def flush_structure(self, *, reason: str, force: bool = False) -> Optional[Path]:
+        if self._structure is None:
+            return None
+        return self._structure.flush(reason=reason, force=force)
 
     @classmethod
     def _detect_module_ctx(
@@ -721,6 +1313,12 @@ class _NonIntrusiveDumper:
 
     def _make_forward_pre_hook(self, *, module_name: str, is_root: bool):
         def _hook(_module, args, kwargs):
+            if self._structure is not None:
+                if is_root:
+                    self._structure.new_forward()
+                # Enter before dumping so the module's own inputs are attributed
+                # to it rather than to its parent.
+                self._structure.enter(module_name, type(_module).__name__, _module)
             for i, item in enumerate(args):
                 self._dump_value(
                     module_name, item, sub_name=f"inputs.{i}", is_root=is_root
@@ -739,6 +1337,11 @@ class _NonIntrusiveDumper:
         def _hook(_module, input, output):
             if output is not None:
                 self._dump_value(module_name, output, sub_name="output", is_root=False)
+            if self._structure is not None:
+                # Leave after dumping so the output belongs to this module.
+                self._structure.leave_module(module_name, type(_module).__name__)
+                if is_root:
+                    self._structure.end_forward()
 
         return _hook
 
@@ -780,6 +1383,7 @@ def _register_forward_hook_or_replace_fn(
     pre_hook,
     hook,
     mode: str,
+    scope=None,
 ) -> list:
     """Attach pre/post forward hooks to *module*.
 
@@ -788,6 +1392,12 @@ def _register_forward_hook_or_replace_fn(
     mode="replace_fn" — monkey-patch ``module.forward`` so hooks fire even when
                         callers invoke ``.forward()`` directly (as sglang does for the
                         root model).
+
+    ``scope`` (replace_fn only) is a context-manager factory wrapped around the
+    whole call, pre-hook included, and therefore exited even when the forward
+    raises. ``hook`` deliberately is not run on the failing path: a forward that
+    raised has no output to record. Teardown that must happen regardless --
+    releasing this thread's structure claim -- belongs in ``scope``.
 
     Returns a list of handle objects with a ``.remove()`` method that undoes
     the registration.
@@ -801,11 +1411,18 @@ def _register_forward_hook_or_replace_fn(
         original_forward = module.forward
 
         @functools.wraps(original_forward)
-        def _wrapped(*args, **kwargs):
+        def _call(*args, **kwargs):
             pre_hook(module, args, kwargs)
             output = original_forward(*args, **kwargs)
             hook(module, args, output)
             return output
+
+        @functools.wraps(original_forward)
+        def _wrapped(*args, **kwargs):
+            if scope is None:
+                return _call(*args, **kwargs)
+            with scope():
+                return _call(*args, **kwargs)
 
         module.forward = _wrapped
 
@@ -1389,6 +2006,8 @@ class _DumperHttpManager:
         elif method == "reset":
             self._dumper.reset()
             return {}
+        elif method == "flush_structure":
+            return self._dumper.flush_structure()
         else:
             raise ValueError(f"Unknown dumper control method: {method!r}")
 
