@@ -30,7 +30,7 @@ from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
 

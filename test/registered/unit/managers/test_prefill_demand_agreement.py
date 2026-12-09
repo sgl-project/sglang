@@ -11,7 +11,7 @@ import torch
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
 )
@@ -54,7 +54,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 # Window rows retire at once here; the scheduler's window retirement is
 # priced in test_request_demand.py.
@@ -197,6 +197,7 @@ def _tree_cache(window=8):
 def _req(rid, prompt, max_new_tokens=4):
     req = MagicMock(spec=Req)
     req.kv = ReqKvInfo()
+    req.bidir_prefix_len = -1
     req.rid = rid
     req.cache_request_handle = CacheRequestHandle(rid, 0)
     req.priority = 0
@@ -334,37 +335,34 @@ class TestWindowRetirement(CustomTestCase):
                 self.subTest(shares=shares, no_overlap=no_overlap),
                 patch("sglang.srt.runtime_context.get_schedule", return_value=schedule),
                 patch("sglang.srt.runtime_context.get_spec", return_value=spec),
+                patch(
+                    "sglang.srt.mem_cache.allocation_sizing.get_spec",
+                    return_value=spec,
+                ),
                 envs.SGLANG_SWA_EVICTION_INTERVAL.override(32),
             ):
                 self.assertEqual(
                     window_retirement(shares_prefixes=shares),
-                    (lag, 0 if no_overlap else 1, 32),
+                    (lag, 1, 32, shares),
                 )
 
     def test_a_decode_step_allocates_ahead_of_its_processed_length(self):
-        """Decode allocates ahead of retirement by the overlapped step, or by the
-        speculative reserve, which covers the overlap lag too."""
-        for algorithm, no_overlap, lag in (
-            (None, False, 1),
-            (None, True, 0),
-            ("EAGLE", False, 10),
-            ("EAGLE", True, 10),
-        ):
+        """Decode allocates ahead of retirement by the decode-ahead, which
+        covers the overlap lag too."""
+        for no_overlap in (False, True):
             schedule = SimpleNamespace(
                 chunked_prefill_size=16, disable_overlap_schedule=no_overlap
             )
-            spec = SimpleNamespace(speculative_algorithm=algorithm)
             with (
-                self.subTest(algorithm=algorithm, no_overlap=no_overlap),
+                self.subTest(no_overlap=no_overlap),
                 patch("sglang.srt.runtime_context.get_schedule", return_value=schedule),
-                patch("sglang.srt.runtime_context.get_spec", return_value=spec),
                 patch(
-                    "sglang.srt.mem_cache.allocation_sizing.get_spec_decode_reserve",
+                    "sglang.srt.mem_cache.allocation_sizing.get_decode_ahead",
                     return_value=10,
                 ),
             ):
                 retirement = window_retirement(shares_prefixes=True)
-                self.assertEqual(retirement.decode_retire_lag, lag)
+                self.assertEqual(retirement.decode_retire_lag, 10)
 
 
 class TestAdmission(_AdderCase):
@@ -656,8 +654,8 @@ class TestDecodeCeiling(CustomTestCase):
         queue.scheduler = SimpleNamespace(
             enable_hisparse=False,
             output_streamer=MagicMock(),
-            request_retirer=MagicMock(),
         )
+        queue.request_retirer = MagicMock()
         return queue
 
     def test_ceiling_prices_the_state_slots_a_request_takes(self):

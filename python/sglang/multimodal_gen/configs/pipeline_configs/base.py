@@ -180,9 +180,19 @@ class PipelineConfig:
     vae_config: VAEConfig = field(default_factory=VAEConfig)
     vae_precision: str = "fp32"
     vae_decode_precision: str | None = None
+    # Optional light decoder loaded beside the VAE; requests pick one with
+    # SamplingParams.vae_decoder. Models set light_decoder_arch to the
+    # architecture that matches their latent space.
+    light_decoder_path: str | None = None
+    light_decoder_arch: str | None = None
+    default_vae_decoder: str = "full"
     # Optional request-scoped override. The loader keeps the reference decode
     # dtype resident so lossless requests never consume pre-rounded weights.
     vae_decode_precision_high: str | None = None
+    # SamplingParams.step_precision for quality="high" requests that send none,
+    # once validated for this model; None keeps every step on the server's
+    # precision.
+    high_quality_step_precision: dict | None = None
     vae_tiling: bool = True
     vae_slicing: bool = False
     vae_sp: bool = True
@@ -347,6 +357,11 @@ class PipelineConfig:
 
         return False
 
+    def custom_action_router(self) -> Any | None:
+        """Optional FastAPI APIRouter replacing the default action routers."""
+
+        return None
+
     def action_metadata(self, server_args: Any) -> dict[str, Any] | None:
         """Model-owned ``GET /v1/actions/metadata`` payload; None uses the generic one."""
 
@@ -392,6 +407,10 @@ class PipelineConfig:
         return image.resize(
             (target_width, target_height), PIL.Image.Resampling.LANCZOS
         ), (target_width, target_height)
+
+    def output_size_condition_image(self, images):
+        """Return the condition image whose size sets an unspecified output size."""
+        return images[-1]
 
     def prepare_calculated_size(self, image):
         return self.calculate_condition_image_size(image, image.width, image.height)
@@ -496,6 +515,11 @@ class PipelineConfig:
         """Return whether multi-service disaggregated deployment is supported."""
 
         return True
+
+    def ulysses_exchange_over_cuda_ipc(self, server_args: Any) -> bool:
+        """Return whether the DiT's Ulysses exchanges run over CUDA IPC between
+        the group's GPUs, so that each worker enables peer access at its start."""
+        return False
 
     def supports_native_grouped_requests(self):
         """Return whether dynamic batches should run as grouped Req lists."""
@@ -915,6 +939,30 @@ class PipelineConfig:
 
         # VAE configuration
         parser.add_argument(
+            f"--{prefix_with_dot}light-decoder-path",
+            type=str,
+            dest=f"{prefix_with_dot.replace('-', '_')}light_decoder_path",
+            default=PipelineConfig.light_decoder_path,
+            help="Weights of a light decoder (TAESD/TAEHV family) to load beside "
+            "the VAE. Requests opt in with vae_decoder='light'.",
+        )
+        parser.add_argument(
+            f"--{prefix_with_dot}light-decoder-arch",
+            type=str,
+            dest=f"{prefix_with_dot.replace('-', '_')}light_decoder_arch",
+            default=None,
+            help="Light decoder architecture, e.g. taef1, taew2_1 or taeh3; "
+            "defaults to the model's own",
+        )
+        parser.add_argument(
+            f"--{prefix_with_dot}default-vae-decoder",
+            type=str,
+            choices=["full", "light"],
+            dest=f"{prefix_with_dot.replace('-', '_')}default_vae_decoder",
+            default=None,
+            help="Decoder for requests that do not set vae_decoder (default: full)",
+        )
+        parser.add_argument(
             f"--{prefix_with_dot}vae-precision",
             type=str,
             dest=f"{prefix_with_dot.replace('-', '_')}vae_precision",
@@ -1124,11 +1172,19 @@ class PipelineConfig:
                     )
                 pipeline_config_cls = model_info.pipeline_config_cls
         else:
-            model_info = get_model_info(
-                model_path,
-                backend=kwargs.get("backend"),
-                model_id=kwargs.get("model_id"),
-            )
+            try:
+                model_info = get_model_info(
+                    model_path,
+                    backend=kwargs.get("backend"),
+                    model_id=kwargs.get("model_id"),
+                )
+            except (ValueError, OSError):
+                if (
+                    not pipeline_class_name
+                    or get_pipeline_config_classes(pipeline_class_name) is None
+                ):
+                    raise
+                model_info = None
             if model_info is None:
                 if pipeline_class_name:
                     config_classes = get_pipeline_config_classes(pipeline_class_name)

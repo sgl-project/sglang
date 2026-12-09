@@ -188,16 +188,6 @@ def _moe_backend() -> str:
     return backend
 
 
-def _want_triton_moe() -> bool:
-    """ROCm defaults to the fused Triton expert path; CUDA stays on the PyTorch loop.
-
-    Explicit ``native``, ``triton``, and ``flydsl`` values select that backend.
-    Triton and FlyDSL are graph-capturable, so they are used for both eager and
-    captured forwards.
-    """
-    return _moe_backend() == "triton"
-
-
 def _want_fused_moe() -> bool:
     """Grouped GEMM expert path that keeps Triton weight layouts (Triton, FlyDSL or TLX)."""
     return _moe_backend() in {"triton", "flydsl", "tlx"}
@@ -231,7 +221,7 @@ def _run_tlx_moe(
         reason = f"unsupported shapes w13={tuple(w13.shape)} w2={tuple(w2.shape)}"
     else:
         from sglang.kernels.jit.utils.tlx_runtime import add_missing_hip_options
-        from sglang.kernels.tlx_ops.kernels.moe.gfx950 import moe
+        from sglang.kernels.ops.moe.tlx_moe import moe
 
         add_missing_hip_options()
         return moe(
