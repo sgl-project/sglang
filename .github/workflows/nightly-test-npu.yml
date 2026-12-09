@@ -78,7 +78,8 @@ jobs:
       accuracy_dataset: ${{ steps.set-vars.outputs.accuracy_dataset }}
       accuracy_date_parity: ${{ steps.set-vars.outputs.accuracy_date_parity }}
     steps:
-      # When triggered by PR, no inputs parameters are used. The latest community code is tested by default.
+      # When triggered by PR, no inputs parameters are used: the default image below is the
+      # release-candidate build the PR runs against, and the pods import sglang from it.
       - name: Set image config
         id: set-vars
         env:
@@ -95,7 +96,13 @@ jobs:
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
           if [ -z "${{ inputs.image_a3 }}" ]; then
-            echo "image_a3=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-a3" >> $GITHUB_OUTPUT
+            # PR-triggered runs validate the release-candidate image; scheduled
+            # and workflow_call runs keep the stable default.
+            A3_DEFAULT_IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-a3"
+            if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+              A3_DEFAULT_IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B063"
+            fi
+            echo "image_a3=${A3_DEFAULT_IMAGE}" >> $GITHUB_OUTPUT
           else
             echo "image_a3=${{ inputs.image_a3 }}" >> $GITHUB_OUTPUT
           fi
@@ -394,12 +401,14 @@ jobs:
           # DeepSWE: the NPU pods only serve the model; the eval runs on a
           # short-lived amd64 pod (kubernetes.io/arch=amd64) with DinD, created
           # by the serving pod at test time. See deepswe-eval-plan.md.
-          # Single 16-NPU node (pd-mix with node_size=1) hosting prefill+decode.
-          - name: deepseek_v4_1_flash_1017_w4a8_16p_deepswe
-            node_size: 1
-            test_case: test/registered/npu/accuracy/deepseek_v4_1_flash/test_npu_deepseek_v4_1_flash_1017_w4a8_16p_deepswe.py
+          # GLM-5.3-Flash W8A8 1P1D PD-Sep (prefill tp4/pp4 + decode tp16).
+          - name: glm_5_3_flash_w8a8_1p1d_16p_deepswe
+            prefill_size: 1
+            decode_size: 1
+            router_size: 1
+            test_case: test/registered/npu/accuracy/glm_5_3_flash/test_npu_glm_5_3_flash_w8a8_1p1d_16p_deepswe.py
             test_type: 'accuracy'
-            prefill_decode_deployment: 'mix'
+            prefill_decode_deployment: 'separation'
           # deepseek_v4_flash accuracy tests (off_cp)
           # - name: deepseek_v4_flash_0731_w8a8_1p1d_16p_gpqa_off_cp
           #   prefill_size: 1
@@ -478,6 +487,9 @@ jobs:
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       prefill_decode_deployment: ${{ matrix.test_config.prefill_decode_deployment }}
       transformers_version: ''
+      # PR-triggered runs exercise the sglang baked into the image above, so a
+      # PR validates that image build instead of the checked-out source.
+      use_image_sglang: ${{ github.event_name == 'pull_request' && 'true' || 'false' }}
       run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
       # DeepSWE ignores NPU_ACCURACY_DATASET; keep it empty so no misleading
       # gsm8k/gpqa override is injected.
