@@ -91,15 +91,29 @@ def store_fp4_index_k(
     )
 
 
+def dcp_paged_logits_grid(dcp_size: int, rows: int) -> dict:
+    """AITER grid knobs for the DCP decode / verify paged logits on gfx950: four times
+    the resident workgroups on half the chunk. On MI350X at DCP8, ~15k local keys a
+    row: 72 rows 23.3 -> 14.0 us, 96 rows 29.5 -> 18.3 us. A key's score never spans
+    chunks, so every row's logits are the same bits. Larger batches keep the
+    defaults."""
+    if dcp_size > 1 and 0 < rows <= 128:
+        return {"WavePerEU": 8, "ChunkK": 128}
+    return {}
+
+
 def paged_logits_persistent_schedule(
-    forward_batch, layer_id: int, lens: torch.Tensor, max_seq_len: int
+    forward_batch, layer_id: int, lens: torch.Tensor, max_seq_len: int, **grid
 ) -> torch.Tensor:
     """The aiter persistent schedule for one query row per entry of lens, shared by the
-    forward's layers."""
+    forward's layers; ``grid`` as the logits call's."""
     return _paged_logits_schedule.get(
-        key=(id(forward_batch), lens.data_ptr(), lens.shape, max_seq_len),
+        key=(id(forward_batch), lens.data_ptr(), lens.shape, max_seq_len)
+        + tuple(grid.items()),
         layer_id=layer_id,
-        compute=lambda: aiter_paged_mqa_logits_persistent_schedule(lens, max_seq_len),
+        compute=lambda: aiter_paged_mqa_logits_persistent_schedule(
+            lens, max_seq_len, **grid
+        ),
     )
 
 
