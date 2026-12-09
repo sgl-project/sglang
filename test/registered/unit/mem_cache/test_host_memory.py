@@ -11,7 +11,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 _cgroup_memory_headroom = host_memory._cgroup_memory_headroom
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=0, suite="base-a-test-cpu")
 
 
 class TestHostMemory(unittest.TestCase):
@@ -254,6 +254,17 @@ class TestHostMemory(unittest.TestCase):
                         self.assertEqual(
                             self.available(allow_cgroup_fallback=True), 5000
                         )
+
+    def test_membership_above_namespace_root_requires_explicit_sizing(self):
+        # A Slurm step that runs in a container a previous step created keeps that
+        # step's cgroup namespace root, so its own cgroup is reported above it.
+        for v1 in [False, True]:
+            with self.subTest(v1=v1):
+                self.configure("/../../../step_3/user/task_0", v1=v1)
+                with self.assertRaisesRegex(RuntimeError, "set --hicache-size"):
+                    self.available()
+                with self.assertLogs(host_memory.logger, level="WARNING"):
+                    self.assertEqual(self.available(allow_cgroup_fallback=True), 5000)
 
     def test_missing_counters_for_known_limit_requires_explicit_sizing(self):
         for name in ("memory.current", "memory.stat"):

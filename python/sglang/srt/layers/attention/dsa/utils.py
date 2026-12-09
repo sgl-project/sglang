@@ -11,7 +11,10 @@ from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_static_budget_bytes,
 )
 from sglang.srt.layers.dp_attention import DpPaddingMode, dp_slot_in
-from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.forward_context import (
+    get_req_to_token_pool,
+    get_token_to_kv_pool,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
@@ -25,6 +28,7 @@ from sglang.srt.runtime_context import (
     process_model_config,
 )
 from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_musa, is_npu
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import ceil_div
 
 logger = logging.getLogger(__name__)
@@ -54,7 +58,7 @@ def aiter_can_use_preshuffle_paged_mqa() -> bool:
     """
     if not is_hip():
         return False
-    if not envs.SGLANG_USE_AITER.get():
+    if not use_aiter():
         return False
     if envs.SGLANG_DSA_HIP_DISABLE_PRESHUFFLE.get():
         return False
@@ -94,7 +98,7 @@ def gfx950_fused_indexer_runtime_ok() -> bool:
     # No hardware term here: gfx950_fused_indexer.supported_hardware() is the
     # hardware half of the gate and runs first, so anything reaching this point
     # is already on gfx950. What is left is what a deployment can get wrong.
-    if not envs.SGLANG_USE_AITER.get():
+    if not use_aiter():
         return _refuse("SGLANG_USE_AITER is not set")
     if not aiter_can_use_preshuffle_paged_mqa():
         return _refuse("aiter cannot use preshuffled paged MQA logits")
@@ -154,6 +158,65 @@ INDEXER_K_CACHE_PRESHUFFLE_TILE = 16
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+
+def _extend_row_kv(
+    seq_lens_cpu: torch.Tensor, extend_lens: list[int], num_rows: int
+) -> Optional[torch.Tensor]:
+    """Each extend row's KV length (int64, >= 1), or None when the request
+    lengths do not describe ``num_rows`` rows."""
+    seq = seq_lens_cpu.to(torch.int64)
+    if not (
+        len(extend_lens) == seq.numel()
+        and sum(extend_lens) == num_rows
+        and min(extend_lens) >= 0
+    ):
+        return None
+    ext = torch.tensor(extend_lens, dtype=torch.int64)
+    row_req_start = torch.repeat_interleave(torch.cumsum(ext, 0) - ext, ext)
+    row_pos = torch.arange(num_rows, dtype=torch.int64) - row_req_start
+    row_kv = torch.repeat_interleave(seq - ext, ext) + row_pos + 1
+    return row_kv.clamp_(min=1)
+
+
+def kv_balanced_row_bounds(
+    seq_lens_cpu: torch.Tensor, extend_lens: list[int], num_rows: int, parts: int
+) -> list[int]:
+    """Contiguous row bounds 0 = b_0 < ... < b_parts = num_rows of an extend
+    batch, balanced by each row's KV length (what the indexer logits and top-k
+    cost scale with); host-only math."""
+    row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, num_rows)
+    if row_kv is not None:
+        cum = torch.cumsum(row_kv, 0)
+        targets = cum[-1] * torch.arange(1, parts, dtype=torch.int64) // parts
+        cuts = torch.searchsorted(cum, targets, right=True).tolist()
+    else:
+        cuts = [num_rows * r // parts for r in range(1, parts)]
+    bounds = [0]
+    for r, cut in enumerate(cuts, start=1):
+        bounds.append(min(max(cut, bounds[-1] + 1), num_rows - (parts - r)))
+    bounds.append(num_rows)
+    return bounds
+
+
+def sparse_attention_balanced(
+    bounds: list[int],
+    seq_lens_cpu: torch.Tensor,
+    extend_lens: list[int],
+    top_k: int,
+    tolerance: float = 1.1,
+) -> bool:
+    """Whether row ``bounds`` split the sparse attention within ``tolerance`` x
+    the even share. A row costs about top_k + min(KV length, top_k): a fixed
+    per-row part near top_k keys (measured on SM107) plus its selected keys."""
+    row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, bounds[-1])
+    if row_kv is None:
+        return False
+    cum = torch.cat(
+        [row_kv.new_zeros(1), torch.cumsum(row_kv.clamp_(max=top_k) + top_k, 0)]
+    )
+    block = torch.diff(cum[torch.tensor(bounds, dtype=torch.int64)])
+    return block.max().item() * (len(bounds) - 1) <= tolerance * cum[-1].item()
 
 
 def compute_dsa_seqlens(original_seq_lens, dsa_index_topk: int, index_kpool: int = 1):
@@ -313,28 +376,26 @@ def dsa_use_prefill_cp(forward_batch, dsa_enable_prefill_cp=None):
 
 
 def _dsa_split_row_bound(forward_batch: "ForwardBatch") -> Optional[int]:
-    """Row-space broadcast bound: the highest first-row of the batch's
-    request chunks (pool ROWS, not prefix tokens).
+    """Exclusive physical-row bound covering every actual cached prefix row.
+
+    Even without radix, the paged allocator can merge/sort its free list and
+    allocate a later chunk below earlier prefix rows. New-row starts do not
+    prove an upper bound for the prefix.
     """
-    bound = getattr(forward_batch, "_dsa_split_row_bound", None)
-    if bound is not None:
-        return bound
-    loc = getattr(forward_batch, "out_cache_loc", None)
-    lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
-    if loc is None or not lens:
+    cached = getattr(forward_batch, "_dsa_split_row_bound", None)
+    if cached is not None:
+        return cached
+    lens = getattr(forward_batch, "extend_prefix_lens_cpu", None)
+    if not lens or not any(n > 0 for n in lens):
         return None
-    starts = []
-    acc = 0
-    for n in lens:
-        starts.append(acc)
-        acc += int(n)
-    if acc <= 0 or acc > loc.shape[0]:
-        return None
-    bound = int(loc[starts].max())
-    try:
-        forward_batch._dsa_split_row_bound = bound
-    except Exception:
-        pass
+    mapping = get_req_to_token_pool().req_to_token
+    maxima = [
+        mapping[forward_batch.req_pool_indices[i], : int(n)].amax()
+        for i, n in enumerate(lens)
+        if n > 0
+    ]
+    bound = int(torch.stack(maxima).amax()) + 1
+    forward_batch._dsa_split_row_bound = bound
     return bound
 
 
@@ -362,11 +423,9 @@ def maybe_prefetch_next_full_attention_kv(
         prefix_lens = forward_batch.extend_prefix_lens_cpu
         if prefix_lens is not None and all(n == 0 for n in prefix_lens):
             return
-        # Radix-cache prefixes are inherited from other requests and can live
-        # at arbitrary pool rows, so the row-space slice — which assumes a
-        # contiguous prefix below the new rows — is only valid without radix.
-        # Under radix, fall back to the full-capacity broadcast so every
-        # inherited prefix row is covered.
+        # Keep radix-cache prefixes on the conservative full-pool path.
+        # Without radix, derive the bound from actual prefix rows: recycled
+        # pages may still put the new chunk below its cached prefix.
         used_bound = (
             None
             if not get_memory().disable_radix_cache
@@ -384,6 +443,41 @@ def maybe_prefetch_next_full_attention_kv(
         prefetch_kv_buffer = getattr(get_token_to_kv_pool(), "prefetch_kv_buffer", None)
         if prefetch_kv_buffer is not None:
             prefetch_kv_buffer(next_full_attention_layer_id)
+
+
+def maybe_prefetch_next_kimi_full_attention_kv(
+    forward_batch: "ForwardBatch",
+    next_full_attention_layer_id: Optional[int],
+) -> None:
+    """Prefetch Kimi's next Full Attention layer through its hybrid NPU pool."""
+    if (
+        next_full_attention_layer_id is None
+        or not is_npu()
+        or not dsa_use_prefill_cp(forward_batch)
+    ):
+        return
+
+    pool = get_token_to_kv_pool()
+    full_pool = getattr(pool, "full_kv_pool", None)
+    if not getattr(full_pool, "layer_shard_enabled", False):
+        return
+    prefix_lens = forward_batch.extend_prefix_lens_cpu
+    if prefix_lens is not None and all(n == 0 for n in prefix_lens):
+        return
+
+    used_bound = (
+        None
+        if not get_memory().disable_radix_cache
+        else _dsa_split_row_bound(forward_batch)
+    )
+    # Transfer completion uses model layer ids; the child addresses only the
+    # densely numbered Full Attention layers. Wait before either broadcast.
+    pool._wait_for_layer(next_full_attention_layer_id)
+    layer_id = pool._transfer_full_attention_id(next_full_attention_layer_id)
+    full_pool.prefetch_kv_buffer(layer_id, used_bound=used_bound)
+    prefetch_index = getattr(full_pool, "prefetch_index_k_buffer", None)
+    if prefetch_index is not None:
+        prefetch_index(layer_id, used_bound=used_bound)
 
 
 def fp8_mqa_logits_ceil_to_ue8m0(x: torch.Tensor) -> torch.Tensor:
