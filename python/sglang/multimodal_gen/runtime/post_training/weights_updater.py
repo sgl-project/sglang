@@ -233,12 +233,10 @@ def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
     shapes = _UpdateTargets(module, shape_only=True)
     accepted = []
     for entry in entries:
-        shapes.missing.clear()
         try:
             module.load_weights([entry], params=shapes)
         except KeyError:
-            if not shapes.missing:
-                raise
+            # as for other modules, a tensor with no parameter is skipped
             logger.warning(
                 "Skipping weight update for %s: no parameter for %r",
                 type(module).__name__,
@@ -276,12 +274,10 @@ class _UpdateTargets(Mapping):
         }
         self._targets: dict[int, torch.nn.Parameter] = {}
         self._staged: list[tuple] = []
-        self.missing: set[str] = set()
 
     def __getitem__(self, name: str) -> torch.nn.Parameter:
         param = self._params.get(name)
         if param is None:
-            self.missing.add(name)
             raise KeyError(name)
         target = self._targets.get(id(param))
         if target is not None:
