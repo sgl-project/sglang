@@ -576,5 +576,43 @@ def test_cutedsl_gdn_select_tile_v(N, HV, V, state_dtype, expected):
     assert cutedsl_gdn._select_tile_v(N, HV, V, state_dtype) == expected
 
 
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_cutedsl_gdn_single_batch_parity(state_dtype: torch.dtype):
+    """Exercise B=1, HV=32 decode tiles (tile_v=4 FP32, tile_v=8 16-bit) against Triton."""
+    torch.manual_seed(2028)
+    B, T, H, HV, K, V = 1, 1, 16, 32, 128, 128
+    scale = K**-0.5
+
+    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn(HV, dtype=torch.float32, device="cuda")
+    q = torch.randn(B, T, H, K, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(B, T, H, K, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn(B, T, HV, V, dtype=torch.bfloat16, device="cuda")
+    a = torch.randn(B, T, HV, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(B, T, HV, dtype=torch.bfloat16, device="cuda")
+
+    state_cutedsl = torch.randn(4, HV, V, K, dtype=state_dtype, device="cuda")
+    state_triton = state_cutedsl.clone()
+    untouched_ref = state_cutedsl[1:].clone()
+    indices = torch.tensor([0], dtype=torch.int32, device="cuda")
+
+    out_cutedsl = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+        A_log, dt_bias, q, k, v, a, b, state_cutedsl, indices, scale=scale
+    )
+    out_triton = run_triton_kernel(
+        A_log, dt_bias, q, k, v, a, b, state_triton, indices, scale
+    )
+
+    atol = 1e-2 if state_dtype == torch.float32 else 2e-2
+    rtol = 1e-2 if state_dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(out_cutedsl, out_triton, atol=atol, rtol=rtol)
+    torch.testing.assert_close(
+        state_cutedsl[0].float(), state_triton[0].float(), atol=atol, rtol=rtol
+    )
+    torch.testing.assert_close(state_cutedsl[1:], untouched_ref, atol=0, rtol=0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
