@@ -23,10 +23,7 @@ class TestMhcSinkhornCompile(CustomTestCase):
         weight = torch.randn(24, x.shape[1], device="cuda", generator=gen) * 0.01
         scale = torch.tensor([0.5, 0.25, 0.25], device="cuda")
         base = torch.zeros(24, device="cuda")
-        high = weight.bfloat16()
-        residual = weight - high.float()
-        mid = residual.bfloat16()
-        low = (residual - mid.float()).bfloat16()
+        parts = mhc.split_bf16_hc_weight(weight)
         cases = (
             (
                 mhc.hc_mix_stats_sinkhorn,
@@ -35,7 +32,7 @@ class TestMhcSinkhornCompile(CustomTestCase):
             ),
             (
                 mhc.hc_mix_stats_sinkhorn_bf16x3,
-                (x, (high, mid, low), scale, base, 20, 1e-6, 1e-6),
+                (x, parts, scale, base, 20, 1e-6, 1e-6),
                 {"decode_grid": True},
             ),
         )
