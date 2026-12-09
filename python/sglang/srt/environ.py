@@ -2417,6 +2417,10 @@ class Envs:
     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
     # 64-slot page), so a candidate consumer layer scores only its published blocks.
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
+    # At its first eager call per device and configuration, each prefill metadata kernel
+    # (expand, candidate blocks, top-k / SWA combine) compiles the Triton variants the
+    # other batch sizes need, so they do not compile while serving.
+    SGLANG_OPT_DSV4_PREFILL_METADATA_WARMUP = EnvBool(_default_hip)
     # Encoder SWA replay on HIP: fold each hit's replay rows into its extend
     # instead of running a separate replay forward first.
     SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY = EnvBool(True)

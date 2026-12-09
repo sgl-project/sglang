@@ -4,6 +4,7 @@ top blocks, the top-k within them, and the sorted paged top-k (the HIP side of c
 from __future__ import annotations
 
 import logging
+import time
 from typing import List, NamedTuple, Optional
 
 import torch
@@ -18,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 # the k the block top-k kernel path is taken for; any other k takes torch.topk
 _BLOCK_TOPK_K = 2048
+_WARM_PREFILL_METADATA = envs.SGLANG_OPT_DSV4_PREFILL_METADATA_WARMUP.get()
 
 
 _RADIX_TOPK_K = 512
@@ -270,6 +272,10 @@ def candidate_block_scores(
     (see _candidate_block_scores_kernel). seq_lens int32 [rows], contiguous."""
     assert logits.dim() == 2 and logits.dtype == torch.float32 and logits.stride(1) == 1
     assert block_size & (block_size - 1) == 0, f"{block_size = } must be a power of 2"
+    if _WARM_PREFILL_METADATA:
+        _warm_candidate_block_scores(
+            logits=logits, seq_lens=seq_lens, block_size=block_size, fill_tail=fill_tail
+        )
     rows, width = logits.shape
     num_blocks = triton.cdiv(width, block_size)
     # rows padded to 16 bytes: the top-k v2 kernel only takes 16-byte aligned rows
@@ -516,6 +522,10 @@ def gather_candidate_blocks(
 ) -> torch.Tensor:
     """The compact [rows, topk_blocks * block_size] fp32 row of each request's
     candidate positions in id order (see _gather_candidate_blocks_kernel)."""
+    if _WARM_PREFILL_METADATA:
+        _warm_gather_candidate_blocks(
+            logits=logits, seq_lens=seq_lens, ids=ids, block_size=block_size
+        )
     rows, width = logits.shape
     topk_blocks = ids.shape[1]
     assert ids.shape[0] == rows and ids.dtype == torch.int32 and ids.stride(1) == 1
@@ -779,6 +789,16 @@ def topk_compact_candidate_rows(
         assert raw_indices.shape == (rows, topk) and raw_indices.stride(1) == 1
         assert raw_indices.stride(0) == page_indices.stride(0)
     assert not sort_output or topk & (topk - 1) == 0, topk
+    if _WARM_PREFILL_METADATA:
+        _warm_map_compact_selection(
+            page_indices=page_indices,
+            ids=ids,
+            page_table=page_table,
+            block_size=block_size,
+            page_size=page_size,
+            topk=topk,
+            sort_output=sort_output,
+        )
     _launch_map_compact_selection(
         compact_pos=compact_pos,
         ids=ids,
@@ -825,4 +845,113 @@ def _launch_map_compact_selection(
         WRITE_RAW=write_raw,
         SORT=sort_output,
         PAD_KEY=torch.iinfo(torch.int32).max,
+    )
+
+
+# Logits row pitches of the three Triton int value classes (== 1, % 16 == 0, other),
+# each viewed from row 0 and row 1, so both pointer-alignment classes are built.
+_WARM_LOGITS_WIDTHS = (1, 16, 17)
+_WARM_ROW_OFFSETS = (0, 1)
+_scores_warmed: set[tuple] = set()
+_gather_warmed: set[tuple] = set()
+_map_warmed: set[tuple] = set()
+
+
+def _warm_candidate_block_scores(
+    *, logits: torch.Tensor, seq_lens: torch.Tensor, block_size: int, fill_tail: bool
+) -> None:
+    key = (logits.device, seq_lens.dtype, block_size, fill_tail)
+    if key in _scores_warmed or torch.cuda.is_current_stream_capturing():
+        return
+    _scores_warmed.add(key)
+    t0 = time.perf_counter()
+    for width in _WARM_LOGITS_WIDTHS:
+        for off in _WARM_ROW_OFFSETS:
+            candidate_block_scores(
+                torch.zeros(
+                    (1 + off, width), dtype=torch.float32, device=logits.device
+                )[off:],
+                torch.ones(1 + off, dtype=seq_lens.dtype, device=logits.device)[off:],
+                block_size=block_size,
+                fill_tail=fill_tail,
+            )
+    logger.info(
+        "dsv4 prefill bucket warm-up: _candidate_block_scores_kernel %d logits_stride "
+        "x alignment classes (fill_tail %s) in %.2f s",
+        len(_WARM_LOGITS_WIDTHS) * len(_WARM_ROW_OFFSETS),
+        fill_tail,
+        time.perf_counter() - t0,
+    )
+
+
+def _warm_gather_candidate_blocks(
+    *, logits: torch.Tensor, seq_lens: torch.Tensor, ids: torch.Tensor, block_size: int
+) -> None:
+    key = (logits.device, logits.dtype, seq_lens.dtype, ids.shape[1], block_size)
+    if key in _gather_warmed or torch.cuda.is_current_stream_capturing():
+        return
+    _gather_warmed.add(key)
+    t0 = time.perf_counter()
+    device = logits.device
+    for width in _WARM_LOGITS_WIDTHS:
+        for off in _WARM_ROW_OFFSETS:
+            gather_candidate_blocks(
+                torch.zeros((1 + off, width), dtype=logits.dtype, device=device)[off:],
+                torch.ones(1 + off, dtype=seq_lens.dtype, device=device)[off:],
+                torch.full((1, ids.shape[1]), -1, dtype=ids.dtype, device=device),
+                block_size=block_size,
+            )
+    logger.info(
+        "dsv4 prefill bucket warm-up: _gather_candidate_blocks_kernel %d logits_stride "
+        "x alignment classes in %.2f s",
+        len(_WARM_LOGITS_WIDTHS) * len(_WARM_ROW_OFFSETS),
+        time.perf_counter() - t0,
+    )
+
+
+def _warm_map_compact_selection(
+    *,
+    page_indices: torch.Tensor,
+    ids: torch.Tensor,
+    page_table: torch.Tensor,
+    block_size: int,
+    page_size: int,
+    topk: int,
+    sort_output: bool,
+) -> None:
+    key = (
+        page_indices.device,
+        page_indices.dtype,
+        ids.dtype,
+        page_table.dtype,
+        block_size,
+        page_size,
+        topk,
+        sort_output,
+    )
+    if key in _map_warmed or torch.cuda.is_current_stream_capturing():
+        return
+    _map_warmed.add(key)
+    t0 = time.perf_counter()
+    device = page_indices.device
+    for write_raw in (False, True):
+        out = torch.empty((1, topk), dtype=page_indices.dtype, device=device)
+        _launch_map_compact_selection(
+            compact_pos=torch.full((1, topk), -1, dtype=torch.int32, device=device),
+            ids=torch.full((1, ids.shape[1]), -1, dtype=ids.dtype, device=device),
+            seq_lens=torch.ones(1, dtype=torch.int32, device=device),
+            page_table=torch.zeros((1, 1), dtype=page_table.dtype, device=device),
+            page_indices=out,
+            raw_indices=torch.empty_like(out) if write_raw else None,
+            block_size=block_size,
+            page_size=page_size,
+            topk=topk,
+            sort_output=sort_output,
+        )
+    logger.info(
+        "dsv4 prefill bucket warm-up: _map_compact_selection_kernel WRITE_RAW False / True "
+        "(topk %d, sort %s) in %.2f s",
+        topk,
+        sort_output,
+        time.perf_counter() - t0,
     )

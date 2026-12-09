@@ -1,12 +1,20 @@
 """The DSV4 prefill metadata kernels take batch counts, table widths and row-slice
 offsets at run time: a new batch shape must not compile a new Triton variant, and the
-outputs must equal the reference for every int value class (== 1, % 16 == 0, other)."""
+outputs must equal the reference for every int value class (== 1, % 16 == 0, other).
+With the start-up warm-up on, the first call compiles every variant later batches need."""
 
+import contextlib
 import unittest
+from unittest import mock
 
 import torch
 import triton
 
+from sglang.kernels.ops.attention.dsv4 import (
+    attn_metadata_kernels,
+    candidate_blocks_hip,
+    sparse_prefill_kernels,
+)
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     _expand_prefill_causally_kernel,
     expand_prefill_causally,
@@ -16,9 +24,15 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks_hip import (
     _candidate_block_scores_kernel,
     _candidate_lengths_kernel,
     _gather_candidate_blocks_kernel,
+    _launch_map_compact_selection,
     _map_compact_selection_kernel,
+    _warm_map_compact_selection,
     candidate_block_scores,
     gather_candidate_blocks,
+)
+from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
+    _combine_topk_swa_indices_kernel,
+    combine_topk_swa_indices,
 )
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -46,7 +60,19 @@ def row_slice(values, off):
     return values.cuda()[off:]
 
 
+def prefill_metadata_warmup(enabled):
+    stack = contextlib.ExitStack()
+    for module in (attn_metadata_kernels, candidate_blocks_hip, sparse_prefill_kernels):
+        stack.enter_context(
+            mock.patch.object(module, "_WARM_PREFILL_METADATA", enabled)
+        )
+    return stack
+
+
 class TestPrefillMetadataBoundedVariants(CustomTestCase):
+    def setUp(self):
+        self.addCleanup(prefill_metadata_warmup(False).close)
+
     def test_expand_compiles_one_variant_per_bs_p2(self):
         g = torch.Generator().manual_seed(0)
         before = compiled_variants(_expand_prefill_causally_kernel)
@@ -219,6 +245,151 @@ class TestPrefillMetadataBoundedVariants(CustomTestCase):
                     self.assertTrue(bool((raw_indices[r, n:] == -1).all()))
         self.assertLessEqual(
             compiled_variants(_map_compact_selection_kernel) - before, 1
+        )
+
+
+def expand_call(bs, tokens, pad):
+    ext = torch.full((bs,), tokens // bs, dtype=torch.int32)
+    ext[-1] += tokens - int(ext.sum())
+    return lambda: expand_prefill_causally_triton(
+        req_pool_indices=torch.arange(bs).cuda(),
+        seq_lens=(ext + 5).cuda(),
+        extend_seq_lens=ext.cuda(),
+        num_tokens=tokens,
+        padded_num_tokens=tokens + pad,
+    )
+
+
+def combine_call(reqs, tokens, explicit_swa, g):
+    window, topk = 128, 512
+    ext = torch.full((reqs,), tokens // reqs)
+    ext[-1] += tokens - int(ext.sum())
+    seq = ext + 100
+    gather = torch.clamp(seq, max=window)
+    kw = dict(
+        topk_indices=torch.randint(-1, topk, (tokens, topk), generator=g).int().cuda(),
+        query_start_loc=torch.cat([torch.tensor([0]), ext.cumsum(0)]).int().cuda(),
+        query_pos=torch.cat([torch.arange(s - e, s) for s, e in zip(seq, ext)]),
+        seq_lens=seq.int().cuda(),
+        gather_lens=gather.int().cuda(),
+        compressed_base=(torch.arange(reqs) * topk).int().cuda(),
+        swa_base=(reqs * topk + gather.cumsum(0) - gather).int().cuda(),
+        window_size=window,
+        compress_ratio=4,
+        topk=topk,
+    )
+    kw["query_pos"] = kw["query_pos"].int().cuda()
+    if explicit_swa:
+        kw["swa_indices"] = torch.randint(-1, 4096, (tokens, window), generator=g)
+        kw["swa_indices"] = kw["swa_indices"].int().cuda()
+        kw["swa_lengths"] = torch.randint(0, window + 1, (tokens,), generator=g)
+        kw["swa_lengths"] = kw["swa_lengths"].int().cuda()
+    return lambda: combine_topk_swa_indices(**kw)
+
+
+def candidate_calls(rows, width, lc, off, g):
+    # logits[chunk, :lc] of a pitch-width buffer, the chunk starting at row off
+    logits = torch.randn(rows + off, width, generator=g).cuda()[off:, :lc]
+    seq = torch.randint(1, lc + 1, (rows + off,), generator=g).int()
+    seq = row_slice(values=seq, off=off)
+    ids = torch.randint(-1, triton.cdiv(lc, BLOCK), (rows, TOPK_BLOCKS), generator=g)
+    ids = ids.int().cuda()
+    return (
+        lambda: candidate_block_scores(logits, seq, block_size=BLOCK, fill_tail=False),
+        lambda: gather_candidate_blocks(logits, seq, ids, block_size=BLOCK),
+    )
+
+
+def map_call(rows, write_raw):
+    page_indices = torch.empty((rows, TOPK), dtype=torch.int32).cuda()
+    kw = dict(
+        ids=torch.full((rows, TOPK_BLOCKS), -1, dtype=torch.int32).cuda(),
+        page_table=torch.zeros((rows, 16), dtype=torch.int32).cuda(),
+        page_indices=page_indices,
+        block_size=BLOCK,
+        page_size=PAGE,
+        topk=TOPK,
+        sort_output=False,
+    )
+
+    def call():
+        # topk_compact_candidate_rows does this around the AOT top-k
+        if candidate_blocks_hip._WARM_PREFILL_METADATA:
+            _warm_map_compact_selection(**kw)
+        _launch_map_compact_selection(
+            compact_pos=torch.full((rows, TOPK), -1, dtype=torch.int32).cuda(),
+            seq_lens=torch.ones(rows, dtype=torch.int32).cuda(),
+            raw_indices=torch.empty_like(page_indices) if write_raw else None,
+            **kw,
+        )
+
+    return call
+
+
+class TestPrefillMetadataWarmup(CustomTestCase):
+    """After the first call of a prefill metadata kernel, no other batch shape compiles."""
+
+    def setUp(self):
+        self.addCleanup(prefill_metadata_warmup(True).close)
+
+    def assert_warm_after_first_call(self, kernel, first_call, sweep):
+        first_call()
+        warmed = compiled_variants(kernel)
+        for call in sweep:
+            call()
+            self.assertEqual(compiled_variants(kernel), warmed)
+
+    def test_expand_warms_every_bs_p2(self):
+        sweep = [
+            expand_call(bs=bs, tokens=tokens, pad=pad)
+            for bs in (1, 2, 7, 16, 17, 64, 100, 256)
+            for tokens in (1024, 16384)
+            for pad in (0, 16)
+        ]
+        self.assert_warm_after_first_call(
+            kernel=_expand_prefill_causally_kernel,
+            first_call=expand_call(bs=3, tokens=1024, pad=0),
+            sweep=sweep,
+        )
+
+    def test_combine_warms_every_request_count(self):
+        g = torch.Generator().manual_seed(4)
+        for explicit_swa in (False, True):
+            sweep = [
+                combine_call(reqs=reqs, tokens=tokens, explicit_swa=explicit_swa, g=g)
+                for reqs in (1, 2, 15, 16, 17, 64, 100, 256)
+                for tokens in (1024, 16384)
+            ]
+            self.assert_warm_after_first_call(
+                kernel=_combine_topk_swa_indices_kernel,
+                first_call=combine_call(
+                    reqs=3, tokens=1024, explicit_swa=explicit_swa, g=g
+                ),
+                sweep=sweep,
+            )
+
+    def test_candidate_kernels_warm_every_pitch_and_row_offset(self):
+        g = torch.Generator().manual_seed(5)
+        shapes = ((1, 1), (17, 17), (256, 256), (4096, 1000), (272, 17))
+        sweep = [
+            candidate_calls(rows=rows, width=width, lc=lc, off=off, g=g)
+            for rows in (1, 16, 17, 64)
+            for width, lc in shapes
+            for off in (0, 1, 3)
+        ]
+        first = candidate_calls(rows=3, width=256, lc=256, off=0, g=g)
+        for i, kernel in enumerate(
+            (_candidate_block_scores_kernel, _gather_candidate_blocks_kernel)
+        ):
+            self.assert_warm_after_first_call(
+                kernel=kernel,
+                first_call=first[i],
+                sweep=[calls[i] for calls in sweep],
+            )
+        self.assert_warm_after_first_call(
+            kernel=_map_compact_selection_kernel,
+            first_call=map_call(rows=3, write_raw=False),
+            sweep=[map_call(rows=rows, write_raw=True) for rows in (1, 16, 17, 64)],
         )
 
 

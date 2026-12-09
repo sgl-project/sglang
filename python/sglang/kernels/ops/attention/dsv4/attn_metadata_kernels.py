@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import time
 from typing import Optional
 
 import msgspec
@@ -7,7 +9,12 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
 from sglang.srt.utils.device import async_h2d
+
+logger = logging.getLogger(__name__)
+
+_WARM_PREFILL_METADATA = envs.SGLANG_OPT_DSV4_PREFILL_METADATA_WARMUP.get()
 
 
 def _inputs_on_cuda(*args, **kwargs) -> bool:
@@ -209,6 +216,12 @@ def expand_prefill_causally_triton(
     num_tokens: int,
     padded_num_tokens: Optional[int],
 ) -> ExpandPrefillCausallyResult:
+    if _WARM_PREFILL_METADATA:
+        _warm_expand_prefill_causally(
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            extend_seq_lens=extend_seq_lens,
+        )
     bs = req_pool_indices.shape[0]
     device = req_pool_indices.device
     total_tokens = (
@@ -709,4 +722,47 @@ def build_page_table_positions_small(
         positions_casual=positions,
         page_table=table,
         swa_topk_lengths=swa,
+    )
+
+
+# 1 to 256 requests; a larger batch compiles its BS_P2 variant at first use.
+_EXPAND_BS_P2 = (1, 2, 4, 8, 16, 32, 64, 128, 256)
+_expand_warmed: set[tuple] = set()
+
+
+def _warm_expand_prefill_causally(
+    *,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+) -> None:
+    """One compiled variant per BS_P2: BS_P2 requests of one token each."""
+    key = (
+        req_pool_indices.device,
+        req_pool_indices.dtype,
+        seq_lens.dtype,
+        extend_seq_lens.dtype,
+    )
+    if key in _expand_warmed or torch.cuda.is_current_stream_capturing():
+        return
+    _expand_warmed.add(key)
+    t0 = time.perf_counter()
+    device = req_pool_indices.device
+    for bs_p2 in _EXPAND_BS_P2:
+        expand_prefill_causally_triton(
+            req_pool_indices=torch.zeros(
+                bs_p2, dtype=req_pool_indices.dtype, device=device
+            ),
+            seq_lens=torch.ones(bs_p2, dtype=seq_lens.dtype, device=device),
+            extend_seq_lens=torch.ones(
+                bs_p2, dtype=extend_seq_lens.dtype, device=device
+            ),
+            num_tokens=bs_p2,
+            padded_num_tokens=None,
+        )
+    logger.info(
+        "dsv4 prefill bucket warm-up: _expand_prefill_causally_kernel %d BS_P2 "
+        "variants in %.2f s",
+        len(_EXPAND_BS_P2),
+        time.perf_counter() - t0,
     )
