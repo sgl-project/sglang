@@ -590,7 +590,7 @@ def get_cross_encoder_activation_function(config: PretrainedConfig):
 def activation_jit_prewarm_builders(inputs) -> list:
     """`jit_prewarm` provider: the JIT activation module of the model dtype.
 
-    Dense, unquantized SiLU MLPs use ``SiluAndMul`` on the unfused path.
+    Dense and shared-expert MLPs can use ``SiluAndMul`` even when quantized.
     """
     import functools
 
@@ -599,16 +599,28 @@ def activation_jit_prewarm_builders(inputs) -> list:
     model_config = inputs.model_config
     if not _is_cuda or not _activation_enabled(inputs):
         return []
-    tp_size = get_parallel().tp_size
-    intermediate_size = model_config.hf_text_config.intermediate_size
+    parallel = get_parallel()
+    config = model_config.hf_text_config
+    dense_width = getattr(config, "intermediate_size", None)
+    moe_width = getattr(config, "moe_intermediate_size", None)
+    shared_width = getattr(config, "shared_expert_intermediate_size", None)
+    if moe_width and getattr(config, "n_shared_experts", None):
+        shared_width = moe_width * config.n_shared_experts
+    widths = (
+        (dense_width, parallel.tp_size),
+        (moe_width, parallel.moe_tp_size),
+        (shared_width, parallel.tp_size),
+    )
     op = SiluAndMul()
     forward = op._forward_method or op._resolve_forward_method()
     if (
         forward != op.forward_cuda
         or current_arch().cuda is None
-        or intermediate_size % tp_size
-        or not _jit_act_shape_supported(
-            intermediate_size // tp_size, model_config.dtype
+        or not any(
+            width
+            and width % shards == 0
+            and _jit_act_shape_supported(width // shards, model_config.dtype)
+            for width, shards in widths
         )
     ):
         return []

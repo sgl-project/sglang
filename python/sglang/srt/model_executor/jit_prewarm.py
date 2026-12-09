@@ -74,15 +74,9 @@ def _eagle_enabled(_: JitPrewarmInputs) -> bool:
 
 def _activation_enabled(inputs: JitPrewarmInputs) -> bool:
     model = inputs.model_config
-    return (
-        getattr(model, "model_impl", None) in ("auto", "sglang")
-        and bool(getattr(model.hf_config, "architectures", None))
-        and model.hf_config.architectures[0]
-        in {"LlamaForCausalLM", "Qwen2ForCausalLM", "Qwen3ForCausalLM"}
-        and model.quantization is None
-        and getattr(model.hf_text_config, "hidden_act", None) == "silu"
-        and model.dtype in (torch.bfloat16, torch.float16)
-    )
+    return getattr(
+        model.hf_text_config, "hidden_act", None
+    ) == "silu" and model.dtype in (torch.bfloat16, torch.float16)
 
 
 PROVIDERS = (
