@@ -706,11 +706,13 @@ def handle_unified_memory_pool(server_args: Any) -> None:
         assert cfg.pp_size == 1 or (
             cfg.disaggregation_mode == "prefill"
             and cfg.disaggregation_transfer_backend == "mooncake"
+            and cfg.speculative_algorithm is None
         ), (
             "--enable-unified-memory with PD disaggregation supports --pp-size "
             "above 1 only on a prefill server with the mooncake transfer "
-            "backend; a decode server with more than one stage, or the NIXL "
-            "backend, needs every stage's entries to hold every layer."
+            "backend and no speculative decoding; a decode server with more "
+            "than one stage, the NIXL backend, or draft rows in the entries "
+            "need every stage's entries to hold every layer."
         )
         assert cfg.speculative_algorithm is None or (
             cfg.disaggregation_transfer_backend == "mooncake"

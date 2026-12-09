@@ -1037,12 +1037,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         decode before any byte is written."""
         if not get_memory().enable_unified_memory or self.pp_size == 1:
             return {}, None
+        if self.attn_tp_size != info.dst_attn_tp_size:
+            # A non-MLA decode with unequal TP takes `send_kvcache_slice`, which
+            # pairs no layers of a unified entry and would report success with
+            # nothing written.
+            return {}, (
+                "--enable-unified-memory does not support different prefill / "
+                f"decode attention TP sizes (prefill={self.attn_tp_size}, "
+                f"decode={info.dst_attn_tp_size})."
+            )
         layers = self.kv_args.entry_layers
         if not info.dst_entry_layer_ids:
             return {}, (
                 "A pipeline-parallel prefill with --enable-unified-memory needs "
                 "the decode to publish the layers of each transfer entry; the "
-                "decode published none (an older version, or no unified memory)."
+                "decode published none (an older version, no unified memory, or "
+                "the hv1 wire, whose REGISTER does not carry them)."
             )
         if len(info.dst_entry_layer_ids) != len(layers):
             return {}, (
@@ -1713,8 +1723,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "A unified entry a pipeline stage splits is one region per peer; "
                 f"got {len(src_keys)} prefill and {len(dst_keys)} decode regions"
             )
-        src = np.asarray(src_units, dtype=np.int64)
-        dst = np.asarray(dst_units, dtype=np.int64)
+        src = np.asarray(src_units, dtype=np.uint64)
+        dst = np.asarray(dst_units, dtype=np.uint64)
         if src.size != dst.size:
             raise RuntimeError(
                 f"Stage transfer unit count mismatch: prefill={src.size}, "

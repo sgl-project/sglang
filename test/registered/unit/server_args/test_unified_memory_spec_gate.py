@@ -219,6 +219,16 @@ class TestUnifiedMemorySpecGate(CustomTestCase):
                 pp_size=2,
             )
         )
+        # A DFLASH draft's rows in the window entries belong to no one stage.
+        with override_platform(is_cuda=True):
+            self.assertFalse(
+                _accepts(
+                    "DFLASH",
+                    draft_backend="trtllm_mha",
+                    disaggregation_mode="prefill",
+                    **mooncake,
+                )
+            )
 
 
 if __name__ == "__main__":

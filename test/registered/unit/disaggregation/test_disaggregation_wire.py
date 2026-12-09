@@ -2609,6 +2609,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
             kv_item_lens=[64, 64],
             num_draft_entries=0,
             draft_rows_dcp_collapsed=False,
+            entry_layers=(),
         )
         manager.attn_tp_size = 2
         manager.dcp_size = 1

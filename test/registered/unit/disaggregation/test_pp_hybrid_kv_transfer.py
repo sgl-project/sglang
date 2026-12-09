@@ -592,6 +592,9 @@ class TestUnifiedStageTransfer(CustomTestCase):
             ("not on the decode", _decode(dst_entry_layer_ids=[[]])),
             ("decode unit", _decode(dst_kv_item_len=2 * 64)),
             ("one run", _decode(dst_entry_layer_ids=[[1, 5, 3, 7]])),
+            # One KV head a rank on both sides: the unit matches, but the
+            # head-sliced path pairs no layers of a unified entry.
+            ("attention TP", _decode(dst_attn_tp_size=2)),
         ):
             with self.subTest(reason), _unified():
                 self.assertIn(reason, manager.register(decode))

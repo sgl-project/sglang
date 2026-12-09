@@ -18,7 +18,7 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
 )
 
-register_cuda_ci(est_time=240, stage="extra-a", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=240, stage="extra-b", runner_config="4-gpu-h100")
 
 # 24 layers, every fourth full attention: each stage holds 3 full-attention
 # and 9 linear-attention layers.
