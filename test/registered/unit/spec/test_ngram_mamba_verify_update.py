@@ -418,9 +418,7 @@ class TestGdnTiledCommitDispatch(CustomTestCase):
             for checked, ring_len, fusion, tiled in cases:
                 ring = _ring_cache(ring_len)
                 with (
-                    patch.object(
-                        replay, "_bitwise_checked_arch", return_value=checked
-                    ),
+                    patch.object(replay, "_bitwise_checked_arch", return_value=checked),
                     patch.dict(os.environ, {"TRITON_DEFAULT_FP_FUSION": fusion}),
                 ):
                     self.assertEqual(
