@@ -5,7 +5,7 @@ export const config = {
 
   supportedHardware: ["h100", "h200", "xeon"],
   hardware: [
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
   ],
   runModes: (s) => s.hw === "xeon" ? ["python"] : ["python", "docker"],
 

@@ -4,7 +4,7 @@ export const config = {
   hardware: [
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
     { id: "dgx-spark", label: "DGX Spark", vram: "128GB unified", vendor: "blackwell" },
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
   ],
   groupHardware: false,
   matchDims: [],
