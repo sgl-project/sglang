@@ -16,8 +16,8 @@ CPU_ATTENTION_OVERRIDES = {
 }
 
 
-# SGLang rejects the fake transport on prefill, which gets a fake sender from
-# C_PrefillBootstrapQueueHook instead; kept apart so non-PD runs carry neither.
+# SGLang validates the production backend on prefill. Simulator hooks select
+# its sender at runtime. Decode uses the fake backend for synthetic KV metadata.
 SIMULATOR_DECODE_OVERRIDES = {
     "disaggregation_transfer_backend": "fake",
 }
@@ -79,30 +79,20 @@ def _server_option(target, name):
     return getattr(target, name, None)
 
 
-def _validate_disaggregation_clock(target):
-    mode = _server_option(target, "disaggregation_mode")
-    # A standalone fake receiver has no upstream completion timestamp to replay.
-    if (
-        mode == "decode"
-        and _server_option(target, "disaggregation_transfer_backend") == "fake"
-    ):
-        return
-    if mode in ("prefill", "decode"):
-        validate_pd_simulation_mode()
-
-
 def validate_pd_simulation_mode() -> None:
-    """PD replays workload timestamps, which require the OFFLINE clock."""
+    """The two-pass benchmark replays request timestamps on the OFFLINE clock."""
     from sglang_simulator.simulation.manager.env import Envs
 
     if Envs.simulation_mode() != "OFFLINE":
-        raise ValueError("PD simulation requires OFFLINE mode")
+        raise ValueError(
+            "The two-pass PD benchmark requires OFFLINE mode. "
+            "For BLOCKING, launch PD workers behind sgl-router."
+        )
 
 
 def apply_simulator_server_args(target) -> None:
     """Apply simulator-owned values before constructing the final ServerArgs."""
     mode = _server_option(target, "disaggregation_mode")
-    _validate_disaggregation_clock(target)
     overrides = SIMULATOR_SERVER_ARG_OVERRIDES.copy()
     device = (
         target.get("device")
@@ -124,7 +114,6 @@ def apply_simulator_server_args(target) -> None:
 
 def validate_simulator_server_args(server_args) -> None:
     """Fail early if a process bypassed a simulator-owned launch entry point."""
-    _validate_disaggregation_clock(server_args)
     mismatches = [
         f"{name}={getattr(server_args, name, None)!r} (expected {expected!r})"
         for name, expected in SIMULATOR_SERVER_ARG_OVERRIDES.items()

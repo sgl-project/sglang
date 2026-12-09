@@ -15,6 +15,10 @@ on:
         description: 'Artifact of prebuilt Rust extension modules.'
         type: string
         default: ''
+      sgl_router_artifact:
+        description: 'Artifact of the sgl-router binary for BLOCKING PD tests.'
+        type: string
+        default: ''
 
 env:
   SGLANG_IS_IN_CI: true
@@ -111,6 +115,10 @@ jobs:
           python3 -m pytest -q tools/sglang-simulator/test/test_aisimulate_predictor.py
           python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
 
+      - uses: ./.github/actions/download-sgl-router
+        with:
+          artifact_name: ${{ inputs.sgl_router_artifact }}
+
       - name: Run PD CPU end-to-end tests
         timeout-minutes: 15
         env:
@@ -125,6 +133,6 @@ jobs:
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
           cases = ET.parse("pd-e2e.xml").findall(".//testcase")
-          assert len(cases) == 5, f"Expected five xPyD E2E cases, got {len(cases)}"
+          assert len(cases) == 6, f"Expected 6 PD E2E cases (5 OFFLINE + 1 BLOCKING), got {len(cases)}"
           assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in cases), "PD E2E must execute without skips or failures"
           PY
