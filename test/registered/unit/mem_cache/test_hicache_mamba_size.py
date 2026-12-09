@@ -111,7 +111,20 @@ class TestHicacheMambaSize(CustomTestCase):
         self.assertAlmostEqual(mamba_gb, 30.0)
 
     def _make_configurator(self, *, per_req_bytes: int, attn_dp_size: int = 4):
-        cfg = KVCacheConfigurator.__new__(KVCacheConfigurator)
+        class _TestConfigurator(KVCacheConfigurator):
+            def fused_entry_bytes(self, _kind):
+                return None
+
+            def _mamba_extra_slot_bytes(self, _pp_scale):
+                return (0, 0)
+
+            def _mamba_spec_pre_alloc_rows(self):
+                return 0
+
+            def _linear_lossless_verify_enabled(self):
+                return False
+
+        cfg = _TestConfigurator.__new__(_TestConfigurator)
         cfg.pp_size = 1
         cfg.attn_dp_size = attn_dp_size
         cfg.spec_algorithm = SpeculativeAlgorithm.NONE
@@ -121,10 +134,6 @@ class TestHicacheMambaSize(CustomTestCase):
                 mamba_cache_per_req=per_req_bytes,
             )
         )
-        cfg.fused_entry_bytes = lambda _kind: None
-        cfg._mamba_extra_slot_bytes = lambda _pp_scale: (0, 0)
-        cfg._mamba_spec_pre_alloc_rows = lambda: 0
-        cfg._linear_lossless_verify_enabled = lambda: False
         return cfg
 
     def test_host_only_device_mamba_caps_to_live_slots_and_reclaims_kv_memory(self):
