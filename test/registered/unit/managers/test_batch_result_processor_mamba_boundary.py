@@ -10,6 +10,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
+    _gather_mamba_track_indices,
     set_mamba_track_indices_from_reqs,
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
@@ -267,6 +268,33 @@ class TestMambaFreedTrackIndicesCPU(unittest.TestCase):
         )
         set_mamba_track_indices_from_reqs(batch, [1, -1])
         self.assertEqual(batch.mamba_track_indices.tolist(), [8, 0])
+
+    def test_no_slot_gives_the_gathers_zeros_without_a_copy(self):
+        """With no request holding a slot (most verify steps) the indices are the
+        gather's, dtype included, built without a host-to-device copy."""
+        mapping = torch.tensor([[7, 8], [11, 12]], dtype=torch.int32)
+        for next_track_idx, positions in (((None, None), None), ((0, None), [-1, 1])):
+            with self.subTest(positions=positions):
+                batch = SimpleNamespace(
+                    reqs=[
+                        SimpleNamespace(kv=SimpleNamespace(mamba_next_track_idx=p))
+                        for p in next_track_idx
+                    ],
+                    req_pool_indices=torch.tensor([1, 0]),
+                    req_to_token_pool=SimpleNamespace(
+                        req_index_to_mamba_ping_pong_track_buffer_mapping=mapping
+                    ),
+                )
+                expected = _gather_mamba_track_indices(
+                    mapping, batch.req_pool_indices, torch.full((2,), -1)
+                )
+                with patch(
+                    "sglang.srt.managers.schedule_batch.async_h2d",
+                    side_effect=AssertionError("no slot needs no copy"),
+                ):
+                    set_mamba_track_indices_from_reqs(batch, positions)
+                self.assertEqual(batch.mamba_track_indices.dtype, expected.dtype)
+                self.assertTrue(torch.equal(batch.mamba_track_indices, expected))
 
 
 class TestMambaLazyBoundaryWithoutSlot(unittest.TestCase):
