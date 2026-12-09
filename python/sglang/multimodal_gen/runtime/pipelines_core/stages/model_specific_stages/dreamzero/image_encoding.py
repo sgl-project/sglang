@@ -58,15 +58,18 @@ def _dreamzero_non_causal_clip_attention_forward(
 
 
 def _patch_dreamzero_clip_vision_attention(model: torch.nn.Module) -> None:
-    """Patch only DreamZero's CLIP instance instead of changing shared CLIP code."""
+    """Ensure DreamZero's CLIP vision attention runs non-causally."""
     for layer in model.vision_model.encoder.layers:
         attention = layer.self_attn
-        attention.attn.attn_impl.causal = False
-        attention._dreamzero_original_forward = attention.forward
-        attention.forward = types.MethodType(
-            _dreamzero_non_causal_clip_attention_forward,
-            attention,
-        )
+        if hasattr(attention, "attn") and hasattr(attention.attn, "attn_impl"):
+            attention.attn.attn_impl.causal = False
+            attention._dreamzero_original_forward = attention.forward
+            attention.forward = types.MethodType(
+                _dreamzero_non_causal_clip_attention_forward,
+                attention,
+            )
+        elif hasattr(attention, "causal"):
+            attention.causal = False
 
 
 def load_dreamzero_image_encoder(
