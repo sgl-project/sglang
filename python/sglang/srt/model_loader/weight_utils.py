@@ -562,7 +562,7 @@ def _get_quant_config(
             return quant_cls(packed_modules_mapping=packed_modules_mapping)
         return quant_cls()
 
-    config_files = glob.glob(os.path.join(hf_folder, "*.json"))
+    config_files = glob.glob(os.path.join(glob.escape(hf_folder), "*.json"))
 
     quant_config_files = [
         f for f in config_files if any(f.endswith(x) for x in possible_config_filenames)

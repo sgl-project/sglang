@@ -711,33 +711,34 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
             },
         )
 
-        with tempfile.TemporaryDirectory() as model_path:
-            Path(model_path, "hf_quant_config.json").write_text(
-                json.dumps(file_config), encoding="utf-8"
-            )
-            for inline_config in inline_configs:
-                with self.subTest(inline_config=inline_config):
-                    model_config = SimpleNamespace(
-                        quantization="modelopt_mixed",
-                        hf_config=PretrainedConfig(
-                            quantization_config=inline_config,
-                        ),
-                        model_path=model_path,
-                        revision=None,
-                        is_draft_model=False,
-                        is_draft_quantization_explicit=False,
-                    )
+        for prefix in ("model-", "model-[4bit]-"):
+            with tempfile.TemporaryDirectory(prefix=prefix) as model_path:
+                Path(model_path, "hf_quant_config.json").write_text(
+                    json.dumps(file_config), encoding="utf-8"
+                )
+                for inline_config in inline_configs:
+                    with self.subTest(prefix=prefix, inline_config=inline_config):
+                        model_config = SimpleNamespace(
+                            quantization="modelopt_mixed",
+                            hf_config=PretrainedConfig(
+                                quantization_config=inline_config,
+                            ),
+                            model_path=model_path,
+                            revision=None,
+                            is_draft_model=False,
+                            is_draft_quantization_explicit=False,
+                        )
 
-                    config = get_quant_config(
-                        model_config, LoadConfig(), packed_modules_mapping
-                    )
+                        config = get_quant_config(
+                            model_config, LoadConfig(), packed_modules_mapping
+                        )
 
-                    self.assertIsInstance(config, ModelOptMixedPrecisionConfig)
-                    self.assertEqual(config.quantized_layers, file_quantized_layers)
-                    self.assertEqual(config.kv_cache_quant_algo, "FP8")
-                    self.assertEqual(
-                        config.packed_modules_mapping, packed_modules_mapping
-                    )
+                        self.assertIsInstance(config, ModelOptMixedPrecisionConfig)
+                        self.assertEqual(config.quantized_layers, file_quantized_layers)
+                        self.assertEqual(config.kv_cache_quant_algo, "FP8")
+                        self.assertEqual(
+                            config.packed_modules_mapping, packed_modules_mapping
+                        )
 
     @patch("sglang.srt.model_loader.weight_utils.snapshot_download")
     def test_complete_inline_config_does_not_download_metadata(self, mock_download):
