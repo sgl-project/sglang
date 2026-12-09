@@ -183,7 +183,7 @@ class TestUnsupportedReason(CustomTestCase):
 class TestAttentionWritesMxfp8(CustomTestCase):
     def _backend(self, qmul4=True):
         return SimpleNamespace(
-            _msa_v1_qmul4_available=qmul4, _msa_v1_o_proj_takes_mxfp8=None
+            _msa_v1_q8kv4_decode_available=qmul4, _msa_v1_o_proj_takes_mxfp8=None
         )
 
     def _asks(self, backend, rows):

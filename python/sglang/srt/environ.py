@@ -797,15 +797,19 @@ class Envs:
     # ===================================================================
     # Shared-prompt decode attention for wide beam batches (FlashInfer MHA only).
     SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION = EnvBool(False)
-    # Run shared-context attention with the split-KV kernel (prompt split across CTAs).
-    SGLANG_USE_BEAM_SHARED_CONTEXT_SPLIT_KV = EnvBool(False)
+    # The shared-context attention kernel: default, split_kv (prompt split across
+    # CTAs), variable_width or variable_width_stream_k (one launch for any beam widths).
+    SGLANG_BEAM_SHARED_CONTEXT_KERNEL = EnvStr("default")
+    # Beam search without a trie: select with the row logsumexp kernel, on the LM
+    # head's logits instead of an fp32 copy. False restores torch.logsumexp on fp32.
+    SGLANG_USE_BEAM_FAST_VOCAB_SELECTION = EnvBool(True)
     # Replay the trie beam selection step as a CUDA graph.
     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
     # Replay decode batches made only of beam requests as CUDA graphs.
     SGLANG_ENABLE_BEAM_DECODE_GRAPH = EnvBool(False)
-    # Beam width of the shared-context beam graphs.
+    # Beam width of the shared-context beam graphs; a variable-width kernel needs none.
     SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH = EnvInt(None)
-    # Tokens per request the beam graphs hold; needed when the model has no trie.
+    # Tokens per request the fixed-width beam graphs hold; needed without a trie.
     SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY = EnvInt(None)
 
     # ===================================================================
@@ -1529,7 +1533,8 @@ class Envs:
     # FlashInfer TRT-LLM or CuTe DSL v2 MoE.
     SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION = EnvBool(False)
     # Use BF16 activations with FlashInfer CuTe DSL NVFP4 dense and MoE weights,
-    # including the flashinfer_megamoe runner (BF16 combine).
+    # including the flashinfer_megamoe runner (BF16 combine) and the lora_cutedsl
+    # runner's NVFP4 experts.
     SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16 = EnvBool(False)
     # Launch the TRT-LLM MoE grouped GEMMs with PDL only at or below this
     # token count.
