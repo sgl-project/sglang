@@ -11,7 +11,6 @@ from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
     _candidates_to_slots_kernel,
     _gather_candidates_kernel,
     _pack_candidates_kernel,
-    dcp_global_slots_hip,
     dcp_global_slots_localized_hip,
     dcp_local_candidates_hip,
     supports_dcp_topk_hip,
@@ -79,8 +78,8 @@ class DcpTopKHip:
             supports_dcp_topk_hip(slots.shape[1], world)
             and out_len.dtype == torch.int32
         ):
-            # dcp_global_topk and dcp_localize_compact with the compaction in the
-            # global select's launch (bitwise)
+            # only the scores travel: every rank selects the same winners from them and
+            # compacts its own in the same launch
             scores, positions = dcp_local_candidates_hip(
                 logits, local_lens, world=world, rank=parallel.attn_dcp_rank
             )
@@ -107,8 +106,7 @@ def dcp_global_topk(
     out: torch.Tensor,
     span: int,
 ) -> torch.Tensor:
-    """``dsa_dcp_sharded.dcp_global_topk`` into ``out`` for non-empty rows; only this
-    rank's slots are set, which is all ``dcp_localize_compact`` keeps.
+    """``dsa_dcp_sharded.dcp_global_topk`` into ``out`` for non-empty rows.
 
     The global top-k is the top-k of the ranks' local top-k candidates, so it selects
     over those (WORLD * topk per row) instead of a context-wide dense buffer."""
@@ -117,22 +115,6 @@ def dcp_global_topk(
     parallel = get_parallel()
     world = parallel.attn_dcp_size
     rows, topk = out.shape
-    if supports_dcp_topk_hip(topk, world):
-        # only the scores travel: every rank selects the same winners from them and
-        # emits its own, which is all dcp_localize_compact keeps
-        scores, positions = dcp_local_candidates_hip(
-            logits, local_lens, world=world, rank=parallel.attn_dcp_rank
-        )
-        return dcp_global_slots_hip(
-            parallel.dcp_group.all_gather(scores, dim=0),
-            positions,
-            global_lens,
-            page_table,
-            out,
-            span=span,
-            world=world,
-            rank=parallel.attn_dcp_rank,
-        )
     candidates = _local_candidates(logits, local_lens, topk)
     # AITER's custom all-gather takes float dtypes only; the int32 (score bits,
     # position) pairs travel bit-exact as float32, else they would go to RCCL.
