@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional
 from sglang.srt.managers.req_types import FINISH_ABORT
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
 

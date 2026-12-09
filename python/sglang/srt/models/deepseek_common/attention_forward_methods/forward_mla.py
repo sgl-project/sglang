@@ -30,6 +30,7 @@ from sglang.srt.layers.dcp import (
     dcp_a2a_lse_reduce,
     dcp_push_combine_fits,
     dcp_push_combine_reduce,
+    is_dsa_dcp_gathered_prefill,
 )
 from sglang.srt.layers.dcp.layout import (
     dsa_shards_index_k,
@@ -170,6 +171,7 @@ class DeepseekMLAForwardMixin:
     # DSA decode capture: run q_b_proj, the absorbed q and the KV write on
     # alt_stream under the indexer instead of only q_b_proj before it.
     dsa_decode_absorb_under_indexer = False
+    save_kv_cache: bool = True
     _kv_cache_saved_early = False
     # Apply W_UV to the DCP decode partials before the reduce (DSA layers only)
     dcp_v_preproject = False
@@ -197,7 +199,13 @@ class DeepseekMLAForwardMixin:
             or mode.is_draft_extend_v2()
             # K3.1's sharded DSA prefill attends over the gathered KV instead; draft
             # extend covers ROCm's DSA draft, which shards KV like the target.
-            or (self.use_dsa and mode.is_extend() and not dsa_shards_index_k())
+            # A gathered prefix attends this rank's heads, not merged partials.
+            or (
+                self.use_dsa
+                and mode.is_extend()
+                and not dsa_shards_index_k()
+                and not is_dsa_dcp_gathered_prefill(forward_batch.attn_dcp_metadata)
+            )
         )
 
     def is_dcp_q_replicate_phase(
@@ -210,12 +218,14 @@ class DeepseekMLAForwardMixin:
             return True
         # DSA extend on HIP merges owned partials like decode, so replicating
         # q_b_proj replaces the per-layer [T, H, 576] Q all-gather there too.
+        # A gathered prefix attends this rank's heads, so it needs the local Q.
         # On gfx950, Kimi-K3.1's sharded index-K prefill attends the gathered KV
         # with this rank's heads instead.
         return (
             self.use_dsa
             and _is_hip
             and mode.is_extend(include_draft_extend_v2=True)
+            and not is_dsa_dcp_gathered_prefill(forward_batch.attn_dcp_metadata)
             and not (_is_gfx95_supported and dsa_shards_index_k())
         )
 
@@ -391,6 +401,26 @@ class DeepseekMLAForwardMixin:
         if eligible is None or not eligible(forward_batch, self.num_local_heads):
             return None
         return backend
+
+    def prepare_q_latent_without_q_lora(
+        self: DeepseekV2AttentionMLA,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        q_replicate_active: bool,
+        prev_topk_indices: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        if q_replicate_active:
+            q = self.q_b_proj_replicated_forward(hidden_states)
+        else:
+            q = self.q_proj(hidden_states)[0].view(
+                -1, self.num_local_heads, self.qk_head_dim
+            )
+        latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
+        k_nope = latent_cache[..., : self.kv_lora_rank]
+        k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
+        return q, latent_cache, k_nope, None
 
     def run_mla_indexer(
         self: DeepseekV2AttentionMLA,
@@ -662,15 +692,15 @@ class DeepseekMLAForwardMixin:
                             self.layer_id, prev_topk_indices
                         )
         else:
-            if q_replicate_active:
-                q = self.q_b_proj_replicated_forward(hidden_states)
-            else:
-                q = self.q_proj(hidden_states)[0].view(
-                    -1, self.num_local_heads, self.qk_head_dim
+            q, latent_cache, k_nope, topk_indices = (
+                self.prepare_q_latent_without_q_lora(
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    q_replicate_active=q_replicate_active,
+                    prev_topk_indices=prev_topk_indices,
                 )
-            latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
-            k_nope = latent_cache[..., : self.kv_lora_rank]
-            k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
+            )
 
         if q_nope is None:
             q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
@@ -909,7 +939,7 @@ class DeepseekMLAForwardMixin:
         fusion_plan: Optional[MlaBmmFusionPlan] = None,
         attention_output_gate: Optional[torch.Tensor] = None,
     ):
-        save_kv_cache = not self._kv_cache_saved_early
+        save_kv_cache = self.save_kv_cache and not self._kv_cache_saved_early
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             extra_args = {}

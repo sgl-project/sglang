@@ -15,7 +15,13 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
 from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
-from sglang.srt.layers.attention.linear.utils import resolve_linear_attn_backends
+from sglang.srt.layers.attention.linear.selection import (
+    LinearAttnFamily,
+    LinearAttnLaunch,
+    LinearAttnModelFacts,
+    LinearAttnPlatformFacts,
+    select_linear_attn_backends,
+)
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.mem_cache.memory_pool import (
     HybridReqToTokenPool,
@@ -30,7 +36,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_model, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 _parallel_override = get_parallel().override(attn_tp_size=1)
@@ -620,10 +626,15 @@ def build_kda_attention_fixture(
     except (AssertionError, ImportError, ModuleNotFoundError) as exc:
         testcase.skipTest(f"{case.backend} backend is not available: {exc}")
 
-    # Standing in for `attn_backend_wrapper`, which is what stamps this on a
-    # runner before building the backend that reads it.
-    runner.linear_attn_backends = resolve_linear_attn_backends()
-    linear_backend = KDAAttnBackend(runner)
+    # Standing in for a runner's model scope: the configured kernels, without
+    # a model's auto-default.
+    configured = select_linear_attn_backends(
+        launch=LinearAttnLaunch.from_published(),
+        model=LinearAttnModelFacts(family=LinearAttnFamily.OTHER),
+        platform=LinearAttnPlatformFacts.probe(),
+    )
+    with get_model().override(linear_attn_backends=configured):
+        linear_backend = KDAAttnBackend(runner)
     backend = HybridLinearAttnBackend(full_backend, linear_backend, full_attn_layers=[])
     actual_module = ProjectedKDAAttention(
         num_k_heads=case.num_k_heads,

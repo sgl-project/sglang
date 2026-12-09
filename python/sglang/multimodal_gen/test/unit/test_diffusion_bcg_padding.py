@@ -135,6 +135,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "lossless",
                 SimpleNamespace(
                     name="test fusion",
+                    marker_attr="_test_fusion",
                     mount=lambda t: mounted.append(t) or True,
                     unmount=lambda _: None,
                 ),
@@ -152,7 +153,10 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
             (
                 "lossless",
                 SimpleNamespace(
-                    name="test fusion", mount=lambda _: False, unmount=lambda _: None
+                    name="test fusion",
+                    marker_attr="_test_fusion",
+                    mount=lambda _: False,
+                    unmount=lambda _: None,
                 ),
             ),
         )
@@ -170,6 +174,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "lossless",
                 SimpleNamespace(
                     name="test fusion",
+                    marker_attr="_test_fusion",
                     mount=lambda t: mounted.append(t) or True,
                     unmount=lambda t: unmounted.append(t),
                 ),
@@ -195,6 +200,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "lossless",
                 SimpleNamespace(
                     name="equivalent fusion",
+                    marker_attr="_equivalent_fusion",
                     mount=lambda _: mounted.append("equivalent") or True,
                     unmount=lambda _: None,
                 ),
@@ -203,6 +209,7 @@ class TestQualityFusionBCGCompatibility(unittest.TestCase):
                 "high",
                 SimpleNamespace(
                     name="approximate fusion",
+                    marker_attr="_approximate_fusion",
                     mount=lambda _: mounted.append("approximate") or True,
                     unmount=lambda _: None,
                 ),
@@ -245,6 +252,19 @@ class TestBCGDataclassInputs(unittest.TestCase):
             _signature_kwargs({"packed": packed}),
             _signature_kwargs({"packed": regrouped}),
         )
+
+    def test_named_tuple_leaves_keep_their_type(self):
+        from sglang.multimodal_gen.runtime.models.dits.vidu_s3.mini import KV
+
+        nested = (
+            KV(torch.zeros(2), torch.zeros(3)),
+            [KV(torch.zeros(1), torch.zeros(1))],
+        )
+        mapped = _map_tensors(nested, lambda tensor: tensor + 1)
+        self.assertIsInstance(mapped[0], KV)
+        self.assertIsInstance(mapped[1][0], KV)
+        self.assertTrue(torch.equal(mapped[0].value, torch.ones(3)))
+        self.assertEqual(len(_flatten_kwargs({"kv": mapped})), 4)
 
 
 def _fake_cache_dit_batch(*, is_warmup: bool) -> SimpleNamespace:

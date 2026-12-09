@@ -1,6 +1,7 @@
 """Where serving runs media preprocessing, and how many tokens an image takes."""
 
-from typing import List, Optional
+import logging
+from typing import Callable, List, Optional, TypeVar
 
 import torch
 from transformers import BaseImageProcessor
@@ -8,9 +9,48 @@ from transformers import BaseImageProcessor
 from sglang.srt import platforms
 from sglang.srt.utils import is_cpu, is_npu, is_xpu
 
+logger = logging.getLogger(__name__)
+T = TypeVar("T")
+
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
+
+
+def is_cuda_out_of_memory(exc: BaseException) -> bool:
+    """Whether `exc` is a GPU out-of-memory error.
+
+    Matches the caching allocator's OutOfMemoryError and a RuntimeError (such
+    as torch.AcceleratorError) raised by a CUDA call that ran out of memory.
+    """
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def retry_on_cpu_after_gpu_oom(
+    run: Callable[[], T],
+    run_on_cpu: Callable[[], T],
+    *,
+    device: Optional[str],
+    what: str,
+) -> T:
+    """Return `run()`, or `run_on_cpu()` if `run` runs out of memory on `device`.
+
+    None or a CPU `device` just runs `run`.
+    """
+    if device is None or torch.device(device).type == "cpu":
+        return run()
+    try:
+        return run()
+    except RuntimeError as error:
+        if not is_cuda_out_of_memory(error):
+            raise
+    # Retried outside the except block: its traceback keeps the failed
+    # attempt's GPU tensors alive, which empty_cache could not release.
+    logger.warning("%s ran out of GPU memory on %s; retrying on CPU", what, device)
+    platforms.current_platform.empty_cache()
+    return run_on_cpu()
 
 
 def preprocessing_competes_with_the_scheduler(

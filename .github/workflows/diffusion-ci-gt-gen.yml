@@ -24,7 +24,7 @@ on:
         default: ''
         type: string
       kernel_artifact_run_id:
-        description: "Optional sgl-kernel wheel source: GitHub Actions run ID of a pr-test.yml run on the SAME commit as 'ref' that uploaded wheel-python3.11-cuda13.0. Use only when this branch's torch/ABI change makes the PyPI sglang-kernel wheel incompatible. Find it under Actions > pr-test; artifacts expire after 90 days."
+        description: "Optional sgl-kernel wheel source: GitHub Actions run ID of a pr-test.yml run on the SAME commit as 'ref' that uploaded wheel-python3.11-cuda13.4. Use only when this branch's torch/ABI change makes the PyPI sglang-kernel wheel incompatible. Find it under Actions > pr-test; artifacts expire after 90 days."
         required: false
         default: ''
         type: string
@@ -204,7 +204,7 @@ jobs:
         with:
           path: python/sglang/kernels/aot/dist/
           merge-multiple: true
-          name: wheel-python3.11-cuda13.0
+          name: wheel-python3.11-cuda13.4
           run-id: ${{ inputs.kernel_artifact_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -247,8 +247,8 @@ jobs:
 
       - name: Generate official output
         env:
-          HF_TOKEN: ${{ secrets.SGLANG_DIFFUSION_CI_HF_TOKEN || secrets.HF_TOKEN }}
-          HUGGING_FACE_HUB_TOKEN: ${{ secrets.SGLANG_DIFFUSION_CI_HF_TOKEN || secrets.HF_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HUGGING_FACE_HUB_TOKEN: ${{ secrets.HF_TOKEN }}
           RUNAI_STREAMER_MEMORY_LIMIT: 0
           PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
           CUDA_VISIBLE_DEVICES: 0
@@ -403,7 +403,7 @@ jobs:
         with:
           path: python/sglang/kernels/aot/dist/
           merge-multiple: true
-          name: wheel-python3.11-cuda13.0
+          name: wheel-python3.11-cuda13.4
           run-id: ${{ inputs.kernel_artifact_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -479,7 +479,7 @@ jobs:
         with:
           path: python/sglang/kernels/aot/dist/
           merge-multiple: true
-          name: wheel-python3.11-cuda13.0
+          name: wheel-python3.11-cuda13.4
           run-id: ${{ inputs.kernel_artifact_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -490,8 +490,8 @@ jobs:
 
       - name: Generate outputs
         env:
-          HF_TOKEN: ${{ secrets.MINIMAX_H3_HF_TOKEN || secrets.SGLANG_DIFFUSION_CI_HF_TOKEN || secrets.HF_TOKEN }}
-          HUGGING_FACE_HUB_TOKEN: ${{ secrets.MINIMAX_H3_HF_TOKEN || secrets.SGLANG_DIFFUSION_CI_HF_TOKEN || secrets.HF_TOKEN }}
+          HF_TOKEN: ${{ secrets.MINIMAX_H3_HF_TOKEN || secrets.HF_TOKEN }}
+          HUGGING_FACE_HUB_TOKEN: ${{ secrets.MINIMAX_H3_HF_TOKEN || secrets.HF_TOKEN }}
           RUNAI_STREAMER_MEMORY_LIMIT: 0
           PARTITION_PLAN_JSON: ${{ needs.compute-diffusion-partitions.outputs.plan-2gpu }}
         run: |
@@ -557,7 +557,7 @@ jobs:
         with:
           path: python/sglang/kernels/aot/dist/
           merge-multiple: true
-          name: wheel-python3.11-cuda13.0
+          name: wheel-python3.11-cuda13.4
           run-id: ${{ inputs.kernel_artifact_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -630,7 +630,7 @@ jobs:
         with:
           path: python/sglang/kernels/aot/dist/
           merge-multiple: true
-          name: wheel-python3.11-cuda13.0
+          name: wheel-python3.11-cuda13.4
           run-id: ${{ inputs.kernel_artifact_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 

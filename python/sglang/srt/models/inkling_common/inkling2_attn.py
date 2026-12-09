@@ -25,12 +25,19 @@ from sglang.kernels.ops.gemm.inkling2_linear import (
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import MergedColumnParallelLinear, RowParallelLinear
+from sglang.srt.layers.moe.utils import is_draft_moe_model
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     get_bf16_gemm_backend,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.inkling_common.attn import (
@@ -41,18 +48,38 @@ from sglang.srt.models.inkling_common.attn import (
 from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
 from sglang.srt.models.inkling_common.sconv import SconvType
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_forward,
     get_model,
     get_parallel,
     get_platform,
+    get_spec,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import get_device_core_count
 
 PADDED_DECODE_MIN_TOKENS = 8
 # linear() sums split-K partials up to this many rows (its tiles < 256 branch).
 PAIRED_PARTIALS_MAX_TOKENS = 2048
 VERIFY_REL_BIAS_MAX_TOKENS = 32
+QKVR_SHARD_K = 0
+QKVR_SHARD_V = 1
+QKVR_SHARD_Q = 2
+QKVR_SHARD_R = 3
+QKVR_SHARD_GATE = 4
+QKVR_SHARD_SINK = 5
+QKVR_SHARD_PAD = 6
+QKVR_PROJECTION_NAMES = (
+    "wk_dv",
+    "wv_dv",
+    "wq_du",
+    "wr_du",
+    "gate_attn",
+    "attn_sink_proj",
+)
+# Cold-L2 3-slice vs stacked-3M crossover on SM12x.
+SLICED_QKVR_MIN_TOKENS = 256
 
 
 def wave_fill_splits(tiles, sms, max_splits=128, min_fill=0.9):
@@ -67,6 +94,40 @@ def wave_fill_splits(tiles, sms, max_splits=128, min_fill=0.9):
         if fill > best_fill:
             best, best_fill = splits, fill
     return best
+
+
+def _worker_can_decode():
+    # A PD prefill worker decodes only after a role switch or in a decode graph
+    # capture, and capture_decode_graph skips that capture for a speculative target.
+    disagg = get_disagg()
+    if disagg.disaggregation_mode != "prefill" or disagg.enable_pd_role_switch:
+        return True
+    # A draft model is built with its draft MoE choices selected.
+    speculative_target = (
+        SpeculativeAlgorithm.from_string(
+            get_spec().speculative_algorithm
+        ).is_speculative()
+        and not is_draft_moe_model()
+    )
+    return not (
+        speculative_target or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+    )
+
+
+def _check_mxfp8_decode_prologue(fused_decode_prologue):
+    # SM90 and SM120 decode an MXFP8 cache only through the relative-bias decode
+    # kernel, which runs on the fused decode prologue.
+    if (
+        not fused_decode_prologue
+        and get_model().kv_cache_dtype == "mxfp8"
+        and mxfp8_kv_via_bf16(platform=get_platform())
+        and _worker_can_decode()
+    ):
+        raise ValueError(
+            f"--kv-cache-dtype mxfp8 on SM{get_platform().device_sm} needs Inkling 2's "
+            "fused decode prologue, which this attention config does not allow "
+            "(for example use_value_norm_no_gamma=false)."
+        )
 
 
 class AttentionSources(NamedTuple):
@@ -158,9 +219,9 @@ class Inkling2Attention(nn.Module):
         self.log_scaling_n_floor = config.log_scaling_n_floor
         self.log_scaling_alpha = config.log_scaling_alpha
         self.split_sizes = [
+            self.num_tp_kv_heads * self.head_dim,
+            self.num_tp_kv_heads * self.head_dim,
             self.num_tp_heads * self.head_dim,
-            self.num_tp_kv_heads * self.head_dim,
-            self.num_tp_kv_heads * self.head_dim,
             self.num_tp_heads * self.d_rel,
             self.num_tp_heads * self.head_dim,
             self.num_tp_heads,
@@ -168,15 +229,17 @@ class Inkling2Attention(nn.Module):
         qkvr_pad_size = -sum(self.split_sizes) % 8
         if qkvr_pad_size:
             self.split_sizes.append(qkvr_pad_size)
-        self.qkvr = MergedColumnParallelLinear(
+        self.kvqr = MergedColumnParallelLinear(
             config.hidden_size,
             [size * self.tp_size for size in self.split_sizes],
             bias=config.q_bias,
             parallel_group="attn_tp",
-            prefix=add_prefix("qkvr", prefix),
+            prefix=add_prefix("kvqr", prefix),
         )
-        if self.qkvr.bias is not None:
-            self.qkvr.bias.data.zero_()
+        if qkvr_pad_size:
+            self.kvqr.weight.data[-qkvr_pad_size:].zero_()
+        if self.kvqr.bias is not None:
+            self.kvqr.bias.data.zero_()
         self.wo_ud = RowParallelLinear(
             self.head_dim * self.num_total_heads,
             config.hidden_size,
@@ -288,7 +351,12 @@ class Inkling2Attention(nn.Module):
             and self.q_l2_clip.eps == self.k_l2_clip.eps == self.rel_l2_clip.eps
             and self.k_sconv.use_residual
             and self.v_sconv.use_residual
+            # ROCm: its decode prologue rounds differently from the prefill route
+            and not (
+                self.hip and get_exec().deterministic.enable_deterministic_inference
+            )
         )
+        _check_mxfp8_decode_prologue(self.fused_decode_prologue)
         self.attn_padded = (
             nn.ModuleList(
                 RadixAttention(
@@ -440,19 +508,61 @@ class Inkling2Attention(nn.Module):
             kv_pool=kv_pool,
         )
 
+    @torch.no_grad()
+    def kvqr_to_canonical(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Permute rank-local [k, v, q, r, gate, sink(, pad)] rows to [q, k, v, ...]."""
+        data = tensor.detach()
+        q_lo = self.split_sizes[QKVR_SHARD_K] + self.split_sizes[QKVR_SHARD_V]
+        q_w = self.split_sizes[QKVR_SHARD_Q]
+        rest_lo = q_lo + q_w
+        return torch.cat(
+            [
+                data.narrow(0, q_lo, q_w),
+                data.narrow(0, 0, q_lo),
+                data.narrow(0, rest_lo, data.shape[0] - rest_lo),
+            ],
+            dim=0,
+        ).contiguous()
+
+    @torch.no_grad()
+    def canonical_to_kvqr(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Permute rank-local [q, k, v, r, gate, sink(, pad)] rows to [k, v, q, ...]."""
+        data = tensor.detach()
+        kv_w = self.split_sizes[QKVR_SHARD_K] + self.split_sizes[QKVR_SHARD_V]
+        q_w = self.split_sizes[QKVR_SHARD_Q]
+        rest_lo = q_w + kv_w
+        return torch.cat(
+            [
+                data.narrow(0, q_w, kv_w),
+                data.narrow(0, 0, q_w),
+                data.narrow(0, rest_lo, data.shape[0] - rest_lo),
+            ],
+            dim=0,
+        ).contiguous()
+
+    def _split_qkvr(self, projected):
+        k, v, q, r, gate, sinks = projected.split(self.split_sizes, dim=-1)[:6]
+        return q, k, v, r, gate, sinks
+
     def _project_qkvr(self, x):
-        projected, _ = self.qkvr(x)
-        return projected.split(self.split_sizes, dim=-1)[:6]
+        projected, _ = self.kvqr(x)
+        return self._split_qkvr(projected)
 
     def _can_use_qkvr_fast_path(self) -> bool:
         return not (
-            type(self.qkvr) is not MergedColumnParallelLinear
-            or type(self.qkvr.quant_method) is not UnquantizedLinearMethod
-            or type(self.qkvr.weight.data) is not torch.Tensor
-            or self.qkvr.gather_output
-            or self.qkvr.skip_bias_add
-            or self.qkvr._forward_hooks
-            or self.qkvr._forward_pre_hooks
+            type(self.kvqr) is not MergedColumnParallelLinear
+            or type(self.kvqr.quant_method) is not UnquantizedLinearMethod
+            or type(self.kvqr.weight.data) is not torch.Tensor
+            or (
+                self.kvqr.bias is not None
+                and type(self.kvqr.bias.data) is not torch.Tensor
+            )
+            or self.kvqr.gather_output
+            or self.kvqr.skip_bias_add
+            or self.kvqr._forward_hooks
+            or self.kvqr._forward_pre_hooks
+            or nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
             or (get_forward().sp_active and self.tp_size > 1)
             or torch.compiler.is_compiling()
             or is_batch_invariant_mode_enabled()
@@ -460,44 +570,101 @@ class Inkling2Attention(nn.Module):
             or not get_bf16_gemm_backend().is_auto()
         )
 
-    def _project_sources(self, sources, forward_mode=None):
-        if len({id(sources.q), id(sources.k), id(sources.v)}) == 3:
-            if (
-                get_platform().is_sm120
-                and get_is_capture_mode()
+    def _can_slice_qkvr_prefill(self, *, sources, weight, bias, v_lo, q_lo) -> bool:
+        q, k, v = sources.q, sources.k, sources.v
+        return (
+            bias is None
+            and q.is_cuda
+            and q.ndim == 2
+            and q.shape[0] >= SLICED_QKVR_MIN_TOKENS
+            and k.shape == q.shape
+            and v.shape == q.shape
+            and weight.ndim == 2
+            and 0 < q.shape[1] == weight.shape[1]
+            and weight.shape[0] == sum(self.split_sizes)
+            and 0 < v_lo < q_lo < weight.shape[0]
+            and q.dtype == k.dtype == v.dtype == weight.dtype == torch.bfloat16
+            and q.device == k.device == v.device == weight.device
+            and all(
+                t.stride(1) == 1 and t.stride(0) >= t.shape[1]
+                for t in (q, k, v, weight)
+            )
+            and not (
+                torch.is_grad_enabled()
                 and (
+                    q.requires_grad
+                    or k.requires_grad
+                    or v.requires_grad
+                    or weight.requires_grad
+                )
+            )
+            and not torch.is_autocast_enabled("cuda")
+        )
+
+    def _project_qkvr_3src_sliced(self, *, sources, weight, v_lo, q_lo):
+        n = weight.shape[0]
+        projected = sources.q.new_empty((sources.q.shape[0], n))
+        for src, lo, hi in (
+            (sources.k, 0, v_lo),
+            (sources.v, v_lo, q_lo),
+            (sources.q, q_lo, n),
+        ):
+            torch.mm(src, weight[lo:hi].t(), out=projected[:, lo:hi])
+        return projected
+
+    def _project_sources(self, sources, forward_mode=None):
+        if (
+            sources.q.shape[0] > 0
+            and len({id(sources.q), id(sources.k), id(sources.v)}) == 3
+            and type(self.kvqr) is MergedColumnParallelLinear
+        ):
+            if get_platform().is_sm120 and self._can_use_qkvr_fast_path():
+                v_lo = self.split_sizes[QKVR_SHARD_K]
+                q_lo = v_lo + self.split_sizes[QKVR_SHARD_V]
+                weight = self.kvqr.weight
+                bias = self.kvqr.bias
+                if get_is_capture_mode() and (
                     forward_mode is None
                     or forward_mode.is_decode()
                     or forward_mode.is_target_verify()
-                )
-                and self._can_use_qkvr_fast_path()
-            ):
-                from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
-                    sm12x_bf16_gemv_3src,
-                    use_sm12x_bf16_gemv_3src,
-                )
-
-                k_lo = self.split_sizes[0]
-                v_lo = k_lo + self.split_sizes[1]
-                r_lo = v_lo + self.split_sizes[2]
-                gemv_kwargs = dict(
-                    xq=sources.q,
-                    xk=sources.k,
-                    xv=sources.v,
-                    weight=self.qkvr.weight,
-                    k_lo=k_lo,
-                    v_lo=v_lo,
-                    r_lo=r_lo,
-                    bias=self.qkvr.bias,
-                )
-                if use_sm12x_bf16_gemv_3src(**gemv_kwargs):
-                    projected = sm12x_bf16_gemv_3src(
-                        **gemv_kwargs, use_pdl=current_arch().is_sm(12, 0)
+                ):
+                    from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
+                        sm12x_bf16_gemv_3src,
+                        use_sm12x_bf16_gemv_3src,
                     )
-                    return projected.split(self.split_sizes, dim=-1)[:6]
+
+                    gemv_kwargs = dict(
+                        xq=sources.q,
+                        xk=sources.k,
+                        xv=sources.v,
+                        weight=weight,
+                        k_lo=0,
+                        v_lo=v_lo,
+                        r_lo=q_lo,
+                        bias=bias,
+                    )
+                    if use_sm12x_bf16_gemv_3src(**gemv_kwargs):
+                        projected = sm12x_bf16_gemv_3src(
+                            **gemv_kwargs, use_pdl=current_arch().is_sm(12, 0)
+                        )
+                        return self._split_qkvr(projected)
+                if self._can_slice_qkvr_prefill(
+                    sources=sources,
+                    weight=weight,
+                    bias=bias,
+                    v_lo=v_lo,
+                    q_lo=q_lo,
+                ):
+                    projected = self._project_qkvr_3src_sliced(
+                        sources=sources,
+                        weight=weight,
+                        v_lo=v_lo,
+                        q_lo=q_lo,
+                    )
+                    return self._split_qkvr(projected)
             q_proj, k_proj, v_proj = (
-                projected.split(self.split_sizes, dim=-1)[:6]
-                for projected in self.qkvr(_stacked(sources))[0].chunk(3)
+                self._split_qkvr(projected)
+                for projected in self.kvqr(_stacked(sources))[0].chunk(3)
             )
             q, _, _, r, gate, sinks = q_proj
             return q, k_proj[1], v_proj[2], r, gate, sinks
@@ -535,7 +702,7 @@ class Inkling2Attention(nn.Module):
             "triton" if self.hip else "fa4"
         ), "Inkling2 requires FA4 attention (Triton on ROCm)"
         mxfp8 = get_model().kv_cache_dtype == "mxfp8"
-        fa4_mxfp8 = mxfp8 and not get_platform().is_sm120
+        fa4_mxfp8 = mxfp8 and not mxfp8_kv_via_bf16(platform=get_platform())
         sources = (
             AttentionSources(hidden_states, hidden_states, hidden_states)
             if isinstance(hidden_states, torch.Tensor)

@@ -35,6 +35,7 @@ from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify import (
     modeling_fm_modules,
+    modeling_qwen3,
 )
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.configuration_neo_chat import (
     NEOLLMConfig,
@@ -357,10 +358,10 @@ def test_sensenova_u1_fused_dense_mlp_matches_original(monkeypatch):
 
     monkeypatch.setattr(mlp, "_use_npu_fused_mlp", lambda _x: True)
     monkeypatch.setattr(
-        torch.ops,
-        "npu",
+        modeling_qwen3,
+        "npu_activation_ops",
         SimpleNamespace(
-            npu_swiglu=lambda x, dim=-1: (
+            swiglu=lambda x, dim=-1: (
                 F.silu(x.chunk(2, dim=dim)[0]) * x.chunk(2, dim=dim)[1]
             )
         ),

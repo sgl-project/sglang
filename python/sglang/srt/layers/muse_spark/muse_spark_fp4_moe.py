@@ -27,11 +27,27 @@ from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
     fused_norm_fp4_quant_static,
 )
 from sglang.kernels.ops.moe.moe_finalize_fuse_shared import moe_finalize_fuse_shared
+from sglang.kernels.ops.moe.muse_spark_nvfp4_w4a16_moe import (
+    DG_MIN,
+    SP_MIN,
+)
+from sglang.kernels.ops.moe.muse_spark_nvfp4_w4a16_moe import (
+    is_supported as fused_w4a16_supported,
+)
+from sglang.kernels.ops.moe.muse_spark_nvfp4_w4a16_moe import (
+    nvfp4_w4a16_moe_sp,
+    nvfp4_w4a16_moe_with_post_norm,
+    sp_dynamic_guest_ids,
+)
 from sglang.kernels.ops.moe.muse_spark_post_expert_finalize_triton import (
     fused_post_expert_norm_weighted_sum,
 )
 from sglang.srt.distributed import moe_tensor_model_parallel_all_reduce
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.muse_spark.muse_spark_layers import (
+    MuseSpark1xRMSNorm,
+    refill_cached,
+)
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
@@ -140,6 +156,30 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "Marlin preparation asserts on the unpadded shape instead of "
                 "padding."
             )
+        from sglang.srt.layers.muse_spark.fused.glue import hopper_kernels_enabled
+
+        # Why these experts cannot run the fused W4A16 kernels, or None.
+        self.fused_w4a16_blocker: Optional[str] = None
+        if not self.use_marlin:
+            self.fused_w4a16_blocker = "the MoE runner is not Marlin"
+        elif self.params_dtype != torch.bfloat16:
+            self.fused_w4a16_blocker = "the activations are not BF16"
+        elif num_local_experts == num_experts:
+            self.fused_w4a16_blocker = "the experts are not expert-parallel"
+        elif expert_tp_size != 1:
+            self.fused_w4a16_blocker = "the experts are tensor-parallel"
+        elif not hopper_kernels_enabled():
+            self.fused_w4a16_blocker = "SGLANG_MUSE_SPARK_HOPPER_KERNELS is off"
+        elif not fused_w4a16_supported(
+            hidden_size, intermediate_size, num_local_experts, top_k
+        ):
+            self.fused_w4a16_blocker = (
+                f"hidden {hidden_size}, intermediate {intermediate_size}, "
+                f"{num_local_experts} local experts and top-k {top_k} on this device "
+                "are not the tuned SM90 shape (4096, 4096, 32 experts, top-k 8)"
+            )
+        self.use_fused_w4a16 = self.fused_w4a16_blocker is None
+        self.dynamic_guest_setup = self.dynamic_guests = None
 
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
@@ -154,6 +194,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         )
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
+        self._post_expert_norm_weight_f32: Optional[torch.Tensor] = None
 
         expert_map = None
         if num_local_experts != num_experts:
@@ -219,7 +260,10 @@ class MuseSpark1xFp4Experts(nn.Module):
                 device=self.gate_up_proj.device,
             )
         object.__setattr__(self, "_post_expert_norm", post_expert_norm)
-        self._post_expert_norm_weight = weight.detach().to(torch.bfloat16)
+        # In place on a reload: captured graphs keep the first build's addresses.
+        self._post_expert_norm_weight = refill_cached(
+            self._post_expert_norm_weight, weight.detach().to(torch.bfloat16)
+        )
         eps = float(getattr(post_expert_norm, "eps", 1e-8))
         weight_first = isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale)
         self._post_expert_norm_eps = eps
@@ -235,6 +279,11 @@ class MuseSpark1xFp4Experts(nn.Module):
                 hidden_dim=self.hidden_size,
                 eps=eps,
                 weight_first=weight_first,
+            )
+        if self.use_fused_w4a16:
+            self._post_expert_norm_weight_f32 = refill_cached(
+                self._post_expert_norm_weight_f32,
+                self._post_expert_norm_weight.float(),
             )
 
     def _pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
@@ -504,6 +553,38 @@ class MuseSpark1xFp4Experts(nn.Module):
             has_inactive_prefix_count=expert_map is None,
         ).view(num_tokens, topk, size_k), local_topk_ids
 
+    def sp_exchange_ready(self, num_tokens: int) -> bool:
+        return self._fused_w4a16_ready() and num_tokens >= SP_MIN
+
+    def forward_sp_exchange(self, topk_scores, topk_ids, buffers, rows: int) -> None:
+        dg = self.dynamic_guests if topk_ids.shape[0] >= DG_MIN else None
+        local_ids = (
+            self._expert_map[topk_ids]
+            if dg is None
+            else sp_dynamic_guest_ids(topk_ids, buffers.rank, dg.gsrc, buffers.route_ns)
+        )
+        nvfp4_w4a16_moe_sp(
+            local_ids,
+            topk_scores,
+            self.w13_weight,
+            self.w13_weight_scale_2,
+            self.w2_weight,
+            self.w2_weight_scale_2,
+            self._post_expert_norm_weight_f32,
+            shard=buffers.shard[:rows],
+            shard_ptrs=buffers.shard_ptrs,
+            recv_ptrs=buffers.recv_ptrs,
+            dg=dg,
+        )
+
+    def _fused_w4a16_ready(self) -> bool:
+        return (
+            self.use_fused_w4a16
+            and self._post_expert_norm_weight is not None
+            and self._post_expert_norm_weight_first
+            and self._post_expert_norm_eps == 1e-8
+        )
+
     def _forward_marlin(
         self,
         hidden_states: torch.Tensor,
@@ -524,7 +605,18 @@ class MuseSpark1xFp4Experts(nn.Module):
                 "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
         if pre_expert_norm is not None:
-            hidden_states = pre_expert_norm(hidden_states)
+            hidden_states = _pre_expert_rms_norm(pre_expert_norm, hidden_states)
+        if self._fused_w4a16_ready():
+            return nvfp4_w4a16_moe_with_post_norm(
+                hidden_states,
+                self._expert_map[topk_ids],
+                topk_scores,
+                self.w13_weight,
+                self.w13_weight_scale_2,
+                self.w2_weight,
+                self.w2_weight_scale_2,
+                self._post_expert_norm_weight_f32,
+            )
         expert_outputs, local_topk_ids = self._marlin_expert_outputs(
             hidden_states, topk_scores, topk_ids
         )
@@ -793,6 +885,18 @@ def finalize_expert_tp(
     )
 
 
+def refresh_post_expert_norms(modules) -> None:
+    """After a weight reload, rewrite the FP4 experts' copies of the post-expert norm
+    weight (BF16 and the FP32 one the W4A16 launch reads) from the refreshed norm.
+    On the first load the quant method builds them later, so nothing is set yet."""
+    for module in modules:
+        if (
+            isinstance(module, MuseSpark1xFp4Experts)
+            and module._post_expert_norm is not None
+        ):
+            module.set_post_expert_norm(module._post_expert_norm)
+
+
 def finalize_with_post_expert_norm(
     *,
     gemm2_out: torch.Tensor,
@@ -848,6 +952,37 @@ def finalize_identity_with_post_expert_norm(
             round_product=True,
         ).to(out_dtype)
     return (normed * weights.unsqueeze(-1)).sum(dim=1).to(out_dtype)
+
+
+_PLAIN_RMS_NORM_FORWARD = MuseSpark1xRMSNorm.forward
+
+
+def _pre_expert_rms_norm(
+    norm: nn.Module, x: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    from sglang.kernels.ops.layernorm.norm import (
+        is_supported_rmsnorm_hidden_size,
+        rmsnorm,
+    )
+    from sglang.srt.layers.muse_spark.fused.glue import hopper_kernels_enabled
+
+    weight = norm._get_effective_weight()
+    if (
+        weight is None
+        or x.dim() != 2
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or x.shape[0] == 0
+        or not is_supported_rmsnorm_hidden_size(x.shape[1])
+        or type(norm).forward is not _PLAIN_RMS_NORM_FORWARD
+        or not hopper_kernels_enabled(x.device)
+    ):
+        return norm(x) if out is None else out.copy_(norm(x))
+    if out is None:
+        out = torch.empty_like(x)
+    rmsnorm(x, weight, out, norm.eps)
+    return out
 
 
 __all__ = [

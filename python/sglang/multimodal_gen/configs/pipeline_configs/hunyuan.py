@@ -88,6 +88,7 @@ class HunyuanConfig(PipelineConfig):
     """Base configuration for HunYuan pipeline architecture."""
 
     task_type: ModelTaskType = ModelTaskType.T2V
+    light_decoder_arch: str | None = "taehv"
 
     # HunyuanConfig-specific parameters with defaults
     # DiT

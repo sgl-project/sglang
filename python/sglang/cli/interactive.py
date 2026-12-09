@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -47,6 +48,7 @@ _HARDWARE = (
     ("H200", ("h200",)),
     ("H100", ("h100",)),
     ("H800", ("h800",)),
+    ("A100", ("a100",)),
     ("L20", ("l20",)),
     ("MI355X", ("mi355x",)),
     ("MI350X", ("mi350x",)),
@@ -282,9 +284,19 @@ def _detect_gpus() -> tuple[str | None, int]:
     return (get_device_name() if count else None), count
 
 
+_A100_80GB_RE = re.compile(r"\bA100(?![0-9])\b.*\b80\s*GB\b")
+_MIG_RE = re.compile(r"\bMIG\b")
+
+
 def _hardware_ids(device_name: str | None) -> tuple[str, ...]:
+    if not device_name:
+        return ()
+    upper = device_name.upper()
     for name, hardware in _HARDWARE:
-        if device_name and name in device_name.upper():
+        if name == "A100":
+            if _A100_80GB_RE.search(upper) and not _MIG_RE.search(upper):
+                return hardware
+        elif name in upper:
             return hardware
     return ()
 

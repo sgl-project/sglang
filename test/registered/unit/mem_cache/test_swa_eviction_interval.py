@@ -7,7 +7,8 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import MoeA2ABackend
-from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -15,7 +16,7 @@ from sglang.srt.runtime_context import get_flags
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import published_topology
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _SwaCache(RadixCache):
@@ -157,7 +158,11 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
         for overlap, held, session in product([False, True], [True, False], sessions):
             with (
                 self.subTest(overlap=overlap, held=held, session=session),
-                published_topology(device="cpu", chunked_prefill_size=256),
+                published_topology(
+                    device="cpu",
+                    chunked_prefill_size=256,
+                    disable_overlap_schedule=not overlap,
+                ),
                 envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
             ):
                 cache = _SwaCache()
@@ -172,7 +177,6 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
                     req_to_token_pool=cache.req_to_token_pool,
                     token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
                     forward_mode=ForwardMode.EXTEND,
-                    enable_overlap=overlap,
                 )
                 batch.prefix_lens = [800]
                 free = cache.token_to_kv_pool_allocator.free_swa_segment

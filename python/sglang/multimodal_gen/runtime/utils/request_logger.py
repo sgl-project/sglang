@@ -44,6 +44,34 @@ _TRUNCATE_LENGTH = 2048
 _UNLIMITED = 1 << 30
 
 
+def _max_field_length(level: int) -> int:
+    return _TRUNCATE_LENGTH if level == 2 else _UNLIMITED
+
+
+def sampling_log_details(req, server_args) -> str:
+    """Only mirror request fields into the worker's human-readable console log."""
+    level = server_args.log_requests_level
+    if (
+        level < 1
+        or server_args.log_requests_format != "text"
+        or not any(
+            t.lower() == "stdout"
+            for t in (server_args.log_requests_target or ["stdout"])
+        )
+    ):
+        return ""
+
+    details = f"\n{'seed':>28}: {req.seed}"
+    if level >= 2:
+        limit = _max_field_length(level)
+        for name, value in (
+            ("prompt", req.prompt),
+            ("negative_prompt", req.negative_prompt),
+        ):
+            details += f"\n{name:>28}: {_transform_data_for_logging(value, limit)!r}"
+    return details
+
+
 class DiffusionRequestLogger:
     def __init__(
         self,
@@ -60,9 +88,7 @@ class DiffusionRequestLogger:
             targets=log_requests_target, name_prefix=__name__
         )
         self.log_exceeded_ms = envs.SGLANG_LOG_REQUEST_EXCEEDED_MS.get()
-        self._max_length = (
-            _TRUNCATE_LENGTH if self.log_requests_level == 2 else _UNLIMITED
-        )
+        self._max_length = _max_field_length(self.log_requests_level)
 
     @classmethod
     def from_server_args(cls, server_args: Any) -> "DiffusionRequestLogger":

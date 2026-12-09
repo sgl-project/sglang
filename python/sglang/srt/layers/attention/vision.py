@@ -16,7 +16,7 @@ from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm as can_use_jit_qk_norm,
 )
 from sglang.srt.environ import envs
-from sglang.srt.models.utils import apply_qk_norm
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -26,7 +26,6 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_bool_env_var,
     get_device_capability,
     is_cpu,
     is_cuda,
@@ -36,6 +35,7 @@ from sglang.srt.utils import (
     is_xpu,
     print_info_once,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.multi_stream_utils import (
     maybe_execute_in_parallel,
     with_multi_stream,
@@ -48,6 +48,9 @@ _is_npu = is_npu()
 _is_hip = is_hip()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
+
+if _is_npu:
+    from sgl_kernel_npu.operators.attention import fused_infer_attention_score
 
 if _is_cuda:
     from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
@@ -74,14 +77,16 @@ if _is_cpu and _is_cpu_amx_available:
 if _is_musa:
     from flash_attn_interface import flash_attn_varlen_func
 
-if _is_npu:
-    import torch_npu
+    def flash_attn_func(*args, ver: int = 3, **kwargs):
+        # flash_attn_interface ships only the fa3-style varlen entry; the
+        # ver=4 caller (VisionFlash4Attention) is gated to CUDA.
+        return flash_attn_varlen_func(*args, **kwargs)
+
+
 if _is_xpu:
     from sgl_kernel.flash_attn import flash_attn_varlen_func
 
-from sglang.kernels.ops.attention.prefill_attention import (
-    context_attention_fwd,
-)
+from sglang.kernels.ops.attention.prefill_attention import context_attention_fwd
 from sglang.srt.distributed import (
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
@@ -99,7 +104,7 @@ from sglang.srt.layers.rotary_embedding import apply_rotary_pos_emb
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb_native_eager
 from sglang.srt.layers.utils.common import add_prefix
 
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 
 # === Vision Encoder === #
 FLASHINFER_WORKSPACE_SIZE_BYTES = 128 * 1024 * 1024
@@ -983,7 +988,7 @@ class VisionAscendAttention(nn.Module):
                 k = k[valid_indices]
                 v = v[valid_indices]
 
-        attn_output = torch_npu.npu_fused_infer_attention_score(
+        attn_output = fused_infer_attention_score(
             query=q,
             key=k,
             value=v,

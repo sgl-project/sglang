@@ -82,6 +82,12 @@ _KIMI_K3_DEFAULT_ENCODER_MAX_BATCH_SIZE = 2
 _DP_RELEASE_AFTER_ENCODE = "release_after_encode"
 
 
+def _has_mm_leaf(items) -> bool:
+    if not isinstance(items, (list, tuple)):
+        return True
+    return any(_has_mm_leaf(item) for item in items)
+
+
 def validate_encode_request(request: dict) -> Optional[str]:
     """Return a client-facing error before an encode request is dispatched."""
     if not isinstance(request, dict):
@@ -100,7 +106,7 @@ def validate_encode_request(request: dict) -> Optional[str]:
         return f"unsupported modality: {modality}"
 
     mm_items = request.get("mm_items")
-    if mm_items is None or (isinstance(mm_items, (list, tuple)) and len(mm_items) == 0):
+    if mm_items is None or not _has_mm_leaf(mm_items):
         return "missing or empty mm_items"
 
     num_parts = request.get("num_parts")

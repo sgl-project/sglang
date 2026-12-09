@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import contextlib
 import json
+import os
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -10,6 +11,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.multimodal_gen.configs.models.dits.magi2 import (
+    Magi2PreviewArchConfig,
+    Magi2RefinerArchConfig,
+)
 from sglang.multimodal_gen.configs.models.encoders.magi2 import (
     Magi2TextEncoderArchConfig,
 )
@@ -1432,6 +1437,206 @@ class TestSyntheticWarmup(unittest.TestCase):
         server_args.pipeline_class_name = None
         req = Req(sampling_params=Magi2SamplingParams(prompt="x"))
         self.assertIsNone(lighten_warmup_req(server_args, req))
+
+
+def _checkpoint_shapes_for(arch) -> dict[str, tuple[int, ...]]:
+    """The tensor shapes a MAGI-2 DiT checkpoint built for ``arch`` has (keys the
+    structure check reads only)."""
+    hidden, head_dim, heads = arch.hidden_size, arch.head_dim, arch.num_attention_heads
+    kv_heads = getattr(arch, "num_query_groups", heads)
+    moe = hasattr(arch, "moe_num_heads")
+    ffn = arch.dense_intermediate_size if moe else arch.ffn_hidden_size
+    shapes = {}
+    for i in range(arch.num_layers):
+        mods = arch.num_modality if i in arch.mm_layers else 1
+        p = f"block.layers.{i}."
+        shapes[p + "attention.linear_qkv.weight"] = (
+            mods * (heads + 2 * kv_heads) * head_dim,
+            hidden,
+        )
+        shapes[p + "attention.pre_norm.weight"] = (mods * hidden,)
+        shapes[p + "attention.q_norm.weight"] = (mods * head_dim,)
+        shapes[p + "attention.linear_g.weight"] = (mods * heads, hidden)
+        if moe:
+            shapes[p + "attention.sinks"] = (arch.sink_token_num, heads)
+            shapes[p + "mhc_bias_pre_attn"] = (arch.num_stream,)
+        if i in arch.mm_layers or not moe:
+            shapes[p + "mlp.down_proj.weight"] = (mods * hidden, ffn)
+        else:
+            shapes[p + "mlp.moe_mlp.W_gate"] = (
+                arch.moe_num_heads * arch.moe_num_experts,
+                hidden // arch.moe_num_heads,
+                arch.moe_expert_intermediate_size,
+            )
+            shapes[p + "mlp.shared_expert_fc1.weight"] = (
+                2 * arch.moe_shared_expert_intermediate_size,
+                hidden,
+            )
+            shapes[p + "mlp.modality_specific_shared_expert_fc1.weight"] = (
+                2 * arch.num_modality * arch.moe_modality_expert_intermediate_size,
+                hidden,
+            )
+    stream = arch.residual_stream_dim
+    shapes["pre_adapter.video_embedder.weight"] = (stream, arch.video_in_channels)
+    shapes["pre_adapter.audio_embedder.weight"] = (stream, arch.audio_in_channels)
+    shapes["pre_adapter.text_embedder.weight"] = (stream, arch.text_in_channels)
+    shapes["pre_adapter.rope.bands"] = (arch.rope_bands,)
+    return shapes
+
+
+def _small_preview_arch():
+    return Magi2PreviewArchConfig(
+        num_layers=6,
+        hidden_size=512,
+        num_attention_heads=4,
+        num_stream=2,
+        mm_layers=(0, 5),
+        dense_intermediate_size=1024,
+        moe_num_heads=4,
+        moe_num_experts=16,
+        moe_expert_intermediate_size=320,
+        moe_shared_expert_intermediate_size=256,
+        moe_modality_expert_intermediate_size=192,
+        sink_token_num=2,
+    )
+
+
+class TestArchMatchesCheckpoint(unittest.TestCase):
+    """The loader checks the arch config against the checkpoint's shapes, so a
+    structure change fails at load naming the field instead of building a model
+    that half-loads or computes with the wrong sizes."""
+
+    def _archs(self):
+        return {
+            "preview": Magi2PreviewArchConfig(),
+            "refiner": Magi2RefinerArchConfig(),
+            "small preview": _small_preview_arch(),
+        }
+
+    def test_shapes_give_back_every_structure_field(self):
+        for name, arch in self._archs().items():
+            with self.subTest(arch=name):
+                inferred = magi2_loader.infer_magi2_arch(_checkpoint_shapes_for(arch))
+                for field, value in inferred.items():
+                    if hasattr(arch, field):
+                        self.assertEqual(
+                            magi2_loader._as_tuple(getattr(arch, field)),
+                            magi2_loader._as_tuple(value),
+                            field,
+                        )
+
+    def test_mismatch_names_each_field(self):
+        checkpoint = _checkpoint_shapes_for(_small_preview_arch())
+        arch = _small_preview_arch()
+        arch.moe_num_experts = 32
+        arch.mm_layers = (0, 1, 4, 5)
+        with mock.patch.object(
+            magi2_loader, "_checkpoint_shapes", return_value=checkpoint
+        ):
+            with self.assertRaises(ValueError) as caught:
+                magi2_loader.check_magi2_arch(arch, "/ckpt")
+        message = str(caught.exception)
+        self.assertIn("moe_num_experts: config 32, checkpoint 16", message)
+        self.assertIn("mm_layers: config (0, 1, 4, 5), checkpoint (0, 5)", message)
+
+    def test_shapes_come_from_safetensors_headers(self):
+        from safetensors.torch import save_file
+
+        with tempfile.TemporaryDirectory() as ckpt:
+            save_file(
+                {"a": torch.zeros(3, 5), "b": torch.zeros(7)},
+                os.path.join(ckpt, "model.safetensors"),
+            )
+            self.assertEqual(
+                magi2_loader._checkpoint_shapes(ckpt), {"a": (3, 5), "b": (7,)}
+            )
+
+
+class TestStageInvariants(unittest.TestCase):
+    """fps, audio alignment and RoPE constants are written for the preview's
+    strides; other strides must fail at startup instead of decoding wrong."""
+
+    def test_shipped_configs_hold(self):
+        Magi2PipelineConfig().check_stage_invariants()
+
+    def test_changed_strides_are_named(self):
+        cases = {
+            "preview temporal stride": (
+                lambda c: setattr(c.dit_config.arch_config, "vae_stride", (4, 16, 16)),
+                ["MAGI2_PREVIEW_FPS", "AUDIO_TIME_COMPRESSION"],
+            ),
+            "VAE spatial compression": (
+                lambda c: setattr(c.vae_config.arch_config, "scale_factor_spatial", 8),
+                ["spatial vae_stride"],
+            ),
+            "rotary span": (
+                lambda c: setattr(c.refiner_dit_config.arch_config, "rotary_dim", 64),
+                ["rotary_dim"],
+            ),
+        }
+        for name, (change, expected) in cases.items():
+            with self.subTest(change=name):
+                config = Magi2PipelineConfig()
+                change(config)
+                with self.assertRaises(ValueError) as caught:
+                    config.check_stage_invariants()
+                for text in expected:
+                    self.assertIn(text, str(caught.exception))
+
+
+class TestKernelEntryGuards(unittest.TestCase):
+    """Shapes the fused kernels cannot cover fall back or raise before launch."""
+
+    def test_router_falls_back_for_unsupported_head_dim_or_expert_count(self):
+        from sglang.kernels.ops.diffusion.routing.magi2_route_triton import (
+            magi2_route_tokens,
+        )
+
+        for dim, experts in ((32, 16), (64, 24)):
+            with self.subTest(dim=dim, experts=experts):
+                tokens = torch.zeros(4, 2, dim, dtype=torch.bfloat16)
+                gate3 = torch.zeros(3, 2 * experts, dim, dtype=torch.bfloat16)
+                self.assertIsNone(
+                    magi2_route_tokens(tokens, gate3, None, 2, 1.0, True, 1e-12)
+                )
+
+
+class TestGuidanceOffPipeline(unittest.TestCase):
+    """A pipeline config without guidance (a distilled checkpoint) must serve
+    requests whose sampling params still carry a guidance scale above 1."""
+
+    def test_no_guidance_pipeline_clears_the_cfg_flag(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+            DenoisingStage,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.encoding import (
+            Magi2TextEncodingStage,
+        )
+
+        stage = Magi2TextEncodingStage(
+            text_encoder=None, tokenizer=None, tokenizer_kwargs={}, skip_layer=0
+        )
+        batch = SimpleNamespace(
+            prompt="a cat on a sofa",
+            negative_prompt="blurry",
+            negative_prompt_embeds=[],
+            do_classifier_free_guidance=True,
+            extra={"magi2_ref_patch_counts": []},
+        )
+        server_args = SimpleNamespace(
+            pipeline_config=SimpleNamespace(should_use_guidance=False)
+        )
+        with mock.patch.object(
+            stage, "_encode_and_share", return_value=[torch.zeros(3, 4)]
+        ) as encode:
+            stage.forward(batch, server_args)
+
+        encode.assert_called_once_with(["a cat on a sofa"])
+        self.assertFalse(batch.do_classifier_free_guidance)
+        self.assertEqual(batch.negative_prompt_embeds, [])
+        # the denoise stage's negative-prompt check then accepts the request
+        validator = DenoisingStage._get_negative_prompt_embeds_validator(None, batch)
+        self.assertTrue(validator(batch.negative_prompt_embeds))
 
 
 if __name__ == "__main__":

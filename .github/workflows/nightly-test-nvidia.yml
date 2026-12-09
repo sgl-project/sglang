@@ -130,6 +130,7 @@ jobs:
 
       - name: Run diffusion benchmark
         env:
+          SGLANG_BENCHMARK_REF: ${{ inputs.git_ref || github.ref_name }}
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           PYTHONUNBUFFERED: "1"

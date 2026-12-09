@@ -14,7 +14,7 @@ Run with:
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 import os
 import shutil
@@ -44,6 +44,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PrefetchOperation,
 )
+from sglang.srt.mem_cache.storage.file.lru_file_evictor import LRUFileEvictor
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.test.test_utils import CustomTestCase
 
@@ -142,6 +143,21 @@ class HiCacheFileLRUTestBase(CustomTestCase):
         for cm in self._env_overrides:
             cm.__exit__(None, None, None)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+
+class TestShardedEviction(HiCacheFileLRUTestBase):
+    def test_kv_sharded_store_refuses_eviction_before_scanning_files(self):
+        config = replace(
+            _make_config(extra_config={"max_size": 1}),
+            kv_sharded_store=True,
+            unified_suffixes=["ukv1-test_L0-1_H0"],
+        )
+        with (
+            mock.patch.object(LRUFileEvictor, "_scan_existing_files") as scan,
+            self.assertRaisesRegex(ValueError, "eviction"),
+        ):
+            HiCacheFile(config, file_path=self.tmpdir)
+        scan.assert_not_called()
 
 
 class TestCapBasedEviction(HiCacheFileLRUTestBase):

@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -17,6 +19,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
 from sglang.multimodal_gen.configs.sample.minimax_h3 import (
     MiniMaxH3SamplingParams,
     PikaH3FlexSamplingParams,
+)
+from sglang.multimodal_gen.runtime.entrypoints.cli.generate import (
+    add_multimodal_gen_generate_args,
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     VideoGenerationsRequest,
@@ -562,6 +567,42 @@ def test_video_adapter_lowers_only_native_fields_and_rejects_cfg():
         MiniMaxH3SamplingParams.lower_video_request_kwargs(
             request, {**generic, "guidance_scale": 7.5}
         )
+
+
+def test_generate_cli_request_passes_admission(tmp_path):
+    """`sglang generate` had no way to send the H3 task and target, and `--task`
+    parsed as `--task-type`, so every offline H3 run failed admission."""
+    argv = [
+        "--model-path",
+        "MiniMaxAI/MiniMax-H3",
+        "--model-variant",
+        "fl2va",
+        "--task",
+        "t2va",
+        "--target",
+        json.dumps(TARGET),
+        "--conditions",
+        "[]",
+        "--output-path",
+        str(tmp_path),
+        "--save-output",
+    ]
+    parser = argparse.ArgumentParser()
+    with patch.object(sys, "argv", ["sglang", "generate", *argv]):
+        add_multimodal_gen_generate_args(parser)
+    args, unknown = parser.parse_known_args(argv)
+    assert unknown == []
+    assert "task_type" not in vars(args)
+
+    params = MiniMaxH3SamplingParams(
+        **MiniMaxH3SamplingParams.get_cli_args(args), prompt="A cat on a beach."
+    )
+    params._video_hooks().validate_sampling_params(params)
+    canonical = params.build_request_extra()["minimax_h3_canonical_request"]
+
+    assert canonical["task"] == "t2va"
+    assert canonical["conditions"] == []
+    assert canonical["target"] == TARGET
 
 
 def test_reference_resize_mode_is_declared_as_video_request_extra():

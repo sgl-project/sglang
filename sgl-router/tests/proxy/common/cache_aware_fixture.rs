@@ -114,22 +114,24 @@ fn registry_of(
 /// A cache-aware router over `workers` whose KV prefixes come from the local `tree`.
 #[allow(dead_code)] // Only some test files route by a local radix tree.
 pub fn radix_router(workers: &[(&MockWorker, WorkerMode)], tree: HashTree) -> axum::Router {
-    radix_router_with(workers, tree, None)
+    radix_router_with(workers, tree, None, false)
 }
 
 /// [`radix_router`] whose workers reported default OpenAI settings, so
 /// OpenAI completions go through `/generate`.
 #[allow(dead_code)] // Only some test files serve OpenAI through `/generate`.
 pub fn openai_router(workers: &[(&MockWorker, WorkerMode)]) -> axum::Router {
-    radix_router_with(workers, HashTree::new(), Some(Arc::default()))
+    radix_router_with(workers, HashTree::new(), Some(Arc::default()), false)
 }
 
-fn radix_router_with(
+pub fn radix_router_with(
     workers: &[(&MockWorker, WorkerMode)],
     tree: HashTree,
     openai: Option<Arc<OpenAiSettings>>,
+    strict_openai_lowering: bool,
 ) -> axum::Router {
-    let cfg = radix_config();
+    let mut cfg = radix_config();
+    cfg.server.strict_openai_lowering = strict_openai_lowering;
     let (tree, oracle) = (Arc::new(tree), BlockSizeOracle::new());
     oracle.try_set(1).unwrap();
     let policies = build_registry(&cfg, Arc::clone(&tree), Arc::clone(&oracle)).unwrap();

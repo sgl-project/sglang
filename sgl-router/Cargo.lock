@@ -3618,10 +3618,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap",
  "itoa",
  "memchr",
@@ -3668,9 +3669,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-deepseek-recipe"
-version = "0.2.1"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d9d7216e715b2cf4a7860edf836fb60792e1407b3c0360a1241d9c390c21797"
+checksum = "90942a87f3c3058330b0f0e8237a48a3832396c3ea72947440f25656c16f1581"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -3691,9 +3692,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-deepseek-recipe-core"
-version = "0.2.1"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fbe1e10dc8ec8248ac0276adcaaf0ed3bd3144b4643a6986a634830c720bbf5"
+checksum = "0d751ef6ab10364de9f59178871257c5a20648fc26081f864fb84009c55d281f"
 dependencies = [
  "serde",
  "serde_json",
@@ -3702,9 +3703,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-deepseek-recipe-encoding"
-version = "0.2.1"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "febd90c09508323617de22aae68d4ecf5655fe94258e846462c7ed1cb1855f89"
+checksum = "6b6f405b69a7c9c78e6486634f2428fd3b24f4893e2f10ac8108db2dc80b6f1d"
 dependencies = [
  "aho-corasick",
  "serde",
@@ -3717,9 +3718,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-deepseek-recipe-macros"
-version = "0.2.1"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2f667efef4ee7a84bf688b04600beaa92b8ed50e3a409e07317f9a3207e7992"
+checksum = "3a6b6a56493c41b4250a5150af1a3f2a751661400abf090948c292211672aa8c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3802,7 +3803,7 @@ dependencies = [
 
 [[package]]
 name = "sglang-api-types"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "prost",

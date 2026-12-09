@@ -17,7 +17,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase, enter_scope
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 # mem_cache defines the steps; the retirer is where they belong.
 
@@ -83,8 +83,8 @@ class TestPenaltyIndexExit(CustomTestCase):
         req.penalty_index = None
         req.sampling_params = SamplingParams(presence_penalty=1.0)
         req.output_ids = []
-        pool.penalty_status_pool.alloc([req])
-        return retirer, req, pool.penalty_status_pool
+        pool.penalty_state_pool.alloc([req])
+        return retirer, req, pool.penalty_state_pool
 
     def test_release_frees_the_index(self):
         retirer, req, penalties = self._penalized(FINISH_LENGTH(length=0))

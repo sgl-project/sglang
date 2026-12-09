@@ -13,8 +13,14 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.cuda is None
+    or not (get_platform().is_blackwell or get_platform().device_sm == 80),
+    reason="the kernel is enabled on Blackwell and SM80 only",
+)
+blackwell_only = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.cuda is None
     or not get_platform().is_blackwell,
-    reason="the MXFP8 reference quantizer is Blackwell-only",
+    reason="the MXFP8 reference quantizer and MegaMoE are Blackwell-only",
 )
 
 HIDDEN = 5120
@@ -58,14 +64,18 @@ def _transition_rows(quant: bool):
     return sorted(r for r in rows if r <= MAX_ROWS)
 
 
-@pytest.mark.parametrize("quant", [False, True])
+@pytest.mark.parametrize("quant", [False, pytest.param(True, marks=blackwell_only)])
 def test_matches_unfused_across_thread_transitions(quant: bool):
     from sglang.kernels.ops.layernorm.hc_combine_norm import hc_combine_norm
     from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
         mhc_post_combine_norm_decode,
     )
     from sglang.kernels.ops.layernorm.mhc_post_split_h import mhc_post_split_h
-    from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
+
+    if quant:  # defined only on Blackwell
+        from sglang.srt.layers.quantization.fp8_utils import (
+            flashinfer_mxfp8_quantize,
+        )
 
     for m in _transition_rows(quant):
         x, residual, post, comb, pre, weight = _inputs(m)
@@ -86,6 +96,7 @@ def test_matches_unfused_across_thread_transitions(quant: bool):
             assert q is None and sf is None
 
 
+@blackwell_only
 @pytest.mark.parametrize("block_m", [64, 128])
 @pytest.mark.parametrize("m", [1, 37, 64, 65, 180, 257, 1152])
 def test_moe_input_matches_mega_moe_pre_dispatch(m: int, block_m: int):
@@ -154,6 +165,39 @@ def test_gate_skips_batch_invariant_and_large_batches(monkeypatch):
     assert not _can_use_decode_post_combine(cfg, 0)
     monkeypatch.setattr(mhc, "is_batch_invariant_mode_enabled", lambda: True)
     assert not _can_use_decode_post_combine(cfg, 1)
+
+
+def test_one_cta_per_row_without_clusters():
+    from sglang.kernels.ops.layernorm import mhc_post_combine_norm_decode as k
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    clusters = torch.cuda.get_device_capability(device)[0] >= 9
+    for m in (1, 128, 129, 640, 2048):
+        _, split = k._pick_config(m, device, quant=False)
+        assert clusters or split == 1, m
+
+
+@pytest.mark.parametrize(
+    "facts, expected",
+    [
+        (dict(is_blackwell=True, device_sm=100), True),
+        (dict(is_blackwell=False, device_sm=80), True),
+        (dict(is_blackwell=False, device_sm=86), False),
+        (dict(is_blackwell=False, device_sm=90), False),
+    ],
+)
+def test_gate_platforms(monkeypatch, facts, expected):
+    import sglang.srt.models.deepseek_v4_mhc as mhc
+    from sglang.srt.models.deepseek_v4_mhc import (
+        HcConfig,
+        _can_use_decode_post_combine,
+    )
+    from sglang.srt.runtime_context import override_platform
+
+    cfg = HcConfig(4, 20, 1e-6, 1e-6, HIDDEN, True, False)
+    monkeypatch.setattr(mhc, "is_batch_invariant_mode_enabled", lambda: False)
+    with override_platform(**facts):
+        assert _can_use_decode_post_combine(cfg, 1) is expected
 
 
 def test_mega_mhc_follows_local_extend_mode():

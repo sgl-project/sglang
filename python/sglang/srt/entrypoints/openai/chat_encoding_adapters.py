@@ -36,6 +36,8 @@ class NativePrompt(msgspec.Struct, frozen=True, kw_only=True):
     namespace_names: dict[str, tuple[str, str]] = {}
     """The call name of each namespace member, mapped to its namespace and the
     name the request gives it there."""
+    resolved_search_results: dict[int, list[dict[str, Any]]] = {}
+    """Resolved Responses tool definitions by input index, for history storage."""
 
 
 class ChatOutputHooks(msgspec.Struct, frozen=True, kw_only=True):
@@ -130,7 +132,7 @@ class ChatWire(Protocol):
         ...
 
 
-class _OpenAIChatWire:
+class OpenAIChatWire:
     """OpenAI's shape; stateless, so it is also its own per-response object."""
 
     serialization_context = None
@@ -175,7 +177,7 @@ class _OpenAIChatWire:
         return None
 
 
-OPENAI_CHAT_WIRE = _OpenAIChatWire()
+OPENAI_CHAT_WIRE = OpenAIChatWire()
 
 
 def reported_prompt_tokens(meta_info: dict[str, Any], uncounted: int) -> int:
@@ -241,6 +243,7 @@ class NativeRequestEncoder(Protocol):
         thinking: bool,
         effort: Union[str, int, float, None],
         response_schema: Optional[dict[str, Any]],
+        resolved_input_prefix: int = 0,
     ) -> NativePrompt:
         """``body`` carries the request's conversation, tools and, for
         ``tool_choice="none"``, its choice; ``thinking`` and ``effort`` are the

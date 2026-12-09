@@ -42,6 +42,7 @@ import zmq.asyncio
 from sglang.srt.environ import envs
 from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.io_struct import (
+    AbortReq,
     BaseBatchReq,
     BaseReq,
     BatchEmbeddingOutput,
@@ -59,17 +60,21 @@ from sglang.srt.managers.io_struct import (
     row_output_ids,
     sock_recv,
     sock_send,
+    tokenized_requests,
     unwrap_from_pickle,
     wrap_as_pickle,
 )
 from sglang.srt.managers.load_snapshot import (
+    PushedToRanks,
     create_load_snapshot_reader,
+    pushed_counts_path,
     zmq_reader_owner,
 )
 from sglang.srt.managers.mm_utils import discard_shm_features
+from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.trace import process_tracing_init
-from sglang.srt.runtime_context import get_observability
+from sglang.srt.runtime_context import get_observability, get_parallel
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
     configure_logger,
@@ -427,6 +432,13 @@ class MultiTokenizerRouter:
         self.receive_from_worker = get_zmq_socket(
             context, zmq.PULL, port_args.tokenizer_worker_ipc_name, True
         )
+        # Every worker's generations, counted as they are relayed, in a file
+        # each worker reads for /v1/loads; created before the workers start.
+        self.pushed_to_ranks = PushedToRanks.shared(
+            pushed_counts_path(port_args.instance_id),
+            get_parallel().num_dp_ranks,
+            create=True,
+        )
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
@@ -453,6 +465,7 @@ class MultiTokenizerRouter:
 
         # Worker IPC names for pause/continue broadcasting
         self.all_worker_ipcs: set[str] = set()
+        self.pending_aborts = PendingAbortTable()
         # Shared socket mapping (both coroutines run on self._loop, so safe)
         self.socket_mapping = SocketMapping()
 
@@ -516,19 +529,37 @@ class MultiTokenizerRouter:
                     await async_sock_send(self.send_to_scheduler, recv_obj)
                 continue
 
+            if isinstance(recv_obj, AbortReq) and recv_obj.from_non_owner:
+                # The scheduler drops an abort for a rid it has not received yet.
+                self.pending_aborts.record(recv_obj.rid)
+            replay_rids = self._take_pending_aborts(recv_obj)
             forwarded = False
 
             def mark_forwarded():
                 nonlocal forwarded
                 forwarded = True
 
-            try:
-                await await_zmq_send(
-                    sock_send(self.send_to_scheduler, recv_obj), mark_forwarded
-                )
-            finally:
-                if not forwarded:
-                    discard_shm_features(recv_obj)
+            with self.pushed_to_ranks.sending(recv_obj):
+                try:
+                    await await_zmq_send(
+                        sock_send(self.send_to_scheduler, recv_obj), mark_forwarded
+                    )
+                finally:
+                    if not forwarded:
+                        discard_shm_features(recv_obj)
+            for rid in replay_rids:
+                # Same socket as the generate, so the scheduler sees it after.
+                logger.debug(f"Replaying an abort that preceded its generate. {rid=}")
+                await async_sock_send(self.send_to_scheduler, AbortReq(rid=rid))
+
+    def _take_pending_aborts(self, recv_obj) -> List[str]:
+        if not self.pending_aborts:
+            return []
+        return [
+            req.rid
+            for req in tokenized_requests(recv_obj)
+            if self.pending_aborts.consume(req.rid)
+        ]
 
     async def handle_loop(self):
         """Backward path: detokenizer → route results to correct worker."""
@@ -538,8 +569,13 @@ class MultiTokenizerRouter:
 
     async def _distribute_result_to_workers(self, recv_obj):
         if isinstance(recv_obj, BaseReq):
+            # Any output shows the scheduler held the rid: the abort took effect.
+            self.pending_aborts.discard(recv_obj.rid)
             ipc_names = [recv_obj.http_worker_ipc]
         elif isinstance(recv_obj, BaseBatchReq):
+            if self.pending_aborts:
+                for rid in recv_obj.rids or []:
+                    self.pending_aborts.discard(rid)
             ipc_names = recv_obj.http_worker_ipcs
         else:
             raise ValueError(f"Unknown recv_obj type: {type(recv_obj)}")

@@ -11,108 +11,138 @@ An example of the monitoring dashboard is available in [examples/monitoring/graf
 
 `sglang:time_to_first_token_seconds` measures the time from request creation in the API server to the first token. For streaming requests it ends when the first output arrives after detokenization, which may contain no printable text. Non-streaming clients only see the final response, so for them it ends when the scheduler produced the first token.
 
-Here is an example of the metrics:
+Here is an example of the metrics, taken from a server after 49 chat requests (24 of them streaming). It shows a subset; `/metrics` on a running server lists all of them. The scheduler gauges carry the labels `model_name`, `engine_type`, `tp_rank`, `pp_rank`, and `moe_ep_rank`; the token counters and the latency histograms carry `model_name`, `engine_type`, and `is_streaming`.
 
 ```text Output
 $ curl http://localhost:30000/metrics
 # HELP sglang:prompt_tokens_total Number of prefill tokens processed.
 # TYPE sglang:prompt_tokens_total counter
-sglang:prompt_tokens_total{model_name="meta-llama/Llama-3.1-8B-Instruct"} 8.128902e+06
+sglang:prompt_tokens_total{engine_type="unified",is_streaming="false",model_name="qwen/qwen2.5-0.5b-instruct"} 961.0
+sglang:prompt_tokens_total{engine_type="unified",is_streaming="true",model_name="qwen/qwen2.5-0.5b-instruct"} 955.0
 # HELP sglang:generation_tokens_total Number of generation tokens processed.
 # TYPE sglang:generation_tokens_total counter
-sglang:generation_tokens_total{model_name="meta-llama/Llama-3.1-8B-Instruct"} 7.557572e+06
-# HELP sglang:token_usage The token usage
+sglang:generation_tokens_total{engine_type="unified",is_streaming="false",model_name="qwen/qwen2.5-0.5b-instruct"} 2029.0
+sglang:generation_tokens_total{engine_type="unified",is_streaming="true",model_name="qwen/qwen2.5-0.5b-instruct"} 1858.0
+# HELP sglang:token_usage The token usage.
 # TYPE sglang:token_usage gauge
-sglang:token_usage{model_name="meta-llama/Llama-3.1-8B-Instruct"} 0.28
-# HELP sglang:cache_hit_rate The cache hit rate
+sglang:token_usage{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.0
+# HELP sglang:cache_hit_rate The prefix cache hit rate.
 # TYPE sglang:cache_hit_rate gauge
-sglang:cache_hit_rate{model_name="meta-llama/Llama-3.1-8B-Instruct"} 0.007507552643049313
+sglang:cache_hit_rate{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.825
 # HELP sglang:time_to_first_token_seconds Histogram of time to first token in seconds.
 # TYPE sglang:time_to_first_token_seconds histogram
-sglang:time_to_first_token_seconds_sum{model_name="meta-llama/Llama-3.1-8B-Instruct"} 2.3518979474117756e+06
-sglang:time_to_first_token_seconds_bucket{le="0.001",model_name="meta-llama/Llama-3.1-8B-Instruct"} 0.0
-sglang:time_to_first_token_seconds_bucket{le="0.005",model_name="meta-llama/Llama-3.1-8B-Instruct"} 0.0
-sglang:time_to_first_token_seconds_bucket{le="0.01",model_name="meta-llama/Llama-3.1-8B-Instruct"} 0.0
-sglang:time_to_first_token_seconds_bucket{le="0.02",model_name="meta-llama/Llama-3.1-8B-Instruct"} 0.0
-sglang:time_to_first_token_seconds_bucket{le="0.04",model_name="meta-llama/Llama-3.1-8B-Instruct"} 1.0
-sglang:time_to_first_token_seconds_bucket{le="0.06",model_name="meta-llama/Llama-3.1-8B-Instruct"} 3.0
-sglang:time_to_first_token_seconds_bucket{le="0.08",model_name="meta-llama/Llama-3.1-8B-Instruct"} 6.0
-sglang:time_to_first_token_seconds_bucket{le="0.1",model_name="meta-llama/Llama-3.1-8B-Instruct"} 6.0
-sglang:time_to_first_token_seconds_bucket{le="0.25",model_name="meta-llama/Llama-3.1-8B-Instruct"} 6.0
-sglang:time_to_first_token_seconds_bucket{le="0.5",model_name="meta-llama/Llama-3.1-8B-Instruct"} 6.0
-sglang:time_to_first_token_seconds_bucket{le="0.75",model_name="meta-llama/Llama-3.1-8B-Instruct"} 6.0
-sglang:time_to_first_token_seconds_bucket{le="1.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 27.0
-sglang:time_to_first_token_seconds_bucket{le="2.5",model_name="meta-llama/Llama-3.1-8B-Instruct"} 140.0
-sglang:time_to_first_token_seconds_bucket{le="5.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 314.0
-sglang:time_to_first_token_seconds_bucket{le="7.5",model_name="meta-llama/Llama-3.1-8B-Instruct"} 941.0
-sglang:time_to_first_token_seconds_bucket{le="10.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 1330.0
-sglang:time_to_first_token_seconds_bucket{le="15.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 1970.0
-sglang:time_to_first_token_seconds_bucket{le="20.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 2326.0
-sglang:time_to_first_token_seconds_bucket{le="25.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 2417.0
-sglang:time_to_first_token_seconds_bucket{le="30.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 2513.0
-sglang:time_to_first_token_seconds_bucket{le="+Inf",model_name="meta-llama/Llama-3.1-8B-Instruct"} 11008.0
-sglang:time_to_first_token_seconds_count{model_name="meta-llama/Llama-3.1-8B-Instruct"} 11008.0
+sglang:time_to_first_token_seconds_sum{engine_type="unified",is_streaming="false",model_name="qwen/qwen2.5-0.5b-instruct"} 28.40379523485899
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="0.1",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="0.2",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="0.4",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="0.6",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="0.8",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="1.0",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="2.0",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="4.0",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="6.0",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="8.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="10.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="20.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="40.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="60.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="80.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="100.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="200.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="400.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="false",le="+Inf",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:time_to_first_token_seconds_count{engine_type="unified",is_streaming="false",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:time_to_first_token_seconds_sum{engine_type="unified",is_streaming="true",model_name="qwen/qwen2.5-0.5b-instruct"} 28.401901273056865
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="0.1",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="0.2",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="0.4",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="0.6",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="0.8",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="1.0",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="2.0",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="4.0",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="6.0",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="8.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="10.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="20.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="40.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="60.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="80.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="100.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="200.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="400.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:time_to_first_token_seconds_bucket{engine_type="unified",is_streaming="true",le="+Inf",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:time_to_first_token_seconds_count{engine_type="unified",is_streaming="true",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
 # HELP sglang:e2e_request_latency_seconds Histogram of End-to-end request latency in seconds
 # TYPE sglang:e2e_request_latency_seconds histogram
-sglang:e2e_request_latency_seconds_sum{model_name="meta-llama/Llama-3.1-8B-Instruct"} 3.116093850019932e+06
-sglang:e2e_request_latency_seconds_bucket{le="0.3",model_name="meta-llama/Llama-3.1-8B-Instruct"} 0.0
-sglang:e2e_request_latency_seconds_bucket{le="0.5",model_name="meta-llama/Llama-3.1-8B-Instruct"} 6.0
-sglang:e2e_request_latency_seconds_bucket{le="0.8",model_name="meta-llama/Llama-3.1-8B-Instruct"} 6.0
-sglang:e2e_request_latency_seconds_bucket{le="1.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 6.0
-sglang:e2e_request_latency_seconds_bucket{le="1.5",model_name="meta-llama/Llama-3.1-8B-Instruct"} 6.0
-sglang:e2e_request_latency_seconds_bucket{le="2.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 6.0
-sglang:e2e_request_latency_seconds_bucket{le="2.5",model_name="meta-llama/Llama-3.1-8B-Instruct"} 6.0
-sglang:e2e_request_latency_seconds_bucket{le="5.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 7.0
-sglang:e2e_request_latency_seconds_bucket{le="10.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 10.0
-sglang:e2e_request_latency_seconds_bucket{le="15.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 11.0
-sglang:e2e_request_latency_seconds_bucket{le="20.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 14.0
-sglang:e2e_request_latency_seconds_bucket{le="30.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 247.0
-sglang:e2e_request_latency_seconds_bucket{le="40.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 486.0
-sglang:e2e_request_latency_seconds_bucket{le="50.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 845.0
-sglang:e2e_request_latency_seconds_bucket{le="60.0",model_name="meta-llama/Llama-3.1-8B-Instruct"} 1513.0
-sglang:e2e_request_latency_seconds_bucket{le="+Inf",model_name="meta-llama/Llama-3.1-8B-Instruct"} 11228.0
-sglang:e2e_request_latency_seconds_count{model_name="meta-llama/Llama-3.1-8B-Instruct"} 11228.0
-# HELP sglang:func_latency_seconds Function latency in seconds
-# TYPE sglang:func_latency_seconds histogram
-sglang:func_latency_seconds_sum{name="generate_request"} 4.514771912145079
-sglang:func_latency_seconds_bucket{le="0.05",name="generate_request"} 14006.0
-sglang:func_latency_seconds_bucket{le="0.07500000000000001",name="generate_request"} 14006.0
-sglang:func_latency_seconds_bucket{le="0.1125",name="generate_request"} 14006.0
-sglang:func_latency_seconds_bucket{le="0.16875",name="generate_request"} 14006.0
-sglang:func_latency_seconds_bucket{le="0.253125",name="generate_request"} 14006.0
-sglang:func_latency_seconds_bucket{le="0.3796875",name="generate_request"} 14006.0
-sglang:func_latency_seconds_bucket{le="0.56953125",name="generate_request"} 14006.0
-sglang:func_latency_seconds_bucket{le="0.8542968750000001",name="generate_request"} 14006.0
-sglang:func_latency_seconds_bucket{le="1.2814453125",name="generate_request"} 14006.0
-sglang:func_latency_seconds_bucket{le="1.9221679687500002",name="generate_request"} 14006.0
-sglang:func_latency_seconds_bucket{le="2.8832519531250003",name="generate_request"} 14006.0
-sglang:func_latency_seconds_bucket{le="4.3248779296875",name="generate_request"} 14007.0
-sglang:func_latency_seconds_bucket{le="6.487316894531251",name="generate_request"} 14007.0
-sglang:func_latency_seconds_bucket{le="9.730975341796876",name="generate_request"} 14007.0
-sglang:func_latency_seconds_bucket{le="14.596463012695313",name="generate_request"} 14007.0
-sglang:func_latency_seconds_bucket{le="21.89469451904297",name="generate_request"} 14007.0
-sglang:func_latency_seconds_bucket{le="32.84204177856446",name="generate_request"} 14007.0
-sglang:func_latency_seconds_bucket{le="49.26306266784668",name="generate_request"} 14007.0
-sglang:func_latency_seconds_bucket{le="+Inf",name="generate_request"} 14007.0
-sglang:func_latency_seconds_count{name="generate_request"} 14007.0
-# HELP sglang:num_running_reqs The number of running requests
+sglang:e2e_request_latency_seconds_sum{engine_type="unified",is_streaming="false",model_name="qwen/qwen2.5-0.5b-instruct"} 34.10988730657846
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="0.1",model_name="qwen/qwen2.5-0.5b-instruct"} 1.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="0.2",model_name="qwen/qwen2.5-0.5b-instruct"} 5.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="0.4",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="0.6",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="0.8",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="1.0",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="2.0",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="4.0",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="6.0",model_name="qwen/qwen2.5-0.5b-instruct"} 21.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="8.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="10.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="20.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="40.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="60.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="80.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="100.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="200.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="400.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="600.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="1200.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="1800.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="2400.0",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="false",le="+Inf",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_count{engine_type="unified",is_streaming="false",model_name="qwen/qwen2.5-0.5b-instruct"} 25.0
+sglang:e2e_request_latency_seconds_sum{engine_type="unified",is_streaming="true",model_name="qwen/qwen2.5-0.5b-instruct"} 33.57769929803908
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="0.1",model_name="qwen/qwen2.5-0.5b-instruct"} 0.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="0.2",model_name="qwen/qwen2.5-0.5b-instruct"} 7.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="0.4",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="0.6",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="0.8",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="1.0",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="2.0",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="4.0",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="6.0",model_name="qwen/qwen2.5-0.5b-instruct"} 20.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="8.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="10.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="20.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="40.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="60.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="80.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="100.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="200.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="400.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="600.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="1200.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="1800.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="2400.0",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_bucket{engine_type="unified",is_streaming="true",le="+Inf",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+sglang:e2e_request_latency_seconds_count{engine_type="unified",is_streaming="true",model_name="qwen/qwen2.5-0.5b-instruct"} 24.0
+# HELP sglang:num_running_reqs The number of running requests.
 # TYPE sglang:num_running_reqs gauge
-sglang:num_running_reqs{model_name="meta-llama/Llama-3.1-8B-Instruct"} 162.0
-# HELP sglang:num_used_tokens The number of used tokens
+sglang:num_running_reqs{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.0
+# HELP sglang:num_used_tokens The number of used tokens.
 # TYPE sglang:num_used_tokens gauge
-sglang:num_used_tokens{model_name="meta-llama/Llama-3.1-8B-Instruct"} 123859.0
-# HELP sglang:gen_throughput The generate throughput (token/s)
+sglang:num_used_tokens{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.0
+# HELP sglang:gen_throughput The generation throughput (token/s).
 # TYPE sglang:gen_throughput gauge
-sglang:gen_throughput{model_name="meta-llama/Llama-3.1-8B-Instruct"} 86.50814177726902
-# HELP sglang:num_queue_reqs The number of requests in the waiting queue
+sglang:gen_throughput{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.0
+# HELP sglang:num_queue_reqs The number of requests in the waiting queue.
 # TYPE sglang:num_queue_reqs gauge
-sglang:num_queue_reqs{model_name="meta-llama/Llama-3.1-8B-Instruct"} 2826.0
+sglang:num_queue_reqs{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.0
 # HELP sglang:spec_num_steps Currently active speculative_num_steps.
 # TYPE sglang:spec_num_steps gauge
-sglang:spec_num_steps{model_name="meta-llama/Llama-3.1-8B-Instruct"} 3.0
+sglang:spec_num_steps{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.0
 # HELP sglang:spec_num_draft_tokens Currently active speculative_num_draft_tokens (decouples from steps under topk>1).
 # TYPE sglang:spec_num_draft_tokens gauge
-sglang:spec_num_draft_tokens{model_name="meta-llama/Llama-3.1-8B-Instruct"} 4.0
+sglang:spec_num_draft_tokens{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.0
 ```
 
 ## Request-level time per output token (TPOT)

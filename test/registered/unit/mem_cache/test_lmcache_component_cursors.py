@@ -6,7 +6,7 @@ from unittest import mock
 import pytest
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     InsertResult,
@@ -35,7 +35,7 @@ SLOTS = (
 FIRST_WINDOW = tree_slot_ids(SLOTS)["WINDOW_4"]
 SECOND_WINDOW = ComponentType.of("WINDOW_64")
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @pytest.fixture

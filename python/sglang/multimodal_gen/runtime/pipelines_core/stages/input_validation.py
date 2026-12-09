@@ -83,6 +83,14 @@ class InputValidationStage(PipelineStage):
     def load_condition_image(self, image):
         return cached_condition_image(image, load_image)
 
+    def _load_condition_path(self, path):
+        if path.endswith(".mp4"):
+            return load_video(path, max_frames=1)[0]
+        return self.load_condition_image(path)
+
+    def _load_condition_images(self, paths):
+        return [self._load_condition_path(path) for path in paths]
+
     def iter_sequential_requests(
         self, batch: Req, server_args: ServerArgs
     ) -> Iterator[Req]:
@@ -432,32 +440,14 @@ class InputValidationStage(PipelineStage):
         # @TODO(Wei) hard-coded for wan2.2 5b ti2v for now. Should put this in image_encoding stage
         if batch.image_path is not None:
             if isinstance(batch.image_path, list):
-                batch.condition_image = []
-                for path in batch.image_path:
-                    if path.endswith(".mp4"):
-                        image = load_video(path, max_frames=1)[0]
-                    else:
-                        image = self.load_condition_image(path)
-                    batch.condition_image.append(image)
-
-                # Use the first image for size reference
-                condition_image_width = batch.condition_image[0].width
-                condition_image_height = batch.condition_image[0].height
-                batch.original_condition_image_size = (
-                    condition_image_width,
-                    condition_image_height,
-                )
+                batch.condition_image = self._load_condition_images(batch.image_path)
+                image = batch.condition_image[0]
             else:
-                if batch.image_path.endswith(".mp4"):
-                    image = load_video(batch.image_path, max_frames=1)[0]
-                else:
-                    image = self.load_condition_image(batch.image_path)
+                image = self._load_condition_path(batch.image_path)
                 batch.condition_image = image
-                condition_image_width, condition_image_height = (
-                    image.width,
-                    image.height,
-                )
-                batch.original_condition_image_size = image.size
+
+            condition_image_width, condition_image_height = image.size
+            batch.original_condition_image_size = image.size
 
             if (
                 get_request_task_type(batch, server_args.pipeline_config)

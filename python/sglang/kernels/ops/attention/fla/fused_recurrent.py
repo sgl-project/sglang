@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.op import exp
-from sglang.kernels.ops.attention.fla.utils import input_guard
+from sglang.kernels.ops.attention.fla.utils import has_packed_slots, input_guard
 from sglang.srt.utils import is_cuda
 
 
@@ -636,6 +636,27 @@ def fused_recurrent_kda_packed_decode(
             f"Invalid head config inferred from mixed_qkv: H={H}, HV={HV}."
         )
 
+    if use_qk_l2norm_in_kernel:
+        from sglang.kernels.ops.attention.fla import kda_packed_decode_rowstream
+
+        if kda_packed_decode_rowstream.covered(
+            mixed_qkv, a, b, initial_state, out, ssm_state_indices
+        ):
+            kda_packed_decode_rowstream.kda_packed_decode_rowstream(
+                mixed_qkv,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                scale,
+                initial_state,
+                out,
+                ssm_state_indices,
+                H,
+                lower_bound,
+            )
+            return out, initial_state
+
     # Batched-decode CUDA fast path:
     # row-streaming state update reaches the in-place R+W bandwidth of the
     # part (~9.6 TB/s) where this triton kernel tops out at ~5 TB/s holding a
@@ -1161,7 +1182,7 @@ def fused_recurrent_gated_delta_rule_update_fwd(
 
 class FusedRecurrentUpdateFunction(torch.autograd.Function):
     @staticmethod
-    @input_guard
+    @input_guard(keep_strides=("initial_state_source",))
     def forward(
         ctx,
         q: torch.Tensor,
@@ -1257,6 +1278,21 @@ def fused_recurrent_gated_delta_rule_update(
         assert scale > 0, "scale must be positive"
     if beta is None:
         beta = torch.ones_like(q[..., 0])
+    if initial_state_source is not None and not has_packed_slots(initial_state_source):
+        if not disable_state_update:
+            raise ValueError(
+                "initial_state_source is updated in place, so each slot's state "
+                f"must be contiguous; got shape {tuple(initial_state_source.shape)} "
+                f"with strides {initial_state_source.stride()}."
+            )
+        initial_state_source = initial_state_source.contiguous()
+    if (
+        intermediate_states_buffer is not None
+        and not intermediate_states_buffer.is_contiguous()
+    ):
+        raise ValueError(
+            "intermediate_states_buffer is written in place and must be contiguous."
+        )
     o = FusedRecurrentUpdateFunction.apply(
         q,
         k,
