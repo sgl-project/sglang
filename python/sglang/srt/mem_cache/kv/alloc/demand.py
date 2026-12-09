@@ -460,15 +460,22 @@ def running_window_pricing(
     eviction_interval: int,
     checkpoint_interval: int,
     decode_retire_lag: int,
+    reprefill_tail_tokens: int = 0,
     shares_prefixes: bool,
 ) -> RunningWindowPricing:
     """`RunningWindowPricing` for ``windows`` ((name, retained window) pairs)
     under these retirement parameters, as `request_demand` prices a request
     with no prompt left (no prefill lag, nothing cached)."""
-    if decode_retire_lag < 0 or eviction_interval < 1 or checkpoint_interval < 0:
+    if (
+        decode_retire_lag < 0
+        or eviction_interval < 1
+        or checkpoint_interval < 0
+        or reprefill_tail_tokens < 0
+    ):
         raise ValueError(
-            f"retirement lag {decode_retire_lag}, interval {eviction_interval} "
-            f"and checkpoint interval {checkpoint_interval}"
+            f"retirement lag {decode_retire_lag}, interval {eviction_interval}, "
+            f"checkpoint interval {checkpoint_interval} and reprefill tail "
+            f"{reprefill_tail_tokens}"
         )
     retention = max(eviction_interval, checkpoint_interval)
     # The last chunk is empty, so only the checkpoint tail is beside it.
@@ -478,7 +485,11 @@ def running_window_pricing(
         if window is None or window <= 0:
             priced.append(_RunningWindow(name=name, window=window))
             continue
-        retained = retained_window_tokens(window, page_size)
+        retained = retained_window_tokens(
+            window,
+            page_size,
+            reprefill_tail_tokens=(reprefill_tail_tokens if shares_prefixes else 0),
+        )
         priced.append(
             _RunningWindow(
                 name=name,
@@ -494,6 +505,7 @@ def running_window_pricing(
                     checkpoint_interval=checkpoint_interval,
                     ahead=decode_retire_lag,
                     shares_prefixes=shares_prefixes,
+                    reprefill_tail_tokens=reprefill_tail_tokens,
                 ),
             )
         )

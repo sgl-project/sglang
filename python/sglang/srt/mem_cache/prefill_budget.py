@@ -1307,6 +1307,7 @@ class ChainPrefillBudget(PrefillBudget):
             eviction_interval=self.retirement.eviction_interval,
             checkpoint_interval=self.checkpoint_interval,
             decode_retire_lag=self.retirement.decode_retire_lag,
+            reprefill_tail_tokens=self.reprefill_tail_tokens,
             shares_prefixes=self.retirement.shares_prefixes,
         )
 
