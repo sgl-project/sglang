@@ -274,6 +274,12 @@ class Fp8LinearMethod(LinearMethodBase):
                 self.quant_config.weight_block_size[0],
                 self.quant_config.weight_block_size[1],
             )
+            if _is_cpu and _is_cpu_amx_available:
+                if block_k != 128 or block_n % 32:
+                    raise ValueError(
+                        "CPU AMX block-FP8 requires block_k=128 and "
+                        "block_n divisible by 32"
+                    )
             # Required by row parallel
             if tp_size > 1 and input_size // input_size_per_partition == tp_size:
                 if input_size_per_partition % block_k != 0:
@@ -385,6 +391,29 @@ class Fp8LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if self.per_channel_serialized:
+            weight = layer.weight.data
+            weight_scale = layer.weight_scale.data
+            weight_scale, weight = requantize_with_max_scale(
+                weight,
+                weight_scale,
+                logical_widths=layer.logical_widths,
+            )
+            layer.weight = Parameter(weight.t().contiguous(), requires_grad=False)
+            layer.weight_scale = Parameter(weight_scale.reshape(1), requires_grad=False)
+            layer.input_scale = None
+
+            if _is_cpu:
+                assert _is_cpu_amx_available, (
+                    "Fp8LinearMethod on CPU requires that CPU has AMX support"
+                )
+                _amx_process_weight_after_loading(layer, ["weight"])
+                if not use_intel_amx_backend(layer):
+                    raise ValueError(
+                        "CPU AMX cannot pack per-channel FP8 weight dimensions "
+                        f"{tuple(layer.weight.shape)}"
+                    )
+                return
+
             # Rowwise FP8 checkpoints store weights in the conventional
             # (out_features, in_features) layout, while apply_fp8_linear expects
             # its column-major transposed view.
@@ -537,6 +566,28 @@ class Fp8LinearMethod(LinearMethodBase):
                         layer.input_scale.max(), requires_grad=False
                     )
 
+        if _is_cpu:
+            if not _is_cpu_amx_available:
+                raise RuntimeError("Diffusion FP8 weight-only CPU requires AMX")
+            if layer.weight_scale.numel() != 1:
+                raise ValueError(
+                    "CPU AMX per-tensor FP8 requires exactly one weight scale"
+                )
+            layer.weight = Parameter(
+                layer.weight.data.t().contiguous(), requires_grad=False
+            )
+            _amx_process_weight_after_loading(layer, ["weight"])
+            if not use_intel_amx_backend(layer):
+                raise ValueError(
+                    "CPU AMX cannot pack per-tensor FP8 weight dimensions "
+                    f"{tuple(layer.weight.shape)}"
+                )
+            layer.weight_scale = Parameter(
+                layer.weight_scale.data.reshape(1), requires_grad=False
+            )
+            layer.input_scale = None
+            return
+
         if self.use_marlin:
             if self.block_quant:
                 layer.weight_block_size = self.quant_config.weight_block_size
@@ -564,6 +615,39 @@ class Fp8LinearMethod(LinearMethodBase):
             if output is not None:
                 return output
 
+        if use_intel_amx_backend(layer):
+            if x.dtype != torch.bfloat16:
+                raise ValueError(
+                    "CPU FP8 AMX GEMM currently requires bfloat16 activations"
+                )
+            input_shape = x.shape
+            x_2d = x.reshape(-1, x.shape[-1]).contiguous()
+            bias_fp32 = (
+                bias.float()
+                if bias is not None and bias.dtype != torch.float32
+                else bias
+            )
+            if self.block_quant:
+                output = torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
+                    x_2d,
+                    layer.weight,
+                    layer.weight_scale_inv,
+                    self.quant_config.weight_block_size,
+                    bias_fp32,
+                    x_2d.dtype,
+                    True,
+                )
+            else:
+                output = torch.ops.sgl_kernel.fp8_per_tensor_scaled_mm_cpu(
+                    x_2d,
+                    layer.weight,
+                    layer.weight_scale,
+                    bias_fp32,
+                    x_2d.dtype,
+                    True,
+                )
+            return output.view(*input_shape[:-1], output.shape[-1])
+
         if self.per_channel_serialized:
             input_scale = layer.input_scale
             if input_scale is not None:
@@ -590,17 +674,6 @@ class Fp8LinearMethod(LinearMethodBase):
             )
 
         if self.block_quant:
-            if use_intel_amx_backend(layer):
-                return torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
-                    x,
-                    layer.weight,
-                    layer.weight_scale_inv,
-                    self.quant_config.weight_block_size,
-                    bias,
-                    x.dtype,
-                    True,  # is_vnni
-                )
-
             if isinstance(x, tuple):
                 return self.w8a8_block_fp8_linear(
                     input=x[0],

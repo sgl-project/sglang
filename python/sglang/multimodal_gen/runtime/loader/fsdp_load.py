@@ -714,6 +714,17 @@ def load_model_from_full_model_state_dict(
         is_rank_local_shard = is_rank_local_fsdp_shard or is_rank_local_tp_shard
         full_tensor = loaded_tensor.tensor if is_rank_local_shard else loaded_tensor
 
+        actual_param = param_dict.get(target_param_name)
+        if (
+            actual_param is not None
+            and vars(actual_param).get("checkpoint_dtype_must_match", False)
+            and full_tensor.dtype != target_dtype
+        ):
+            raise ValueError(
+                f"Checkpoint parameter '{target_param_name}' must have dtype "
+                f"{target_dtype}, got {full_tensor.dtype}"
+            )
+
         if not is_rank_local_shard:
             full_tensor = _maybe_dequantize_fp8(
                 full_tensor,
