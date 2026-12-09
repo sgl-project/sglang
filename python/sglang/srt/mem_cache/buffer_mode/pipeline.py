@@ -43,14 +43,16 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
     InsertResult,
     MatchPrefixParams,
+    evictable_by_sub_pool,
 )
-from sglang.srt.mem_cache.capacity import owner_rows_ready
+from sglang.srt.mem_cache.capacity import owner_rows_ready, shares_memory
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
     SidecarPoolSpec,
 )
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -329,6 +331,14 @@ class BufferModePipeline:
                 full_pool.size - context_length,
             ),
         )
+        # Keep a live GPU headroom reserve unpinned so queued L3 prefetches
+        # cannot pin the last evictable pages under an active chunked prefill
+        # or decode batch.
+        self._anchor_min_headroom_tokens = min(
+            full_pool.size // 10,
+            32768,
+            max(0, full_pool.size - self.anchor_lock_cap_tokens),
+        )
         if self.anchor_lock_cap_tokens == 0:
             logger.warning(
                 "BufferModePipeline anchor_lock_cap_tokens=0 (pool=%d, "
@@ -339,8 +349,10 @@ class BufferModePipeline:
             )
         else:
             logger.info(
-                "BufferModePipeline anchor_lock_cap_tokens=%d",
+                "BufferModePipeline anchor_lock_cap_tokens=%d "
+                "anchor_min_headroom_tokens=%d",
                 self.anchor_lock_cap_tokens,
+                self._anchor_min_headroom_tokens,
             )
         self.reset()
 
@@ -385,6 +397,7 @@ class BufferModePipeline:
         self.anchor_locks: dict[CacheRequestHandle, _AnchorLock] = {}
         self.anchor_locked_tokens_ = 0
         self._anchor_lock_cap_skips = 0
+        self._active_load_back_request: Optional[CacheRequestHandle] = None
 
     def _swa_components(self):
         return (
@@ -1507,13 +1520,81 @@ class BufferModePipeline:
                     "launching unlocked" if over_cap else "parking",
                 )
             return ("cap_skip" if over_cap else "cap_busy"), matched_full
+        min_headroom = getattr(self, "_anchor_min_headroom_tokens", 0)
+        allocator = getattr(cache, "token_to_kv_pool_allocator", None)
+        evict_before = None
+        if min_headroom > 0 and allocator is not None:
+            evict_before = cache.full_evictable_size()
         cache.tree_core.inc_full_pin(anchor_node)
+        if min_headroom > 0 and allocator is not None and isinstance(evict_before, int):
+            evict_after = cache.full_evictable_size()
+            if isinstance(evict_after, int) and evict_before - evict_after > 0:
+                if shares_memory(allocator):
+                    headroom_demand = KVDemand(full_tokens=min_headroom).completed(
+                        allocator.window_pool_names()
+                    )
+                    has_headroom = allocator.admits(
+                        headroom_demand, evictable=evictable_by_sub_pool(cache)
+                    )
+                else:
+                    avail_now = allocator.owner_available_size()
+                    has_headroom = (
+                        not isinstance(avail_now, int)
+                        or avail_now + evict_after >= min_headroom
+                    )
+                if not has_headroom:
+                    cache.tree_core.dec_full_pin(anchor_node)
+                    return "cap_skip", matched_full
         self.anchor_locks[request] = _AnchorLock(
             node_id=anchor_node,
             tokens=anchor_tokens,
         )
         self.anchor_locked_tokens_ += anchor_tokens
         return "locked", matched_full
+
+    def drain_inflight_write_through_locks(self) -> bool:
+        """Synchronize in-flight D2H backup copies to drop their device locks.
+
+        Called only on the rank-consensus ``evict_for_alloc`` shortfall path so
+        every TP/PP rank drains the exact same ``ongoing_write_through`` acks
+        deterministically without losing any queued L3 write.
+        """
+        if not self.ongoing_write_through:
+            return False
+        cc = self._cache.cache_controller
+        if cc is None:
+            return False
+        cc.start_writing()
+        drained = False
+        remaining = []
+        for ack in cc.ack_write_queue:
+            if any(ack_id in self.ongoing_write_through for ack_id in ack.node_ids):
+                ack.finish_event.synchronize()
+                for ack_id in ack.node_ids:
+                    if ack_id in self.ongoing_write_through:
+                        self.finish_backup_ack(ack_id)
+                        drained = True
+                self._cache._log_write_ack_metrics(ack)
+            else:
+                remaining.append(ack)
+        cc.ack_write_queue[:] = remaining
+        return drained
+
+    def release_newest_anchor_lock(self) -> Optional[CacheRequestHandle]:
+        """Release the most recently acquired soft anchor pin under GPU memory
+        pressure, preserving any request currently executing ``init_load_back``.
+
+        Safe because buffer-mode prefetches already support unpinned launches
+        (``cap_skip``) and recover evicted anchors cleanly via ``shrunk``
+        refetch in ``prepare_staged_prefetch``.
+        """
+        protected = getattr(self, "_active_load_back_request", None)
+        for request in reversed(list(self.anchor_locks)):
+            if request == protected:
+                continue
+            self.release_anchor_lock(request)
+            return request
+        return None
 
     def release_anchor_lock(self, request: CacheRequestHandle) -> None:
         """Drop a staged prefetch's anchor lock (idempotent; called at every
@@ -2131,8 +2212,13 @@ class BufferModePipeline:
         load_back_id: int,
         load_xfers: list[PoolTransfer],
     ) -> tuple[Optional[_OngoingBufferLoadBack], str]:
-        if not self._ensure_full_capacity(plan.full_tokens):
-            return None, "full"
+        prev_active = getattr(self, "_active_load_back_request", None)
+        self._active_load_back_request = f.request
+        try:
+            if not self._ensure_full_capacity(plan.full_tokens):
+                return None, "full"
+        finally:
+            self._active_load_back_request = prev_active
         cache = self._cache
         load_contexts: list[BufferLoadBackContext] = []
         for component in cache.components.values():

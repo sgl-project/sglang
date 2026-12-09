@@ -63,7 +63,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     StorageExistenceCache,
     default_belief_policy,
 )
-from sglang.srt.mem_cache.capacity import owner_rows_ready
+from sglang.srt.mem_cache.capacity import owner_rows_ready, shares_memory
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
@@ -948,7 +948,90 @@ class UnifiedRadixCache(BasePrefixCache):
         """
         if self.disable:
             return EvictResult()
-        return super().evict_for_alloc(demand)
+        result = super().evict_for_alloc(demand)
+        if self.buffer_pipeline is not None:
+            self._reclaim_buffer_mode_device_pins(demand, result)
+        return result
+
+    def _reclaim_buffer_mode_device_pins(
+        self, demand: KVDemand, result: EvictResult
+    ) -> None:
+        """Reclaim transient buffer-mode GPU pins when normal eviction fell short.
+
+        In ``buffer_only`` mode, two non-running activities can pin otherwise
+        evictable GPU radix chains:
+          1. ``ongoing_write_through`` holds device locks while async D2H
+             backup copies are in flight (drained synchronously in <1ms).
+          2. ``anchor_locks`` holds soft FULL pins for queued L3 prefetches
+             (optional optimization; buffer mode recovers unpinned anchors via
+             ``shrunk`` refetch).
+
+        Both structures are rank-identical under ``@rank_consensus``, so
+        reclaiming them deterministically avoids chunked-prefill / decode OOM
+        without diverging TP/PP ranks.
+        """
+        pipeline = self.buffer_pipeline
+        if pipeline is None:
+            return
+
+        allocator = self.token_to_kv_pool_allocator
+        if shares_memory(allocator):
+            demands = {
+                name: pages
+                for name, pages in allocator.page_demands(
+                    demand.completed(allocator.window_pool_names())
+                ).items()
+                if pages > 0
+            }
+
+            def _has_shortfall() -> bool:
+                return bool(demands) and not allocator.fits_after_frees(demands)
+
+        else:
+            demand_by_type = {
+                ct: n for ct, n in self._demand_by_type(demand).items() if n > 0
+            }
+
+            def _has_shortfall() -> bool:
+                return any(
+                    self._pool_available(ct) < n for ct, n in demand_by_type.items()
+                )
+
+        if not _has_shortfall():
+            return
+
+        def _retry_evict() -> int:
+            if not _has_shortfall():
+                return 0
+            extra = super(UnifiedRadixCache, self).evict_for_alloc(demand)
+            result.add(extra)
+            return extra.num_tokens_evicted
+
+        drained_d2h = False
+        reclaimed_anchors = 0
+        reclaimed_tokens = 0
+
+        drain_fn = getattr(pipeline, "drain_inflight_write_through_locks", None)
+        if drain_fn is not None and drain_fn():
+            drained_d2h = True
+            reclaimed_tokens += _retry_evict()
+
+        release_fn = getattr(pipeline, "release_newest_anchor_lock", None)
+        if release_fn is not None:
+            while _has_shortfall():
+                if release_fn() is None:
+                    break
+                reclaimed_anchors += 1
+                reclaimed_tokens += _retry_evict()
+
+        if drained_d2h or reclaimed_anchors > 0:
+            logger.info(
+                "HiCache buffer_mode reclaimed device pins during evict_for_alloc: "
+                "drained_d2h=%s released_anchor_locks=%d evicted_tokens=%d",
+                drained_d2h,
+                reclaimed_anchors,
+                reclaimed_tokens,
+            )
 
     def reclaim_jointly(
         self, demand: KVDemand, *, windows_first: bool = False
