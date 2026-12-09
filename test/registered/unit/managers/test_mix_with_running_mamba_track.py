@@ -8,6 +8,7 @@ whatever the slot held before.
 """
 
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -26,7 +27,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 GRID = 128
 STATE_CHUNK = 64
@@ -68,7 +69,9 @@ class _Req:
         self.prefix_len = 0
         self.extend_end = origin_len
         self.mamba_branching_seqlen = None
+        self.shares_history = False
         self.decode_batch_idx = 3
+        self.bidir_prefix_len = -1
         self.kv = SimpleNamespace(
             mamba_ping_pong_track_buffer=torch.tensor(buf, dtype=torch.int64),
             mamba_ping_pong_empty=[slot == -1 for slot in buf],
@@ -284,6 +287,9 @@ class TestLazyFinishBeforeBoundary(unittest.TestCase):
             request_retirer=SimpleNamespace(
                 release=lambda req, checkpoint: released.append(checkpoint)
             ),
+        )
+        processor._release_finished_req = partial(
+            brp.SchedulerBatchResultProcessor._release_finished_req, processor
         )
         with (
             patch.object(brp, "get_exec", return_value=_settings(lazy=True)),
