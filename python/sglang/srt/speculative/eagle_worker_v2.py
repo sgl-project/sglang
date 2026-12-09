@@ -251,6 +251,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
         self.can_split_prefill_draft_extend = self._can_split_prefill_draft_extend()
+        qsa_profile = parse_qsa_profile(self.draft_runner.model_config.hf_config)
+        self.qsa_compress_ratio = 1 if qsa_profile is None else qsa_profile.compress_ratio
         self.tree_mask_mode = default_tree_mask_mode()
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
@@ -1140,9 +1142,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             target_prefill_graph_max_tokens=_prefill_graph_max_tokens(
                 self.target_worker.model_runner.prefill_cuda_graph_runner
             ),
-            qsa_compress_ratio=getattr(
-                self.draft_runner.token_to_kv_pool, "qsa_compress_ratio", 1
-            ),
+            qsa_compress_ratio=self.qsa_compress_ratio,
         ):
             return self._draft_extend_for_prefill_split(
                 batch,

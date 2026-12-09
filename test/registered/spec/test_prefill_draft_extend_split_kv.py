@@ -156,6 +156,7 @@ def _draft_worker(runner):
     worker.seed_dsa_topk_from_draft_extend = False
     worker.dsa_extend_topk_buf = None
     worker.can_split_prefill_draft_extend = worker._can_split_prefill_draft_extend()
+    worker.qsa_compress_ratio = 1
     return worker
 
 
