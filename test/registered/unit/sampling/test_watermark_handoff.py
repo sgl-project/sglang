@@ -1,3 +1,4 @@
+import unittest
 from array import array
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -137,3 +138,7 @@ class TestWatermarkHandoff(CustomTestCase):
             with ctx:
                 runtime.seed_pd_watermark(wm, reqs)
             self.assertEqual(field[:3].tolist(), [1, 7, 7])
+
+
+if __name__ == "__main__":
+    unittest.main()
