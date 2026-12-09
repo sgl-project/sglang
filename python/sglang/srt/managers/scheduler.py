@@ -3346,7 +3346,14 @@ class Scheduler(
             sampling_params_pool=self.sampling_params_pool,
             send_abort_output=self.send_abort_output,
             stream_output=self.output_streamer.stream_output,
+            on_request_slot_released=self._on_request_slot_released,
         )
+
+    def _on_request_slot_released(self) -> None:
+        self.running_batch.batch_is_full = False
+        if get_parallel().pp_size > 1:
+            for batch in self.running_mbs:
+                batch.batch_is_full = False
 
     def maybe_wire_uniboost_gamma_ada(self) -> None:
         # gamma-Ada records the latency of every request that ends.
@@ -4979,13 +4986,17 @@ class Scheduler(
             # Filter batch
             last_bs = last_batch.batch_size()
             last_batch.filter_batch(reqs_to_exclude=list(reqs_to_exclude))
-            if last_batch.batch_size() < last_bs:
+            if last_batch.batch_size() < last_bs or last_batch.is_prefill_only:
                 running_batch.batch_is_full = False
 
             # Merge the new batch into the running batch. A running batch that
             # DP attention converted to extend is last_batch itself: filtered
             # in place above, nothing to merge.
-            if not last_batch.is_empty() and last_batch is not running_batch:
+            if (
+                not last_batch.is_prefill_only
+                and not last_batch.is_empty()
+                and last_batch is not running_batch
+            ):
                 # Its prefills start running at the merge; its mixed decode rows
                 # are running already.
                 move(
@@ -5383,14 +5394,41 @@ class Scheduler(
                 running_reqs = [*running_reqs, *self._get_all_pp_reqs()]
             running_loras = {req.lora_id for req in running_reqs if not req.finished()}
 
+            # Ownership survives a requested finish/abort until result retirement;
+            # those forwards can still read their adapters on another stream.
+            owned_reqs = [
+                *self.running_reqs,
+                *self.prefill_launched_reqs,
+                *self.chunked_reqs,
+            ]
+            running_loras.update(req.lora_id for req in owned_reqs)
+            # Chunk abort/retraction can drop ownership before a launched
+            # step retires; filtering its batch must not drop this protection.
+            running_loras.update(
+                req.lora_id
+                for batch in self._collect_inflight_batches()
+                if batch is not None and batch.launched_reqs is not None
+                for req in batch.launched_reqs
+                if req.inflight_steps > 0
+            )
+            # Unloading fences the launched forwards before it drops the adapter,
+            # so an adapter no longer registered has nothing left to protect.
+            lora_manager = self.tp_worker.model_runner.lora_manager
+            running_loras = {
+                uid
+                for uid in running_loras
+                if uid is None or uid in lora_manager.lora_refs
+            }
+
             # Account for LoRAs that are already loaded in the adder, such as chunked requests
             running_loras.update(req.lora_id for req in adder.can_run_list)
 
             if self.lora_drainer:
-                lora_manager = self.tp_worker.model_runner.lora_manager
+                # Pending prefill-only requests hold their adapter's slot outside
+                # the running batch; the drainer must see them to drain it.
                 self.lora_drainer.update_draining_state(
                     self.waiting_queue,
-                    [*running_reqs, *adder.can_run_list],
+                    [*running_reqs, *owned_reqs, *adder.can_run_list],
                     pinned_loras=(
                         {
                             uid
@@ -7781,6 +7819,12 @@ class Scheduler(
         # launched before this request may still run that adapter.
         self.wait_for_launched_forward()
         result = self.tp_worker.unload_lora_adapter(recv_req)
+        if self.enable_lora_overlap_loading:
+            # Overlapped loads copy on their own stream; reusing the freed slot
+            # must wait for the clear above.
+            self.lora_overlap_loader.load_stream.wait_stream(
+                self.device_module.current_stream()
+            )
         return result
 
     def init_weights_send_group_for_remote_instance(
