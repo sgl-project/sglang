@@ -1122,39 +1122,6 @@ def forward_layer(
 # MoE
 # ---------------------------------------------------------------------------
 
-_STAGED_MOE: Optional[Tuple[int, int, torch.Tensor]] = None
-_STAGED_TAKEN = [False]
-
-
-@contextlib.contextmanager
-def staged_moe_input(rows: torch.Tensor, scale: torch.Tensor):
-    """Offer the ue8m0 scales of the MXFP8 rows ``rows`` to the AITER runner."""
-    global _STAGED_MOE
-    _STAGED_MOE = (rows.data_ptr(), rows.shape[0], scale)
-    _STAGED_TAKEN[0] = False
-    try:
-        yield
-    finally:
-        _STAGED_MOE = None
-
-
-def take_staged_moe_input(hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
-    """The staged scales for hidden_states, else None. Called by the AITER runner's
-    standard pre-permute; returns None (and costs one global read) when nothing is
-    staged, which is always the case outside token-parallel prefill."""
-    s = _STAGED_MOE
-    if s is None:
-        return None
-    ptr, rows, scale = s
-    if hidden_states.data_ptr() != ptr or hidden_states.shape[0] != rows:
-        raise RuntimeError(
-            "token-parallel MXFP8 MoE input was copied before the AITER runner"
-        )
-    _STAGED_TAKEN[0] = True
-    if scale.dtype == torch.uint8:
-        scale = scale.view(torch.float8_e8m0fnu)
-    return scale
-
 
 def _routed_scale_needed(moe) -> bool:
     """forward_normal's condition for final_hidden_states *= routed_scaling_factor."""
@@ -1175,6 +1142,7 @@ def run_moe(
     """The MoE block of this rank's rows: route the local rows, gather the expert
     input and the top-k bit-exactly, run the experts (and the fused shared expert)
     on all rows without their all-reduce, and reduce-scatter the partial sums."""
+    from sglang.srt.layers.moe.token_dispatcher.standard import GatheredMxfp8Scale
     from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutputChecker
     from sglang.srt.models.deepseek_common.amd import deepseek_v2_hip_moe as _hip_moe
     from sglang.srt.runtime_context import get_forward
@@ -1198,13 +1166,20 @@ def run_moe(
         ("ids", tuple(ids.shape[1:]), ids.dtype),
     ]
     if pair is not None:
+        if not (
+            getattr(moe.experts.dispatcher, "use_aiter_moe_runner", False)
+            and getattr(moe.experts, "fp8_activations", False)
+        ):
+            raise RuntimeError(
+                "token-parallel MXFP8 MoE input needs the AITER runner with MXFP8 activations"
+            )
         q_local, e8_local = pair
         hidden = state.gather(q_local)
         side = RowPacker(
             [("e8", tuple(e8_local.shape[1:]), e8_local.dtype), *side_specs]
         )
         got = state.gather_packed(side, {"e8": e8_local, "w": w, "ids": ids})
-        scale = got["e8"].contiguous()
+        scale = got["e8"].contiguous().view(torch.float8_e8m0fnu)
         _log_once(
             "moe:mxfp8",
             "MoE input gathered as MXFP8 (%d + %d B a row); fused_moe skips its input quant",
@@ -1226,19 +1201,11 @@ def run_moe(
         got["ids"].contiguous(),
         router_logits[:1].expand(state.padded, -1),
     )
-    staged = (
-        staged_moe_input(hidden, scale)
-        if scale is not None
-        else contextlib.nullcontext()
-    )
-    with (
-        get_forward().scoped(mlp_reduce_scatter=True, defer_moe_finalize=False),
-        staged,
-    ):
-        out = moe.experts(hidden, topk_full)
-    if scale is not None and not _STAGED_TAKEN[0]:
-        raise RuntimeError(
-            "the AITER runner did not take the token-parallel MXFP8 MoE input"
+    with get_forward().scoped(mlp_reduce_scatter=True, defer_moe_finalize=False):
+        out = moe.experts(
+            hidden,
+            topk_full,
+            pre_quant_input=None if scale is None else GatheredMxfp8Scale(scale),
         )
     if _routed_scale_needed(moe):
         out *= moe.routed_scaling_factor

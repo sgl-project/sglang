@@ -91,9 +91,6 @@ class AiterRunnerInput(RunnerInput):
     output_dtype: Optional[torch.dtype] = None
     # Optional MORI EPv2 combine staging view for fused_moe output.
     output: Optional[torch.Tensor] = None
-    # DeepSeek-V4.1 token-parallel prefill: hidden_states are MXFP8 rows with
-    # their ue8m0 scales in a1_scale, so fused_moe skips its own input quant.
-    dsv4_tp_mxfp8_input: bool = False
 
     @property
     def runner_backend(self) -> MoeRunnerBackend:
@@ -334,17 +331,6 @@ class AiterRunnerCore(MoeRunnerCore):
             # aiter's A8W4 kernels take interleaved gate/up rows only
             if extra.get("gate_mode") == GateMode.INTERLEAVE.value:
                 extra.setdefault("quant_dtype_a", dtypes.fp8)
-        if runner_input.dsv4_tp_mxfp8_input:
-            from aiter.ops.flydsl.moe_common import GateMode as AiterGateMode
-
-            if not (
-                quant_info.fp8_activations
-                and is_gfx95
-                and extra.get("gate_mode") == AiterGateMode.INTERLEAVE.value
-            ):
-                raise RuntimeError(
-                    "token-parallel MXFP8 MoE input needs AITER's A8W4 interleaved-gate path"
-                )
 
         activation = extra.pop("activation", None) if is_gfx95 else None
         if activation is None:
@@ -401,12 +387,6 @@ def pre_permute_standard_to_aiter(
         hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
         topk_weights = torch.ones_like(topk_weights)
 
-    dsv4_tp_input = _dsv4_token_parallel_input(
-        hidden_states, topk_ids, topk_weights, quant_info
-    )
-    if dsv4_tp_input is not None:
-        return dsv4_tp_input
-
     # MXFP8 rows (fp8 + group-32 e8m0 scales) take aiter's activation passthrough.
     mxfp8_scale = dispatch_output.hidden_states_scale
     mxfp8_rows = (
@@ -422,35 +402,6 @@ def pre_permute_standard_to_aiter(
         quant_type=quant_info.quant_type,
         a1_scale=mxfp8_scale if mxfp8_rows else None,
         output_dtype=torch.bfloat16 if mxfp8_rows else None,
-    )
-
-
-def _dsv4_token_parallel_input(
-    hidden_states: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    quant_info: AiterMoeQuantInfo,
-) -> Optional[AiterRunnerInput]:
-    """DeepSeek-V4.1 token-parallel prefill hands the experts MXFP8 rows it gathered,
-    with their ue8m0 scales staged; fused_moe's passthrough then sorts the scales and
-    skips its own input quant. None for any other input (bf16 rows return at once)."""
-    if hidden_states.dtype not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
-        return None
-    from sglang.srt.models.deepseek_common.amd import (
-        deepseek_v4_token_parallel as token_parallel,
-    )
-
-    scale = token_parallel.take_staged_moe_input(hidden_states)
-    if scale is None:
-        return None
-    return AiterRunnerInput(
-        hidden_states=hidden_states,
-        topk_ids=topk_ids.to(torch.int32),
-        topk_weights=topk_weights,
-        quant_type=quant_info.quant_type,
-        a1_scale=scale,
-        output_dtype=torch.bfloat16,
-        dsv4_tp_mxfp8_input=True,
     )
 
 
