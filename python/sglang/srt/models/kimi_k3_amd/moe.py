@@ -59,6 +59,10 @@ _COLUMN_TAIL_MAX_TOKENS_K31 = 384
 # shared-expert all-reduce.
 _UP_PROJ_COLUMN_SPLIT_MIN_TOKENS = 2048
 _ROW_SHARDED_TAIL_MIN_TOKENS = 4096
+# From this many rows a rank (24576 tokens at TP8) the row-sharded front may pipeline its
+# routed experts and latent reduce-scatter in two chunks; below it the second pass over
+# the expert weights and the extra block padding cost more than the overlap saves.
+_TWO_CHUNK_FRONT_MIN_ROWS = 3072
 # from here sglang's A8W4 GEMMs beat AITER's fused_moe (MI350X)
 _A8W4_MOE_MIN_TOKENS = 2048
 
@@ -400,10 +404,16 @@ class KimiK3MoEHip:
         from sglang.srt.models.kimi_k3 import _add3
 
         moe = self.moe
-        rows, hidden_size = shared.shape
-        padded_rows = rows * moe.tp_size
-        tp_rank = get_parallel().tp_rank
-        start = tp_rank * rows
+        prefix = self._row_prefix(prefix_sum, shared.shape[0], num_tokens)
+        out, _ = moe.routed_expert_up_proj(moe._latent_norm(latent))
+        return self._row_stream_out(_add3(out, shared, prefix), num_tokens)
+
+    def _row_prefix(
+        self, prefix_sum: torch.Tensor, rows: int, num_tokens: int
+    ) -> torch.Tensor:
+        """The residual on this rank's padded rows; prefix_sum is on every row or
+        already on this rank's padded rows."""
+        start = get_parallel().tp_rank * rows
         if prefix_sum.shape[0] == num_tokens:
             prefix = prefix_sum[start : min(start + rows, num_tokens)]
         else:
@@ -411,14 +421,21 @@ class KimiK3MoEHip:
             prefix = prefix_sum
         if prefix.shape[0] < rows:
             prefix = torch.cat(
-                [prefix, prefix.new_zeros(rows - prefix.shape[0], hidden_size)]
+                [prefix, prefix.new_zeros(rows - prefix.shape[0], prefix.shape[1])]
             )
-        out, _ = moe.routed_expert_up_proj(moe._latent_norm(latent))
-        stream_rows = _add3(out, shared, prefix)
+        return prefix
+
+    def _row_stream_out(
+        self, stream_rows: torch.Tensor, num_tokens: int
+    ) -> torch.Tensor:
+        """The all-gather of this rank's stream rows, or the rows left in place."""
+        moe = self.moe
         if self.row_stream:
             # the next read takes this rank's rows (attn_bank._bank_rows)
+            tp_rank = get_parallel().tp_rank
             return stream_rows[: row_shard(num_tokens, moe.tp_size, tp_rank)[1]]
-        stream = stream_rows.new_empty(padded_rows, hidden_size)
+        rows, hidden_size = stream_rows.shape
+        stream = stream_rows.new_empty(rows * moe.tp_size, hidden_size)
         get_parallel().tp_group.all_gather_into_tensor(stream, stream_rows)
         return stream[:num_tokens]
 
@@ -537,6 +554,12 @@ class KimiK3MoEHip:
         )
         if front.packed_ready is not None:
             main.wait_event(front.packed_ready)
+        if (
+            side_stream is not None
+            and rows >= _TWO_CHUNK_FRONT_MIN_ROWS
+            and envs.SGLANG_ENABLE_ROCM_K3_ROW_FRONT_TWO_CHUNK.get()
+        ):
+            return self._two_chunk_row_front(front, shared, prefix_sum, side_stream)
         a_mx, topk_ids, topk_weights = unpack_mxfp8_topk(
             front.packed_all, num_tokens, front.h_lat, front.h_scale, front.top_k
         )
@@ -556,6 +579,62 @@ class KimiK3MoEHip:
         if side_stream is not None:
             main.wait_stream(side_stream)
         return self._row_tail(latent, shared, num_tokens, prefix_sum)
+
+    def _two_chunk_row_front(
+        self,
+        front: _RowFront,
+        shared: torch.Tensor,
+        prefix_sum: torch.Tensor,
+        side_stream: torch.cuda.Stream,
+    ) -> torch.Tensor:
+        """forward_row_front's routed experts, latent reduce-scatter and tail in two
+        rank-major row chunks: chunk B's experts run under chunk A's reduce-scatter,
+        and chunk A's tail under chunk B's. shared's reduce-scatter is already queued
+        on the side stream."""
+        from sglang.kernels.ops.moe.k3_prefill_pack_hip import (
+            unpack_mxfp8_topk_rank_halves,
+        )
+        from sglang.srt.models.kimi_k3 import _add3
+
+        moe = self.moe
+        tp_group = get_parallel().tp_group
+        main = torch.cuda.current_stream()
+        num_tokens = front.num_tokens
+        rows, hidden_size = shared.shape
+        chunks = unpack_mxfp8_topk_rank_halves(
+            front.packed_all,
+            num_tokens,
+            moe.tp_size,
+            rows,
+            front.h_lat,
+            front.h_scale,
+            front.top_k,
+        )
+        latent = front.normed.new_empty(rows, moe.moe_hidden_size)
+        bounds = ((0, chunks[2]), (chunks[2], rows))
+        done = []
+        for (a_mx, topk_ids, topk_weights), (start, end) in zip(chunks[:2], bounds):
+            latent_rows = front.normed.new_empty(
+                moe.tp_size * (end - start), moe.moe_hidden_size
+            )
+            # bf16 rows of the latent's shape; the experts read a_mx instead
+            latent_shape = front.normed.new_empty(1, 1).expand_as(latent_rows)
+            self._run_a8w4(latent_shape, topk_ids, topk_weights, latent_rows, a_mx=a_mx)
+            _run_on_side_stream(
+                side_stream,
+                lambda out=latent[start:end], partial=latent_rows: (
+                    tp_group.reduce_scatter_tensor(out, partial)
+                ),
+            )
+            # latent_rows stays referenced until the main stream joins the side stream
+            done.append((_record_on(side_stream), latent_rows))
+        prefix = self._row_prefix(prefix_sum, rows, num_tokens)
+        stream_rows = shared.new_empty(rows, hidden_size)
+        for (event, _), (start, end) in zip(done, bounds):
+            main.wait_event(event)
+            out, _ = moe.routed_expert_up_proj(moe._latent_norm(latent[start:end]))
+            stream_rows[start:end] = _add3(out, shared[start:end], prefix[start:end])
+        return self._row_stream_out(stream_rows, num_tokens)
 
     def _column_tail_and_next_read(
         self,
