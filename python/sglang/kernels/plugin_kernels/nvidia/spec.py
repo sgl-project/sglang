@@ -114,6 +114,33 @@ class WeightRelayout(msgspec.Struct, frozen=True):
     row_pad: int = 0
 
 
+class MoeA2ATransport(Protocol):
+    """One MoE all-to-all round (its dispatch, then its combine) run in place of
+    FlashInfer's NVLinkOneSidedAlltoAll: the part of it FlashinferDispatcher calls."""
+
+    # On an NVFP4 dispatch: takes the BF16 rows and input_global_scale, quantizes them
+    # itself, and returns NVFP4 rows and scales as FlashInfer's dispatch does.
+    quantizes_nvfp4: bool
+
+    def dispatch(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        hidden_states_scale: Optional[torch.Tensor],
+        runtime_max_tokens_per_rank: int,
+        input_global_scale: Optional[torch.Tensor] = None,
+    ) -> Any:
+        """The received rows: hidden_states, hidden_states_scale, topk_weights and
+        topk_ids, as FlashInfer's dispatch returns them."""
+
+    def combine(self, hidden_states: torch.Tensor) -> torch.Tensor: ...
+
+    # Called only for a MoE runner that writes its output into the A2A workspace.
+    def get_combine_input_buffer(self, dtype: torch.dtype) -> torch.Tensor: ...
+
+
 class MegakernelSlots(msgspec.Struct, frozen=True):
     """The points where a covered step runs the megakernel's code inside SGLang's own
     forward. A plan returns it on Step.slots, and SGLang activates it as
@@ -125,6 +152,12 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     the same on every rank and fixed per captured width: a graph replays the choice
     made at capture.
     """
+
+    # FlashinferDispatcher.dispatch (a decode or verify round, not SP prefill):
+    # (dispatcher, runtime_max_tokens_per_rank) -> the transport this round's dispatch
+    # and combine run on. Decide from runtime_max_tokens_per_rank and static facts
+    # only, which every EP rank shares.
+    moe_a2a_transport: Optional[Callable[[Any, int], Optional[MoeA2ATransport]]] = None
 
 
 class Step(msgspec.Struct, frozen=True):
