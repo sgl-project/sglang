@@ -2,6 +2,7 @@
 title: LLaDA 2.1
 metatags:
     description: "Deploy LLaDA 2.1 with SGLang - large-scale discrete diffusion language model with parallel token generation, iterative denoising, MoE architecture, and reinforcement learning for reasoning."
+modalities: [text]
 ---
 
 import { LLaDA21Deployment } from '/src/snippets/autoregressive/llada-21-deployment.jsx';

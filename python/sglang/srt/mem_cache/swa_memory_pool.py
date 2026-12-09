@@ -249,9 +249,6 @@ class SWAKVPool(BaseSWAKVPool):
     def get_kv_scale_buf_infos(self):
         return self.full_kv_pool.get_kv_scale_buf_infos()
 
-    def get_swa_kv_scale_buf_infos(self):
-        return self.swa_kv_pool.get_kv_scale_buf_infos()
-
     def get_state_buf_infos(self):
         swa_kv_data_ptrs, swa_kv_data_lens, swa_kv_item_lens = (
             self.swa_kv_pool.get_contiguous_buf_infos()
@@ -345,11 +342,8 @@ class SWAKVPool(BaseSWAKVPool):
                 layer_id_override=layer_id_pool,
             )
         else:
-            # Quantized pools index per-layer global scales by layer.layer_id
-            # and buffers by layer_id_override.
-            quantized = getattr(pool, "is_quantized_kv_cache", False)
             pool.set_kv_buffer(
-                layer if quantized else None,
+                None,
                 loc,
                 cache_k,
                 cache_v,

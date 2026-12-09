@@ -1,5 +1,6 @@
 """NVFP4 KV cache pools: native FP4 data and block scales per sub-pool."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -59,7 +60,7 @@ def test_hybrid_swa_pool_stores_native_fp4_per_sub_pool():
         loc, window_locs={SWAKVPool.WINDOW_SUB_POOL: loc}, physical=True
     )
     for layer_id in (*full_ids, *swa_ids):
-        pool.set_kv_buffer(
+        pool.layer_router.layer(layer_id).store(
             SimpleNamespace(layer_id=layer_id), write_loc, k, v, None, None
         )
 
@@ -114,7 +115,7 @@ def test_hybrid_swa_pool_raw_buffers_route_per_sub_pool():
     )
     # Write only layers 1 (full) and 2 (sliding window).
     for layer_id in (1, 2):
-        pool.set_kv_buffer(
+        pool.layer_router.layer(layer_id).store(
             SimpleNamespace(layer_id=layer_id), write_loc, k, v, None, None
         )
 
@@ -196,3 +197,35 @@ def test_hybrid_swa_pool_with_fp8_swa_layers():
     k_fp4, _, k_scale, _ = _trtllm_native_nvfp4_kv_buffer(pool, 1)
     assert k_fp4[full_loc].any()
     assert k_scale.view(torch.uint8).any()
+
+
+def test_quantized_pool_rejects_hnd_layout():
+    """FP4 recipes allocate one packed row per token, while HND buffer
+    descriptors expect one row per page: reject the pair before allocating."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+        NVFP4KVCacheMethod,
+    )
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+    method = NVFP4KVCacheMethod(num_layers=2, device="cuda", page_size=64)
+    method.configure_attention_backends("trtllm_mha", "trtllm_mha")
+    with (
+        envs.SGLANG_USE_HND_KVCACHE.override(True),
+        pytest.raises(ValueError, match="SGLANG_USE_HND_KVCACHE"),
+    ):
+        MHATokenToKVPool(
+            size=128,
+            page_size=64,
+            dtype=torch.float4_e2m1fn_x2,
+            head_num=2,
+            head_dim=128,
+            layer_num=2,
+            device="cuda",
+            enable_memory_saver=False,
+            quant_method=method,
+        )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

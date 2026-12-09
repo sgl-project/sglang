@@ -15,7 +15,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-large")
 
 
 def _make_backend(tokens, heads, head_dim):
@@ -30,7 +30,8 @@ def _make_backend(tokens, heads, head_dim):
         enable_memory_saver=False,
     )
     req_pool = SimpleNamespace(
-        req_to_token=torch.arange(1, 65, device="cuda", dtype=torch.int32).view(1, -1)
+        row_width=64,
+        req_to_token=torch.arange(1, 65, device="cuda", dtype=torch.int32).view(1, -1),
     )
     runner = SimpleNamespace(
         sliding_window_size=7,
