@@ -1690,7 +1690,8 @@ export const config = {
     // ==== Ascend NPU (A5 / A3) ====
     // No Day-0 image; Python-only, with the PR checkouts exported by the setup
     // prefix. A5: FP8 MXFP8 TP1 or BF16 DP TP2. A3: BF16 TP4.
-    // All use the in-checkpoint NEXTN head at 3/1/4.
+    // The MTP cells use the in-checkpoint NEXTN head at 3/1/4; the None cells
+    // drop the speculative flags and run the plain NPU decode path.
     {
       match: { hw: "a5", variant: "35b-a3b", quant: "fp8", strategy: "mtp" },
       nnodes: 1,
@@ -1719,6 +1720,35 @@ export const config = {
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 4",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "a5", variant: "35b-a3b", quant: "fp8", strategy: "none" },
+      nnodes: 1,
+      verified: false,
+      verificationStatus: "in-progress",
+      warn: "Python-only (no Day-0 image). Uses Qwen4-35B-A3B-FP8 without "
+        + "speculative decoding; requires PRs #55182 + #54155 and "
+        + "sgl-kernel-npu #1134, one 950PR/DT device (TP=1). Non-MTP is not "
+        + "yet validated on this recipe.",
+      env: [
+        "SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8=1",
+      ],
+      flags: [
+        "--model-path \"{{NPU_MODEL_ROOT}}/Qwen4-35B-A3B-FP8\"",
+        "--tp-size 1",
+        "--device npu",
+        "--attention-backend ascend",
+        "--trust-remote-code",
+        "--json-model-override-args '{\"language_model_only\": true}'",
+        "--mamba-ssm-dtype bfloat16",
+        "--context-length 16384",
+        "--chunked-prefill-size 4096",
+        "--mem-fraction-static 0.85",
+        "--max-running-requests 16",
+        "--disable-radix-cache",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -1760,6 +1790,40 @@ export const config = {
         "--port {{PORT}}",
       ],
     },
+    {
+      match: { hw: "a5", variant: "35b-a3b", quant: "bf16", strategy: "none" },
+      nnodes: 1,
+      verified: false,
+      verificationStatus: "in-progress",
+      warn: "Python-only (no Day-0 image). Uses the official BF16 Qwen4-35B-A3B "
+        + "without speculative decoding; requires two 950PR/DT devices (TP=2 "
+        + "with DP attention) and PRs #55182 + #54155 plus kernel #1134. "
+        + "Non-MTP is not yet validated on this recipe.",
+      env: [
+        "HCCL_OP_EXPANSION_MODE=AIV",
+        "HCCL_SOCKET_IFNAME=lo",
+        "GLOO_SOCKET_IFNAME=lo",
+        "HCCL_BUFFSIZE=400",
+      ],
+      flags: [
+        "--model-path \"{{NPU_MODEL_ROOT}}/Qwen4-35B-A3B\"",
+        "--tp-size 2",
+        "--attn-dp-size 2",
+        "--enable-dp-lm-head",
+        "--device npu",
+        "--attention-backend ascend",
+        "--trust-remote-code",
+        "--json-model-override-args '{\"language_model_only\": true}'",
+        "--mamba-ssm-dtype bfloat16",
+        "--context-length 16384",
+        "--chunked-prefill-size 4096",
+        "--mem-fraction-static 0.85",
+        "--max-running-requests 16",
+        "--disable-radix-cache",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
     // Validated on 910B3 hardware and published under A3: the docs no longer
     // maintain A2, and the two are functionally aligned.
     {
@@ -1796,6 +1860,40 @@ export const config = {
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 4",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "a3", variant: "35b-a3b", quant: "bf16", strategy: "none" },
+      nnodes: 1,
+      verified: false,
+      verificationStatus: "in-progress",
+      warn: "In progress. Uses the official BF16 Qwen4-35B-A3B without speculative "
+        + "decoding; depends on TileLang GDN and kernel changes that are not "
+        + "upstream yet, staged in the fork branches listed in the "
+        + "[tracking issue](https://github.com/sgl-project/sglang/issues/55298). "
+        + "Requires four A3 devices (TP=4).",
+      env: [
+        "ASCEND_USE_FIA=1",
+        "TASK_QUEUE_ENABLE=1",
+        "CPU_AFFINITY_CONF=1",
+        "SGLANG_SET_CPU_AFFINITY=1",
+        "HCCL_OP_EXPANSION_MODE=AIV",
+        "SGLANG_ENABLE_METADATA_GLUE_GRAPH=1",
+      ],
+      flags: [
+        "--model-path \"{{NPU_MODEL_ROOT}}/Qwen4-35B-A3B\"",
+        "--tp-size 4",
+        "--device npu",
+        "--attention-backend ascend",
+        "--trust-remote-code",
+        "--json-model-override-args '{\"language_model_only\": true}'",
+        "--context-length 16384",
+        "--chunked-prefill-size 4096",
+        "--mem-fraction-static 0.85",
+        "--max-running-requests 16",
+        "--disable-radix-cache",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
