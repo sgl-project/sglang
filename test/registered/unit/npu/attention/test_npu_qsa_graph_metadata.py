@@ -159,7 +159,9 @@ class TestNpuQsaGraphMetadata(unittest.TestCase):
         self.assertEqual(v_ver.select(fb_ver_over), qsa_mod.QSA_SPARSE)
 
         # Missing seq_lens_cpu conservatively picks sparse.
-        self.assertEqual(v_dec.select(SimpleNamespace(batch_size=1)), qsa_mod.QSA_SPARSE)
+        self.assertEqual(
+            v_dec.select(SimpleNamespace(batch_size=1)), qsa_mod.QSA_SPARSE
+        )
 
     def test_qsa_mtp_shared_sparse_indices_hole_free_lookup(self):
         from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
@@ -213,11 +215,15 @@ class TestNpuQsaGraphMetadata(unittest.TestCase):
             self.assertTrue(qsa_mod.QwenSparseAttnBackend._supports_fused_kv_pool(pool))
 
             pool.is_modelslim_mxfp8 = True
-            self.assertFalse(qsa_mod.QwenSparseAttnBackend._supports_fused_kv_pool(pool))
+            self.assertFalse(
+                qsa_mod.QwenSparseAttnBackend._supports_fused_kv_pool(pool)
+            )
 
             pool.is_modelslim_mxfp8 = False
             pool.dtype = torch.float32
-            self.assertFalse(qsa_mod.QwenSparseAttnBackend._supports_fused_kv_pool(pool))
+            self.assertFalse(
+                qsa_mod.QwenSparseAttnBackend._supports_fused_kv_pool(pool)
+            )
 
     def test_npu_cudagraph_qsa_dense_fia_update_lengths_and_draft_payload(self):
         from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
@@ -276,7 +282,9 @@ class TestNpuQsaGraphMetadata(unittest.TestCase):
             patch.object(gm.triton, "__version__", "3.2.0"),
             patch.object(gm, "_qsa_graph_row_metadata_kernel", _Kernel()),
         ):
-            gm.launch_draft_graph_metadata(args, fake_seq, MagicMock(), bs=4, num_padding=1)
+            gm.launch_draft_graph_metadata(
+                args, fake_seq, MagicMock(), bs=4, num_padding=1
+            )
 
         self.assertEqual(len(row_calls), 2)
         self.assertEqual([c[1]["seq_offset"] for c in row_calls], [1, 2])

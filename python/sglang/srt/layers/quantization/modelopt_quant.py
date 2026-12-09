@@ -81,7 +81,7 @@ if TYPE_CHECKING:
         CombineInput,
         StandardDispatchOutput,
     )
-    from sglang.srt.models.utils import WeightsMapper
+    from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 
 def _make_per_tensor_scale_parameter(
@@ -897,6 +897,18 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 "MIXED_PRECISION quantization requires a non-empty quantized_layers map."
             )
 
+        for name, recipe in quantized_layers.items():
+            quant_algo_for_layer = recipe.get("quant_algo", "").upper()
+            if quant_algo_for_layer in ("Q8_0", "IQ2_XXS"):
+                from sglang.srt.layers.quantization.modelopt_ggml import (
+                    validate_ggml_recipe,
+                )
+
+                try:
+                    validate_ggml_recipe(quant_algo_for_layer, recipe)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid GGML recipe for {name}: {exc}") from exc
+
         group_size = None
         for layer_info in quantized_layers.values():
             if layer_info.get("quant_algo", "").upper() in (
@@ -1126,6 +1138,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 return ModelOptFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
                 return ModelOptNvFp4A16LinearMethod(self.nvfp4a16_config)
+            if quant_algo in ("Q8_0", "IQ2_XXS"):
+                from sglang.srt.layers.quantization.modelopt_ggml import (
+                    ModelOptGGMLLinearMethod,
+                )
+
+                return ModelOptGGMLLinearMethod(quant_algo)
             return UnquantizedLinearMethod()
 
         # Must stay after the ParallelLMHead branch: ParallelLMHead subclasses
@@ -1159,9 +1177,57 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 return ModelOptNvFp4FusedMoEMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
                 return ModelOptNvFp4FusedMoEMethod(self.nvfp4a16_config)
+            if quant_algo == "Q8_0":
+                raise ValueError("ModelOpt Q8_0 experts are not supported")
+            if quant_algo == "IQ2_XXS":
+                from sglang.srt.layers.quantization.modelopt_ggml import (
+                    ModelOptGGMLMoEMethod,
+                )
+
+                expert_algos = {
+                    info["quant_algo"].upper()
+                    for candidate in self._quantized_layer_prefix_candidates(prefix)
+                    for name, info in self.quantized_layers.items()
+                    if name == candidate or name.startswith(candidate + ".")
+                }
+                if expert_algos != {quant_algo}:
+                    raise ValueError(
+                        f"Mixed GGML expert formats in {prefix}: {expert_algos}"
+                    )
+                return ModelOptGGMLMoEMethod(quant_algo)
             return None
 
         return None
+
+
+def _pad_modelopt_fp8_moe_weights(
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    is_gated: bool,
+    alignment: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-pad the intermediate dimension, preserving gated W13 packing."""
+    num_shards = 2 if is_gated else 1
+    isp = w13.shape[1] // num_shards
+    if isp % alignment == 0:
+        return w13, w2
+
+    pad_amount = round_up(isp, alignment) - isp
+    if is_gated:
+        # W13 is [Up, Gate]; pad each half so the half-split stays aligned.
+        up_weight = w13[:, :isp, :]
+        gate_weight = w13[:, isp:, :]
+        w13 = torch.cat(
+            [
+                torch.nn.functional.pad(up_weight, (0, 0, 0, pad_amount)),
+                torch.nn.functional.pad(gate_weight, (0, 0, 0, pad_amount)),
+            ],
+            dim=1,
+        )
+    else:
+        w13 = torch.nn.functional.pad(w13, (0, 0, 0, pad_amount))
+    w2 = torch.nn.functional.pad(w2, (0, pad_amount))
+    return w13, w2
 
 
 class ModelOptFp8MoEMethod(FusedMoEMethodBase):
@@ -1355,42 +1421,15 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             )
             layer.fc1_input_dequant = Parameter(input_scale, requires_grad=False)
 
-            # flashinfer_cutlass kernel requires intermediate_size to be a
-            # multiple of 16.  Pad weight tensors with zeros after loading.
-            # For gated activations (swiglu), w13 is [Up, Gate] concatenated
-            # along dim 1 — we must split, pad each half separately, and
-            # re-concat so the kernel's half-split stays aligned.
-            num_shards = 2 if layer.moe_runner_config.is_gated else 1
-            isp = layer.w13_weight.shape[1] // num_shards
-            if isp % 16 != 0:
-                pad_amount = round_up(isp, 16) - isp
-                w13_data = layer.w13_weight.data
-                if num_shards == 2:
-                    up_weight = w13_data[:, :isp, :]
-                    gate_weight = w13_data[:, isp:, :]
-                    layer.w13_weight = Parameter(
-                        torch.cat(
-                            [
-                                torch.nn.functional.pad(
-                                    up_weight, (0, 0, 0, pad_amount)
-                                ),
-                                torch.nn.functional.pad(
-                                    gate_weight, (0, 0, 0, pad_amount)
-                                ),
-                            ],
-                            dim=1,
-                        ),
-                        requires_grad=False,
-                    )
-                else:
-                    layer.w13_weight = Parameter(
-                        torch.nn.functional.pad(w13_data, (0, 0, 0, pad_amount)),
-                        requires_grad=False,
-                    )
-                layer.w2_weight = Parameter(
-                    torch.nn.functional.pad(layer.w2_weight.data, (0, pad_amount)),
-                    requires_grad=False,
-                )
+            # flashinfer_cutlass requires intermediate_size to be a multiple of 16.
+            w13, w2 = _pad_modelopt_fp8_moe_weights(
+                layer.w13_weight,
+                layer.w2_weight,
+                is_gated=layer.moe_runner_config.is_gated,
+            )
+            if w13 is not layer.w13_weight:
+                layer.w13_weight = Parameter(w13, requires_grad=False)
+                layer.w2_weight = Parameter(w2, requires_grad=False)
 
             # All-None unless the runner config carries a clamp limit.
             from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
@@ -1402,6 +1441,16 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
                 int(layer.num_local_experts),
                 layer.w13_weight.device,
             )
+        elif self._moe_runner_backend.is_triton():
+            # Align FP8 intermediate row strides after TP loading for Triton GEMMs.
+            w13, w2 = _pad_modelopt_fp8_moe_weights(
+                layer.w13_weight,
+                layer.w2_weight,
+                is_gated=layer.moe_runner_config.is_gated,
+            )
+            if w13 is not layer.w13_weight:
+                layer.w13_weight = Parameter(w13, requires_grad=False)
+                layer.w2_weight = Parameter(w2, requires_grad=False)
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
@@ -2440,6 +2489,9 @@ def _keeps_w4a16_activations(backend: MoeRunnerBackend) -> bool:
     """Whether ``backend`` keeps W4A16 NVFP4 MoE layers' 16-bit activations."""
     if backend.is_marlin() or backend.is_lora_marlin():
         return True
+    if backend == MoeRunnerBackend.LORA_CUTEDSL:
+        # Its W4A16 provider takes these layers (lora/moe/families.py).
+        return True
     if not envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
         return False
     # The CuTe DSL masked GEMM behind DeepEP has no W4A16 path.
@@ -2913,7 +2965,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         if moe_runner_backend.is_lora_marlin():
             moe_runner_backend = MoeRunnerBackend.MARLIN
         elif moe_runner_backend.is_lora():
-            # lora_cutedsl reads the canonical weights and all scales as loaded.
+            if moe_runner_backend == MoeRunnerBackend.LORA_CUTEDSL:
+                from sglang.srt.lora.moe.quant_info import bind_swizzled_blockscales
+
+                bind_swizzled_blockscales(layer)
             return
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_marlin():

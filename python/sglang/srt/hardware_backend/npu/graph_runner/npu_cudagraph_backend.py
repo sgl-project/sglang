@@ -547,9 +547,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 getattr(full_attn_backend, "qsa_profile", None) is not None
                 or (
                     getattr(full_attn_backend, "attn_backends", None)
-                    and getattr(
-                        full_attn_backend.attn_backends[0], "qsa_profile", None
-                    )
+                    and getattr(full_attn_backend.attn_backends[0], "qsa_profile", None)
                     is not None
                 )
             ):
