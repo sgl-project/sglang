@@ -324,11 +324,6 @@ def validate_deepseek_v41_encoder_replay_budget(server_args: ServerArgs) -> None
 
 
 def _resolve_deepseek_v41_encoder_replay(server_args: ServerArgs, cfg) -> None:
-    """Turn encoder SWA bounded replay on unless the configuration cannot run it.
-
-    An explicit --enable-encoder-swa-bounded-replay fails on an incompatible
-    feature; the unset default resolves to off instead and logs why.
-    """
     incompatible = (
         (
             "hardware other than CUDA or gfx950",
@@ -410,11 +405,6 @@ def _resolve_deepseek_v41_encoder_replay(server_args: ServerArgs, cfg) -> None:
 
 
 def _resolve_deepseek_v41_decoder_replay(server_args: ServerArgs, cfg) -> None:
-    """Turn decoder SWA bounded replay on unless the configuration cannot run it.
-
-    An explicit --enable-decoder-swa-bounded-replay fails on an incompatible
-    feature; the unset default resolves to off instead.
-    """
     incompatible = (
         (
             "prefill CP with the prefill CUDA graph",
