@@ -1,4 +1,5 @@
-import os
+import json
+import pickle
 import sys
 from types import SimpleNamespace
 from unittest import mock
@@ -6,18 +7,18 @@ from unittest import mock
 import pytest
 import torch
 
-from sglang.srt.speculative import spec_utils
+from sglang.srt.speculative import spec_utils, token_frequency
 from sglang.srt.speculative.token_frequency import (
-    TokenFrequencyRecorder,
+    blend_prior,
     build_token_map,
-    create_recorder,
-    is_token_frequency_record,
+    count_outputs,
+    iter_request_dump_outputs,
+    iter_request_log_outputs,
     load_record,
-    main,
     make_record,
     map_coverage,
-    maybe_create_recorder,
     merge_records,
+    output_token_ids,
     token_map_from_record,
     tokenizer_fingerprint,
     tokenizer_special_ids,
@@ -25,6 +26,15 @@ from sglang.srt.speculative.token_frequency import (
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+def _out(ids, completion_tokens=None):
+    meta = {} if completion_tokens is None else {"completion_tokens": completion_tokens}
+    return {"output_ids": ids, "meta_info": meta}
+
+
+def _beam_out(*seqs):
+    return {"beam_results": [{"output_ids": s} for s in seqs]}
 
 
 def _hf_tokenizer(vocab=("a", "b", "c"), special=(3,)):
@@ -35,55 +45,48 @@ def _hf_tokenizer(vocab=("a", "b", "c"), special=(3,)):
     )
 
 
-def test_recorder_counts_only_while_recording_and_drops_out_of_range_ids():
-    rec = TokenFrequencyRecorder(vocab_size=8, special_ids=[7, 9, 2])
-    assert rec.special_ids == [2, 7]
-    rec.add([1, 1])
-    assert rec.counts.sum() == 0
-    rec.start()
-    rec.add([1, 1, 3, -1, 8, 7])
-    rec.add([])
-    assert rec.counts.tolist() == [0, 2, 0, 1, 0, 0, 0, 1]
-    rec.stop()
-    rec.add([2])
-    assert rec.counts[2] == 0
-    rec.start()
-    assert rec.counts.sum() == 0
+def test_output_ids_cover_beams_and_reject_partial_outputs():
+    assert output_token_ids(_out([4, 5], 2)) == [[4, 5]]
+    # Beam search: every returned sequence, from the dump's or the log's layout.
+    assert output_token_ids(_beam_out([6, 6], [7])) == [[6, 6], [7]]
+    logged = {
+        "output_ids": [6, 6],
+        "meta_info": {"beam_results": [{"output_ids": [6, 6]}, {"output_ids": [7]}]},
+    }
+    assert output_token_ids(logged) == [[6, 6], [7]]
+    # Incremental streaming keeps only the last chunk; logs below level 3 elide.
+    assert output_token_ids(_out([5], 3)) is None
+    assert output_token_ids(_out([1, "...", 2])) is None
+    assert output_token_ids({"text": "x"}) is None
 
 
-def test_beam_groups_count_their_returned_sequences_not_placeholders():
-    rec = TokenFrequencyRecorder(vocab_size=8)
-    rec.start()
-    beam_req = SimpleNamespace(sampling_params={"beam_width": 2})
-    plain_req = SimpleNamespace(sampling_params={"temperature": 0})
-    rec.add_output(beam_req, [0, 0], None)  # running group: length placeholders
-    rec.add_output(plain_req, [4, 5], None)
-    finished = SimpleNamespace(
-        sequences=[SimpleNamespace(tokens=[6, 6]), SimpleNamespace(tokens=[7])]
+def test_count_outputs_reports_what_it_skipped():
+    outs = [_out([1, 1, 3], 3), _out([9, 2], 2), _out([5], 4), {"embedding": [0.1]}]
+    counts, stats = count_outputs(outs, vocab_size=8)
+    assert counts.tolist() == [0, 2, 1, 1, 0, 0, 0, 0]  # id 9 is outside the vocabulary
+    assert (stats.requests, stats.tokens) == (2, 4)
+    assert (stats.skipped_partial, stats.skipped_no_ids) == (1, 1)
+
+
+def test_reads_request_dumps_and_json_request_logs(tmp_path):
+    dump_dir = tmp_path / "dumps"
+    dump_dir.mkdir()
+    for name, out in (("a.pkl", _out([1, 2], 2)), ("b.pkl", _beam_out([3], [4]))):
+        with open(dump_dir / name, "wb") as f:
+            pickle.dump({"requests": [(None, out, 0.0, 1.0)]}, f)
+    assert [
+        output_token_ids(o) for o in iter_request_dump_outputs([str(dump_dir)])
+    ] == [[[1, 2]], [[3], [4]]]
+
+    log = tmp_path / "server.log"
+    finished = {"event": "request.finished", "rid": "r", "out": _out([7, 7], 2)}
+    received = {"event": "request.received", "rid": "r", "obj": {}}
+    log.write_text(
+        "plain text line\n"
+        f"[2026-12-09 10:00:00] {json.dumps(received)}\n"
+        f"[2026-12-09 10:00:01] {json.dumps(finished)}\n"
     )
-    rec.add_output(beam_req, [0], finished)
-    assert rec.counts.tolist() == [0, 0, 0, 0, 1, 1, 2, 1]
-
-
-def test_launch_flag_creates_a_started_recorder():
-    tok = _hf_tokenizer()
-    assert maybe_create_recorder(False, 8, tok, 1) is None
-    rec = maybe_create_recorder(True, 8, tok, 1)
-    assert rec.recording and rec.special_ids == [3]
-    assert rec.tokenizer_id == tokenizer_fingerprint(tok)
-
-
-@pytest.mark.parametrize(
-    "tokenizer,workers,match",
-    [
-        (_hf_tokenizer(), 2, "single tokenizer worker"),
-        (None, 1, "skip-tokenizer-init"),
-        (_hf_tokenizer(special=()), 1, "special tokens"),
-    ],
-)
-def test_recorder_refuses_partial_or_unsafe_records(tokenizer, workers, match):
-    with pytest.raises(ValueError, match=match):
-        create_recorder(8, tokenizer, workers)
+    assert list(iter_request_log_outputs([str(log)])) == [finished["out"]]
 
 
 def test_special_ids_include_added_and_tiktoken_tokens():
@@ -112,11 +115,10 @@ def test_map_keeps_specials_then_frequency_then_lowest_unused_ids():
     token_map = build_token_map(counts, size=4, special_ids=[9, 42])
     assert token_map.tolist() == [1, 3, 7, 9]
     assert token_map.dtype == torch.int64
-    # More slots than seen ids: the rest are the lowest unused ids.
     assert build_token_map(counts, 7, [9]).tolist() == [0, 1, 2, 3, 4, 7, 9]
-    # Ties keep the lower id.
     tied = torch.tensor([0, 2, 2, 2], dtype=torch.int64)
     assert build_token_map(tied, size=2).tolist() == [1, 2]
+    assert map_coverage(counts, token_map) == pytest.approx(17 / 18)
 
 
 @pytest.mark.parametrize("size,special", [(0, []), (11, []), (1, [0, 1])])
@@ -130,25 +132,6 @@ def test_record_map_clamps_to_the_vocabulary_and_checks_the_target():
     assert token_map_from_record(record, 65536).tolist() == [0, 1, 2, 3]
     with pytest.raises(ValueError, match="another tokenizer"):
         token_map_from_record(record, 2, vocab_size=32000)
-
-
-def test_dump_writes_a_record_into_the_recorder_dir(tmp_path):
-    rec = TokenFrequencyRecorder(vocab_size=16, special_ids=[15], tokenizer_id="tok")
-    rec.start()
-    rec.add([4, 4, 4, 5, 6])
-    save_dir = str(tmp_path / "rec")
-    with mock.patch.dict(os.environ, {"SGLANG_TOKEN_FREQUENCY_RECORDER_DIR": save_dir}):
-        info = rec.dump()
-    assert os.path.dirname(info["path"]) == save_dir
-    assert info["recorded_tokens"] == 5 and info["distinct_tokens"] == 3
-    record = load_record(info["path"])
-    assert is_token_frequency_record(record)
-    assert record["tokenizer"] == "tok"
-    assert record["counts"].tolist()[4:7] == [3, 1, 1]
-    assert record["special_ids"].tolist() == [15]
-    token_map = token_map_from_record(record, 3)
-    assert token_map.tolist() == [4, 5, 15]
-    assert map_coverage(record["counts"], token_map) == pytest.approx(4 / 5)
 
 
 def test_speculative_token_map_accepts_a_record_and_validates_both_ends(tmp_path):
@@ -167,55 +150,66 @@ def test_speculative_token_map_accepts_a_record_and_validates_both_ends(tmp_path
             spec_utils.load_token_map(plain_path, 5)
 
 
-def test_cli_merges_records_and_blends_a_prior(tmp_path):
-    a, b, prior = (str(tmp_path / n) for n in ("a.pt", "b.pt", "prior.pt"))
-    torch.save(make_record(torch.tensor([0, 3, 0, 0, 0, 0]), [0], "tok"), a)
-    torch.save(make_record(torch.tensor([0, 0, 0, 5, 0, 0]), [2], "tok"), b)
-    torch.save(make_record(torch.tensor([0, 0, 0, 0, 0, 100]), [], "tok"), prior)
-
-    merged = str(tmp_path / "merged.pt")
-    main(["--records", a, b, "--output", merged])
-    record = load_record(merged)
-    assert record["counts"].tolist() == [0, 3, 0, 5, 0, 0]
-    assert record["special_ids"].tolist() == [0, 2]
-    assert record["tokenizer"] == "tok"
-
-    blended = str(tmp_path / "blended.pt")
-    main(
-        [
-            "--records",
-            a,
-            b,
-            "--output",
-            blended,
-            "--prior",
-            prior,
-            "--prior-weight",
-            "1",
-        ]
-    )
+def test_records_merge_and_blend_only_within_one_tokenizer():
+    a = make_record(torch.tensor([0, 3, 0, 0, 0, 0]), [0], "tok")
+    b = make_record(torch.tensor([0, 0, 0, 5, 0, 0]), [2], "tok")
+    merged = merge_records([a, b])
+    assert merged["counts"].tolist() == [0, 3, 0, 5, 0, 0]
+    assert merged["special_ids"].tolist() == [0, 2]
+    prior = make_record(torch.tensor([0, 0, 0, 0, 0, 100]), [], "tok")
     # The prior's only token now outranks both recorded ones.
-    assert token_map_from_record(load_record(blended), 3).tolist() == [0, 2, 5]
+    assert token_map_from_record(blend_prior(merged, prior, 1.0), 3).tolist() == [
+        0,
+        2,
+        5,
+    ]
+    other = make_record(torch.tensor([1, 2, 3, 4, 5, 6]), [], "other")
+    with pytest.raises(ValueError, match="different tokenizers"):
+        merge_records([a, other])
+    with pytest.raises(ValueError, match="different tokenizers"):
+        blend_prior(a, other, 1.0)
+    with pytest.raises(ValueError, match="different tokenizers"):
+        merge_records([a, make_record(torch.tensor([1, 2]), [], "tok")])
 
 
-def test_records_from_different_tokenizers_do_not_merge(tmp_path):
-    same_size_other_tok = make_record(torch.tensor([1, 2, 3]), [], "other")
-    with pytest.raises(ValueError, match="different tokenizers"):
-        merge_records(
-            [make_record(torch.tensor([1, 2, 3]), [], "tok"), same_size_other_tok]
-        )
-    with pytest.raises(ValueError, match="different tokenizers"):
-        merge_records(
+def test_cli_writes_a_record_from_dumps_logs_and_records(tmp_path):
+    dump = tmp_path / "d.pkl"
+    with open(dump, "wb") as f:
+        pickle.dump({"requests": [(None, _out([1, 2, 2], 3), 0.0, 1.0)]}, f)
+    log = tmp_path / "l.log"
+    log.write_text(
+        json.dumps({"event": "request.finished", "out": _out([4], 1)}) + "\n"
+    )
+    old = tmp_path / "old.pt"
+    tok = _hf_tokenizer(special=(5,))
+    torch.save(
+        make_record(torch.tensor([0, 0, 0, 7, 0, 0]), [], tokenizer_fingerprint(tok)),
+        old,
+    )
+    out = str(tmp_path / "record.pt")
+    with mock.patch(
+        "sglang.srt.hf_transformers.tokenizer.get_tokenizer", return_value=tok
+    ):
+        token_frequency.main(
             [
-                make_record(torch.tensor([1, 2]), [], "tok"),
-                make_record(torch.tensor([1, 2, 3]), [], "tok"),
+                "--model-path",
+                "m",
+                "--vocab-size",
+                "6",
+                "--request-dumps",
+                str(dump),
+                "--request-logs",
+                str(log),
+                "--records",
+                str(old),
+                "--output",
+                out,
             ]
         )
-    a, prior = str(tmp_path / "a.pt"), str(tmp_path / "prior.pt")
-    torch.save(make_record(torch.tensor([1, 2, 3]), [], "tok"), a)
-    torch.save(same_size_other_tok, prior)
-    with pytest.raises(ValueError, match="different tokenizers"):
-        main(["--records", a, "--output", str(tmp_path / "o.pt"), "--prior", prior])
+    record = load_record(out)
+    assert record["counts"].tolist() == [0, 1, 2, 7, 1, 0]
+    assert record["special_ids"].tolist() == [5]
+    assert token_map_from_record(record, 3).tolist() == [2, 3, 5]
 
 
 def test_load_record_rejects_other_files(tmp_path):

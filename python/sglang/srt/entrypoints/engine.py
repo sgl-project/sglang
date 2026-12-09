@@ -1605,15 +1605,6 @@ class Engine(EngineScoreMixin, EngineBase):
             self.tokenizer_manager.dump_expert_distribution_record()
         )
 
-    def start_token_frequency_record(self):
-        self.tokenizer_manager.start_token_frequency_record()
-
-    def stop_token_frequency_record(self):
-        self.tokenizer_manager.stop_token_frequency_record()
-
-    def dump_token_frequency_record(self):
-        return self.tokenizer_manager.dump_token_frequency_record()
-
     def get_server_info(self):
         internal_states = self.loop.run_until_complete(
             self.tokenizer_manager.get_internal_state()

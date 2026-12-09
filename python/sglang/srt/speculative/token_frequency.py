@@ -1,134 +1,118 @@
-"""Profile-guided ``--speculative-token-map``.
+"""Profile-guided ``--speculative-token-map`` from logged traffic, counted offline.
 
-Mirrors the expert distribution recorder used by EPLB. The tokenizer manager
-counts the token ids the server emits, off the GPU step path. Recording starts
-at launch with ``--enable-token-frequency-recorder`` or with
-``/start_token_frequency_record``; ``/dump_token_frequency_record`` writes the
-record into ``SGLANG_TOKEN_FREQUENCY_RECORDER_DIR``. Passing that record file
-to ``--speculative-token-map`` builds the map at load time: every special and
-added token, then the most frequent ids, ``--speculative-token-map-size`` in all.
+The server already records what it generates; nothing runs in the serving path:
 
-Merge records from several servers, or blend in a corpus record, offline::
+- request dumps: ``/configure_logging`` with ``dump_requests_folder`` writes the
+  finished requests' outputs into pickle files, and can be turned off again;
+- JSON request logs: ``--log-requests --log-requests-level 3
+  --log-requests-format json`` writes one ``request.finished`` line per request.
 
-    python -m sglang.srt.speculative.token_frequency \\
-        --records a.pt b.pt --output merged.pt [--prior corpus.pt --prior-weight 0.5]
+This tool counts the generated token ids in them and writes a record: the
+counts plus the tokenizer's special tokens and fingerprint. Passing the record
+to ``--speculative-token-map`` builds the table at load time: every special
+token, then the most frequent ids, ``--speculative-token-map-size`` in all::
+
+    python -m sglang.srt.speculative.token_frequency --model-path <model> \\
+        --request-dumps <dump folder or .pkl files> --request-logs <log files> \\
+        --output record.pt [--records old.pt] [--prior corpus.pt --prior-weight 0.5]
 """
 
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import logging
-import time
-from pathlib import Path
-from typing import Iterable, Optional, Sequence
+import os
+import pickle
+from dataclasses import dataclass
+from typing import Iterable, Iterator, List, Optional, Sequence
 
-import numpy as np
 import torch
-
-from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
 _RECORD_KEY = "token_frequency"
 
 
-class TokenFrequencyRecorder:
-    def __init__(
-        self, vocab_size: int, special_ids: Iterable[int] = (), tokenizer_id: str = ""
-    ):
-        self.vocab_size = vocab_size
-        self.special_ids = sorted(
-            {int(i) for i in special_ids if 0 <= int(i) < vocab_size}
-        )
-        self.tokenizer_id = tokenizer_id
-        self.counts = np.zeros(vocab_size, dtype=np.int64)
-        self.recording = False
-
-    def start(self) -> None:
-        self.counts.fill(0)
-        self.recording = True
-
-    def stop(self) -> None:
-        self.recording = False
-
-    def add(self, token_ids: Sequence[int]) -> None:
-        if not self.recording or len(token_ids) == 0:
-            return
-        ids = np.asarray(token_ids, dtype=np.int64)
-        ids = ids[(ids >= 0) & (ids < self.vocab_size)]
-        np.add.at(self.counts, ids, 1)
-
-    def add_output(self, req_obj, delta_ids, beam_output) -> None:
-        """Count one output row. A beam group's rows carry length placeholders, so
-        it is counted once, from the sequences it returns when it finishes."""
-        if beam_output is not None:
-            for seq in beam_output.sequences:
-                self.add(seq.tokens)
-        elif delta_ids and not _is_beam_request(req_obj):
-            self.add(delta_ids)
-
-    def record(self) -> dict:
-        return make_record(
-            torch.from_numpy(self.counts.copy()), self.special_ids, self.tokenizer_id
-        )
-
-    def dump(self) -> dict:
-        save_dir = Path(envs.SGLANG_TOKEN_FREQUENCY_RECORDER_DIR.get())
-        save_dir.mkdir(parents=True, exist_ok=True)
-        path = save_dir / f"token_frequency_record_{time.time()}.pt"
-        record = self.record()
-        torch.save(record, str(path))
-        counts = record["counts"]
-        info = dict(
-            path=str(path),
-            recorded_tokens=int(counts.sum()),
-            distinct_tokens=int((counts > 0).sum()),
-        )
-        logger.info("Write token frequency record: %s", info)
-        return info
+@dataclass
+class CountStats:
+    requests: int = 0
+    tokens: int = 0
+    skipped_partial: int = 0
+    skipped_no_ids: int = 0
 
 
-def _is_beam_request(req_obj) -> bool:
-    params = getattr(req_obj, "sampling_params", None)
-    return isinstance(params, dict) and (params.get("beam_width") or 1) > 1
-
-
-def create_recorder(
-    vocab_size: int, tokenizer, tokenizer_worker_num: int
-) -> TokenFrequencyRecorder:
-    """Raises ValueError when the record would be partial or miss special tokens."""
-    if tokenizer_worker_num > 1:
-        raise ValueError(
-            "Token frequency recording needs a single tokenizer worker: with "
-            f"--tokenizer-worker-num {tokenizer_worker_num} each worker would "
-            "record only its own requests."
-        )
-    if tokenizer is None:
-        raise ValueError(
-            "Token frequency recording needs the tokenizer to keep special tokens "
-            "in the map; it is unavailable with --skip-tokenizer-init."
-        )
-    special_ids = tokenizer_special_ids(tokenizer)
-    if not special_ids:
-        raise ValueError(
-            f"Cannot read the special tokens of {type(tokenizer).__name__}; "
-            "a map built without them could drop stop tokens."
-        )
-    return TokenFrequencyRecorder(
-        vocab_size, special_ids, tokenizer_fingerprint(tokenizer)
-    )
-
-
-def maybe_create_recorder(
-    enabled: bool, vocab_size: int, tokenizer, tokenizer_worker_num: int
-) -> Optional[TokenFrequencyRecorder]:
-    if not enabled:
+def output_token_ids(out: dict) -> Optional[List[List[int]]]:
+    """The generated ids of one finished request's output dict: every returned
+    beam for beam search, else ``output_ids``. None when the dict lacks them or
+    holds only part of the output (incremental streaming, truncated logs)."""
+    meta = out.get("meta_info") or {}
+    beams = out.get("beam_results") or meta.get("beam_results")
+    seqs = [b.get("output_ids") for b in beams] if beams else [out.get("output_ids")]
+    if any(not isinstance(s, list) for s in seqs):
         return None
-    recorder = create_recorder(vocab_size, tokenizer, tokenizer_worker_num)
-    recorder.start()
-    return recorder
+    if any(not all(isinstance(t, int) for t in s) for s in seqs):
+        return None  # Request logs below level 3 elide long lists with "...".
+    expected = meta.get("completion_tokens")
+    if isinstance(expected, int) and sum(len(s) for s in seqs) < expected:
+        return None
+    return seqs
+
+
+def iter_request_dump_outputs(paths: Sequence[str]) -> Iterator[dict]:
+    for path in _expand(paths, "*.pkl"):
+        with open(path, "rb") as f:
+            data = pickle.load(f)
+        for req in data.get("requests", []):
+            yield req[1]
+
+
+def iter_request_log_outputs(paths: Sequence[str]) -> Iterator[dict]:
+    for path in _expand(paths, "*"):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                start = line.find("{")
+                if start < 0 or '"request.finished"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line[start:])
+                except json.JSONDecodeError:
+                    continue
+                if entry.get("event") == "request.finished" and isinstance(
+                    entry.get("out"), dict
+                ):
+                    yield entry["out"]
+
+
+def _expand(paths: Sequence[str], pattern: str) -> List[str]:
+    files: List[str] = []
+    for p in paths:
+        files += (
+            sorted(glob.glob(os.path.join(p, pattern))) if os.path.isdir(p) else [p]
+        )
+    return [f for f in files if os.path.isfile(f)]
+
+
+def count_outputs(outputs: Iterable[dict], vocab_size: int) -> tuple:
+    counts = torch.zeros(vocab_size, dtype=torch.int64)
+    stats = CountStats()
+    for out in outputs:
+        seqs = output_token_ids(out)
+        if seqs is None:
+            if out.get("output_ids") is None and not out.get("beam_results"):
+                stats.skipped_no_ids += 1
+            else:
+                stats.skipped_partial += 1
+            continue
+        stats.requests += 1
+        for s in seqs:
+            ids = torch.tensor(s, dtype=torch.int64)
+            ids = ids[(ids >= 0) & (ids < vocab_size)]
+            counts += torch.bincount(ids, minlength=vocab_size)
+            stats.tokens += ids.numel()
+    return counts, stats
 
 
 def make_record(
@@ -142,16 +126,6 @@ def make_record(
         ),
         "tokenizer": tokenizer_id,
     }
-
-
-def check_compatible(records: Sequence[dict]) -> None:
-    """Token ids mean different things under different tokenizers."""
-    kinds = {(r["counts"].numel(), r.get("tokenizer", "")) for r in records}
-    if len(kinds) > 1:
-        raise ValueError(
-            "Token frequency records come from different tokenizers "
-            f"(vocabulary size, tokenizer fingerprint): {sorted(kinds)}"
-        )
 
 
 def is_token_frequency_record(obj) -> bool:
@@ -168,6 +142,16 @@ def load_record(path: str) -> dict:
     return obj
 
 
+def check_compatible(records: Sequence[dict]) -> None:
+    """Token ids mean different things under different tokenizers."""
+    kinds = {(r["counts"].numel(), r.get("tokenizer", "")) for r in records}
+    if len(kinds) > 1:
+        raise ValueError(
+            "Token frequency records come from different tokenizers "
+            f"(vocabulary size, tokenizer fingerprint): {sorted(kinds)}"
+        )
+
+
 def merge_records(records: Sequence[dict]) -> dict:
     check_compatible(records)
     counts = torch.zeros_like(records[0]["counts"], dtype=torch.int64)
@@ -176,6 +160,22 @@ def merge_records(records: Sequence[dict]) -> dict:
         counts += r["counts"]
         special.update(r["special_ids"].tolist())
     return make_record(counts, special, records[0].get("tokenizer", ""))
+
+
+def blend_prior(record: dict, prior: dict, weight: float) -> dict:
+    """``share + weight * prior_share``: tokens the logged traffic never produced
+    but a corpus says are common can still enter the table."""
+    check_compatible([record, prior])
+    counts = record["counts"].double()
+    counts = counts / max(float(counts.sum()), 1.0)
+    p = prior["counts"].double()
+    counts += weight * p / max(float(p.sum()), 1.0)
+    # Integer counts keep the record format; 1e9 keeps the shares' precision.
+    return make_record(
+        torch.round(counts * 1e9).to(torch.int64),
+        record["special_ids"].tolist() + prior["special_ids"].tolist(),
+        record.get("tokenizer", ""),
+    )
 
 
 def token_map_from_record(
@@ -215,14 +215,12 @@ def build_token_map(
     if len(special) > size:
         raise ValueError(f"{len(special)} special ids do not fit in a map of {size}")
 
-    score = counts
-
     chosen = torch.zeros(vocab, dtype=torch.bool)
     chosen[special] = True
     remaining = size - len(special)
-    # Stable sort: equal scores keep id order, so ties go to lower ids.
-    order = torch.sort(-score.to(torch.float64), stable=True).indices
-    seen = order[(score[order] > 0) & ~chosen[order]]
+    # Stable sort: equal counts keep id order, so ties go to lower ids.
+    order = torch.sort(-counts.to(torch.float64), stable=True).indices
+    seen = order[(counts[order] > 0) & ~chosen[order]]
     take = seen[:remaining]
     chosen[take] = True
     remaining -= take.numel()
@@ -236,7 +234,7 @@ def map_coverage(counts: torch.Tensor, token_map: torch.Tensor) -> float:
     return float(counts[token_map].sum()) / total if total else 0.0
 
 
-def tokenizer_special_ids(tokenizer) -> list[int]:
+def tokenizer_special_ids(tokenizer) -> List[int]:
     if tokenizer is None:
         return []
     ids = set(getattr(tokenizer, "all_special_ids", []) or [])
@@ -267,36 +265,74 @@ def tokenizer_fingerprint(tokenizer) -> str:
     return hashlib.sha256(data.encode()).hexdigest()[:16]
 
 
+def model_vocab_size(model_path: str) -> int:
+    """The target's ``vocab_size``, the size ``--speculative-token-map`` is checked against."""
+    from sglang.srt.hf_transformers.config import get_config
+
+    config = get_config(model_path, trust_remote_code=True)
+    for cfg in (config, getattr(config, "text_config", None)):
+        if isinstance(getattr(cfg, "vocab_size", None), int):
+            return cfg.vocab_size
+    raise ValueError(f"Cannot read vocab_size from {model_path}; pass --vocab-size")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
-    parser = argparse.ArgumentParser(description="Merge token frequency records.")
-    parser.add_argument("--records", nargs="+", required=True)
-    parser.add_argument("--output", required=True)
+    parser = argparse.ArgumentParser(
+        description="Count logged generated tokens into a --speculative-token-map record."
+    )
+    parser.add_argument(
+        "--model-path", required=True, help="Its tokenizer and vocabulary"
+    )
+    parser.add_argument(
+        "--request-dumps", nargs="*", default=[], help="Folders or .pkl files"
+    )
+    parser.add_argument(
+        "--request-logs", nargs="*", default=[], help="JSON request log files"
+    )
+    parser.add_argument("--records", nargs="*", default=[], help="Records to merge in")
     parser.add_argument(
         "--prior", help="Record to blend in, e.g. counted over a corpus"
     )
     parser.add_argument("--prior-weight", type=float, default=0.5)
+    parser.add_argument("--vocab-size", type=int, help="Defaults to the model config's")
+    parser.add_argument("--output", required=True)
     args = parser.parse_args(argv)
+    if not (args.request_dumps or args.request_logs or args.records):
+        parser.error("give --request-dumps, --request-logs or --records")
 
-    record = merge_records([load_record(p) for p in args.records])
-    if args.prior:
-        prior = load_record(args.prior)
-        check_compatible([record, prior])
-        counts = record["counts"].double()
-        counts = counts / max(float(counts.sum()), 1.0)
-        p = torch.zeros_like(counts)
-        p[:] = prior["counts"].double()
-        counts += args.prior_weight * p / max(float(p.sum()), 1.0)
-        # Integer counts keep the record format; 1e9 keeps the shares' precision.
-        record = make_record(
-            torch.round(counts * 1e9).to(torch.int64),
-            record["special_ids"].tolist() + prior["special_ids"].tolist(),
-            record.get("tokenizer", ""),
+    from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+
+    tokenizer = get_tokenizer(args.model_path, trust_remote_code=True)
+    special_ids = tokenizer_special_ids(tokenizer)
+    if not special_ids:
+        raise ValueError(
+            f"Cannot read the special tokens of {type(tokenizer).__name__}; "
+            "a table built without them could drop stop tokens."
         )
+    vocab_size = args.vocab_size or model_vocab_size(args.model_path)
+
+    def outputs():
+        yield from iter_request_dump_outputs(args.request_dumps)
+        yield from iter_request_log_outputs(args.request_logs)
+
+    counts, stats = count_outputs(outputs(), vocab_size)
+    records = [make_record(counts, special_ids, tokenizer_fingerprint(tokenizer))]
+    records += [load_record(p) for p in args.records]
+    record = merge_records(records)
+    if args.prior:
+        record = blend_prior(record, load_record(args.prior), args.prior_weight)
     torch.save(record, args.output)
-    c = record["counts"]
     print(
-        f"{args.output}: {int((c > 0).sum())} distinct ids, {len(record['special_ids'])} special"
+        f"{args.output}: {stats.requests} requests, {stats.tokens} tokens, "
+        f"{int((record['counts'] > 0).sum())} distinct ids, "
+        f"{len(record['special_ids'])} special; skipped {stats.skipped_partial} "
+        f"partial and {stats.skipped_no_ids} without output ids"
     )
+    if stats.skipped_partial:
+        print(
+            "Partial outputs come from --incremental-streaming-output or request "
+            "logs below --log-requests-level 3."
+        )
 
 
 if __name__ == "__main__":

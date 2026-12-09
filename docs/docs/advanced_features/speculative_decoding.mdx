@@ -373,24 +373,26 @@ print(response.choices[0].message.content)
 
 ---
 
-#### Recording the token map from served traffic
+#### Building the token map from served traffic
 
-A published table was counted over someone else's corpus. To fit the table to what your model actually generates on your traffic, record it from a running server, the same way EPLB records expert usage:
+A published table was counted over someone else's corpus. To fit the table to what your model actually generates on your traffic, log the traffic with the server's existing request logging and count it offline; nothing extra runs in the serving path.
 
 ```bash Command
-# Launch once with the recorder on (or start it later with /start_token_frequency_record).
-python3 -m sglang.launch_server ... --enable-token-frequency-recorder
+# Either dump finished requests for a while (turn it off again with an empty folder)...
+curl -X POST http://localhost:30000/configure_logging -H "Authorization: Bearer $ADMIN_API_KEY" \
+    -H "Content-Type: application/json" -d '{"dump_requests_folder": "/data/dumps", "dump_requests_threshold": 1000}'
+# ...or launch with JSON request logs at level 3 (lower levels elide long outputs):
+#   --log-requests --log-requests-level 3 --log-requests-format json
 
-# After serving representative traffic, write the record into SGLANG_TOKEN_FREQUENCY_RECORDER_DIR (default /tmp).
-# The recorder routes are admin routes: they need --admin-api-key and its bearer token.
-curl -X POST http://localhost:30000/dump_token_frequency_record -H "Authorization: Bearer $ADMIN_API_KEY"
-# {"path": "/tmp/token_frequency_record_<time>.pt", "recorded_tokens": ..., "distinct_tokens": ...}
+# Count the generated tokens into a record.
+python -m sglang.srt.speculative.token_frequency --model-path <model> \
+    --request-dumps /data/dumps --request-logs server.log --output record.pt
 
-# Relaunch with the record as the token map; the table keeps every special token, then the most frequent ids.
-python3 -m sglang.launch_server ... --speculative-token-map /tmp/token_frequency_record_<time>.pt --speculative-token-map-size 32768
+# Relaunch with the record; the table keeps every special token, then the most frequent ids.
+python3 -m sglang.launch_server ... --speculative-token-map record.pt --speculative-token-map-size 32768
 ```
 
-`/stop_token_frequency_record` ends a recording window and `/start_token_frequency_record` clears and restarts it. The table holds `--speculative-token-map-size` ids (default 65536, at most the vocabulary) and must hold at least `--speculative-eagle-topk`. Recording needs a single tokenizer worker and the Python server (not `SGLANG_RUST_SERVER=1` or `--skip-tokenizer-init`); a record from a different tokenizer is rejected at load and merge. Records from several servers can be merged, and a record counted over a corpus can be blended in so tokens your window never produced still qualify: `python -m sglang.srt.speculative.token_frequency --records a.pt b.pt --output merged.pt [--prior corpus.pt --prior-weight 0.5]`.
+The table holds `--speculative-token-map-size` ids (default 65536, at most the vocabulary) and must hold at least `--speculative-eagle-topk`. Records from several servers merge with `--records`, and a record counted over a corpus can be blended in with `--prior corpus.pt --prior-weight 0.5` so tokens your traffic never produced still qualify. Records from a different tokenizer are rejected at merge and load. Requests served with `--incremental-streaming-output` keep only their last chunk in dumps and logs, so the counter skips them and reports how many.
 
 ### EAGLE-3 Decoding
 

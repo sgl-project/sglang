@@ -244,9 +244,6 @@ from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.speculative.token_frequency import (
-    maybe_create_recorder as maybe_create_token_frequency_recorder,
-)
 from sglang.srt.utils import (
     configure_gc_logging,
     freeze_gc,
@@ -956,13 +953,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.rid_to_state: Dict[str, ReqState] = {}
         # Used with a single tokenizer worker; with several, the router's table.
         self.pending_aborts = PendingAbortTable()
-        # With --enable-token-frequency-recorder; else created by /start_token_frequency_record.
-        self.token_frequency_recorder = maybe_create_token_frequency_recorder(
-            get_spec().enable_token_frequency_recorder,
-            self.model_config.token_id_vocab_size,
-            self.tokenizer,
-            get_serving().tokenizer_worker_num,
-        )
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
         self.event_loop = None
         self.asyncio_tasks = set()
@@ -3771,7 +3761,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 meta_info["dp_rank"] = recv_obj.dp_ranks[i]
 
             state.finished = recv_obj.finished_reasons[i] is not None
-            delta_output_ids = None
 
             # Must run after meta_info is fully populated.
             beam_out_dict = try_build_beam_search_out_dict(recv_obj, i, meta_info)
@@ -3888,16 +3877,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         pooled_hidden_states = pooled_hidden_states[0]
                     if pooled_hidden_states[i] is not None:
                         out_dict["pooled_hidden_state"] = pooled_hidden_states[i]
-
-            if (
-                self.token_frequency_recorder is not None
-                and self.token_frequency_recorder.recording
-            ):
-                self.token_frequency_recorder.add_output(
-                    state.obj,
-                    delta_output_ids,
-                    recv_obj.beam_search_output[i] if beam_out_dict else None,
-                )
 
             # Set first_token_time on the first output batch.
             # This is the single write point for first_token_time.

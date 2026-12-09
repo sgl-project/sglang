@@ -6482,7 +6482,6 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "checkpoint_prepare_on_startup": ["--checkpoint-prepare-on-startup"],
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
-        "enable_token_frequency_recorder": ["--enable-token-frequency-recorder"],
     }
 
     @staticmethod

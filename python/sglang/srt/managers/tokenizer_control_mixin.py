@@ -508,26 +508,6 @@ class TokenizerControlMixin:
         req = ExpertDistributionReq(action=ExpertDistributionReqType.DUMP_RECORD)
         await self.expert_distribution_communicator(req)
 
-    def start_token_frequency_record(self: TokenizerManager):
-        from sglang.srt.speculative.token_frequency import create_recorder
-
-        if self.token_frequency_recorder is None:
-            self.token_frequency_recorder = create_recorder(
-                self.model_config.token_id_vocab_size,
-                self.tokenizer,
-                get_serving().tokenizer_worker_num,
-            )
-        self.token_frequency_recorder.start()
-
-    def stop_token_frequency_record(self: TokenizerManager):
-        if self.token_frequency_recorder is not None:
-            self.token_frequency_recorder.stop()
-
-    def dump_token_frequency_record(self: TokenizerManager) -> dict:
-        if self.token_frequency_recorder is None:
-            raise RuntimeError("Token frequency recording was never started.")
-        return self.token_frequency_recorder.dump()
-
     async def init_weights_update_group(
         self: TokenizerManager,
         obj: InitWeightsUpdateGroupReqInput,
