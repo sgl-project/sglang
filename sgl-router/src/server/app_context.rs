@@ -133,6 +133,7 @@ impl AppContext {
         // The metrics registry is built after the policy registry, so attach
         // it here for policies that emit their own counters.
         policies.attach_metrics(Arc::clone(&metrics));
+        proxy.attach_metrics(Arc::clone(&metrics));
         let bucket_selector = Arc::new(BucketSelector::new(config.model.bucket_config.clone()));
         let decode_gate = DecodeGate::new(config.proxy.decode_dispatch_limit);
         let orchestration = config.server.orchestration.clone().map(|cfg| {

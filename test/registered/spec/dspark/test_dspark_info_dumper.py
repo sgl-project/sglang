@@ -16,7 +16,7 @@ from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class FakeClock:
@@ -71,9 +71,9 @@ def make_obs(
         prefix_lens=torch.full((bs,), 128, dtype=torch.int64),
         draft_tokens=torch.zeros((bs, 5), dtype=torch.int64),
         bonus_tokens=torch.zeros((bs,), dtype=torch.int64),
-        correct_len=torch.full((bs,), 3, dtype=torch.int32),
+        num_correct_drafts=torch.full((bs,), 3, dtype=torch.int32),
         cap_trim_lens=torch.zeros((bs,), dtype=torch.int32),
-        commit_lens=torch.full((bs,), 4, dtype=torch.int32),
+        accept_lens=torch.full((bs,), 4, dtype=torch.int32),
         rids=[f"r{i}" for i in range(bs)],
     )
 
