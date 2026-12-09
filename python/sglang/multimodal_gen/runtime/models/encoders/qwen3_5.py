@@ -2,7 +2,7 @@
 # Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
 # Adapted from the Transformers Qwen3.5 text model (Apache-2.0).
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 import torch
 import torch.nn.functional as F
@@ -301,11 +301,7 @@ class Qwen3_5Model(TextEncoder):
     """Qwen3.5 text-only prefill for diffusion conditioning."""
 
     layer_names = ["language_model.layers"]
-    # live weight updates resolve the checkpoint's gate/up as the startup load does
-    param_names_mapping = {
-        r"^(.*\.mlp)\.gate_proj\.": (r"\1.gate_up_proj.", 0, 2),
-        r"^(.*\.mlp)\.up_proj\.": (r"\1.gate_up_proj.", 1, 2),
-    }
+    weight_updates_use_load_weights = True
     host_resident_table_names = ["language_model.embed_tokens"]
 
     _supported_attention_backends = {
@@ -325,8 +321,15 @@ class Qwen3_5Model(TextEncoder):
     def should_materialize_checkpoint_weight(name: str) -> bool:
         return not _text_weight_name(name).startswith(_NON_TEXT_PREFIXES)
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        params = dict(self.named_parameters())
+    def load_weights(
+        self,
+        weights: Iterable[tuple[str, torch.Tensor]],
+        params: Mapping | None = None,
+    ) -> set[str]:
+        """Load checkpoint tensors; a live weight update passes the parameters
+        to write as ``params``."""
+        if params is None:
+            params = dict(self.named_parameters())
         loaded = set()
         # a fused gate/up counts as loaded once both of its halves have
         halves: dict[str, set[int]] = {}

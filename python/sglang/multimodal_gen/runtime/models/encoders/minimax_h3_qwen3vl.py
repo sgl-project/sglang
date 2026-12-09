@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import torch
@@ -221,6 +221,7 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
 
     supports_dp_encode = True
     param_names_mapping = _PARAM_NAMES_MAPPING
+    weight_updates_use_load_weights = True
     _vision_attention_kernels_built = False
     # Comfy packs the vision tower across whole tensors rather than rows. Keep
     # its language/vocabulary matrices packed and restore this smaller tower.
@@ -301,10 +302,6 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
         # H3 and ClipProj consume an unnormalized intermediate residual stream.
         language_model = self.model.language_model
         language_model.drop_final_norm()
-        self.param_names_mapping = {
-            **_PARAM_NAMES_MAPPING,
-            **language_model.checkpoint_names_mapping("model.language_model."),
-        }
         self.image_token_id = int(arch.image_token_id)
         self.video_token_id = int(arch.video_token_id)
         self.selected_lm_layer = selected_layer
@@ -457,19 +454,27 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
+        params: Mapping | None = None,
     ) -> set[str]:
-        params = dict(self.named_parameters(remove_duplicate=False))
+        """Load checkpoint tensors; a live weight update passes the parameters
+        to write as ``params``."""
+        # only the startup load places parameters on the checkpoint's storage
+        keep_mapping = params is None and getattr(
+            self, "_keep_checkpoint_mapping", False
+        )
+        map_layers = params is None and getattr(self, "map_text_layers", False)
+        if params is None:
+            params = dict(self.named_parameters(remove_duplicate=False))
         loaded: set[str] = set()
         load_text = SrtTextWeightLoader(params)
         language_model = getattr(self.model, "language_model", None)
         table = getattr(language_model, "embed_tokens", None)
         # a whole, unquantized vocabulary table can keep the checkpoint's pages
         map_table = bool(
-            getattr(self, "_keep_checkpoint_mapping", False)
+            keep_mapping
             and isinstance(table, SrtVocabParallelEmbedding)
             and table.tp_size == 1
         )
-        map_layers = getattr(self, "map_text_layers", False)
         for name, loaded_weight in weights:
             name = _map_checkpoint_name(name)
             if not self.should_materialize_checkpoint_weight(name):
@@ -506,7 +511,7 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
                     # H3 GGUF folds the Conv3D output and input channel axes.
                     loaded_weight = loaded_weight.reshape(param.shape)
                 can_keep_checkpoint_tensor = bool(
-                    getattr(self, "_keep_checkpoint_mapping", False)
+                    keep_mapping
                     and weight_loader is default_weight_loader
                     and param.device.type == "cpu"
                     and loaded_weight.device.type == "cpu"

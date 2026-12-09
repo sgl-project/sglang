@@ -99,7 +99,7 @@ class _PerProjection(QuantizationConfig):
         return self.embedding
 
 
-def _text_config(num_layers=3, mrope_interleaved=True):
+def _text_config(num_layers=3, mrope_interleaved=True, attention_bias=False):
     rope = {
         "rope_type": "default",
         "rope_theta": 5_000_000.0,
@@ -118,6 +118,7 @@ def _text_config(num_layers=3, mrope_interleaved=True):
         rms_norm_eps=1e-6,
         max_position_embeddings=4096,
         rope_parameters=rope,
+        attention_bias=attention_bias,
     )
     config._attn_implementation = "sdpa"
     return config
@@ -429,11 +430,12 @@ def test_fused_weight_counts_as_loaded_only_with_all_its_shards():
 
 @single_rank
 @pytest.mark.usefixtures("srt_runtime")
+@pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("case", sorted(_PROJECTION_CASES))
-def test_live_update_of_checkpoint_projections_matches_a_fresh_load(case):
+def test_live_update_of_checkpoint_projections_matches_a_fresh_load(case, bias):
     kwargs = _PROJECTION_CASES[case]
     fp8 = kwargs.get("weight_only_fp8", False)
-    config = _text_config(1)
+    config = _text_config(1, attention_bias=bias)
 
     def load(checkpoint):
         with set_default_torch_dtype(torch.bfloat16):
@@ -451,6 +453,8 @@ def test_live_update_of_checkpoint_projections_matches_a_fresh_load(case):
         for name in (
             "layers.0.self_attn.q_proj.weight",
             "layers.0.mlp.gate_proj.weight",
+            # a split layout keeps q/k/v's bias on the fused parent
+            *(["layers.0.self_attn.q_proj.bias"] if bias else []),
         ):
             ref.state_dict()[name].normal_(0, 0.05)
     new = dict(_checkpoint(ref, fp8))
@@ -460,7 +464,6 @@ def test_live_update_of_checkpoint_projections_matches_a_fresh_load(case):
     live = load(old)
     params = dict(live.named_parameters())
     before = {name: param.clone() for name, param in params.items()}
-    live.param_names_mapping = live.checkpoint_names_mapping("")
     _load_weights_into_module(live, iter(update.items()))
     changed = set()
     for (name, got), (_, want) in zip(
@@ -542,7 +545,10 @@ def test_whole_embedding_matches_the_sharded_table():
 @pytest.mark.parametrize("whole", [False, True])
 def test_mapped_h3_encoder_keeps_a_whole_table_in_checkpoint_storage(whole):
     config = _text_config(1)
-    table = torch.randn(config.vocab_size, config.hidden_size).to(torch.bfloat16)
+    # the same table and ids on both ranks
+    gen = torch.Generator().manual_seed(3)
+    table = torch.randn(config.vocab_size, config.hidden_size, generator=gen)
+    table = table.to(torch.bfloat16)
     with set_default_torch_dtype(torch.bfloat16):
         text = Qwen3VLTextModel(config)
     if whole:
@@ -558,6 +564,6 @@ def test_mapped_h3_encoder_keeps_a_whole_table_in_checkpoint_storage(whole):
     # the sharded table is a copy of this rank's rows
     weight = text.embed_tokens.weight
     assert (weight.data_ptr() == table.data_ptr()) == whole
-    ids = torch.randint(config.vocab_size, (2, 37))
+    ids = torch.randint(config.vocab_size, (2, 37), generator=gen)
     with torch.no_grad():
         assert torch.equal(text.cuda().embed_tokens(ids.cuda()), table.cuda()[ids])

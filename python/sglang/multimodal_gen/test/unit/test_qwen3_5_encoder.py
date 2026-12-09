@@ -158,6 +158,14 @@ def test_gate_up_halves_load_and_update_like_the_checkpoint(small_text_encoder):
         rtol=0,
         atol=0,
     )
+    # a conditional-generation checkpoint nests the text model under "model."
+    _load_weights_into_module(model, [("model." + up, state_dict[up] + 0.25)])
+    torch.testing.assert_close(
+        dict(model.named_parameters())[fused],
+        torch.cat([changed, state_dict[up] + 0.25]),
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.parametrize("backend", [None, "torch_sdpa", "fa"])

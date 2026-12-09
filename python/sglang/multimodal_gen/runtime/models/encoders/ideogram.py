@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Tuple
 
 import torch
@@ -29,6 +29,7 @@ class IdeogramQwen3VLTextEncoder(TextEncoder):
     """Language-only Qwen3-VL text encoder stored inside Ideogram checkpoints."""
 
     checkpoint_quantization_backend = "model"
+    weight_updates_use_load_weights = True
     _activation_layers = (0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35)
     layer_names = ["language_model.layers"]
 
@@ -60,9 +61,6 @@ class IdeogramQwen3VLTextEncoder(TextEncoder):
             # row-parallel input shards of the output projections, nor at all
             # when nested: keep each projection whole on every rank.
             replicate_projections=self._uses_bitsandbytes_4bit,
-        )
-        self.param_names_mapping = self.language_model.checkpoint_names_mapping(
-            "language_model."
         )
 
     @torch.no_grad()
@@ -130,12 +128,26 @@ class IdeogramQwen3VLTextEncoder(TextEncoder):
             )[0].to(torch.float32)
         return features
 
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+    def load_weights(
+        self, weights: Iterable[Tuple[str, torch.Tensor]], params: Mapping | None = None
+    ):
+        """Load checkpoint tensors; a live weight update passes the parameters
+        to write as ``params``."""
         if self._uses_bitsandbytes_4bit:
+            if params is not None:
+                # the quant states live on the parameters the startup load built
+                raise NotImplementedError(
+                    "Live updates of a bitsandbytes 4-bit Ideogram text encoder "
+                    "are not supported"
+                )
             return self._load_bitsandbytes_4bit_weights(weights)
 
         loaded_params: set[str] = set()
-        params_dict = dict(self.named_parameters(remove_duplicate=False))
+        params_dict = (
+            dict(self.named_parameters(remove_duplicate=False))
+            if params is None
+            else params
+        )
         load = SrtTextWeightLoader(params_dict)
         for name, loaded_weight in weights:
             if name.startswith("visual."):

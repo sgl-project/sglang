@@ -4,6 +4,7 @@
 The language model is srt's (``qwen3vl_text``); the vision tower is native here.
 """
 
+from collections.abc import Mapping
 from typing import Iterable, Optional, Tuple, Union
 
 try:
@@ -471,6 +472,7 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
     # Reference: fix gemma3 grad acc #37208
     accepts_loss_kwargs = False
     config: Qwen3VLConfig
+    weight_updates_use_load_weights = True
 
     def __init__(self, config):
         super().__init__(config)
@@ -497,9 +499,6 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
                 self._lm_head_from_embedding = True
             else:
                 self.lm_head.weight = table.weight
-        self.param_names_mapping = self.model.language_model.checkpoint_names_mapping(
-            "model.language_model."
-        )
 
     @torch.no_grad()
     def forward(
@@ -575,10 +574,18 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
             rope_deltas=outputs.rope_deltas,
         )
 
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+    def load_weights(
+        self, weights: Iterable[Tuple[str, torch.Tensor]], params: Mapping | None = None
+    ):
+        """Load checkpoint tensors; a live weight update passes the parameters
+        to write as ``params``."""
         loaded_params: set[str] = set()
 
-        params_dict = dict(self.named_parameters(remove_duplicate=False))
+        params_dict = (
+            dict(self.named_parameters(remove_duplicate=False))
+            if params is None
+            else params
+        )
         load_text = SrtTextWeightLoader(params_dict)
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
@@ -592,7 +599,10 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
                     self._lm_head_from_embedding
                     and name == "model.language_model.embed_tokens.weight"
                 ):
-                    self.lm_head.weight.data.copy_(loaded_weight)
+                    default_weight_loader(
+                        params_dict["lm_head.weight"],
+                        loaded_weight.to(self.lm_head.weight.dtype),
+                    )
                     loaded_params.add("lm_head.weight")
                 continue
 

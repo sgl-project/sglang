@@ -17,7 +17,7 @@ unquantized one keeps srt's fused layers.
 from __future__ import annotations
 
 import copy
-import re
+from collections.abc import Mapping
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Iterable, Optional
@@ -333,6 +333,7 @@ class Qwen3VLTextModel(Qwen3LLMModel):
 
     # used only as `self.embed_tokens(input_ids)`; no tied output head here
     host_resident_table_names = ["embed_tokens"]
+    weight_updates_use_load_weights = True
 
     def __init__(
         self,
@@ -385,7 +386,6 @@ class Qwen3VLTextModel(Qwen3LLMModel):
                 )
             self.attn = causal_text_attention(config, get_parallel().attn_tp_size)
         self.replicated = replicate_projections
-        self.split_projections = projection_quant is not None
         if torch.get_default_dtype() == torch.float32:
             _run_fp32_natively(self)
 
@@ -513,30 +513,15 @@ class Qwen3VLTextModel(Qwen3LLMModel):
             last_hidden_state=last_hidden_state, hidden_states=hidden_states
         )
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Load checkpoint tensors named relative to this module."""
-        load = SrtTextWeightLoader(dict(self.named_parameters()))
+    def load_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]], params: Mapping | None = None
+    ) -> set[str]:
+        """Load checkpoint tensors named relative to this module; a live weight
+        update passes the parameters to write as ``params``."""
+        load = SrtTextWeightLoader(
+            dict(self.named_parameters()) if params is None else params
+        )
         return {name for name in (load(*weight) for weight in weights) if name}
-
-    def checkpoint_names_mapping(self, prefix: str) -> dict:
-        """``param_names_mapping`` entries from the checkpoint's projection
-        names under ``prefix`` to this model's parameters, with the shard ids
-        the startup loader uses, so live weight updates reach them too."""
-        under = rf"^({re.escape(prefix)}.*)"
-        if self.split_projections:
-            return {
-                rf"{under}\.(q|k|v)_proj\.": r"\1.qkv_proj.\2_proj.",
-                rf"{under}\.(gate|up)_proj\.": r"\1.gate_up_proj.\2_proj.",
-                rf"{under}\.(o|down)_proj\.": r"\1.\2_proj.\2_proj.",
-            }
-        return {
-            under + re.escape(part): (
-                rf"\1{fused}",
-                shard_id,
-                len(_FUSED_SHARDS[fused.strip(".")]),
-            )
-            for part, fused, shard_id in _STACKED_PARAMS
-        }
 
 
 class _ResidualReadout(nn.Module):

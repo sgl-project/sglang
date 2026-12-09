@@ -40,6 +40,7 @@ Key design decisions:
 from __future__ import annotations
 
 import gc
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -192,6 +193,9 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
     """
     with torch.inference_mode():
         restore_weight_snapshot(module)
+        if getattr(module, "weight_updates_use_load_weights", False):
+            _update_with_module_loader(module, weights_iter)
+            return
         model_params = dict(module.named_parameters())
         weights_iter = _iter_module_weight_updates(module, weights_iter, model_params)
 
@@ -203,19 +207,11 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
 
         if offload_managers:
             entries = list(weights_iter)
-            sharded = {name for name, _, shard_id in entries if shard_id is not None}
-            if sharded:
-                # a shard is written by its fused parameter's own loader
-                if not all(
-                    callable(getattr(model_params[name], "weight_loader", None))
-                    for name in sharded
-                ):
-                    raise NotImplementedError(
-                        "Fused-parameter weight updates are not supported for "
-                        "layerwise-offloaded modules."
-                    )
-                _update_offloaded_fused_weights(offload_managers, model_params, entries)
-                return
+            if any(shard_id is not None for _, _, shard_id in entries):
+                raise NotImplementedError(
+                    "Fused-parameter weight updates are not supported for "
+                    "layerwise-offloaded modules."
+                )
             weight_dict = {n: w for n, w, _ in entries}
             offloaded_names: set[str] = set()
             for manager in offload_managers:
@@ -228,28 +224,109 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
             load_weights_into_model(weights_iter, model_params)
 
 
-def _update_offloaded_fused_weights(managers, model_params, entries):
-    """Apply each checkpoint shard with its parameter's own TP loader to a copy
-    of the real host buffer, then install the copy."""
-    from sglang.multimodal_gen.runtime.loader.fsdp_load import _make_param_like
-
-    by_name = {}
+def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
+    """Update through the module's own ``load_weights``, so name mapping, fused
+    shards, TP partitioning and derived weights such as a copied tied head match
+    a fresh load. A dry run against shape-only parameters checks every tensor
+    first, so an update that fails writes nothing."""
+    entries = list(weights_iter)
+    shapes = _UpdateTargets(module, shape_only=True)
+    accepted = []
     for entry in entries:
-        by_name.setdefault(entry[0], []).append(entry)
-    for manager in managers:
-        for name, host_weight in manager.iter_cpu_weights():
-            updates = by_name.pop(name, None)
-            if updates is None:
+        shapes.missing.clear()
+        try:
+            module.load_weights([entry], params=shapes)
+        except KeyError:
+            if not shapes.missing:
+                raise
+            logger.warning(
+                "Skipping weight update for %s: no parameter for %r",
+                type(module).__name__,
+                entry[0],
+            )
+            continue
+        accepted.append(entry)
+    targets = _UpdateTargets(module, shape_only=False)
+    module.load_weights(accepted, params=targets)
+    targets.commit()
+
+
+class _UpdateTargets(Mapping):
+    """A module's parameters as its ``load_weights`` sees them in an update.
+
+    With ``shape_only`` each parameter is a meta tensor of its real shape.
+    Otherwise a resident parameter is written in place, and one whose value
+    lives on the host, layerwise-offloaded or parked, loads into a copy of that
+    value that ``commit`` installs.
+    """
+
+    def __init__(self, module: torch.nn.Module, *, shape_only: bool):
+        self._params = dict(module.named_parameters(remove_duplicate=False))
+        self._shape_only = shape_only
+        self._managers = (
+            [m for m in module.layerwise_offload_managers if m.enabled]
+            if is_layerwise_offloaded_module(module)
+            else []
+        )
+        # by identity: a tied parameter is parked under one of its names
+        self._parked = {
+            id(self._params[name]): host
+            for name, host in getattr(module, "_parked_non_layer_weights", {}).items()
+            if name in self._params
+        }
+        self._targets: dict[int, torch.nn.Parameter] = {}
+        self._staged: list[tuple] = []
+        self.missing: set[str] = set()
+
+    def __getitem__(self, name: str) -> torch.nn.Parameter:
+        param = self._params.get(name)
+        if param is None:
+            self.missing.add(name)
+            raise KeyError(name)
+        target = self._targets.get(id(param))
+        if target is not None:
+            return target
+        manager, host = next(
+            (
+                (m, w)
+                for m in self._managers
+                if (w := m.get_cpu_weight(name)) is not None
+            ),
+            (None, self._parked.get(id(param))),
+        )
+        if not self._shape_only and host is None:
+            return param
+        from sglang.multimodal_gen.runtime.loader.fsdp_load import _make_param_like
+
+        source = param if host is None else host
+        value = torch.empty_like(source, device="meta") if self._shape_only else None
+        target = _make_param_like(param, host.clone() if value is None else value)
+        self._targets[id(param)] = target
+        if not self._shape_only:
+            self._staged.append((name, param, target, manager, host))
+        return target
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._params
+
+    def __iter__(self):
+        return iter(self._params)
+
+    def __len__(self) -> int:
+        return len(self._params)
+
+    def commit(self) -> None:
+        for name, param, target, manager, host in self._staged:
+            value = target.detach()
+            if manager is not None:
+                # also refreshes a layer that is resident on the device
+                if name not in manager.update_cpu_weights({name: value}):
+                    raise RuntimeError(f"Offload manager did not update {name}")
                 continue
-            # A partial QKV update preserves the other local shards. A mapped
-            # checkpoint stays read-only until the manager installs the result.
-            local = _make_param_like(model_params[name], host_weight.clone())
-            load_weights_into_model(updates, {name: local})
-            updated = manager.update_cpu_weights({name: local.detach()})
-            if name not in updated:
-                raise RuntimeError(f"Offload manager did not update {name}")
-    for updates in by_name.values():
-        load_weights_into_model(updates, model_params)
+            host.copy_(value)
+            if param.shape == value.shape:
+                # restored on the device; its host copy is reused at the next park
+                param.data.copy_(value)
 
 
 def _build_module_weight_name_mapper(module: torch.nn.Module):
