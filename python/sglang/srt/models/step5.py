@@ -567,9 +567,10 @@ class Step5Attention(nn.Module):
             kwargs["index_selection"] = self.indexer(
                 hidden_states[:num_tokens], positions[:num_tokens], metadata
             )
-        live_q = q[:num_tokens]
-        if self.is_dsa:
+            live_q = q[:num_tokens]
             kwargs["out"] = output[:num_tokens].view_as(live_q)
+        else:
+            live_q = q[:num_tokens]
         batch_view = copy.copy(forward_batch)
         batch_view.out_cache_loc = forward_batch.out_cache_loc[:num_tokens]
         result = backend.forward(
