@@ -30,15 +30,6 @@ SGL_DEVICE void st_async_f32(uint32_t remote_addr, float x, uint32_t remote_bar)
                : "memory");
 }
 
-SGL_DEVICE void mbar_wait_parity_acquire_cta(uint64_t* bar, uint32_t parity) {
-  asm volatile(
-      "{\n\t.reg .pred p;\n\t"
-      "WAIT_%=: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
-      "@!p bra WAIT_%=;\n\t}\n" ::"r"(to_shared(bar)),
-      "r"(parity)
-      : "memory");
-}
-
 }  // namespace device::ptx
 
 struct MhcPostCombineNormDecodeParams {
@@ -80,8 +71,8 @@ __global__ __launch_bounds__(Threads) void mhc_post_combine_norm_decode_kernel(
   if constexpr (Split > 1) {
     if (tid == 0) {
       ptx::mbar_init(&bar, 1);
-      ptx::mbar_arrive_expect_tx(&bar, kPool * sizeof(float));
       asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+      ptx::mbar_arrive_expect_tx(&bar, kPool * sizeof(float));
     }
     asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
   }
@@ -171,7 +162,7 @@ __global__ __launch_bounds__(Threads) void mhc_post_combine_norm_decode_kernel(
       const uint32_t slot = ptx::to_shared(&pool[rank * kWarps + warp]);
       ptx::st_async_f32(ptx::mapa_shared(slot, lane), sum, ptx::mapa_shared(ptx::to_shared(&bar), lane));
     }
-    ptx::mbar_wait_parity_acquire_cta(&bar, 0);
+    ptx::mbar_wait_parity_cluster(&bar, 0);
   } else {
     if (lane == 0) pool[warp] = sum;
     __syncthreads();

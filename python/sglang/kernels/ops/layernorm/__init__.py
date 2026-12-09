@@ -106,6 +106,27 @@ register_kernel(
     )
 )
 
+_SM103 = frozenset({CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))})
+for _op, _target in (
+    (
+        "layernorm.mhc_mix_sinkhorn_sm103",
+        "sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103:hc_mix_stats_sinkhorn_sm103",
+    ),
+    (
+        "layernorm.mhc_post_combine_norm_sm103",
+        "sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103:mhc_post_combine_norm_decode_sm103",
+    ),
+):
+    register_kernel(
+        KernelSpec(
+            op=_op,
+            backend=KernelBackend.JIT,
+            target=_target,
+            capabilities=_SM103,
+        )
+    )
+del _op, _target, _SM103
+
 # Muse Spark and Beam fused norms. The per-layer ops are inventoried through
 # their class methods; the NVFP4 quant op through its module-level instance.
 for _op, _target, _backends in (
