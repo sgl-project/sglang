@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Generator, Iterator, List, Optional, Tuple
 
 import msgspec
 import torch
-
 from sglang.kernels.ops.attention.dsv4.candidate_scores import (
     can_use_candidate_scores,
     candidate_scores,
@@ -363,7 +362,7 @@ def sharded_dense_prefill_topk(
 # ---------- torch ----------
 
 
-# Soft cap on one BF16 [rows, heads, lc] score chunk.
+# Arbitrary soft cap on one BF16 [rows, heads, lc] score chunk.
 _TORCH_SCORE_BUDGET_BYTES = 1 << 30
 
 

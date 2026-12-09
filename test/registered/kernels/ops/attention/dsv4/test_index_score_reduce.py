@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
-
 from sglang.kernels.ops.attention.dsv4.index_score_reduce import (
     _fused_32_heads,
     _reduce_32_heads,
@@ -179,6 +178,22 @@ class TestReduceHeadScoresCUDA(CustomTestCase):
         extra_peak = torch.cuda.max_memory_allocated() - allocated_before
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         self.assertLess(extra_peak, scores.nbytes)
+
+    def test_fused_head_scores_fallback_reuses_score_storage(self):
+        gen = torch.Generator(device="cuda").manual_seed(42)
+        q = torch.randn(8, 64, 128, device="cuda", dtype=torch.bfloat16, generator=gen)
+        k = torch.randn(2048, 128, device="cuda", dtype=torch.bfloat16, generator=gen)
+        weights = torch.randn(8, 64, device="cuda", dtype=torch.bfloat16, generator=gen)
+        expected = _einsum_scores(q, k, weights)
+        score_bytes = q.shape[0] * q.shape[1] * k.shape[0] * q.element_size()
+
+        torch.cuda.reset_peak_memory_stats()
+        allocated_before = torch.cuda.memory_allocated()
+        actual = fused_head_scores(q, k, weights)
+        extra_peak = torch.cuda.max_memory_allocated() - allocated_before
+
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        self.assertLess(extra_peak, 2 * score_bytes)
 
     def test_empty_rows(self):
         scores = torch.empty(0, 32, 257, device="cuda", dtype=torch.bfloat16)

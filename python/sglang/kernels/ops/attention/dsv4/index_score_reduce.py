@@ -233,7 +233,8 @@ def fused_head_scores(
         or q.stride(2) != 1
         or k.stride(1) != 1
     ):
-        return reduce_head_scores(torch.einsum("bhd,nd->bhn", q, k), weights)
+        scores = torch.einsum("bhd,nd->bhn", q, k)
+        return reduce_head_scores(scores, weights, overwrite_scores=True)
     out = torch.empty((rows, width), device=q.device, dtype=torch.float32)
     if rows:
         # Tuned on A100: 1.2-1.4x faster than einsum + reduce at 4096-row chunks.
