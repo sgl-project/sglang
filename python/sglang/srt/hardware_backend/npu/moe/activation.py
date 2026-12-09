@@ -34,6 +34,33 @@ class NPUSwiglu(BaseActivation):
 
 _NPU_CLIPPED_SWIGLU_SUPPORT: dict[tuple[Optional[int], torch.dtype], bool] = {}
 
+_UNSUPPORTED_CLIPPED_SWIGLU_MARKERS = (
+    "not implemented",
+    "unimplemented",
+    "unsupported",
+    "not support",
+    "does not support",
+    "no kernel",
+    "not found",
+    "cannot find",
+    "ez1001",
+    "161001",
+    "161002",
+    "561002",
+)
+
+
+def _is_unsupported_clipped_swiglu_error(exc: Exception) -> bool:
+    """Return True only for op-missing/unsupported errors, never OOM or device faults."""
+    if isinstance(exc, torch.OutOfMemoryError):
+        return False
+    if isinstance(exc, NotImplementedError):
+        return True
+    msg = str(exc).lower()
+    if "out of memory" in msg or "oom" in msg:
+        return False
+    return any(marker in msg for marker in _UNSUPPORTED_CLIPPED_SWIGLU_MARKERS)
+
 
 def try_npu_clipped_swiglu(
     hidden_states: torch.Tensor, limit: float
@@ -41,9 +68,11 @@ def try_npu_clipped_swiglu(
     """Run fused ``npu_clipped_swiglu`` when supported at runtime, else return None.
 
     A registered ``torch.ops.npu.npu_clipped_swiglu`` binding can still be
-    unsupported by the underlying CANN build, Ascend SoC, or an unusual tensor
-    layout. This helper caches per-(device, dtype) runtime availability and
-    falls back cleanly on ``(RuntimeError, NotImplementedError)``.
+    unsupported by the underlying CANN build, Ascend SoC, or a specific input
+    shape/layout. Only known unsupported errors trigger fallback; OOM and
+    unrelated runtime/device errors are re-raised verbatim. Negative caching is
+    applied only when support has not yet been confirmed on ``(device, dtype)``
+    and a minimal contiguous ``(1, 2)`` probe also reports unsupported.
     """
     if (
         hidden_states.device.type != "npu"
@@ -60,7 +89,8 @@ def try_npu_clipped_swiglu(
         return None
 
     cache_key = (getattr(hidden_states.device, "index", None), hidden_states.dtype)
-    if _NPU_CLIPPED_SWIGLU_SUPPORT.get(cache_key) is False:
+    cached_support = _NPU_CLIPPED_SWIGLU_SUPPORT.get(cache_key)
+    if cached_support is False:
         return None
 
     try:
@@ -71,24 +101,31 @@ def try_npu_clipped_swiglu(
             bias=0.0,
             interleaved=False,
         )
-    except (RuntimeError, NotImplementedError):
-        # Distinguish SoC/CANN-level unavailability from a call-specific layout
-        # failure: if a standard contiguous 2D/3D input fails, or a minimal
-        # contiguous (1, 2) probe also fails, disable for this (device, dtype).
-        if hidden_states.is_contiguous() and hidden_states.ndim in (2, 3):
-            _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = False
-        else:
-            try:
-                probe = hidden_states.new_zeros((1, 2))
-                clipped_op(
-                    probe,
-                    alpha=1.0,
-                    limit=float(limit),
-                    bias=0.0,
-                    interleaved=False,
-                )
-            except (RuntimeError, NotImplementedError):
+    except (RuntimeError, NotImplementedError) as exc:
+        if not _is_unsupported_clipped_swiglu_error(exc):
+            raise
+        # Only negative-cache (device, dtype) when the op has never succeeded
+        # here and a minimal contiguous (1, 2) probe also reports unsupported.
+        # Input/shape-specific failures fall back for this call only.
+        if cached_support is None:
+            if hidden_states.is_contiguous() and hidden_states.shape == (1, 2):
                 _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = False
+            else:
+                try:
+                    probe = hidden_states.new_zeros((1, 2))
+                    clipped_op(
+                        probe,
+                        alpha=1.0,
+                        limit=float(limit),
+                        bias=0.0,
+                        interleaved=False,
+                    )
+                except (RuntimeError, NotImplementedError) as probe_exc:
+                    if not _is_unsupported_clipped_swiglu_error(probe_exc):
+                        raise exc from probe_exc
+                    _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = False
+                else:
+                    _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = True
         return None
 
     _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = True
