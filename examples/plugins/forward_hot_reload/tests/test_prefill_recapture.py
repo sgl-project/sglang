@@ -1,4 +1,4 @@
-"""CPU-only contract tests for experimental Prefill/BREAKABLE recapture."""
+"""CPU-only contract tests for experimental FULL/BREAKABLE prefill recapture."""
 
 from __future__ import annotations
 
@@ -9,39 +9,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sglang_forward_hot_reload import prefill_recapture as p  # noqa: E402
 
 
-class Segment:
-    def __init__(self, events, name):
-        self.events, self.name = events, name
-
-    def reset(self):
-        self.events.append(f"reset-{self.name}")
-
-
-class Graph:
-    def __init__(self, events):
-        self._segments = [Segment(events, "first"), Segment(events, "second")]
-        self._break_fns = [lambda: None]
-        self._hicache_wait_nodes = [object()]
-
-
 class Backend:
     def __init__(self, events):
         self.events = events
-        self.graph = Graph(events)
-        self._graphs = {1: self.graph}
-
-    def close(self):
-        self.events.append("dedup-close")
 
     def cleanup(self):
         self.events.append("cleanup-prefill")
-        self._graphs.clear()
 
 
 class Runner:
@@ -90,6 +68,18 @@ def setup_stubs(events):
     return {setup.__name__: setup, pool.__name__: pool}
 
 
+def _recapture(runner, backend, *, env=None, capture_mode=None, core_fix=True):
+    with (
+        patch.dict(os.environ, env or {}),
+        patch.dict(sys.modules, setup_stubs(runner.events)),
+        patch.object(p, "breakable_cleanup_releases_pool", return_value=core_fix),
+        patch.object(p.custom_allreduce, "capture_mode", return_value=capture_mode),
+        patch("torch.cuda.synchronize"),
+        patch("sglang_forward_hot_reload.prefill_recapture.gc.collect"),
+    ):
+        p.recapture_prefill_and_decode(runner, expected_backend=backend)
+
+
 def test_backend_detection_and_rejection():
     runner = Runner()
     assert p.active_prefill_backend(runner) == "full"
@@ -100,126 +90,60 @@ def test_backend_detection_and_rejection():
         p.validate_prefill_backend(runner)
 
 
-def test_breakable_requires_explicit_opt_in():
+def test_full_recapture_order():
+    runner = Runner()
+    _recapture(runner, "full")
+    assert runner.events == [
+        "cleanup-decode",
+        "cleanup-prefill",
+        ("reset-pool", None),
+        "init-prefill",
+        "recapture-decode",
+    ]
+
+
+def test_full_graph_pool_kept_on_request_and_under_registered_custom_allreduce():
+    for env, mode in (({p.KEEP_POOL_OPT_IN: "1"}, None), ({}, "registered")):
+        runner = Runner()
+        _recapture(runner, "full", env=env, capture_mode=mode)
+        assert ("reset-pool", None) not in runner.events, (env, mode)
+
+
+def test_breakable_recapture_leaves_segments_and_pool_to_cleanup():
     runner = Runner("breakable")
-    with patch.dict(os.environ, {}, clear=True):
-        with pytest.raises(RuntimeError, match="experimental"):
+    _recapture(runner, "breakable")
+    assert runner.events == [
+        "cleanup-decode",
+        "cleanup-prefill",
+        "init-prefill",
+        "recapture-decode",
+    ]
+
+
+def test_breakable_needs_the_core_reset():
+    runner = Runner("breakable")
+    with patch.object(p, "breakable_cleanup_releases_pool", return_value=False):
+        with pytest.raises(RuntimeError, match="reset on cleanup"):
             p.validate_prefill_backend(runner)
-        with pytest.raises(RuntimeError, match="explicit opt-in"):
-            p.recapture_prefill_and_decode(runner, expected_backend="breakable")
+    with pytest.raises(RuntimeError, match="reset on cleanup"):
+        _recapture(runner, "breakable", core_fix=False)
     assert runner.events == []
-    with patch.dict(os.environ, {p.BREAKABLE_OPT_IN: "1"}):
+    with patch.object(p, "breakable_cleanup_releases_pool", return_value=True):
         assert p.validate_prefill_backend(runner) == "breakable"
 
 
-def test_full_recapture_order():
-    runner = Runner()
-    with (
-        patch.dict(sys.modules, setup_stubs(runner.events)),
-        patch("torch.cuda.synchronize"),
-        patch("torch.cuda.empty_cache"),
-        patch.object(torch._C, "_host_emptyCache", lambda: None, create=True),
-    ):
-        p.recapture_prefill_and_decode(runner, expected_backend="full")
-    assert runner.events == [
-        "cleanup-decode",
-        "cleanup-prefill",
-        ("reset-pool", None),
-        "init-prefill",
-        "recapture-decode",
-    ]
-
-
-def _breakable_recapture(env):
+def test_breakable_refused_under_registered_custom_allreduce():
     runner = Runner("breakable")
-    old_graph = runner.prefill_cuda_graph_runner.backend.graph
-    cache = []
-    with (
-        patch.dict(os.environ, {p.BREAKABLE_OPT_IN: "1", **env}),
-        patch.dict(sys.modules, setup_stubs(runner.events)),
-        patch("torch.cuda.synchronize"),
-        patch("torch.cuda.empty_cache", side_effect=lambda: cache.append("device")),
-        patch(
-            "sglang_forward_hot_reload.prefill_recapture.gc.collect",
-            side_effect=lambda: cache.append("gc"),
-        ),
-        patch.object(
-            torch._C, "_host_emptyCache", lambda: cache.append("host"), create=True
-        ),
-    ):
-        p.recapture_prefill_and_decode(runner, expected_backend="breakable")
-    return runner, old_graph, cache
-
-
-def test_breakable_resets_segments_into_a_fresh_graph_pool():
-    runner, old_graph, cache = _breakable_recapture({})
-    assert runner.events == [
-        "cleanup-decode",
-        "dedup-close",
-        "reset-first",
-        "reset-second",
-        "cleanup-prefill",
-        ("reset-pool", None),
-        "init-prefill",
-        "recapture-decode",
-    ]
-    assert cache == ["gc", "device", "host"]
-    assert old_graph._segments == []
-    assert old_graph._break_fns == []
-    assert old_graph._hicache_wait_nodes == []
-
-
-def test_graph_pool_kept_on_request_and_under_registered_custom_allreduce():
-    for env, mode in (({p.KEEP_POOL_OPT_IN: "1"}, None), ({}, "registered")):
-        with patch.object(p.custom_allreduce, "capture_mode", return_value=mode):
-            runner, _, cache = _breakable_recapture(env)
-        assert ("reset-pool", None) not in runner.events, (env, mode)
-        assert cache == ["gc"], (env, mode)
-
-
-def test_dedup_segments_already_reset_by_close():
-    backend = Backend([])
-
-    class Dedup:
-        def __init__(self):
-            self.registry = object()
-            self.original_graph = None
-
-    backend.graph._segments = [Dedup()]
-    p._release_breakable_segments(backend)
-    assert backend.graph._segments == []
-
-
-def test_upstream_contract_mismatch_fails_before_teardown():
-    runner = Runner("breakable")
-    del runner.prefill_cuda_graph_runner.backend._graphs
-    with patch.dict(os.environ, {p.BREAKABLE_OPT_IN: "1"}):
-        with pytest.raises(RuntimeError, match="_graphs"):
-            p.validate_prefill_backend(runner)
-        with pytest.raises(RuntimeError, match="_graphs"):
-            p.recapture_prefill_and_decode(runner, expected_backend="breakable")
+    with pytest.raises(RuntimeError, match="registered capture"):
+        _recapture(runner, "breakable", capture_mode="registered")
     assert runner.events == []
-
-
-def test_unknown_segment_fails_closed():
-    backend = Backend([])
-    backend.graph._segments = [object()]
-    with pytest.raises(RuntimeError, match="cannot reset BREAKABLE"):
-        p._release_breakable_segments(backend)
 
 
 def test_failed_prefill_capture_does_not_start_decode():
     runner = Runner("breakable")
     runner.init_error = RuntimeError("GPU graph capture failed")
-    with (
-        patch.dict(os.environ, {p.BREAKABLE_OPT_IN: "1"}),
-        patch.dict(sys.modules, setup_stubs(runner.events)),
-        patch("torch.cuda.synchronize"),
-        patch("torch.cuda.empty_cache"),
-        patch("sglang_forward_hot_reload.prefill_recapture.gc.collect"),
-    ):
-        with pytest.raises(RuntimeError, match="GPU graph capture failed"):
-            p.recapture_prefill_and_decode(runner, expected_backend="breakable")
+    with pytest.raises(RuntimeError, match="GPU graph capture failed"):
+        _recapture(runner, "breakable")
     assert runner.events[-1] == "init-prefill"
     assert runner.decode_cuda_graph_runner is None
     # The caller must rollback all forwards and graphs, or fail-stop.
@@ -227,9 +151,8 @@ def test_failed_prefill_capture_does_not_start_decode():
 
 def test_mismatch_and_unsupported_backends_rejected():
     runner = Runner("breakable")
-    with patch.dict(os.environ, {p.BREAKABLE_OPT_IN: "1"}):
-        with pytest.raises(RuntimeError, match="changed"):
-            p.recapture_prefill_and_decode(runner, expected_backend="full")
+    with pytest.raises(RuntimeError, match="changed"):
+        _recapture(runner, "full")
     assert runner.events == []
     for name in ("tc_piecewise", "unknown"):
         runner = Runner(name)
