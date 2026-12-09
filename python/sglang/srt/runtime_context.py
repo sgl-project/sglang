@@ -741,6 +741,9 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
+        # Capture-time uniform-bucket layout: the breakable NPU graph backend
+        # sets it around capture; the dispatcher derives rows from live input.
+        "ascend_allgather_capture_uniform": False,
         # The batch of the current model forward, published by ModelRunner so
         # the EP dispatcher can derive an Ascend allgather row layout lazily.
         "forward_batch": None,

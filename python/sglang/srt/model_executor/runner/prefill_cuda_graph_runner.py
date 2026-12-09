@@ -357,10 +357,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         # DSA sets use_mha=False inside piecewise/breakable graphs, so the MHA
         # companion never runs there and any prefix goes through sparse MLA.
+        backend = self.model_runner.attn_backend
         if self._kimi_k31_rocm_bcg:  # KDA + DSA: the hybrid backend wraps DSA
-            backend = self.model_runner.attn_backend.full_attn_backend
-            return isinstance(backend, DeepseekSparseAttnBackend)
-        return isinstance(self.model_runner.attn_backend, DeepseekSparseAttnBackend)
+            backend = backend.full_attn_backend
+        elif is_npu():
+            # The ascend backend also sits behind the KDA hybrid wrapper and
+            # reports DSA through use_dsa; it has no MHA companion path.
+            backend = getattr(backend, "full_attn_backend", backend)
+            if getattr(backend, "use_dsa", False):
+                return True
+        return isinstance(backend, DeepseekSparseAttnBackend)
 
     def __init__(self, model_runner: ModelRunner):
         if get_schedule().enable_mixed_chunk:
@@ -1596,12 +1602,27 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if self.max_context_size is not None or self.max_seq_len is not None
             else None
         )
+        # PP transfer drops extend_prefix_lens_cpu; derive the total prefix so
+        # the MHA-companion guard below still routes prefix batches to eager.
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        if (
+            not prefix_lens
+            and self.has_mha_companion_layers
+            and not is_cuda()
+            and not self._attn_backend_is_dsa
+            and not forward_batch.forward_mode.is_target_verify()
+        ):
+            prefix_total = (
+                sum(forward_batch.seq_lens_cpu) - sum(forward_batch.extend_seq_lens_cpu)
+            )
+            if prefix_total > 0:
+                prefix_lens = [prefix_total]
         if not self.can_replay_locally(
             batch_size=forward_batch.batch_size,
             num_tokens=len(forward_batch.input_ids),
             input_embeds=forward_batch.input_embeds,
             replace_embeds=forward_batch.replace_embeds,
-            prefix_lens=forward_batch.extend_prefix_lens_cpu,
+            prefix_lens=prefix_lens,
             is_target_verify=forward_batch.forward_mode.is_target_verify(),
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             return_logprob=forward_batch.return_logprob,
