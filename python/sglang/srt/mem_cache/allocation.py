@@ -36,6 +36,7 @@ from sglang.srt.mem_cache.common import (
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import attention_backends, get_parallel, get_schedule
 from sglang.srt.utils import (
     is_cpu,
@@ -59,6 +60,7 @@ if _is_cpu:
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.mem_cache.allocator.prefill import NoKVPrefillCapacity
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
@@ -439,6 +441,28 @@ def _prefix_last_locs(
         else:
             last_locs.append(t[-1:].to(torch.int64))
     return last_locs
+
+
+def reserve_prefill_capacity(
+    batch: ScheduleBatch, capacity: NoKVPrefillCapacity
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        batch.forward_mode != ForwardMode.EXTEND
+        or not batch.is_prefill_only
+        or batch.chunked_req is not None
+        or any(batch.prefix_lens)
+    ):
+        raise RuntimeError("No-KV prefill requires an uncached, single-step extend")
+    rows = capacity.reserve(reqs=batch.reqs, lengths=batch.extend_lens)
+    try:
+        cpu = torch.tensor(
+            rows, dtype=torch.int64, pin_memory=is_pin_memory_available(batch.device)
+        )
+        return cpu.to(batch.device, non_blocking=True), cpu
+    except Exception:
+        for req in batch.reqs:
+            capacity.release_request(req)
+        raise
 
 
 def alloc_for_extend(

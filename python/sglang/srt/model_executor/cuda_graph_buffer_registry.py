@@ -927,7 +927,7 @@ def build_prefill_registry(
     device: torch.device,
     max_bs: int,
     max_num_token: int,
-    cache_loc_dtype: torch.dtype,
+    cache_loc_dtype: Optional[torch.dtype],
     is_multimodal: bool = False,
     hidden_size: int = 0,
     embed_dtype: Optional[torch.dtype] = None,
@@ -993,14 +993,17 @@ def build_prefill_registry(
             axis="tokens",
             padding_policy=PaddingPolicy.ZERO,
         ),
-        GraphSlot(
-            "out_cache_loc",
-            _tokens,
-            cache_loc_dtype,
-            axis="tokens",
-            padding_policy=PaddingPolicy.ZERO,
-        ),
     ]
+    if cache_loc_dtype is not None:
+        slots.append(
+            GraphSlot(
+                "out_cache_loc",
+                _tokens,
+                cache_loc_dtype,
+                axis="tokens",
+                padding_policy=PaddingPolicy.ZERO,
+            )
+        )
     if register_input_embeds is None:
         register_input_embeds = is_multimodal
 

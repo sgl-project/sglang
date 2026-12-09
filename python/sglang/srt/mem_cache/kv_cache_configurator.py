@@ -66,6 +66,7 @@ from sglang.srt.mem_cache.allocator.hisparse import (
     HiSparseTokenToKVPoolAllocator,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
+from sglang.srt.mem_cache.allocator.prefill import NoKVPrefillCapacity
 from sglang.srt.mem_cache.allocator.swa import (
     PureSWATokenToKVPoolAllocator,
     SWATokenToKVPoolAllocator,
@@ -712,7 +713,7 @@ class KVCacheConfigurator:
         sampling_params_pool = self.sampling_params_pool
         if sampling_params_pool is None:
             sampling_params_pool = SamplingParamsPool(
-                num_rows=pools.req_to_token_pool.req_to_token.shape[0],
+                num_rows=pools.req_to_token_pool.req_generation.numel(),
                 vocab_size=self.model_config.vocab_size,
                 device=pools.req_to_token_pool.device,
             )
@@ -2060,6 +2061,15 @@ class KVCacheConfigurator:
         max_num_reqs: int,
         req_to_token_row_width: int,
     ) -> ReqToTokenPool:
+        if get_schedule().prefill_only_disable_kv_cache and not self.is_draft_worker:
+            return ReqToTokenPool(
+                size=max_num_reqs,
+                row_width=req_to_token_row_width,
+                device=self.device,
+                enable_memory_saver=False,
+                allocate_token_map=False,
+            )
+
         # DSV4 on NPU needs an extended ReqToTokenPool holding per-req
         # swa/c4/c128/c{4,128}_state tables; others stay on the stock one.
         req_to_token_pool_cls = ReqToTokenPool
@@ -3430,6 +3440,24 @@ class KVCacheConfigurator:
         req_to_token_pool: ReqToTokenPool,
         token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator],
     ) -> BaseTokenToKVPoolAllocator:
+        if isinstance(token_to_kv_pool, NoOpMHATokenToKVPool):
+            disagg = get_disagg()
+            if (
+                self.model_config.is_encoder_decoder
+                or disagg.disaggregation_mode != "null"
+                or disagg.enable_pd_role_switch
+            ):
+                raise ValueError(
+                    "No-KV prefill requires self-attention without KV transfer"
+                )
+            dcp_size = get_parallel().attn_dcp_size
+            return NoKVPrefillCapacity(
+                size=sizes.max_total_num_tokens * dcp_size,
+                page_size=get_schedule().page_size * dcp_size,
+                kvcache=token_to_kv_pool,
+                requests=req_to_token_pool,
+            )
+
         # Initialize token_to_kv_pool_allocator
         need_sort = get_disagg().disaggregation_mode in ("decode", "prefill")
         if token_to_kv_pool_allocator is None:

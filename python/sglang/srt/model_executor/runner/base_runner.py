@@ -38,6 +38,7 @@ from sglang.srt.layers.dp_attention import (
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
+from sglang.srt.mem_cache.allocator.prefill import NoKVPrefillCapacity
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     NgramEmbeddingInfo,
@@ -86,7 +87,7 @@ def _allocate_decode_buffers(
     seq_len_fill_value: int,
     encoder_len_fill_value: int,
     num_tokens_per_req: int,
-    cache_loc_dtype: torch.dtype,
+    cache_loc_dtype: Optional[torch.dtype],
     enable_mamba_track: bool,
     ne_token_table: Optional[torch.Tensor] = None,
     hc_hidden_size: Optional[int] = None,
@@ -101,7 +102,11 @@ def _allocate_decode_buffers(
         input_embeds = torch.zeros((max_num_token, hidden_size), dtype=dtype)
         req_pool_indices = torch.zeros((max_bs,), dtype=torch.int64)
         seq_lens = torch.full((max_bs,), seq_len_fill_value, dtype=torch.int64)
-        out_cache_loc = torch.zeros((max_num_token,), dtype=cache_loc_dtype)
+        out_cache_loc = (
+            torch.zeros((max_num_token,), dtype=cache_loc_dtype)
+            if cache_loc_dtype is not None
+            else None
+        )
         positions = torch.zeros((max_num_token,), dtype=torch.int64)
         mrope_positions = torch.zeros((3, max_num_token), dtype=torch.int64)
         # Refreshed at replay only under expert parallelism.
@@ -508,7 +513,11 @@ class BaseRunner(ABC):
                 else 0
             ),
             num_tokens_per_req=num_tokens_per_req,
-            cache_loc_dtype=torch.int64,
+            cache_loc_dtype=(
+                None
+                if isinstance(mr.token_to_kv_pool_allocator, NoKVPrefillCapacity)
+                else torch.int64
+            ),
             enable_mamba_track=False,
             ne_token_table=(
                 mr.ngram_embedding_manager.table
@@ -626,7 +635,11 @@ class BaseRunner(ABC):
         # Token-axis buffer views and counters.
         input_ids = buffers.input_ids[:num_tokens]
         positions = buffers.positions[:num_tokens]
-        out_cache_loc = buffers.out_cache_loc[:num_tokens]
+        out_cache_loc = (
+            buffers.out_cache_loc[:num_tokens]
+            if buffers.out_cache_loc is not None
+            else None
+        )
         mrope_positions = buffers.mrope_positions[:, :num_tokens]
         if buffers.num_token_non_padded is not None:
             buffers.num_token_non_padded[...] = num_tokens

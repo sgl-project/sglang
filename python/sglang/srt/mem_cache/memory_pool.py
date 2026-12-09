@@ -519,20 +519,24 @@ class ReqToTokenPool:
         row_width: int,
         device: str,
         enable_memory_saver: bool,
+        *,
+        allocate_token_map: bool = True,
     ):
-        memory_saver_adapter = TorchMemorySaverAdapter.create(
-            enable=enable_memory_saver
-        )
-
         self.size = size
         # +1 padding row at index 0: cuda-graph padded batches default
         # req_pool_indices to 0, so dummy reads/writes land here harmlessly.
         self._alloc_size = size + 1
         self.device = device
-        with memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
-            self.req_to_token = torch.zeros(
-                (self._alloc_size, row_width), dtype=torch.int32, device=device
+        self._row_width = row_width
+        self.req_to_token = None
+        if allocate_token_map:
+            memory_saver_adapter = TorchMemorySaverAdapter.create(
+                enable=enable_memory_saver
             )
+            with memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+                self.req_to_token = torch.zeros(
+                    (self._alloc_size, row_width), dtype=torch.int32, device=device
+                )
         self.free_slots = list(range(1, self._alloc_size))
         self.req_generation = torch.zeros(self._alloc_size, dtype=torch.int64)
         self._aux_cache: Any = None
@@ -543,6 +547,8 @@ class ReqToTokenPool:
         context plus room for over-allocation and drafts. A speculative step
         can read past the model context, so attention tables indexed by KV
         position are sized to this width."""
+        if self.req_to_token is None:
+            return self._row_width
         return self.req_to_token.shape[1]
 
     def write(self, indices, values):
@@ -3848,11 +3854,8 @@ class NoOpMHATokenToKVPool(MHATokenToKVPool):
         # Allocate minimal placeholder buffers. They exist purely so that code
         # paths holding `k_buffer` / `v_buffer` references (pointer tables,
         # layer-transfer counters, stride arithmetic) keep working without
-        # None-guards scattered across the codebase. Shape is
-        # [page_size, head_num, head_dim] per layer so that the unconditional
-        # `key_cache.view(-1, page_size, head_num, head_dim)` in the FA backend
-        # at the top of forward_extend succeeds regardless of --page-size.
-        # Total footprint is still on the order of KB vs GBs for a real pool.
+        # None-guards scattered across the codebase. The forward never reads
+        # these placeholders.
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             self.k_buffer = [
                 torch.zeros(
@@ -3917,20 +3920,16 @@ class NoOpMHATokenToKVPool(MHATokenToKVPool):
         )
 
     def get_key_buffer(self, layer_id: int):
-        # Return the placeholder. The FA backend reads this before taking the
-        # fa_skip_kv_cache branch (which does not use it); the placeholder shape
-        # is (page_size, head_num, head_dim) so downstream .view() calls succeed.
-        return self.k_buffer[layer_id - self.start_layer]
+        raise RuntimeError("No-KV prefill does not store keys")
 
     def get_value_buffer(self, layer_id: int):
-        return self.v_buffer[layer_id - self.start_layer]
+        raise RuntimeError("No-KV prefill does not store values")
 
     def get_kv_buffer(self, layer_id: int):
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
 
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
-        # no-op; embedding mode has no KV cache to move
-        return
+        raise RuntimeError("No-KV prefill does not store KV cache")
 
 
 class MHATokenToKVPoolFP4(MHATokenToKVPool):

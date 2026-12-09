@@ -36,6 +36,7 @@ from sglang.srt.managers.scheduler_components.state_check import (
 )
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.prefill import NoKVPrefillCapacity
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.kv.requests import RequestTable, RowState
@@ -384,6 +385,10 @@ class SchedulerInvariantChecker:
     ) -> Tuple[int, Dict[str, int]]:
         """The full footprint of the KV rows requests own, and each window
         slot's in ``windows``."""
+        allocator = self.token_to_kv_pool_allocator
+        if isinstance(allocator, NoKVPrefillCapacity):
+            return allocator.reserved_tokens(), {}
+
         full_uncached = 0
         window_uncached = {sub_pool: 0 for sub_pool in windows}
         for req in self._requests_owning_rows():
@@ -450,6 +455,8 @@ class SchedulerInvariantChecker:
           B. the free pool has no duplicate pages (two owners freed the same page).
         All heavy work runs on GPU to avoid per-token device->host sync."""
         rtt = self.req_to_token_pool.req_to_token
+        if rtt is None:
+            return
         req_to_token_row_width = rtt.shape[1]
 
         def _add_owner(label, kv):

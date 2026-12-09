@@ -202,6 +202,7 @@ class FlashAttentionBackend(AttentionBackend):
 
     needs_cpu_seq_lens: bool = False
     supports_ragged_verify_graph: bool = True
+    fa_skip_kv_cache: bool = False
 
     # Set from the pool type in __init__; the class default keeps the extend
     # metadata guard readable on instances built with __new__ (test stubs).
@@ -430,6 +431,10 @@ class FlashAttentionBackend(AttentionBackend):
             and get_memory().disable_radix_cache
             and not self.use_mla
         )
+        if self.req_to_token is None and not self.fa_skip_kv_cache:
+            raise ValueError(
+                "A request pool without KV slots requires raw-K/V attention"
+            )
         # FA4 varlen at head_dim 512 is not validated on that path.
         if self.fa3_upgrades_to_fa4 and self.fa_skip_kv_cache:
             raise ValueError(
@@ -776,6 +781,11 @@ class FlashAttentionBackend(AttentionBackend):
     ):
         """Dispatch full-CG metadata: plain EXTEND (prefill) vs decode modes."""
         forward_mode = forward_batch.forward_mode
+        if self.fa_skip_kv_cache and self.req_to_token is None:
+            self._validate_raw_kv_forward(forward_batch)
+            if forward_mode.is_idle():
+                self._init_raw_kv_metadata(forward_batch)
+                return
         if forward_mode.is_extend() and not (
             forward_mode.is_target_verify()
             or forward_mode.is_draft_extend_v2()
@@ -980,32 +990,33 @@ class FlashAttentionBackend(AttentionBackend):
             m.cache_seqlens_int32 = torch.zeros((bs,), dtype=torch.int32, device=device)
             m.cu_seqlens_q = torch.zeros((bs + 1,), dtype=torch.int32, device=device)
             m.cu_seqlens_k = torch.zeros((bs + 1,), dtype=torch.int32, device=device)
-            # Block table sized in PAGES. For page_size == 1 max_num_pages ==
-            # max_kv_len, so this reduces to the per-token layout.
-            m.page_table = torch.zeros(
-                (bs, self.max_num_pages), dtype=torch.int32, device=device
-            )
-            # Page-start token offsets for the strided block-table gather. For
-            # page_size == 1 this is arange(max_kv_len) and the gather + //1
-            # below reduces to the plain per-token req_to_token copy.
-            self.full_cg_prefill_strided_indices = torch.arange(
-                0, self.max_kv_len, self.page_size, device=device
-            )
-            # SWA (hybrid sliding-window) buffers, mirroring the eager extend
-            # path: a page-strided SWA block table + SWA-translated write
-            # locations. The out-cache buffer is pointer-stable (sized to an
-            # upper bound) so captured graphs keep a valid address; each replay
-            # refills a [:num_tokens] view.
-            if self.use_sliding_window_kv_pool:
-                assert forward_batch.out_cache_loc is not None
-                m.swa_page_table = torch.zeros(
+            if self.req_to_token is not None:
+                # Block table sized in PAGES. For page_size == 1 max_num_pages ==
+                # max_kv_len, so this reduces to the per-token layout.
+                m.page_table = torch.zeros(
                     (bs, self.max_num_pages), dtype=torch.int32, device=device
                 )
-                self.full_cg_prefill_swa_out_cache_loc = torch.zeros(
-                    (forward_batch.out_cache_loc.shape[0],),
-                    dtype=torch.int64,
-                    device=device,
+                # Page-start token offsets for the strided block-table gather. For
+                # page_size == 1 this is arange(max_kv_len) and the gather + //1
+                # below reduces to the plain per-token req_to_token copy.
+                self.full_cg_prefill_strided_indices = torch.arange(
+                    0, self.max_kv_len, self.page_size, device=device
                 )
+                # SWA (hybrid sliding-window) buffers, mirroring the eager extend
+                # path: a page-strided SWA block table + SWA-translated write
+                # locations. The out-cache buffer is pointer-stable (sized to an
+                # upper bound) so captured graphs keep a valid address; each replay
+                # refills a [:num_tokens] view.
+                if self.use_sliding_window_kv_pool:
+                    assert forward_batch.out_cache_loc is not None
+                    m.swa_page_table = torch.zeros(
+                        (bs, self.max_num_pages), dtype=torch.int32, device=device
+                    )
+                    self.full_cg_prefill_swa_out_cache_loc = torch.zeros(
+                        (forward_batch.out_cache_loc.shape[0],),
+                        dtype=torch.int64,
+                        device=device,
+                    )
             self.full_cg_prefill_metadata = m
         m = self.full_cg_prefill_metadata
         assert m is not None and bs == m.cache_seqlens_int32.shape[0], (
@@ -1019,6 +1030,14 @@ class FlashAttentionBackend(AttentionBackend):
         m.cu_seqlens_q[1:].copy_(
             torch.cumsum(forward_batch.extend_seq_lens[:bs], dim=0)
         )
+        if in_capture:
+            # Baked into the captured kernel launches; upper bounds only.
+            m.max_seq_len_q = forward_batch.positions.numel()
+            m.max_seq_len_k = self.max_kv_len
+        self.forward_metadata = m
+        if self.req_to_token is None:
+            return
+
         translating = self.runner_ids.is_translating
         max_seq_len_k = int(forward_batch.seq_lens_cpu[:bs].max().item())
         if translating:
@@ -1075,11 +1094,6 @@ class FlashAttentionBackend(AttentionBackend):
             # SWA's zero dummy slot to prevent stale writes into live slots.
             self.full_cg_prefill_swa_out_cache_loc[num_out:].zero_()
             m.swa_out_cache_loc = self.full_cg_prefill_swa_out_cache_loc[:num_out]
-        if in_capture:
-            # Baked into the captured kernel launches; upper bounds only.
-            m.max_seq_len_q = forward_batch.positions.numel()
-            m.max_seq_len_k = self.max_kv_len
-        self.forward_metadata = m
 
     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
         if (
@@ -1148,8 +1162,37 @@ class FlashAttentionBackend(AttentionBackend):
             return self.speculative_step_id + 1
         return 0
 
+    @staticmethod
+    def _validate_raw_kv_forward(forward_batch: ForwardBatch) -> None:
+        mode = forward_batch.forward_mode
+        if not (mode == ForwardMode.EXTEND or mode.is_idle()):
+            raise RuntimeError("Raw-K/V attention requires a prefill forward")
+        if forward_batch.encoder_lens is not None or any(
+            forward_batch.extend_prefix_lens_cpu or ()
+        ):
+            raise RuntimeError("Raw-K/V attention cannot read cached or encoder K/V")
+
+    def _init_raw_kv_metadata(self, forward_batch: ForwardBatch) -> None:
+        lengths = forward_batch.seq_lens.to(torch.int32)
+        boundaries = torch.nn.functional.pad(
+            lengths.cumsum(0, dtype=torch.int32), (1, 0)
+        )
+        max_length = max(forward_batch.extend_seq_lens_cpu or (), default=0)
+        self.forward_metadata = FlashAttentionMetadata(
+            cache_seqlens_int32=lengths,
+            cu_seqlens_q=boundaries,
+            cu_seqlens_k=boundaries,
+            max_seq_len_q=max_length,
+            max_seq_len_k=max_length,
+        )
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
+        if self.fa_skip_kv_cache and self.req_to_token is None:
+            self._validate_raw_kv_forward(forward_batch)
+            self._init_raw_kv_metadata(forward_batch)
+            return
+
         metadata = FlashAttentionMetadata()
         seqlens_in_batch = forward_batch.seq_lens
         batch_size = forward_batch.batch_size
@@ -2041,8 +2084,63 @@ class FlashAttentionBackend(AttentionBackend):
             page_table, cache_seqlens, cu_seqlens_k = anchor_cache[anchor_key]
             window_size = (-1, -1)
 
-        # Use Flash Attention for prefill
-        if not self.use_mla:
+        if self.fa_skip_kv_cache:
+            if cp_active or layer.is_cross_attention:
+                raise RuntimeError("Raw-K/V attention requires local self-attention")
+            # Embedding mode: skip KV cache read and use raw K/V tensors
+            # directly via flash_attn_varlen_func. The KV cache write is
+            # also skipped (guarded above). This eliminates store_kvcache
+            # and prepare_varlen_num_blocks overhead per layer.
+            assert k is not None, "fa_skip_kv_cache requires k to be provided"
+            assert k_descale is None and v_descale is None, (
+                "fa_skip_kv_cache uses raw K/V tensors, "
+                "FP8 KV cache descaling is not supported in this mode"
+            )
+            # Piecewise CUDA graph pads the token dimension up to a captured
+            # bucket size, so ``q`` has more rows than ``cu_seqlens_q`` covers.
+            # ``flash_attn_varlen_func`` requires ``q.shape[0] == cu_seqlens_q[-1]``;
+            # otherwise the boundary query block corrupts the last real token's
+            # output, producing a NaN embedding (LAST pooling reads that token).
+            # Append the padded tail as a dummy, self-attending segment so every
+            # row is a valid sequence. Real tokens stay in their own segment and
+            # are unaffected. Built once per forward and cached on the metadata
+            # (reused across layers). ``extend_num_tokens`` is a python int equal
+            # to ``cu_seqlens_q[-1]`` for extend/prefill forwards, so it needs no
+            # device sync. With no padding -- or if the count is unavailable (e.g.
+            # any non-piecewise path) -- cu_seqlens_q already covers q, so fall
+            # through to using it as-is (no dummy segment).
+            if metadata.fa_skip_cu_seqlens_q is None:
+                num_real_tokens = forward_batch.extend_num_tokens
+                num_padded_tokens = q.shape[0]
+                if num_real_tokens is not None and num_real_tokens < num_padded_tokens:
+                    metadata.fa_skip_cu_seqlens_q = torch.cat(
+                        [cu_seqlens_q, cu_seqlens_q.new_tensor([num_padded_tokens])]
+                    )
+                    metadata.fa_skip_max_seqlen_q = max(
+                        int(max_seqlen_q), num_padded_tokens - num_real_tokens
+                    )
+                else:
+                    metadata.fa_skip_cu_seqlens_q = cu_seqlens_q
+                    metadata.fa_skip_max_seqlen_q = max_seqlen_q
+            q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+            o = self.flash_attn_varlen_func(
+                q=q,
+                k=k.view(-1, layer.tp_k_head_num, layer.head_dim),
+                v=v.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+                cu_seqlens_q=metadata.fa_skip_cu_seqlens_q,
+                cu_seqlens_k=metadata.fa_skip_cu_seqlens_q,
+                max_seqlen_q=metadata.fa_skip_max_seqlen_q,
+                max_seqlen_k=metadata.fa_skip_max_seqlen_q,
+                softmax_scale=layer.scaling,
+                causal=causal,
+                window_size=window_size,
+                softcap=layer.logit_cap,
+                num_splits=num_splits,
+                out=_fa_out,
+                **kwargs,
+                ver=ver,
+            )
+        elif not self.use_mla:
             # Do multi-head attention
             key_cache, value_cache = self.get_paged_mha_kv_cache(
                 layer,
@@ -2145,63 +2243,6 @@ class FlashAttentionBackend(AttentionBackend):
                     self.device,
                     _fa_cp_attn,
                     attention_backend=CPAttentionBackendKind.FLASH_ATTENTION,
-                )
-            elif self.fa_skip_kv_cache:
-                # Embedding mode: skip KV cache read and use raw K/V tensors
-                # directly via flash_attn_varlen_func. The KV cache write is
-                # also skipped (guarded above). This eliminates store_kvcache
-                # and prepare_varlen_num_blocks overhead per layer.
-                assert k is not None, "fa_skip_kv_cache requires k to be provided"
-                assert k_descale is None and v_descale is None, (
-                    "fa_skip_kv_cache uses raw K/V tensors, "
-                    "FP8 KV cache descaling is not supported in this mode"
-                )
-                # Piecewise CUDA graph pads the token dimension up to a captured
-                # bucket size, so ``q`` has more rows than ``cu_seqlens_q`` covers.
-                # ``flash_attn_varlen_func`` requires ``q.shape[0] == cu_seqlens_q[-1]``;
-                # otherwise the boundary query block corrupts the last real token's
-                # output, producing a NaN embedding (LAST pooling reads that token).
-                # Append the padded tail as a dummy, self-attending segment so every
-                # row is a valid sequence. Real tokens stay in their own segment and
-                # are unaffected. Built once per forward and cached on the metadata
-                # (reused across layers). ``extend_num_tokens`` is a python int equal
-                # to ``cu_seqlens_q[-1]`` for extend/prefill forwards, so it needs no
-                # device sync. With no padding -- or if the count is unavailable (e.g.
-                # any non-piecewise path) -- cu_seqlens_q already covers q, so fall
-                # through to using it as-is (no dummy segment).
-                if metadata.fa_skip_cu_seqlens_q is None:
-                    num_real_tokens = forward_batch.extend_num_tokens
-                    num_padded_tokens = q.shape[0]
-                    if (
-                        num_real_tokens is not None
-                        and num_real_tokens < num_padded_tokens
-                    ):
-                        metadata.fa_skip_cu_seqlens_q = torch.cat(
-                            [cu_seqlens_q, cu_seqlens_q.new_tensor([num_padded_tokens])]
-                        )
-                        metadata.fa_skip_max_seqlen_q = max(
-                            int(max_seqlen_q), num_padded_tokens - num_real_tokens
-                        )
-                    else:
-                        metadata.fa_skip_cu_seqlens_q = cu_seqlens_q
-                        metadata.fa_skip_max_seqlen_q = max_seqlen_q
-                q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
-                result = self.flash_attn_varlen_func(
-                    q=q,
-                    k=k.view(-1, layer.tp_k_head_num, layer.head_dim),
-                    v=v.view(-1, layer.tp_v_head_num, layer.v_head_dim),
-                    cu_seqlens_q=metadata.fa_skip_cu_seqlens_q,
-                    cu_seqlens_k=metadata.fa_skip_cu_seqlens_q,
-                    max_seqlen_q=metadata.fa_skip_max_seqlen_q,
-                    max_seqlen_k=metadata.fa_skip_max_seqlen_q,
-                    softmax_scale=layer.scaling,
-                    causal=causal,
-                    window_size=window_size,
-                    softcap=layer.logit_cap,
-                    num_splits=num_splits,
-                    out=_fa_out,
-                    **kwargs,
-                    ver=ver,
                 )
             elif rel_bias_compact_decode:
                 assert forward_batch.forward_mode.is_target_verify()

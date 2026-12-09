@@ -275,7 +275,7 @@ class DecodeInputBuffers(ForwardInputBuffers):
 @dataclass
 class PrefillInputBuffers(ForwardInputBuffers):
     input_ids: torch.Tensor
-    out_cache_loc: torch.Tensor
+    out_cache_loc: Optional[torch.Tensor]
     num_token_non_padded: torch.Tensor
     mamba_track_indices: Optional[torch.Tensor]
     mamba_track_mask: Optional[torch.Tensor]
@@ -293,7 +293,7 @@ class PrefillInputBuffers(ForwardInputBuffers):
         device: torch.device,
         max_bs: int,
         max_num_tokens: int,
-        cache_loc_dtype: torch.dtype,
+        cache_loc_dtype: Optional[torch.dtype],
         is_multimodal: bool,
         hidden_size: int,
         dtype: torch.dtype,
@@ -310,7 +310,11 @@ class PrefillInputBuffers(ForwardInputBuffers):
     ) -> PrefillInputBuffers:
         with torch.device(device):
             input_ids = torch.zeros((max_num_tokens,), dtype=torch.int64)
-            out_cache_loc = torch.zeros((max_num_tokens,), dtype=cache_loc_dtype)
+            out_cache_loc = (
+                torch.zeros((max_num_tokens,), dtype=cache_loc_dtype)
+                if cache_loc_dtype is not None
+                else None
+            )
             num_token_non_padded = torch.zeros((1,), dtype=torch.int32)
             mamba_track_indices = (
                 torch.zeros((max_bs,), dtype=torch.int64)
