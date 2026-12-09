@@ -19,6 +19,7 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     get_dsa_token_shard_plan,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.utils.common import ceil_div
 
 
 class _FP8PrefillPlan(NamedTuple):
@@ -35,7 +36,7 @@ def _build_fp8_prefill_plan(manager, batch) -> _FP8PrefillPlan:
     requests = batch.req_pool_indices[:batch_size].long()
     lengths = batch.seq_lens[:batch_size]
     lengths_cpu = batch.seq_lens_cpu[:batch_size].tolist()
-    page_counts = [(length + page - 1) // page for length in lengths_cpu]
+    page_counts = [ceil_div(length, page) for length in lengths_cpu]
     total_pages = sum(page_counts)
     device = requests.device
     counts = torch.tensor(page_counts, dtype=torch.int64, device=device)
