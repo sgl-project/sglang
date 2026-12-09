@@ -52,6 +52,47 @@ def moe_forward(moe, x, combine):
     return out
 
 
+def _weight_width(weight):
+    # NVFP4 stores two K elements per byte; MXFP8/BF16 store one per element.
+    return weight.shape[2] * (2 if weight.dtype == torch.uint8 else 1)
+
+
+def _expert_configs(experts, rows):
+    nvfp4 = experts.w13_weight.dtype == torch.uint8
+    mfma_w13 = experts.in_mfma_order("w13")
+    mfma_w2 = experts.in_mfma_order("w2")
+    cfg_w13 = experts_hip.default_config(
+        rows,
+        experts.num_global_experts,
+        nvfp4,
+        mfma_w13,
+        _weight_width(experts.w13_weight),
+        experts.output_sizes["w13"],
+    )
+    cfg_w2 = experts_hip.default_config(
+        rows,
+        experts.num_global_experts,
+        nvfp4,
+        mfma_w2,
+        _weight_width(experts.w2_weight),
+        experts.output_sizes["w2"],
+    )
+    if cfg_w13.bm != cfg_w2.bm:
+        # The route metadata and both GEMMs share one block height. Preserve the
+        # old width-independent selection for configurations that do not agree.
+        cfg_w13 = experts_hip.default_config(
+            rows, experts.num_global_experts, nvfp4, mfma_w13
+        )
+        cfg_w2 = experts_hip.default_config(
+            rows, experts.num_global_experts, nvfp4, mfma_w2
+        )
+    route_block_m = cfg_w13.bm
+    if route_block_m != 1:
+        # expert_gemm's config=None path also halves BK for ragged K widths.
+        return route_block_m, None, None
+    return route_block_m, cfg_w13, cfg_w2
+
+
 def forward_experts(experts, x, weights, ids, combine, route=None, quantized=None):
     """ROCm NVFP4 / MXFP8 experts in source (token, top-k) order, with the Hopper
     path's numerics: fake-quantized activations against BF16-dequantized weights.
@@ -66,10 +107,7 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
     rows = flat.numel()
     gammas = weights.flatten()
     nvfp4 = experts.w13_weight.dtype == torch.uint8
-    # both GEMMs take the same block height: default_config keys on rows
-    block_m = experts_hip.default_config(
-        rows, experts.num_global_experts, nvfp4, experts.in_mfma_order("w13")
-    ).bm
+    block_m, cfg_w13, cfg_w2 = _expert_configs(experts, rows)
     caps = (experts.gate_cap, experts.up_cap)
     act_dtype = experts_hip.activation_dtype(experts.w13_weight.dtype)
     if route is None and quantized is None and rows <= ROUTE_QUANT_MAX_IDS:
@@ -109,6 +147,7 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
         rows,
         num_experts=experts.num_global_experts,
         mfma_order=experts.in_mfma_order("w13"),
+        config=cfg_w13,
     )
     if nvfp4:
         hidden, hidden_amax = marlin_sm90.swiglu_fake_quantize(
@@ -139,6 +178,7 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
         rows,
         num_experts=experts.num_global_experts,
         mfma_order=experts.in_mfma_order("w2"),
+        config=cfg_w2,
     )
     sums = marlin_sm90.source_partial(
         down, flat, scales, start, num_local, top_k, round_bf16=not nvfp4
@@ -177,10 +217,10 @@ def gate_and_route(gate, experts, x):
     ):
         return *gate(x), None, None
     num_local = experts.w13_weight.shape[0]
-    block_m = experts_hip.default_config(8 * x.shape[0], experts.num_global_experts).bm
+    nvfp4 = experts.w13_weight.dtype == torch.uint8
+    block_m, _, _ = _expert_configs(experts, 8 * x.shape[0])
     x = x.contiguous()
     partials = linear_k_group_partials(x, gate.weight)
-    nvfp4 = experts.w13_weight.dtype == torch.uint8
     weights, ids, meta, quantized = route_topk_metadata(
         partials,
         gate.bias,

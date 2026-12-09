@@ -21,7 +21,7 @@ from sglang.kernels.ops.moe.inkling_moe import (
     compute_grouped_gemm_metadata,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_hip, use_gfx115_kernels
 
 
 @triton.jit
@@ -102,6 +102,8 @@ else:
     experts_gluon = None
 # Whether experts can take the MFMA order of experts_gluon (mfma_order_*).
 MFMA_ORDER = experts_gluon is not None
+# Measured on gfx1151 at TP1; other output widths and TP shards keep the MMA path.
+_GFX115_ROW_GEMV_SHAPES = {(2304, 2304), (1152, 2304)}
 
 
 @triton.jit
@@ -337,6 +339,56 @@ def _grouped_dequant_gemm(
     )
 
 
+@triton.jit
+def _grouped_dequant_gemv(
+    X,
+    W,
+    WS,
+    Y,
+    Offsets,
+    Dst2Src,
+    Schedule,
+    rows,
+    N,
+    K: tl.constexpr,
+    GATHER_DIV: tl.constexpr,
+    NVFP4: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    K_SPLIT: tl.constexpr,
+):
+    """One routed row per schedule entry; dequantized vector dot products."""
+    entry = tl.load(Schedule + tl.program_id(0))
+    if entry == -1:
+        return
+    expert = (entry & 0xFFFF).to(tl.int64)
+    block = entry >> 16
+    lo = tl.load(Offsets + expert)
+    hi = tl.load(Offsets + expert + 1)
+    position = lo + block
+    if position >= hi:
+        return
+    src = tl.load(Dst2Src + position).to(tl.int64)
+    x_row = src // GATHER_DIV
+    cols = tl.program_id(1) * BN + tl.arange(0, BN)
+    col_mask = cols < N
+    split = tl.program_id(2)
+    acc = tl.zeros((BN,), tl.float32)
+    for k0 in range(split * K_SPLIT, (split + 1) * K_SPLIT, BK):
+        k = k0 + tl.arange(0, BK)
+        x = tl.load(X + x_row * K + k)
+        if NVFP4:
+            w = _nvfp4_weight_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
+        else:
+            w = _mxfp8_weight_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
+        acc += tl.sum(w.to(tl.float32) * x[None, :].to(tl.float32), axis=1)
+    tl.store(
+        Y + (split * rows + src) * N + cols,
+        acc.to(Y.dtype.element_ty),
+        mask=col_mask,
+    )
+
+
 class GemmConfig(NamedTuple):
     bm: int
     bn: int
@@ -346,7 +398,9 @@ class GemmConfig(NamedTuple):
     stages: int
 
 
-def default_config(rows, num_experts, nvfp4=False, mfma_order=False):
+def default_config(
+    rows, num_experts, nvfp4=False, mfma_order=False, width=None, out_size=None
+):
     """Tiles from MI350X sweeps (EP8, 48 of 384 experts local): decode is
     weight-bandwidth bound and splits K while few experts are active. 16-row tiles on
     MFMA-order weights run experts_gluon, whose width is fixed. mfma_order: weights in
@@ -355,6 +409,12 @@ def default_config(rows, num_experts, nvfp4=False, mfma_order=False):
     if is_batch_invariant_mode_enabled():
         # one tile and K order for every batch
         return GemmConfig(16, 64, 256, 1, 4, 1)
+    if (
+        rows <= 8
+        and (width, out_size) in _GFX115_ROW_GEMV_SHAPES
+        and use_gfx115_kernels()
+    ):
+        return GemmConfig(1, 64, 128, 3, 4, 1)
     # MTP verify at c1 is 64 rows (8 draft tokens x top-8); above 64 rows the
     # consumers' reads of the FP32 partials cost more than splitting K saves
     if rows <= 64:
@@ -448,7 +508,9 @@ def expert_gemm(
     out = torch.empty((rows, out_size), dtype=out_dtype, device=x.device)
     if not rows:
         return out.unsqueeze(0)
-    cfg = config or default_config(rows, num_experts, nvfp4, mfma_order)
+    cfg = config or default_config(
+        rows, num_experts, nvfp4, mfma_order, width, out_size
+    )
     if config is None:
         # Inkling-2-Mini's w2 is 1152 wide (9 x 128): halve BK until it divides K
         while width % cfg.bk and cfg.bk > 64:
@@ -472,7 +534,27 @@ def expert_gemm(
     )
     # Valid schedule entries come first; at most one partial block per active expert.
     blocks = min(schedule.numel(), triton.cdiv(rows, cfg.bm) + min(num_local, rows))
-    if mfma_order and (cfg.bm, cfg.bk) == (experts_gluon.BM, experts_gluon.BK):
+    if cfg.bm == 1:
+        _grouped_dequant_gemv[(blocks, triton.cdiv(out_size, cfg.bn), cfg.split_k)](
+            x,
+            weight,
+            scales,
+            partials,
+            offsets,
+            dst2src,
+            schedule,
+            rows,
+            out_size,
+            width,
+            gather_div,
+            nvfp4,
+            cfg.bn,
+            cfg.bk,
+            k_split,
+            num_warps=cfg.warps,
+            num_stages=cfg.stages,
+        )
+    elif mfma_order and (cfg.bm, cfg.bk) == (experts_gluon.BM, experts_gluon.BK):
         # BN is free: the result depends only on the K split.
         experts_gluon.grouped_gemm(
             x,
