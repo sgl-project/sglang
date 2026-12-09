@@ -238,13 +238,30 @@ def _indexer_front_kernel(
             # (token, block) program, flattened
             j = pid - NQ_BLOCKS - TOKENS
             _quantize_k_cache_store_body(
-                KV_Q, KV_U8, KV_NOPE, KV_ROPE, KV_LOC, kv_reserved,
-                kv_nope_stride, kv_rope_stride,
-                (j // KV_BLOCKS).to(tl.int64), j % KV_BLOCKS,
-                KV_ROW_STRIDE, KV_PAGE_SIZE, KV_PAGE_STRIDE, KV_NOPE_BLOCKS, 128,
-                KV_DIM_NOPE, KV_DIM_ROPE, KV_NOPE_PART_BYTES, -448.0, 448.0,
-                KV_UE8M0, KV_DCP_RANK, KV_DCP_WORLD,
-            )  # fmt: skip
+                KV_Q,
+                KV_U8,
+                KV_NOPE,
+                KV_ROPE,
+                KV_LOC,
+                kv_reserved,
+                kv_nope_stride,
+                kv_rope_stride,
+                (j // KV_BLOCKS).to(tl.int64),
+                j % KV_BLOCKS,
+                KV_ROW_STRIDE,
+                KV_PAGE_SIZE,
+                KV_PAGE_STRIDE,
+                KV_NOPE_BLOCKS,
+                128,
+                KV_DIM_NOPE,
+                KV_DIM_ROPE,
+                KV_NOPE_PART_BYTES,
+                -448.0,
+                448.0,
+                KV_UE8M0,
+                KV_DCP_RANK,
+                KV_DCP_WORLD,
+            )
     else:
         _index_k_norm_store_token(
             K,
