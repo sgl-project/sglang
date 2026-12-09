@@ -51,6 +51,7 @@ from sglang.srt.parser.chat_parsing.response_templates import (
     ResponseTemplateField,
     load_response_template,
 )
+from sglang.srt.parser.chat_parsing.token_ids import MARKER, strip_markers
 
 logger = logging.getLogger(__name__)
 
@@ -292,8 +293,14 @@ class ResponseTemplateStreamAdapter:
         each_transform: Any = None,
         constrained: bool = False,
         held_by: ResponseTemplateField | None = None,
+        tokenizer=None,
     ):
         self._template = template
+        # Parses token ids with this tokenizer once `feed` passes them.
+        self._tokenizer = tokenizer
+        self._parses_token_ids = False
+        # The end of the input text consumed by the events `_mark` has seen.
+        self._marked_end = 0
         self._constrained = constrained
         # Only constrained parsing reads held values as JSON.
         self._held_by = held_by if constrained else None
@@ -316,13 +323,22 @@ class ResponseTemplateStreamAdapter:
         # Whether the output wrote the answer's opener.
         self.answer_opened = False
 
-    def _start(self, tools: Sequence[Any] | None) -> list[dict]:
+    def _start(
+        self, tools: Sequence[Any] | None, token_ids: bool = False
+    ) -> list[dict]:
         """Create the parser and replay a tool region left open by the prefix."""
         if self._parser is not None:
             return []
+        self._parses_token_ids = token_ids and self._tokenizer is not None
         self._parser = ResponseParser(
             self._template,
-            prefix=self._prefix,
+            # Prompts are not sanitized, so their control-token spellings are
+            # control tokens: token ids of the part the parser reads suffice.
+            prefix=(
+                _from_last_anchor(self._template, self._prefix)
+                if self._parses_token_ids
+                else self._prefix
+            ),
             tools=[
                 _typed_tool(
                     tool if isinstance(tool, dict) else tool.model_dump(),
@@ -331,8 +347,9 @@ class ResponseTemplateStreamAdapter:
                 for tool in tools or []
             ],
             constrained=self._constrained,
+            tokenizer=self._tokenizer if self._parses_token_ids else None,
         )
-        self._prefix_end = len(self._parser.input_text)
+        self._prefix_end = self._marked_end = len(self._parser.input_text)
         self._track(self._parser.initial_events)
         if (
             self._grammar_start == GRAMMAR_AT_ANSWER
@@ -348,15 +365,29 @@ class ResponseTemplateStreamAdapter:
                 return [event] if event["type"] == "region_open" else []
         return []
 
-    def feed(self, text: str, tools: Sequence[Any] | None = None) -> list[dict]:
+    def feed(
+        self,
+        text: str,
+        tools: Sequence[Any] | None = None,
+        token_ids: list[int] | None = None,
+    ) -> list[dict]:
+        """Parse the next output `text`, or, with a tokenizer, the `token_ids`
+        it decodes: control tokens spelled out with ordinary tokens then stay
+        text. A parser that once got token ids keeps parsing them."""
         if self._finalized:
             return []
         if self._verbatim:
             return [_passthrough_chunk(text)] if text else []
-        events = self._start(tools)
+        events = self._start(tools, token_ids is not None)
         if self._verbatim:
             return [_passthrough_chunk(text)] if text else []
-        return self._end_reasoning(events + self._track(self._parser.feed(text)))
+        if self._parses_token_ids:
+            if token_ids is None:
+                token_ids = self._tokenizer.encode(text, add_special_tokens=False)
+            output = self._mark(self._parser.feed(token_ids, decoded=text))
+        else:
+            output = self._parser.feed(text)
+        return self._end_reasoning(events + self._track(output))
 
     def finalize(self, tools: Sequence[Any] | None = None) -> list[dict]:
         if self._finalized:
@@ -366,8 +397,13 @@ class ResponseTemplateStreamAdapter:
         if self._verbatim:
             return events
         self._output_end = len(self._parser.input_text)
-        events += self._parser.feed(self._closer_rest())
-        return self._end_reasoning(events + self._parser.finalize()[1])
+        rest = self._closer_rest()
+        if self._parses_token_ids:
+            ids = self._tokenizer.encode(rest, add_special_tokens=False)
+            events += self._mark(self._parser.feed(ids, decoded=rest))
+        else:
+            events += self._parser.feed(rest)
+        return self._end_reasoning(events + self._mark(self._parser.finalize()[1]))
 
     def _track(self, events: list[dict]) -> list[dict]:
         for event in events:
@@ -377,6 +413,27 @@ class ResponseTemplateStreamAdapter:
                     self.answer_opened = True
             elif event["type"] in ("region_close", "region_malformed"):
                 self._open_region = None
+        return events
+
+    def _mark(self, events: list[dict]) -> list[dict]:
+        """Add to each chunk of token-id parsing the input text it consumed as
+        `marked`, where spelled-out control tokens keep their markers, for a
+        parser that reads the text again."""
+        if not self._parses_token_ids:
+            return events
+        text = self._parser.input_text
+        for event in events:
+            if event["type"] != "region_chunk":
+                self._marked_end = max(self._marked_end, event["end"])
+                continue
+            # Chunks omit the prompt and the markers between characters.
+            start = max(self._marked_end, self._prefix_end)
+            length = len(event["text"])
+            end = start + length
+            while (markers := text.count(MARKER, start, end)) != end - start - length:
+                end = start + length + markers
+            event["marked"] = text[start:end]
+            self._marked_end = end
         return events
 
     def _closer_rest(self) -> str:
@@ -413,8 +470,13 @@ class ResponseTemplateStreamAdapter:
                 )
         return events
 
-    def parse(self, text: str, tools: Sequence[Any] | None = None) -> list[dict]:
-        return self.feed(text, tools) + self.finalize(tools)
+    def parse(
+        self,
+        text: str,
+        tools: Sequence[Any] | None = None,
+        token_ids: list[int] | None = None,
+    ) -> list[dict]:
+        return self.feed(text, tools, token_ids) + self.finalize(tools)
 
     def _generated_text(self, event: dict) -> str:
         start = max(event["start"], self._prefix_end)
@@ -438,11 +500,14 @@ class ResponseTemplateStreamAdapter:
             name = _apply_transform(function.get("name"), captures or {})
         except (KeyError, ValueError):
             return None
-        return name if isinstance(name, str) else None
+        return strip_markers(name) if isinstance(name, str) else None
 
     def route_reasoning_events(
-        self, events: list[dict], *, stream_reasoning: bool
+        self, events: list[dict], *, stream_reasoning: bool, keep_markers: bool = False
     ) -> _ReasoningResult:
+        """Split reasoning from the normal text. With `keep_markers`, the normal
+        text goes to the tool detector, which must see spelled-out control tokens
+        as such, so it keeps their markers."""
         reasoning_parts: list[str] = []
         normal_parts: list[str] = []
         for event in events:
@@ -461,15 +526,18 @@ class ResponseTemplateStreamAdapter:
                 field in (_CONTENT_FIELD, _PASSTHROUGH_FIELD)
                 and etype == "region_chunk"
             ):
-                normal_parts.append(event["text"])
+                normal_parts.append(event.get("marked", event["text"]))
             elif field == _TOOL_FIELD:
                 # Hand tool regions back verbatim so the tool detector can parse them.
                 normal_parts.append(
-                    event["text"]
+                    event.get("marked", event["text"])
                     if etype == "region_chunk"
                     else self._generated_text(event)
                 )
-        return _ReasoningResult("".join(normal_parts), "".join(reasoning_parts))
+        normal_text = "".join(normal_parts)
+        if self._parses_token_ids and not keep_markers:
+            normal_text = strip_markers(normal_text)
+        return _ReasoningResult(normal_text, "".join(reasoning_parts))
 
     def route_tool_events(
         self,
@@ -530,7 +598,9 @@ class ResponseTemplateStreamAdapter:
                 if not accepted and self._pending_tool_streamed and on_tool_dropped:
                     on_tool_dropped()
                 self._pending_tool_streamed = False
-        return "".join(normal_parts)
+        # Text from the reasoning detector keeps the markers of spelled-out
+        # control tokens; see `route_reasoning_events`.
+        return strip_markers("".join(normal_parts))
 
     def _transform_members(self, value: Any) -> Any:
         """Apply a `transform_each` template to each member of a tool region,
@@ -593,6 +663,7 @@ class ResponseTemplateReasoningDetector:
         grammar_start: str | None = None,
         tools: Sequence[Any] | None = None,
         constrained: bool = False,
+        tool_call_parser_active: bool = False,
         **_kwargs,
     ):
         template, templates = _load_serving_templates(
@@ -600,6 +671,9 @@ class ResponseTemplateReasoningDetector:
         )
         self.response_template = template
         self.stream_reasoning = stream_reasoning
+        self._tokenizer = tokenizer
+        # The tool detector reads the normal text again.
+        self._keep_markers = tool_call_parser_active
         self.think_excluded_tokens = None
         self._force_nonempty_content = force_nonempty_content
         self._open_reasoning = ""
@@ -653,6 +727,7 @@ class ResponseTemplateReasoningDetector:
             grammar_start=self._grammar_start,
             constrained=self._constrained,
             held_by=self._tool_field if self.strict_arguments else None,
+            tokenizer=self._tokenizer,
         )
 
     def get_think_end_token_ids(self, tokenizer) -> list[int]:
@@ -718,30 +793,41 @@ class ResponseTemplateReasoningDetector:
     def get_answer_frame(self) -> None:
         return None
 
-    def detect_and_parse(self, text: str) -> _ReasoningResult:
+    def detect_and_parse(
+        self, text: str, token_ids: list[int] | None = None
+    ) -> _ReasoningResult:
+        """Parse `text`, or its `token_ids`; see `ResponseTemplateStreamAdapter.feed`."""
         adapter = self._new_adapter()
         result = adapter.route_reasoning_events(
-            adapter.parse(text, self._tools), stream_reasoning=True
+            adapter.parse(text, self._tools, token_ids),
+            stream_reasoning=True,
+            keep_markers=self._keep_markers,
         )
         self._record_answer(adapter)
         if self._force_nonempty_content and not result.normal_text:
             result.normal_text, result.reasoning_text = result.reasoning_text, ""
         return result
 
-    def parse_streaming_increment(self, new_text: str) -> _ReasoningResult:
-        events = self._adapter.feed(new_text, self._tools)
+    def parse_streaming_increment(
+        self, new_text: str, token_ids: list[int] | None = None
+    ) -> _ReasoningResult:
+        events = self._adapter.feed(new_text, self._tools, token_ids)
         self._record_answer(self._adapter)
         if self._force_nonempty_content:
             self._track_open_reasoning(events)
         return self._adapter.route_reasoning_events(
-            events, stream_reasoning=self.stream_reasoning
+            events,
+            stream_reasoning=self.stream_reasoning,
+            keep_markers=self._keep_markers,
         )
 
     def finish(self) -> _ReasoningResult:
         events = self._adapter.finalize(self._tools)
         self._record_answer(self._adapter)
         result = self._adapter.route_reasoning_events(
-            events, stream_reasoning=self.stream_reasoning
+            events,
+            stream_reasoning=self.stream_reasoning,
+            keep_markers=self._keep_markers,
         )
         # Under force_nonempty_content, reasoning left open at the end of the
         # stream is also returned as content.
@@ -803,6 +889,9 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
         self._prefix = prefix
         self._tools = tools
         self._constrained = constrained
+        self._tokenizer = tokenizer
+        # Token ids of the chunk `parse_streaming_segments` parses.
+        self._token_ids: list[int] | None = None
         self._tool_field = templates.source.fields[_TOOL_FIELD]
         self._each_transform = (
             self._tool_field.transform if self._tool_field.transform_each else None
@@ -825,13 +914,14 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
             each_transform=self._each_transform,
             constrained=self._constrained,
             held_by=self._tool_field if self.strict_arguments else None,
+            tokenizer=self._tokenizer,
         )
 
-    def has_tool_call(self, text: str) -> bool:
+    def has_tool_call(self, text: str, token_ids: list[int] | None = None) -> bool:
         adapter = self._new_adapter()
         return any(
             event["type"] == "region_open" and event.get("field") == _TOOL_FIELD
-            for event in adapter.parse(text)
+            for event in adapter.parse(text, token_ids=token_ids)
         )
 
     def _to_tool_call(
@@ -848,6 +938,7 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
         if not isinstance(name, str):
             logger.warning("response_template: malformed tool name: %r", name)
             return None
+        name = strip_markers(name)
 
         if name not in tool_indices:
             logger.warning("Model attempted to call undefined function: %s", name)
@@ -856,7 +947,7 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
 
         if not isinstance(arguments, str):
             arguments = json.dumps(arguments, ensure_ascii=False)
-        return name, arguments
+        return name, strip_markers(arguments)
 
     def _to_tool_call_items(
         self,
@@ -924,8 +1015,9 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
         self.current_tool_name_sent = False
 
     def detect_and_parse(
-        self, text: str, tools: list[Tool]
+        self, text: str, tools: list[Tool], token_ids: list[int] | None = None
     ) -> ToolStreamingParseResult:
+        """Parse `text`, or its `token_ids`; see `ResponseTemplateStreamAdapter.feed`."""
         adapter = self._new_adapter()
         tool_indices = self._get_tool_indices(tools)
         calls: list[ToolCallItem] = []
@@ -938,14 +1030,28 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
             return True
 
         normal_text = adapter.route_tool_events(
-            adapter.parse(text, tools), on_tool_close=on_close
+            adapter.parse(text, tools, token_ids), on_tool_close=on_close
         )
         return ToolStreamingParseResult(normal_text=normal_text, calls=calls)
+
+    def parse_streaming_segments(
+        self, new_text: str, tools: list[Tool], token_ids: list[int] | None = None
+    ) -> list[ToolStreamingParseResult]:
+        """Parse a streamed chunk, or its `token_ids`; see
+        `ResponseTemplateStreamAdapter.feed`."""
+        self._token_ids = token_ids
+        try:
+            return super().parse_streaming_segments(new_text, tools)
+        finally:
+            self._token_ids = None
 
     def parse_streaming_increment(
         self, new_text: str, tools: list[Tool]
     ) -> ToolStreamingParseResult:
-        return self._emit_streaming_events(self._adapter.feed(new_text, tools), tools)
+        # Later steps of the same chunk feed no text, and no token ids.
+        token_ids, self._token_ids = self._token_ids, self._token_ids and []
+        events = self._adapter.feed(new_text, tools, token_ids)
+        return self._emit_streaming_events(events, tools)
 
     def finish(self, tools: list[Tool]) -> ToolStreamingParseResult:
         return self._emit_streaming_events(self._adapter.finalize(tools), tools)
@@ -1054,6 +1160,12 @@ def _typed_tool(tool: dict, held_by: ResponseTemplateField | None = None) -> dic
     ):
         function["strict"] = True
     return {**tool, "function": function} if "function" in tool else function
+
+
+def _from_last_anchor(template: ResponseTemplate, prefix: str) -> str:
+    """`prefix` from its last start anchor on, which is all the parser keeps."""
+    starts = [match.start() for match in template.start_anchor_re.finditer(prefix)]
+    return prefix[starts[-1] :] if starts else prefix
 
 
 def _starts_message(template: ResponseTemplate, prefix: str) -> bool:

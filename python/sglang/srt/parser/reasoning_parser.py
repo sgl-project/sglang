@@ -2927,9 +2927,15 @@ class ReasoningParser:
 
         self.detector = detector_class(**kwargs)
 
-    def parse_non_stream(self, full_text: str) -> Tuple[Optional[str], Optional[str]]:
-        """Non-streaming call: one-time parsing"""
-        ret = self.detector.detect_and_parse(full_text)
+    def parse_non_stream(
+        self, full_text: str, token_ids: Optional[List[int]] = None
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Non-streaming call: one-time parsing. A response-template detector
+        parses `token_ids`, the ids of `full_text`, when given."""
+        if token_ids is not None:
+            ret = self.detector.detect_and_parse(full_text, token_ids=token_ids)
+        else:
+            ret = self.detector.detect_and_parse(full_text)
         return ret.reasoning_text, ret.normal_text
 
     def parse_non_stream_blocks(self, full_text: str) -> list[dict]:
@@ -2946,10 +2952,16 @@ class ReasoningParser:
         return blocks
 
     def parse_stream_chunk(
-        self, chunk_text: str
+        self, chunk_text: str, token_ids: Optional[List[int]] = None
     ) -> Tuple[Optional[str], Optional[str]]:
-        """Streaming call: incremental parsing"""
-        ret = self.detector.parse_streaming_increment(chunk_text)
+        """Streaming call: incremental parsing. A response-template detector
+        parses `token_ids`, the ids of `chunk_text`, when given."""
+        if token_ids is not None:
+            ret = self.detector.parse_streaming_increment(
+                chunk_text, token_ids=token_ids
+            )
+        else:
+            ret = self.detector.parse_streaming_increment(chunk_text)
         return ret.reasoning_text, ret.normal_text
 
     def parse_stream_end(self) -> Tuple[Optional[str], Optional[str]]:

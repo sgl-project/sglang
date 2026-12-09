@@ -181,7 +181,7 @@ class FunctionCallParser:
             or self.detector.parses_required_natively()
         )
 
-    def has_tool_call(self, text: str) -> bool:
+    def has_tool_call(self, text: str, token_ids: list[int] | None = None) -> bool:
         """
         Check if the given text contains a tool call in the format supported by this parser.
         This delegates to the detector's implementation.
@@ -194,10 +194,16 @@ class FunctionCallParser:
         """
         if not self.tools and not self.detector.parses_without_tools():
             return False
+        if token_ids is not None:
+            return self.detector.has_tool_call(text, token_ids=token_ids)
         return self.detector.has_tool_call(text)
 
     def parse_non_stream(
-        self, full_text: str, *, preserve_incomplete: bool = False
+        self,
+        full_text: str,
+        *,
+        preserve_incomplete: bool = False,
+        token_ids: list[int] | None = None,
     ) -> Tuple[str, list[ToolCallItem]]:
         """
         One-time parsing of the full text to extract tool calls.
@@ -206,6 +212,8 @@ class FunctionCallParser:
             full_text: The complete text to parse
             preserve_incomplete: Keep a call that a response-template parser
                 recognized but the text cut off, as streaming does
+            token_ids: The token ids of `full_text`, which a response-template
+                parser parses instead
 
         Returns:
             A tuple containing:
@@ -217,7 +225,7 @@ class FunctionCallParser:
         if preserve_incomplete and isinstance(
             self.detector, ResponseTemplateToolDetector
         ):
-            normal_text, streamed = self.parse_stream_chunk(full_text)
+            normal_text, streamed = self.parse_stream_chunk(full_text, token_ids)
             end_text, end_calls = self.parse_stream_end()
             calls: dict[int, ToolCallItem] = {}
             for call in [*streamed, *end_calls]:
@@ -228,8 +236,14 @@ class FunctionCallParser:
                     merged.name = call.name or merged.name
                     merged.parameters += call.parameters
             return normal_text + end_text, list(calls.values())
-        has_tool_call = self.detector.has_tool_call(full_text)
-        parsed_result = self.detector.detect_and_parse(full_text, self.tools)
+        if token_ids is not None:
+            has_tool_call = self.detector.has_tool_call(full_text, token_ids=token_ids)
+            parsed_result = self.detector.detect_and_parse(
+                full_text, self.tools, token_ids=token_ids
+            )
+        else:
+            has_tool_call = self.detector.has_tool_call(full_text)
+            parsed_result = self.detector.detect_and_parse(full_text, self.tools)
         tool_call_list = parsed_result.calls
         if tool_call_list or has_tool_call:
             return parsed_result.normal_text, tool_call_list
@@ -237,21 +251,33 @@ class FunctionCallParser:
             return full_text, []
 
     def parse_stream_segments(
-        self, chunk_text: str, *, finished: bool = False
+        self,
+        chunk_text: str,
+        *,
+        finished: bool = False,
+        token_ids: list[int] | None = None,
     ) -> list[Tuple[str, list[ToolCallItem]]]:
-        """Parse a streamed chunk into (normal_text, calls) segments.
+        """Parse a streamed chunk into (normal_text, calls) segments. A
+        response-template parser parses `token_ids`, the chunk's ids, when given.
 
         Each segment is sent text first, then calls; the segments are in
         generation order.
         """
         if not self.tools and not self.detector.parses_without_tools():
             return [(chunk_text, [])]
-        results = self.detector.parse_streaming_segments(chunk_text, self.tools)
+        if token_ids is not None:
+            results = self.detector.parse_streaming_segments(
+                chunk_text, self.tools, token_ids=token_ids
+            )
+        else:
+            results = self.detector.parse_streaming_segments(chunk_text, self.tools)
         if finished:
             results.extend(self.detector.finish_streaming_segments(self.tools))
         return [(result.normal_text, result.calls) for result in results]
 
-    def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, list[ToolCallItem]]:
+    def parse_stream_chunk(
+        self, chunk_text: str, token_ids: list[int] | None = None
+    ) -> Tuple[str, list[ToolCallItem]]:
         """
         Streaming incremental parsing of chunks of text as they arrive.
 
@@ -267,7 +293,9 @@ class FunctionCallParser:
             - A list of tool calls parsed from the chunk
         """
         normal_text, calls = "", []
-        for text, segment_calls in self.parse_stream_segments(chunk_text):
+        for text, segment_calls in self.parse_stream_segments(
+            chunk_text, token_ids=token_ids
+        ):
             normal_text += text
             calls.extend(segment_calls)
         return normal_text, calls
