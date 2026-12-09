@@ -76,9 +76,7 @@ def _make_aiter(moev2_layout: bool, alias_only: bool = False):
         sort = types.ModuleType("aiter.moev2.segments.sort")
         # Same object as the alias unless we are simulating the old bug, where
         # the live binding stays pristine no matter what the patch does.
-        sort._moe_sorting_impl = (
-            object() if alias_only else _sorting_impl
-        )
+        sort._moe_sorting_impl = object() if alias_only else _sorting_impl
         for name in ("aiter.moev2", "aiter.moev2.segments"):
             mods[name] = types.ModuleType(name)
         mods["aiter.moev2.segments.sort"] = sort
