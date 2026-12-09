@@ -5221,7 +5221,7 @@ class Scheduler(
         for req in self.waiting_queue:
             if pending >= budget:
                 break
-            pending += SchedulePolicy._shortest_prefill_work(req)
+            pending += self.policy._shortest_prefill_work(req)
         return min(pending, budget)
 
     def _get_new_batch_prefill_raw(

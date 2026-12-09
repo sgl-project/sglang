@@ -4110,7 +4110,12 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             self._runner = web.AppRunner(self.app, access_log=access_log)
             self._loop.run_until_complete(self._runner.setup())
 
-            site = web.TCPSite(self._runner, host=self.host, port=self.port)
+            site = web.TCPSite(
+                self._runner,
+                host=self.host,
+                port=self.port,
+                backlog=envs.SGLANG_DISAGGREGATION_BOOTSTRAP_LISTEN_BACKLOG.get(),
+            )
             self._loop.run_until_complete(site.start())
             logger.info(
                 f"CommonKVBootstrapServer started successfully on {self.host}:{self.port}"
