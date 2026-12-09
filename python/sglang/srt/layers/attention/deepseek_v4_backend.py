@@ -3083,7 +3083,7 @@ class DeepseekV4AttnBackend(
                     value=0,
                 )
                 if len(out_cache_loc) < bs
-                else out_cache_loc
+                else out_cache_loc[:bs]
             )
             temp_metadata = self.init_forward_metadata_decode(
                 max_seq_len=chosen_max_seq_len,
@@ -3111,7 +3111,7 @@ class DeepseekV4AttnBackend(
                     value=0,
                 )
                 if len(out_cache_loc) < num_tokens_block
-                else out_cache_loc
+                else out_cache_loc[:num_tokens_block]
             )
             self.online_c128_mtp.prepare_forward(
                 actual_forward_mode,
