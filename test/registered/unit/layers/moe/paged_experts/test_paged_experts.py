@@ -731,6 +731,8 @@ class TestSizing(CustomTestCase):
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
             hybrid_gdn_config=None,
             hybrid_kda_config=None,
+            _replayssm_spec_model=lambda: False,
+            _mamba2_replayssm_spec=lambda: False,
             extra_mamba_cache_bytes_per_req=0,
             extra_mamba_cache_bytes_per_request_row=0,
             _req_pool_pre_alloc_size=lambda: 0,
@@ -820,6 +822,8 @@ class TestSizing(CustomTestCase):
             _req_pool_pre_alloc_size=lambda: 0,
             attn_dp_size=1,
             allocate_intermediate_ssm=True,
+            _replayssm_spec_model=lambda: False,
+            _mamba2_replayssm_spec=lambda: False,
             _calculate_mamba_ratio=lambda: ratio,
             _linear_lossless_verify_enabled=lambda: False,
         )
