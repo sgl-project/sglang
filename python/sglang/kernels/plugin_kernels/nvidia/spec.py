@@ -184,6 +184,13 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     # Indexer._fused_k_weights, in place of the merged wk / weights_proj GEMM:
     # (indexer, x) -> [rows, head_dim + n_heads], the [key | head gate] of every row.
     indexer_key_gate: Optional[Callable[[Any, Any], Optional[torch.Tensor]]] = None
+    # LogitsProcessor.forward of a decode step whose LM head is vocabulary-parallel
+    # under DP attention, in place of the vocabulary gather: (logits, *, scatter,
+    # sample_indices) -> the speculative.sharded_verify.VocabShard the logits cover,
+    # once the slot has taken the tokens itself. logits are this rank's vocabulary
+    # shard of every DP rank's rows; scatter maps [those rows, k] to this DP rank's
+    # rows. The output's next_token_logits are then that shard.
+    lm_head_vocab_reduce: Optional[Callable[..., Optional[Any]]] = None
 
 
 class Step(msgspec.Struct, frozen=True):
