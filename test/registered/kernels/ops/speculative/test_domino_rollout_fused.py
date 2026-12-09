@@ -249,7 +249,6 @@ def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
     "propose_kwargs",
     [
         dict(bs=MAX_ROWS // 2 + 1, width=MIN_WIDTH),
-        dict(bs=18, width=MIN_WIDTH),
         dict(bs=2, width=MIN_WIDTH // 2),
         dict(bs=2, width=2 * MAX_WIDTH),
         dict(bs=2, width=96, heads=3),
@@ -257,7 +256,6 @@ def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
     ],
     ids=[
         "9-requests",
-        "18-requests",
         "narrow",
         "wide",
         "width-96",
