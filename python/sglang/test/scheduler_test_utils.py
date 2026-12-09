@@ -36,6 +36,7 @@ class FakeReq(SimpleNamespace):
     exit_via = None
     send_via = None
     kv_sent_on_transfer_info = False
+    finished_len = None
 
 
 def idle_penalty_state_pool() -> PenaltyStatePool:
