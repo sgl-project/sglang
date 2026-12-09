@@ -54,6 +54,8 @@ from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     get_deepep_v2_dispatcher_output_dtype,
     has_per_rank_fused_shared_slots,
+    is_draft_moe_model,
+    is_w4a4_mxfp4_megamoe_enabled,
     uses_per_rank_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import (
@@ -78,27 +80,27 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.model_loader.weight_utils import narrow_padded_param_and_loaded_weight
 from sglang.srt.runtime_context import (
     get_exec,
-    get_flags,
     get_global_dwdp_manager,
     get_parallel,
     get_server_args,
     process_model_config,
 )
 from sglang.srt.utils import (
-    cpu_has_amx_support,
     get_bool_env_var,
     is_cpu,
     is_hip,
     is_npu,
+    is_sail,
     round_up,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_hip = is_hip()
-_is_cpu_amx_available = cpu_has_amx_support()
+_is_sail = is_sail()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 
 # Log the deferred-finalize config at most once per process (rank). Different MoE
 # layers can resolve to different quant methods, so print_info_once (keyed on the
@@ -107,15 +109,14 @@ _deferred_finalize_info_logged = False
 
 
 def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
+    # The LoRA MoE runner applies routed scaling in its own finalize.
+    if runner_backend is not None and runner_backend.is_lora():
+        return False
     return (
         getattr(quant_method, "fuse_routed_scaling_factor_in_topk", False)
         or (
             isinstance(quant_method, ModelOptNvFp4FusedMoEMethod)
-            # Marlin, or the LoRA MoE runner on its Marlin NVFP4 vendor.
-            and (
-                runner_backend is None
-                or not (runner_backend.is_marlin() or runner_backend.is_lora_marlin())
-            )
+            and (runner_backend is None or not runner_backend.is_marlin())
         )
         or (
             runner_backend is not None
@@ -163,6 +164,36 @@ def _maybe_copy_weight_view_before_h2d(
     if not envs.SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D.get():
         return loaded_weight
     return _copy_weight_view_before_h2d(loaded_weight)
+
+
+def _shard_gguf_expert_weight(
+    *,
+    loaded_weight: torch.Tensor,
+    shard_id: str,
+    w2_weight_type: Optional[int],
+    tp_size: int,
+    tp_rank: int,
+) -> torch.Tensor:
+    # A GGUF expert is [out_features, packed in_features bytes]. Gate/up are
+    # column-parallel and shard rows; down is row-parallel and shards the packed axis.
+    if shard_id == "w2":
+        from gguf import GGML_QUANT_SIZES
+
+        shard_dim = 1
+        block_size, type_size = GGML_QUANT_SIZES[w2_weight_type]
+        # Quantized tensors arrive as raw bytes, F16 as elements.
+        align = type_size if loaded_weight.dtype == torch.uint8 else block_size
+    else:
+        shard_dim = 0
+        align = 1
+    full_size = loaded_weight.size(shard_dim)
+    if full_size % (tp_size * align) != 0:
+        raise ValueError(
+            f"GGUF expert {shard_id} with shape {tuple(loaded_weight.shape)} cannot "
+            f"be split into {tp_size} TP shards of whole quant blocks."
+        )
+    shard_size = full_size // tp_size
+    return loaded_weight.narrow(shard_dim, tp_rank * shard_size, shard_size).clone()
 
 
 def _weight_layout_method(layer):
@@ -239,6 +270,8 @@ def create_moe_dispatcher(
         or a2a_backend.is_nixl()
         or a2a_backend.is_pplx()
     ):
+        # A SAIL-only knob; every other platform keeps the upstream default.
+        use_recv_hook = envs.SGLANG_SAIL_DEEPEP_RECV_HOOK.get() if _is_sail else True
         return MaybeTboDeepEPDispatcher(
             runner_backend=moe_runner_config.runner_backend,
             group=_get_deepep_comm_group(a2a_backend),
@@ -250,7 +283,7 @@ def create_moe_dispatcher(
             params_dtype=moe_runner_config.params_dtype,
             deepep_mode=get_deepep_mode(),
             async_finish=True,
-            return_recv_hook=True,
+            return_recv_hook=use_recv_hook,
         )
     elif a2a_backend.is_deepep_v2():
         output_dtype = get_deepep_v2_dispatcher_output_dtype(
@@ -425,7 +458,7 @@ class FusedMoE(torch.nn.Module):
         self.serves_fused_mxfp4 = serves_fused_mxfp4
         self.layer_name = prefix
         self.layer_id = layer_id
-        self.is_draft = get_flags().moe.in_speculative_scope
+        self.is_draft = is_draft_moe_model()
         self.uses_expert_location = uses_expert_location and not self.is_draft
         self.top_k = top_k
         self.hidden_size = hidden_size
@@ -470,8 +503,8 @@ class FusedMoE(torch.nn.Module):
         self._mega_moe_weights_built = False
         self._mega_moe_nvfp4 = False
         self._mega_moe_trtllm_layout = False
-        # Read at construction: draft_model_build_scope applies the draft's own value.
-        self._mega_moe_w4a4 = get_exec().moe.enable_w4a4_mxfp4_megamoe
+        # Read at construction: the model's MoE choices carry the draft's own value.
+        self._mega_moe_w4a4 = is_w4a4_mxfp4_megamoe_enabled()
         self._pending_fp8_shared_weights: dict[tuple[int, str], torch.Tensor] = {}
         self._pending_fp8_shared_scales: dict[tuple[int, str], torch.Tensor] = {}
 
@@ -676,6 +709,17 @@ class FusedMoE(torch.nn.Module):
 
         if self.use_flashinfer_trtllm_moe:
             self.moe_runner_config.inplace = False
+
+        # SAIL's DeepEP needs its wire format before the weights are loaded;
+        # elsewhere the quant method configures the dispatcher itself once the
+        # checkpoint dtype is final. Writing a still-empty dict back here would
+        # build MORI EPv2's op with the wrong format.
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.moe.dispatcher_quant import (
+                build_early_dispatcher_quant_config,
+            )
+
+            self.dispatcher.set_quant_config(build_early_dispatcher_quant_config(self))
 
         self.should_fuse_routed_scaling_factor_in_topk = (
             _fuses_routed_scaling_factor_in_topk(self.quant_method, self.runner_backend)
@@ -1344,14 +1388,16 @@ class FusedMoE(torch.nn.Module):
             return True
 
         if is_gguf_weight:
-            output_dim = getattr(param, "output_dim", None)
-            if self.moe_tp_size > 1:
-                if shard_id in ["w1", "w3", "w2"] and output_dim == 0:
-                    shard_size = loaded_weight.size(0) // self.moe_tp_size
-                    start_idx = self.moe_tp_rank * shard_size
-                    loaded_weight = loaded_weight.narrow(
-                        0, start_idx, shard_size
-                    ).clone()
+            if self.moe_tp_size > 1 and shard_id in ("w1", "w3", "w2"):
+                loaded_weight = _shard_gguf_expert_weight(
+                    loaded_weight=loaded_weight,
+                    shard_id=shard_id,
+                    w2_weight_type=(
+                        self.w2_qweight_type.weight_type if shard_id == "w2" else None
+                    ),
+                    tp_size=self.moe_tp_size,
+                    tp_rank=self.moe_tp_rank,
+                )
 
             # Store in data_container with expert/shard info
             if not hasattr(param, "expert_data_map"):
@@ -1410,6 +1456,7 @@ class FusedMoE(torch.nn.Module):
                     "CompressedTensorsWNA16MarlinMoE",
                     "CompressedTensorsWNA16MoE",
                     "CompressedTensorsWNA16TritonMoE",
+                    "CompressedTensorsWNA16DeepGemmMoE",
                 ]
             )
             and "zero" not in weight_name
@@ -1587,6 +1634,20 @@ class FusedMoE(torch.nn.Module):
 
         # Case model weights
         if "weight" in weight_name:
+            fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+            if (
+                isinstance(method, Fp8MoEMethod)
+                and method.use_mxfp8
+                and expert_data.dtype in fp8_dtypes
+                and loaded_weight.dtype not in fp8_dtypes
+            ):
+                # Once the experts are quantized in place, a plain copy would
+                # cast silently and leave the scales describing the old weights.
+                raise ValueError(
+                    f"{weight_name} is {loaded_weight.dtype}, but the MXFP8 "
+                    f"experts hold {expert_data.dtype}; an update of a quantized "
+                    "layer has to deliver the experts already quantized."
+                )
             self._load_model_weight_or_group_weight_scale(
                 shard_id=shard_id,
                 shard_dim=shard_dim,
@@ -1662,6 +1723,7 @@ class FusedMoE(torch.nn.Module):
                 in [
                     "CompressedTensorsWNA16MoE",
                     "CompressedTensorsWNA16TritonMoE",
+                    "CompressedTensorsWNA16DeepGemmMoE",
                 ]
             )
             and "zero" not in weight_name
