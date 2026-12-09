@@ -2008,7 +2008,13 @@ class SchedulerDisaggregationPrefillMixin:
         """
         for req, poll in zip(parked, polls, strict=True):
             if self.handle_pending_bootstrap(req, poll):
-                # Carries the wait event the request's result left on its sender.
+                # The sender carries the wait event of the request's result. A
+                # write-through cache first publishes the request here, so this
+                # iteration's checkpoint is the one that rebound its row.
+                if _uses_write_through_cache(self.tree_cache):
+                    req.disagg_kv_sender._next_send_wait_event = (
+                        self.disagg_prefill_result_wait_event
+                    )
                 self.send_kv(req)
 
     def process_prefill_chunk(

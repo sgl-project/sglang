@@ -1769,13 +1769,19 @@ class TestPPResultSend(CustomTestCase):
         different microbatches. ``parked``: whole's result is processed before
         its bootstrap completes, so whole is sent an iteration later, off the
         result path; "idle" pauses the result's iteration, so that it launches
-        nothing, and "busy" lets it launch."""
+        nothing, and "busy" lets it launch. "write_through": the cache publishes
+        whole only when its bootstrap completes, after chunked's first chunk."""
         loop_size = pp_size + async_batch_depth
+        write_through = parked == "write_through"
         shared = list(range(1, 9))
         arrivals = {
             0: ("whole", shared + list(range(100, 104))),
-            # Its first chunk is checkpointed right before whole's result.
-            max(1, loop_size - 2): ("chunked", shared + list(range(200, 216))),
+            # Its first chunk is checkpointed right before whole's result, or,
+            # for a write-through cache, launched in the iteration of that result.
+            loop_size - 1 if write_through else max(1, loop_size - 2): (
+                "chunked",
+                shared + list(range(200, 216)),
+            ),
         }
         topology = dict(
             pp_size=pp_size,
@@ -1790,7 +1796,18 @@ class TestPPResultSend(CustomTestCase):
             stage_kwargs.update(bootstrapped_at={"whole": loop_size})
         if parked == "idle":
             stage_kwargs.update(paused={loop_size - 1})
-        with published_topology(**topology):
+        if write_through:
+            # The chunk is checkpointed in an iteration that launches nothing.
+            stage_kwargs.update(
+                paused={loop_size}, bootstrapped_at={"whole": loop_size + 1}
+            )
+        with (
+            published_topology(**topology),
+            patch(
+                "sglang.srt.disaggregation.prefill._uses_write_through_cache",
+                return_value=write_through,
+            ),
+        ):
             stage = _PPPrefillStage(arrivals, **stage_kwargs)
             stage.run()
         slots = {"whole": set(), "chunked": set()}
@@ -1798,6 +1815,17 @@ class TestPPResultSend(CustomTestCase):
             slots[rid].add(slot)
         # One of the two rows was rebound to the other's prefix slots.
         self.assertEqual(len(slots["whole"] & slots["chunked"]), len(shared))
+        whole_writers = {writer for rid, _, writer, *_ in stage.reads if rid == "whole"}
+        launched = stage.launched_before_result["whole"]
+        if write_through:
+            # It was whole's, at its first checkpoint: onto slots written by a
+            # forward launched from the iteration of its result on.
+            self.assertGreater(max(whole_writers), launched)
+        elif loop_size >= 3:
+            # It was whole's, at its result: onto slots written by the newest
+            # forward launched before that iteration, which is not its own.
+            self.assertEqual(max(whole_writers), launched)
+            self.assertGreater(len(whole_writers), 1)
         self.assertEqual(
             {
                 (rid, writer, ordered_after)
@@ -1878,6 +1906,22 @@ class TestPPResultSend(CustomTestCase):
                         for rid, waited_for in stage.waits
                         if rid == "whole"
                     )
+                )
+
+    def test_parked_send_follows_a_checkpoint_at_bootstrap_completion(self):
+        """A write-through cache publishes a parked request only when its bootstrap
+        completes. That checkpoint, not the result's, rebinds its row, and the
+        slots may be of a chunk launched after the result was processed."""
+        for (pp_size, depth), read_done_fastpath in itertools.product(
+            self.LOOPS, (True, False)
+        ):
+            with self.subTest(
+                pp_size=pp_size,
+                async_batch_depth=depth,
+                read_done_fastpath=read_done_fastpath,
+            ):
+                self._check_shared_prefix_sends(
+                    pp_size, depth, read_done_fastpath, parked="write_through"
                 )
 
 
