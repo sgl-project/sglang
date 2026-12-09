@@ -131,5 +131,37 @@ def test_fused_qk_gemma_rmsnorm_strided_layouts(layout: str):
     torch.testing.assert_close(k_out, k_ref, atol=1e-2, rtol=1e-2)
 
 
+def test_fused_qk_gemma_rmsnorm_with_gate_strided_last_dim():
+    torch.manual_seed(42)
+    seq_len, num_heads, num_kv_heads, head_dim = 8, 4, 2, 64
+    eps = 1e-6
+
+    q_gate = torch.randn(
+        seq_len, num_heads * 2 * head_dim * 2, device=DEVICE, dtype=DTYPE
+    )[:, ::2]
+    k = torch.randn(seq_len, num_kv_heads * head_dim * 2, device=DEVICE, dtype=DTYPE)[
+        :, ::2
+    ]
+    q_weight = torch.randn(head_dim * 2, device=DEVICE, dtype=DTYPE)[::2]
+    k_weight = torch.randn(head_dim * 2, device=DEVICE, dtype=DTYPE)[::2]
+
+    q_ref, k_ref, gate_ref = reference_qk_gemma_rmsnorm_with_gate(
+        q_gate.contiguous(),
+        k.contiguous(),
+        q_weight.contiguous(),
+        k_weight.contiguous(),
+        eps,
+        head_dim,
+        num_heads,
+    )
+    q_out, k_out, gate_out = fused_qk_gemma_rmsnorm_with_gate(
+        q_gate, k, q_weight, k_weight, eps, head_dim, num_heads
+    )
+
+    torch.testing.assert_close(q_out, q_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(k_out, k_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(gate_out, gate_ref, atol=0, rtol=0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

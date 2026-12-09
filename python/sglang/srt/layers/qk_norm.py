@@ -292,7 +292,9 @@ def fused_qk_gemma_rmsnorm(
     eps: float,
     head_dim: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Gemma RMSNorm of q and k in one launch; strided inputs are read in place."""
+    """Gemma RMSNorm of q and k in one launch; row-strided inputs
+    (stride(-1) == 1) are read in place, while non-unit last-dimension strides
+    are materialized contiguously."""
     q_flat = q.reshape(-1, head_dim)
     k_flat = k.reshape(-1, head_dim)
     if q_flat.stride(-1) != 1:
