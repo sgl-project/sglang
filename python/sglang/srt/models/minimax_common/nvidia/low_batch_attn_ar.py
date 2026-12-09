@@ -5,9 +5,10 @@ kernel.
 
 ``SGLANG_MINIMAX_M3_LOW_BATCH_ATTN_AR=trtllm|mnnvl`` takes the FFN-input
 boundary of 1-32 decode / target-verify rows; anything else (and any batch
-this declines) keeps the push-plane kernel. The workspace is this module's own:
-it is not the one ``--flashinfer-allreduce-fusion-backend`` registers, so plain
-all-reduces elsewhere keep their path. Inputs and outputs stay BF16; the sum
+this declines) keeps the push-plane kernel, as does any run with
+``--enforce-disable-flashinfer-allreduce-fusion``. The workspace is this
+module's own: it is not the one ``--flashinfer-allreduce-fusion-backend``
+registers, so plain all-reduces elsewhere keep their path. Inputs and outputs stay BF16; the sum
 accumulates in FP32.
 ``SGLANG_MINIMAX_M3_LOW_BATCH_ATTN_AR_COMPARE=1`` also runs the push-plane
 kernel on eager (non-captured) calls and logs the difference.
@@ -26,61 +27,102 @@ from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
     CustomAllReduceFusion,
     _bf16_norm_gamma,
 )
+from sglang.srt.runtime_context import get_exec, get_parallel
 
 logger = logging.getLogger(__name__)
 
 MAX_ROWS = 32
 BACKENDS = ("trtllm", "mnnvl")
 _manager = None
+_backend: Optional[str] = None
 _compare_calls = 0
 _announced = False
 
 
 def backend() -> str:
-    """The selected FlashInfer backend, or "" when the switch is off."""
+    """The selected FlashInfer backend, or "" when the switch is off or
+    ``--enforce-disable-flashinfer-allreduce-fusion`` is set. Read once."""
+    global _backend
+    if _backend is not None:
+        return _backend
     name = envs.SGLANG_MINIMAX_M3_LOW_BATCH_ATTN_AR.get() or ""
     if name and name not in BACKENDS:
         raise ValueError(
             f"SGLANG_MINIMAX_M3_LOW_BATCH_ATTN_AR={name!r}: use trtllm or mnnvl"
         )
+    if name and get_exec().comm.enforce_disable_flashinfer_allreduce_fusion:
+        name = ""
+    _backend = name
     return name
 
 
 def prepare(hidden_size: int) -> bool:
     """Create the workspace on every TP rank. Call once after loading, before
-    graph capture: it rendezvouses over the TP group."""
+    graph capture: it rendezvouses over the TP group, and every rank returns
+    the same answer."""
     global _manager
     name = backend()
     if not name:
         return False
     if _manager is not None and _manager.initialized:
         return True
-    from sglang.srt.layers.flashinfer_comm_fusion import FlashInferWorkspaceManager
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.distributed.parallel_state import in_the_same_node_as
+    from sglang.srt.layers import flashinfer_comm_fusion as fi_comm
 
     tp = get_parallel().tp_group
     if tp.world_size <= 1:
         return False
-    _manager = FlashInferWorkspaceManager()
-    _manager.initialize(
-        world_size=tp.world_size,
-        rank=tp.rank_in_group,
-        max_token_num=MAX_ROWS,
-        hidden_dim=hidden_size,
-        backend=name,
-        group=tp.cpu_group,
-        dtype=torch.bfloat16,
-        use_oneshot=True,
-        device_group=tp.device_group,
-        cpu_group=tp.cpu_group,
+    # The backend and topology checks of --flashinfer-allreduce-fusion-backend;
+    # their inputs are the same on every rank.
+    multi_node = not all(in_the_same_node_as(tp.cpu_group, source_rank=0))
+    try:
+        name = fi_comm._resolve_backend(name, is_multi_node=multi_node)
+    except ValueError as error:
+        logger.warning(
+            "MiniMax-M3 low-batch attention all-reduce off: %s The push-plane "
+            "kernel keeps the boundary.",
+            error,
+        )
+        return False
+    manager = fi_comm.FlashInferWorkspaceManager()
+    # A failed workspace marks FlashInfer all-reduce unavailable process-wide;
+    # it only concerns this candidate.
+    unavailable = fi_comm._flashinfer_allreduce_unavailable
+    try:
+        manager.initialize(
+            world_size=tp.world_size,
+            rank=tp.rank_in_group,
+            max_token_num=MAX_ROWS,
+            hidden_dim=hidden_size,
+            backend=name,
+            group=tp.cpu_group,
+            dtype=torch.bfloat16,
+            use_oneshot=True,
+            device_group=tp.device_group,
+            cpu_group=tp.cpu_group,
+        )
+    finally:
+        fi_comm._flashinfer_allreduce_unavailable = unavailable
+    # Take the kernel only if every rank has its workspace: a rank on the push
+    # plane while its peers wait in the Lamport kernel hangs.
+    ready = torch.tensor(
+        [int(manager.initialized and manager.workspace is not None)],
+        dtype=torch.int32,
+        device="cpu",
     )
-    if not _manager.initialized:
+    torch.distributed.all_reduce(
+        ready, op=torch.distributed.ReduceOp.MIN, group=tp.cpu_group
+    )
+    if not ready.item():
+        manager.cleanup()
         logger.warning(
             "MiniMax-M3 low-batch attention all-reduce: the FlashInfer %s workspace "
-            "is unavailable; the push-plane kernel keeps the boundary.",
+            "is unavailable on at least one rank; the push-plane kernel keeps the "
+            "boundary.",
             name,
         )
         return False
+    _manager = manager
     logger.info(
         "MiniMax-M3 low-batch attention all-reduce: FlashInfer %s workspace of "
         "%d ranks, up to %d rows",
