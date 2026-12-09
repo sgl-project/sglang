@@ -34,14 +34,14 @@ from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.kernels.ops.kv_canary.write_ref import (
     launch_canary_write_kernel_torch_reference,
 )
-from sglang.test.ci.ci_register import register_xpu_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_xpu_ci
 
+register_cpu_ci(est_time=10, stage="base-a", runner_config="cpu")
 register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 
-pytestmark = pytest.mark.skipif(
-    not torch.xpu.is_available(), reason="the tensor fallback runs on XPU only"
-)
-_DEVICES = [torch.device("xpu")]
+_HAS_XPU = torch.xpu.is_available()
+# Verify and write are plain torch, so CPU CI catches drift from the references without an XPU.
+_DEVICES = [torch.device("cpu")] + ([torch.device("xpu")] if _HAS_XPU else [])
 _SEEDS = range(40)
 _NUM_SLOTS = 512
 # Arbitrary sentinel so untouched plan / ring entries are distinguishable from written ones.
@@ -193,9 +193,10 @@ def _plan_outputs(verify_plan: VerifyPlan, write_plan: WritePlan) -> list[torch.
     ]
 
 
-@pytest.mark.parametrize("device", _DEVICES, ids=str)
+@pytest.mark.skipif(not _HAS_XPU, reason="plan runs the Triton offsets kernel on XPU")
 @pytest.mark.parametrize("seed", _SEEDS)
-def test_plan_fallback_matches_reference(device: torch.device, seed: int) -> None:
+def test_plan_fallback_matches_reference(seed: int) -> None:
+    device = torch.device("xpu")
     rng = random.Random(seed)
     num_pool_reqs, max_len, num_kv_slots = 9, 96, 4096
     batch_size = rng.randint(1, 8)
@@ -270,8 +271,10 @@ def _make_verify_case(rng: random.Random, device: torch.device) -> _VerifyCase:
             compute_slot_hash(buf_i64, prev_slot)
         )
         prev_slot = slot
-    slots = chain_slots + rng.sample(range(_NUM_SLOTS), 40)
+    slots = chain_slots + rng.sample(range(1, _NUM_SLOTS), 40)
     rng.shuffle(slots)
+    # Keep the padding slot inside the active window (num_valid >= len(slots) // 2) so its skip is exercised.
+    slots.insert(rng.randrange(len(slots) // 2), consts.TOKEN_TO_KV_SLOT_PADDING)
 
     mode = rng.choice(list(consts.RealKvHashMode))
     sources = _random_sources(rng, mode, device)

@@ -4,7 +4,10 @@ from typing import Optional
 
 import torch
 
-from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
+from sglang.kernels.ops.kv_canary._dispatch import (
+    use_tensor_fallback,
+    use_torch_reference,
+)
 from sglang.kernels.ops.kv_canary.plan.entries_kernel import (
     launch_plan_entries_kernel,
 )
@@ -119,7 +122,7 @@ def launch_canary_plan_kernels(
 
     device = verify_plan_out.verify_slot_indices.device
     # XPU runs the Triton offsets kernel below and a tensor version of the CUDA-only entries kernel.
-    if use_torch_reference(device) and device.type != "xpu":
+    if use_torch_reference(device) and not use_tensor_fallback(device):
         from sglang.kernels.ops.kv_canary.plan_ref import (
             launch_canary_plan_kernels_torch_reference,
         )
@@ -175,7 +178,7 @@ def launch_canary_plan_kernels(
         verify_capacity=verify_capacity,
     )
 
-    if device.type == "xpu":
+    if use_tensor_fallback(device):
         from sglang.kernels.ops.kv_canary._tensor_fallback import (
             launch_plan_entries_tensor_fallback as launch_entries,
         )
