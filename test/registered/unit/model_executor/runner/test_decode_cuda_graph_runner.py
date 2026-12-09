@@ -282,7 +282,8 @@ class TestAttentionVariantSizes(CustomTestCase):
 
 class TestDraftCaptureWithMultiStepBackend(CustomTestCase):
     """EAGLE and Frozen-KV MTP draft runners capture through the shared loop with
-    a multi-step draft backend, which has no graph-variant hook."""
+    a multi-step draft backend, which has no graph-variant hook. They skip
+    DecodeCudaGraphRunner.__init__, so they have no ragged_verify_mode either."""
 
     def test_draft_capture_runs_without_backend_variants(self):
         import contextlib
@@ -312,7 +313,6 @@ class TestDraftCaptureWithMultiStepBackend(CustomTestCase):
                 )
                 runner.attn_backend = backend_cls.__new__(backend_cls)
                 runner.capture_forward_mode = ForwardMode.DECODE
-                runner.ragged_verify_mode = False
                 runner.attention_graph_variants = None
                 runner.attention_variant_sizes = None
                 captured = []

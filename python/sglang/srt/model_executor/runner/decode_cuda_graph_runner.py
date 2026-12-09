@@ -1510,14 +1510,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.attn_backend, self.capture_forward_mode
         )
         for bs in capture_range:
-            attention_batch_size = (
-                self._ragged_capture_slots(bs * self.captured_req_width)
-                if self.ragged_verify_mode
-                else bs
-            )
+            # Runners built without __init__ (draft runners) have no
+            # ragged_verify_mode; they also have no variant manager.
             backend_attention_variants = (
                 variant_manager.get_cuda_graph_capture_variants(
-                    attention_batch_size, self.capture_forward_mode
+                    (
+                        self._ragged_capture_slots(bs * self.captured_req_width)
+                        if self.ragged_verify_mode
+                        else bs
+                    ),
+                    self.capture_forward_mode,
                 )
                 if variant_manager is not None
                 else (None,)
