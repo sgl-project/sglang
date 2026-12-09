@@ -26,8 +26,7 @@ export const LLaDA21Deployment = () => {
           label: 'Flash (100B)',
           subtitle: 'MoE',
           default: false,
-          disabled: values.hardware === 'arc_b',
-          disabledReason: values.hardware === 'arc_b' ? 'LLaDA2.1-flash is not supported on BMG' : ''
+          disabled: values.hardware === 'arc_b'
         }
       ]
     }
