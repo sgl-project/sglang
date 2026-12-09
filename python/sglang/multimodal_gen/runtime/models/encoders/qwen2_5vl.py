@@ -1278,48 +1278,60 @@ class Qwen2_5_VLForConditionalGeneration(TextEncoder):
         return generated_ids
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        loaded_params: set[str] = set()
+        return load_qwen2_5_vl_weights(
+            self, weights, load_vision=self.enable_image_understanding
+        )
 
-        params_dict = dict(self.named_parameters(remove_duplicate=False))
-        for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
+
+def load_qwen2_5_vl_weights(
+    module: nn.Module,
+    weights: Iterable[Tuple[str, torch.Tensor]],
+    *,
+    load_vision: bool,
+) -> set[str]:
+    """Load HF Qwen2.5-VL weights into a module holding a ``model`` attribute."""
+    loaded_params: set[str] = set()
+
+    params_dict = dict(module.named_parameters(remove_duplicate=False))
+    for name, loaded_weight in weights:
+        if "rotary_emb.inv_freq" in name:
+            continue
+
+        name = name.replace("model.", "model.language_model.")
+        if "visual." in name:
+            if not load_vision:
                 continue
+            name = name.replace("visual.", "model.visual.")
+            name = name.replace(".attn.qkv.", ".attn.qkv_proj.")
 
-            name = name.replace("model.", "model.language_model.")
-            if "visual." in name:
-                if not self.enable_image_understanding:
+            loaded_stacked_param = False
+            for weight_name, shard_id in (
+                (".gate_proj.", 0),
+                (".up_proj.", 1),
+            ):
+                if weight_name not in name:
                     continue
-                name = name.replace("visual.", "model.visual.")
-                name = name.replace(".attn.qkv.", ".attn.qkv_proj.")
-
-                loaded_stacked_param = False
-                for weight_name, shard_id in (
-                    (".gate_proj.", 0),
-                    (".up_proj.", 1),
-                ):
-                    if weight_name not in name:
-                        continue
-                    fused_name = name.replace(weight_name, ".gate_up_proj.")
-                    if fused_name not in params_dict:
-                        continue
-                    param = params_dict[fused_name]
-                    loaded_weight = loaded_weight.to(param.dtype)
-                    param.weight_loader(param, loaded_weight, shard_id)
-                    loaded_params.add(fused_name)
-                    loaded_stacked_param = True
-                    break
-                if loaded_stacked_param:
+                fused_name = name.replace(weight_name, ".gate_up_proj.")
+                if fused_name not in params_dict:
                     continue
-            # Skip loading extra bias for GPTQ models.
-            if name.endswith(".bias") and name not in params_dict:
+                param = params_dict[fused_name]
+                loaded_weight = loaded_weight.to(param.dtype)
+                param.weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(fused_name)
+                loaded_stacked_param = True
+                break
+            if loaded_stacked_param:
                 continue
-            param = params_dict[name]
+        # Skip loading extra bias for GPTQ models.
+        if name.endswith(".bias") and name not in params_dict:
+            continue
+        param = params_dict[name]
 
-            weight_loader = getattr(param, "weight_loader", default_weight_loader)
-            loaded_weight = loaded_weight.to(param.dtype)
-            weight_loader(param, loaded_weight)
-            loaded_params.add(name)
-        return loaded_params
+        weight_loader = getattr(param, "weight_loader", default_weight_loader)
+        loaded_weight = loaded_weight.to(param.dtype)
+        weight_loader(param, loaded_weight)
+        loaded_params.add(name)
+    return loaded_params
 
 
 EntryClass = Qwen2_5_VLForConditionalGeneration
