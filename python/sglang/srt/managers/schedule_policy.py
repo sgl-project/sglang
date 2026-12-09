@@ -1122,15 +1122,16 @@ class PrefillAdder:
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
         self.dllm_config = dllm_config
+        self.mamba_page_aligned_chunks = bool(
+            tree_cache.supports_mamba() and tree_cache.supports_prefix_sharing()
+        )
         # Mamba checkpoints only land on page-aligned chunk ends.
         # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
         # ends on pages, which some batch-invariant kernels depend on.
         self.exact_chunk_fill = (
             _use_exact_chunk_fill()
             and dllm_config is None
-            and not (
-                tree_cache.supports_mamba() and tree_cache.supports_prefix_sharing()
-            )
+            and not self.mamba_page_aligned_chunks
             and not get_exec().deterministic.enable_deterministic_inference
         )
 
@@ -1776,12 +1777,15 @@ class PrefillAdder:
             )
             if _rem_tokens is None:
                 return req
-            if self.kv_shard_granule:
-                # Align the absolute boundary to keep pages within one scratch region.
+            continuation_granule = self.kv_shard_granule or (
+                self.logical_page_size if self.mamba_page_aligned_chunks else 0
+            )
+            if continuation_granule:
+                # Align the absolute boundary for sharded scratch and Mamba radix keys.
                 prefix_len = req.prefix_len
                 floored = (
                     prefix_len + _rem_tokens
-                ) // self.kv_shard_granule * self.kv_shard_granule - prefix_len
+                ) // continuation_granule * continuation_granule - prefix_len
                 if floored > 0:
                     _rem_tokens = floored
                 elif _rem_tokens < self.rem_chunk_tokens:
