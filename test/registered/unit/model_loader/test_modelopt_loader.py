@@ -1126,5 +1126,68 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
         )
 
 
+class TestModelOptQuantConfigPackedModulesMapping(CustomTestCase):
+    """`packed_modules_mapping` must stay a mapping after `__init__`."""
+
+    def test_missing_packed_modules_mapping_does_not_break_dispatch(self):
+        """A config dict without the key must not yield a `None` mapping.
+
+        `ModelOptQuantConfig.__init__` assigns the argument verbatim, so a
+        missing `packed_modules_mapping` key reaches `is_layer_skipped` as
+        `None` and raises `TypeError: argument of type 'NoneType' is not
+        iterable` on the first layer. SGLang's loader injects the key before
+        `from_config`, so this guards direct callers and unit tests.
+        """
+        quant_config = ModelOptFp4Config.from_config(
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+                "exclude_modules": [],
+            }
+        )
+
+        self.assertEqual(quant_config.packed_modules_mapping, {})
+
+        linear = ReplicatedLinear.__new__(ReplicatedLinear)
+        self.assertIsInstance(
+            quant_config.get_quant_method(linear, "model.layers.0.self_attn.q_proj"),
+            ModelOptFp4LinearMethod,
+        )
+
+    def test_explicit_none_packed_modules_mapping_does_not_break_dispatch(self):
+        quant_config = ModelOptFp4Config.from_config(
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+                "exclude_modules": [],
+                "packed_modules_mapping": None,
+            }
+        )
+
+        self.assertEqual(quant_config.packed_modules_mapping, {})
+
+        linear = ReplicatedLinear.__new__(ReplicatedLinear)
+        self.assertIsInstance(
+            quant_config.get_quant_method(linear, "model.layers.0.self_attn.q_proj"),
+            ModelOptFp4LinearMethod,
+        )
+
+    def test_provided_packed_modules_mapping_is_preserved(self):
+        mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+        quant_config = ModelOptFp4Config.from_config(
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+                "exclude_modules": [],
+                "packed_modules_mapping": mapping,
+            }
+        )
+
+        self.assertEqual(quant_config.packed_modules_mapping, mapping)
+
+
 if __name__ == "__main__":
     unittest.main()
