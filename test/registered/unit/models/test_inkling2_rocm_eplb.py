@@ -267,7 +267,7 @@ def test_logical_gate_survives_placed_state_roundtrip_and_topk_ties(tokens):
     info = _dispatch_info(list(range(NUM_EXPERTS)))
     info.partial_logical_to_all_physical_map = table
     info.partial_logical_to_all_physical_map_num_valid = torch.ones(
-        64, dtype=torch.int64
+        64, dtype=torch.int64, device="cuda"
     )
     mapped = moe.logical_to_physical(ids, info)
     assert torch.equal(order[mapped.long()], ids.long())
