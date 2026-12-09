@@ -125,6 +125,8 @@ class TestPackedMTPBroadcast(CustomTestCase):
             def pool(layers):
                 return SimpleNamespace(
                     page_size=2,
+                    start_layer=0,
+                    dtype=torch.float8_e4m3fn,
                     layer_num=layers,
                     kv_buffer=[
                         torch.zeros((8, 3), dtype=torch.uint8) for _ in range(layers)
@@ -293,6 +295,41 @@ class TestStorageSharing(CustomTestCase):
         self.assertEqual(
             keys, [f"p0_cp0_pp0_{entry.key_tag}_k", f"p1_cp0_pp0_{entry.key_tag}_k"]
         )
+
+    def test_repartitioned_pp_stage_cannot_reuse_old_layer_objects(self):
+        """PP1 keeps four local layers when (4,4,4) changes to (3,4,5)."""
+        buffers = [torch.zeros((8, 3), dtype=torch.uint8) for _ in range(4)]
+        transfer = PoolTransfer(name=PoolName.KV)
+
+        def keys(first_layer):
+            pool = SimpleNamespace(
+                page_size=2,
+                layer_num=4,
+                start_layer=first_layer,
+                dtype=torch.float8_e4m3fn,
+                kv_buffer=buffers,
+                index_k_with_scale_buffer=buffers,
+            )
+            group = _build_dsa_device_pool_group(pool, 2)
+            store = SimpleNamespace(
+                unified_suffixes=None,
+                registered_pools=group.entry_map,
+                pool_suffixes={},
+                mla_suffix="cp0_pp1",
+            )
+            local, _ = MooncakeStore._get_hybrid_page_component_keys(
+                store, ["p"], transfer
+            )
+            stage_suffix = f"cp0_pp1_{group.entry_map[PoolName.KV].key_tag}"
+            probed, _ = MooncakeStore._get_hybrid_page_component_keys(
+                store, ["p"], transfer, stage_suffix
+            )
+            self.assertEqual(local, probed)
+            return local[0]
+
+        objects = {keys(4): "old PP1"}
+        objects.setdefault(keys(3), "new PP1")
+        self.assertEqual(objects[keys(3)], "new PP1")
 
     def test_non_owner_rank_offloads_nothing(self):
         _, offload, _ = _sharing(tp_rank=3, tp_size=8, offload_owner=False)

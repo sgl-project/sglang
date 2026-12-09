@@ -38,6 +38,8 @@ class DevicePoolEntry:
         layer_mapping: dict[int, int | Sequence[int]],
         page_size: int,
         rows_are_pages: bool,
+        start_layer: int = 0,
+        storage_formats: Sequence[str] = (),
         packed: bool = True,
         tp_replicated: bool = False,
         dcp_sharded: bool = False,
@@ -70,12 +72,20 @@ class DevicePoolEntry:
 
         if not self.components or any(not component for component in self.components):
             raise ValueError(f"Device pool {name} has no storage buffers.")
-        # Storage keys carry the page layout, so writers that lay a page out
-        # differently (dtype, packed or sidecar drafts) never read each other.
+        # Byte tensors can hide different encodings, and equal-sized PP stages
+        # can own different global layers after repartitioning.
         layout = (
             packed,
             page_size,
             self._row_span,
+            tuple(storage_formats),
+            [
+                (
+                    start_layer + layer,
+                    (indices,) if isinstance(indices, int) else tuple(indices),
+                )
+                for layer, indices in sorted(layer_mapping.items())
+            ],
             [
                 [(str(buffer.dtype), tuple(buffer.shape[1:])) for buffer in component]
                 for component in self.components
@@ -374,12 +384,15 @@ def _build_deepseek_v4_device_pool_group(
                 "DeepSeek V4 SWA page size must match the tree page size: "
                 f"{kvcache.swa_page_size} != {page_size}."
             )
+        swa_formats = [swa_info.layout] * len(swa_info.buffers)
         draft_swa_buffers = []
         for pool in mtp_draft_device_pools:
             draft_swa = _dsv4_pool_infos(pool).get(PoolName.SWA)
             if draft_swa is None:
                 raise ValueError("Packed DSV4 draft requires paged SWA storage")
-            draft_swa_buffers.extend(draft_swa.buffer_info.buffers)
+            draft_info = draft_swa.buffer_info
+            draft_swa_buffers.extend(draft_info.buffers)
+            swa_formats.extend([draft_info.layout] * len(draft_info.buffers))
         swa_mapping = _with_packed_draft_mapping(
             _dsv4_transfer_layer_mapping(swa.layer_ids, kvcache.start_layer),
             target_device_layer_num=len(swa_info.buffers),
@@ -392,12 +405,14 @@ def _build_deepseek_v4_device_pool_group(
                 device_pool=kvcache.swa_kv_pool,
                 components=[[*swa_info.buffers, *draft_swa_buffers]],
                 layer_mapping=swa_mapping,
+                start_layer=kvcache.start_layer,
+                storage_formats=swa_formats,
                 page_size=page_size,
                 rows_are_pages=True,
             )
         )
 
-    def add(name, source, pool, buffers, layer_mapping):
+    def add(name, source, pool, buffers, layer_mapping, storage_formats):
         if layer_mapping:
             entries.append(
                 DevicePoolEntry(
@@ -406,6 +421,8 @@ def _build_deepseek_v4_device_pool_group(
                     device_pool=pool,
                     components=[list(buffers)],
                     layer_mapping=layer_mapping,
+                    start_layer=kvcache.start_layer,
+                    storage_formats=storage_formats,
                     page_size=page_size,
                     rows_are_pages=True,
                 )
@@ -420,6 +437,7 @@ def _build_deepseek_v4_device_pool_group(
                 pool,
                 info.buffer_info.buffers,
                 _dsv4_transfer_layer_mapping(info.layer_ids, kvcache.start_layer),
+                (info.buffer_info.layout,),
             )
 
     add_region(PoolName.DEEPSEEK_V4_C4, kvcache.c4_kv_pool)
@@ -433,7 +451,14 @@ def _build_deepseek_v4_device_pool_group(
     for name, device_pool, buffers, layer_mapping in _dsv4_low_ratio_regions(
         kvcache, infos, page_size
     ):
-        add(name, PoolName.KV, device_pool, buffers, layer_mapping)
+        add(
+            name,
+            PoolName.KV,
+            device_pool,
+            buffers,
+            layer_mapping,
+            (infos[name].buffer_info.layout,),
+        )
 
     # fp8 two-pool unified_kv: one row index addresses both kv_buffer (fp8 nope) and
     # kv_buffer_rope (bf16 rope); shipping nope alone restores 512 of every 640
@@ -458,6 +483,7 @@ def _build_deepseek_v4_device_pool_group(
             pool,
             [info.pages for info in state.buffer_info.states],
             _dsv4_transfer_layer_mapping(state.layer_ids, kvcache.start_layer),
+            tuple(str(item.dtype) for item in state.buffer_info.states),
         )
     if swa is None and any(
         entry.indices_from_pool == PoolName.SWA for entry in entries
@@ -523,6 +549,12 @@ def _build_dsa_device_pool_group(
             indices_from_pool=PoolName.KV,
             device_pool=kvcache,
             components=[[*kvcache.kv_buffer, *draft_kv_buffers]],
+            start_layer=kvcache.start_layer,
+            storage_formats=[
+                str(pool.dtype)
+                for pool in (kvcache, *mtp_draft_device_pools)
+                for _ in pool.kv_buffer
+            ],
             layer_mapping=layer_mapping,
             page_size=page_size,
             rows_are_pages=False,
@@ -532,6 +564,7 @@ def _build_dsa_device_pool_group(
             indices_from_pool=PoolName.KV,
             device_pool=kvcache,
             components=[[*kvcache.index_k_with_scale_buffer, *draft_indexer_buffers]],
+            start_layer=kvcache.start_layer,
             layer_mapping=layer_mapping,
             page_size=page_size,
             rows_are_pages=True,
@@ -565,6 +598,7 @@ def _mha_device_pool_entry(
     page_size: int,
     indices_from_pool: PoolName | None = None,
     draft_pools: Sequence[Any] = (),
+    start_layer: int = 0,
 ) -> DevicePoolEntry:
     from sglang.srt.mem_cache.memory_pool import MHATokenToKVPoolMXFP8
 
@@ -602,6 +636,10 @@ def _mha_device_pool_entry(
         indices_from_pool=indices_from_pool or name,
         device_pool=pool,
         components=[buffers],
+        start_layer=start_layer,
+        storage_formats=[
+            str(p.dtype) for p in (pool, *draft_pools) for _ in p.k_buffer
+        ],
         layer_mapping=_with_draft_buffers(
             {
                 layer: tuple(part * num_layers + index for part in range(len(parts)))
@@ -692,6 +730,7 @@ def _mamba_device_pool_entry(
         indices_from_pool=PoolName.MAMBA,
         device_pool=mamba_pool,
         components=components,
+        start_layer=start_layer,
         layer_mapping=_with_draft_buffers(
             _stage_local_layer_mapping(state.layer_map, start_layer),
             range(num_target_layers, num_target_layers + num_draft_layers),
@@ -738,6 +777,7 @@ def _build_mamba_swa_device_pool_group(
             full_mapping,
             page_size,
             draft_pools=kv_drafts,
+            start_layer=kvcache.start_layer,
         ),
         _mha_device_pool_entry(
             PoolName.SWA,
@@ -745,6 +785,7 @@ def _build_mamba_swa_device_pool_group(
             swa_mapping,
             page_size,
             draft_pools=swa_drafts,
+            start_layer=kvcache.start_layer,
         ),
         _mamba_device_pool_entry(
             params.token_to_kv_pool_allocator.state,
@@ -819,6 +860,12 @@ def _build_mamba_device_pool_group(
             indices_from_pool=PoolName.KV,
             device_pool=full_kv_pool,
             components=[[*full_buffers, *draft_buffers]],
+            start_layer=kvcache.start_layer,
+            storage_formats=[
+                str(pool.dtype)
+                for pool in (full_kv_pool, *draft_pools)
+                for _ in pool.kv_buffer
+            ],
             layer_mapping=_with_draft_buffers(
                 full_mapping,
                 range(len(full_buffers), len(full_buffers) + len(draft_buffers)),
@@ -876,6 +923,7 @@ def _build_mamba_device_pool_group(
                     components=[
                         [buffers[layer] for layer in active] + draft_indexer_buffers
                     ],
+                    start_layer=kvcache.start_layer,
                     layer_mapping=indexer_mapping,
                     page_size=page_size // dcp_size,
                     rows_are_pages=True,
@@ -917,6 +965,8 @@ def _sidecar_draft_entries(
             raise ValueError("Draft KV has more layers than the target transfers.")
         # Draft depth i waits on the tail transfer layer carrying its KV.
         offset = num_layers - draft_pool.layer_num
+        # Transfer layers are shifted to the target tail; key the actual draft depths.
+        start_layer = draft_pool.start_layer - offset
         layer_mapping = {offset + layer: layer for layer in range(draft_pool.layer_num)}
         if type(draft_pool) is MLATokenToKVPool:
             entry = DevicePoolEntry(
@@ -924,6 +974,8 @@ def _sidecar_draft_entries(
                 indices_from_pool=PoolName.KV,
                 device_pool=draft_pool,
                 components=[draft_pool.kv_buffer],
+                start_layer=start_layer,
+                storage_formats=(str(draft_pool.dtype),),
                 layer_mapping=layer_mapping,
                 page_size=draft_page_size,
                 rows_are_pages=False,
@@ -938,6 +990,7 @@ def _sidecar_draft_entries(
                 layer_mapping,
                 page_size,
                 indices_from_pool=PoolName.KV,
+                start_layer=start_layer,
             )
         entries.append(entry)
     return entries
@@ -976,6 +1029,7 @@ def _build_minimax_m3_nvfp4_device_pool_group(
             indices_from_pool=PoolName.KV,
             device_pool=main_pool,
             components=[main_pool.rows],
+            start_layer=kvcache.start_layer,
             layer_mapping={layer: layer for layer in range(main_pool.layer_num)},
             page_size=page_size,
             rows_are_pages=True,
@@ -985,6 +1039,7 @@ def _build_minimax_m3_nvfp4_device_pool_group(
             indices_from_pool=PoolName.KV,
             device_pool=index_pool,
             components=[index_pool.rows],
+            start_layer=kvcache.start_layer,
             layer_mapping={
                 layer_id - kvcache.start_layer: index
                 for layer_id, index in kvcache.index_k_layer_id_mapping.items()
