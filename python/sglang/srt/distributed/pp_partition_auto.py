@@ -58,7 +58,9 @@ class PPPartitionCostModel(
     layer_cost: Dict[str, float] = {}
     first_stage_cost: float = 0.0
     last_stage_cost: float = 0.0
-    # 1% is an ad hoc margin above the description's two-GPU burn noise (~0.1%).
+    # 1% is an ad hoc margin. On one node of four GB300, a GPU's burn moved by up to
+    # 1.2% between two burns 10 minutes apart (1.8% over three), as much as the GPUs
+    # differ, so between near-equal GPUs the split can follow the burn.
     min_gain: float = 0.01
     # KV capacity bound, on when kv_bytes_per_token is set: a stage's KV token
     # capacity is what its static memory holds after weights and per-layer state.
