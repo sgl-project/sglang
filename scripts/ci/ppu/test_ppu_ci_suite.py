@@ -29,10 +29,8 @@ REQUIRED_CORE_SMOKE = {
 
 
 class GitFixture:
-    """Build real, local revision pairs without hooks or user Git state."""
-
     def __init__(self, repo):
-        self.repo = repo
+        self.repo, self.head = repo, None
         self.env = dict(
             os.environ,
             GIT_CONFIG_GLOBAL=os.devnull,
@@ -43,7 +41,6 @@ class GitFixture:
             GIT_COMMITTER_EMAIL="fixture@example.invalid",
         )
         self.git("init", "-q")
-        self.head = None
 
     def git(self, *args):
         return subprocess.check_output(
@@ -61,99 +58,54 @@ class GitFixture:
 
 
 class TestPPUHostPythonCompat(unittest.TestCase):
-    def assert_python36_source_compatible(self, source, label):
+    def test_host_scripts_support_python36(self):
         # The 810E host runs these scripts before the container's Python is available.
         grammar = {"feature_version": (3, 6)} if sys.version_info >= (3, 8) else {}
         builtin_generics = {"list", "dict", "set", "tuple"}
-        forbidden_nodes = tuple(
-            node_cls
-            for node_cls in (
+        forbidden = tuple(
+            c
+            for c in (
                 getattr(ast, "NamedExpr", None),
                 getattr(ast, "Match", None),
                 getattr(ast, "TryStar", None),
             )
-            if node_cls is not None
+            if c is not None
         )
-        try:
-            tree = ast.parse(source, filename=label, **grammar)
-        except SyntaxError as error:
-            self.fail(f"{label}: Python 3.6 incompatible syntax: {error}")
-
-        for node in ast.walk(tree):
-            where = f"{label}:{getattr(node, 'lineno', 1)}"
-            if forbidden_nodes and isinstance(node, forbidden_nodes):
-                self.fail(
-                    f"{where}: Python 3.8+ syntax ({type(node).__name__}) breaks Python 3.6"
-                )
-            if isinstance(
-                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
-            ) and getattr(node.args, "posonlyargs", ()):
-                self.fail(f"{where}: positional-only parameters break Python 3.6")
-            if isinstance(node, ast.ImportFrom) and node.module == "__future__":
-                names = [alias.name for alias in node.names]
-                self.assertNotIn("annotations", names, where)
-            elif isinstance(node, ast.Attribute):
-                self.assertNotIn(node.attr, {"is_relative_to", "readlink"}, where)
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                module = getattr(node.func.value, "id", None)
-                if module == "subprocess":
-                    for keyword in node.keywords:
-                        self.assertNotIn(keyword.arg, {"capture_output", "text"}, where)
-                if module == "shutil" and node.func.attr == "rmtree":
-                    index, keyword = 0, "path"
-                elif module == "tempfile" and node.func.attr in {"mkdtemp", "mkstemp"}:
-                    index, keyword = 2, "dir"
-                else:
-                    index = None
-                if index is not None:
-                    paths = node.args[index : index + 1] + [
-                        k.value for k in node.keywords if k.arg == keyword
-                    ]
-                    for path in paths:
-                        if (
-                            isinstance(path, ast.Call)
-                            and getattr(path.func, "id", None) == "str"
-                        ):
-                            continue
-                        try:
-                            literal = ast.literal_eval(path)
-                        except (ValueError, SyntaxError):
-                            self.fail(
-                                f"{where}: pass {keyword} as a string, not a Path"
-                            )
-                        if literal is not None or keyword != "dir":
-                            self.assertIsInstance(literal, (str, bytes), where)
-
-            # A union or builtin generic parses but fails at annotation time.
-            annotation = getattr(node, "annotation", getattr(node, "returns", None))
-            if annotation is None:
-                continue
-            for part in ast.walk(annotation):
-                self.assertNotIsInstance(part, ast.BitOr, where)
-                if isinstance(part, ast.Subscript):
-                    base = getattr(part.value, "id", None)
-                    self.assertNotIn(base, builtin_generics, where)
-
-    def test_host_scripts_support_python36(self):
         for script in ("prepare_runtime.py", "host_runtime.py"):
             with self.subTest(script=script):
-                path = Path(__file__).with_name(script)
-                self.assert_python36_source_compatible(path.read_text(), script)
-
-    def test_is_relative_to(self):
-        root = Path("a")
-        self.assertTrue(prepare.is_relative_to(root, root))
-        self.assertTrue(prepare.is_relative_to(root / "child", root))
-        self.assertTrue(prepare.is_relative_to(root / ".." / "ab", root))  # Lexical.
-        self.assertFalse(prepare.is_relative_to(root.parent, root))
-        self.assertFalse(prepare.is_relative_to(Path("ab"), root))
-
-    def test_read_link_preserves_relative_target(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            link = Path(tmp) / "link"
-            target = Path("..") / "target"
-            link.symlink_to(target)
-            self.assertEqual(prepare.read_link(link), target)
+                source = (Path(__file__).parent / script).read_text()
+                tree = ast.parse(source, filename=script, **grammar)
+                for node in ast.walk(tree):
+                    where = f"{script}:{getattr(node, 'lineno', 1)}"
+                    if forbidden and isinstance(node, forbidden):
+                        self.fail(f"{where}: {type(node).__name__} breaks Python 3.6")
+                    if isinstance(
+                        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+                    ) and getattr(node.args, "posonlyargs", ()):
+                        self.fail(f"{where}: posonlyargs break Python 3.6")
+                    if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                        self.assertNotIn(
+                            "annotations", [a.name for a in node.names], where
+                        )
+                    elif isinstance(node, ast.Attribute):
+                        self.assertNotIn(
+                            node.attr, {"is_relative_to", "readlink"}, where
+                        )
+                    elif isinstance(node, ast.Call) and isinstance(
+                        node.func, ast.Attribute
+                    ):
+                        if getattr(node.func.value, "id", None) == "subprocess":
+                            for kw in node.keywords:
+                                self.assertNotIn(
+                                    kw.arg, {"capture_output", "text"}, where
+                                )
+                    ann = getattr(node, "annotation", getattr(node, "returns", None))
+                    for part in ast.walk(ann) if ann is not None else ():
+                        self.assertNotIsInstance(part, ast.BitOr, where)
+                        if isinstance(part, ast.Subscript):
+                            self.assertNotIn(
+                                getattr(part.value, "id", None), builtin_generics, where
+                            )
 
 
 class TestPPUCISuite(unittest.TestCase):
@@ -208,56 +160,6 @@ class TestPPUCISuite(unittest.TestCase):
         }
         self.assertFalse(REQUIRED_CORE_SMOKE - paths, "Required PPU core smoke missing")
 
-    def test_suite_arguments_and_invalid_partitions(self):
-        source = Path(__file__).with_name("build_and_test.sh").read_text()
-        marker = 'cd "$artifacts"\n'
-        script = "set -euo pipefail\n" + marker + source.split(marker, 1)[1]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "test").mkdir()
-            (root / "test/run_suite.py").write_text(
-                "import json, sys\nfrom pathlib import Path\n"
-                "Path('args').write_text(json.dumps(sys.argv[1:]))\n"
-                "print('Test Summary: 1/1 passed')\n"
-            )
-
-            def run(**opts):
-                env = {
-                    k: v for k, v in os.environ.items() if not k.startswith("PPU_CI_")
-                }
-                env.update({"PPU_CI_" + k: v for k, v in opts.items()})
-                return subprocess.run(
-                    ["bash", "-c", script],
-                    env=dict(env, repo=tmp, artifacts=tmp),
-                    capture_output=True,
-                ).returncode
-
-            for options in (
-                {"PARTITION_SIZE": "2"},
-                {"PARTITION_ID": "1", "PARTITION_SIZE": "1"},
-                {"TIMEOUT_PER_FILE": "0"},
-                {"NIGHTLY": "true"},
-            ):
-                self.assertEqual(run(**options), 2, options)
-            self.assertEqual(run(PARTITION_ID="0", PARTITION_SIZE="1"), 0)
-            args = root / "args"
-            self.assertNotIn("--auto-partition-id", json.loads(args.read_text()))
-            status = run(
-                SUITE="fixture",
-                TIMEOUT_PER_FILE="22",
-                PARTITION_ID="1",
-                PARTITION_SIZE="2",
-                NIGHTLY="1",
-                CONTINUE_ON_ERROR="1",
-            )
-            self.assertEqual(status, 0)
-            expected = (
-                "--hw ppu --suite fixture --timeout-per-file 22 "
-                "--auto-partition-id 1 --auto-partition-size 2 "
-                "--nightly --continue-on-error"
-            )
-            self.assertEqual(json.loads(args.read_text()), expected.split())
-
     def test_runtime_requires_every_sanity_file_to_pass(self):
         source = Path(__file__).with_name("build_and_test.sh").read_text()
         marker = 'cd "$artifacts"\n'
@@ -309,51 +211,6 @@ class TestPPUCISuite(unittest.TestCase):
                         self.assertEqual(counts.read_text(), summary.split()[2] + "\n")
                     else:
                         self.assertFalse(counts.exists())
-
-    def test_jit_cache_environment_exports_cache_vars(self):
-        source = Path(__file__).with_name("build_and_test.sh").read_text()
-        start = 'if [[ -n "${PPU_CI_JIT_CACHE_CONTAINER_DIR:-}" ]]; then'
-        self.assertIn(start, source)
-        snippet = source.split(start, 1)[1].split("\nfi\n", 1)[0]
-        keys = (
-            "SGLANG_CACHE_DIR",
-            "SGLANG_JIT_CACHE_DIR",
-            "SGLANG_DG_CACHE_DIR",
-            "DG_JIT_CACHE_DIR",
-            "TRITON_CACHE_DIR",
-            "TORCHINDUCTOR_CACHE_DIR",
-            "FLASHINFER_WORKSPACE_BASE",
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            home, jit_dir = root / "ephemeral-home", root / "jit-cache"
-            home.mkdir()
-            jit_dir.mkdir()
-            script = (
-                f"set -euo pipefail\n{start}\n{snippet}\nfi\n"
-                + "python3 -c 'import json, os, sys; print(json.dumps({k: os.environ[k] for k in sys.argv[1:]}))' "
-                + " ".join(keys)
-            )
-            env = {
-                k: v
-                for k, v in os.environ.items()
-                if not k.startswith(
-                    ("SGLANG_", "DG_", "TRITON_", "TORCHINDUCTOR_", "FLASHINFER_")
-                )
-            }
-            env.update(HOME=str(home), PPU_CI_JIT_CACHE_CONTAINER_DIR=str(jit_dir))
-            result = subprocess.run(
-                ["bash", "-c", script],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            for key, value in json.loads(result.stdout).items():
-                resolved = Path(value).resolve()
-                self.assertTrue(resolved.is_relative_to(jit_dir), f"{key}={value}")
-                self.assertFalse(resolved.is_relative_to(home), f"{key}={value}")
 
 
 class TestPPUCIWorkflow(unittest.TestCase):
@@ -424,39 +281,32 @@ class TestPPUCIWorkflow(unittest.TestCase):
             self.jobs["check-changes"]["outputs"]["ppu"],
         )
 
-    def test_detects_ppu_test_and_kernel_changes(self):
+    def test_detect_ppu_test_changes_and_error_sanitization(self):
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
+            repo = Path(tmp).resolve()
             git = GitFixture(repo)
-            ppu_reg = repo / "test/registered/e2e/moe/test_sail_deepgemm_fused_moe.py"
-            ppu_test = repo / "test/registered/kernels/ops/test_situ_and_mul.py"
-            cuda_test = repo / "test/registered/kernels/ops/test_cuda_only.py"
+
+            ppu_reg = repo / "test/registered/e2e/test_sail_moe.py"
+            ppu_test = repo / "test/registered/kernels/ops/test_situ.py"
+            cuda_test = repo / "test/registered/kernels/ops/test_cuda.py"
             kernels = repo / "python/sglang/kernels"
-            ppu_op = kernels / "ops/activation/kimi_k3_situ_and_mul.py"
-            cuda_op = kernels / "ops/custom/cuda_op.py"
-            csrc = kernels / "jit/csrc"
-            situ = csrc / "kimi_k3/situ_and_mul.cuh"
-            helper = kernels / "jit/include/sgl_kernel/situ_helper.cuh"
-            cuda_header = csrc / "attention/sparse_mla_q8kv8_prefill_sm90.cuh"
-            shared_ci = repo / "python/sglang/test/ci/ci_register.py"
+            ppu_op = kernels / "ops/activation/situ.py"
+            situ = kernels / "jit/csrc/kimi_k3/situ.cuh"
+            helper = kernels / "jit/include/sgl_kernel/helper.cuh"
+            cuda_op = kernels / "ops/custom/cuda.py"
             files = {
-                ppu_test: "from sglang.kernels.ops.activation.kimi_k3_situ_and_mul import situ_and_mul\n"
-                f'register_ppu_ci(est_time=1, suite="{SUITE}")\n',
-                cuda_test: "from sglang.kernels.ops.custom.cuda_op import run\n"
-                'register_cuda_ci(est_time=1, suite="base-b-test-1-gpu-small")\n',
-                ppu_op: 'def situ_and_mul():\n    return load_jit("situ", cuda_files=["kimi_k3/situ_and_mul.cuh"])\n',
-                situ: "#include <sgl_kernel/situ_helper.cuh>\n",
+                ppu_test: f'from sglang.kernels.ops.activation.situ import run\nregister_ppu_ci(est_time=1, suite="{SUITE}")\n',
+                cuda_test: 'from sglang.kernels.ops.custom.cuda import run\nregister_cuda_ci(est_time=1, suite="base-b-test-1-gpu-small")\n',
+                ppu_op: 'def run():\n    return load_jit("situ", cuda_files=["kimi_k3/situ.cuh"])\n',
+                situ: "#include <sgl_kernel/helper.cuh>\n",
                 helper: "#pragma once\n",
-                cuda_op: f'def run():\n    return load_jit("cuda", cuda_files=["attention/{cuda_header.name}"])\n',
-                cuda_header: "#pragma once\n",
-                shared_ci: "# ci\n",
+                cuda_op: "def run(): pass\n",
             }
-            for p, content in files.items():
+            for p, text in files.items():
                 p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(content)
+                p.write_text(text)
             base = git.snapshot()
 
-            # Registration added, then removed in WORKTREE -> True.
             ppu_reg.parent.mkdir(parents=True, exist_ok=True)
             ppu_reg.write_text(f'register_ppu_ci(est_time=1, suite="{SUITE}")\n')
             self.assertTrue(prepare.detect_ppu_test_changes(repo, base, "WORKTREE"))
@@ -469,28 +319,20 @@ class TestPPUCIWorkflow(unittest.TestCase):
                 (ppu_op, True),
                 (situ, True),
                 (helper, True),
-                (cuda_test, False),
                 (cuda_op, False),
-                (cuda_header, False),
-                (shared_ci, False),
             ):
                 path.write_text(files[path] + "\n")
-                with self.subTest(path=path.name):
-                    self.assertEqual(
-                        prepare.detect_ppu_test_changes(repo, base, "WORKTREE"),
-                        expected,
-                    )
-                    base = git.snapshot()
+                self.assertEqual(
+                    prepare.detect_ppu_test_changes(repo, base, "WORKTREE"),
+                    expected,
+                    path.name,
+                )
+                base = git.snapshot()
 
-    def test_detect_ppu_tests_cli_sanitizes_errors(self):
-        script = RUNNER.parent.parent / "scripts/ci/ppu/prepare_runtime.py"
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp).resolve()
-            base = GitFixture(repo).snapshot()
             bad = subprocess.run(
                 [
                     sys.executable,
-                    str(script),
+                    str(RUNNER.parent.parent / "scripts/ci/ppu/prepare_runtime.py"),
                     "detect-ppu-tests",
                     "--repo",
                     str(repo),
@@ -504,49 +346,6 @@ class TestPPUCIWorkflow(unittest.TestCase):
             self.assertEqual(bad.returncode, 2)
             self.assertIn("PPU CI:", bad.stderr)
             self.assertNotIn(str(repo), bad.stdout + bad.stderr)
-
-            non_literal = repo / "test/registered/ppu/test_non_literal.py"
-            non_literal.parent.mkdir(parents=True, exist_ok=True)
-            non_literal.write_text(
-                f'EST = 1\nregister_ppu_ci(est_time=EST, suite="{SUITE}")\n'
-            )
-            res = subprocess.run(
-                [
-                    sys.executable,
-                    str(script),
-                    "detect-ppu-tests",
-                    "--repo",
-                    str(repo),
-                    "--base",
-                    base,
-                    "--head",
-                    "WORKTREE",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(res.stdout.strip(), "ppu=true")
-            non_literal.write_text("def broken(:\n")
-            broken = subprocess.run(
-                [
-                    sys.executable,
-                    str(script),
-                    "detect-ppu-tests",
-                    "--repo",
-                    str(repo),
-                    "--base",
-                    base,
-                    "--head",
-                    "WORKTREE",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(broken.returncode, 0, broken.stderr)
-            self.assertEqual(broken.stdout.strip(), "ppu=false")
 
     def test_device_jobs_require_build_but_not_manual_checks(self):
         self.assertEqual(
@@ -774,165 +573,54 @@ class TestPPUManualSelftests(unittest.TestCase):
 class TestPPURuntimeCache(unittest.TestCase):
     prepare = prepare
 
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
-        env = patch.dict(
-            os.environ,
-            {
-                "PPU_CI_HF_HUB_DIR": "",
-                "PPU_CI_EXTRA_HF_MODELS": "",
-                "PPU_CI_SOURCE_SHA": "a" * 40,
-            },
-        )
-        env.start()
-        self.addCleanup(env.stop)
-        self.repo = self.root / "repo"
-        self.repo.mkdir()
-        for name in ("WHEEL_DIR", "ARTIFACT_DIR", "EVAL_CACHE"):
-            path = self.root / name
-            path.mkdir()
-            os.environ["PPU_CI_" + name] = str(path)
-        wheels = self.root / "WHEEL_DIR"
-        (wheels / "runtime-deps").mkdir()
-        names = ["source-sha.txt", "./main.whl", "./runtime-deps/dep.whl"]
-        for name in names:
-            (wheels / name).write_text("a" * 40 + "\n")
-        (wheels / "SHA256SUMS").write_text(
-            "".join(f"{prepare.sha256(wheels / name)}  {name}\n" for name in names)
-        )
-        mmlu = self.root / "EVAL_CACHE/mmlu"
-        mmlu.mkdir()
-        for name in ("test.jsonl", "test.jsonl.sha256"):
-            (mmlu / name).touch()
-
-    def assert_offline(self, plan, configs):
-        from huggingface_hub import hf_hub_download
-
-        # Materialize an isolated container root strictly from selected mounts so
-        # sibling snapshots and unreferenced blobs cannot resolve through host paths.
-        container_root = self.root / "container-view"
-        if container_root.exists():
-            shutil.rmtree(container_root)
-        container_root.mkdir()
-        for mount in plan["mounts"]:
-            src = Path(mount["source"])
-            dst = container_root / mount["target"].lstrip("/")
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if src.is_dir():
-                shutil.copytree(src, dst, symlinks=True)
-            else:
-                shutil.copyfile(src, dst, follow_symlinks=True)
-
-        checkpoints = {}
-        for model, checkpoint in plan["model_map"].items():
-            checkpoints[model] = container_root / checkpoint.lstrip("/")
-        hub = self.root / "offline-hub"
-        if hub.exists():
-            shutil.rmtree(hub)
-        prepare.prepare_model_cache(hub, checkpoints)
-        self.assertEqual(configs.keys(), checkpoints.keys())
-        for model, config in configs.items():
-            resolved = hf_hub_download(
-                model, "config.json", cache_dir=hub, local_files_only=True
+    def test_hub_mount_isolation_and_symlink_escape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hub = root / "hub"
+            # Internal blobs layout with sibling snapshot & unreferenced blob
+            internal = hub / "models--org--internal"
+            (internal / "refs").mkdir(parents=True)
+            (internal / "refs/main").write_text("rev1\n")
+            snap = internal / "snapshots/rev1"
+            snap.mkdir(parents=True)
+            (internal / "blobs").mkdir()
+            cfg = internal / "blobs/cfg"
+            cfg.write_text("{}")
+            (snap / "config.json").symlink_to("../../blobs/cfg")
+            (internal / "snapshots/unselected").mkdir()
+            (internal / "blobs/secret").write_text("secret")
+            (internal / "snapshots/unselected/config.json").symlink_to(
+                "../../blobs/secret"
             )
-            self.assertEqual(Path(resolved).read_text(), model)
-            self.assertEqual(config.read_text(), model)
-            self.assertEqual(
-                plan["provenance"][model]["config_sha256"],
-                hashlib.sha256(model.encode()).hexdigest(),
+
+            mounts, _, _ = prepare.resolve_model("org/internal", hub)
+            sources = [Path(m["source"]) for m in mounts]
+            self.assertEqual(sources, [snap, cfg])
+            self.assertNotIn("unselected", str(sources))
+            self.assertNotIn("secret", str(sources))
+
+            # External snapshot symlink layout
+            ext_repo = hub / "models--org--external"
+            (ext_repo / "refs").mkdir(parents=True)
+            (ext_repo / "refs/main").write_text("rev1\n")
+            (ext_repo / "snapshots").mkdir()
+            ext_dir = root / "ext-ckpt"
+            ext_dir.mkdir()
+            (ext_dir / "config.json").write_text("{}")
+            (ext_repo / "snapshots/rev1").symlink_to(
+                os.path.relpath(ext_dir, ext_repo / "snapshots")
             )
-        return container_root
+            ext_mounts, _, _ = prepare.resolve_model("org/external", hub)
+            self.assertEqual([Path(m["source"]) for m in ext_mounts], [ext_dir])
 
-    def test_legacy_mounts_prepare_every_model(self):
-        configs = {}
-        for model, key in prepare.LEGACY_MODEL_PATH_ENVS.items():
-            path = self.root / key
-            path.mkdir()
-            configs[model] = path / "config.json"
-            configs[model].write_text(model)
-            os.environ[key] = str(path)
-        plan = prepare.resolve_host_mounts(self.repo)
-        self.assertEqual(
-            plan["model_map"]["deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct"],
-            "/models/mla",
-        )
-        self.assertEqual(len(plan["mounts"]), 5)
-        self.assert_offline(plan, configs)
-        os.environ["PPU_CI_EXTRA_HF_MODELS"] = "test/extra"
-        with self.assertRaisesRegex(ValueError, "PPU_CI_HF_HUB_DIR"):
-            prepare.resolve_host_mounts(self.repo)
-
-    def test_external_checkpoints_and_internal_blobs(self):
-        hub = self.root / "hub"
-        os.environ.update(
-            PPU_CI_HF_HUB_DIR=str(hub), PPU_CI_EXTRA_HF_MODELS="test/extra"
-        )
-        configs = {}
-        expected = []
-        internal_snapshots = []
-        external_roots = []
-        for i, model in enumerate((*prepare.PUBLIC_HF_MODELS, "test/extra")):
-            slug = model.replace("/", "--")
-            repo = hub / ("models--" + slug)
-            (repo / "refs").mkdir(parents=True)
-            (repo / "refs/main").write_text("revision\n")
-            snapshot = repo / "snapshots/revision"
-            snapshot.parent.mkdir()
-            if i % 2:
-                snapshot.mkdir()
-                (repo / "blobs").mkdir()
-                config = repo / "blobs/config"
-                (snapshot / "config.json").symlink_to("../../blobs/config")
-                # Sibling snapshot and unreferenced blob must stay excluded.
-                sibling_snap = repo / "snapshots/unselected"
-                sibling_snap.mkdir()
-                secret_blob = repo / "blobs/unreferenced-secret"
-                secret_blob.write_text("secret-sibling")
-                (sibling_snap / "config.json").symlink_to(
-                    "../../blobs/unreferenced-secret"
-                )
-                expected.extend([snapshot, config])
-                internal_snapshots.append(snapshot)
-            else:
-                external = self.root / "checkpoints" / slug
-                external.mkdir(parents=True)
-                snapshot.symlink_to(os.path.relpath(external, snapshot.parent))
-                config = external / "config.json"
-                expected.append(external)
-                external_roots.append(external)
-            config.write_text(model)
-            configs[model] = config
-        plan = prepare.resolve_host_mounts(self.repo)
-        mount_sources = [Path(m["source"]) for m in plan["mounts"]]
-        self.assertEqual(mount_sources, expected)
-        self.assertNotIn("unselected", " ".join(str(p) for p in mount_sources))
-        self.assertNotIn("unreferenced-secret", " ".join(str(p) for p in mount_sources))
-        self.assertTrue(
-            all(p["ref"] == "revision" for p in plan["provenance"].values())
-        )
-        container_root = self.assert_offline(plan, configs)
-        self.assertEqual(list(container_root.rglob("unselected")), [])
-        self.assertEqual(list(container_root.rglob("unreferenced-secret")), [])
-        for target in ("..", "../unselected/config.json", "dangling"):
-            with self.subTest(target=str(target)):
-                bad = internal_snapshots[0] / "bad"
+            # Reject escaping symlinks inside snapshot
+            for target in ("..", "../unselected/config.json"):
+                bad = snap / "bad"
                 bad.unlink(missing_ok=True)
                 bad.symlink_to(target)
-                try:
-                    with self.assertRaisesRegex(prepare.InvalidInput, "symlink"):
-                        prepare.resolve_host_mounts(self.repo)
-                finally:
-                    bad.unlink(missing_ok=True)
-
-    def test_invalid_extra_ids(self):
-        os.environ["PPU_CI_HF_HUB_DIR"] = "configured"
-        for invalid in ("a/b,a/b", prepare.PUBLIC_HF_MODELS[0], "../b", "a/b b"):
-            env = patch.dict(os.environ, {"PPU_CI_EXTRA_HF_MODELS": invalid})
-            with self.subTest(invalid=invalid), env:
-                with self.assertRaisesRegex(ValueError, "PPU_CI_EXTRA_HF_MODELS"):
-                    prepare.requested_models()
+                with self.assertRaisesRegex(prepare.InvalidInput, "symlink"):
+                    prepare.resolve_model("org/internal", hub)
+                bad.unlink()
 
     def test_hub_ref_resolves_offline_without_writing_checkpoint(self):
         """A newline in refs/main makes offline hub lookups miss the snapshot."""

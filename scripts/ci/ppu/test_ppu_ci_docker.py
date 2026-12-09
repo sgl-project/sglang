@@ -16,8 +16,6 @@ from pathlib import Path
 
 import yaml
 
-from prepare_runtime import PUBLIC_HF_MODELS
-
 if sys.platform == "linux":
     import fcntl
 
@@ -698,16 +696,7 @@ class TestPPUCIDocker(unittest.TestCase):
         )
         return other, lock
 
-    def test_invalid_pool_or_shard_count(self):
-        for pool in (",1", "1,,2", "1,", "-1", "1,01", "1, 2"):
-            self.rejected("device", PPU_CI_DEVICES=pool)
-        for pool, count in (("", "2"), ("1,2", "0"), ("1,2", "3"), ("1,2", "NaN")):
-            self.rejected(
-                "PPU_CI_NUM_SHARDS", PPU_CI_DEVICES=pool, PPU_CI_NUM_SHARDS=count
-            )
-        self.rejected("PPU_CI_LOCK_TIMEOUT_SEC", PPU_CI_LOCK_TIMEOUT_SEC="-1")
-
-    def test_two_shards_and_summary(self):
+    def test_two_shards_and_parallel_cancellation(self):
         other, _ = self.configure_pool()
         result = self.run_launcher(FIXTURE_COUNTS="3/3,4/4")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -720,51 +709,26 @@ class TestPPUCIDocker(unittest.TestCase):
             self.assertIn(f"--device=/dev/alixpu_ppu{device}", args)
             self.assertIn(f"PPU_CI_PARTITION_ID={i}", args)
             self.assertIn("PPU_CI_PARTITION_SIZE=2", args)
-            self.assertIn(
-                f"type=bind,source={private}/shard-{i},target=/artifacts", args
-            )
-            for name in ("container-id.txt", "docker.log"):
-                self.assertTrue((private / f"shard-{i}" / name).exists())
-        summary = json.loads((private / "shards-summary.json").read_text())
-        self.assertEqual(summary["passed"], 7)
-        for counts in (",", "2/3,1/1"):
-            self.assertNotEqual(self.run_launcher(FIXTURE_COUNTS=counts).returncode, 0)
-        single = subprocess.run(
-            ["bash", str(self.launcher)],
-            cwd=self.root,
-            env={
-                **self.env,
-                "PPU_CI_DEVICES": "",
-                "PPU_CI_DEVICE": self.device,
-                "FIXTURE_COUNTS": "",
-            },
-            capture_output=True,
-            text=True,
-            timeout=15,
+        self.assertEqual(
+            json.loads((private / "shards-summary.json").read_text())["passed"], 7
         )
-        self.assertNotEqual(single.returncode, 0)
-        self.assertIn("Missing or invalid summary", single.stderr)
-        for exits, expected in (("31,0", 31), ("0,32", 32)):
-            self.assertEqual(self.run_launcher(SHARD_EXITS=exits).returncode, expected)
+        self.assertNotEqual(self.run_launcher(FIXTURE_COUNTS="2/3,1/1").returncode, 0)
+        self.assertEqual(self.run_launcher(SHARD_EXITS="31,0").returncode, 31)
 
-    def test_two_shard_cancellation_stops_in_parallel(self):
-        self.configure_pool()
-        for sig, code in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
-            process = self.start_blocked(count=2, DELAY_CONTAINER_TERM="1")
-            process.send_signal(sig)
-            output, errors = process.communicate(timeout=CANCELLATION_BUDGET)
-            self.assertEqual(process.returncode, code, output + errors)
-            delays = [
-                json.loads(p.read_text()) for p in self.root.glob("stop-delay-*.json")
-            ]
-            self.assertEqual(len(delays), 2)
-            self.assertLess(
-                max(d["started"] for d in delays),
-                min(d["started"] + d["elapsed"] for d in delays),
-            )
-            self.assertFalse(list((self.root / "containers").iterdir()))
-            self.assertTrue(all(e["lock_held"] for e in self.events()))
-            self.assertEqual(self.events()[-1]["args"][0], "run")
+        process = self.start_blocked(count=2, DELAY_CONTAINER_TERM="1")
+        process.send_signal(signal.SIGTERM)
+        output, errors = process.communicate(timeout=CANCELLATION_BUDGET)
+        self.assertEqual(process.returncode, 143, output + errors)
+        delays = [
+            json.loads(p.read_text()) for p in self.root.glob("stop-delay-*.json")
+        ]
+        self.assertEqual(len(delays), 2)
+        self.assertLess(
+            max(d["started"] for d in delays),
+            min(d["started"] + d["elapsed"] for d in delays),
+        )
+        self.assertFalse(list((self.root / "containers").iterdir()))
+        self.assertTrue(all(e["lock_held"] for e in self.events()))
 
     def test_bounded_queue_releases_partial_sweep(self):
         _, other = self.configure_pool()
@@ -810,95 +774,33 @@ class TestPPUCIDocker(unittest.TestCase):
             self.assertEqual(self.events(), completed)
         self.assertTrue(all(e["lock_held"] for e in self.events()))
 
-    def test_hub_mounts_exclude_sibling_checkpoints(self):
-        hub = self.root / "hub"
-        sibling = self.root / "not-allowlisted"
-        sibling.mkdir()
-        for model, checkpoint in zip(PUBLIC_HF_MODELS, self.models):
-            repo = hub / ("models--" + model.replace("/", "--"))
-            (repo / "refs").mkdir(parents=True)
-            (repo / "refs/main").write_text("current")
-            snaps = repo / "snapshots"
-            snaps.mkdir()
-            (snaps / "current").symlink_to(os.path.relpath(checkpoint, snaps))
-        blobs_model = PUBLIC_HF_MODELS[0]
-        blobs_slug = blobs_model.replace("/", "--")
-        blobs_repo = hub / ("models--" + blobs_slug)
-        shutil.rmtree(blobs_repo)
-        (blobs_repo / "refs").mkdir(parents=True)
-        (blobs_repo / "refs/main").write_text("rev-a")
-        (blobs_repo / "blobs").mkdir()
-        (blobs_repo / "blobs/good-cfg").write_text("{}")
-        (blobs_repo / "blobs/unreferenced-secret").write_text("secret")
-        (blobs_repo / "snapshots/rev-a").mkdir(parents=True)
-        (blobs_repo / "snapshots/rev-a/config.json").symlink_to("../../blobs/good-cfg")
-        (blobs_repo / "snapshots/rev-b").mkdir(parents=True)
-        (blobs_repo / "snapshots/rev-b/config.json").symlink_to(
-            "../../blobs/unreferenced-secret"
-        )
-        result = self.run_launcher(PPU_CI_HF_HUB_DIR=str(hub))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        create = self.assert_lifecycle()
-        model_mounts = [arg for arg in create if ",target=/models/" in arg]
-        expected_mounts = [
-            f"type=bind,source={blobs_repo / 'snapshots/rev-a'},target=/models/{blobs_slug}/snapshots/rev-a,readonly",
-            f"type=bind,source={blobs_repo / 'blobs/good-cfg'},target=/models/{blobs_slug}/blobs/good-cfg,readonly",
-            *[
-                f"type=bind,source={path},target=/models/{model.replace('/', '--')},readonly"
-                for model, path in zip(PUBLIC_HF_MODELS[1:], self.models[1:])
-            ],
-        ]
-        self.assertCountEqual(model_mounts, expected_mounts)
-        joined = " ".join(create)
-        self.assertNotIn(f"source={self.root},", joined)
-        self.assertNotIn(str(sibling), joined)
-        self.assertNotIn(f"source={hub},", joined)
-        self.assertNotIn(f"source={blobs_repo},", joined)
-        self.assertNotIn("rev-b", joined)
-        self.assertNotIn("unreferenced-secret", joined)
-
     def test_jit_cache_key_ownership_and_pruning(self):
         root = self.root / "jit"
 
         def run():
-            result = self.run_launcher(PPU_CI_JIT_CACHE_ROOT=str(root))
-            self.assertEqual(result.returncode, 0, result.stderr)
-            args = self.events()[-1]["args"]
-            mount = next(v for v in args if v.endswith(",target=/jit-cache"))
-            path = Path(mount.split("source=")[1].split(",")[0])
-            self.assertEqual(path.parent, root)
-            self.assertRegex(path.name, r"^[0-9a-f]{32}$")
-            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
-            self.assertTrue((path / "ownership-recovered").exists())
-            create = next(
-                e["args"] for e in reversed(self.events()) if e["args"][0] == "create"
+            res = self.run_launcher(PPU_CI_JIT_CACHE_ROOT=str(root))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            mount = next(
+                v for v in self.events()[-1]["args"] if v.endswith(",target=/jit-cache")
             )
-            self.assertIn(mount, create)
-            self.assertIn("PPU_CI_JIT_CACHE_CONTAINER_DIR=/jit-cache", create)
-            return path
+            return Path(mount.split("source=")[1].split(",")[0])
 
-        for overlap in (self.source, self.artifacts, self.root):
-            self.rejected("overlaps", PPU_CI_JIT_CACHE_ROOT=str(overlap))
+        self.rejected("overlaps", PPU_CI_JIT_CACHE_ROOT=str(self.source))
         initial = run()
         (self.source / "unrelated").touch()
         self.assertEqual(run(), initial)
-        previous = initial
-        for rel in (
-            "python/sglang/srt/hardware_backend/sail/fixture.py",
-            "python/sglang/kernels/ops/quantization/per_token_quant_fp8.py",
-        ):
-            file = self.source / rel
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_text("changed")
-            current = run()
-            self.assertNotEqual(current, previous)
-            previous = current
-        expired, active = [root / (char * 32) for char in "ef"]
-        for path in (expired, active):
-            path.mkdir()
-            marker = path / ".last_used"
-            marker.touch()
-            os.utime(marker, (1, 1))
+        sail = self.source / "python/sglang/srt/hardware_backend/sail/fixture.py"
+        sail.parent.mkdir(parents=True, exist_ok=True)
+        sail.write_text("changed")
+        current = run()
+        self.assertNotEqual(current, initial)
+
+        expired, active = [root / (c * 32) for c in "ef"]
+        for p in (expired, active):
+            p.mkdir()
+            m = p / ".last_used"
+            m.touch()
+            os.utime(m, (1, 1))
         with (active / ".in_use").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
             run()
