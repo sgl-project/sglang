@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+import torch
+
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
@@ -42,6 +44,9 @@ from sglang.srt.mem_cache.pool_host.mha import (
     get_mha_host_pool_cls,
 )
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.npu_host_memory import (
+    reserve_dsv4_paged_host_memory,
+)
 from sglang.srt.mem_cache.pool_host.page_interleave import (
     PageInterleaveHostPool,
 )
@@ -58,6 +63,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4PagedBufferInfo
     from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
+    from sglang.srt.mem_cache.hicache_key_scheme import UnifiedPoolPlan
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -72,27 +78,21 @@ def _get_allocator_type() -> str:
 
 def _evict_swa_for_device_alloc(cache: UnifiedRadixCache, required_size: int) -> None:
     """Make room for a host load of ``required_size`` rows of the target
-    window: its own shortfall, from its own entries. The load writes no other
-    window, so no other window is short."""
-    from sglang.srt.mem_cache.base_prefix_cache import EvictParams, window_sub_pool_of
+    window: a demand of the target alone, whose shortfall the cache measures
+    on the target's own room. The load writes no other window."""
+    from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
+    from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
     allocator = cache.token_to_kv_pool_allocator
-    shortfall = max(0, required_size - allocator.swa_available_size())
-    if shortfall > 0:
-        cache.evict_for_alloc(
-            EvictParams(window_num_tokens={window_sub_pool_of(allocator): shortfall})
-        )
+    cache.evict_for_alloc(
+        KVDemand(window_tokens={window_sub_pool_of(allocator): required_size})
+    )
 
 
 def _evict_mamba_for_device_alloc(cache: UnifiedRadixCache, required_size: int) -> None:
-    from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+    from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
-    available_size = (
-        cache.token_to_kv_pool_allocator.state_slots.schedulable_available_size()
-    )
-    shortfall = max(0, required_size - available_size)
-    if shortfall > 0:
-        cache.evict_for_alloc(EvictParams(mamba_num=shortfall))
+    cache.evict_for_alloc(KVDemand(state_slots=required_size))
 
 
 def _make_layer_mapper(
@@ -216,6 +216,7 @@ def build_kv_host_pool(
         get_memory().hicache_mem_layout,
         allocator_type=_get_allocator_type(),
         pool_label=pool_label,
+        io_backend=get_memory().hicache_io_backend,
         **kwargs,
     )
     if isinstance(kv_pool, PageInterleaveKVPoolMixin):
@@ -308,15 +309,8 @@ def _build_cache_controller(
 
 
 def _swa_allocation_callbacks(allocator) -> dict:
-    """Keep allocation and rollback in the same ID space for every SWA stack."""
-    from sglang.srt.mem_cache.kv.alloc.band import Band
-
-    if isinstance(allocator, Band):
-        # Unified SWA loads into physical reservations, bound before the H2D.
-        return dict(
-            device_alloc_fn=allocator.alloc_physical,
-            device_free_fn=allocator.cancel_physical_reservation,
-        )
+    """Keep allocation and rollback in the same ID space for every static SWA
+    stack (a unified pool's loads go through its storage, `host_load_alloc`)."""
     if allocator is None:
         return {}
     return dict(device_alloc_fn=allocator.alloc, device_free_fn=allocator.free)
@@ -445,6 +439,7 @@ def _draft_swa_entry(
         page_size=page_size,
         layout=get_memory().hicache_mem_layout,
         allocator_type=_get_allocator_type(),
+        io_backend=get_memory().hicache_io_backend,
         **host_kwargs,
         pool_label="draft_swa",
     )
@@ -599,6 +594,270 @@ def _dsv4_pool_infos(kvcache: Any) -> dict[PoolName, DevicePoolInfo]:
     return {info.pool_name: info for info in kvcache.get_device_pool_infos()}
 
 
+def _require_unified_native_entries(host_group: HostPoolGroup, label: str) -> None:
+    memory = get_memory()
+    for name in ("hicache_storage_head_partition", "hicache_storage_layer_partition"):
+        if getattr(memory, name, None) not in (None, 1):
+            raise NotImplementedError(
+                f"Unified {label} storage requires whole heads and single layers "
+                f"({name} must be unset or 1)."
+            )
+    for entry in host_group.entries:
+        if entry.packed_draft_device_pools:
+            raise NotImplementedError(
+                f"Unified {label} storage does not support drafts."
+            )
+        if entry.host_pool.layout != "page_unified":
+            raise ValueError(f"Unified {label} storage requires page_unified pools.")
+
+
+def _unified_digest(identity: tuple) -> str:
+    import hashlib
+
+    import msgspec
+
+    return hashlib.sha256(msgspec.msgpack.encode(identity)).hexdigest()[:16]
+
+
+def _unified_layer_plan(
+    tag: str, identity: tuple, layer_ids, geometries, layer_bytes: int, host_layers
+) -> UnifiedPoolPlan:
+    """One object per global layer, keyed by that layer's native page format."""
+    from sglang.srt.mem_cache.hicache_key_scheme import UnifiedPoolPlan
+
+    if len(layer_ids) != host_layers:
+        raise ValueError(f"Unified storage layer counts differ for {identity[2]}.")
+    suffixes = tuple(
+        f"{tag}-{_unified_digest((*identity, layer_bytes, geometry))}"
+        f"_L{layer}-{layer + 1}"
+        for layer, geometry in zip(layer_ids, geometries, strict=True)
+    )
+    return UnifiedPoolPlan(
+        suffixes, tuple((i * layer_bytes, layer_bytes) for i in range(len(suffixes)))
+    )
+
+
+def _dsa_indexer_preshuffle_tile() -> int:
+    from sglang.srt.layers.attention.dsa import utils
+
+    return (
+        utils.INDEXER_K_CACHE_PRESHUFFLE_TILE
+        if utils.aiter_can_use_preshuffle_paged_mqa()
+        else 0
+    )
+
+
+def build_dsa_unified_pool_plans(
+    model_id: str, kvcache: Any, host_group: HostPoolGroup, page_size: int
+) -> dict[str, UnifiedPoolPlan]:
+    """Name ordinary MLA KV and native FP8 index pages by their owner layers."""
+    from sglang.srt.mem_cache.device_pool_info import IndexKeyBufferInfo, MLABufferInfo
+    from sglang.srt.mem_cache.hicache_key_scheme import normalize_dtype
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+    if type(kvcache) is not DSATokenToKVPool:
+        raise NotImplementedError(
+            "Unified DSA storage requires ordinary DSATokenToKVPool."
+        )
+    if not model_id or page_size <= 0 or page_size != kvcache.page_size:
+        raise ValueError("Unified DSA storage requires a model ID and complete pages.")
+    if kvcache.layer_shard_enabled or kvcache.dcp_replicated:
+        raise NotImplementedError("Unified DSA storage requires unsharded pages.")
+    if kvcache.index_kpool != 1 or kvcache.index_kpool_compress:
+        raise NotImplementedError(
+            "Unified DSA storage does not support pooled index keys."
+        )
+    _require_unified_native_entries(host_group, "DSA")
+    infos = _dsv4_pool_infos(kvcache)
+    if {name for name, info in infos.items() if info.layer_ids} != {
+        entry.name for entry in host_group.entries
+    }:
+        raise ValueError("Unified DSA storage requires every native host pool.")
+    plans = {}
+    for entry in host_group.entries:
+        host, info = entry.host_pool, infos[entry.name]
+        region = info.buffer_info
+        if host.page_size != page_size or info.indices_from_pool != PoolName.KV:
+            raise ValueError("Unified DSA storage requires complete KV-indexed pages.")
+        region.validate(layer_ids=info.layer_ids)
+        if entry.name == PoolName.KV and isinstance(region, MLABufferInfo):
+            layout = host.page_unified_layout
+            if (
+                not isinstance(region.buffers, tuple)
+                or region.scales is not None
+                or layout is None
+                or not layout.is_mla
+                or layout.layer_num != len(info.layer_ids)
+                or host.kv_cache_dim != region.kv_cache_dim
+                or host.dtype != region.dtype
+                or info.layer_ids != kvcache.model_layer_ids
+            ):
+                raise NotImplementedError(
+                    "Unified DSA storage requires native MLA rows matching the host."
+                )
+            layer_bytes = layout.layer_bytes
+            # Packed rows hold FN values, FP32 block scales and BF16 RoPE as uint8.
+            geometry = (
+                "mla-packed-fn-scales-f32-rope-bf16"
+                if region.packed_fp8
+                else "mla-raw",
+                region.kv_lora_rank,
+                region.qk_rope_head_dim,
+                region.kv_cache_dim,
+                kvcache.quant_block_size,
+            )
+        elif entry.name == PoolName.INDEXER and isinstance(region, IndexKeyBufferInfo):
+            if (
+                region.key_layout is not IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES
+                or region.compress_ratio != 1
+                or region.page_size != page_size
+                or region.kernel_page_bytes != region.page_bytes
+                or host.indexer_page_stride_size != region.page_bytes
+            ):
+                raise NotImplementedError(
+                    "Unified DSA storage requires unpooled FP8 index pages."
+                )
+            from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+
+            layer_bytes = region.page_bytes
+            geometry = (
+                region.key_layout.value,
+                region.kernel_page_size or region.page_size,
+                kvcache.index_head_dim,
+                kvcache.quant_block_size,
+                str(fp8_dtype),
+                _dsa_indexer_preshuffle_tile(),
+            )
+        else:
+            raise NotImplementedError(f"Unsupported unified DSA pool: {entry.name}.")
+        identity = (
+            "dsa-page-unified-v1",
+            model_id,
+            entry.name.value,
+            normalize_dtype(kvcache.dtype),
+            page_size,
+            geometry,
+        )
+        plans[entry.name.value] = _unified_layer_plan(
+            "udsav1",
+            identity,
+            info.layer_ids,
+            [(str(b.dtype), tuple(b.shape[1:])) for b in region.buffers],
+            layer_bytes,
+            host.layer_num,
+        )
+    return plans
+
+
+def build_dsv4_unified_pool_plans(
+    model_id: str, kvcache: Any, host_group: HostPoolGroup, page_size: int
+) -> dict[str, UnifiedPoolPlan]:
+    """Name complete native DSV4 layer pages independently of TP and PP."""
+    from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
+        DSV4CheckpointBufferInfo,
+        DSV4PagedBufferInfo,
+    )
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import _DSV4_REGION_NAMES
+    from sglang.srt.mem_cache.hicache_key_scheme import UnifiedPoolPlan
+
+    if not model_id or page_size <= 0 or page_size != kvcache.page_size:
+        raise ValueError("Unified DSV4 storage requires a model ID and complete pages.")
+    _require_unified_native_entries(host_group, "DSV4")
+    infos = _dsv4_pool_infos(kvcache)
+    missing = {name for name, info in infos.items() if info.layer_ids} - {
+        entry.name for entry in host_group.entries
+    }
+    if missing:
+        raise ValueError(
+            "Unified DSV4 storage is missing host pools: "
+            + ", ".join(sorted(name.value for name in missing))
+        )
+    index_ratios = {
+        name: ratio
+        for ratio, names in _DSV4_REGION_NAMES.items()
+        for name in names[2:]
+        if name is not None
+    }
+    plans = {}
+    for entry in host_group.entries:
+        name, host = entry.name, entry.host_pool
+        identity = (
+            "dsv4-page-unified-v1",
+            model_id,
+            name.value,
+            page_size,
+            host.page_size,
+        )
+        if name == PoolName.KV:
+            # Every PP stage writes this zero-byte anchor; side pools carry data.
+            plans[name.value] = UnifiedPoolPlan(
+                (f"udsv4v1-{_unified_digest(identity)}_marker",), ((0, 0),)
+            )
+            continue
+        info = infos.get(name)
+        if info is None:
+            raise ValueError(f"Unified DSV4 storage has no native region for {name}.")
+        region = info.buffer_info
+        index_pool = (
+            kvcache.index_pools[index_ratios[name]] if name in index_ratios else None
+        )
+        if isinstance(region, DSV4PagedBufferInfo):
+            layer_bytes = host.item_bytes
+            fp8_indexer = region.layout == "index_fused" and not getattr(
+                index_pool, "use_fp4_indexer", False
+            )
+            encoding = ()
+            if (
+                region.layout
+                in ("v4", "v41", "v41_fp4", "v41_new", "v41_fp4_new", "uniform_fp8")
+                or fp8_indexer
+                or (
+                    region.layout == "unified"
+                    and kvcache._unified_kv_fp8
+                    and name in (PoolName.DEEPSEEK_V4_C4, PoolName.DEEPSEEK_V4_C128)
+                )
+            ):
+                # uint8 views still hold FN (CUDA/gfx95) or FNUZ (gfx94) bytes.
+                from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+
+                encoding = (("fp8", str(fp8_dtype)),)
+            if fp8_indexer:
+                encoding += (("indexer_preshuffle", _dsa_indexer_preshuffle_tile()),)
+            if index_pool is not None:
+                encoding += tuple(
+                    bool(getattr(index_pool, flag, False))
+                    for flag in (
+                        "use_fp4_indexer",
+                        "index_k_page8",
+                        "index_k_rne",
+                        "uses_aiter_fp4_layout",
+                    )
+                )
+            geometries = [
+                (
+                    region.layout,
+                    str(buffer.dtype),
+                    tuple(buffer.shape[1:]),
+                    region.page_slots,
+                    region.page_bytes,
+                    *encoding,
+                )
+                for buffer in region.buffers
+            ]
+        elif isinstance(region, DSV4CheckpointBufferInfo):
+            layer_bytes = host.state_page_bytes
+            geometries = [
+                ("checkpoint", str(s.dtype), tuple(s.pages.shape[1:]), s.ring_size)
+                for s in region.states
+            ]
+        else:
+            raise TypeError(f"Unsupported unified DSV4 region: {type(region).__name__}")
+        plans[name.value] = _unified_layer_plan(
+            "udsv4v1", identity, info.layer_ids, geometries, layer_bytes, host.layer_num
+        )
+    return plans
+
+
 def _check_dsv4_indexer_page_size(key: DSV4PagedBufferInfo, page_size: int) -> None:
     if key.layout == "index_fp4" and page_size % key.page_slots != 0:
         raise ValueError(
@@ -607,13 +866,34 @@ def _check_dsv4_indexer_page_size(key: DSV4PagedBufferInfo, page_size: int) -> N
         )
 
 
+def _dsv4_full_page_index_row(
+    buffer: torch.Tensor,
+    *,
+    full_pages: int,
+    index_pages_per_full_page: int,
+    slots_per_full_page: int,
+) -> torch.Tensor:
+    """One full-page row per buffer, preserving an NPU PA_ND view.
+
+    GPU index buffers are 2-D rows; NPU buffers are 4-D PA_ND pages whose
+    native K slots must be folded into one full logical page.
+    """
+    page = buffer[: full_pages * index_pages_per_full_page]
+    if page.ndim == 4:
+        return page.reshape(full_pages, slots_per_full_page, *page.shape[2:])
+    return page.view(torch.uint8).reshape(full_pages, -1)
+
+
+def _dsv4_full_page_bytes(buffers: list[torch.Tensor]) -> int:
+    """Bytes in one full logical page, for either 2-D or 4-D device rows."""
+    return buffers[0][0].numel() * buffers[0].element_size()
+
+
 def _dsv4_low_ratio_regions(
     kvcache: Any, infos: dict[PoolName, DevicePoolInfo], page_size: int
 ) -> list[tuple[PoolName, Any, list, dict[int, int]]]:
     """(name, device_pool, buffers, layer_mapping) per shared source KV and
     indexer buffer group, in FULL-page units."""
-    import torch
-
     regions = []
     for ratio, names in (
         (
@@ -659,9 +939,12 @@ def _dsv4_low_ratio_regions(
             for buffer in index.buffer_info.buffers:
                 full_pages = buffer.shape[0] // index_pages_per_full_page
                 rows.append(
-                    buffer[: full_pages * index_pages_per_full_page]
-                    .view(torch.uint8)
-                    .reshape(full_pages, -1)
+                    _dsv4_full_page_index_row(
+                        buffer,
+                        full_pages=full_pages,
+                        index_pages_per_full_page=index_pages_per_full_page,
+                        slots_per_full_page=slots_per_page,
+                    )
                 )
             regions.append((name, kvcache.index_pools[ratio], rows, layer_mapping))
     return regions
@@ -685,7 +968,7 @@ def _dsv4_low_ratio_entries(
                 host_pool=DeepSeekV4PagedHostPool(
                     pool_name=str(name),
                     device_buffers=buffers,
-                    item_bytes=buffers[0].shape[1] * buffers[0].element_size(),
+                    item_bytes=_dsv4_full_page_bytes(buffers),
                     num_host_pages=num_host_pages,
                     slot_page_size=page_size,
                     layout=get_memory().hicache_mem_layout,
@@ -795,6 +1078,26 @@ def _build_dsv4_rope_entry(
     )
 
 
+def _sidecar_draft_swa_layer_bytes(
+    params: CacheInitParams, *, swa_num_host_pages: int
+) -> list[int]:
+    """Host bytes of each sidecar DSpark SWA layer, matching build_swa_draft_pools."""
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    layer_bytes = []
+    for pool in params.sidecar_draft_device_pools:
+        if not isinstance(pool, DeepSeekV4TokenToKVPool):
+            continue
+        draft_swa = _dsv4_pool_infos(pool).get(PoolName.SWA)
+        if draft_swa is None or not draft_swa.layer_ids:
+            continue
+        layer_bytes.extend(
+            [swa_num_host_pages * draft_swa.buffer_info.page_bytes]
+            * len(draft_swa.buffer_info.buffers)
+        )
+    return layer_bytes
+
+
 def build_deepseek_v4_hicache_stack(
     *,
     params: CacheInitParams,
@@ -830,8 +1133,13 @@ def build_deepseek_v4_hicache_stack(
             DeepSeekV4TokenToKVPool,
         )
 
+        # Sidecar drafts get their own DRAFT_SWA host pool; only packed drafts
+        # share the target's SWA rows.
+        sidecar_draft_ids = {id(pool) for pool in params.sidecar_draft_device_pools}
         # NextN has one layer per pool, while DSpark keeps all stages in one pool.
         for pool in params.mtp_draft_device_pools:
+            if id(pool) in sidecar_draft_ids:
+                continue
             if isinstance(pool, DeepSeekV4TokenToKVPool) and not pool.swa_layer_ids():
                 # A draft with no SWA layer has no SWA buffer to pack.
                 continue
@@ -865,6 +1173,21 @@ def build_deepseek_v4_hicache_stack(
         page_size=page_size,
         swa_page_size=kvcache.swa_page_size,
         c128_attn_allocator=c128_attn_allocator,
+    )
+
+    reserve_dsv4_paged_host_memory(
+        infos=infos,
+        num_host_pages=num_host_pages,
+        swa_num_host_pages=swa_num_host_pages,
+        c128_num_host_pages=c128_num_host_pages,
+        num_draft_swa_layers=len(mtp_swa_device_buffers),
+        sidecar_draft_swa_layer_bytes=(
+            _sidecar_draft_swa_layer_bytes(
+                params, swa_num_host_pages=swa_num_host_pages
+            )
+            if swa_info is not None
+            else ()
+        ),
     )
 
     logical_host_pool = LogicalHostPool(
@@ -1108,7 +1431,9 @@ def _state_host_layout() -> str:
     # pool has no separate K/V buffers, so kv_split does not apply; override
     # to page_first_direct.
     layout = get_memory().hicache_mem_layout
-    return "page_first_direct" if layout == "page_first_kv_split" else layout
+    if layout in ("page_first_kv_split", "layer_first_kv_split"):
+        return "page_first_direct"
+    return layout
 
 
 def build_mamba_host_pool(
@@ -1124,9 +1449,11 @@ def build_mamba_host_pool(
         (draft_info,) = draft_pool.get_device_pool_infos()
         draft_info.buffer_info.validate(layer_ids=draft_info.layer_ids)
         draft_buffer_infos.append(draft_info.buffer_info)
+    from sglang.srt.mem_cache.pool_host.rocm_budget import mamba_host_ratio
+
     return MambaPoolHost(
         pool_info.buffer_info,
-        get_memory().hicache_ratio,
+        mamba_host_ratio(get_memory().hicache_ratio),
         host_size,
         device_capacity=_device_capacity_tokens(mamba_pool),
         mtp_draft_buffer_infos=draft_buffer_infos,
@@ -1357,20 +1684,17 @@ def _packed_drafts(
 
 def _evict_for_host_load(
     cache: UnifiedRadixCache,
-    storage: KVStorage,
     sub_pool: str,
     component: ComponentType,
     required_size: int,
 ) -> None:
-    from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+    from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
-    shortfall = max(0, required_size - storage.device_room(sub_pool))
-    if shortfall == 0:
-        return
     if component == ComponentType.MAMBA:
-        cache.evict_for_alloc(EvictParams(mamba_num=shortfall))
+        demand = KVDemand(state_slots=required_size)
     else:
-        cache.evict_for_alloc(EvictParams(window_num_tokens={sub_pool: shortfall}))
+        demand = KVDemand(window_tokens={sub_pool: required_size})
+    cache.evict_for_alloc(demand)
 
 
 def build_unified_host_stack(
@@ -1457,6 +1781,7 @@ def build_unified_host_stack(
             pool_label=name,
             dcp_size=parallel.attn_dcp_size if parallel.dcp_enabled else 1,
             dcp_rank=parallel.attn_dcp_rank if parallel.dcp_enabled else 0,
+            io_backend=memory.hicache_io_backend,
         )
         return layout.build(
             options,
@@ -1498,11 +1823,17 @@ def build_unified_host_stack(
         device_translate=storage.host_ids(owner),
     )
     component_host_pools = {owner_component: host_pools[owner]}
+    draft_window_entry = False
     for s in sub_pools:
         if s.name == owner:
             continue
         view = storage.view(s.name)
         component = slot_ids[s.external.tree_component]
+        if not s.holds_state and s.external.host_pool in PoolName._value2member_map_:
+            raise ValueError(
+                f"window sub-pool {s.name!r} would share a host pool name with a "
+                "well-known host pool"
+            )
         drafts = params.mtp_draft_mamba_pools if s.holds_state else token_drafts[s.name]
         if s.name not in host_pools:
             host_pools[s.name] = build_host(s.name, drafts)
@@ -1510,7 +1841,7 @@ def build_unified_host_stack(
         alloc = storage.host_load_alloc(s.name)
         entries.append(
             build_pool_entry(
-                name=PoolName(s.external.host_pool),
+                name=s.external.host_pool,
                 host_pool=host_pools[s.name],
                 device_pool=view,
                 layer_mapping=with_packed_draft_layer_mapping(
@@ -1524,9 +1855,7 @@ def build_unified_host_stack(
                 device_evict_fn=(
                     None
                     if cache is None
-                    else partial(
-                        _evict_for_host_load, cache, storage, s.name, component
-                    )
+                    else partial(_evict_for_host_load, cache, s.name, component)
                 ),
                 device_alloc_fn=alloc[0],
                 device_free_fn=alloc[1],
@@ -1534,7 +1863,10 @@ def build_unified_host_stack(
                 device_translate=storage.host_ids(s.name),
             )
         )
-        if owner_id_drafts and not s.holds_state:
+        if owner_id_drafts and not s.holds_state and not draft_window_entry:
+            # One sidecar for every draft window that addresses the owner's
+            # ids, whichever of the target's windows it reads beside.
+            draft_window_entry = True
             entries.append(
                 _draft_swa_entry(
                     drafts=owner_id_drafts,
@@ -1569,7 +1901,7 @@ def build_unified_host_stack(
         sidecars=[c.sidecar_spec() for c in owner_config.sidecars]
         + _mtp_swa_sidecar_specs(host_pool_group),
         loads_state_layer_wise=any(s.holds_state for s in sub_pools),
-        pools_desc=" + ".join(e.name.value.upper() for e in entries),
+        pools_desc=" + ".join(str(e.name).upper() for e in entries),
         device_pool_names=owner_config.pool_names,
     )
 
@@ -1596,7 +1928,14 @@ def _build_sidecar_host_pool(
         config.buffer_info,
         layer_mapping=config.device_to_host_layer,
         target_device_layer_num=root.layer_num,
-        num_host_pages=root_host_pool.page_num,
+        # A replicated index-K spans every rank's slots, so the host mirror
+        # pages the widened transfer indices untranslated. A sharded one does
+        # not, and keeps the per-rank page count.
+        num_host_pages=(
+            root_host_pool.page_num
+            if dsa_shards_index_k()
+            else root_host_pool.page_num * root_host_pool.dcp_size
+        ),
         transfer_page_size=root_host_pool.page_size,
         layout=root_host_pool.layout,
         buffer_device=root.device,
@@ -1604,7 +1943,11 @@ def _build_sidecar_host_pool(
         layer_sharded=root.layer_shard_enabled,
         dcp_size=root_host_pool.dcp_size if dsa_shards_index_k() else 1,
         dcp_rank=root_host_pool.dcp_rank if dsa_shards_index_k() else 0,
+        # One L3 key covers the anchor's widened page either way: a sharded
+        # mirror spends one page per rank, a replicated one spends dcp_size.
+        storage_pages_per_key=(1 if dsa_shards_index_k() else root_host_pool.dcp_size),
         allocator_type=_get_allocator_type(),
+        io_backend=root_host_pool.io_backend,
     )
     host.start_layer, host.end_layer = root.start_layer, root.end_layer
     return host
@@ -1704,7 +2047,7 @@ def _build_mha_mla_host_pool(
     # The global layout is page_first_kv_split only when the target model
     # uses MLA; that layout is MLA-specific, so MHA draft pools must use
     # the non-MLA layout (NPU default: page_first_direct).
-    if is_mha and layout == "page_first_kv_split":
+    if is_mha and layout in ("page_first_kv_split", "layer_first_kv_split"):
         layout = "page_first_direct"
 
     kwargs = dict(
@@ -1715,6 +2058,7 @@ def _build_mha_mla_host_pool(
         allocator_type=allocator_type,
         pool_label=pool_label,
         host_token_capacity=host_token_capacity,
+        io_backend=get_memory().hicache_io_backend,
     )
     if is_mha:
         host_cls, host_kwargs = _mha_host_inputs(pool, buffer_info)
@@ -1837,9 +2181,16 @@ def build_swa_draft_pools(
     *,
     draft_kv_pool: Any,
     tree_cache: Any,
+    target_window_host: str,
 ) -> tuple[list[SidecarPoolSpec], list[PoolEntry]]:
-    """Build a draft SWA sidecar whose indices follow target SWA."""
-    draft_swa_pool = draft_kv_pool.swa_kv_pool
+    """Build a draft SWA sidecar whose indices follow the target's window,
+    backed up to host pool ``target_window_host`` (`target_window_host_pool`)."""
+    # A pool already on the target's SWA ids is the SWA component itself.
+    draft_swa_pool = (
+        draft_kv_pool
+        if draft_kv_pool.follows_target_swa_ids
+        else draft_kv_pool.swa_kv_pool
+    )
     if draft_swa_pool is None:
         raise NotImplementedError(
             "HiCache draft SWA sidecar requires a non-unified draft SWA pool."
@@ -1848,7 +2199,7 @@ def build_swa_draft_pools(
         return [], []
     controller = tree_cache.cache_controller
     host_pool_group = controller.mem_pool_host
-    target_swa_host_pool = host_pool_group.entry_map[PoolName.SWA].host_pool
+    target_swa_host_pool = host_pool_group.entry_map[target_window_host].host_pool
 
     if isinstance(target_swa_host_pool, DeepSeekV4PagedHostPool):
         _require_single_row_dsv4_swa_pages(
@@ -1881,7 +2232,7 @@ def build_swa_draft_pools(
     layer_mapping = {i: i for i in range(draft_swa_pool.layer_num)}
     spec = SidecarPoolSpec(
         pool_name=PoolName.DRAFT_SWA,
-        indices_from_pool=PoolName.SWA,
+        indices_from_pool=target_window_host,
         hit_policy=PoolHitPolicy.TRAILING_PAGES,
     )
     entry = build_pool_entry(
@@ -1921,6 +2272,17 @@ def validate_fused_hicache_draft(
             )
 
 
+def target_window_host_pool(tree_cache: Any) -> str:
+    """The host pool the target's window backs up to: the static pools'
+    ``swa``, or a unified window sub-pool's own name."""
+    from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
+    from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
+    allocator = tree_cache.token_to_kv_pool_allocator
+    storage = kv_storage_of(tree_cache.req_to_token_pool, allocator)
+    return storage.host_pool_name(window_sub_pool_of(allocator))
+
+
 def build_hicache_draft_sidecars(
     *,
     draft_device_pools: tuple[Any, ...],
@@ -1932,16 +2294,33 @@ def build_hicache_draft_sidecars(
 
     assert len(draft_device_pools) == 1
     draft_kv_pool = draft_device_pools[0]
-    builder = (
-        build_swa_draft_pools
-        if draft_kv_pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
-        or isinstance(draft_kv_pool, DeepSeekV4TokenToKVPool)
-        else build_full_draft_pools
-    )
-    return builder(
+    router = draft_kv_pool.layer_router
+    if (
+        isinstance(draft_kv_pool, DeepSeekV4TokenToKVPool)
+        or draft_kv_pool.follows_target_swa_ids
+    ):
+        return build_swa_draft_pools(
+            draft_kv_pool=draft_kv_pool,
+            tree_cache=tree_cache,
+            target_window_host=target_window_host_pool(tree_cache),
+        )
+    if router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is None:
+        return build_full_draft_pools(
+            draft_kv_pool=draft_kv_pool, tree_cache=tree_cache
+        )
+    # A hybrid draft keeps full-attention layers next to its SWA layers;
+    # both must be restored or the draft reads stale KV after a hit.
+    specs, entries = build_swa_draft_pools(
         draft_kv_pool=draft_kv_pool,
         tree_cache=tree_cache,
+        target_window_host=target_window_host_pool(tree_cache),
     )
+    if router.routes_to(IdSpaceKind.FULL):
+        full_specs, full_entries = build_full_draft_pools(
+            draft_kv_pool=router.view(IdSpaceKind.FULL), tree_cache=tree_cache
+        )
+        specs, entries = full_specs + specs, full_entries + entries
+    return specs, entries
 
 
 _COMPONENT_HOST_ATTR: dict[ComponentType, tuple[str, str]] = {
@@ -2002,13 +2381,6 @@ class StackStrategy:
         raise NotImplementedError
 
 
-def _delegate_c128_host_evict(cache, n: int) -> int:
-    """Delegate C128 host pressure to FULL leaf eviction.
-
-    For example, ``n`` C128 slots request ``n * 128`` FULL tokens."""
-    return cache.evict_host(n * 128, ComponentType.FULL)
-
-
 class _DeepSeekV4Strategy(StackStrategy):
     def owns(self, kvcache):
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -2055,9 +2427,9 @@ class _DeepSeekV4Strategy(StackStrategy):
             storage_backend=storage_backend,
             host_swa_evict_fn=lambda n: cache.evict_host(n, ComponentType.SWA),
             device_swa_evict_fn=lambda n: _evict_swa_for_device_alloc(cache, n),
-            # _delegate_c128_host_evict converts C128 slots to FULL tokens.
+            # C128's host eviction counts reclaimed summary slots directly.
             host_c128_evict_fn=(
-                (lambda n: _delegate_c128_host_evict(cache, n))
+                (lambda n: cache.evict_host(n, ComponentType.C128))
                 if independent_c128
                 else None
             ),
@@ -2550,10 +2922,15 @@ def attach_hybrid_pool_to_unified_cache(
     storage_prefetch_threshold: int = 256,
 ) -> None:
     """Attach HostPoolGroup + HybridCacheController to UnifiedRadixCache."""
+    from sglang.srt.mem_cache.kv.storage import KVStorage
+    from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
     try:
         kvcache = params.token_to_kv_pool_allocator.get_kvcache()
-        storage = params.token_to_kv_pool_allocator.storage
-        if storage is not None:
+        storage = kv_storage_of(
+            params.req_to_token_pool, params.token_to_kv_pool_allocator
+        )
+        if isinstance(storage, KVStorage):
             # A unified pool: one host pool per sub-pool of its plan.
             result = build_unified_host_stack(
                 storage=storage,
@@ -2599,7 +2976,8 @@ def _nvfp4_main_host_size(
 ) -> float:
     """The --hicache-size share of NVFP4 main KV once index and drafts are paid."""
     from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-    from sglang.srt.mem_cache.pool_host.base import host_memory_budget_bytes
+    from sglang.srt.mem_cache.pool_host.base import host_memory_preflight
+    from sglang.srt.mem_cache.pool_host.common import get_allocator_class_from_storage
 
     memory = get_memory()
     if memory.hicache_io_backend not in ("kernel", "direct"):
@@ -2612,7 +2990,7 @@ def _nvfp4_main_host_size(
         raise ValueError("Unsupported M3.1 NVFP4 HiCache memory layout")
     main_bytes = sum(main_pool.get_kv_size_bytes()) / main_pool.total_slots
     index_bytes = sum(index_pool.get_kv_size_bytes()) / index_pool.total_slots
-    draft_bytes = 0
+    draft_byte_rates = []
     for draft_pool in params.sidecar_draft_device_pools:
         if (
             type(draft_pool) is not MHATokenToKVPool
@@ -2625,10 +3003,11 @@ def _nvfp4_main_host_size(
                 "M3.1 NVFP4 HiCache requires a dense MHA draft with matching "
                 "token capacity/page size and at most as many layers as the target"
             )
-        draft_bytes += sum(draft_pool.get_kv_size_bytes()) / (
-            draft_pool.size + draft_pool.page_size
+        draft_byte_rates.append(
+            sum(draft_pool.get_kv_size_bytes())
+            / (draft_pool.size + draft_pool.page_size)
         )
-    total_bytes = main_bytes + index_bytes + draft_bytes
+    total_bytes = main_bytes + index_bytes + sum(draft_byte_rates)
     # --hicache-size covers main KV, index payload/scales and draft sidecars.
     host_size = memory.hicache_size * main_bytes / total_bytes
     slots = (
@@ -2637,7 +3016,17 @@ def _nvfp4_main_host_size(
         else int(main_pool.size * memory.hicache_ratio)
     )
     slots = (slots // params.page_size + 1) * params.page_size
-    if slots * total_bytes > host_memory_budget_bytes():
+    device = main_pool.get_device_pool_infos()[0].buffer_info.slab.device
+    allocator = get_allocator_class_from_storage(_get_allocator_type())
+    mapping_lengths = [
+        int(slots * rate) for rate in (main_bytes, index_bytes, *draft_byte_rates)
+    ]
+    # Peek only: the pools bill their own mappings at construction, so booking
+    # the aggregate here would charge the shared scope twice.
+    allocation_bytes, available_bytes = host_memory_preflight(
+        mapping_lengths, allocator, device, book=False
+    )
+    if allocation_bytes > available_bytes:
         raise ValueError(
             "Not enough host memory for M3.1 NVFP4 KV, index and draft caches"
         )
@@ -2725,6 +3114,7 @@ def build_minimax_sparse_hicache_stack(
                 anchor_host=kv_host_pool,
                 layout=memory.hicache_mem_layout,
                 allocator_type=_get_allocator_type(),
+                io_backend=memory.hicache_io_backend,
             )
         entries.append(
             build_pool_entry(

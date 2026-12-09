@@ -29,12 +29,13 @@ STACK_HELPER="${SCRIPT_DIR}/musa_python_stack.py"
 # MUSA lane cold-download hundreds of megabytes and exceed the install timeout.
 PIP_INSTALL=(python3 -m pip install)
 readonly MUSA_TRITON_VERSION="3.2.0"
-# Current MUSA CI uses the CPython 3.10 x86_64 wheel. A Python upgrade must
-# update this digest together with the pinned artifact.
-readonly MUSA_TRITON_SHA256="65b15d42fac24a2eca4c0c9f0ac68c8bd7cbe6bcc9f619c3483fb4f323391303"
+# Pin triton-3.2.0-cp312-cp312-linux_x86_64.whl from the MUSA vendor index.
+# Runners and their wheel bundles must use Python 3.12 and the Torch 2.13
+# MUSA stack required by dev_musa; constraints preserve the installed versions.
+readonly MUSA_TRITON_SHA256="9dbf79ce4437b34d3b9681436e7ed3d37c957b787b140384cb5b4cc2f60a7c3e"
 readonly MUSA_TRITON_INDEX_URL="https://dl.mthreads.com/repo/api/pypi/pypi/simple"
-readonly MUSA_TORCHADA_VERSION="0.1.90"
-readonly MUSA_TORCHADA_SHA256="01dc3cea4dfc48cd5005e34ee786fe9a8c39ff1ddcafd2207a4fc9fea6a12127"
+readonly MUSA_TORCHADA_VERSION="0.1.112"
+readonly MUSA_TORCHADA_SHA256="3795ee0d021a024a9552673569370ea1ed803eaee9ff4846324371bc845f8524"
 readonly MUSA_TORCHADA_INDEX_URL="https://pypi.org/simple"
 readonly MUSA_SETUPTOOLS_SPEC="setuptools<82"
 MUSA_CI_SCRATCH="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sglang-musa-ci.XXXXXX")"
