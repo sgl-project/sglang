@@ -506,7 +506,11 @@ def _local_prefill_cuda_graph_vote(
         num_tokens = local_batch.batch_size()
         input_embeds = None
         replace_embeds = None
-        prefix_lens = None
+        # convert_decode_to_extend's seq_len - 1 prefixes, which can_run_graph
+        # checks at forward time; a prefix gate must refuse here too, or ranks split.
+        prefix_lens = (
+            local_batch.seq_lens_cpu[: local_batch.batch_size()] - 1
+        ).tolist()
         return_logprob = False
     else:
         return False
