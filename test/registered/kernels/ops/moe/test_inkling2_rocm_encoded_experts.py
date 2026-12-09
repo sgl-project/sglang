@@ -114,6 +114,8 @@ def test_reload_re_encodes_and_direct_update_is_refused():
     param = nn.Parameter(
         torch.empty(3, 64, 256, dtype=torch.uint8), requires_grad=False
     )
+    experts.register_parameter("weight", param)
+    experts.register_parameter("bias", nn.Parameter(torch.zeros(3)))
     model = nn.Sequential(experts)
     assert weight_updater._direct_weight_update_error(model) is None
     torch.manual_seed(0)
@@ -124,6 +126,18 @@ def test_reload_re_encodes_and_direct_update_is_refused():
         assert torch.equal(param.data, encode_nvfp4(raw))
     error = weight_updater._direct_weight_update_error(model)
     assert error is not None and "load_format='direct'" in error, error
+    assert weight_updater._direct_weight_update_error(model, {"0.bias"}) is None
+    assert weight_updater._direct_weight_update_error(model, {"0.weight"}) == error
+    assert (
+        weight_updater._direct_weight_update_error(model, {"0.bias", "0.weight"})
+        == error
+    )
+    # Existing blanket guards still apply to requests for any parameter.
+    experts._direct_weight_update_error = "whole-module cache"
+    assert (
+        weight_updater._direct_weight_update_error(model, {"0.bias"})
+        == "whole-module cache"
+    )
 
 
 _LDS_LIMIT = 65536  # gfx942 (MI300X / MI325X) LDS per workgroup

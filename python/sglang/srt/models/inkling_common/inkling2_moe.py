@@ -383,7 +383,7 @@ class Inkling2Experts(nn.Module):
             param.mfma_order = True
             # load_weights reloads go through this hook again; load_format="direct"
             # would copy checkpoint bytes into the reordered/re-encoded buffer.
-            self._direct_weight_update_error = (
+            param._direct_weight_update_error = (
                 "Inkling2 experts are stored reordered (MFMA order or ROCm NVFP4 "
                 "re-encoding) at load; update them with load_weights "
                 "(load_format=None), not load_format='direct'"
