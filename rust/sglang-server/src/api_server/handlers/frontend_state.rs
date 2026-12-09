@@ -4,6 +4,8 @@
 //! scheduler; the peer relay (`forward_control_req`) applies the same
 //! transition here on the other listeners, so the effect is deployment-wide.
 
+use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -43,6 +45,8 @@ impl ModelFacts {
 pub(crate) struct FrontendState {
     /// Python's `is_pause`: generates wait here before admission.
     paused: watch::Sender<bool>,
+    /// What else keeps this rank from serving inference, for health.
+    gate: watch::Sender<Gate>,
     /// Python's `model_update_lock`, writer side: one weight update at a
     /// time on this listener, and no admission while it runs (see
     /// [`FrontendState::hold_for_update`]).
@@ -60,6 +64,7 @@ impl FrontendState {
     pub(super) fn new(metadata: &CoreMetadata) -> Self {
         Self {
             paused: watch::Sender::new(false),
+            gate: watch::Sender::new(Gate::default()),
             update_lock: tokio::sync::Mutex::new(()),
             opening_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             facts: RwLock::new(Arc::new(ModelFacts::from_launch(metadata))),
@@ -131,6 +136,57 @@ impl FrontendState {
 }
 
 impl FrontendState {
+    /// Why this rank cannot serve inference on purpose right now, if it cannot.
+    pub(crate) fn inference_blocker(&self) -> Option<InferenceBlocker> {
+        self.gate
+            .borrow()
+            .blocker()
+            .or(self.is_paused().then_some(InferenceBlocker::Paused))
+    }
+
+    /// Register a health probe about to send its canary, unless inference is
+    /// blocked: a canary must not run on released memory, or make the
+    /// scheduler busy for an operation that requires it idle.
+    pub(crate) fn begin_probe(&self) -> Result<ProbeGuard<'_>, InferenceBlocker> {
+        if self.is_paused() {
+            return Err(InferenceBlocker::Paused);
+        }
+        let mut blocker = None;
+        self.gate.send_if_modified(|gate| {
+            blocker = gate.blocker();
+            if blocker.is_none() {
+                gate.probes += 1;
+            }
+            blocker.is_none()
+        });
+        match blocker {
+            Some(blocker) => Err(blocker),
+            None => Ok(ProbeGuard { state: self }),
+        }
+    }
+
+    /// Run one control request on the local scheduler under its gate effect:
+    /// a blocking operation waits out any probe in flight and blocks new
+    /// ones until it answers, and a lasting state change is recorded from a
+    /// successful reply.
+    pub(super) async fn gated<F>(&self, effect: GateEffect, run: F) -> F::Output
+    where
+        F: Future<Output = Result<bytes::Bytes, crate::api_server::core::CoreError>>,
+    {
+        if matches!(effect, GateEffect::None) {
+            return run.await;
+        }
+        self.gate.send_modify(|gate| gate.blocking_ops += 1);
+        let _op = BlockingOp { state: self };
+        let mut gate = self.gate.subscribe();
+        let _ = gate.wait_for(|gate| gate.probes == 0).await;
+        let reply = run.await;
+        if let Ok(bytes) = &reply {
+            self.gate.send_modify(|gate| gate.settle(&effect, bytes));
+        }
+        reply
+    }
+
     /// Claim `session_id` for an open in flight; `false` if one already is.
     pub(super) fn begin_opening(&self, session_id: &str) -> bool {
         self.opening_sessions
@@ -157,6 +213,148 @@ impl Drop for UpdateHold<'_> {
         if self.pauses {
             self.state.set_paused(false);
         }
+    }
+}
+
+/// Why a healthy rank cannot serve inference on purpose: its health reports
+/// it not ready without probing, and its liveness is unaffected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum InferenceBlocker {
+    /// `/pause_generation`, or a weight update holding the listener.
+    Paused,
+    /// A weight, memory or cache operation is running on the scheduler.
+    ControlOp,
+    /// Between `BeginWeightUpdate` and `EndWeightUpdate`.
+    WeightUpdateSession,
+    /// Memory released by `/release_memory_occupation` and not yet resumed.
+    MemoryReleased,
+}
+
+/// The scheduler's GPU memory regions, as Python's `GPU_MEMORY_ALL_TYPES`:
+/// a release or resume naming no tags covers them all.
+const GPU_MEMORY_ALL_TYPES: [&str; 3] = ["kv_cache", "weights", "cuda_graph"];
+
+#[derive(Debug, Default)]
+struct Gate {
+    blocking_ops: usize,
+    probes: usize,
+    weight_session: bool,
+    released: BTreeSet<String>,
+}
+
+impl Gate {
+    fn blocker(&self) -> Option<InferenceBlocker> {
+        if self.blocking_ops > 0 {
+            Some(InferenceBlocker::ControlOp)
+        } else if self.weight_session {
+            Some(InferenceBlocker::WeightUpdateSession)
+        } else if !self.released.is_empty() {
+            Some(InferenceBlocker::MemoryReleased)
+        } else {
+            None
+        }
+    }
+
+    /// Record what a successful `effect` left behind, as the scheduler does:
+    /// a release that reports failure released nothing, a resume always
+    /// succeeds, and an end closes the session whatever it reports.
+    fn settle(&mut self, effect: &GateEffect, reply: &[u8]) {
+        let succeeded = || {
+            rmp_serde::from_slice::<Verdict>(reply)
+                .map(|verdict| verdict.success)
+                .unwrap_or(false)
+        };
+        match effect {
+            GateEffect::Release(tags) if succeeded() => self.released.extend(tags.iter().cloned()),
+            GateEffect::Resume(tags) => self.released.retain(|tag| !tags.contains(tag)),
+            GateEffect::BeginSession if succeeded() => self.weight_session = true,
+            GateEffect::EndSession => self.weight_session = false,
+            _ => {}
+        }
+    }
+}
+
+/// The `success` a scheduler's `{success, message}` output reports.
+#[derive(serde::Deserialize)]
+struct Verdict {
+    success: bool,
+    #[serde(default, rename = "message")]
+    _message: String,
+}
+
+/// How a control request bears on inference while the local scheduler runs
+/// it, and after.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GateEffect {
+    None,
+    /// Blocks inference only while it runs.
+    Blocking,
+    /// The memory tags it releases or resumes.
+    Release(Vec<String>),
+    Resume(Vec<String>),
+    BeginSession,
+    EndSession,
+}
+
+impl GateEffect {
+    /// The effect of a control request with `tag`, whose wire bytes are
+    /// `header()` (read only for a memory request's tags).
+    pub(crate) fn for_request(tag: &str, header: impl FnOnce() -> Option<bytes::Bytes>) -> Self {
+        match tag {
+            "ReleaseMemoryOccupationReqInput" => Self::Release(memory_tags(header())),
+            "ResumeMemoryOccupationReqInput" => Self::Resume(memory_tags(header())),
+            "BeginWeightUpdateReqInput" => Self::BeginSession,
+            "EndWeightUpdateReqInput" => Self::EndSession,
+            "FlushCacheReqInput"
+            | "ClearHiCacheReqInput"
+            | "AttachHiCacheStorageReqInput"
+            | "DetachHiCacheStorageReqInput"
+            | "UpdateWeightFromDiskReqInput"
+            | "UpdateWeightsFromDistributedReqInput"
+            | "UpdateWeightsFromTensorReqInput"
+            | "UpdateWeightsFromIPCReqInput"
+            | "PluginWeightUpdateReqInput" => Self::Blocking,
+            _ => Self::None,
+        }
+    }
+}
+
+/// A memory request's `tags` (position 3 of its wire array), every region
+/// when it names none. Unreadable tags count as every region, so a release
+/// is never missed.
+fn memory_tags(header: Option<bytes::Bytes>) -> Vec<String> {
+    let named: Option<Vec<String>> = header.and_then(|header| {
+        let value = rmpv::decode::read_value(&mut &header[..]).ok()?;
+        let tags = value.as_array()?.get(3)?.as_array()?;
+        tags.iter()
+            .map(|tag| tag.as_str().map(str::to_owned))
+            .collect()
+    });
+    match named {
+        Some(tags) if !tags.is_empty() => tags,
+        _ => GPU_MEMORY_ALL_TYPES.map(str::to_owned).to_vec(),
+    }
+}
+
+/// A health probe in flight (see [`FrontendState::begin_probe`]).
+pub(crate) struct ProbeGuard<'a> {
+    state: &'a FrontendState,
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.state.gate.send_modify(|gate| gate.probes -= 1);
+    }
+}
+
+/// A blocking control request running (see [`FrontendState::gated`]).
+struct BlockingOp<'a> {
+    state: &'a FrontendState,
+}
+
+impl Drop for BlockingOp<'_> {
+    fn drop(&mut self) {
+        self.state.gate.send_modify(|gate| gate.blocking_ops -= 1);
     }
 }
 
@@ -196,6 +394,10 @@ impl RelayedEffect {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use bytes::Bytes;
+
     use super::*;
 
     /// A waiter parks while paused and wakes on continue; an unpaused
@@ -262,6 +464,141 @@ mod tests {
         assert_eq!(
             RelayedEffect::for_tag("FlushCacheReqInput"),
             RelayedEffect::None
+        );
+    }
+
+    fn effect_of(request: crate::message::io_struct::ControlRequest) -> GateEffect {
+        GateEffect::for_request(request.tag(), || request.encode().ok())
+    }
+
+    fn reply(success: bool) -> bytes::Bytes {
+        rmp_serde::to_vec(&(success, "")).unwrap().into()
+    }
+
+    async fn run(state: &FrontendState, effect: GateEffect, reply: bytes::Bytes) {
+        state.gated(effect, async { Ok(reply) }).await.unwrap();
+    }
+
+    /// Memory stays released, and the rank blocked, until every region a
+    /// successful release freed is resumed; a refused release frees nothing.
+    #[tokio::test]
+    async fn released_memory_blocks_inference_until_every_region_resumes() {
+        use crate::message::io_struct::{
+            ControlRequest, ReleaseMemoryOccupationReqInput, ResumeMemoryOccupationReqInput,
+        };
+        let state = FrontendState::new(&CoreMetadata::default());
+        let release = || {
+            effect_of(ControlRequest::ReleaseMemoryOccupationReqInput(
+                ReleaseMemoryOccupationReqInput::new("r".into(), None),
+            ))
+        };
+        let resume = |tags: &[&str]| {
+            effect_of(ControlRequest::ResumeMemoryOccupationReqInput(
+                ResumeMemoryOccupationReqInput::new(
+                    "r".into(),
+                    Some(tags.iter().map(|tag| tag.to_string()).collect()),
+                ),
+            ))
+        };
+        run(&state, release(), reply(false)).await;
+        assert_eq!(state.inference_blocker(), None);
+        run(&state, release(), reply(true)).await;
+        assert_eq!(
+            state.inference_blocker(),
+            Some(InferenceBlocker::MemoryReleased)
+        );
+        // RL frameworks resume weights first, then the KV cache.
+        run(&state, resume(&["weights"]), Bytes::new()).await;
+        assert_eq!(
+            state.inference_blocker(),
+            Some(InferenceBlocker::MemoryReleased)
+        );
+        run(&state, resume(&["kv_cache", "cuda_graph"]), Bytes::new()).await;
+        assert_eq!(state.inference_blocker(), None);
+    }
+
+    /// A weight-update session blocks inference from a successful begin to
+    /// its end, whatever the end reports; a map-encoded reply reads alike.
+    #[tokio::test]
+    async fn a_weight_update_session_blocks_inference_until_it_ends() {
+        let state = FrontendState::new(&CoreMetadata::default());
+        let named = |success: bool| -> bytes::Bytes {
+            #[derive(serde::Serialize)]
+            struct Output {
+                success: bool,
+                message: &'static str,
+            }
+            rmp_serde::to_vec_named(&Output {
+                success,
+                message: "",
+            })
+            .unwrap()
+            .into()
+        };
+        run(&state, GateEffect::BeginSession, named(false)).await;
+        assert_eq!(state.inference_blocker(), None);
+        run(&state, GateEffect::BeginSession, named(true)).await;
+        assert_eq!(
+            state.inference_blocker(),
+            Some(InferenceBlocker::WeightUpdateSession)
+        );
+        run(&state, GateEffect::EndSession, reply(false)).await;
+        assert_eq!(state.inference_blocker(), None);
+    }
+
+    /// A blocking operation waits for a probe in flight before it reaches
+    /// the scheduler, and no probe starts while it runs.
+    #[tokio::test]
+    async fn a_blocking_operation_waits_out_a_probe_and_blocks_new_ones() {
+        let state = Arc::new(FrontendState::new(&CoreMetadata::default()));
+        let probe = state.begin_probe().unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+        let op = tokio::spawn({
+            let state = state.clone();
+            async move {
+                state
+                    .gated(GateEffect::Blocking, async move {
+                        started_tx.send(()).unwrap();
+                        finish_rx.await.unwrap();
+                        Ok(Bytes::new())
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state.inference_blocker(), Some(InferenceBlocker::ControlOp));
+        let mut started_rx = started_rx;
+        assert!(
+            started_rx.try_recv().is_err(),
+            "waits for the probe in flight"
+        );
+        drop(probe);
+        started_rx.await.unwrap();
+        assert_eq!(state.begin_probe().err(), Some(InferenceBlocker::ControlOp));
+        finish_tx.send(()).unwrap();
+        op.await.unwrap().unwrap();
+        assert_eq!(state.inference_blocker(), None);
+        assert!(state.begin_probe().is_ok());
+    }
+
+    #[test]
+    fn gate_effects_follow_the_request() {
+        use crate::message::io_struct::{ControlRequest, FlushCacheReqInput};
+        assert_eq!(
+            effect_of(ControlRequest::FlushCacheReqInput(FlushCacheReqInput::new(
+                "r".into(),
+                None
+            ))),
+            GateEffect::Blocking
+        );
+        assert_eq!(
+            GateEffect::for_request("GetInternalStateReq", || None),
+            GateEffect::None
+        );
+        assert_eq!(
+            GateEffect::for_request("ReleaseMemoryOccupationReqInput", || None),
+            GateEffect::Release(GPU_MEMORY_ALL_TYPES.map(str::to_owned).to_vec())
         );
     }
 }

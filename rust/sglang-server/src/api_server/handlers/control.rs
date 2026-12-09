@@ -10,19 +10,20 @@ use tokio::sync::oneshot;
 use crate::message::io_struct::{
     AbortReq, CheckWeightsReqInput, CloseSessionReqInput, ConfigureLoggingReq,
     ContinueGenerationReqInput, ControlRequest, DumperControlReqInput, ExpertDistributionAction,
-    ExpertDistributionReq, FlushCacheReqInput, FreezeGCReq, LoggingConfig, OpenSessionReqInput,
-    PauseGenerationReqInput, PdRoleSwitch, PdRoleSwitchReqInput, ProfileOptions, ProfileReq,
-    ReleaseMemoryOccupationReqInput, ResumeMemoryOccupationReqInput, SessionOpen,
-    SetInternalStateReq, SlowDownReqInput, UpdateWeightVersionReqInput,
+    ExpertDistributionReq, FlushCacheReqInput, FreezeGCReq, HealthCheckReq, LoggingConfig,
+    OpenSessionReqInput, PauseGenerationReqInput, PdRoleSwitch, PdRoleSwitchReqInput,
+    ProfileOptions, ProfileReq, ReleaseMemoryOccupationReqInput, ResumeMemoryOccupationReqInput,
+    SessionOpen, SetInternalStateReq, SlowDownReqInput, UpdateWeightVersionReqInput,
 };
 use crate::message::request::RequestKind;
 use crate::message::response::ResponseItem;
 use crate::message::types::ForwardedControlReq;
 use crate::utils::environ;
 
-use super::frontend_state::RelayedEffect;
+use super::frontend_state::{GateEffect, RelayedEffect};
 use super::generate::AbortEnding;
 use super::handle::{CoreHandle, translate_runtime_error};
+use super::health::health_check_timeout;
 use crate::api_server::core::CoreError;
 use crate::api_server::core::fanout::{self, RankReply, RequestBuilder};
 use crate::tokenizer_manager::wiring::TmEvent;
@@ -561,7 +562,8 @@ impl CoreHandle {
     }
 
     /// Serve a peer's control request on the local scheduler only; never fan
-    /// out again. An abort is the one message served here instead of there:
+    /// out again. A health check is answered here with this rank's
+    /// [`CoreHandle::probe_rank`]. An abort is also served here instead of there:
     /// the public rid it names is known to this listener's cancellation
     /// registry, not to its scheduler, which sees internal ids, so it ends
     /// this listener's own generations as `/abort_request` does, and the
@@ -576,6 +578,12 @@ impl CoreHandle {
     ) -> Result<bytes::Bytes, CoreError> {
         let forwarded = ForwardedControlReq::parse(header)
             .map_err(|error| CoreError::InvalidArgument(error.to_string()))?;
+        if HealthCheckReq::is_tag(&forwarded.tag) {
+            let health = self.probe_rank(health_check_timeout()).await?;
+            return rmp_serde::to_vec(&health)
+                .map(bytes::Bytes::from)
+                .map_err(|error| CoreError::Internal(error.to_string()));
+        }
         if let Some(abort) = AbortReq::decode(&forwarded.header)
             .map_err(|error| CoreError::InvalidArgument(error.to_string()))?
         {
@@ -673,20 +681,28 @@ impl CoreHandle {
         }
     }
 
-    /// Deliver one control request to the local scheduler only.
+    /// Deliver one control request to the local scheduler only, under its
+    /// effect on this rank's inference health (`FrontendState::gated`),
+    /// which every path to the scheduler, relayed or not, passes through.
     pub(super) async fn submit_control_req(
         &self,
         request: ControlRequest,
     ) -> Result<bytes::Bytes, CoreError> {
-        let mut call = self.submit(RequestKind::Control(Box::new(request))).await?;
-        match call.recv().await {
-            Some(ResponseItem::Control(bytes)) => Ok(bytes),
-            Some(ResponseItem::Error(error)) => Err(translate_runtime_error(error)),
-            Some(_) => Err(CoreError::InvalidResponse(
-                "unexpected generation output for control request".into(),
-            )),
-            None => Err(CoreError::ResponseTruncated),
-        }
+        let effect = GateEffect::for_request(request.tag(), || request.encode().ok());
+        self.inner
+            .frontend
+            .gated(effect, async {
+                let mut call = self.submit(RequestKind::Control(Box::new(request))).await?;
+                match call.recv().await {
+                    Some(ResponseItem::Control(bytes)) => Ok(bytes),
+                    Some(ResponseItem::Error(error)) => Err(translate_runtime_error(error)),
+                    Some(_) => Err(CoreError::InvalidResponse(
+                        "unexpected generation output for control request".into(),
+                    )),
+                    None => Err(CoreError::ResponseTruncated),
+                }
+            })
+            .await
     }
 }
 
@@ -838,7 +854,8 @@ impl CoreHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api_server::core::ReceivedAs;
+    use crate::api_server::core::{HealthStatus, ReceivedAs};
+    use crate::api_server::handlers::RankHealth;
     use crate::api_server::handlers::test_utils::*;
     use crate::api_server::handlers::{CoreConfig, CoreMetadata};
     use crate::message::ids::Rid;
@@ -939,6 +956,63 @@ mod tests {
             intake_rx.try_recv().is_err(),
             "one fan-out submits one local request"
         );
+    }
+
+    /// A relayed `HealthCheckReq` is answered with this rank's own probe
+    /// status and is never submitted to the scheduler as a control request.
+    #[tokio::test]
+    async fn a_forwarded_health_check_is_answered_by_this_ranks_probe() {
+        let harness = Harness::unbounded(8);
+        harness.handle.begin_drain(false);
+        let request = HealthCheckReq::new(Rid::new_health_check().to_string());
+        let reply = harness
+            .handle
+            .forward_control_req(request.encode().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<RankHealth>(&reply).unwrap(),
+            RankHealth::Probed(HealthStatus::Draining)
+        );
+        assert!(harness.intake_rx.try_recv().is_err());
+    }
+
+    /// A rank blocked on purpose answers without sending a canary; a dead
+    /// thread still shows through a block, as it needs a restart.
+    #[tokio::test]
+    async fn a_blocked_rank_sends_no_probe_but_a_dead_thread_shows_through() {
+        use super::super::frontend_state::InferenceBlocker;
+        let (intake_tx, intake_rx) = flume::unbounded();
+        let (abort_tx, _abort_rx) = flume::unbounded();
+        let handle = configured_handle(
+            intake_tx,
+            abort_tx,
+            8,
+            Default::default(),
+            true,
+            false,
+            Vec::new(),
+        );
+        let released = rmp_serde::to_vec(&(true, "")).unwrap().into();
+        handle
+            .inner
+            .frontend
+            .gated(GateEffect::Release(vec!["weights".into()]), async {
+                Ok(released)
+            })
+            .await
+            .unwrap();
+        let window = std::time::Duration::from_secs(3600);
+        assert_eq!(
+            handle.probe_rank(window).await.unwrap(),
+            RankHealth::Blocked(InferenceBlocker::MemoryReleased)
+        );
+        handle.record_thread_death_for_test();
+        assert_eq!(
+            handle.probe_rank(window).await.unwrap(),
+            RankHealth::Probed(HealthStatus::ThreadPanicked)
+        );
+        assert!(intake_rx.try_recv().is_err());
     }
 
     /// A relayed `AbortReq` ends this listener's own generations under the

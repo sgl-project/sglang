@@ -233,6 +233,14 @@ macro_rules! control_messages {
                 }
             }
 
+            /// The message's `Tagged::TAG`, relayed or not.
+            pub(crate) fn tag(&self) -> &str {
+                match self {
+                    $(Self::$name(_) => stringify!($name),)+
+                    Self::Forwarded(m) => &m.tag,
+                }
+            }
+
             /// Encode as the msgspec tagged array. The variant selects the wire
             /// struct, so an unknown tag is not representable.
             pub(crate) fn encode(&self) -> Result<Bytes, Error> {

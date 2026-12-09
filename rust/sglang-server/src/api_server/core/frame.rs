@@ -281,7 +281,8 @@ struct DeltaFields<'a> {
 ///
 /// Expected lifecycle states are values rather than transport errors so each
 /// adapter can render them according to its own protocol.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Peers send it to each other msgpack-encoded (`HealthCheckReq`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum HealthStatus {
     Healthy,
     NotReady,

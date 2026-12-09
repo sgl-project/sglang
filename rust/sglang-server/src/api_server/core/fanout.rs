@@ -83,6 +83,12 @@ pub(crate) async fn fan_out(
 }
 
 impl Replies {
+    /// Every rank's own outcome, in rank order, for a caller that reports
+    /// each rank rather than failing the operation as one.
+    pub(crate) fn into_replies(self) -> Vec<RankReply> {
+        self.replies
+    }
+
     /// Decode every rank's reply as `T`, in rank order. Any rank that failed
     /// or returned an undecodable payload fails the whole operation; the
     /// error names each such rank. `what` names the operation in that error.
