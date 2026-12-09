@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from functools import cache, partial
 from typing import Optional
 
@@ -144,6 +145,22 @@ def _top_p_one_call() -> bool:
         "(SGLANG_DSPARK_TOP_P_ONE_CALL=1)."
     )
     return True
+
+
+def prewarm_top_p_accept() -> None:
+    """At startup: build or load the kernel module the top-p accept would otherwise
+    build at its first step. Nothing to do unless the one-call accept is on (the
+    SGLANG_DSPARK_TOP_P_ONE_CALL switch, on NVIDIA)."""
+    if not _top_p_one_call():
+        return
+    from sglang.kernels.ops.speculative.dspark.top_p_probs import prewarm_top_p_probs
+
+    tic = time.perf_counter()
+    prewarm_top_p_probs()
+    logger.info(
+        "DSpark top-p accept: one-call kernel module ready in %.1f s.",
+        time.perf_counter() - tic,
+    )
 
 
 def _accept_sampling_core(
