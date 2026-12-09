@@ -130,6 +130,44 @@ def build_ep_remap_kwargs(*, policy: EpRemapPolicy, num_routed_experts: int) -> 
     }
 
 
+def should_prefer_warp_plus_triton_remap(
+    *,
+    policy: EpRemapPolicy,
+    router_logits: torch.Tensor,
+    correction_bias: Optional[torch.Tensor],
+    scoring_func: str,
+    top_k_for_gate: int,
+    num_shared_topk_slots_for_gate: int,
+    num_expert_group: int = 1,
+    topk_group: int = 1,
+) -> bool:
+    """Keep moe_route_warp + Triton remap when it beats the fused Triton router."""
+    if policy.interleaved:
+        return False
+    from sglang.kernels.ops.moe import moe_route_warp
+
+    num_rows, num_experts = router_logits.shape
+    if not (
+        moe_route_warp.covered(
+            router_logits.dtype,
+            num_experts,
+            top_k_for_gate,
+            scoring_func,
+            num_shared_topk_slots_for_gate,
+            num_expert_group,
+            topk_group,
+        )
+        and moe_route_warp.bias_layout_ok(correction_bias)
+    ):
+        return False
+    # Cold-L2 CUPTI crossover on H200: grouped/E>=512 win from M=1; E>128 at M>=1024; E<=128 at M>=8192.
+    if num_expert_group > 1 or num_experts >= 512:
+        return True
+    if num_experts > 128:
+        return num_rows >= 1024
+    return num_rows >= 8192
+
+
 def prepare_biased_topk_ep_kwargs(
     *,
     policy: EpRemapPolicy,
@@ -174,6 +212,13 @@ def prepare_biased_topk_ep_kwargs(
         expert_location_dispatch_info=expert_location_dispatch_info,
         routing_overridden=routing_overridden,
         use_custom_local_expert_mapping=topk_config.use_custom_local_expert_mapping,
+    ) and not should_prefer_warp_plus_triton_remap(
+        policy=policy,
+        router_logits=router_logits,
+        correction_bias=correction_bias,
+        scoring_func=scoring_func,
+        top_k_for_gate=top_k_for_gate,
+        num_shared_topk_slots_for_gate=num_shared_topk_slots_for_gate,
     )
     if ep_local_remapped:
         kwargs.update(
@@ -188,8 +233,10 @@ def prepare_softmax_topk_kwargs(
     *,
     policy: EpRemapPolicy,
     topk_config: TopKConfig,
-    num_routed_experts: int,
+    router_logits: torch.Tensor,
     scoring_func: str,
+    top_k_for_gate: int,
+    num_shared_topk_slots_for_gate: int,
     num_token_non_padded: Optional[torch.Tensor],
     expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo],
     routing_overridden: bool,
@@ -211,6 +258,7 @@ def prepare_softmax_topk_kwargs(
     if num_token_non_padded is not None:
         kwargs["num_token_non_padded"] = num_token_non_padded
         padded_rows_masked = True
+    num_routed_experts = router_logits.shape[1]
     ep_local_remapped = can_fuse_ep_local_expert_remap(
         policy=policy,
         allow_routed_experts_capture=topk_config.allow_routed_experts_capture,
@@ -218,6 +266,13 @@ def prepare_softmax_topk_kwargs(
         expert_location_dispatch_info=expert_location_dispatch_info,
         routing_overridden=routing_overridden,
         use_custom_local_expert_mapping=topk_config.use_custom_local_expert_mapping,
+    ) and not should_prefer_warp_plus_triton_remap(
+        policy=policy,
+        router_logits=router_logits,
+        correction_bias=None,
+        scoring_func=scoring_func,
+        top_k_for_gate=top_k_for_gate,
+        num_shared_topk_slots_for_gate=num_shared_topk_slots_for_gate,
     )
     if ep_local_remapped:
         kwargs.update(

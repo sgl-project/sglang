@@ -3203,8 +3203,10 @@ def _select_softmax_topk_experts(
         prepare_softmax_topk_kwargs(
             policy=ep_policy,
             topk_config=topk_config,
-            num_routed_experts=router_logits.shape[1],
+            router_logits=router_logits,
             scoring_func=scoring_func,
+            top_k_for_gate=top_k_for_gate,
+            num_shared_topk_slots_for_gate=num_shared_topk_slots_for_gate,
             num_token_non_padded=num_token_non_padded,
             expert_location_dispatch_info=expert_location_dispatch_info,
             routing_overridden=routing_overridden,

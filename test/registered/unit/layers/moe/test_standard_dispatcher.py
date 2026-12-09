@@ -11,6 +11,8 @@ from sglang.srt.layers.moe.ep_remap import (
     EpRemapPolicy,
     build_ep_remap_kwargs,
     can_fuse_ep_local_expert_remap,
+    prepare_biased_topk_ep_kwargs,
+    prepare_softmax_topk_kwargs,
     resolve_ep_remap_policy,
 )
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -649,6 +651,102 @@ class TestEpStandardDispatcherRemapFusion(CustomTestCase):
                 ep_rank=0,
             ),
         )
+
+    def test_ep_remap_crossover_prefers_warp_plus_triton_remap(self):
+        cfg_softmax = TopKConfig(
+            top_k=8,
+            runner_backend=MoeRunnerBackend.TRITON,
+            allow_routed_experts_capture=False,
+            layer_id=0,
+        )
+        cfg_sigmoid = TopKConfig(
+            top_k=8,
+            scoring_func="sigmoid",
+            runner_backend=MoeRunnerBackend.TRITON,
+            allow_routed_experts_capture=False,
+            layer_id=0,
+        )
+        non_pad = torch.tensor([1], dtype=torch.int32)
+        with (
+            patch(
+                "sglang.srt.layers.moe.ep_remap.get_global_experts_capturer",
+                return_value=None,
+            ),
+            patch(
+                "sglang.kernels.ops.moe.moe_route_warp.covered",
+                return_value=True,
+            ),
+            patch(
+                "sglang.kernels.ops.moe.moe_route_warp.bias_layout_ok",
+                return_value=True,
+            ),
+        ):
+            policy = self._resolve_policy(cfg_softmax)
+            for num_experts, m_rows, expected_fused in (
+                (128, 8, True),
+                (128, 4096, True),
+                (128, 8192, False),
+                (256, 512, True),
+                (256, 1024, False),
+                (512, 1, False),
+            ):
+                with self.subTest(
+                    path="softmax", num_experts=num_experts, m_rows=m_rows
+                ):
+                    logits = torch.empty((m_rows, num_experts), dtype=torch.bfloat16)
+                    kwargs, padded_masked, remapped = prepare_softmax_topk_kwargs(
+                        policy=policy,
+                        topk_config=cfg_softmax,
+                        router_logits=logits,
+                        scoring_func="softmax",
+                        top_k_for_gate=8,
+                        num_shared_topk_slots_for_gate=0,
+                        num_token_non_padded=non_pad,
+                        expert_location_dispatch_info=None,
+                        routing_overridden=False,
+                    )
+                    self.assertTrue(padded_masked)
+                    self.assertIs(kwargs["num_token_non_padded"], non_pad)
+                    self.assertEqual(remapped, expected_fused)
+                    self.assertEqual("ep_start" in kwargs, expected_fused)
+
+            bias_128 = torch.zeros(128, dtype=torch.float32)
+            for m_rows, expected_fused in ((8, True), (8192, False)):
+                with self.subTest(path="sigmoid", m_rows=m_rows):
+                    logits = torch.empty((m_rows, 128), dtype=torch.bfloat16)
+                    kwargs, remapped = prepare_biased_topk_ep_kwargs(
+                        policy=policy,
+                        topk_config=cfg_sigmoid,
+                        router_logits=logits,
+                        correction_bias=bias_128,
+                        scoring_func="sigmoid",
+                        top_k_for_gate=8,
+                        num_shared_topk_slots_for_gate=0,
+                        num_token_non_padded=non_pad,
+                        expert_location_dispatch_info=None,
+                        routing_overridden=False,
+                        packed_topk=None,
+                        router_logits_partials=None,
+                    )
+                    self.assertTrue(kwargs["mask_padded_rows"])
+                    self.assertEqual(remapped, expected_fused)
+                    self.assertEqual("ep_start" in kwargs, expected_fused)
+
+            with envs.SGLANG_ENABLE_EP_INTERLEAVED_EXPERTS.override(True):
+                interleaved_policy = self._resolve_policy(cfg_softmax)
+                kwargs, _, remapped = prepare_softmax_topk_kwargs(
+                    policy=interleaved_policy,
+                    topk_config=cfg_softmax,
+                    router_logits=torch.empty((8192, 128), dtype=torch.bfloat16),
+                    scoring_func="softmax",
+                    top_k_for_gate=8,
+                    num_shared_topk_slots_for_gate=0,
+                    num_token_non_padded=None,
+                    expert_location_dispatch_info=None,
+                    routing_overridden=False,
+                )
+                self.assertTrue(remapped)
+                self.assertEqual(kwargs["ep_interleaved_size"], 2)
 
     def test_ep_local_mapped_no_double_remap_on_default_mapping(self):
         cfg = MoeRunnerConfig(

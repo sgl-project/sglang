@@ -794,6 +794,61 @@ class TestEpRemapFusionRuntime(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "custom local_expert_mapping"):
             d_treat.dispatch(hidden, tk_local)
 
+    def test_large_prefill_keeps_warp_router_plus_triton_remap(self):
+        for num_experts, m_rows, topk in ((128, 8192, 8), (512, 16, 10)):
+            with self.subTest(num_experts=num_experts, m_rows=m_rows, topk=topk):
+                hidden = torch.randn(
+                    (m_rows, 16), dtype=torch.bfloat16, device=self.DEVICE
+                )
+                logits = torch.randn(
+                    (m_rows, num_experts), dtype=torch.bfloat16, device=self.DEVICE
+                )
+                non_pad = torch.tensor(
+                    [m_rows - 3], dtype=torch.int32, device=self.DEVICE
+                )
+                cfg = TopKConfig(
+                    top_k=topk,
+                    renormalize=True,
+                    scoring_func="softmax",
+                    runner_backend=MoeRunnerBackend.TRITON,
+                    layer_id=0,
+                )
+                runner_cfg = MoeRunnerConfig(
+                    num_experts=num_experts,
+                    num_local_experts=num_experts // 2,
+                    top_k=topk,
+                    num_fused_shared_experts=0,
+                    runner_backend=MoeRunnerBackend.TRITON,
+                )
+                with envs.SGLANG_DISABLE_FUSED_EP_REMAP.override(True):
+                    tk_ctrl = select_experts(
+                        hidden, logits, cfg, num_token_non_padded=non_pad
+                    )
+                    d_ctrl = StandardDispatcher(runner_cfg).dispatch(hidden, tk_ctrl)
+
+                tk_treat = select_experts(
+                    hidden, logits, cfg, num_token_non_padded=non_pad
+                )
+                self.assertNotIsInstance(tk_treat, StandardTopKOutputLocalMapped)
+                d_treat = StandardDispatcher(runner_cfg).dispatch(hidden, tk_treat)
+                self.assertTrue(
+                    torch.equal(
+                        d_treat.topk_output.topk_ids, d_ctrl.topk_output.topk_ids
+                    )
+                )
+                torch.testing.assert_close(
+                    d_treat.topk_output.topk_weights[: m_rows - 3],
+                    d_ctrl.topk_output.topk_weights[: m_rows - 3],
+                    atol=1e-6,
+                    rtol=1e-5,
+                )
+                self.assertTrue(
+                    torch.all(d_treat.topk_output.topk_ids[m_rows - 3 :] == -1)
+                )
+                self.assertTrue(
+                    torch.all(d_treat.topk_output.topk_weights[m_rows - 3 :] == 0.0)
+                )
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "DP padded-row fill needs a GPU")
 class TestDpPadRows(CustomTestCase):
