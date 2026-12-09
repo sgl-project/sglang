@@ -11,6 +11,10 @@ The class declares two things, each checked against a table here:
 * ``guards``, the value it expects for each setup key it depends on, from ``GUARDS``.
   ``DFlashGuard.unmet`` reads the actual values on every TP rank.
 
+Each round it reads the batch's sampling, adjusts the verify logits and accepts through
+``DFlashBinding``'s round methods, not SGLang's sampling or speculative modules: a
+change there updates them, and this file's tests, in the same PR.
+
 A name or key missing from a table raises at startup: the runtime and SGLang no
 longer match. A guard value that differs declines the runtime instead (one warning
 naming each key), and the worker runs its own round.
@@ -21,7 +25,7 @@ from __future__ import annotations
 import logging
 import pkgutil
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Optional, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Optional, Protocol
 
 import msgspec
 import torch
@@ -44,6 +48,11 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.sampling.verify_rows import VerifyRows
+from sglang.srt.speculative.dflash_utils import (
+    apply_dflash_simulated_acceptance,
+    block_accept_tokens,
+)
 from sglang.srt.speculative.domino_corrector import (
     CorrectorContext,
     TransformerCorrector,
@@ -52,11 +61,19 @@ from sglang.srt.speculative.dspark_components.dspark_observability import (
     resolve_enabled_components,
 )
 from sglang.srt.speculative.ragged_verify import read_ragged_verify_mode
+from sglang.srt.speculative.spec_utils import (
+    SIMULATE_ACC_LEN,
+    SIMULATE_ACC_METHOD,
+    SIMULATE_ACC_TOKEN_MODE,
+)
 from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.utils import GenerationBatchResult
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+    from sglang.srt.sampling.sampling_pipeline import VerifyStep
     from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 
 logger = logging.getLogger(__name__)
@@ -150,8 +167,61 @@ BINDINGS: dict[str, WorkerMember] = {
 }
 
 
+# ---- Round: what a runtime reads of one decode round.
+
+
+class RoundSampling(msgspec.Struct, frozen=True):
+    """What a decode round's requests ask of sampling."""
+
+    sampled: bool  # some row samples (not every row is greedy)
+    grammar: bool  # some request has a grammar
+    logprobs: bool  # the batch returns logprobs
+    # A stage edits the verify logits (grammar, penalties, logit bias, custom logit
+    # processors, watermark, NaN sanitizing), or a sampling mask applies.
+    edits_logits: bool
+    truncates: bool  # some row truncates with top-k, top-p or min-p
+
+
+class SamplingParams(msgspec.Struct, frozen=True):
+    """A sampled round's per-request parameters, [bs] each."""
+
+    temperatures: torch.Tensor
+    greedy_mask: torch.Tensor  # bool: the request is greedy (top_k 1)
+
+
+class RoundAccept(NamedTuple):
+    """A round's accept, per request [bs]: the first ``num_correct_drafts`` drafts
+    match the target and ``bonus_tokens`` follows them; the first ``commit_lens``
+    (``num_correct_drafts + 1``) of ``tokens`` [bs, block] commit."""
+
+    num_correct_drafts: torch.Tensor
+    commit_lens: torch.Tensor
+    bonus_tokens: torch.Tensor
+    tokens: torch.Tensor
+    new_seq_lens: torch.Tensor  # prefix_lens + commit_lens (or the simulated lengths)
+
+
+class RoundVerify:
+    """SGLang's sampling stages over one round's verify logits."""
+
+    __slots__ = ("_step",)
+
+    def __init__(self, step: VerifyStep) -> None:
+        self._step = step
+
+    def adjust(
+        self, logits_output: LogitsProcessorOutput
+    ) -> tuple[torch.Tensor, SamplingBatchInfo]:
+        """The logits and sampling info for the accept: the stages' output when a
+        stage edits the logits, else the model's logits and the batch's info. A round
+        a runtime serves has no grammar or custom logit processor (``RoundSampling``),
+        so it needs no host tree or grammar barrier."""
+        return self._step.adjust(logits_output, host_tree=None, barrier=None)
+
+
 class DFlashBinding:
-    """A runtime's view of its worker: the bindings it declared, read by name."""
+    """A runtime's view of its worker: the bindings it declared, read by name, and
+    the round methods."""
 
     __slots__ = ("_worker", "_names")
 
@@ -172,6 +242,128 @@ class DFlashBinding:
                 f"DFLASH binding {name!r} is {type(value).__name__}, not {member.type}"
             )
         return value
+
+    # The round methods.
+
+    @staticmethod
+    def round_sampling(batch: ScheduleBatch) -> RoundSampling:
+        info = batch.sampling_info
+        if info is None:
+            return RoundSampling(
+                sampled=False,
+                grammar=batch.has_grammar,
+                logprobs=batch.return_logprob,
+                edits_logits=False,
+                truncates=False,
+            )
+        facts = info.facts
+        return RoundSampling(
+            sampled=not facts.all_greedy,
+            grammar=batch.has_grammar,
+            logprobs=batch.return_logprob,
+            edits_logits=facts.edits_logits
+            or info.sampling_mask_batch_indices is not None,
+            truncates=facts.truncates,
+        )
+
+    @staticmethod
+    def sampling_params(
+        sampling_info: Optional[SamplingBatchInfo], bs: int
+    ) -> Optional[SamplingParams]:
+        """The first ``bs`` requests' parameters, or None when every row is greedy."""
+        if sampling_info is None or sampling_info.facts.all_greedy:
+            return None
+        return SamplingParams(
+            temperatures=sampling_info.temperatures.view(-1)[:bs],
+            greedy_mask=(sampling_info.top_ks <= 1).view(-1)[:bs],
+        )
+
+    def bind_verify(
+        self, batch: ScheduleBatch, draft_tokens: torch.Tensor, positions: torch.Tensor
+    ) -> Optional[RoundVerify]:
+        """The verify's sampling stages over the block ``draft_tokens`` [bs, block] at
+        ``positions`` (same shape); None for a batch without sampling info. Bind
+        before the target verify launches."""
+        if batch.sampling_info is None:
+            return None
+        pipeline = self._worker.target_worker.model_runner.sampling_pipeline
+        return RoundVerify(
+            pipeline.bind_verify(
+                batch, VerifyRows.block(draft_tokens, positions=positions)
+            )
+        )
+
+    def greedy_accept(
+        self,
+        *,
+        candidates: torch.Tensor,
+        target_predict: torch.Tensor,
+        next_token_logits: Optional[torch.Tensor],
+        sampling_info: Optional[SamplingBatchInfo],
+        draft_input: Any,
+        prefix_lens: torch.Tensor,
+    ) -> RoundAccept:
+        """The worker's accept of ``candidates`` [bs, block] against the target's
+        argmax ``target_predict``; ``next_token_logits`` feeds only the simulated
+        acceptance (None when the round kept a vocab shard)."""
+        accept = self._worker._accept_block(
+            candidates=candidates,
+            next_token_logits=next_token_logits,
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+            prefix_lens=prefix_lens,
+            bs=candidates.shape[0],
+            target_predict=target_predict,
+        )
+        return RoundAccept(
+            num_correct_drafts=accept.num_correct_drafts,
+            commit_lens=accept.accept_lens,
+            bonus_tokens=accept.bonus_tokens,
+            tokens=accept.tokens,
+            new_seq_lens=accept.new_seq_lens,
+        )
+
+    def commit_block(
+        self,
+        *,
+        candidates: torch.Tensor,
+        num_correct_drafts: torch.Tensor,
+        bonus_tokens: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        target_predict: Optional[torch.Tensor],
+        next_token_logits: Optional[torch.Tensor],
+    ) -> RoundAccept:
+        """The committed tokens of an accept a runtime decided itself (e.g. a sampled
+        accept), as the worker's accept commits them, with its simulated acceptance."""
+        tokens, commit_lens = block_accept_tokens(
+            candidates, num_correct_drafts, bonus_tokens
+        )
+        new_seq_lens = None
+        if SIMULATE_ACC_LEN > 0:
+            new_seq_lens = apply_dflash_simulated_acceptance(
+                candidates=candidates,
+                target_predict=target_predict,
+                num_correct_drafts=num_correct_drafts,
+                accept_lens=commit_lens,
+                bonus_tokens=bonus_tokens,
+                accept_tokens=tokens,
+                simulate_acc_len=SIMULATE_ACC_LEN,
+                simulate_acc_method=SIMULATE_ACC_METHOD,
+                simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
+                next_token_logits=next_token_logits,
+                generator=self._worker._simulated_acc_len_rng,
+                prefix_lens=prefix_lens,
+                new_seq_lens=None,
+            )
+        if new_seq_lens is None:
+            new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+        return RoundAccept(
+            num_correct_drafts=num_correct_drafts,
+            commit_lens=commit_lens,
+            bonus_tokens=bonus_tokens,
+            tokens=tokens,
+            new_seq_lens=new_seq_lens,
+        )
 
 
 # ---- Guard: the setup values a runtime may depend on, read at the end of __init__.
