@@ -30,19 +30,21 @@ from sglang.srt.layers.moe.topk import TopKOutputChecker
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.utils import is_gfx95_supported, print_info_once
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import cdiv
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.communication.k3_ll_comm_hip import LLComm
+    from sglang.kernels.ops.communication.k3_moe_ar_junction_hip import JunctionComm
     from sglang.srt.models.kimi_k3 import KimiK3MoE
 
 _is_gfx95 = is_gfx95_supported()
 _use_aiter = use_aiter()
 if _is_gfx95:
     from sglang.kernels.ops.attention import k3_attn_res_read_hip
+    from sglang.kernels.ops.communication import k3_moe_ar_junction_hip
     from sglang.kernels.ops.gemm import kimi_k3_latent_tail_hip
     from sglang.srt.layers import attn_residual_hip
     from sglang.srt.layers.layer_boundary.residual.attn_bank_hip import (
@@ -75,6 +77,8 @@ class NextAttnRead(msgspec.Struct, frozen=True):
     comm: LLComm
     # the largest batch the column tail takes
     max_tokens: int
+    # SGLANG_OPT_K3_MOE_AR_JUNCTION: the tail's collectives on HIP IPC peer memory
+    junction: Optional[JunctionComm] = None
 
 
 @cache
@@ -208,8 +212,13 @@ class KimiK3MoEHip:
         rows = (
             cdiv(num_tokens, moe.tp_size) * moe.tp_size if row_sharded else num_tokens
         )
+        # decided before any collective, from shapes only: every rank takes the same path
+        junction = self._junction_takes(hidden_states, prefix_sum)
         if row_sharded:
             buf = hidden_states.new_empty(rows * (moe.moe_hidden_size + hidden_size))
+        elif junction is not None and k3_moe_ar_junction_hip.uses_pull(rows):
+            # the peers read the partials from this rank's IPC pool
+            buf = k3_moe_ar_junction_hip.partials_buffer(junction, rows)
         else:
             with use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
@@ -245,6 +254,8 @@ class KimiK3MoEHip:
             return self._row_sharded_tail(
                 latent_rows, shared_rows, num_tokens, prefix_sum
             )
+        if junction is not None:
+            return self._junction_tail_and_next_read(junction, buf, prefix_sum)
         buf = moe._reduce_latent_and_shared(buf)
 
         latent = buf[:latent_numel].view(num_tokens, moe.moe_hidden_size)
@@ -582,6 +593,80 @@ class KimiK3MoEHip:
             read.comm,
         )
 
+    def _junction_takes(
+        self, hidden_states: torch.Tensor, prefix_sum: Optional[torch.Tensor]
+    ) -> Optional[JunctionComm]:
+        """The junction communicator when it takes this batch (the column tail's
+        coverage, decode or target verify, a prefix), else None."""
+        read = self.next_attn_read
+        if read is None or read.junction is None:
+            return None
+        moe = self.moe
+        num_tokens, hidden_size = hidden_states.shape
+        if not (
+            self._fused_latent_tail_eligible
+            and hidden_states.dtype == torch.bfloat16
+            and num_tokens <= read.max_tokens
+            and k3_moe_ar_junction_hip.covers(num_tokens)
+            and hidden_size == k3_moe_ar_junction_hip.HIDDEN_SIZE
+            and moe.moe_hidden_size == k3_moe_ar_junction_hip.LATENT_SIZE
+            and moe.routed_expert_norm.weight.dtype == torch.bfloat16
+            and _junction_prefix_covered(prefix_sum, num_tokens)
+            and _junction_batch_mode()
+        ):
+            return None
+        bank = read.bank.require()
+        if not attn_residual_hip.gather_covers(
+            bank, num_tokens, k3_moe_ar_junction_hip.SLICE_SIZE, read.writes_block
+        ):
+            return None
+        return read.junction
+
+    def _junction_tail_and_next_read(
+        self,
+        junction: JunctionComm,
+        buf: torch.Tensor,
+        prefix_sum: torch.Tensor,
+    ) -> torch.Tensor:
+        """_reduce_latent_and_shared + _column_tail_and_next_read in the junction's
+        kernels; stages the next attention read like gather_tail_read and returns
+        the stream."""
+        from sglang.srt.layers.attn_residual import get_cw
+
+        moe = self.moe
+        read = self.next_attn_read
+        bank = read.bank.require()
+        slice_width = k3_moe_ar_junction_hip.SLICE_SIZE
+        # a torch bf16 [T, 7168] tensor or row view always is; a pointer test in the decision
+        # could differ across ranks and leave the others spinning in the pull
+        assert prefix_sum.data_ptr() % 16 == 0, "junction prefix not 16-byte aligned"
+        rank = get_parallel().tp_rank
+        normed, stream = k3_moe_ar_junction_hip.moe_ar_junction(
+            junction,
+            buf,
+            lat_w=moe.routed_expert_norm.weight,
+            lat_eps=moe.routed_expert_norm.variance_epsilon,
+            up_w=moe.routed_expert_up_proj.weight[
+                rank * slice_width : (rank + 1) * slice_width
+            ],
+            prefix=prefix_sum,
+            bank=bank.block_residual,
+            nvb=bank.num_valid_blocks,
+            write_bank=read.writes_block,
+            cw=get_cw(read.score_proj, read.score_norm),
+            ow=attn_residual_hip.get_fp32_norm_weight(read.norm),
+            score_eps=read.score_norm.variance_epsilon,
+            out_eps=read.norm.variance_epsilon,
+            all_reduce=moe._reduce_latent_and_shared,
+        )
+        bank.staged = attn_residual_hip.StagedRead(
+            stream, read.score_proj, normed, read.writes_block
+        )
+        print_info_once("K3 MoE AR junction: first junction call ran")
+        if k3_moe_ar_junction_hip.uses_pull(stream.shape[0]):
+            print_info_once("K3 MoE AR junction: first pull-path call ran")
+        return stream
+
     @cached_property
     def _a8w4_moe_min_tokens(self) -> Optional[int]:
         """Token count from which the routed experts run sglang's gfx950 A8W4
@@ -678,6 +763,35 @@ class KimiK3MoEHip:
             out=latent,
             a_mx=a_mx,
         )
+
+
+def _junction_prefix_covered(prefix: Optional[torch.Tensor], num_tokens: int) -> bool:
+    """A prefix the junction's gather reads with the shared output's row stride. Shape and
+    stride only, so every rank decides alike; the 16-byte alignment the gather also needs
+    is asserted where the junction runs."""
+    return (
+        prefix is not None
+        and prefix.dtype == torch.bfloat16
+        and prefix.shape == (num_tokens, k3_moe_ar_junction_hip.HIDDEN_SIZE)
+        and prefix.stride() == (k3_moe_ar_junction_hip.HIDDEN_SIZE, 1)
+    )
+
+
+def _junction_batch_mode() -> bool:
+    """Decode or target verify: never a prefill graph; outside one, the batch
+    model_runner.forward published, or none (decode graph capture). A graph captured
+    outside model_runner.forward and the prefill runner publishes no batch either and
+    counts as decode/verify; every rank captures alike, so the ranks still agree."""
+    from sglang.srt.model_executor.runner_utils.prefill_graph import (
+        is_in_prefill_graph_scope,
+    )
+
+    if is_in_prefill_graph_scope():
+        return False
+    batch = get_forward().forward_batch
+    return batch is None or (
+        batch.forward_mode.is_decode() or batch.forward_mode.is_target_verify()
+    )
 
 
 def _moe_hip(layer) -> Optional[KimiK3MoEHip]:
@@ -807,6 +921,16 @@ def _ll_comm() -> Optional[LLComm]:
     )
 
 
+@cache_once
+def _moe_ar_junction_comm() -> Optional[JunctionComm]:
+    """The junction's IPC regions on the TP group, made like _ll_comm (a collective
+    on the first call, at construction, on every rank)."""
+    return k3_moe_ar_junction_hip.create_junction_comm(
+        get_parallel().tp_group.cpu_group,
+        torch.device("cuda", torch.cuda.current_device()),
+    )
+
+
 def link_column_tails_hip(model) -> None:
     """Hand each stream-writing latent MoE of a KimiK3LinearModel the next layer's
     attention read, which its column-parallel tail's all-gather then runs (gfx950
@@ -833,6 +957,15 @@ def link_column_tails_hip(model) -> None:
         if is_kimi_k31(model.config)
         else _COLUMN_TAIL_PARTIALS_MAX_TOKENS
     )
+    junction = (
+        _moe_ar_junction_comm() if envs.SGLANG_OPT_K3_MOE_AR_JUNCTION.get() else None
+    )
+    if junction is not None:
+        print_info_once(
+            f"K3 MoE AR junction: enabled on {len(pairs)} layers, rows 1-"
+            f"{min(max_tokens, k3_moe_ar_junction_hip.MAX_ROWS)} (pull collective from "
+            f"{k3_moe_ar_junction_hip.PULL_MIN_ROWS} rows)"
+        )
     for layer, next_layer in pairs:
         layer.mlp._hip.next_attn_read = NextAttnRead(
             bank=model.attn_bank,
@@ -842,4 +975,5 @@ def link_column_tails_hip(model) -> None:
             writes_block=next_layer.is_block_write_layer,
             comm=comm,
             max_tokens=max_tokens,
+            junction=junction,
         )

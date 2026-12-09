@@ -1183,6 +1183,10 @@ class Envs:
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(False)
     # Kimi-K3 gfx950 prefill: leave the stream on each rank's rows after the row-sharded tail
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM = EnvBool(False)
+    # Kimi-K3.1 gfx950 TP8 decode/verify column tail: the post-MoE [latent | shared]
+    # all-reduce, latent RMSNorm and stream all-gather + next attention read on HIP IPC
+    # peer memory (pull collectives, kernels/ops/communication/k3_moe_ar_junction_hip)
+    SGLANG_OPT_K3_MOE_AR_JUNCTION = EnvBool(False)
     # GiB of gfx950 memory kept out of torch's allocator for HSA queue scratch (0: none)
     SGLANG_ROCM_RUNTIME_RESERVE_GB = EnvFloat(0.0)
     # Run the gfx950 TP4 quick all-reduce on the JIT build (quick_all_reduce_hip) instead of

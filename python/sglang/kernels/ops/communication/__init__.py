@@ -141,3 +141,14 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
         )
     )
 del _fn
+
+# Kimi-K3.1 gfx950 TP8 post-MoE junction: latent all-reduce + RMSNorm and the stream
+# all-gather + next attention-residual read on HIP IPC peer memory (pull collectives).
+register_kernel(
+    KernelSpec(
+        op="communication.k3_moe_ar_junction",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.communication.k3_moe_ar_junction_hip:moe_ar_junction",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
