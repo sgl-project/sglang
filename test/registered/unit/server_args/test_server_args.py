@@ -2514,8 +2514,10 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         page_size=1,
         kv_cache_dtype="auto",
         head_dim=128,
+        disaggregation_mode="null",
     ):
         args = ServerArgs(model_path="dummy")
+        args.disaggregation_mode = disaggregation_mode
         args.attention_backend = attention_backend
         args.prefill_attention_backend = prefill
         args.decode_attention_backend = decode
@@ -2614,6 +2616,47 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         from sglang.srt.arg_groups.model_override_base import resolved_view
 
         self.assertEqual(resolved_view(args).page_size, 128)
+
+    @override_platform(is_sm100=True)
+    def test_pd_prefill_and_decode_servers_resolve_the_same_page_size(self):
+        """PD peers must agree on the page size (the decode server's connect
+        raises `Page size mismatch` otherwise), and each resolves it from its
+        own args. A pair that names fa4 on different phases, e.g. prefill
+        `--attention-backend fa4` with decode `--attention-backend trtllm_mha
+        --decode-attention-backend fa4`, must therefore not split into 128 on
+        one side and 64 on the other: on PD, fa4 in any configured phase keeps
+        forcing 128."""
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        # (prefill server backends, decode server backends) as
+        # (attention_backend, prefill, decode, page size before the fa4 rule).
+        pairs = (
+            # The same flags on both servers.
+            (("trtllm_mha", "fa4", None, 64), ("trtllm_mha", "fa4", None, 64)),
+            (("trtllm_mha", None, "fa4", 64), ("trtllm_mha", None, "fa4", 64)),
+            # fa4 named on the phase each server runs.
+            (("fa4", None, None, 1), ("trtllm_mha", None, "fa4", 64)),
+            (("trtllm_mha", "fa4", None, 64), ("fa4", None, None, 1)),
+            (("flashinfer", "fa4", None, 1), ("flashinfer", None, "fa4", 1)),
+        )
+        for prefill_server, decode_server in pairs:
+            with self.subTest(prefill=prefill_server, decode=decode_server):
+                page_sizes = []
+                for mode, (base, prefill, decode, page_size) in (
+                    ("prefill", prefill_server),
+                    ("decode", decode_server),
+                ):
+                    args = self._make_args(
+                        attention_backend=base,
+                        prefill=prefill,
+                        decode=decode,
+                        page_size=page_size,
+                        disaggregation_mode=mode,
+                    )
+                    handle_attention_backend_compatibility(args)
+                    page_sizes.append(resolved_view(args).page_size)
+
+                self.assertEqual(page_sizes, [128, 128])
 
 
 class TestContextParallelServerArgs(CustomTestCase):

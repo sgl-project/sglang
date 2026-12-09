@@ -1603,11 +1603,17 @@ def _fa4_page_constraint(view: Any) -> dict:
     # phase runs fa4, the MXFP8 cache (interleaved scales exist only at 128),
     # or a head_dim 256 model (the dedicated hd256 kernel). With fa4 on one
     # phase only, the other phase's backend otherwise keeps its page size.
+    # A PD disaggregated server runs one phase but must resolve the same page
+    # size as its peer, which may name fa4 on the other phase only (prefill
+    # `--attention-backend fa4`, decode `trtllm_mha` + decode fa4). Each side
+    # sees only its own args, so on PD keep forcing 128 whenever any
+    # configured phase uses fa4, as before.
     backends = set(attention_backends_of(view))
     if (
         "fa4" in backends
         and (
             backends == {"fa4"}
+            or view.disaggregation_mode != "null"
             or view.kv_cache_dtype == "mxfp8"
             or _has_fa4_hd256_layers(view)
         )
