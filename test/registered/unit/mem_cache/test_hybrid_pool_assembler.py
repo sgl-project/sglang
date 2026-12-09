@@ -876,7 +876,12 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
                         backing.release_layout()
 
     def test_layout_waiter_rejects_backing_destroyed_while_waiting(self):
-        """A lease blocked by final destroy must wake with an error, not freed storage."""
+        """Lease and attachment waiters must reject backing released while waiting."""
+        for operation in ("acquire_layout", "retain"):
+            with self.subTest(operation=operation):
+                self._check_waiter_during_destroy(operation)
+
+    def _check_waiter_during_destroy(self, operation):
         full, swa = _build_unified_host_pair(_build_unified_swa_pool())
         self.addCleanup(full.destroy)
         self.addCleanup(swa.destroy)
@@ -905,11 +910,17 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
 
         def acquire():
             try:
-                backing.acquire_layout()
+                if operation == "retain":
+                    backing.retain(full.pool_label)
+                else:
+                    backing.acquire_layout()
             except RuntimeError as error:
                 outcomes.append(str(error))
             else:
-                backing.release_layout()
+                if operation == "retain":
+                    backing.release(full.pool_label)
+                else:
+                    backing.release_layout()
                 outcomes.append("acquired freed backing")
 
         destroyer = threading.Thread(target=destroy, name="backing-destroy")
