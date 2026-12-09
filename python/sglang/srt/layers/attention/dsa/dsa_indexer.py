@@ -2,7 +2,17 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import torch
 from einops import rearrange
@@ -311,6 +321,12 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
         "Hidden size must be a power of 2 for Hadamard transform."
     )
     return hadamard_transform(x, scale=hidden_size**-0.5)
+
+
+def _megakernel_topk_v2_paged_kernel() -> Optional[Callable[..., None]]:
+    """A covered megakernel step's paged top-k v2 kernel, or None."""
+    slots = get_forward().megakernel_slots
+    return None if slots is None else slots.topk_v2_paged_kernel
 
 
 def _megakernel_key_gate(
@@ -1827,7 +1843,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         else:
             # NOTE(dark): logits should be cleaned in topk_transform
             self._mask_init_and_local_tokens(logits, seqlens_32)
-            topk_result = metadata.topk_transform(logits, self.index_topk)
+            # Nothing reads the scores after this top-k, so a megakernel's kernel
+            # may drop them from L2.
+            kernel = _megakernel_topk_v2_paged_kernel()
+            topk_result = (
+                metadata.topk_transform(logits, self.index_topk)
+                if kernel is None
+                else metadata.topk_transform(
+                    logits, self.index_topk, paged_v2_kernel=kernel
+                )
+            )
         # Restore possible padding exist in the hidden states.
         if q_offset < q_fp8.shape[0]:
             pad_len = q_fp8.shape[0] - q_offset

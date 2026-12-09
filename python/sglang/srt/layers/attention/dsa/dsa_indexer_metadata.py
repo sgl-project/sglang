@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 
@@ -157,6 +157,7 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
         ke_offset: Optional[torch.Tensor] = None,
         batch_idx_list: Optional[List[int]] = None,
         topk_indices_offset_override: Optional[torch.Tensor] = None,
+        paged_v2_kernel: Optional[Callable[..., None]] = None,
     ) -> torch.Tensor:
         if topk_indices_offset_override is not None:
             cu_topk_indices_offset = topk_indices_offset_override
@@ -189,4 +190,5 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
             batch_idx_list=batch_idx_list,
             force_unfused_topk=self.force_unfused_topk,
             packed_extend_topk=self.packed_extend_topk,
+            paged_v2_kernel=paged_v2_kernel,
         )
