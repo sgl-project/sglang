@@ -28,6 +28,8 @@ from sglang.srt.sampling import sampling_params_pool as sp_pool
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import eagle_draft_cuda_graph_runner as draft_graph
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
+    _GREEDY_VARIANT,
+    _NO_DSA_SEED_VARIANT,
     EAGLEDraftCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
@@ -125,6 +127,7 @@ class _RecordingDraftBackend:
 
     def __init__(self):
         self.observations = []
+        self.replayed_keys = []
 
     def init_forward_metadata_out_graph(self, forward_batch):
         self.observe("metadata_build", forward_batch)
@@ -214,6 +217,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
 
         def replay_graph_stub(shape_key, forward_batch):
             # Observe again during graph replay to catch a premature restore.
+            backend.replayed_keys.append(shape_key)
             backend.observe("graph_replay", forward_batch)
             return graph_output
 
@@ -389,6 +393,62 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         torch.testing.assert_close(runner.temperatures[:2, 0], torch.tensor([0.7, 0.9]))
         self.assertEqual(runner.top_ks[:2].tolist(), [20, 1])
         self.assertEqual(runner.buffers.sampling_seeds[:2].tolist(), [7, 2**40 + 3])
+
+    def test_sampling_variant_no_dsa_seed_branches(self):
+        seed_buf = torch.zeros((CAPTURE_BS, 3), dtype=torch.int32)
+        seed_in = torch.zeros((2, 3), dtype=torch.int32)
+        cases = (
+            ("default_off", None, seed_buf, None, None),
+            ("no_seed_buf", True, None, None, None),
+            ("seed_present", True, seed_buf, seed_in, None),
+            ("seedless_enabled", True, seed_buf, None, _NO_DSA_SEED_VARIANT),
+        )
+        with patch.object(
+            draft_graph,
+            "get_spec",
+            return_value=SimpleNamespace(speculative_use_rejection_sampling=False),
+        ):
+            for name, flag, buf, seed, expected in cases:
+                with self.subTest(case=name):
+                    runner = EAGLEDraftCudaGraphRunner.__new__(
+                        EAGLEDraftCudaGraphRunner
+                    )
+                    if flag is not None:
+                        runner._draft_noseed_cuda_graph = flag
+                    runner.buffers = SimpleNamespace(dsa_seed_topk=buf)
+                    fb = SimpleNamespace(
+                        sampling_info=None,
+                        spec_info=SimpleNamespace(dsa_topk_indices=seed),
+                    )
+                    self.assertEqual(runner._sampling_variant(fb), expected)
+
+    def test_execute_selects_no_dsa_seed_graph_key_with_padding(self):
+        backend = _RecordingDraftBackend()
+        runner = self._build_runner(backend)
+        runner._draft_noseed_cuda_graph = True
+        runner.buffers.dsa_seed_topk = torch.ones(CAPTURE_BS, 3, dtype=torch.int32)
+
+        forward_batch = self._build_forward_batch([10, 12], 22)
+        forward_batch.sampling_info = SimpleNamespace(
+            facts=SimpleNamespace(all_greedy=True)
+        )
+        forward_batch.spec_info.dsa_topk_indices = None
+
+        with patch.object(
+            draft_graph,
+            "get_spec",
+            return_value=SimpleNamespace(speculative_use_rejection_sampling=True),
+        ):
+            runner.execute(forward_batch)
+
+        self.assertEqual(len(backend.replayed_keys), 1)
+        self.assertEqual(backend.replayed_keys[0].size, CAPTURE_BS)
+        self.assertEqual(
+            backend.replayed_keys[0].variant_label,
+            f"{_GREEDY_VARIANT}_{_NO_DSA_SEED_VARIANT}",
+        )
+        self.assertEqual(forward_batch.batch_size, 2)
+        self.assertEqual(forward_batch.seq_lens_sum, 22)
 
 
 if __name__ == "__main__":

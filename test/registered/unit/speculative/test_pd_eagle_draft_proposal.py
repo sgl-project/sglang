@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative import eagle_disaggregation
 from sglang.srt.speculative.eagle_disaggregation import (
@@ -35,23 +36,27 @@ def _spec(rejection_sampling=True, multi_layer=False):
     )
 
 
-def _batch(tokens):
+def _batch(tokens, *, seeds=None, hf_config=None):
     # One entry per request: a token, or the token chain of multi-layer EAGLE.
     chains = [list(t) if isinstance(t, tuple) else [t] for t in tokens]
+    seed_list = [None] * len(chains) if seeds is None else seeds
     reqs = [
         SimpleNamespace(
             output_topk_p=[0.25] * len(chain),
             output_topk_index=chain,
             hidden_states_tensor=torch.full((4,), float(i)),
-            output_dsa_topk_indices=None,
+            output_dsa_topk_indices=seed,
         )
-        for i, chain in enumerate(chains)
+        for i, (chain, seed) in enumerate(zip(chains, seed_list, strict=True))
     ]
     return SimpleNamespace(
         reqs=reqs,
         device="cpu",
-        # A model without DSA seed metadata: no MTP index sharing.
-        model_config=SimpleNamespace(vocab_size=VOCAB, hf_config=SimpleNamespace()),
+        # Default to a model without DSA seed metadata: no MTP index sharing.
+        model_config=SimpleNamespace(
+            vocab_size=VOCAB,
+            hf_config=SimpleNamespace() if hf_config is None else hf_config,
+        ),
     )
 
 
@@ -101,6 +106,38 @@ class TestPdEagleDraftProposal(CustomTestCase):
             committed[x] += q_draft[x] * accept
             committed += q_draft[x] * (1 - accept) * residual
         torch.testing.assert_close(committed, p)
+
+    def test_dsa_seedless_batch_cuda_graph_compatibility(self):
+        dsa_hf_config = SimpleNamespace(
+            architectures=["GlmMoeDsaForCausalLM"],
+            index_share_for_mtp_iteration=True,
+            index_topk=3,
+        )
+        neg_seeds = [
+            torch.tensor([0, 1, -1], dtype=torch.int32),
+            torch.tensor([-1, -1, -1], dtype=torch.int32),
+        ]
+        spec = _spec(rejection_sampling=False)
+        cases = (
+            ("missing_seed_flag_off", [None, None], False, False),
+            ("missing_seed_flag_on", [None, None], True, True),
+            ("dropped_neg_seed_flag_on", neg_seeds, True, True),
+        )
+        with (
+            patch.object(eagle_disaggregation, "get_spec", return_value=spec),
+            get_context().override_server_args(disable_overlap_schedule=True),
+        ):
+            for name, seeds, flag, expect_compat in cases:
+                with self.subTest(case=name):
+                    batch = _batch((3, 7), seeds=seeds, hf_config=dsa_hf_config)
+                    with envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.override(
+                        flag
+                    ):
+                        out = build_eagle_disagg_draft_input(
+                            batch, torch.tensor([1, 2]), future_map=None
+                        )
+                    self.assertIsNone(out.dsa_topk_indices)
+                    self.assertEqual(out.cuda_graph_compatible, expect_compat)
 
 
 if __name__ == "__main__":

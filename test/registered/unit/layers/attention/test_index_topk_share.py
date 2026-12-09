@@ -1,12 +1,16 @@
 import sys
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+import types
+from types import MethodType, SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
 
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
-from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+from sglang.srt.layers.attention.dsa_backend import (
+    DeepseekSparseAttnBackend,
+    DeepseekSparseAttnMultiStepBackend,
+)
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mha
@@ -158,6 +162,94 @@ def test_paged_and_unfused_seed_contracts_are_preserved(fused, ragged, path):
 def test_invalid_ragged_indices_are_not_clamped(invalid, path):
     with pytest.raises((IndexError, RuntimeError)):
         _capture(torch.tensor([[invalid, -1]], dtype=torch.int32), path=path)
+
+
+@pytest.mark.parametrize(
+    "refresh_enabled,has_seed,expect_refresh",
+    [
+        (False, False, False),
+        (True, True, False),
+        (True, False, True),
+    ],
+)
+def test_multistep_dsa_fused_replay_refreshes_step0_only_when_no_seed(
+    refresh_enabled, has_seed, expect_refresh
+):
+    bs = 2
+    seqlens = torch.tensor([17, 29], dtype=torch.int32)
+    cu_zeros = torch.zeros(bs + 1, dtype=torch.int32)
+    table_zeros = torch.zeros((bs, 4), dtype=torch.int32)
+    bs_zeros = torch.zeros(bs, dtype=torch.int32)
+
+    def _make_sub_backend():
+        meta = SimpleNamespace(
+            cache_seqlens_int32=seqlens.clone(),
+            cu_seqlens_k=cu_zeros.clone(),
+            page_table_1=table_zeros.clone(),
+            dsa_cache_seqlens_int32=bs_zeros.clone(),
+            dsa_cu_seqlens_k=cu_zeros.clone(),
+            real_page_table=table_zeros.clone(),
+            flashmla_metadata=None,
+            paged_mqa_ctx_lens_2d=torch.zeros((bs, 1), dtype=torch.int32),
+        )
+        sub = MagicMock()
+        sub.draft_decode_len = 0
+        sub.experimental_kpool_metadata_fusion = False
+        sub.decode_cuda_graph_metadata = {bs: meta}
+        sub._dcp_local_ctx_lens.side_effect = lambda x: x
+        return sub
+
+    multi = DeepseekSparseAttnMultiStepBackend.__new__(
+        DeepseekSparseAttnMultiStepBackend
+    )
+    if refresh_enabled:
+        multi._refresh_step0_without_seed = True
+    multi.speculative_num_steps = 5
+    multi.attn_backends = [_make_sub_backend() for _ in range(4)]
+
+    first = multi.attn_backends[0]
+    first._precompute_replay_metadata.return_value = SimpleNamespace(
+        cache_seqlens=seqlens,
+        cu_seqlens_k=cu_zeros,
+        page_indices=table_zeros,
+        dsa_cache_seqlens=bs_zeros,
+        dsa_cu_seqlens_k=cu_zeros,
+        real_page_table=table_zeros,
+        flashmla_metadata=None,
+        max_len=29,
+        seqlens_expanded_size=bs,
+    )
+    first._refresh_decode_paged_mqa_metadata = MagicMock(
+        wraps=MethodType(
+            DeepseekSparseAttnBackend._refresh_decode_paged_mqa_metadata, first
+        )
+    )
+
+    seed = torch.zeros((bs, 3), dtype=torch.int32) if has_seed else None
+    fb = SimpleNamespace(
+        batch_size=bs,
+        req_pool_indices=torch.tensor([0, 1], dtype=torch.int32),
+        seq_lens=seqlens,
+        seq_lens_cpu=seqlens,
+        spec_info=SimpleNamespace(dsa_topk_indices=seed),
+    )
+
+    fused_mod_name = "sglang.kernels.ops.attention.dsa.fused_metadata_copy"
+    fake_fused_mod = types.ModuleType(fused_mod_name)
+    fake_fused_mod.fused_metadata_copy_multi_cuda = MagicMock()
+
+    with patch.dict(sys.modules, {fused_mod_name: fake_fused_mod}):
+        multi._init_forward_metadata_replay(fb)
+
+    meta0 = first.decode_cuda_graph_metadata[bs]
+    if expect_refresh:
+        first._refresh_decode_paged_mqa_metadata.assert_called_once_with(meta0, bs)
+        first._refresh_paged_mqa_schedule_metadata.assert_called_once()
+        first._refresh_topk_v2_plan.assert_called_once_with(meta0)
+        assert meta0.paged_mqa_ctx_lens_2d.tolist() == [[17], [29]]
+    else:
+        first._refresh_decode_paged_mqa_metadata.assert_not_called()
+        assert meta0.paged_mqa_ctx_lens_2d.tolist() == [[0], [0]]
 
 
 if __name__ == "__main__":

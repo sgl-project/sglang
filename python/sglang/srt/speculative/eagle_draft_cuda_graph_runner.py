@@ -335,7 +335,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             model_runner.model, "draft_step_fold"
         )
         self.draft_step_folds = []  # keeps the captured graphs' folds alive
-        self._draft_noseed_cuda_graph = envs.SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
+        self._draft_noseed_cuda_graph = (
+            envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
+        )
 
         # Capture
         try:
