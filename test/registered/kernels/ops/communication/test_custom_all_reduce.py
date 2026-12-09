@@ -282,6 +282,27 @@ def test_two_shot_push_single_block(
 
 @pytest.mark.parametrize("use_graph", USE_GRAPH_OPTIONS)
 @pytest.mark.parametrize("dtype", TEST_DTYPES)
+@pytest.mark.parametrize(
+    "nbytes",
+    [1536 * 1024, 2304 * 1024, 3 * 1024 * 1024, 8 * 1024 * 1024, 12 * 1024 * 1024],
+)
+@torch.inference_mode()
+def test_two_shot_push_pairs(nbytes: int, dtype: torch.dtype, use_graph: bool) -> None:
+    # gfx1250 partition pairs take 2shot_push_pairs through the default dispatch,
+    # over its per-vector, flat unrolled and pair-gathering unrolled kernels
+    comm = _init_comm_once()
+    comm.forced_algo = None
+    plan = comm._eager_plan(nbytes, dtype)
+    if plan is None or plan[1] != "2shot_push_pairs":
+        pytest.skip("2shot_push_pairs does not serve this size on this group")
+    size = nbytes // torch.tensor([], dtype=dtype).element_size()
+    _check_custom_all_reduce(
+        size, dtype, None, use_graph, comm, reduce=comm.custom_all_reduce
+    )
+
+
+@pytest.mark.parametrize("use_graph", USE_GRAPH_OPTIONS)
+@pytest.mark.parametrize("dtype", TEST_DTYPES)
 @pytest.mark.parametrize("size", TEST_SIZES)
 @torch.inference_mode()
 def test_ring_simple(size: int, dtype: torch.dtype, use_graph: bool) -> None:

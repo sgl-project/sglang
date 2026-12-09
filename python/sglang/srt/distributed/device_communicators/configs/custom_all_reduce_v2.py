@@ -432,11 +432,12 @@ def _rocm_gfx1250_configs(
     # run at full speed, so TP2/4/8 take 2shot_push to the last size it wins
     # back to back. 1shot_push also serves decode further, to the last size it
     # wins in CUDA graphs with a late rank (768 KB at TP8, also with a GEMM
-    # before it; 1 MB at TP2/4: at 2 MB 2shot_push wins back to back and with a
-    # late rank).
+    # before it, 384 KB in partition mode; 1 MB at TP2/4: at 2 MB 2shot_push
+    # wins back to back and with a late rank).
     if dev_kernarg:
+        tp8_one_shot = 768 * KB if spx else 384 * KB
         cutoffs.update(
-            {2: (1 * MB, 16 * MB), 4: (1 * MB, 16 * MB), 8: (768 * KB, 32 * MB)}
+            {2: (1 * MB, 16 * MB), 4: (1 * MB, 16 * MB), 8: (tp8_one_shot, 32 * MB)}
         )
     # Where the group is made of partition pairs (both partitions of every
     # accelerator), hier_ring_simple takes over from 2shot_push and ring_simple

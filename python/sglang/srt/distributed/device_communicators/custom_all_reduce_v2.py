@@ -69,7 +69,7 @@ from .custom_all_reduce_utils import (
     is_weak_contiguous,
 )
 from .dpx_hier_all_reduce import DpxHierAllReduce
-from .gfx1250_fabric import probe_spx
+from .gfx1250_fabric import probe_dpx_pairs, probe_spx
 from .ring_simple_all_reduce import (
     HIER_RING_SIMPLE_BUFFER_SIZE,
     RING_SIMPLE_BUFFER_SIZE,
@@ -331,6 +331,15 @@ class CustomAllReduceV2:
         self.rank = dist.get_rank(group=self.group)
         self.world_size = dist.get_world_size(group=self.group)
         spx = _is_hip and _is_gfx1250(device) and probe_spx(group, device)
+        # partition pairs over 2-4 accelerators take 2shot_push_pairs, which
+        # derives each rank's accelerator from its rank
+        self._partition_pairs = (
+            _is_hip
+            and self.world_size in (4, 6, 8)
+            and _is_gfx1250(device)
+            and probe_dpx_pairs(group, device)
+            == [[r, r + 1] for r in range(0, self.world_size, 2)]
+        )
         base_config = get_all_reduce_config(self.world_size, spx=spx)
         if max_size is None:
             max_size = _DEFAULT_MAX_SIZE
@@ -600,9 +609,12 @@ class CustomAllReduceV2:
                 # runs over its own ring plane
                 self._eager_plan_cache[key] = (None, "ring_simple", False)
             else:
+                algo_name = choice.algo.algo_name
+                if self._partition_pairs and choice.algo == AllReduceAlgo.TWO_SHOT_PUSH:
+                    algo_name = "2shot_push_pairs"
                 self._eager_plan_cache[key] = (
                     get_all_reduce_module(dtype, self.world_size),
-                    choice.algo.algo_name,
+                    algo_name,
                     choice.use_multicast,
                 )
         return self._eager_plan_cache[key]

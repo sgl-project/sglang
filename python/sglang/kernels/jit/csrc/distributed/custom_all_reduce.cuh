@@ -448,7 +448,11 @@ struct AllReduceKernel {
       const bool use_multicast) {
     using namespace host;
     const auto& comm = *comm_ref.get();
-    CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
+    // 2shot_push over gfx1250 partition pairs; the caller checked that ranks 2g, 2g + 1 share an accelerator
+    const auto pairs = algo == "2shot_push_pairs";
+    CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push" || pairs)
+        << algo;
+    CHECK_HOST(!pairs || kWorldSize == 4 || kWorldSize == 6 || kWorldSize == 8) << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
     CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
     const auto num_elems_int64 = in.numel();
@@ -460,10 +464,10 @@ struct AllReduceKernel {
     const auto stream = LaunchKernel::resolve_device(in.device());
     const auto use_graph = graph_params_opt.has_value();
 
-    if (algo == "1shot_push" || algo == "2shot_push") {
+    if (algo == "1shot_push" || algo == "2shot_push" || pairs) {
       CHECK_HOST(!use_graph && !use_multicast);
       const auto& push = comm.get_push_obj();
-      const auto two_shot = algo == "2shot_push";
+      const auto two_shot = algo == "2shot_push" || pairs;
       const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
       Tensor out = ffi::empty_like(in);
       const auto params = PushParams{
@@ -480,17 +484,23 @@ struct AllReduceKernel {
       // MI350X: from 128 KB a full block per CU beats the narrower pick for
       // 1shot_push (TP4/6 -4..-8%, TP8 up to -22%); 2shot_push does not gain
       if (!two_shot && num_vecs >= 8192) block_size = 1024u;
+      if (pairs) block_size = 256u;
       if constexpr (kWorldSize <= 16) {
         // the unrolled kernel gives every peer a warp; smaller grids take the per-vector kernel
         const bool enough_warps = push.default_blocks * (kTwoShotPushThreads / device::kWarpThreads) >= kWorldSize - 1;
-        if (two_shot && is_gfx1250() && enough_warps && nbytes >= kTwoShotPushUnrolledMinBytes<kWorldSize>) {
+        const auto unrolled_min =
+            pairs ? kTwoShotPushPairsUnrolledMinBytes<kWorldSize> : kTwoShotPushUnrolledMinBytes<kWorldSize>;
+        if (two_shot && is_gfx1250() && enough_warps && nbytes >= unrolled_min) {
           // single node: one block per CU for the large two-shot push: fewer blocks leave a late rank exposed, and
           // more than one co-resident block per CU is not guaranteed (the Lamport polls would hang)
           const auto num_blocks = kWorldSize <= 8
                                       ? std::max(push.default_blocks, runtime::get_sm_count(in.device().device_id))
                                       : push.default_blocks;
+          const auto unrolled = pairs && nbytes >= kTwoShotPushPairsGatherMinBytes<kWorldSize>
+                                    ? all_reduce_2shot_push_unrolled_kernel<T, kWorldSize, kUsePDL, PushParams, true>
+                                    : all_reduce_2shot_push_unrolled_kernel<T, kWorldSize, kUsePDL, PushParams, false>;
           LaunchKernel(num_blocks, kTwoShotPushThreads, stream)  //
-              .enable_pdl(kUsePDL)(all_reduce_2shot_push_unrolled_kernel<T, kWorldSize, kUsePDL, PushParams>, params);
+              .enable_pdl(kUsePDL)(unrolled, params);
           return out;
         }
       }
