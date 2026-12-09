@@ -153,8 +153,6 @@ def pre_load_check(
                     device_config=device_config,
                     shared_marker=_shares_marker(group),
                 )
-            else:
-                manifest = loader.lookup(spec=spec, device_config=device_config)
         else:
             loader.close()  # drop any earlier lookup: every rank loads raw
             if isinstance(loader, SnapshotLoader):
@@ -215,7 +213,7 @@ class Exported(msgspec.Struct, frozen=True, kw_only=True):
 class SnapshotLoader(BaseModelLoader):
     """Base of the loaders that can read a snapshot: cache daemon, store, peer.
 
-    Sources implement lookup, private staging, and the shared commit marker.
+    Sources implement _find_once, private staging, and the shared commit marker.
     A snapshot is installed without post-processing. After a miss, load_model
     uses the configured fallback loader. An owner records construction when
     loading from a supported checkpoint format. One object serves one load.
@@ -261,10 +259,11 @@ class SnapshotLoader(BaseModelLoader):
         self.has_shared_weights = False
 
     @abstractmethod
-    def _find(
+    def _find_once(
         self, *, tag: str, group_tag: str, device_config: DeviceConfig
     ) -> Optional[Union[Found, Pending]]:
-        """Find this rank's manifest and transport under ``tag``.
+        """One attempt to find this rank's manifest and transport under ``tag``;
+        lookup retries it while the owner is pending.
 
         Return None if absent (every rank loads raw), Pending while the owner is
         still publishing, and raise if the source cannot serve this load (every
@@ -316,7 +315,7 @@ class SnapshotLoader(BaseModelLoader):
         tag, group_tag = spec.digest(), _group_tag(spec, shared=shared_marker)
         deadline = time.monotonic() + self._max_pending_wait
         while isinstance(
-            found := self._find(
+            found := self._find_once(
                 tag=tag, group_tag=group_tag, device_config=device_config
             ),
             Pending,

@@ -140,7 +140,7 @@ class _Source(snapshot_loader.SnapshotLoader):
     def download_model(self, model_config):
         pass
 
-    def _find(self, *, tag, group_tag, device_config):
+    def _find_once(self, *, tag, group_tag, device_config):
         if self.found is not None:
             return self.found
         version = self.commits.get(group_tag)
@@ -859,7 +859,7 @@ class TestSnapshotLoader(CustomTestCase):
         ballots = []
         manifest = _manifest(tp_rank=1)
         failing = _Source(LoadConfig())
-        failing._find = mock.Mock(side_effect=OSError("daemon socket refused"))
+        failing._find_once = mock.Mock(side_effect=OSError("daemon socket refused"))
         found = _Source(LoadConfig(), found=(manifest, _MemoryTransport()))
         cases = [
             (_Source(LoadConfig()), 0, 2),
@@ -915,7 +915,7 @@ class TestSnapshotLoader(CustomTestCase):
         vote = _vote_failing_at()
         with (
             _topology(),
-            mock.patch.object(source, "_find") as find,
+            mock.patch.object(source, "_find_once") as find,
             mock.patch.object(snapshot_loader, "vote", vote),
             self.assertRaisesRegex(RuntimeError, "checkpoint"),
         ):
@@ -1101,7 +1101,7 @@ class TestSnapshotLoader(CustomTestCase):
             self._owner_parts(),
             _topology(),
             mock.patch.object(snapshot_loader, "snapshot_support", return_value="awq"),
-            mock.patch.object(source, "_find") as find,
+            mock.patch.object(source, "_find_once") as find,
         ):
             self.assertIsNone(_pre_load(source, _model_config()))
             model = source.load_model(model_config=_model_config(), device_config=_CPU)
@@ -1117,7 +1117,7 @@ class TestSnapshotLoader(CustomTestCase):
     def test_lookup_waits_for_a_pending_owner(self):
         manifest, transport = _manifest(), _MemoryTransport()
         source = _Source(LoadConfig(), max_pending_wait=10)
-        source._find = mock.Mock(
+        source._find_once = mock.Mock(
             side_effect=[snapshot_loader.Pending(1.0), (manifest, transport)]
         )
         with mock.patch.object(snapshot_loader.time, "sleep") as sleep:
@@ -1144,7 +1144,7 @@ class TestSnapshotLoader(CustomTestCase):
 
     def test_a_source_that_cannot_serve_stops_every_rank(self):
         source = _Source(LoadConfig())
-        source._find = mock.Mock(side_effect=RuntimeError("daemon out of memory"))
+        source._find_once = mock.Mock(side_effect=RuntimeError("daemon out of memory"))
         vote = _vote_failing_at()
         with (
             _topology(),

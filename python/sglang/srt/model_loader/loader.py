@@ -150,7 +150,6 @@ if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
-    from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest
 
 _is_npu = is_npu()
 # ModelOpt: QUANT_CFG_CHOICES is imported from modelopt_utils.py
@@ -423,12 +422,6 @@ class BaseModelLoader(ABC):
     ) -> Optional[QuantizationConfig]:
         """The quant config this loader constructs ``model_config``'s model with."""
         return _get_quantization_config(model_config, self.load_config)
-
-    def lookup(
-        self, *, spec: LoadSpec, device_config: DeviceConfig
-    ) -> Optional[SnapshotManifest]:
-        """Look up the exact snapshot before loading. A miss selects a raw load."""
-        return None
 
     def close(self) -> None:
         """Release resources held for a rejected load."""
