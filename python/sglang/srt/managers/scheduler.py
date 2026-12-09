@@ -6624,6 +6624,10 @@ class Scheduler(
         self.maybe_send_health_check_signal()
         self.metrics_reporter.update_device_timer()
 
+    def _prefill_step_end_ts(self, batch: ScheduleBatch) -> float:
+        """When a prefill step ends for busy time: now, as its result is processed."""
+        return time.monotonic()
+
     def _record_step_counters(
         self, batch: ScheduleBatch, result: GenerationBatchResult
     ) -> None:
@@ -6648,7 +6652,7 @@ class Scheduler(
         if is_prefill:
             # Completion boundaries include the burst tail and scheduling overhead
             # without double-counting overlapping launch-to-result spans.
-            end_ts = time.monotonic()
+            end_ts = self._prefill_step_end_ts(batch)
             prev_end_ts = self._prev_prefill_end_ts
             self._prev_prefill_end_ts = end_ts
             if prev_end_ts is not None:
