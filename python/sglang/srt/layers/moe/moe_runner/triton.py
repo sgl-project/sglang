@@ -190,11 +190,14 @@ def _try_routed_bf16_sm120(
     quant_info: TritonMoeQuantInfo,
     runner_config: MoeRunnerConfig,
 ) -> Optional[torch.Tensor]:
+    from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
+
     hidden_states = dispatch_output.hidden_states
+    # One request's rows on SM120 Qwen (0 otherwise), at most the kernel's 16.
     if not (
         is_cuda()
         and hidden_states.ndim == 2
-        and 0 < hidden_states.shape[0] <= 16
+        and 0 < hidden_states.shape[0] <= min(16, sm120_qwen_request_rows())
         and dispatch_output.hidden_states_pre_quant is None
         and not quant_info.use_mxfp8
         and not quant_info.use_fp8_w8a8

@@ -129,6 +129,7 @@ def test_triton_runner_dispatches_routed_bf16_sm120(tokens: int, monkeypatch):
     )
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
     from sglang.srt.layers.moe.topk import StandardTopKOutput
+    from sglang.srt.layers.quantization import unquant
 
     x, w1, w2, weights, ids = _make_inputs(tokens, num_experts=64, seed=300 + tokens)
     called = []
@@ -139,6 +140,7 @@ def test_triton_runner_dispatches_routed_bf16_sm120(tokens: int, monkeypatch):
         return orig(*args, **kwargs)
 
     monkeypatch.setattr(mod, "routed_bf16_sm120", spy)
+    monkeypatch.setattr(unquant, "_sm120_qwen_request_rows", 16)
     out = fused_experts_none_to_triton(
         StandardDispatchOutput(
             hidden_states=x,
@@ -151,6 +153,50 @@ def test_triton_runner_dispatches_routed_bf16_sm120(tokens: int, monkeypatch):
     assert called == [tokens]
     expected = _reference_routed_bf16(x, w1, w2, weights, ids)
     torch.testing.assert_close(out.hidden_states, expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "request_rows, tokens, used",
+    [
+        (8, 1, True),
+        (8, 8, True),
+        (8, 9, False),
+        (4, 5, False),
+        (32, 16, True),
+        (32, 17, False),
+        (0, 1, False),
+    ],
+)
+@torch.inference_mode()
+def test_routed_bf16_sm120_serves_one_qwen_request(
+    request_rows: int, tokens: int, used: bool, monkeypatch
+):
+    """Up to one request's rows (0 off SM120 or for non-Qwen models), at most 16."""
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+    from sglang.srt.layers.moe.moe_runner.triton import (
+        TritonMoeQuantInfo,
+        _try_routed_bf16_sm120,
+    )
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
+    from sglang.srt.layers.moe.topk import StandardTopKOutput
+    from sglang.srt.layers.quantization import unquant
+
+    monkeypatch.setattr(unquant, "_sm120_qwen_request_rows", request_rows)
+    x = torch.randn((tokens, 2048), dtype=torch.bfloat16, device="cuda")
+    w1 = torch.zeros((8, 1024, 2048), dtype=torch.bfloat16, device="cuda")
+    w2 = torch.zeros((8, 2048, 512), dtype=torch.bfloat16, device="cuda")
+    ids = torch.arange(8, dtype=torch.int32, device="cuda").repeat(tokens, 1)
+    weights = torch.full((tokens, 8), 0.125, dtype=torch.float32, device="cuda")
+    out = _try_routed_bf16_sm120(
+        StandardDispatchOutput(
+            hidden_states=x,
+            hidden_states_scale=None,
+            topk_output=StandardTopKOutput(weights, ids, None),
+        ),
+        TritonMoeQuantInfo(w13_weight=w1, w2_weight=w2),
+        MoeRunnerConfig(num_experts=8, num_local_experts=8, inplace=False),
+    )
+    assert (out is not None) == used
 
 
 if __name__ == "__main__":
