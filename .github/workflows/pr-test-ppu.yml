@@ -51,8 +51,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
-          # Keep the PR merge commit's parents for the three-dot diff below.
-          fetch-depth: 2
           persist-credentials: false
 
       - name: Pin the source revision for every job
@@ -75,7 +73,10 @@ jobs:
         uses: dorny/paths-filter@v3
         if: steps.run-mode.outputs.run_all_tests != 'true'
         with:
+          list-files: json
           filters: |
+            registered_tests:
+              - "test/registered/**/*.py"
             ppu:
               - ".github/workflows/pr-test-ppu.yml"
               - "scripts/ci/ppu/**"
@@ -105,14 +106,14 @@ jobs:
 
       - name: Detect registered PPU test changes
         id: ppu-tests
-        if: steps.run-mode.outputs.run_all_tests != 'true' && github.event_name == 'pull_request'
-        run: |
-          git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
-          python3 scripts/ci/ppu/prepare_runtime.py detect-ppu-tests \
-            --repo . \
-            --base "${{ github.event.pull_request.base.sha }}" \
-            --head HEAD \
-            --github-output "$GITHUB_OUTPUT"
+        if: steps.run-mode.outputs.run_all_tests != 'true' && steps.filter.outputs.registered_tests == 'true'
+        env:
+          CHANGED_FILES: ${{ steps.filter.outputs.registered_tests_files }}
+        run: echo "ppu=$(python3 scripts/ci/ppu/detect_ppu_test_changes.py)" >> "$GITHUB_OUTPUT"
+
+      - name: Run PPU CI unit tests
+        if: steps.filter.outputs.ppu == 'true' || steps.ppu-tests.outputs.ppu == 'true' || steps.run-mode.outputs.run_all_tests == 'true'
+        run: python3 -m unittest scripts/ci/ppu/test_ppu_ci.py -v
 
   pr-gate:
     name: pr-gate
@@ -228,22 +229,7 @@ jobs:
           path: ${{ env.PPU_CI_WHEEL_DIR }}
 
       - name: Run the PPU model sanity suite in isolated Docker
-        env:
-          CONFIG_PPU_CI_DEVICE: ${{ vars.PPU_CI_DEVICE }}
-          CONFIG_PPU_CI_TARGET_MODEL_PATH: ${{ vars.PPU_CI_TARGET_MODEL_PATH }}
-          CONFIG_PPU_CI_EAGLE3_MODEL_PATH: ${{ vars.PPU_CI_EAGLE3_MODEL_PATH }}
-          CONFIG_PPU_CI_DFLASH_MODEL_PATH: ${{ vars.PPU_CI_DFLASH_MODEL_PATH }}
-          CONFIG_PPU_CI_MLA_MODEL_PATH: ${{ vars.PPU_CI_MLA_MODEL_PATH }}
-          CONFIG_PPU_CI_SMALL_MODEL_PATH: ${{ vars.PPU_CI_SMALL_MODEL_PATH }}
-          CONFIG_PPU_CI_EVAL_CACHE: ${{ vars.PPU_CI_EVAL_CACHE }}
-        run: |
-          for key in PPU_CI_DEVICE PPU_CI_TARGET_MODEL_PATH PPU_CI_EAGLE3_MODEL_PATH PPU_CI_DFLASH_MODEL_PATH PPU_CI_MLA_MODEL_PATH PPU_CI_SMALL_MODEL_PATH PPU_CI_EVAL_CACHE; do
-            override="CONFIG_$key"
-            if [[ -n "${!override}" ]]; then
-              export "$key=${!override}"
-            fi
-          done
-          exec bash scripts/ci/ppu/run_test.sh
+        run: exec bash scripts/ci/ppu/run_test.sh
 
       - name: Upload runtime diagnostics
         if: always()
