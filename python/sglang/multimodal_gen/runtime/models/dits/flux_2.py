@@ -50,6 +50,7 @@ from sglang.multimodal_gen.configs.models.dits.flux import FluxConfig
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
     get_tp_world_size,
+    get_world_size,
 )
 from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
     build_shard_plan,
@@ -96,6 +97,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
+from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
@@ -446,6 +448,12 @@ def _flux2_swiglu(x: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.
     """
     if out is None:
         return _flux2_swiglu_impl(x, None)
+    if torch.compiler.is_compiling():
+        # data_ptr() below breaks the graph and leaves an eager full-width copy;
+        # a traced copy_ lets Inductor write the SwiGLU result into the slice.
+        half = x.shape[-1] // 2
+        out.copy_(F.silu(x[..., :half]) * x[..., half:])
+        return out
     result = _flux2_swiglu_impl(x, out)
     if result.data_ptr() != out.data_ptr():
         out.copy_(result)
@@ -621,6 +629,28 @@ class Flux2FeedForward(nn.Module):
         return x
 
 
+def _flux2_capture_dense_attention(capability, quant_config):
+    if (
+        quant_config is not None
+        or capability is None
+        or (capability.major, capability.minor) != (10, 0)
+        or get_world_size() != 1
+    ):
+        return False
+    try:
+        args = get_global_server_args()
+    except ValueError:
+        return False
+    if (
+        args.enable_breakable_cuda_graph
+        and args.lora_path is None
+        and not args.dit_cpu_offload
+        and not args.dit_layerwise_offload
+    ):
+        return "cudnn"
+    return False
+
+
 class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
     def __init__(
         self,
@@ -668,7 +698,14 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             and capability is not None
             and capability.major >= 10
         )
-        self.use_fused_qkv = fp4_packed_qkv or fp8_merged_qkv
+        # BFL-named GGUF files (the community FLUX.2 releases) store each
+        # stream's q/k/v as one packed tensor, which only a fused layer can hold.
+        gguf_packed_qkv = (
+            quant_config is not None
+            and quant_config.get_name() == "gguf"
+            and f"{prefix}.to_qkv.weight" in quant_config.tensor_meta
+        )
+        self.use_fused_qkv = fp4_packed_qkv or fp8_merged_qkv or gguf_packed_qkv
         self.use_fused_added_qkv = self.use_fused_qkv
         self.use_fused_qkv_epilogue = fp8_merged_qkv
 
@@ -773,6 +810,9 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             )
 
         self.attn = USPAttention(
+            capture_dense_attention=_flux2_capture_dense_attention(
+                capability, quant_config
+            ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
             head_size=self.head_dim,
@@ -1036,6 +1076,9 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             self._enable_nvfp4_token_cat = True
 
         self.attn = USPAttention(
+            capture_dense_attention=_flux2_capture_dense_attention(
+                capability, quant_config
+            ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
             head_size=self.head_dim,
@@ -1082,13 +1125,11 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             attn_mask = attention_mask
 
         # Parallel in (QKV + MLP in) projection
+        qkv_dim = 3 * self.local_inner_dim
         hidden_states, _ = self.to_qkv_mlp_proj(hidden_states)
         qkv, mlp_hidden_states = torch.split(
             hidden_states,
-            [
-                3 * self.local_inner_dim,
-                self.local_mlp_hidden_dim * self.mlp_mult_factor,
-            ],
+            [qkv_dim, self.local_mlp_hidden_dim * self.mlp_mult_factor],
             dim=-1,
         )
 
@@ -1113,27 +1154,40 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             cos_sin_cache,
             complex_freqs,
         )
-        hidden_states = self.attn(
-            query,
-            key,
-            value,
-            attn_mask=attn_mask,
-            attn_mask_meta=attn_mask_meta,
-            num_replicated_prefix=num_replicated_prefix,
-        )
-        hidden_states = hidden_states.flatten(2, 3)
-        hidden_states = hidden_states.to(query.dtype)
-
         # BF16: build the output projection's [attn | mlp] input in place. SwiGLU
-        # writes its columns directly and only the narrower attention output is
-        # copied, instead of a full-width cat; the GEMM input is byte-identical.
-        if not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat):
-            attn_dim = hidden_states.shape[-1]
-            gemm_input = hidden_states.new_empty(
-                (*hidden_states.shape[:-1], attn_dim + mlp_hidden_states.shape[-1] // 2)
+        # writes its columns directly, and the attention kernel writes the
+        # remaining columns itself where it can; the GEMM input is byte-identical.
+        packed_input = not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat)
+        attn_dim = self.local_inner_dim
+        gemm_input = None
+        if packed_input:
+            gemm_input = query.new_empty(
+                (*query.shape[:-2], attn_dim + mlp_hidden_states.shape[-1] // 2)
             )
             self.mlp_act_fn(mlp_hidden_states, out=gemm_input[..., attn_dim:])
-            gemm_input[..., :attn_dim].copy_(hidden_states)
+
+        attn_out = None
+        if packed_input and attn_mask is None and attn_mask_meta is None:
+            attn_out = gemm_input[..., :attn_dim].unflatten(
+                -1, (self.local_heads, self.head_dim)
+            )
+            if not self.attn.forward_into(query, key, value, attn_out):
+                attn_out = None
+        if attn_out is None:
+            hidden_states = self.attn(
+                query,
+                key,
+                value,
+                attn_mask=attn_mask,
+                attn_mask_meta=attn_mask_meta,
+                num_replicated_prefix=num_replicated_prefix,
+            )
+            hidden_states = hidden_states.flatten(2, 3)
+            hidden_states = hidden_states.to(query.dtype)
+            if packed_input:
+                gemm_input[..., :attn_dim].copy_(hidden_states)
+
+        if packed_input:
             hidden_states, _ = self.to_out(gemm_input)
             return hidden_states
 
@@ -1622,9 +1676,20 @@ class Flux2Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         AttentionBackendEnum.AITER_QUANT,
     }
 
+    def _checkpoint_uses_bfl_layout(self) -> bool:
+        quant_config = getattr(self, "quant_config", None)
+        if isinstance(quant_config, ModelOptFp4Config):
+            return True
+        # Community GGUFs keep BFL names; the layout retains checkpoint aliases.
+        return (
+            quant_config is not None
+            and quant_config.get_name() == "gguf"
+            and "final_layer.adaLN_modulation.1.weight" in quant_config.tensor_meta
+        )
+
     def post_load_weights(self) -> None:
         super().post_load_weights()
-        if isinstance(getattr(self, "quant_config", None), ModelOptFp4Config):
+        if self._checkpoint_uses_bfl_layout():
             # BFL/ComfyUI checkpoints store AdaLN modulation params as
             # [scale, shift], while diffusers expects [shift, scale].
             for param_name in self.scale_shift_swap_params:
@@ -1663,6 +1728,21 @@ class Flux2Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 enabled,
                 total,
             )
+
+    def lora_wrapping_changes_base_path(self) -> bool:
+        # the fused FP8 paths read quantization attributes LoRA wrappers hide
+        return any(
+            block._fp8_img_attn_norm_quant
+            or block._fp8_txt_attn_norm_quant
+            or block._fp8_img_ff_norm_quant
+            or block._fp8_txt_ff_norm_quant
+            for block in self.transformer_blocks
+        ) or any(
+            block._fp8_norm_quant
+            or block.attn._enable_fp8_token_cat
+            or block.attn._enable_nvfp4_token_cat
+            for block in self.single_transformer_blocks
+        )
 
     def revalidate_fp8_fast_paths(self) -> None:
         """Recheck FP8 fast paths after LoRA (or other) submodule replacement.

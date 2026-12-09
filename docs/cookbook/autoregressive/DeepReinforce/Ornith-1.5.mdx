@@ -2,6 +2,7 @@
 title: Ornith-1.5
 description: "Deploy Ornith-1.5 with SGLang on NVIDIA H100 and H200 GPUs, with recipes for 9B, 35B-A3B, 122B, and 397B models, FP8, reasoning, and tool calling."
 tag: NEW
+modalities: [text]
 ---
 
 import { Deployment } from "/src/snippets/_deployment.jsx";

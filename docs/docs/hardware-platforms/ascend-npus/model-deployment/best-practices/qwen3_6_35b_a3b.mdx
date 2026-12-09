@@ -10,12 +10,6 @@ This page focuses on optimal configuration and benchmark results for Qwen3.6-35B
 On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
 </Note>
 
-### Low Latency
-
-| Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3.6-35B-A3B | A3 Series Products | 1 | PD Mixed | 254k+1k | 16.1ms | BF16 | [Optimal Configuration](#qwen3-6-35b-a3b-1p-in254k-out1k-16-1ms) |
-
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
@@ -80,7 +74,6 @@ export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_SOCKET_IFNAME=lo
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
-export SGLANG_ENABLE_SPEC_V2=1
 export SGLANG_SET_CPU_AFFINITY=1
 export SGLANG_VIT_ENABLE_CUDA_GRAPH=1
 export STREAMS_PER_DEVICE=32
@@ -181,7 +174,6 @@ export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_SOCKET_IFNAME=lo
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
-export SGLANG_ENABLE_SPEC_V2=1
 export SGLANG_SET_CPU_AFFINITY=1
 export SGLANG_VIT_ENABLE_CUDA_GRAPH=1
 export STREAMS_PER_DEVICE=32
@@ -287,7 +279,6 @@ export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
 python3 -m sglang.launch_server \
-    --prefill-delayer-max-delay-passes 20 \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --tp-size 2 \
@@ -312,7 +303,8 @@ python3 -m sglang.launch_server \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 4 \
     --reasoning-parser qwen3 \
-    --tool-call-parser qwen3_coder
+    --tool-call-parser qwen3_coder \
+    --prefill-delayer-max-delay-passes 20
 ```
 
 #### Benchmark
@@ -382,7 +374,6 @@ export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
 python3 -m sglang.launch_server \
-    --prefill-delayer-max-delay-passes 30 \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --tp-size 2 \
@@ -407,14 +398,15 @@ python3 -m sglang.launch_server \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 4 \
     --reasoning-parser qwen3 \
-    --tool-call-parser qwen3_coder
+    --tool-call-parser qwen3_coder \
+    --prefill-delayer-max-delay-passes 30
 ```
 
 #### Benchmark
 
 We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
-`--gsp-system-prompt-len 115200` = `round(128000 * 0.9)` is the shared prefix portion.
-`--gsp-question-len 12800` = `round(128000 * (1 - 0.9))` is the unique per-request suffix.
+`--gsp-system-prompt-len 115200` = `int(128000 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 12799` = `int(128000 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
@@ -426,105 +418,11 @@ python -m sglang.benchmark.serving \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 412 \
     --gsp-system-prompt-len 115200 \
-    --gsp-question-len 12800 \
+    --gsp-question-len 12799 \
     --gsp-output-len 1000 \
     --max-concurrency 103 \
     --num-prompts 412 \
-    --request-rate inf
-```
-
-### Qwen3.6-35B-A3B 1P IN254K OUT1K 16.1ms
-
-**Model**: Qwen3.6-35B-A3B
-
-**Hardware**: A3 Series Products
-
-**Cards**: 1
-
-**Deploy Mode**: PD Mixed
-
-**Quantization**: BF16
-
-**Dataset**: 254k+1k
-
-**TPOT**: 16.1ms
-
-#### Model Deployment
-
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-# ============================================================
-
-MODEL_PATH=/path/to/model-weights
-echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
-sysctl -w vm.swappiness=0
-sysctl -w kernel.numa_balancing=0
-sysctl -w kernel.sched_migration_cost_ns=50000
-
-unset https_proxy
-unset http_proxy
-unset HTTPS_PROXY
-unset HTTP_PROXY
-unset ASCEND_LAUNCH_BLOCKING
-
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-source /usr/local/Ascend/nnal/atb/set_env.sh
-
-export ASCEND_USE_FIA=1
-export GLOO_SOCKET_IFNAME=lo
-export HCCL_OP_EXPANSION_MODE=AIV
-export HCCL_SOCKET_IFNAME=lo
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
-export SGLANG_ENABLE_SPEC_V2=1
-export SGLANG_SET_CPU_AFFINITY=1
-export STREAMS_PER_DEVICE=32
-
-python3 -m sglang.launch_server \
-    --model-path $MODEL_PATH \
-    --host 127.0.0.1 --port 6688 \
-    --tp-size 2 \
-    --nnodes 1 \
-    --attention-backend ascend \
-    --device npu \
-    --chunked-prefill-size 131072 \
-    --max-prefill-tokens 254000 \
-    --disable-radix-cache \
-    --trust-remote-code \
-    --max-running-requests 1 \
-    --max-mamba-cache-size 6 \
-    --mem-fraction-static 0.65 \
-    --cuda-graph-bs-decode 1 \
-    --enable-multimodal \
-    --mm-attention-backend ascend_attn \
-    --dtype bfloat16 \
-    --mamba-ssm-dtype bfloat16 \
-    --speculative-algorithm NEXTN \
-    --speculative-num-steps 3 \
-    --speculative-eagle-topk 1 \
-    --speculative-num-draft-tokens 4 \
-    --reasoning-parser qwen3 \
-    --tool-call-parser qwen3_coder
-```
-
-#### Benchmark
-
-We tested it based on the `RANDOM` dataset.
-
-```bash Command
-python -m sglang.benchmark.serving \
-    --dataset-name random \
-    --backend sglang \
-    --host 127.0.0.1 \
-    --port 6688 \
-    --max-concurrency 1 \
-    --warmup-requests 1 \
-    --num-prompts 1 \
-    --random-input-len 254000 \
-    --random-output-len 1000 \
-    --random-range-ratio 1 \
+    --request-rate inf \
     --seed 1
 ```
 
@@ -673,7 +571,6 @@ export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
 python3 -m sglang.launch_server \
-    --prefill-delayer-max-delay-passes 1 \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --tp-size 2 \
@@ -699,7 +596,8 @@ python3 -m sglang.launch_server \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 4 \
     --reasoning-parser qwen3 \
-    --tool-call-parser qwen3_coder
+    --tool-call-parser qwen3_coder \
+    --prefill-delayer-max-delay-passes 1
 ```
 
 #### Benchmark
@@ -801,8 +699,8 @@ python3 -m sglang.launch_server \
 #### Benchmark
 
 We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
-`--gsp-system-prompt-len 58982` = `round(65536 * 0.9)` is the shared prefix portion.
-`--gsp-question-len 6554` = `round(65536 * (1 - 0.9))` is the unique per-request suffix.
+`--gsp-system-prompt-len 58982` = `int(65536 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 6553` = `int(65536 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
@@ -814,11 +712,12 @@ python -m sglang.benchmark.serving \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 40 \
     --gsp-system-prompt-len 58982 \
-    --gsp-question-len 6554 \
+    --gsp-question-len 6553 \
     --gsp-output-len 1024 \
     --max-concurrency 40 \
     --num-prompts 40 \
-    --request-rate inf
+    --request-rate inf \
+    --seed 1
 ```
 
 ### Qwen3.6-35B-A3B 2P IN984K OUT1K 40.91ms
@@ -867,7 +766,6 @@ export HCCL_SOCKET_IFNAME=lo
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
-export SGLANG_ENABLE_SPEC_V2=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 

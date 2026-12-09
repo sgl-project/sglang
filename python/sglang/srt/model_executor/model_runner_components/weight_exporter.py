@@ -126,9 +126,16 @@ class WeightExporter:
         na = NetworkAddress(master_address, group_port)
         message = ""
         try:
-            for _, weights in self.get_model().named_parameters():
+            model = self.get_model()
+            prepare_send = getattr(
+                model, "prepare_remote_instance_nccl_send_tensor", None
+            )
+            for name, weights in model.named_parameters():
+                send_tensor = (
+                    prepare_send(name, weights) if prepare_send is not None else weights
+                )
                 torch.distributed.broadcast(
-                    weights,
+                    send_tensor,
                     src=0,
                     group=send_group,
                 )
