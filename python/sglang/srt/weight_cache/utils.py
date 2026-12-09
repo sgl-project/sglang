@@ -1,7 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Helpers for the weights a weight cache daemon shares."""
+"""Helpers for weight cache loads and the weights they share."""
 
-from sglang.srt.runtime_context import get_model
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Optional
+
+import torch
+from torch.overrides import TorchFunctionMode
+
+from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
+from sglang.srt.runtime_context import get_model, get_parallel
+
+if TYPE_CHECKING:
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
+    from sglang.srt.model_loader.loader import BaseModelLoader
 
 
 def assert_weight_cache_inactive(op: str) -> None:
@@ -17,3 +29,53 @@ def assert_weight_cache_inactive(op: str) -> None:
             "would corrupt them all. Restart with --weight-cache-mode off to use "
             "this operation."
         )
+
+
+def shares_weights(loader: Optional[BaseModelLoader]) -> bool:
+    """Whether the weights that ``loader`` loaded or published are shared.
+
+    Shared weights are read-only: nothing may write them in place (weight updates,
+    EPLB rebalancing, releasing or restoring weight memory).
+    """
+    return bool(getattr(loader, "has_shared_weights", False))
+
+
+def resolve_load_group(load_group: LoadGroup) -> Optional[GroupCoordinator]:
+    """The ranks that vote on one load, from ``LoadConfig.load_group``.
+
+    Pass the result to pre_load_check, and the same object to publish_snapshot.
+    The default is every rank of a distributed run: each TP and PP rank, across
+    nodes (EP and DP groups are subsets of those ranks and add none). A single
+    process has no group (None), and an explicit None, as for collective
+    loading, means each rank loads alone. A model that loads on one PP stage
+    only, such as a draft, passes get_pp_stage_load_group(), taken before the
+    draft's contexts change the parallel topology.
+    """
+    if load_group is _DEFAULT_LOAD_GROUP:
+        return (
+            get_parallel().world_group if torch.distributed.is_initialized() else None
+        )
+    return load_group
+
+
+class PreflightDeviceGuard(TorchFunctionMode):
+    """Reject explicit accelerator placement that overrides the meta default."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        device = kwargs.get("device")
+        if func is torch.Tensor.to and len(args) > 1:
+            target = args[1]
+            if isinstance(target, (str, int, torch.device)):
+                device = target
+            elif isinstance(target, torch.Tensor):
+                device = target.device
+        if (
+            getattr(func, "__name__", None) in ("cuda", "xpu", "npu")
+            or isinstance(device, int)
+            or (device is not None and torch.device(device).type not in ("cpu", "meta"))
+        ):
+            raise RuntimeError(
+                "Snapshot preflight attempted to allocate accelerator memory"
+            )
+        return func(*args, **kwargs)

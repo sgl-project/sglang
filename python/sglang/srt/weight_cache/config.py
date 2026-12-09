@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build a LoadSpec from the model config and the runtime context."""
+"""Build a LoadSpec from the model config and the runtime context, and decide
+whether that load may use or publish a snapshot (the snapshot policy)."""
 
 from __future__ import annotations
 
@@ -8,8 +9,11 @@ import json
 import os
 from typing import TYPE_CHECKING, Optional
 
+import msgspec
+
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.distributed.utils import get_pp_layer_partition
+from sglang.srt.environ import envs
 from sglang.srt.layers import dp_attention
 from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import use_cutedsl_moe_swap_ab
 from sglang.srt.layers.moe.utils import MoeA2ABackend, resolve_moe_runner_backend
@@ -18,6 +22,7 @@ from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
 from sglang.srt.layers.quantization.fp8_utils import get_fp8_gemm_runner_backend
 from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
 from sglang.srt.model_loader.loader import (
+    BaseModelLoader,
     DefaultModelLoader,
     PreshardedModelLoader,
     RunaiModelStreamerLoader,
@@ -260,3 +265,124 @@ def build_load_spec(
         # Environment.
         **compute_env_stamp(),
     )
+
+
+# Quantization methods a snapshot may carry. Add one only with its raw-load
+# parity record (roadmap E2).
+_SNAPSHOT_QUANT_METHODS = frozenset({""})  # unquantized
+
+
+class SnapshotSettings(msgspec.Struct, frozen=True, kw_only=True):
+    """Launch settings, beyond LoadSpec, that decide whether a load may use a
+    snapshot. The engine and the owner read them with snapshot_settings()."""
+
+    ple_offload_embedding: bool = False
+    elastic_ep: bool = False
+    enable_layernorm_sp: bool = False
+    enable_paged_experts: bool = False
+    kt_cpu_experts: bool = False
+    nvfp4_phase_layout: bool = False
+    fuse_swiglu_interleaved: bool = False
+
+
+def snapshot_settings() -> SnapshotSettings:
+    """The SnapshotSettings of the current launch, from the runtime context."""
+    moe = get_exec().moe
+    return SnapshotSettings(
+        ple_offload_embedding=bool(get_exec().offload.ple_offload_embedding),
+        elastic_ep=moe.elastic_ep_backend is not None,
+        enable_layernorm_sp=bool(get_parallel().enable_layernorm_sp),
+        enable_paged_experts=bool(moe.enable_paged_experts),
+        kt_cpu_experts=moe.kt_weight_path is not None,
+        nvfp4_phase_layout=envs.SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT.get(),
+        fuse_swiglu_interleaved=envs.SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED.get(),
+    )
+
+
+# Settings under which no snapshot is used yet, with the reason.
+_RAW_ONLY_SETTINGS = (
+    ("ple_offload_embedding", "PLE offload keeps the PLE table in host memory"),
+    ("elastic_ep", "elastic EP moves experts between ranks"),
+    ("enable_layernorm_sp", "layernorm sequence parallelism is not covered"),
+    ("enable_paged_experts", "paged experts keep expert weights outside the model"),
+    ("kt_cpu_experts", "KTransformers keeps experts in host memory"),
+    ("nvfp4_phase_layout", "the SM120 NVFP4 phase layout is not covered"),
+    (
+        "fuse_swiglu_interleaved",
+        # Whether W13 rows get interleaved also depends on LoRA and the
+        # environment, which LoadSpec does not record.
+        "the MoE W13 interleave changes the layout under one LoadSpec",
+    ),
+)
+
+# Model classes (LoadSpec.model_class) a snapshot may carry, each added with its
+# support record: a model may write its weights during inference, or hold state
+# that a snapshot does not carry.
+_SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset()
+
+# Formats an owner may publish from: DefaultModelLoader reading the checkpoint
+# files that LoadSpec.checkpoint_id and weight_files name, unchanged. Every other
+# format loads weights that are not those files (DUMMY, REMOTE, REMOTE_INSTANCE,
+# RDMA), transforms them while loading (BITSANDBYTES, GGUF, FLASH_RL), reads
+# other files (SHARDED_STATE, PRESHARDED) or keeps them off the device (LAYERED).
+# NPCACHE reads a numpy copy under download_dir whose freshness checkpoint_id
+# does not cover.
+_SNAPSHOT_CHECKPOINT_FORMATS = frozenset(
+    {
+        LoadFormat.AUTO,
+        LoadFormat.PT,
+        LoadFormat.SAFETENSORS,
+        LoadFormat.FASTSAFETENSORS,
+        LoadFormat.INSTANTTENSOR,
+        LoadFormat.MISTRAL,
+    }
+)
+
+# The policy of snapshot_support and require_checkpoint_loader, published in
+# every manifest: an owner and a reader under different policies refuse each
+# other. Bump the revision whenever a rule changes its meaning, and list every rule.
+_SNAPSHOT_POLICY = (
+    "sglang-snapshot-policy",
+    1,
+    (
+        "quant-methods:" + ",".join(sorted(_SNAPSHOT_QUANT_METHODS)),
+        "model-classes:" + ",".join(sorted(_SNAPSHOT_MODEL_CLASSES)),
+        "checkpoint-formats:"
+        + ",".join(sorted(f.value for f in _SNAPSHOT_CHECKPOINT_FORMATS)),
+        "no-draft",
+        "no-eplb",
+        *(f"no-{name}" for name, _ in _RAW_ONLY_SETTINGS),
+    ),
+)
+SNAPSHOT_POLICY_DIGEST = hashlib.sha256(
+    msgspec.msgpack.encode(_SNAPSHOT_POLICY)
+).digest()
+
+
+def snapshot_support(spec: LoadSpec, *, settings: SnapshotSettings) -> Optional[str]:
+    """None if this load may use a snapshot, else why every rank loads raw."""
+    if spec.model_class not in _SNAPSHOT_MODEL_CLASSES:
+        return f"no snapshot support record for model class {spec.model_class!r}"
+    if spec.role == "draft":
+        return "a draft loads raw: LoadSpec records the target's MoE backends"
+    if spec.quant_method not in _SNAPSHOT_QUANT_METHODS:
+        return f"no snapshot parity record for quantization {spec.quant_method!r}"
+    if spec.enable_eplb:
+        return "EPLB rewrites expert weights in place"
+    for name, reason in _RAW_ONLY_SETTINGS:
+        if getattr(settings, name):
+            return reason
+    return None
+
+
+def require_checkpoint_loader(loader: BaseModelLoader) -> None:
+    """Allow only audited checkpoint loaders to supply a snapshot reference."""
+    load_format = loader.load_config.load_format
+    if (
+        type(loader) is not DefaultModelLoader
+        or load_format not in _SNAPSHOT_CHECKPOINT_FORMATS
+    ):
+        raise ValueError(
+            f"Cannot publish a snapshot from {type(loader).__name__} "
+            f"(load format {load_format!s}). A direct checkpoint load is required."
+        )

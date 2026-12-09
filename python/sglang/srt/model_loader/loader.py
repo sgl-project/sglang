@@ -4578,28 +4578,3 @@ def get_model_loader(
         )
 
     return DefaultModelLoader(load_config)
-
-
-_SNAPSHOT_CHECKPOINT_FORMATS = frozenset(
-    {
-        LoadFormat.AUTO,
-        LoadFormat.PT,
-        LoadFormat.SAFETENSORS,
-        LoadFormat.FASTSAFETENSORS,
-        LoadFormat.INSTANTTENSOR,
-        LoadFormat.MISTRAL,
-    }
-)
-
-
-def require_checkpoint_loader(loader: BaseModelLoader) -> None:
-    """Allow only audited checkpoint loaders to supply a snapshot reference."""
-    load_format = loader.load_config.load_format
-    if (
-        type(loader) is not DefaultModelLoader
-        or load_format not in _SNAPSHOT_CHECKPOINT_FORMATS
-    ):
-        raise ValueError(
-            f"Cannot publish a snapshot from {type(loader).__name__} "
-            f"(load format {load_format!s}). A direct checkpoint load is required."
-        )

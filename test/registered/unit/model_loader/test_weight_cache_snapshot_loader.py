@@ -17,11 +17,18 @@ from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadFormat
 from sglang.srt.model_loader.utils import on_model_constructed
 from sglang.srt.runtime_context import get_context, get_parallel
-from sglang.srt.weight_cache import load_diff, schema, snapshot_loader, validator
+from sglang.srt.weight_cache import (
+    config,
+    load_diff,
+    schema,
+    snapshot_loader,
+    validator,
+)
 from sglang.srt.weight_cache.config import build_load_spec
-from sglang.srt.weight_cache.coordinator import Ballot
+from sglang.srt.weight_cache.coordinator import Ballot, ballot_values
 from sglang.srt.weight_cache.schema import SnapshotManifest, StorageMeta
 from sglang.srt.weight_cache.transport import WeightTransport
+from sglang.srt.weight_cache.utils import resolve_load_group, shares_weights
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -68,7 +75,7 @@ def _pre_load(loader, model_config, *, checkpoint_id="rev1", group=_GROUP):
         checkpoint_id=checkpoint_id,
         device_config=_CPU,
         group=group,
-        settings=snapshot_loader.SnapshotSettings(),
+        settings=config.SnapshotSettings(),
     )
 
 
@@ -178,7 +185,7 @@ def _manifest(*, tp_rank=0, version="v1", storages=None):
         version=version,
         storages={} if storages is None else storages,
         load_diff=b"tables",
-        policy_digest=snapshot_loader.SNAPSHOT_POLICY_DIGEST,
+        policy_digest=config.SNAPSHOT_POLICY_DIGEST,
         attestation=b"attestation",
         source={},
     )
@@ -225,7 +232,7 @@ class TestSnapshotLoader(CustomTestCase):
         self.addCleanup(patcher.stop)
         # The stand-in config has no model class: let it stand for a supported one.
         supported = mock.patch.object(
-            snapshot_loader, "_SNAPSHOT_MODEL_CLASSES", frozenset({""})
+            config, "_SNAPSHOT_MODEL_CLASSES", frozenset({""})
         )
         supported.start()
         self.addCleanup(supported.stop)
@@ -314,7 +321,7 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(list(source.commits.values()), [manifest.version])
         # Loaded raw, then shared with readers: read-only from now on.
         self.assertIs(source.origin, snapshot_loader.WeightsOrigin.RAW)
-        self.assertTrue(snapshot_loader.shares_weights(source))
+        self.assertTrue(shares_weights(source))
 
     def test_reader_finds_owner_snapshot_under_the_pre_load_spec(self):
         owner = _Source(LoadConfig(), owner=True)
@@ -423,7 +430,7 @@ class TestSnapshotLoader(CustomTestCase):
         announce = source._announce
 
         def watched_announce(*, tag, version):
-            seen.append(snapshot_loader.shares_weights(source))
+            seen.append(shares_weights(source))
             announce(tag=tag, version=version)
 
         source._announce = watched_announce
@@ -436,7 +443,7 @@ class TestSnapshotLoader(CustomTestCase):
         with self._owner_parts(export=private, vote=_vote_failing_at(None, peer)):
             self._publish(source, _MemoryTransport())
         self.assertEqual(seen, [True])
-        self.assertTrue(snapshot_loader.shares_weights(source))
+        self.assertTrue(shares_weights(source))
 
     def test_independent_publications_keep_their_own_commit_markers(self):
         staged, commits = {}, {}
@@ -694,17 +701,18 @@ class TestSnapshotLoader(CustomTestCase):
         torch.testing.assert_close(model.proj.weight, torch.zeros(2, 2))
 
     def test_weights_are_shared_while_any_rank_maps_them(self):
-        origin = snapshot_loader.WeightsOrigin
-        for name, zero_copy, peer_maps, expected_origin, shared in (
-            ("every rank copies", False, False, origin.SNAPSHOT, False),
-            ("this rank maps", True, False, origin.ZERO_COPY, True),
-            ("a peer maps", False, True, origin.SNAPSHOT, True),
+        for name, zero_copy, peer_maps, shared in (
+            ("every rank copies", False, False, False),
+            ("this rank maps", True, False, True),
+            ("a peer maps", False, True, True),
         ):
             with self.subTest(name):
                 self._read(zero_copy=zero_copy, peer_maps=peer_maps)
-                self.assertIs(self.source.origin, expected_origin)
-                self.assertEqual(snapshot_loader.shares_weights(self.source), shared)
-        self.assertFalse(snapshot_loader.shares_weights(None))
+                self.assertIs(
+                    self.source.origin, snapshot_loader.WeightsOrigin.SNAPSHOT
+                )
+                self.assertEqual(shares_weights(self.source), shared)
+        self.assertFalse(shares_weights(None))
 
     def test_an_unknown_ballot_payload_stops_the_load_and_its_publication(self):
         source, transport = _Source(LoadConfig(), owner=True), _MemoryTransport()
@@ -734,12 +742,11 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertFalse(source.commits)
 
     def test_a_ballot_must_match_its_revision_and_types(self):
-        values = snapshot_loader._ballot_values
         for payload in ((True, True), (1.0, True), (1, 1), (2, True), (1,)):
             with self.subTest(payload), self.assertRaises(RuntimeError):
-                values([Ballot(payload=msgspec.msgpack.encode(payload))], bool)
+                ballot_values([Ballot(payload=msgspec.msgpack.encode(payload))], bool)
         good = Ballot(payload=msgspec.msgpack.encode((1, False)))
-        self.assertEqual(values([good], bool), [[False]])
+        self.assertEqual(ballot_values([good], bool), [[False]])
 
     def test_a_publish_ballot_needs_a_full_hash_and_the_leaders_nonce(self):
         for name, payload in (
@@ -882,7 +889,7 @@ class TestSnapshotLoader(CustomTestCase):
         )
         self.assertEqual(
             (revision, policy, decision),
-            (1, snapshot_loader.SNAPSHOT_POLICY_DIGEST, "eligible"),
+            (1, config.SNAPSHOT_POLICY_DIGEST, "eligible"),
         )
         self.assertEqual(group, msgspec.msgpack.decode(ballots[0].agree)[0])
         self.assertEqual(version, "v1")
@@ -944,21 +951,19 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(storages["gpu"].device_uuid, "GPU-0")
 
     def test_snapshot_support_reads_the_spec(self):
-        spec, settings = _spec(), snapshot_loader.SnapshotSettings()
-        self.assertIsNone(snapshot_loader.snapshot_support(spec, settings=settings))
+        spec, settings = _spec(), config.SnapshotSettings()
+        self.assertIsNone(config.snapshot_support(spec, settings=settings))
         for unverified in (
             msgspec.structs.replace(spec, quant_method="fp8"),
             msgspec.structs.replace(spec, enable_eplb=True),
             msgspec.structs.replace(spec, model_class="models.gemma3n.Gemma3n"),
             msgspec.structs.replace(spec, role="draft"),
         ):
-            self.assertIsNotNone(
-                snapshot_loader.snapshot_support(unverified, settings=settings)
-            )
+            self.assertIsNotNone(config.snapshot_support(unverified, settings=settings))
 
     def test_snapshot_support_reads_the_settings(self):
-        support = snapshot_loader.snapshot_support
-        settings = snapshot_loader.SnapshotSettings
+        support = config.snapshot_support
+        settings = config.SnapshotSettings
         for name in (
             "ple_offload_embedding",
             "elastic_ep",
@@ -973,6 +978,27 @@ class TestSnapshotLoader(CustomTestCase):
                     support(_spec(), settings=settings(**{name: True}))
                 )
 
+    def test_only_a_direct_checkpoint_load_may_publish(self):
+        require = config.require_checkpoint_loader
+        for load_format in config._SNAPSHOT_CHECKPOINT_FORMATS:
+            with self.subTest(load_format):
+                require(
+                    loader_mod.DefaultModelLoader(LoadConfig(load_format=load_format))
+                )
+
+        class Subclass(loader_mod.DefaultModelLoader):
+            pass
+
+        for loader in (
+            loader_mod.DefaultModelLoader(LoadConfig(load_format=LoadFormat.NPCACHE)),
+            Subclass(LoadConfig()),
+        ):
+            with (
+                self.subTest(type(loader).__name__),
+                self.assertRaisesRegex(ValueError, "direct checkpoint load"),
+            ):
+                require(loader)
+
     def test_snapshot_settings_read_the_launch(self):
         exec_ = SimpleNamespace(
             offload=SimpleNamespace(ple_offload_embedding=True),
@@ -983,17 +1009,17 @@ class TestSnapshotLoader(CustomTestCase):
             ),
         )
         with (
-            mock.patch.object(snapshot_loader, "get_exec", return_value=exec_),
+            mock.patch.object(config, "get_exec", return_value=exec_),
             mock.patch.object(
-                snapshot_loader,
+                config,
                 "get_parallel",
                 return_value=SimpleNamespace(enable_layernorm_sp=False),
             ),
         ):
-            settings = snapshot_loader.snapshot_settings()
+            settings = config.snapshot_settings()
         self.assertEqual(
             settings,
-            snapshot_loader.SnapshotSettings(
+            config.SnapshotSettings(
                 ple_offload_embedding=True,
                 elastic_ep=True,
                 nvfp4_phase_layout=settings.nvfp4_phase_layout,  # environment
@@ -1012,7 +1038,7 @@ class TestSnapshotLoader(CustomTestCase):
                 checkpoint_id="rev1",
                 device_config=_CPU,
                 group=_GROUP,
-                settings=snapshot_loader.SnapshotSettings(elastic_ep=True),
+                settings=config.SnapshotSettings(elastic_ep=True),
             )
         eligible, refused = (msgspec.msgpack.decode(b.agree) for b in vote.calls)
         self.assertEqual(eligible[:4], refused[:4])
@@ -1055,7 +1081,7 @@ class TestSnapshotLoader(CustomTestCase):
                     checkpoint_id="rev1",
                     device_config=_CPU,
                     group=_GROUP,
-                    settings=snapshot_loader.SnapshotSettings(elastic_ep=True),
+                    settings=config.SnapshotSettings(elastic_ep=True),
                 )
         source._check_raw_fallback.assert_called_once()
 
@@ -1148,17 +1174,17 @@ class TestLoadGroup(CustomTestCase):
         world, stage = SimpleNamespace(world_size=4), SimpleNamespace(world_size=2)
         parallel = SimpleNamespace(world_group=world)
         with (
-            mock.patch.object(snapshot_loader, "get_parallel", return_value=parallel),
+            mock.patch(
+                "sglang.srt.weight_cache.utils.get_parallel", return_value=parallel
+            ),
             mock.patch.object(torch.distributed, "is_initialized", return_value=True),
         ):
-            self.assertIs(
-                snapshot_loader.resolve_load_group(_DEFAULT_LOAD_GROUP), world
-            )
+            self.assertIs(resolve_load_group(_DEFAULT_LOAD_GROUP), world)
             # A stage-local load and a single-rank load keep their group.
-            self.assertIs(snapshot_loader.resolve_load_group(stage), stage)
-            self.assertIsNone(snapshot_loader.resolve_load_group(None))
+            self.assertIs(resolve_load_group(stage), stage)
+            self.assertIsNone(resolve_load_group(None))
         with mock.patch.object(torch.distributed, "is_initialized", return_value=False):
-            self.assertIsNone(snapshot_loader.resolve_load_group(_DEFAULT_LOAD_GROUP))
+            self.assertIsNone(resolve_load_group(_DEFAULT_LOAD_GROUP))
 
 
 if __name__ == "__main__":

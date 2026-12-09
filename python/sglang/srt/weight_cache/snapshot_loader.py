@@ -23,24 +23,33 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Union
 import msgspec
 import torch
 from torch import nn
-from torch.overrides import TorchFunctionMode
 
-from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadFormat, LoadGroup
-from sglang.srt.environ import envs
+from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.model_loader.loader import (
     BaseModelLoader,
     _initialize_model,
     get_model_loader,
-    require_checkpoint_loader,
 )
 from sglang.srt.model_loader.utils import on_model_constructed, set_default_torch_dtype
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.weight_cache import load_diff, validator
-from sglang.srt.weight_cache.config import build_load_spec
-from sglang.srt.weight_cache.coordinator import Ballot, vote
+from sglang.srt.weight_cache.config import (
+    SNAPSHOT_POLICY_DIGEST,
+    SnapshotSettings,
+    build_load_spec,
+    require_checkpoint_loader,
+    snapshot_settings,
+    snapshot_support,
+)
+from sglang.srt.weight_cache.coordinator import (
+    BALLOT_REVISION,
+    Ballot,
+    ballot_values,
+    vote,
+)
 from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest, StorageMeta
 from sglang.srt.weight_cache.transport import WeightTransport
+from sglang.srt.weight_cache.utils import PreflightDeviceGuard
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
@@ -54,117 +63,6 @@ logger = logging.getLogger(__name__)
 # validation failure. Keep the backing tensors and their mapping owners alive
 # until the process exits.
 _LOADED_SNAPSHOT_MAPPINGS: list[tuple[WeightTransport, tuple[torch.Tensor, ...]]] = []
-
-
-class _PreflightDeviceGuard(TorchFunctionMode):
-    """Reject explicit accelerator placement that overrides the meta default."""
-
-    def __torch_function__(self, func, types, args=(), kwargs=None):
-        kwargs = kwargs or {}
-        device = kwargs.get("device")
-        if func is torch.Tensor.to and len(args) > 1:
-            target = args[1]
-            if isinstance(target, (str, int, torch.device)):
-                device = target
-            elif isinstance(target, torch.Tensor):
-                device = target.device
-        if (
-            getattr(func, "__name__", None) in ("cuda", "xpu", "npu")
-            or isinstance(device, int)
-            or (device is not None and torch.device(device).type not in ("cpu", "meta"))
-        ):
-            raise RuntimeError(
-                "Snapshot preflight attempted to allocate accelerator memory"
-            )
-        return func(*args, **kwargs)
-
-
-# Quantization methods a snapshot may carry. Add one only with its raw-load
-# parity record (roadmap E2).
-_SNAPSHOT_QUANT_METHODS = frozenset({""})  # unquantized
-
-
-class SnapshotSettings(msgspec.Struct, frozen=True, kw_only=True):
-    """Launch settings, beyond LoadSpec, that decide whether a load may use a
-    snapshot. The engine and the owner read them with snapshot_settings()."""
-
-    ple_offload_embedding: bool = False
-    elastic_ep: bool = False
-    enable_layernorm_sp: bool = False
-    enable_paged_experts: bool = False
-    kt_cpu_experts: bool = False
-    nvfp4_phase_layout: bool = False
-    fuse_swiglu_interleaved: bool = False
-
-
-def snapshot_settings() -> SnapshotSettings:
-    """The SnapshotSettings of the current launch, from the runtime context."""
-    moe = get_exec().moe
-    return SnapshotSettings(
-        ple_offload_embedding=bool(get_exec().offload.ple_offload_embedding),
-        elastic_ep=moe.elastic_ep_backend is not None,
-        enable_layernorm_sp=bool(get_parallel().enable_layernorm_sp),
-        enable_paged_experts=bool(moe.enable_paged_experts),
-        kt_cpu_experts=moe.kt_weight_path is not None,
-        nvfp4_phase_layout=envs.SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT.get(),
-        fuse_swiglu_interleaved=envs.SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED.get(),
-    )
-
-
-# Settings under which no snapshot is used yet, with the reason.
-_RAW_ONLY_SETTINGS = (
-    ("ple_offload_embedding", "PLE offload keeps the PLE table in host memory"),
-    ("elastic_ep", "elastic EP moves experts between ranks"),
-    ("enable_layernorm_sp", "layernorm sequence parallelism is not covered"),
-    ("enable_paged_experts", "paged experts keep expert weights outside the model"),
-    ("kt_cpu_experts", "KTransformers keeps experts in host memory"),
-    ("nvfp4_phase_layout", "the SM120 NVFP4 phase layout is not covered"),
-    (
-        "fuse_swiglu_interleaved",
-        # Whether W13 rows get interleaved also depends on LoRA and the
-        # environment, which LoadSpec does not record.
-        "the MoE W13 interleave changes the layout under one LoadSpec",
-    ),
-)
-
-# Model classes (LoadSpec.model_class) a snapshot may carry, each added with its
-# support record: a model may write its weights during inference, or hold state
-# that a snapshot does not carry.
-_SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset()
-
-# The policy of snapshot_support, published in every manifest: an owner and a
-# reader under different policies refuse each other. Bump the revision whenever
-# a rule changes its meaning, and list every rule.
-_SNAPSHOT_POLICY = (
-    "sglang-snapshot-policy",
-    1,
-    (
-        "quant-methods:" + ",".join(sorted(_SNAPSHOT_QUANT_METHODS)),
-        "model-classes:" + ",".join(sorted(_SNAPSHOT_MODEL_CLASSES)),
-        "no-draft",
-        "no-eplb",
-        *(f"no-{name}" for name, _ in _RAW_ONLY_SETTINGS),
-    ),
-)
-SNAPSHOT_POLICY_DIGEST = hashlib.sha256(
-    msgspec.msgpack.encode(_SNAPSHOT_POLICY)
-).digest()
-
-
-def snapshot_support(spec: LoadSpec, *, settings: SnapshotSettings) -> Optional[str]:
-    """None if this load may use a snapshot, else why every rank loads raw."""
-    if spec.model_class not in _SNAPSHOT_MODEL_CLASSES:
-        return f"no snapshot support record for model class {spec.model_class!r}"
-    if spec.role == "draft":
-        return "a draft loads raw: LoadSpec records the target's MoE backends"
-    if spec.quant_method not in _SNAPSHOT_QUANT_METHODS:
-        return f"no snapshot parity record for quantization {spec.quant_method!r}"
-    if spec.enable_eplb:
-        return "EPLB rewrites expert weights in place"
-    for name, reason in _RAW_ONLY_SETTINGS:
-        if getattr(settings, name):
-            return reason
-    return None
 
 
 class Found(NamedTuple):
@@ -182,61 +80,11 @@ class Pending:
 
 
 class WeightsOrigin(enum.Enum):
-    """Where one rank's weights came from."""
+    """Where one rank's weights came from. Whether a snapshot's storages were
+    copied or mapped is the transport's concern; see shares_weights."""
 
     RAW = "raw"  # loaded from the checkpoint
-    SNAPSHOT = "snapshot"  # every storage copied from a snapshot
-    ZERO_COPY = "zero_copy"  # some storage maps memory that another process holds
-
-
-def shares_weights(loader: Optional[BaseModelLoader]) -> bool:
-    """Whether the weights that ``loader`` loaded or published are shared.
-
-    Shared weights are read-only: nothing may write them in place (weight updates,
-    EPLB rebalancing, releasing or restoring weight memory).
-    """
-    return isinstance(loader, SnapshotLoader) and loader.has_shared_weights
-
-
-def resolve_load_group(load_group: LoadGroup) -> Optional[GroupCoordinator]:
-    """The ranks that vote on one load, from ``LoadConfig.load_group``.
-
-    Pass the result to pre_load_check, and the same object to publish_snapshot.
-    The default is every rank of a distributed run: each TP and PP rank, across
-    nodes (EP and DP groups are subsets of those ranks and add none). A single
-    process has no group (None), and an explicit None, as for collective
-    loading, means each rank loads alone. A model that loads on one PP stage
-    only, such as a draft, passes get_pp_stage_load_group(), taken before the
-    draft's contexts change the parallel topology.
-    """
-    if load_group is _DEFAULT_LOAD_GROUP:
-        return (
-            get_parallel().world_group if torch.distributed.is_initialized() else None
-        )
-    return load_group
-
-
-# Revision of the ballots below. It is in the agree value of the pre-load and of
-# the first publish vote, so ranks of different revisions stop at that vote; a
-# payload of another revision, or one that does not decode, fails every rank.
-_BALLOT_REVISION = 1
-
-
-def _ballot_values(ballots: list[Ballot], *types: type) -> list[list[Any]]:
-    """Decode each ballot's payload as [_BALLOT_REVISION, *values of ``types``]."""
-    decoded = []
-    for ballot in ballots:
-        value = msgspec.msgpack.decode(ballot.payload)
-        if (
-            not isinstance(value, list)
-            or len(value) != 1 + len(types)
-            or type(value[0]) is not int
-            or value[0] != _BALLOT_REVISION
-            or not all(type(v) is t for v, t in zip(value[1:], types))
-        ):
-            raise RuntimeError(f"A rank voted an unknown ballot payload: {value!r}")
-        decoded.append(value[1:])
-    return decoded
+    SNAPSHOT = "snapshot"  # installed from a snapshot
 
 
 def _shares_marker(group: Optional[GroupCoordinator]) -> bool:
@@ -279,10 +127,10 @@ def pre_load_check(
 
     After it returns, every rank loads the same snapshot version, or every rank
     loads raw. An owner publishes under the identity built here. ``group`` is
-    every rank that loads this model, and only those (resolve_load_group), the
-    same on every one of them: a vote cannot repair a group the ranks disagree
-    on. None is a load that each rank decides alone. A load that snapshot_support
-    refuses skips the lookup and loads raw, after the source's
+    every rank that loads this model, and only those (utils.resolve_load_group),
+    the same on every one of them: a vote cannot repair a group the ranks
+    disagree on. None is a load that each rank decides alone. A load that
+    snapshot_support refuses skips the lookup and loads raw, after the source's
     _check_raw_fallback. ``settings`` defaults to snapshot_settings(), read here
     so that an error reading them reaches the vote.
     """
@@ -328,7 +176,7 @@ def pre_load_check(
             (
                 spec.digest(include_rank=False),
                 version,
-                _BALLOT_REVISION,
+                BALLOT_REVISION,
                 SNAPSHOT_POLICY_DIGEST,
                 decision,
             )
@@ -492,7 +340,7 @@ class SnapshotLoader(BaseModelLoader):
         self.origin, self.has_shared_weights = None, False
 
         group = self._prepared_group
-        error, model, origin = None, None, None
+        error, model, origin, maps = None, None, None, False
         try:
             if self._manifest is None:
                 model = self._load_raw(
@@ -500,18 +348,20 @@ class SnapshotLoader(BaseModelLoader):
                 )
                 origin = WeightsOrigin.RAW
             else:
-                model, origin = self._load_snapshot(device_config=device_config)
+                model, maps = self._load_snapshot(device_config=device_config)
+                origin = WeightsOrigin.SNAPSHOT
         except Exception as e:
             error = repr(e)
-        maps = msgspec.msgpack.encode(
-            (_BALLOT_REVISION, origin is WeightsOrigin.ZERO_COPY)
-        )
         ballots = _vote_or_close(
-            loader=self, group=group, ballot=Ballot(error=error, payload=maps)
+            loader=self,
+            group=group,
+            ballot=Ballot(
+                error=error, payload=msgspec.msgpack.encode((BALLOT_REVISION, maps))
+            ),
         )
         assert model is not None
         try:
-            results = _ballot_values(ballots, bool)
+            results = ballot_values(ballots, bool)
         except Exception:
             self.close()  # nothing exports or publishes a load not agreed on
             raise
@@ -604,11 +454,11 @@ class SnapshotLoader(BaseModelLoader):
                 group_tag = _group_tag(spec, shared=_shares_marker(group))
                 tag = spec.digest()
                 agree = msgspec.msgpack.encode(
-                    (group_tag, _BALLOT_REVISION, SNAPSHOT_POLICY_DIGEST)
+                    (group_tag, BALLOT_REVISION, SNAPSHOT_POLICY_DIGEST)
                 )
                 payload = msgspec.msgpack.encode(
                     (
-                        _BALLOT_REVISION,
+                        BALLOT_REVISION,
                         bool(exported.shared),  # whether this rank shares a storage
                         # What mints the version; the leader's nonce isolates
                         # concurrent publications of identical weights.
@@ -641,7 +491,7 @@ class SnapshotLoader(BaseModelLoader):
             )
             # Read-only on every owner rank before any version can be visible, and
             # for good, even if publication fails: readers may already map it.
-            values = _ballot_values(ballots, bool, bytes, bytes)
+            values = ballot_values(ballots, bool, bytes, bytes)
             # The leader's nonce (rank 0) keeps two publications of the same
             # bytes apart, so the version must not be minted without it.
             if any(len(h) != 32 for _, h, _ in values) or len(values[0][2]) != 16:
@@ -724,15 +574,14 @@ class SnapshotLoader(BaseModelLoader):
         # the skeleton is built, and load_diff.preflight refuses its own before
         # fetch; the vote then stops every rank.
         validator.preflight(attestation=manifest.attestation)
-        with _PreflightDeviceGuard():
+        with PreflightDeviceGuard():
             skeleton = self._build_skeleton(model_config)
             load_diff.preflight(skeleton=skeleton, manifest=manifest)
             constructed = validator.record_construction(skeleton)
         self._prepared_snapshot = (skeleton, constructed)
 
-    def _load_snapshot(
-        self, *, device_config: DeviceConfig
-    ) -> tuple[nn.Module, WeightsOrigin]:
+    def _load_snapshot(self, *, device_config: DeviceConfig) -> tuple[nn.Module, bool]:
+        """The installed model, and whether any storage maps an owner's memory."""
         manifest, transport = self._manifest, self._transport
         prepared, self._prepared_snapshot = self._prepared_snapshot, None
         if manifest is None or transport is None or prepared is None:
@@ -741,9 +590,6 @@ class SnapshotLoader(BaseModelLoader):
         storages = transport.fetch(manifest=manifest, device=device_config.device)
         _LOADED_SNAPSHOT_MAPPINGS.append((transport, tuple(storages.values())))
         self._transport = None  # pinned for the process lifetime from here on
-        origin = (
-            WeightsOrigin.ZERO_COPY if transport.zero_copy else WeightsOrigin.SNAPSHOT
-        )
         model = load_diff.install(
             skeleton=skeleton, manifest=manifest, storages=storages
         ).eval()
@@ -753,7 +599,7 @@ class SnapshotLoader(BaseModelLoader):
             attestation=manifest.attestation,
             constructed=constructed,
         )
-        return model, origin
+        return model, transport.zero_copy
 
     def _build_skeleton(self, model_config: ModelConfig) -> nn.Module:
         quant_config = self.model_quant_config(model_config)
