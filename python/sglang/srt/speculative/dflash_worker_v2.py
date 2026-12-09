@@ -3017,12 +3017,17 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         model_runner = self.target_worker.model_runner
         if hasattr(attn_backend, "update_mamba_state_after_mtp_verify"):
+            num_requests = commit_lens.shape[0]
             attn_backend.update_mamba_state_after_mtp_verify(
                 last_correct_step_indices=last_correct_step_indices,
                 mamba_track_indices=batch.mamba_track_indices,
                 mamba_steps_to_track=mamba_steps_to_track,
                 model=model_runner.model,
-                req_pool_indices=batch.req_pool_indices[: commit_lens.shape[0]],
+                req_pool_indices=batch.req_pool_indices[:num_requests],
+                # Views of the verify's metadata: no forward has run since.
+                state_slots=attn_backend.forward_state_slots(
+                    num_requests, batch.mamba_track_indices
+                ),
             )
 
     def _ensure_accept_bonus_buffers(self, bs: int) -> None:

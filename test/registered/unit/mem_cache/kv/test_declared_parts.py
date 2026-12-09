@@ -1443,7 +1443,7 @@ class TestDeclaredParts(CustomTestCase):
                 # the forward resolved it, the row is rebound to another unit,
                 # which a commit reading the live table would pick up.
                 ring_ids = runner.runner_ids.request_ids()
-                resolved = forward_slots.ring
+                resolved = forward_slots.request_units
                 self.assertNotIn(int(resolved[0]), (row, int(physical_active[0])))
                 storage.release_rows([row])
                 spare = row + 1
