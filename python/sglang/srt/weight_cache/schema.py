@@ -108,19 +108,31 @@ class StorageMeta(msgspec.Struct, frozen=True, kw_only=True):
     """One allocation of the owner's model, moved as raw bytes."""
 
     nbytes: int
-    device: str  # "cuda" or "cpu"
+    device: str  # device kind: "cuda", "xpu", "npu" or "cpu"
+    # The GPU that holds the owner's copy; a reader maps it only from that GPU.
+    device_uuid: Optional[str] = None
+    # A reader may map "shared_ro" storages read-only; it copies "private" ones.
+    sharing: Literal["shared_ro", "private"] = "private"
 
 
 class SnapshotManifest(msgspec.Struct, frozen=True, kw_only=True):
     """What an owner published for one rank; each part reads only its own fields."""
 
-    # Minted by the owners' publish vote; equal on every rank of one publish.
+    # Minted by the owners' publish vote; equal on every rank of one publish. It
+    # tells two publishes of the same weights apart and names no format.
     version: str
+    # LoadSpec.digest() of the rank it was published for; a reader checks it.
+    spec_digest: str
     # Filled by load-diff, moved by the transport, digested by the validator.
     storages: dict[str, StorageMeta]
-    # Tensors, changed values and the expert map; only load-diff decodes it.
+    # Tensors, changed values and the expert map; only load-diff decodes it. It
+    # names its own format, which load_diff.preflight checks before any fetch.
     load_diff: bytes
+    # snapshot_loader.SNAPSHOT_POLICY_DIGEST of the owner: a reader under another
+    # policy refuses the snapshot.
+    policy_digest: bytes
     # The owner's raw load as the validator described it; only the validator reads it.
+    # It names its own format, which validator.preflight checks before any fetch.
     attestation: bytes
     # Where the bytes are; only the transport reads it.
     source: dict[str, Any]
