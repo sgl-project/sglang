@@ -592,7 +592,10 @@ class InputLogprobProcessor:
         get_logits_fn: Callable,
         logits_metadata: LogitsMetadata,
         skip_chunking_for_dp_attn: bool = False,
+        lm_head_scratch_bytes: Tuple[int, int] = (0, 0),
     ) -> Tuple[LogprobResult, torch.Tensor]:
+        """``lm_head_scratch_bytes``: (per call, per row) bytes ``get_logits_fn``
+        allocates beside its logits, such as a cast copy of the LM-head weight."""
         # Non-chunked = one chunk covering every row. DP-attention must stay
         # single-chunk: the collective schedule cannot depend on per-rank rows.
         if (
@@ -609,6 +612,7 @@ class InputLogprobProcessor:
             borrow_logprob_memory = self._can_borrow_logprob_memory(
                 chunk_size=chunk_size,
                 borrow_logits=not skip_chunking_for_dp_attn,
+                lm_head_scratch_bytes=lm_head_scratch_bytes,
             )
 
         return self._forward_by_chunk(
@@ -630,6 +634,7 @@ class InputLogprobProcessor:
         self,
         chunk_size: int,
         borrow_logits: bool,
+        lm_head_scratch_bytes: Tuple[int, int] = (0, 0),
     ) -> bool:
         """Borrow only when the planned chunk fits on every TP rank.
 
@@ -642,7 +647,11 @@ class InputLogprobProcessor:
         matrices_per_chunk = (
             3 if borrow_logits else (1 if self.enable_fast_input_logprobs else 2)
         )
-        bytes_per_row = matrices_per_chunk * self.vocab_size * 4
+        # The LM head's own copies share the borrow scope with the logits.
+        scratch_bytes, scratch_bytes_per_row = (
+            lm_head_scratch_bytes if borrow_logits else (0, 0)
+        )
+        bytes_per_row = matrices_per_chunk * self.vocab_size * 4 + scratch_bytes_per_row
 
         # NCCL's symmetric allocator owns its collective buffers, so they
         # cannot be counted as borrowed storage.
@@ -651,7 +660,10 @@ class InputLogprobProcessor:
             if borrow_logits and is_symmetric_memory_enabled()
             else graph_pool_borrow_largest_run()
         )
-        fit_rows = max(0, free_run - _GRAPH_POOL_BORROW_SLACK_BYTES) // bytes_per_row
+        fit_rows = (
+            max(0, free_run - _GRAPH_POOL_BORROW_SLACK_BYTES - scratch_bytes)
+            // bytes_per_row
+        )
         if self.chunking_group is not None:
             capacity = torch.tensor(fit_rows, dtype=torch.int64, device="cpu")
             torch.distributed.all_reduce(
