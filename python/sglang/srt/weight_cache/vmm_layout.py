@@ -33,8 +33,7 @@ SLOT_ALIGNMENT = 512
 # Wire format of the layout a daemon sends with a vmm_fd fetch_state response.
 # Bump when the meaning of an entry field or of ``allocation_sizes`` changes, so
 # an engine refuses a layout it would otherwise misread rather than mapping it.
-# Version 1 is the format #46953 shipped; a daemon that predates the field sends
-# nothing and is read as version 1.
+# A daemon that predates the field sends nothing and is read as version 1.
 LAYOUT_VERSION = 1
 SUPPORTED_LAYOUT_VERSIONS = (1,)
 

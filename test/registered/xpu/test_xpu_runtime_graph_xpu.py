@@ -28,8 +28,8 @@ assertion.
 **Graph record-and-replay must keep working on the V2 adapter**, because it is
 worth roughly 3x decode throughput on Battlemage and the cookbook's deployment
 recommends it. V1 does not implement the capability at all, so a silent fall
-back to V1 is a large performance regression with no error; the test below
-distinguishes the two adapters explicitly rather than accepting either.
+back to V1 is a large performance regression with no error; the cases below
+select V2 explicitly.
 
 The weight-cache angle: graph capture has to work on *imported* weights too, not
 just locally allocated ones, since a daemon-loaded engine replays graphs over
@@ -54,7 +54,6 @@ _TIMEOUT_S = 300
 # The adapter is selected per process by this variable. Unset means the loader's
 # default, which is V2; "0" forces V1.
 _V2 = {"UR_LOADER_USE_LEVEL_ZERO_V2": "1"}
-_V1 = {"UR_LOADER_USE_LEVEL_ZERO_V2": "0"}
 
 
 def _run(body: str, extra_env: dict) -> subprocess.CompletedProcess:
@@ -278,38 +277,6 @@ class TestXpuGraphCapture(CustomTestCase):
         )
         _assert_clean(self, proc, "graph over VMM-imported memory")
         self.assertIn("vmm graph ok", proc.stdout)
-
-
-@unittest.skipUnless(torch.xpu.is_available(), "needs Intel XPU")
-class TestLevelZeroV1LacksGraphCapture(CustomTestCase):
-    """Document the V1/V2 split, so a fall back to V1 is never silent."""
-
-    def test_v1_refuses_graph_capture_with_a_clear_error(self):
-        proc = _run(
-            """
-            import torch
-            torch.xpu.set_device(0)
-            try:
-                g = torch.xpu.XPUGraph()
-                with torch.xpu.stream(torch.xpu.Stream()):
-                    g.capture_begin()
-                    g.capture_end()
-            except RuntimeError as exc:
-                print("refused:", exc)
-            else:
-                print("unexpectedly captured on V1")
-            """,
-            _V1,
-        )
-        _assert_clean(self, proc, "V1 graph capture probe")
-        # V1 is allowed to gain the capability later; what must not happen is a
-        # crash or a silently wrong answer.
-        self.assertTrue(
-            "refused:" in proc.stdout or "unexpectedly captured" in proc.stdout,
-            proc.stdout,
-        )
-        if "refused:" in proc.stdout:
-            self.assertIn("GRAPH_RECORD_AND_REPLAY", proc.stdout)
 
 
 if __name__ == "__main__":

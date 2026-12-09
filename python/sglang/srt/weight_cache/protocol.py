@@ -185,8 +185,11 @@ CUDA_IPC_QUANT_SUPPORT: Dict[str, QuantIpcSupport] = {
 # FP8 -- verified on CUDA -- still fails closed here: its XPU post-processing
 # and the manifest metadata it would need are unestablished.
 #
-# MoE stays off until a real MoE checkpoint has been compared against a disk
-# load. So far only Qwen3Moe with dummy weights has, at TP8.
+# MoE stays off. Verified: real-weight Qwen3-30B-A3B at TP8 matches a disk load
+# tensor for tensor (TestWeightCacheParityMoeTp8Xpu, run with moe=True here).
+# Not verified: the padded expert row stride with real weights, which that
+# checkpoint's hidden size never takes, and EP > 1. Set moe=True once both pass
+# the same test.
 XPU_VMM_QUANT_SUPPORT: Dict[str, QuantIpcSupport] = {
     "": QuantIpcSupport(dense=True, moe=False),
 }

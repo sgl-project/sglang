@@ -420,7 +420,10 @@ class TestGlm5NextKdaFp8Switch(CustomTestCase):
                     ),
                 ):
                     check_ipc_quant_support(
-                        "fp8", {"weight_block_size": [128, 128]}, where=where
+                        "fp8",
+                        {"weight_block_size": [128, 128]},
+                        where=where,
+                        is_moe=True,
                     )
 
 

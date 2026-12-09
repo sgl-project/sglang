@@ -232,25 +232,6 @@ class XpuVmmDriver:
         self.xpu = xpu_vmm_utils
         if reason := xpu_vmm_utils.vmm_unsupported_reason():
             raise RuntimeError(f"Level Zero VMM weight sharing unavailable: {reason}")
-        self.check_device_indices()
-
-    def check_device_indices(self) -> None:
-        """Refuse a mismatch between the torch and Level Zero device lists.
-
-        Allocations are addressed by the torch device index, and
-        ``xpu_vmm_utils`` indexes the driver's own list. ZE_AFFINITY_MASK can
-        shorten one without the other, which would silently put the weights on
-        another card.
-        """
-        torch_count = torch.xpu.device_count()
-        level_zero_count = self.xpu.device_count()
-        if torch_count != level_zero_count:
-            raise RuntimeError(
-                f"[weight_cache] vmm_fd: torch sees {torch_count} XPU device(s) "
-                f"and the Level Zero driver {level_zero_count}, so a torch "
-                f"device index does not name the same card in both. Unset "
-                f"ZE_AFFINITY_MASK, or set it so both lists match."
-            )
 
     def prepare_allocation(self, device, size, slots):
         # No host staging: the daemon packs straight into the Level Zero
@@ -312,9 +293,9 @@ class XpuVmmDriver:
         )
 
     def release(self, handle):
-        # Closing only drops this process's reference; the driver keeps the
-        # memory alive while any mapping of it survives, which is what lets the
-        # engine outlive the daemon.
+        # Closing only drops this process's reference. An engine holds its own
+        # imported handles for as long as it maps them, which is what lets it
+        # outlive the daemon.
         try:
             handle.close()
         except Exception as exc:  # noqa: BLE001
@@ -373,12 +354,7 @@ class XpuReservation:
         except BaseException:
             self.driver.release(physical)
             raise
-        if retain_handle:
-            return physical
-        # The mapping holds its own driver reference, so dropping ours here
-        # does not unmap it.
-        self.driver.release(physical)
-        return None
+        return physical
 
     def map_existing(self, offset, size, handle):
         # The import side lets ZeVmmError through: transport.py unwinds the

@@ -44,7 +44,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_xpu_ci(est_time=700, suite="extra-test-1-gpu-xpu")
+register_xpu_ci(est_time=700, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
 
 MODEL = "Qwen/Qwen3-0.6B"
 GPU_ID = 0

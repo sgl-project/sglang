@@ -176,6 +176,7 @@ def setUpModule():
         # CUDA-alike platform stands in for the host's own throughout. Tests
         # about another device state it themselves with _fake_platform.
         mock.patch.object(transport, "current_platform", _CudaHostPlatform(1 << 40)),
+        mock.patch.object(torch.accelerator, "current_device_index", return_value=0),
     ]
     for patcher in forced:
         patcher.start()

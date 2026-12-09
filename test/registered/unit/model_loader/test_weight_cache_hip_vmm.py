@@ -83,7 +83,7 @@ class HipDriverTest(unittest.TestCase):
         self.lib.hipMemSetAccess.side_effect = [0, 1]
         with (
             mock.patch("sglang.srt.weight_cache.transport.is_hip", return_value=True),
-            mock.patch("torch.cuda.current_device", return_value=3),
+            mock.patch("torch.accelerator.current_device_index", return_value=3),
         ):
             backend = VmmFdTransportBackend()
             with self.assertRaisesRegex(RuntimeError, "hipMemSetAccess"):
@@ -98,7 +98,7 @@ class HipDriverTest(unittest.TestCase):
             mock.patch.object(
                 hip, "export_hip_posix_fd", side_effect=lambda _: os.dup(self.fds[0])
             ),
-            mock.patch("torch.cuda.current_device", return_value=3),
+            mock.patch("torch.accelerator.current_device_index", return_value=3),
         ):
             exporter = VmmFdTransportBackend()
             exporter._handles = [123, 124]
@@ -157,6 +157,7 @@ class HipDriverTest(unittest.TestCase):
         try:
             with (
                 mock.patch.object(transport, "current_platform", rocm),
+                mock.patch("torch.accelerator.current_device_index", return_value=0),
                 mock.patch("torch.cuda.mem_get_info", side_effect=free),
                 mock.patch("torch.cuda.synchronize"),
                 mock.patch("torch.cuda.empty_cache"),

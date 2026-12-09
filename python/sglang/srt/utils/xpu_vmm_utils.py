@@ -63,9 +63,10 @@ import ctypes
 import logging
 import os
 import threading
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import msgspec
+import torch
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ _LEVEL_ZERO_LOADER = "libze_loader.so.1"
 
 ZE_RESULT_SUCCESS = 0
 
+ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES = 0x03
 ZE_STRUCTURE_TYPE_CONTEXT_DESC = 0x0D
 ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_DESC = 0x18
 ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMPORT_FD = 0x19
@@ -146,6 +148,34 @@ class _ContextDesc(ctypes.Structure):
     _fields_ = [("stype", ctypes.c_int), ("pNext", _VP), ("flags", ctypes.c_uint32)]
 
 
+class _DeviceProperties(ctypes.Structure):
+    """ze_device_properties_t; the driver writes uuid at its offset in it."""
+
+    _fields_ = [
+        ("stype", ctypes.c_uint32),
+        ("pNext", _VP),
+        ("type", ctypes.c_uint32),
+        ("vendorId", ctypes.c_uint32),
+        ("deviceId", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("subdeviceId", ctypes.c_uint32),
+        ("coreClockRate", ctypes.c_uint32),
+        ("maxMemAllocSize", ctypes.c_uint64),
+        ("maxHardwareContexts", ctypes.c_uint32),
+        ("maxCommandQueuePriority", ctypes.c_uint32),
+        ("numThreadsPerEU", ctypes.c_uint32),
+        ("physicalEUSimdWidth", ctypes.c_uint32),
+        ("numEUsPerSubslice", ctypes.c_uint32),
+        ("numSubslicesPerSlice", ctypes.c_uint32),
+        ("numSlices", ctypes.c_uint32),
+        ("timerResolution", ctypes.c_uint64),
+        ("timestampValidBits", ctypes.c_uint32),
+        ("kernelTimestampValidBits", ctypes.c_uint32),
+        ("uuid", ctypes.c_ubyte * 16),
+        ("name", ctypes.c_char * 256),
+    ]
+
+
 class _PhysicalMemDesc(ctypes.Structure):
     _fields_ = [
         ("stype", ctypes.c_int),
@@ -197,6 +227,7 @@ def _bind(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(ctypes.c_uint32),
         ctypes.POINTER(_VP),
     ]
+    lib.zeDeviceGetProperties.argtypes = [_VP, ctypes.POINTER(_DeviceProperties)]
     lib.zeContextCreate.argtypes = [
         _VP,
         ctypes.POINTER(_ContextDesc),
@@ -233,14 +264,13 @@ class _Driver:
     """Process-wide Level Zero driver, device list and context.
 
     One context for the process, because a physical allocation and the virtual
-    range it is mapped into must belong to the same context. When #45742 lands
-    this bootstrap should be shared with ``xpu_ipc_utils`` rather than repeated.
+    range it is mapped into must belong to the same context.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._lib: Optional[ctypes.CDLL] = None
-        self._devices: Tuple[int, ...] = ()
+        self._devices: Dict[bytes, int] = {}  # Level Zero UUID -> device handle
         self._context: Optional[_VP] = None
 
     def load(self) -> ctypes.CDLL:
@@ -277,14 +307,22 @@ class _Driver:
             return lib
 
     @staticmethod
-    def _enumerate_devices(lib: ctypes.CDLL, driver) -> Tuple[int, ...]:
+    def _enumerate_devices(lib: ctypes.CDLL, driver) -> Dict[bytes, int]:
         count = ctypes.c_uint32(0)
         check("zeDeviceGet", lib.zeDeviceGet(_VP(driver), ctypes.byref(count), None))
         if count.value == 0:
             raise ZeVmmError("Level Zero driver reports no devices")
         handles = (_VP * count.value)()
         check("zeDeviceGet", lib.zeDeviceGet(_VP(driver), ctypes.byref(count), handles))
-        return tuple(handles[i] for i in range(count.value))
+        devices = {}
+        for i in range(count.value):
+            props = _DeviceProperties(stype=ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES)
+            check(
+                "zeDeviceGetProperties",
+                lib.zeDeviceGetProperties(_VP(handles[i]), ctypes.byref(props)),
+            )
+            devices[bytes(props.uuid)] = handles[i]
+        return devices
 
     @property
     def lib(self) -> ctypes.CDLL:
@@ -296,14 +334,25 @@ class _Driver:
         return self._context
 
     def device(self, index: int):
+        """The Level Zero device for a torch XPU index, matched by UUID.
+
+        ZE_AFFINITY_MASK and ONEAPI_DEVICE_SELECTOR filter and reorder the two
+        lists independently, so an index does not name the same card in both.
+        """
         self.load()
-        if not 0 <= index < len(self._devices):
+        if not 0 <= index < torch.xpu.device_count():
             raise ZeVmmError(
-                f"device_index {index} out of range; the Level Zero driver "
-                f"reports {len(self._devices)} device(s). ZE_AFFINITY_MASK "
-                f"restricts this list."
+                f"device_index {index} out of range; torch reports "
+                f"{torch.xpu.device_count()} XPU device(s)"
             )
-        return _VP(self._devices[index])
+        uuid = bytes(torch.xpu.get_device_properties(index).uuid.bytes)
+        handle = self._devices.get(uuid)
+        if handle is None:
+            raise ZeVmmError(
+                f"torch XPU device {index} (uuid {uuid.hex()}) has no matching "
+                f"Level Zero device"
+            )
+        return _VP(handle)
 
     def device_count(self) -> int:
         self.load()

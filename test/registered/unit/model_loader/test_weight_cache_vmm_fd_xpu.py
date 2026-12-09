@@ -155,9 +155,8 @@ class _FakeLevelZero:
     ACCESS_READWRITE = 1
     ACCESS_READONLY = 2
 
-    def __init__(self, *, page_size=PAGE_SIZE, device_count=1, create_fails_after=None):
+    def __init__(self, *, page_size=PAGE_SIZE, create_fails_after=None):
         self.page_size = page_size
-        self._device_count = device_count
         # map() raises out-of-device-memory from this mapping on, as Level Zero
         # does when the card is full: the create before it still succeeds.
         self.create_fails_after = create_fails_after
@@ -175,9 +174,6 @@ class _FakeLevelZero:
         for fd in self._owned_fds:
             os.close(fd)
         self._owned_fds = []
-
-    def device_count(self):
-        return self._device_count
 
     def query_page_size(self, size, *, device_index=0):
         return self.page_size
@@ -314,10 +310,10 @@ def _level_zero(**kwargs):
             # attribute, so that it cannot be the thing that raises.
             mock.patch.object(platforms_mod, "current_platform", platform),
             mock.patch.object(transport_mod, "tensor_from_pointer", _host_tensor),
-            mock.patch.object(transport_mod, "_vmm_driver", lambda: _xpu_driver(fake)),
             mock.patch.object(
-                torch.xpu, "device_count", return_value=fake.device_count()
+                torch.accelerator, "current_device_index", return_value=0
             ),
+            mock.patch.object(transport_mod, "_vmm_driver", lambda: _xpu_driver(fake)),
         ):
             yield fake
     finally:
@@ -363,22 +359,6 @@ class TestGranularity(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, "does not divide"):
                 _xpu_driver(fake).reserve(6 << 20, 0, 0, backend._granularity)
         self.assertTrue(fake.reservations[-1].closed)
-
-
-class TestDeviceIndices(CustomTestCase):
-    def test_a_torch_and_level_zero_device_count_mismatch_is_refused(self):
-        """Allocations are addressed by the torch device index while the driver
-        layer indexes its own list; ZE_AFFINITY_MASK can shorten one of them
-        and silently put the weights on another card."""
-        with _level_zero(device_count=8) as fake:
-            with mock.patch.object(torch.xpu, "device_count", return_value=4):
-                with self.assertRaisesRegex(RuntimeError, "ZE_AFFINITY_MASK"):
-                    _xpu_driver(fake).check_device_indices()
-
-    def test_matching_counts_pass(self):
-        with _level_zero(device_count=8) as fake:
-            with mock.patch.object(torch.xpu, "device_count", return_value=8):
-                _xpu_driver(fake).check_device_indices()
 
 
 class TestForExport(CustomTestCase):

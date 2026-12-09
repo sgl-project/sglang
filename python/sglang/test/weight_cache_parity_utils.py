@@ -253,6 +253,9 @@ def load_model_for_manifest(
     from sglang.srt.configs.load_config import LoadConfig, LoadFormat
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.moe import initialize_moe_config
+    from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
+    from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
+    from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
     from sglang.srt.model_loader.loader import get_model_loader
     from sglang.srt.runtime_context import SpawnRanks, publish, spawn_world_rank
     from sglang.srt.server_args import ServerArgs
@@ -298,6 +301,9 @@ def load_model_for_manifest(
         ),
     )
     initialize_moe_config()
+    initialize_fp8_gemm_config()
+    initialize_fp4_gemm_config()
+    initialize_bf16_gemm_config()
 
     from sglang.srt.platforms import current_platform
 
