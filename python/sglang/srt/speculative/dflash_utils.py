@@ -1231,9 +1231,10 @@ def _warn_top_p_one_call_fallback(logits: torch.Tensor) -> None:
         return
     _TOP_P_ONE_CALL_FALLBACK_LOGGED = True
     logger.warning(
-        "Top-p target probs: the one-call kernel takes contiguous FP32 CUDA logits, "
-        "got %s on %s; using the separate softmax and renorm.",
+        "Top-p target probs: the one-call kernel takes row-contiguous 2-D FP32 logits "
+        "on an NVIDIA GPU, got %s %s on %s; using the separate softmax and renorm.",
         logits.dtype,
+        tuple(logits.shape),
         logits.device,
     )
 

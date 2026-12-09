@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.utils.device import is_cuda
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -37,14 +38,33 @@ def prewarm_top_p_probs() -> None:
     _jit_module()
 
 
-# The chain's scratch memory per (device, rows, vocab). One buffer serves every call:
-# the kernels of a call run in order on the caller's stream and nothing outlives them.
-_WORKSPACES: dict[tuple[torch.device, int, int], torch.Tensor] = {}
+# The chain's scratch memory, one grow-only buffer per device. One buffer serves every
+# call: the kernels of a call run in order on the caller's stream and nothing outlives
+# them. Top-p runs eagerly, never inside a CUDA graph, so nothing captured holds the old
+# buffer when it is replaced and it can go straight back to the caching allocator.
+_WORKSPACES: dict[torch.device, torch.Tensor] = {}
+
+
+def _workspace(device: torch.device, nbytes: int) -> torch.Tensor:
+    """A buffer of at least ``nbytes`` on ``device``. It grows to at least twice its
+    size when it is too small, so a batch size climbing one step at a time reallocates
+    O(log) times, and it never shrinks."""
+    workspace = _WORKSPACES.get(device)
+    if workspace is None or workspace.numel() < nbytes:
+        grown = nbytes if workspace is None else max(nbytes, 2 * workspace.numel())
+        # Drop the old buffer first so the allocator may reuse it for the new one.
+        _WORKSPACES.pop(device, None)
+        del workspace
+        workspace = torch.empty(grown, dtype=torch.uint8, device=device)
+        _WORKSPACES[device] = workspace
+    return workspace
 
 
 def can_top_p_probs(logits: torch.Tensor) -> bool:
+    # The kernel is built against FlashInfer's CUDA sources: NVIDIA only, not ROCm.
     return (
-        logits.is_cuda
+        is_cuda()
+        and logits.is_cuda
         and logits.dtype == torch.float32
         and logits.ndim == 2
         and logits.stride(1) == 1
@@ -61,15 +81,8 @@ def _run(
 ) -> torch.Tensor:
     rows, vocab = logits.shape
     module = _jit_module()
-    key = (logits.device, rows, vocab)
-    workspace = _WORKSPACES.get(key)
-    if workspace is None:
-        workspace = torch.empty(
-            module.workspace_bytes(rows, vocab),
-            dtype=torch.uint8,
-            device=logits.device,
-        )
-        _WORKSPACES[key] = workspace
+    # The kernel takes any buffer of at least the bytes it asks for, aligned at its start.
+    workspace = _workspace(logits.device, module.workspace_bytes(rows, vocab))
     probs = torch.empty(rows, vocab, dtype=torch.float32, device=logits.device)
     module.run(
         logits,
