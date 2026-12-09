@@ -171,6 +171,7 @@ jobs:
   # empty when the Dockerfile is unchanged. The tag hashes the Dockerfile, so
   # pushes that leave it alone reuse the images.
   check-dockerfile-change:
+    name: Does this PR change docker/rocm.Dockerfile?
     needs: [call-gate]
     if: |
       always() && !cancelled() && needs.call-gate.result == 'success'
@@ -228,6 +229,7 @@ jobs:
           echo "builds=[$(IFS=,; echo "${builds[*]}")]" >> "$GITHUB_OUTPUT"
 
   build-pr-image:
+    name: Build ${{ matrix.tag }} image from this PR's Dockerfile
     needs: [check-dockerfile-change]
     if: ${{ !cancelled() && needs.check-dockerfile-change.outputs.builds != '' && needs.check-dockerfile-change.outputs.builds != '[]' }}
     runs-on: amd-docker-scale
