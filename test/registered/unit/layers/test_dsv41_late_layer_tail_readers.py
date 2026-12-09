@@ -17,16 +17,20 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     DeepseekV4AttnBackend,
     late_layer_whole_extend,
 )
+from sglang.srt.layers.moe import MoeA2ABackend
 from sglang.srt.model_executor import forward_batch_info
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    compute_local_num_token_non_padded,
+)
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.models.deepseek_common import decoder_swa_bounded_replay
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     late_layer_dp_counts,
 )
 from sglang.srt.models.deepseek_v4 import DeepseekV4Model
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -168,6 +172,75 @@ class TestPrefillGraphTailCapacity(CustomTestCase):
         self.assertTrue(self._both([250, 250], 512, resets=[False, False], **hits))
         # Without prompt readers a tail stays one window, folded or not.
         self.assertTrue(self._both([2, 2], 256, prefix=[1024, 1024]))
+
+
+class TestEagerTailMoeBounds(CustomTestCase):
+    def setUp(self):
+        self.enterContext(get_context().override_server_args())
+        self.enterContext(
+            patch.object(get_flags().moe, "a2a_backend", MoeA2ABackend.MEGAMOE)
+        )
+        self.enterContext(
+            patch.object(
+                deepseek_v4_backend, "get_local_dp_buffer_len", return_value=132
+            )
+        )
+        self.enterContext(patch.object(deepseek_v4_backend, "set_local_dp_buffer_len"))
+
+    def test_tp_to_ep_mask_follows_the_compacted_tail(self):
+        # The full extend's padded width gives the last TP rank only 30 real
+        # rows. After replay compacts it to 128 rows, every rank owns 32.
+        for full_rows, tail_lens, shard_counts in (
+            (129, [128], [32, 32, 32, 32]),
+            (130, [128, 1], [33, 32, 32, 32]),
+        ):
+            for rank, expected in enumerate(shard_counts):
+                with (
+                    self.subTest(full_rows=full_rows, rank=rank),
+                    get_parallel().override(
+                        tp_size=4,
+                        tp_rank=rank,
+                        attn_tp_size=4,
+                        attn_tp_rank=rank,
+                        moe_ep_size=4,
+                        moe_ep_rank=rank,
+                    ),
+                ):
+                    global_count = torch.tensor(full_rows, dtype=torch.int32)
+                    local_count = compute_local_num_token_non_padded(
+                        global_count, 132, sharded=True
+                    )
+                    batch = SimpleNamespace(
+                        attn_cp_metadata=None,
+                        global_num_token_non_padded_cpu=full_rows,
+                        global_num_token_non_padded=global_count,
+                        num_token_non_padded=local_count,
+                    )
+                    backend = object.__new__(DeepseekV4AttnBackend)
+                    backend.forward_metadata = None
+                    backend.token_to_kv_pool = SimpleNamespace(request_window=None)
+                    backend.tail_forward_metadata = SimpleNamespace(
+                        late_layer_tail=SimpleNamespace(
+                            real_rows_count=None,
+                            cp_metadata=None,
+                            extend_seq_lens_cpu=tail_lens,
+                        ),
+                        core_attn_metadata=None,
+                    )
+                    saved = backend.enter_late_layer_tail(batch)
+                    try:
+                        self.assertEqual(batch.num_token_non_padded.item(), expected)
+                        self.assertEqual(
+                            batch.global_num_token_non_padded.item(), sum(tail_lens)
+                        )
+                        self.assertEqual(
+                            batch.global_num_token_non_padded_cpu, sum(tail_lens)
+                        )
+                    finally:
+                        backend.exit_late_layer_tail(saved, batch)
+                    self.assertIs(batch.num_token_non_padded, local_count)
+                    self.assertIs(batch.global_num_token_non_padded, global_count)
+                    self.assertEqual(batch.global_num_token_non_padded_cpu, full_rows)
 
 
 class TestTailReadersCheck(CustomTestCase):

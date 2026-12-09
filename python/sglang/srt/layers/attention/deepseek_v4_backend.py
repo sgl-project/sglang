@@ -122,6 +122,7 @@ from sglang.srt.layers.dp_attention import (
     get_local_dp_buffer_len,
     set_local_dp_buffer_len,
 )
+from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.encoder_swa_replay import folded_replay_lens
@@ -2277,6 +2278,29 @@ class DeepseekV4AttnBackend(
                 )
                 forward_batch.global_num_token_non_padded = bound
                 forward_batch.num_token_non_padded = bound
+        elif tail.cp_metadata is None:
+            parallel = get_parallel()
+            non_padded = forward_batch.global_num_token_non_padded
+            if (
+                non_padded is not None
+                and parallel.attn_tp_size > 1
+                and not get_moe_a2a_backend().is_none()
+            ):
+                # The eager tail has a new row layout. Match MoE transport's
+                # tensor_split, which assigns the extra rows to the first ranks.
+                rows = sum(tail.extend_seq_lens_cpu)
+                rank = parallel.attn_tp_rank
+                width, extra = divmod(rows, parallel.attn_tp_size)
+                offset = rank * width + min(rank, extra)
+                shard_rows = width + int(rank < extra)
+                bound = non_padded.clamp(max=rows)
+                forward_batch.global_num_token_non_padded_cpu = min(
+                    forward_batch.global_num_token_non_padded_cpu, rows
+                )
+                forward_batch.global_num_token_non_padded = bound
+                forward_batch.num_token_non_padded = (bound - offset).clamp(
+                    min=0, max=shard_rows
+                )
         tail_core = tail_metadata.core_attn_metadata
         self.forward_metadata = tail_metadata
         if self.token_to_kv_pool.request_window is not None:
