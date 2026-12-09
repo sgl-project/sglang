@@ -79,6 +79,7 @@ class SchedulerStats:
     # Basics
     num_running_reqs: QueueCount = field(default_factory=QueueCount)
     num_queue_reqs: QueueCount = field(default_factory=QueueCount)
+    num_waiting_uncached_tokens: int = 0
     num_grammar_queue_reqs: int = 0
     gen_throughput: float = 0.0
     cache_hit_rate: float = 0.0
@@ -403,6 +404,11 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         )
         self.num_queue_reqs = recent_gauge(
             "sglang:num_queue_reqs", "The number of requests in the waiting queue."
+        )
+        self.num_waiting_uncached_tokens = recent_gauge(
+            "sglang:num_waiting_uncached_tokens",
+            "Estimated number of uncached prompt tokens waiting for prefill "
+            "compute (same definition as /v1/loads num_waiting_uncached_tokens).",
         )
         self.num_grammar_queue_reqs = recent_gauge(
             "sglang:num_grammar_queue_reqs",
@@ -1674,10 +1680,16 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             self.kv_events_snapshot_requests.labels(**self.labels, status=status)
         self._kv_snapshot_metrics_initialized = True
 
+    def log_num_waiting_uncached_tokens(self, num_waiting_uncached_tokens: int) -> None:
+        self._log_gauge(self.num_waiting_uncached_tokens, num_waiting_uncached_tokens)
+
     def log_stats(self, stats: SchedulerStats) -> None:
         # Basics
         self._log_gauge_queue_count(self.num_running_reqs, stats.num_running_reqs)
         self._log_gauge_queue_count(self.num_queue_reqs, stats.num_queue_reqs)
+        self._log_gauge(
+            self.num_waiting_uncached_tokens, stats.num_waiting_uncached_tokens
+        )
         self._log_gauge(self.num_grammar_queue_reqs, stats.num_grammar_queue_reqs)
         self._log_gauge(self.gen_throughput, stats.gen_throughput)
         self._log_gauge(self.cache_hit_rate, stats.cache_hit_rate)
