@@ -445,7 +445,8 @@ def test_live_update_of_checkpoint_projections_matches_a_fresh_load(case):
     ref = HFQwen3VLTextModel(config).cuda().to(torch.bfloat16)
     for param in ref.parameters():
         param.data.normal_(0, 0.05)
-    old = dict(_checkpoint(ref, fp8))
+    # the checkpoint's tensors share the reference's storage
+    old = {name: tensor.clone() for name, tensor in _checkpoint(ref, fp8)}
     with torch.no_grad():
         for name in (
             "layers.0.self_attn.q_proj.weight",

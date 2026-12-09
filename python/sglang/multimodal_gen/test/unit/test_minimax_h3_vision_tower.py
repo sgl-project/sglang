@@ -84,7 +84,10 @@ def test_encoder_builds_the_tower_its_config_selects(
         def __init__(self, arch, **kwargs) -> None:
             super().__init__()
             built.update(kwargs)
-            self.language_model = Mock(spec=["drop_final_norm"])
+            self.language_model = Mock(
+                spec=["drop_final_norm", "checkpoint_names_mapping"]
+            )
+            self.language_model.checkpoint_names_mapping.return_value = {}
 
     monkeypatch.setattr(minimax_h3_qwen3vl, "Qwen3VLModel", RecordingModel)
     config = MiniMaxH3Qwen3VLConfig(vision_replicated=switch)

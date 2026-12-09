@@ -1327,7 +1327,9 @@ class TestIdeogram4(unittest.TestCase):
                 "sglang.multimodal_gen.runtime.models.encoders.ideogram.Qwen3VLTextModel"
             ) as text_model,
         ):
-            text_model.return_value = torch.nn.Identity()
+            stub = torch.nn.Identity()
+            stub.checkpoint_names_mapping = lambda prefix: {}
+            text_model.return_value = stub
             IdeogramQwen3VLTextEncoder(config)
 
         self.assertTrue(text_model.call_args.kwargs["replicate_projections"])
