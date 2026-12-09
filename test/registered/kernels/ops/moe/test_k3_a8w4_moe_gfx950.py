@@ -45,6 +45,23 @@ def _routes(g, num_tokens, num_experts, *, hot_experts=0):
     return ids.to(torch.int32).contiguous(), (wt / wt.sum(1, keepdim=True)).contiguous()
 
 
+def _aiter_sort_routes(topk_ids, *, num_experts, block_m):
+    """AITER moe_sorting's (sorted_ids, expert_ids, num_valid), the counting sort's reference."""
+    from aiter.fused_moe import moe_sorting
+
+    weights = torch.ones(topk_ids.shape, dtype=torch.float32, device=topk_ids.device)
+    sorted_ids, _, expert_ids, num_valid, _ = moe_sorting(
+        topk_ids,
+        weights,
+        num_experts,
+        K,
+        torch.bfloat16,
+        block_size=block_m,
+        accumulate=False,
+    )
+    return sorted_ids, expert_ids, num_valid
+
+
 def _expert_rows(sorted_ids, expert_ids, num_valid, block_m):
     """Expert of each block, and per expert its sorted rows (routes and padding); which
     of an expert's blocks a route lands in is unspecified."""
@@ -106,10 +123,7 @@ class TestK3A8W4MoeGfx950(CustomTestCase):
     def test_count_sort_matches_aiter_moe_sorting(self):
         """The counting sort must give AITER moe_sorting's layout: the same expert per
         block and padded row count, and per expert the same routes and padding rows."""
-        from sglang.kernels.ops.moe.k3_a8w4_gfx950 import (
-            _aiter_sort_routes,
-            _count_sort_routes,
-        )
+        from sglang.kernels.ops.moe.k3_a8w4_gfx950 import _sort_routes
 
         g = torch.Generator(device="cuda").manual_seed(3)
         # decode-sized, one prefill chunk, all-gathered K3.1 TP8 prefill; a skewed case
@@ -123,11 +137,9 @@ class TestK3A8W4MoeGfx950(CustomTestCase):
         ]
         for num_tokens, num_experts, block_m, hot in cases:
             with self.subTest(T=num_tokens, E=num_experts, block_m=block_m, hot=hot):
-                ids, wt = _routes(g, num_tokens, num_experts, hot_experts=hot)
-                ref = _aiter_sort_routes(
-                    ids, wt, num_experts=num_experts, hidden=K, block_m=block_m
-                )
-                got = _count_sort_routes(ids, num_experts=num_experts, block_m=block_m)
+                ids, _ = _routes(g, num_tokens, num_experts, hot_experts=hot)
+                ref = _aiter_sort_routes(ids, num_experts=num_experts, block_m=block_m)
+                got = _sort_routes(ids, num_experts=num_experts, block_m=block_m)
                 self.assertEqual(got[0].shape, ref[0].shape)
                 self.assertEqual(got[1].shape, ref[1].shape)
                 self.assertEqual(got[2][0].item(), ref[2][0].item())
@@ -138,7 +150,7 @@ class TestK3A8W4MoeGfx950(CustomTestCase):
     def test_count_sort_output_bitwise_equal_to_aiter_sort(self):
         """Rows of one expert land in another order, which must not change any bit of
         the output: gate/up and down are per row and the reduce gathers by (token, slot)."""
-        from sglang.kernels.ops.moe import k3_a8w4_gfx950 as mod
+        from sglang.kernels.ops.moe import k3_a8w4_gfx950
 
         g = torch.Generator(device="cuda").manual_seed(4)
         w13, w13s, w2, w2s = _weights(g)
@@ -147,12 +159,15 @@ class TestK3A8W4MoeGfx950(CustomTestCase):
                 x = torch.randn(num_tokens, K, device="cuda", generator=g)
                 x = x.to(torch.bfloat16)
                 ids, wt = _routes(g, num_tokens, E, hot_experts=hot)
-                run = lambda: mod.k3_a8w4_moe(
+                got = k3_a8w4_gfx950.k3_a8w4_moe(
                     x, ids, wt, w13, w13s, w2, w2s, beta=BETA, linear_beta=LBETA
                 )
-                got = run()
-                with mock.patch.object(mod, "_sort_routes", mod._aiter_sort_routes):
-                    ref = run()
+                with mock.patch.object(
+                    k3_a8w4_gfx950, "_sort_routes", _aiter_sort_routes
+                ):
+                    ref = k3_a8w4_gfx950.k3_a8w4_moe(
+                        x, ids, wt, w13, w13s, w2, w2s, beta=BETA, linear_beta=LBETA
+                    )
                 self.assertTrue(torch.equal(got, ref))
 
 
