@@ -865,6 +865,7 @@ def scatter_mamba_states_after_mtp_verify(
         mamba_track_indices,
         mamba_steps_to_track,
         src_indices_raw,
+        raw_indices=conv_raw_indices,
     )
 
 
@@ -875,6 +876,7 @@ def scatter_conv_windows_after_mtp_verify(
     mamba_track_indices: torch.Tensor | None,
     mamba_steps_to_track: torch.Tensor | None,
     src_indices_raw: torch.Tensor | None = None,
+    raw_indices: bool = False,
 ) -> None:
     pairs = [
         (conv, window)
@@ -903,7 +905,7 @@ def scatter_conv_windows_after_mtp_verify(
             state_indices_tensor,
             last_correct_step_indices,
             src_indices_raw,
-            raw_indices=conv_raw_indices,
+            raw_indices=raw_indices,
         )
     if mamba_track_indices is not None:
         for conv_states, intermediate_conv_window_cache in pairs:
@@ -913,7 +915,7 @@ def scatter_conv_windows_after_mtp_verify(
                 mamba_track_indices,
                 mamba_steps_to_track,
                 src_indices_raw,
-                raw_indices=conv_raw_indices,
+                raw_indices=raw_indices,
             )
 
 
