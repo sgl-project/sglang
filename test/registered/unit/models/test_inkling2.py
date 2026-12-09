@@ -42,7 +42,7 @@ from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.inkling2_test_utils import precision_group
 from sglang.test.parallel_groups import publish
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_cpu_ci(est_time=22, suite="base-a-test-cpu")
 register_cuda_ci(est_time=37, stage="base-c", runner_config="4-gpu-gb300")
 
 # The released checkpoint's config.json.
@@ -620,10 +620,10 @@ def test_mxfp8_cache_needs_the_fused_decode_prologue():
     FA4's MXFP8 path build as before."""
     from contextlib import nullcontext
 
-    from sglang.srt.layers.moe.utils import draft_model_build_scope
+    from sglang.srt.configs.model_execution import ModelRole, build_moe_backends
     from sglang.srt.model_executor.cuda_graph_config import Backend
     from sglang.srt.models.inkling_common import inkling2_attn
-    from sglang.srt.runtime_context import get_context
+    from sglang.srt.runtime_context import get_context, get_model
 
     def build(
         sm,
@@ -645,7 +645,11 @@ def test_mxfp8_cache_needs_the_fused_decode_prologue():
                 speculative_algorithm=spec,
             ),
             override_platform(is_sm90=sm == 90, is_sm120=sm == 120, device_sm=sm),
-            draft_model_build_scope() if draft else nullcontext(),
+            (
+                get_model().override(moe_backends=build_moe_backends(ModelRole.DRAFT))
+                if draft
+                else nullcontext()
+            ),
         ):
             inkling2_attn._check_mxfp8_decode_prologue(fused)
 
@@ -1398,6 +1402,7 @@ def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
             legacy_cfg = SimpleNamespace(
                 model_path=str(legacy_dir), revision=None, dtype=torch.float32
             )
+            model_cfg.is_lm_only = legacy_cfg.is_lm_only = False
             device_cfg = SimpleNamespace(device="cpu")
 
             old_reader = _legacy_key_model(canonical_state)
