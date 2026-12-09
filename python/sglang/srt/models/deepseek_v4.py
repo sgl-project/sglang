@@ -6122,9 +6122,9 @@ class _DeepSeekV4QuantTargetMapper(WeightsMapper):
     def _map_name(self, key: str) -> Optional[str]:
         if key.startswith("re:"):
             return key
-        mapped = DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format(
-            f"{key}.weight"
-        ).removesuffix(".weight")
+        mapped = remap_weight_name_to_dpsk_hf_format(f"{key}.weight").removesuffix(
+            ".weight"
+        )
         return super()._map_name(mapped)
 
 
