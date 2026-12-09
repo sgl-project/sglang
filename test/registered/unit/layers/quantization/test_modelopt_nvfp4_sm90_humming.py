@@ -294,19 +294,36 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
         self.assertIs(linear, modelopt.linear.return_value)
         self.assertIs(moe, modelopt.moe.return_value)
 
-    def test_lora_keeps_the_modelopt_linear_methods(self):
-        """LoRA over Humming's linear layers is unmeasured, so any LoRA keeps
-        the linear layers on ModelOpt."""
-        for targets in ({"q_proj", "o_proj"}, {"gate_up_proj", "down_proj"}, {"all"}):
+    def test_lora_wrapped_linear_layers_keep_the_modelopt_methods(self):
+        """LoRA over Humming's linear layers is unmeasured, so the linear
+        layers LoRAManager wraps keep ModelOpt. Linear layers its targets leave
+        unwrapped stay on Humming."""
+        cases = (
+            ({"q_proj", "o_proj"}, "model.layers.0.self_attn.qkv_proj", True),
+            ({"q_proj", "o_proj"}, "model.layers.0.self_attn.o_proj", True),
+            ({"q_proj", "o_proj"}, "model.layers.0.mlp.gate_up_proj", False),
+            ({"q_proj", "o_proj"}, "model.layers.0.mlp.down_proj", False),
+            ({"gate_proj", "up_proj"}, "model.layers.0.mlp.gate_up_proj", True),
+            ({"gate_proj", "up_proj"}, "model.layers.0.mlp.down_proj", False),
+            ({"gate_up_proj", "down_proj"}, "model.layers.0.self_attn.o_proj", False),
+            ({"gate_up_proj", "down_proj"}, "model.layers.0.mlp.down_proj", True),
+            ({"mlp.down_proj"}, "model.layers.0.mlp.down_proj", True),
+            ({"all"}, "model.layers.0.self_attn.o_proj", True),
+            ({"q_proj", "o_proj"}, "", True),
+        )
+        for targets, prefix, wrapped in cases:
             for is_w4a16 in (False, True):
                 with (
-                    self.subTest(targets=sorted(targets), w4a16=is_w4a16),
+                    self.subTest(targets=sorted(targets), prefix=prefix, w4a16=is_w4a16),
                     _gpu(lora_target_modules=targets) as modelopt,
                 ):
                     config = _fp4_config(is_w4a16)
-                    linear = config.get_quant_method(_linear(), "model.layers.0.mlp")
+                    linear = config.get_quant_method(_linear(), prefix)
                     dense = modelopt.linear_a16 if is_w4a16 else modelopt.linear
-                    self.assertIs(linear, dense.return_value)
+                    if wrapped:
+                        self.assertIs(linear, dense.return_value)
+                    else:
+                        self.assertIsInstance(linear, HummingLinearMethod)
 
     def test_lora_on_the_experts_keeps_the_modelopt_moe_method(self):
         """FusedMoEWithLoRA wraps the experts when the targets hold both
@@ -373,8 +390,8 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
 
     def test_uno_draft_adapter_counts_as_lora(self):
         """UNO wraps the target model's layers with its draft adapter through
-        its own LoRAManager, without --enable-lora: the linear layers keep
-        ModelOpt, and the experts too when that adapter targets them."""
+        its own LoRAManager, without --enable-lora: the layers that adapter
+        targets keep ModelOpt, and the rest stay on Humming."""
         configs = {
             "/u/attn": {"target_modules": ["q_proj", "o_proj"]},
             "/u/experts": {"target_modules": ["gate_proj", "up_proj", "down_proj"]},
@@ -389,9 +406,19 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
                 _gpu(uno_lora_path=path) as modelopt,
             ):
                 config = _fp4_config()
-                linear = config.get_quant_method(_linear(), "model.layers.0.mlp")
+                o_proj = config.get_quant_method(
+                    _linear(), "model.layers.0.self_attn.o_proj"
+                )
+                down_proj = config.get_quant_method(
+                    _linear(), "model.layers.0.mlp.down_proj"
+                )
                 moe = config.get_quant_method(_moe(), "model.layers.0.mlp.experts")
-                self.assertIs(linear, modelopt.linear.return_value)
+                if wrapped:
+                    self.assertIsInstance(o_proj, HummingLinearMethod)
+                    self.assertIs(down_proj, modelopt.linear.return_value)
+                else:
+                    self.assertIs(o_proj, modelopt.linear.return_value)
+                    self.assertIsInstance(down_proj, HummingLinearMethod)
                 if wrapped:
                     self.assertIs(moe, modelopt.moe.return_value)
                 else:
@@ -418,14 +445,19 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
         """Every combination of GPU, layout, LoRA, deterministic mode and
         backend flags, for each config that routes NVFP4 layers here. Humming
         runs exactly where one SM90 GPU serves the model with auto backends
-        and without deterministic inference, its linear layers only without
-        LoRA, and its experts only while no LoRA target covers them."""
+        and without deterministic inference, each layer only while no LoRA
+        target covers it."""
         layers = (
-            ("nvfp4", _fp4_config, "model.layers.0.mlp", "model.layers.0.mlp.experts"),
+            (
+                "nvfp4",
+                _fp4_config,
+                "model.layers.0.mlp.down_proj",
+                "model.layers.0.mlp.experts",
+            ),
             (
                 "w4a16",
                 lambda: _fp4_config(is_w4a16=True),
-                "model.layers.0.mlp",
+                "model.layers.0.mlp.down_proj",
                 "model.layers.0.mlp.experts",
             ),
             (
@@ -447,7 +479,7 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
             (MoeRunnerBackend.AUTO, MoeRunnerBackend.MARLIN),
         ):
             on = capability == (9, 0) and tp == 1 and pp == 1 and not det
-            expect_linear = on and fp4 == "auto" and lora is None
+            linear_on = on and fp4 == "auto" and lora != "experts"
             expect_moe = (
                 on and moe_backend.is_auto() and a2a == "none" and lora != "experts"
             )
@@ -475,6 +507,10 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
                         )
                     self.assertEqual(isinstance(moe, HummingMoEMethod), expect_moe)
                     if linear_prefix:
+                        # The attention adapter wraps o_proj but not down_proj.
+                        expect_linear = linear_on and not (
+                            lora == "attention" and linear_prefix.endswith("o_proj")
+                        )
                         self.assertEqual(
                             isinstance(linear, HummingLinearMethod), expect_linear
                         )

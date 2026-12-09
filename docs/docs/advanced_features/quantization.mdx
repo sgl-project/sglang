@@ -328,7 +328,7 @@ unchanged. The file format is documented in
   </tbody>
 </table>
 
-On SM80-SM90, `auto` selects Marlin for NVFP4. On SM90 at TP 1 and PP 1, ModelOpt NVFP4 checkpoints instead run their linear layers on Humming W4A16 unless `--fp4-gemm-backend` is set, and their MoE layers unless `--moe-runner-backend` is set. Layers that need an option Humming does not implement (AWQ, router weights on the input, all-to-all and others) keep Marlin, as do `--enable-deterministic-inference`, every linear layer under LoRA, and the MoE layers when the LoRA targets include the experts. NVFP4 GEMM requires FlashInfer to be installed.
+On SM80-SM90, `auto` selects Marlin for NVFP4. On SM90 at TP 1 and PP 1, ModelOpt NVFP4 checkpoints instead run their linear layers on Humming W4A16 unless `--fp4-gemm-backend` is set, and their MoE layers unless `--moe-runner-backend` is set. Layers that need an option Humming does not implement (AWQ, router weights on the input, all-to-all and others) keep Marlin, as do `--enable-deterministic-inference` and the layers that LoRA targets wrap. NVFP4 GEMM requires FlashInfer to be installed.
 
 ## Offline Quantization
 

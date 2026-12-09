@@ -2495,22 +2495,22 @@ def _lora_sources() -> Optional[Tuple[Optional[Tuple[str, ...]], Tuple[str, ...]
     return None
 
 
-def _lora_wraps_experts(prefix: str, sources) -> bool:
-    """Whether LoRAManager wraps the FusedMoE layer at ``prefix`` in
-    FusedMoEWithLoRA: its targets hold gate_up_proj and down_proj, or all, or
-    name the layer itself. The targets are --lora-target-modules or, without
-    it, the union of the adapters' own targets, as LoRAManager resolves them.
-    Targets it cannot read, or a layer without a prefix to match, count as
-    wrapped."""
+def _lora_wraps(prefix: str, sources, is_moe: bool) -> bool:
+    """Whether LoRAManager wraps the layer at ``prefix``: its targets hold all,
+    or name the layer itself, or, for a FusedMoE, hold gate_up_proj and
+    down_proj, as its wrapping loop decides. The targets are
+    --lora-target-modules or, without it, the union of the adapters' own
+    targets, as LoRAManager resolves them. Targets it cannot read, or a layer
+    without a prefix to match, count as wrapped."""
     names = _lora_target_names(*sources)
     if names is None or not prefix:
         return True
     parts = prefix.split(".")
     return (
         "all" in names
-        or {"gate_up_proj", "down_proj"} <= names
         or parts[-1] in names
         or ".".join(parts[-2:]) in names
+        or (is_moe and {"gate_up_proj", "down_proj"} <= names)
     )
 
 
@@ -2550,8 +2550,8 @@ def _sm90_humming_method(
     scale, the MoE options in _HUMMING_MOE_IGNORED_DEFAULTS, non-gated or
     other activations, fused shared experts, paged and KT CPU experts,
     deterministic inference and pipeline parallelism. Under LoRA, from
-    --enable-lora or UNO's draft adapter, the linear layers keep ModelOpt's
-    method, and so do the experts when the LoRA targets include them."""
+    --enable-lora or UNO's draft adapter, the layers the LoRA targets wrap keep
+    ModelOpt's method."""
     from sglang.srt.layers.linear import LinearBase
     from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
     from sglang.srt.layers.quantization.humming import (
@@ -2576,11 +2576,12 @@ def _sm90_humming_method(
     if isinstance(layer, LinearBase):
         if get_exec().kernel.fp4_gemm_runner_backend != "auto":
             return None
-        if _lora_sources() is not None:
+        lora = _lora_sources()
+        if lora is not None and _lora_wraps(prefix, lora, is_moe=False):
             logger.info_once(
-                "ModelOpt NVFP4 on SM90: LoRA keeps the linear layers on "
-                "ModelOpt's method, since LoRA over Humming's linear layers is "
-                "unmeasured"
+                "ModelOpt NVFP4 on SM90: the linear layers the LoRA targets wrap "
+                "keep ModelOpt's method, since LoRA over Humming's linear layers "
+                "is unmeasured"
             )
             return None
         method = HummingLinearMethod
@@ -2601,7 +2602,7 @@ def _sm90_humming_method(
         ):
             return None
         lora = _lora_sources()
-        if lora is not None and _lora_wraps_experts(prefix, lora):
+        if lora is not None and _lora_wraps(prefix, lora, is_moe=True):
             logger.info_once(
                 "ModelOpt NVFP4 on SM90: the LoRA targets include the routed "
                 "experts, so they keep ModelOpt's method, whose Marlin quant info "
