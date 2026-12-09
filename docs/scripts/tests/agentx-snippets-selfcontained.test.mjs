@@ -23,22 +23,25 @@ const files = readdirSync(agentxDir, { recursive: true })
   .sort();
 
 // The export statement alone (without `export`, and without the rest of the file).
-// It ends at the first `;` where the text so far parses as a complete statement, so a
-// `;` inside a string, comment, or nested block is skipped (that prefix is a SyntaxError).
+// It ends at the first `;`, or at a line break before a line that starts at column 0 with
+// a statement (not a closing bracket or a continuation like `.map`), where the text so far
+// parses as a complete statement. A `;` inside a string, comment, or nested block is skipped
+// (that prefix is a SyntaxError).
 const exportStatement = (source) => {
   const start = source.search(/^export\s+const\s+\w+\s*=/m);
   if (start === -1) throw new Error("no `export const` statement found");
   const code = source.slice(start).replace(/^export\s+/, "");
-  for (let end = code.indexOf(";"); end !== -1; end = code.indexOf(";", end + 1)) {
+  for (const { 0: token, index } of code.matchAll(/;|\n(?=[^\s)}\]])(?![.,?:=&|<>%^*+\-([`])/g)) {
+    const end = token === ";" ? index + 1 : index;
     try {
-      new vm.Script(code.slice(0, end + 1));
-      return code.slice(0, end + 1);
+      new vm.Script(code.slice(0, end));
+      return code.slice(0, end);
     } catch (err) {
       if (!(err instanceof SyntaxError)) throw err;
-      // Not a complete statement yet; try the next `;`.
+      // Not a complete statement yet; try the next boundary.
     }
   }
-  throw new Error("export statement has no terminating `;`");
+  throw new Error("export statement has no end");
 };
 
 // The error thrown when the export is evaluated alone, or null if it evaluates cleanly.
@@ -68,6 +71,8 @@ const cases = {
   "helper above the export": ["const a = 1;\nexport const x = { a };", true],
   "function helper below the export (hoisted)": ["export const x = { a: f() };\nfunction f() { return 1; }", true],
   "const helper below the export": ["export const x = { a: b };\nconst b = 1;", true],
+  "no `;`, function helper below the export": ["export const x = { a: f() }\nfunction f() { return 1; }", true],
+  "no `;`, next line continues the expression": ["const y = 1;\nexport const x = [1]\n.map((n) => n + y);", true],
   "name inside a template interpolation": ["const b = 1;\nexport const x = { s: `a${b}` };", true],
   "`;` and braces in strings and comments": ["export const x = { s: 'a;}', /* ; */ t: 1 };", false],
   "code after the export is not run": ["export const x = { a: 1 };\nthrow new Error('no');", false],
