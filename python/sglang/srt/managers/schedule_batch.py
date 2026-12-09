@@ -81,10 +81,7 @@ from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
-from sglang.srt.mem_cache.common import (
-    evict_from_tree_cache,
-    hicache_drops_late_swa_rows,
-)
+from sglang.srt.mem_cache.common import evict_from_tree_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.kv.alloc.demand import windows_retire_by_forward
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -889,7 +886,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.seq_lens = seq_lens_tensor
         self.seq_lens_cpu = seq_lens_cpu
         self.extend_num_tokens = extend_num_tokens
-        if hicache_drops_late_swa_rows():
+        # Non-zero only when the host tier keeps no decoder-tail SWA rows.
+        if self.tree_cache is not None and self.tree_cache.checkpoint_holdback_tokens:
             self.late_window_floors = carry_late_window_floors(reqs)
 
         if get_exec().features.enable_encoder_swa_bounded_replay:
