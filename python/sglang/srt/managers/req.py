@@ -1036,7 +1036,7 @@ class Req(ReqDllmMixin):
 
     def _append_mm_after_context(self, image_inputs):
         """Append media after context this request did not send (a session's
-        history, or a fork's cut), continuing its positions and modalities."""
+        history, or a fork's cut), continuing its positions."""
         if self.multimodal_inputs is not None:
             # Branches and aborted turns must leave the parent's metadata intact.
             self.multimodal_inputs = dataclasses.replace(self.multimodal_inputs)
@@ -1064,14 +1064,6 @@ class Req(ReqDllmMixin):
             positions = torch.cat(
                 [prefix, text_positions, positions + next_position + text_len], dim=1
             )
-        modalities = image_inputs.token_modalities
-        if modalities is not None:
-            prefix_len = len(self.origin_input_ids) - len(modalities)
-            kept = []
-            if self.multimodal_inputs is not None:
-                kept = list(self.multimodal_inputs.token_modalities or [])[:prefix_len]
-            # The context's text, including a reply it carries, is modality 0.
-            modalities = kept + [0] * (prefix_len - len(kept)) + list(modalities)
 
         if self.multimodal_inputs is None:
             self.multimodal_inputs = image_inputs
@@ -1079,11 +1071,7 @@ class Req(ReqDllmMixin):
             # Use the full table above, or let the scheduler compute missing positions.
             self.multimodal_inputs.mrope_positions = None
             self.multimodal_inputs.mrope_position_delta = None
-            # Rebuilt above; merging in place would extend the parent's list.
-            self.multimodal_inputs.token_modalities = None
             self.multimodal_inputs.merge(image_inputs)
-        if modalities is not None:
-            self.multimodal_inputs.token_modalities = modalities
 
         self.multimodal_inputs.mrope_position_delta_repeated_cache = None
         self.multimodal_inputs.mrope_position_delta_device_cache = None
@@ -1125,9 +1113,6 @@ class Req(ReqDllmMixin):
             view.mrope_position_delta = (
                 view.mrope_positions.max() + 1 - fork_len
             ).reshape(1, 1)
-        if mm.token_modalities is not None:
-            kept = list(mm.token_modalities[:end])
-            view.token_modalities = kept + [0] * (fork_len - len(kept))
         return view
 
     def _mm_item_through(

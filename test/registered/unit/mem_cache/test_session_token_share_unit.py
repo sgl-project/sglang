@@ -569,10 +569,9 @@ class TestSessionFork(CustomTestCase):
             r1.multimodal_inputs_through(end=r1_end, fork_len=r1_end)
 
     def test_fork_media_metadata_covers_the_fork_and_nothing_past_it(self):
-        # The session's per-token tables run past the fork point (an image at 12
-        # in a later turn) and stop short of the fork's own token at 11.
+        # The session's position table runs past the fork point (an image at 12
+        # in a later turn) and stops short of the fork's own token at 11.
         positions = torch.tensor([0, 1, 2, 2, 2, 3, 4, 5, 6, 7, 8, 9, 20, 21])
-        modalities = [0, 0, 1, 1, 1] + [0] * 7 + [1, 1]
         self._turn("r1", list(range(10, 20)), [1, 2])
         session_mm = MultimodalInputs(
             mm_items=[
@@ -582,7 +581,6 @@ class TestSessionFork(CustomTestCase):
             ],
             mrope_positions=positions.expand(3, -1),
             mrope_position_delta=torch.tensor([[8]]),
-            token_modalities=modalities,
         )
         self.session.turns["r1"].multimodal_inputs = session_mm
         fork = self._fork([99], offset=-1)
@@ -592,10 +590,6 @@ class TestSessionFork(CustomTestCase):
             mm.mrope_positions[0].tolist(), [0, 1, 2, 2, 2, 3, 4, 5, 6, 7, 8, 9]
         )
         self.assertEqual(mm.mrope_position_delta.tolist(), [[-2]])
-        self.assertEqual(mm.token_modalities, [0, 0, 1, 1, 1] + [0] * 7)
-        # The fork's list is its own.
-        mm.token_modalities.append(1)
-        self.assertEqual(session_mm.token_modalities, modalities)
 
     def test_an_image_the_fork_brings_continues_the_context_positions(self):
         session_image = MultimodalInputs(
@@ -608,7 +602,6 @@ class TestSessionFork(CustomTestCase):
                 3, -1
             ),
             mrope_position_delta=torch.tensor([[-2]]),
-            token_modalities=[0, 0, 1, 1, 1] + [0] * 7,
         )
         # The cut keeps 11 tokens; the fork adds a 2-token image and a text token.
         for label, session_mm, context in (
@@ -633,7 +626,6 @@ class TestSessionFork(CustomTestCase):
                         ],
                         mrope_positions=torch.tensor([0, 0, 1]).expand(3, -1),
                         mrope_position_delta=torch.tensor([[-1]]),
-                        token_modalities=[1, 1, 0],
                     )
                 )
                 mm = fork.multimodal_inputs
@@ -645,8 +637,6 @@ class TestSessionFork(CustomTestCase):
                 self.assertEqual(
                     mm.mrope_position_delta.tolist(), [[next_position + 2 - 14]]
                 )
-                self.assertEqual(mm.token_modalities[-3:], [1, 1, 0])
-                self.assertEqual(len(mm.token_modalities), 14)
 
     def test_fork_rejections(self):
         with get_parallel().override(tp_rank=0):
