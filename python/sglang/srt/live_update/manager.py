@@ -21,7 +21,7 @@ import msgspec
 
 from sglang.srt.live_update.kernels import KernelAdapter, KernelBuild
 from sglang.srt.live_update.plan import Plan
-from sglang.srt.live_update.recorder import StageRecord
+from sglang.srt.live_update.recorder import ProcessRole, StageRecord
 from sglang.srt.live_update.scheduler import RankScheduler
 from sglang.srt.live_update.source_tree import SourceTree
 from sglang.srt.live_update.stages import ResetRegistry
@@ -74,6 +74,7 @@ class PreparedUpdate(msgspec.Struct, frozen=True, kw_only=True):
     weight_digest: str
     forward_digest: str
     plan: Plan
+    loaded_kernels: tuple[str, ...] = ()
     kernel_builds: tuple[KernelBuild, ...] = ()
 
 
@@ -81,23 +82,31 @@ class LiveUpdateReply(msgspec.Struct, frozen=True, kw_only=True):
     success: bool
     message: str = ""
     tx_id: str = ""
+    error_code: str = ""
     tree_digest: str = ""  # of the tree the engine runs after the phase
     plan: Optional[Plan] = None
     status: Optional[LiveUpdateStatus] = None
+    seconds: dict[str, float] = {}
 
 
 class LiveUpdateStatus(msgspec.Struct, frozen=True, kw_only=True):
     tree_digest: str
+    enabled: bool = True
+    ready: bool = True
     state: EngineState = EngineState.SERVING
     weight_digest: str = ""
     forward_digest: str = ""
     # Live updates since the ranks started; 0 means they run as after a cold start.
     updates: int = 0
+    loaded_kernels: dict[str, str] = {}
     last_error: str = ""
 
 
 class WorkerSupervisor(Protocol):
     """Parent-process transport and lifecycle hooks implemented by the engine host."""
+
+    def expected_processes(self) -> Sequence[tuple[ProcessRole, int, int, int]]:
+        """Authoritative live ``(role, rank, pid, generation)`` roster."""
 
     def collect_records(self, *, deadline_s: float = 30.0) -> list[StageRecord]:
         """Snapshot StageRecords of HTTP, Detokenizer, all TP ranks, and WeightDaemon."""
@@ -107,6 +116,7 @@ class WorkerSupervisor(Protocol):
         *,
         tx_id: str,
         step: RankStep,
+        old_files: Optional[Mapping[str, Optional[str]]] = None,
         files: Optional[Mapping[str, Optional[str]]] = None,
         plan: Optional[Plan] = None,
         kernel_builds: Sequence[KernelBuild] = (),
@@ -125,7 +135,11 @@ class WorkerSupervisor(Protocol):
         active_kernels: Sequence[KernelBuild] = (),
         deadline_s: float = 120.0,
     ) -> None:
-        """Respawn TP ranks and detokenizer on ``tree_digest`` while HTTP stays up (Part 2)."""
+        """Respawn TP ranks and detokenizer on ``tree_digest`` while HTTP stays up (Part 2).
+
+        Reuses ``WeightCacheDaemon`` (#53081 ``LoadSpec`` / #51486 ``SnapshotManifest``)
+        when ``reload_weights`` is False, and forces a new weight generation when True.
+        """
 
 
 class RankUpdater:
@@ -149,6 +163,7 @@ class RankUpdater:
         *,
         tx_id: str,
         step: RankStep,
+        old_files: Optional[Mapping[str, Optional[str]]] = None,
         files: Optional[Mapping[str, Optional[str]]] = None,
         plan: Optional[Plan] = None,
         kernel_builds: Sequence[KernelBuild] = (),

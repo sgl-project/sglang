@@ -17,16 +17,17 @@ import msgspec
 
 from sglang.srt.live_update.kernels import KernelAdapter
 from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord
+from sglang.srt.live_update.source_tree import SourceTree
 
 
 class Level(str, enum.Enum):
     """What applying an edit takes, lightest first."""
 
-    # Swap the code objects; nothing was built from them.
+    # Swap the code objects; nothing was built from them and no serving state must reset.
     SWAP_ONLY = "swap only"
-    # Swap, flush KV, enter the event loop again.
+    # Swap, flush KV and lazy metadata-glue state, re-enter the event loop.
     RUNTIME = "Runtime"
-    # Swap, release all CUDA graphs, re-run Plan.rerun, flush KV.
+    # Release all CUDA graphs, swap code, flush KV and lazy metadata-glue state, then re-run Plan.rerun.
     MODEL_FORWARD = "Model Forward"
     # Restart the ranks and detokenizer from the new tree; the weight cache keeps the weights.
     WARM_RESTART = "warm restart"
@@ -71,12 +72,16 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
     # MODEL_FORWARD only: GRAPHS, preceded by BACKENDS when a function ran there.
     rerun: tuple[Stage, ...] = ()
     functions: tuple[FunctionPlan, ...] = ()
-    # Kernel source paths owned by a KernelAdapter (Part 4).
+    # Kernel source paths and selected (path, adapter.family) pairs (Part 4).
     kernel_paths: tuple[str, ...] = ()
-    # Orthogonal artifact invalidation flags (Parts 2.3 and 2.4): a refused edit
-    # in a weight or forward module sets these even when no function was swappable.
+    kernel_families: tuple[tuple[str, str], ...] = ()
+    # Orthogonal action & invalidation flags computed as a union across all changed
+    # definitions: a shared SERVE+GRAPHS helper sets both MODEL_FORWARD and
+    # reenter_event_loop=True; reload_weights and invalidate_graph_archive survive
+    # escalation to WARM_RESTART or FULL_RESTART.
     reload_weights: bool = False
     invalidate_graph_archive: bool = False
+    reenter_event_loop: bool = False
     # Differ refusals, and why the stage table does not describe the records;
     # either makes the level at least WARM_RESTART.
     refused: tuple[str, ...] = ()
@@ -87,8 +92,11 @@ def plan(
     *,
     changes: Sequence[FileChange],
     records: Sequence[StageRecord],
+    source_tree: Optional[SourceTree] = None,
     kernels: Sequence[KernelAdapter] = (),
-    expected_processes: Sequence[tuple[ProcessRole, int]] = (),
+    expected_processes: Sequence[
+        tuple[ProcessRole, int] | tuple[ProcessRole, int, int, int]
+    ] = (),
     weight_changed: bool = False,
     forward_changed: bool = False,
     backend_certified: bool = False,
@@ -96,12 +104,29 @@ def plan(
 ) -> Plan:
     """Plan ``changes`` against the records of every process of the engine.
 
+    For every changed definition across ranks and processes, the planner unions
+    observed ``records`` (plus producer provenance from ``WeightCacheDaemon`` /
+    ``SnapshotManifest`` and Foundry archives) with the possible consumers of
+    the old and candidate code in the active configuration:
+    - Even when ``stages`` is non-empty (e.g. ``{GRAPHS}`` before a scheduler
+      caller has run), an unresolved or static ``SERVE`` consumer contributes
+      the runtime obligation; combining ``SERVE`` with ``BACKENDS``, ``GRAPHS``,
+      or ``FWD`` sets ``Level.MODEL_FORWARD`` **and** ``reenter_event_loop=True``.
+    - A verified forward-only cold edit can qualify for ``Level.MODEL_FORWARD``
+      before first traffic; ``Level.SWAP_ONLY`` applies only when the module is
+      unloaded and unreferenced across live processes and retained artifacts;
+      any unresolved rank/process consumer escalates conservatively to a restart.
+    - When an external weight snapshot or Foundry archive lacks verified
+      producer provenance, ``weight_changed`` and ``forward_changed`` set
+      ``reload_weights=True`` and ``invalidate_graph_archive=True`` respectively
+      (surviving any escalation to ``WARM_RESTART`` or ``FULL_RESTART``).
+
     Non-Python files owned by an adapter in ``kernels`` populate ``kernel_paths``
     and schedule ``Level.MODEL_FORWARD``; unowned native files escalate to a
-    restart. Until Part 5 lands, ``allow_live_runtime`` is False and
-    ``Stage.SERVE`` (including shared helpers such as ``ForwardMode.is_decode``)
-    escalates to ``Level.WARM_RESTART``. Unless ``backend_certified`` is True,
-    ``Level.MODEL_FORWARD`` likewise escalates to ``Level.WARM_RESTART`` while
-    preserving ``invalidate_graph_archive=True``.
+    restart. Until Part 5 lands, ``allow_live_runtime`` is False and any edit
+    with a ``Stage.SERVE`` / ``reenter_event_loop`` obligation (including shared
+    helpers such as ``ForwardMode.is_decode``) escalates to ``Level.WARM_RESTART``.
+    Unless ``backend_certified`` is True, ``Level.MODEL_FORWARD`` likewise
+    escalates to ``Level.WARM_RESTART`` while preserving ``invalidate_graph_archive=True``.
     """
     raise NotImplementedError

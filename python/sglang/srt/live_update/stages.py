@@ -1,10 +1,10 @@
 """Rebuild the Model Forward layer after a swap, so it equals a cold start.
 
 A captured CUDA graph replays the kernels the old code launched, and attention
-backends and kernel handles keep what the old code built. After a Model Forward
-swap the graphs are released, memos are reset, KV is flushed, and once every
-TP rank succeeds, the stages run again through their markers in collective
-order so the recorder files the new code under them too.
+backends and kernel handles keep what the old code built. For a Model Forward
+update, baseline model signatures are captured and CUDA graphs are released
+before swapping code; memos are reset and KV is flushed on every TP rank; and
+only after every rank succeeds do the stages run again in collective order.
 """
 
 from __future__ import annotations
@@ -65,8 +65,8 @@ def rebuild(
     """Re-run ``rerun`` (BACKENDS, GRAPHS) in collective order and verify cold-start parity.
 
     Called only after every TP rank has completed ``swap.apply``, kernel
-    activation, ``resets.run_resets()``, and ``scheduler.flush_cache()``, so a
-    single rank failing pre-rebuild never deadlocks peer ranks in collectives.
+    activation, ``resets.run_resets()``, and ``scheduler.flush_cache()``,
+    so a single rank failing pre-rebuild never deadlocks peer ranks in collectives.
     Raises if an old backend or graph runner is still referenced, a derived
     value drifted, or a weight tensor moved (``WeightCorruptedError``).
     """

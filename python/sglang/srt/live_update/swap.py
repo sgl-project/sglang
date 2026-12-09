@@ -1,9 +1,10 @@
-"""Replace the code objects of changed functions in a loaded module, in place.
+"""Replace code objects and literal defaults of changed functions in place.
 
-Modules, classes and function objects keep their identity; only ``__code__``
-changes. A bound method saved in a dispatch table, a closure made earlier and a
-caller in another file run the new body on their next call. A frame that is
-already running keeps its old code.
+Modules, classes and function objects keep their identity; ``__code__`` (and,
+for compatible trailing optional literal parameters, ``__defaults__`` /
+``__kwdefaults__``) are updated atomically. A bound method saved in a dispatch
+table, a closure made earlier and a caller in another file run the new body on
+their next call. A frame that is already running keeps its old code.
 """
 
 from __future__ import annotations
@@ -34,8 +35,10 @@ class SwapReport(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def apply(*, module: types.ModuleType, old_src: str, new_src: str) -> SwapReport:
-    """Swap the functions of ``module`` whose body differs between the sources.
+    """Swap the functions of ``module`` whose body or literal defaults differ.
 
+    Updates ``__code__``, ``__defaults__``, and ``__kwdefaults__`` together and
+    records all three in ``FunctionUndo`` so ``rollback`` restores them cleanly.
     ``old_src`` must be the source the module was loaded from. Raises Refused
     for a change the differ refuses, for code objects or closure freevars that
     do not pair one to one, and when a frame that never returns is running a

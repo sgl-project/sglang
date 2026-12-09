@@ -7,8 +7,20 @@ import unittest
 from pathlib import Path
 
 from sglang.srt.live_update import recorder
-from sglang.srt.live_update.plan import STAGE_LEVEL
-from sglang.srt.live_update.recorder import LOAD_MODEL_UTILS, LOADER, SCHED, Stage
+from sglang.srt.live_update.manager import (
+    LiveUpdateReply,
+    LiveUpdateStatus,
+    PreparedUpdate,
+)
+from sglang.srt.live_update.plan import STAGE_LEVEL, Level, Plan
+from sglang.srt.live_update.recorder import (
+    LOAD_MODEL_UTILS,
+    LOADER,
+    SCHED,
+    ProcessRole,
+    Stage,
+    StageRecord,
+)
 from sglang.srt.live_update.table_check import check_stage_markers
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -30,6 +42,50 @@ class TestLiveUpdateInterface(CustomTestCase):
     def test_every_stage_has_a_level(self):
         """A stage without a level fails the plan of every function filed under it."""
         self.assertEqual(set(STAGE_LEVEL), set(Stage))
+
+    def test_interface_structs_roundtrip_provenance_and_orthogonal_flags(self):
+        """Provenance links, orthogonal plan flags, and reply fields stay msgspec-serializable."""
+        import msgspec
+
+        rec = StageRecord(
+            pid=123,
+            role=ProcessRole.RANK,
+            coverage_complete=True,
+            code_as_data=("srt/models/qwen3.py::Qwen3.forward",),
+            weight_manifest_version="gen-42",
+            graph_archive_digest="arch-abc",
+        )
+        p = Plan(
+            level=Level.MODEL_FORWARD,
+            rerun=(Stage.GRAPHS,),
+            reload_weights=False,
+            invalidate_graph_archive=True,
+            reenter_event_loop=True,
+        )
+        prep = PreparedUpdate(
+            tx_id="tx1",
+            base_digest="d0",
+            candidate_digest="d1",
+            weight_digest="w0",
+            forward_digest="f1",
+            plan=p,
+            loaded_kernels=("argmax_fp16",),
+        )
+        reply = LiveUpdateReply(
+            success=True,
+            tx_id=prep.tx_id,
+            plan=p,
+            status=LiveUpdateStatus(tree_digest="d1", loaded_kernels={"k": "sha"}),
+            seconds={"commit": 0.5},
+        )
+        for obj, cls in (
+            (rec, StageRecord),
+            (p, Plan),
+            (prep, PreparedUpdate),
+            (reply, LiveUpdateReply),
+        ):
+            decoded = msgspec.convert(msgspec.to_builtins(obj), cls)
+            self.assertEqual(decoded, obj)
 
     def test_recorder_loads_without_importing_sglang(self):
         """An sglang import in recorder.py runs engine code before recording starts."""

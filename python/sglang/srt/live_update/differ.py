@@ -41,6 +41,9 @@ class FileDiff(msgspec.Struct, frozen=True, kw_only=True):
     added: tuple[AddedFunction, ...] = ()
     # Added or updated import bindings.
     imports: tuple[ImportChange, ...] = ()
+    # "(<qualname>, <family>)" for Python kernel definitions (e.g. "triton.jit", "cute.kernel")
+    # delegated to a matching ``KernelAdapter.family`` rather than ``swap.apply``.
+    kernel_functions: tuple[tuple[str, str], ...] = ()
     # "<where>: <reason>" for each change a code swap cannot express.
     refused: tuple[str, ...] = ()
     # The functions a refusal covers. They are not swapped, but their stage
@@ -51,8 +54,11 @@ class FileDiff(msgspec.Struct, frozen=True, kw_only=True):
 def diff_source(old_src: Optional[str], new_src: Optional[str]) -> FileDiff:
     """Compare two versions of one file; None stands for an absent file.
 
-    A changed signature, decorator, class body, module-level statement, or
-    removed definition is refused; added module-private helpers and scoped
-    imports are reported in ``added`` and ``imports``.
+    Refuses incompatible signature changes, opaque decorators, generator/coroutine
+    flag transitions, class-body or module-level structural edits, statement
+    reordering, and removed definitions. Admits compatible body edits (including
+    under verified transparent wrappers), trailing optional literal-default
+    parameters, added module-private helpers (``added``), and scoped import
+    bindings (``imports``).
     """
     raise NotImplementedError

@@ -26,6 +26,8 @@ class KernelBuild(msgspec.Struct, frozen=True, kw_only=True):
 class KernelAdapter(ABC):
     """One kernel family: SGLang JIT kernels (Part 4.1) or FlashInfer C++ (Part 4.2)."""
 
+    family: str = ""
+
     @abstractmethod
     def owns(self, path: str) -> bool:
         """Whether ``path`` in the engine tree is a source or header of this family."""
