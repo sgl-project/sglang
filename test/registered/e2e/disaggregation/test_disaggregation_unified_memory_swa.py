@@ -36,10 +36,6 @@ UNIFIED_SWA_ARGS = [
     "--random-seed",
     "1",
     "--enable-unified-memory",
-    # gpt-oss on SM90 defaults to the Marlin MXFP4 runner (#54712), whose output
-    # is not repeatable from one request to the next: a single non-PD server
-    # misses this test's logprob tolerance against itself (#56042). Parity here
-    # is about the KV/SWA transfer, so serve both sides on the repeatable runner.
     "--moe-runner-backend",
     "flashinfer_mxfp4",
     # gpt-oss uses attention sinks, which flashinfer does not support; triton
