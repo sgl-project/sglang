@@ -71,6 +71,14 @@ class TestCudaIpcPoolAllocation(CustomTestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.context_created_on = []
+        patcher = patch.object(
+            feature_transport,
+            "_create_cuda_context",
+            side_effect=self.context_created_on.append,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_pool_is_allocated_by_the_first_feature_not_at_construction(self):
         """KV sizing reserves the pool as memory allocated after it reads the GPU's
@@ -87,6 +95,13 @@ class TestCudaIpcPoolAllocation(CustomTestCase):
         self.assertEqual(self.allocated_on, [3])
         self.assertEqual(self.pool.wrapped, features)
         self.assertEqual(proxies, [("proxy", 1), ("proxy", 2)])
+
+    def test_cuda_context_is_created_at_construction_ahead_of_the_pool(self):
+        """KV sizing reserves the pool, not the worker's CUDA context:
+        the context has to exist when sizing reads the GPU's free memory."""
+        MultimodalFeatureTransport("cuda_ipc", base_gpu_id=3, skip_mm_pool=False)
+        self.assertEqual(self.context_created_on, [3])
+        self.assertEqual(self.allocated_on, [])
 
     def test_embed_overrides_share_the_pool_they_find_unallocated(self):
         """A tokenizer worker holds one pool: an embedding override sent before any
@@ -108,6 +123,7 @@ class TestCudaIpcPoolAllocation(CustomTestCase):
         )
         self.assertIsNone(transport.get_cuda_ipc_pool())
         self.assertEqual(self.allocated_on, [])
+        self.assertEqual(self.context_created_on, [])
 
 
 if __name__ == "__main__":

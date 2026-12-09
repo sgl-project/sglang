@@ -50,6 +50,10 @@ class MultimodalFeatureTransport:
         self._owns_cuda_ipc_pool = self.use_cuda_ipc and not skip_mm_pool
         self._base_gpu_id = base_gpu_id
         self._cuda_ipc_pool_lock = threading.Lock()
+        if self._owns_cuda_ipc_pool:
+            # The reservation covers the pool, not this process's CUDA context;
+            # the context is created here, where KV sizing sees it as used memory.
+            _create_cuda_context(base_gpu_id)
 
     def get_cuda_ipc_pool(self) -> Optional[MmItemMemoryPool]:
         """The CUDA IPC pool, allocated by the first call; None without one."""
@@ -129,6 +133,11 @@ class MultimodalFeatureTransport:
             use_pool_handle_cache=self.use_ipc_pool_handle_cache,
         )
         return proxy if proxy is not None else tensor.cpu()
+
+
+def _create_cuda_context(base_gpu_id: int) -> None:
+    # A process's first allocation on a GPU creates its CUDA context.
+    torch.empty(1, dtype=torch.uint8, device=f"cuda:{base_gpu_id}")
 
 
 def _create_cuda_ipc_pool(base_gpu_id: int) -> MmItemMemoryPool:
