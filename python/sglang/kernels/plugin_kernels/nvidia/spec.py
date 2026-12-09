@@ -164,6 +164,12 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     # [rows, top_k], seq_lens after the live-row plan, sparse_mla_top_k, bmm1_scale,
     # max_seq_len) -> the output [rows, 1, heads, kv_lora_rank], as FlashInfer's.
     sparse_mla_decode: Optional[Callable[..., Optional[torch.Tensor]]] = None
+    # forward_absorb_prepare, in place of the plain bf16 W_UK absorb, when RoPE is fused
+    # into the TRT-LLM FP8 route and the pool's MLA rows may be written externally:
+    # (*, layer, q_nope, q_pe, k_nope, k_pe, positions, cos_sin_cache, w_kc, kv_rows,
+    # loc) -> the merged FP8 query [rows, heads, kv_lora_rank + rope], with the layer's
+    # KV rows written to kv_rows (its key buffer) at loc, where set_mla_kv_buffer writes.
+    mla_query_kv_write: Optional[Callable[..., Optional[torch.Tensor]]] = None
 
 
 class Step(msgspec.Struct, frozen=True):
