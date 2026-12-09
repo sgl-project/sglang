@@ -5,16 +5,22 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
+
 from sglang.srt.disaggregation.encoder.receiver import (
+    EmbeddingData,
     MMReceiverHTTP,
+    MultiModalEmbeddingData,
     WaitingMMRequestStatus,
+    WaitingRDMARequest,
 )
 from sglang.srt.managers.io_struct import AbortReq, TokenizedGenerateReqInput
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestWaitingRequestTimeout(CustomTestCase):
@@ -194,6 +200,24 @@ def _completing_waiting_req(recv_req):
     waiting_req._fail_and_release = fail_and_release
     waiting_req._try_recv_mm_data = recv
     return waiting_req
+
+
+class TestRDMAViewDtype(CustomTestCase):
+    def test_view_uses_the_encoder_dtype_over_the_model_dtype(self):
+        part = EmbeddingData(
+            req_id="rid",
+            num_parts=1,
+            part_idx=0,
+            grid_dim=torch.tensor([[1, 2, 2]]),
+            modality=Modality.IMAGE,
+            embedding_shape=[4, 8],
+            dtype=torch.bfloat16,
+        )
+        request = WaitingRDMARequest.__new__(WaitingRDMARequest)
+        request.dtype = torch.float16
+        request.recv_embedding_data = MultiModalEmbeddingData.from_embedding_data(part)
+
+        self.assertEqual(request._view_dtype(), torch.bfloat16)
 
 
 if __name__ == "__main__":
