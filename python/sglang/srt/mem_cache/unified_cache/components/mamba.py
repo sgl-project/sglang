@@ -292,10 +292,12 @@ class MambaComponent(TreeComponent):
                 "Not enough host memory for a mamba host-only checkpoint"
             )
         device_indices = slot.reshape(-1).to(dtype=torch.int64)
-        # A finished request's tracking slot is parked, not freed, until its copy lands.
+        # A finished request's tracking slot is parked, not freed, until its copy lands;
+        # when the host waits for the copy anyway, the slot is freed at once.
         park = (
             insert_params.mamba_host_src_freed
             and insert_params.mamba_host_src_keep_idx is not None
+            and not self._host_waits_for_copy()
         )
         try:
             done = self._backup_mamba_slot(
@@ -335,6 +337,16 @@ class MambaComponent(TreeComponent):
                 keep.append((step, slot, done))
         self._parked = keep
 
+    def _host_waits_for_copy(self) -> bool:
+        controller = self.cache.cache_controller
+        # L3 storage and the linker read and write host slots from CPU threads, outside
+        # the streams that wait on the copy; without a forward stream nothing orders it.
+        return (
+            controller.write_fence_stream is None
+            or controller.enable_storage
+            or self.cache.linker is not None
+        )
+
     def _backup_mamba_slot(
         self,
         host_indices: torch.Tensor,
@@ -367,10 +379,7 @@ class MambaComponent(TreeComponent):
             controller._l2_transfers(write_host, write_device, write_pools)
         )
         done = completion.finish_event
-        # L3 storage and the linker read and write host slots from CPU threads, outside
-        # the streams that wait on the copy: publish only once it has landed.
-        l3_reads_host = controller.enable_storage or self.cache.linker is not None
-        if source_freed or forward_stream is None or l3_reads_host:
+        if source_freed or self._host_waits_for_copy():
             # The slot is freed next, or nothing orders its next writer.
             done.synchronize()
             return done

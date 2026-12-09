@@ -816,13 +816,16 @@ class TestHostOnlyParkedCheckpointCopy(CustomTestCase):
                 )
 
     def test_l3_storage_or_a_linker_waits_for_the_copy_before_publishing(self):
-        # Their CPU threads read and write host slots outside the waiting streams.
+        # Their CPU threads read and write host slots outside the waiting streams;
+        # the host waits anyway, so a finished request's tracking slot is not parked.
         for l3 in (dict(enable_storage=True), dict(linker=object())):
             for finished, keep_idx in ((False, None), (True, 1)):
                 comp, _, _, done, _ = _host_only_component(**l3)
                 with self.subTest(l3=l3, finished=finished):
-                    self._copy(comp, finished=finished, keep_idx=keep_idx)
+                    params = self._copy(comp, finished=finished, keep_idx=keep_idx)
                     done.synchronize.assert_called_once()
+                    self.assertFalse(params.mamba_host_parked)
+                    self.assertEqual(comp.parked_slot_count(), 0)
 
     def test_an_unused_host_value_waits_for_its_copy_before_it_is_freed(self):
         comp, _, _, done, _ = _host_only_component()
@@ -848,6 +851,54 @@ class TestHostOnlyParkedCheckpointCopy(CustomTestCase):
         self._copy(comp, finished=True, keep_idx=0)
         comp.reap_parked_slots(force=True)
         self.assertEqual(storage.free_state_slots.call_count, 2)
+
+    def test_cleanup_leaves_a_parked_tracking_slot_to_the_reaper(self):
+        """Whether or not the insert stored the checkpoint, the request's release must
+        keep its parked tracking slot; freeing it there too hands it out twice."""
+        for mamba_exist in (False, True):
+            comp, _, _, _, storage = _host_only_component()
+            comp.host_only_checkpoint = True
+            comp.cache.enable_mamba_extra_buffer = True
+            comp.free_host_values = Mock()
+            storage.quantizes_checkpoints = lambda sub_pool: False
+            storage.release_state = Mock()
+            req = SimpleNamespace()
+            with self.subTest(mamba_exist=mamba_exist):
+                params = self._copy(comp, finished=True, keep_idx=1)
+                comp.cleanup_after_caching_req(
+                    req,
+                    is_finished=True,
+                    insert_result=InsertResult(prefix_len=0, mamba_exist=mamba_exist),
+                    insert_params=params,
+                )
+                storage.release_state.assert_called_once_with("state", req, keep=1)
+                storage.free_state_slots.assert_not_called()
+                comp.reap_parked_slots(force=True)
+                storage.free_state_slots.assert_called_once()
+                self.assertEqual(
+                    storage.free_state_slots.call_args.args[1].tolist(), [3]
+                )
+
+    def test_a_cache_flush_returns_parked_slots_before_the_pool_clear(self):
+        """A flush resets the cache and then clears the pools; a slot still parked
+        across the clear is freed twice, and two requests get it."""
+        with patch(
+            "sglang.test.kits.unified_radix_cache.fixtures.get_device",
+            return_value="cpu",
+        ):
+            cache, _, pool = build_fixture(
+                TestMambaDonationCheckpointIntegration.cfg, mamba_cache_chunk_size=4
+            )
+        comp = cache.components[ComponentType.MAMBA]
+        comp.host_only_checkpoint = True
+        cache.cache_controller = Mock(enable_storage=False)
+        comp._parked.append((0, pool.mamba_allocator.alloc(1), _FakeCopyEvent()))
+        cache.reset()
+        self.assertEqual(cache.mamba_protected_size(), 0)
+        pool.clear()
+        comp.reap_parked_slots(force=True)
+        free = pool.mamba_allocator.free_slots.tolist()
+        self.assertEqual(sorted(free), list(range(1, pool.mamba_allocator.size + 1)))
 
 
 class TestBidirMambaCacheBoundaries(CustomTestCase):

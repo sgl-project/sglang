@@ -559,6 +559,8 @@ class UnifiedRadixCache(BasePrefixCache):
         for event in self._backup_copy_events:
             event.synchronize()
         self._backup_copy_events = []
+        # Parked slots go back now: a reap after the pool clear would free them twice.
+        self._reap_parked_mamba_slots()
         self.tree_core.reset()
         self.session_refs.reset()
 
