@@ -172,12 +172,12 @@ class NgramEmbeddingManager:
         *,
         verify_ids_2d: torch.Tensor,
         req_pool_indices: torch.Tensor,
-        commit_lens: torch.Tensor,
+        accept_lens: torch.Tensor,
     ) -> None:
         if self.engram_hasher is None:
             return
         self.engram_hasher.commit_after_verify(
-            verify_ids_2d, req_pool_indices, commit_lens
+            verify_ids_2d, req_pool_indices, accept_lens
         )
 
     def prepare_for_forward(
@@ -196,6 +196,8 @@ class NgramEmbeddingManager:
         if not self.enabled:
             return batch
         batch.ne_token_table = self.table
+        # Per-forward mask; a stale one no longer matches the next decode batch.
+        batch.ne_skip_token_table_update = None
         if batch.forward_mode == ForwardMode.EXTEND:
             all_tokens = []
             column_starts = []

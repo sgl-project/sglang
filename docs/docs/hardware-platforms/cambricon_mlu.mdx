@@ -3,7 +3,7 @@ title: Cambricon MLUs
 description: "Install SGLang on Cambricon MLUs with matching vendor runtime packages."
 ---
 
-This guide describes how to prepare the Cambricon software environment and install SGLang for MLU CI environment validation. MLU inference support is provided separately.
+This guide shows how to prepare the Cambricon MLU environment, install SGLang, and launch an inference server.
 
 ## Prerequisites
 
@@ -129,14 +129,21 @@ pip install -e "python[all_mlu]"
 MLU installation uses the shared `pyproject_other.toml` configuration. The `all_mlu`
 extra includes the runtime dependencies and tracing support. The native libraries and framework packages must already be installed.
 
-## Verify the CI environment
+## Launch the server
 
-Install the test dependencies, then run the single-device RMSNorm and two-device SGLang communicator suites:
+This example serves `Qwen/Qwen3-8B` on the MLU platform.
 
 ```bash
-pip install -e "python[dev_mlu]"
-python test/run_suite.py --hw mlu --suite extra-test-1-mlu
-python test/run_suite.py --hw mlu --suite extra-test-2-mlu
+sglang serve Qwen/Qwen3-8B \
+  --device mlu --attention-backend mlu --port 30000
 ```
 
-These tests validate the MLU RMSNorm implementation and SGLang communicator collectives without loading a model or starting an inference server.
+## Send a request
+
+Once the server is ready, send a generation request from another terminal.
+
+```bash
+curl http://127.0.0.1:30000/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Hello! How are you today?","sampling_params":{"temperature":0,"max_new_tokens":16}}'
+```

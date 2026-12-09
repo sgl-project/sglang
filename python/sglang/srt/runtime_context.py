@@ -32,13 +32,14 @@ import os
 import sys
 from contextlib import contextmanager
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 
 import msgspec
 
 from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_execution import ModelExecutionConfig, ModelRole
     from sglang.srt.model_executor.runner_utils.pool import GraphPoolBorrowState
     from sglang.srt.server_args import ServerArgs
 
@@ -583,21 +584,16 @@ class CaptureFlags(_FlagGroupBase):
 
 
 class MoeFlags(_FlagGroupBase):
-    """MoE runtime flags, materialized by ``initialize_moe_config`` (scheduler
-    init, after distributed setup). ``a2a_backend`` / ``runner_backend`` /
-    ``disable_fp4_allgather`` are the ACTIVE values: the speculative contexts
-    in ``layers.moe.utils`` swap them around draft-model forwards. Values are
-    the parsed enums from ``layers.moe.utils``; ``None`` means "not
-    initialized yet" and the accessors fall back lazily.
+    """Process-seeded MoE choices used only when no execution configs are installed.
+
+    Once installed, per-model reads require a model scope. None means the parsed
+    enum has not been initialized and accessors resolve it lazily.
     """
 
     a2a_backend: Any = None
     runner_backend: Any = None
-    # Whether the user passed runner_backend; swapped with it for the draft.
+    # Whether the user passed runner_backend.
     runner_backend_explicit: bool = False
-    speculative_runner_backend: Any = None
-    speculative_runner_backend_explicit: bool = False
-    speculative_a2a_backend: Any = None
     deepep_mode: Any = None
     deepep_config: str | None = None
     moe_ascend_ops_config: Any = None
@@ -605,12 +601,6 @@ class MoeFlags(_FlagGroupBase):
     sbo_enabled: bool | None = None
     tbo_token_distribution_threshold: float | None = None
     disable_fp4_allgather: bool | None = None
-    quantization: str | None = None
-    # True while draft construction/backend scopes are active.
-    in_speculative_scope: bool = False
-    # Draft construction/execution uses a separate one-sided A2A workspace from
-    # the target model's concurrently live CUDA graphs.
-    speculative_context: bool = False
 
 
 class DpFlags(_FlagGroupBase):
@@ -692,8 +682,14 @@ class Resources(_FlagGroupBase):
     experts_capturer: Any = None
     # The shared TCPStore created during distributed initialization.
     tcp_store: Any = None
+    # The FlashInfer managed autotune store this process tunes into and serves
+    # from, as its target runner decided: a root, or False for the per-rank JSON
+    # cache (owning accessor in model_executor.runner.flashinfer_autotune).
+    flashinfer_autotune_root: Any = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.
     trace_level: Any = None
+    # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
+    attn_tp_push_comm: Any = None
 
 
 class LoRABatchLayout(Enum):
@@ -719,6 +715,8 @@ class ForwardFlags:
         # AttnTpContext.maybe_input_scattered / set_attn_inputs).
         "attn_input_scattered": False,
         "attn_inputs": None,
+        # Set while PrefillCudaGraphRunner.execute replays a prefill graph.
+        "prefill_graph_replay": False,
         # Sticky across forwards: every ForwardBatch construction writes it;
         # graph runners force False around capture.
         "is_extend_in_batch": False,
@@ -758,6 +756,7 @@ class ForwardFlags:
         {
             "attn_input_scattered",
             "attn_inputs",
+            "prefill_graph_replay",
             "is_extend_in_batch",
             "mlp_reduce_scatter",
             "flashinfer_trtllm_bypass",
@@ -765,6 +764,7 @@ class ForwardFlags:
             "lora_batch_layout",
             "sp_active",
             "attn_tp_sequence_sharded",
+            "moe_input_attn_tp_sliced",
         }
     )
 
@@ -1692,6 +1692,31 @@ def publish_role() -> str | None:
     return _CONTEXT._publish_role
 
 
+def install_model_execution_configs(
+    table: Mapping[ModelRole, ModelExecutionConfig],
+) -> None:
+    """Install the per-role execution table once per publish.
+
+    A second install could make earlier runners select a different entry.
+    """
+    from types import MappingProxyType
+
+    bag = _CONTEXT.config_bag("model")
+    if bag.execution_configs:
+        raise RuntimeError(
+            "model execution configs are already installed for this publish"
+        )
+    bag._set("execution_configs", MappingProxyType(dict(table)))
+
+
+def model_execution_configs_installed() -> bool:
+    """Whether this process installed its models' execution configs. Once it
+    has, a per-model value is read only inside a model scope."""
+    if not _CONTEXT.is_config_namespace_published("model"):
+        return False
+    return bool(_CONTEXT.config_bag("model").execution_configs)
+
+
 def get_stream(name: str) -> Any:
     return _CONTEXT.get_stream(name)
 
@@ -2073,6 +2098,14 @@ def process_model_config():
     from sglang.srt.arg_groups.model_override_base import model_config_of
 
     return model_config_of(get_server_args())
+
+
+def published_quantization() -> Optional[str]:
+    """The launch's resolved quantization method, independent of model scope.
+    Unlike ``get_model().quantization``, this never answers for a draft."""
+    from sglang.srt.arg_groups.overrides import resolution_result
+
+    return resolution_result(get_server_args(), "quantization")
 
 
 def reports_expert_balancedness() -> bool:
