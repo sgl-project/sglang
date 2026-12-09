@@ -548,9 +548,7 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
         info = _make_fp4_buffer_info()
         with (
             mock.patch.object(mha_fp4, "_is_cuda", True),
-            mock.patch.object(
-                mha_fp4, "can_use_hicache_jit_kernel", return_value=True
-            ),
+            mock.patch.object(mha_fp4, "can_use_hicache_jit_kernel", return_value=True),
         ):
             host = MHATokenToKVPoolFP4Host(
                 info,
@@ -607,6 +605,7 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
         try:
             fast = HiCacheFastFile.__new__(HiCacheFastFile)
             fast._unified_chunk_spans = None
+            fast._unified_pool_plans = None
             fast._unified_suffixes = None
             fast._vector_io_supported = True
             fast._pool_direct_io = {}
@@ -641,6 +640,7 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
 
             file_backend = HiCacheFile.__new__(HiCacheFile)
             file_backend._unified_chunk_spans = None
+            file_backend._unified_pool_plans = None
             file_backend._unified_suffixes = None
             with self.assertRaises(NotImplementedError):
                 file_backend.register_mem_pool_host(host)
@@ -700,13 +700,9 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
                 PoolName.DRAFT: SimpleNamespace(storage_format_tag=None)
             }
             draft_transfer = SimpleNamespace(name=PoolName.DRAFT)
-            bf16_keys, _ = store._get_hybrid_page_component_keys(
-                ["k1"], draft_transfer
-            )
+            bf16_keys, _ = store._get_hybrid_page_component_keys(["k1"], draft_transfer)
             store.registered_pools[PoolName.DRAFT] = host_a
-            fp4_keys, _ = store._get_hybrid_page_component_keys(
-                ["k1"], draft_transfer
-            )
+            fp4_keys, _ = store._get_hybrid_page_component_keys(["k1"], draft_transfer)
             self.assertEqual(bf16_keys, ["k1_r0_draft_k", "k1_r0_draft_v"])
             self.assertNotEqual(fp4_keys, bf16_keys)
             self.assertIn(host_a.storage_format_tag, fp4_keys[0])
