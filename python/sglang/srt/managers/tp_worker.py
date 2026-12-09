@@ -577,9 +577,10 @@ class TpModelWorker(BaseTpWorker):
 
     def get_worker_info(self):
         # The runner already reports logical DCP capacity.
+        allocator = self.model_runner.token_to_kv_pool_allocator
+        kv_shard_size = page_interleave_shard_size(allocator)
         kv_capacity = (
-            self.model_runner.effective_logical_max_total_num_tokens
-            * page_interleave_shard_size(self.model_runner.token_to_kv_pool_allocator)
+            self.model_runner.effective_logical_max_total_num_tokens * kv_shard_size
         )
         if is_cp_sharded_padded():
             kv_capacity = from_cp_sharded(kv_capacity)
@@ -595,6 +596,12 @@ class TpModelWorker(BaseTpWorker):
                 kv_capacity,
                 self.model_config.context_len,
             )
+        single_token_read = is_nemotron_decision(self.model_config.hf_config)
+        kv_page_overhead = 1
+        if single_token_read and isinstance(allocator, BaseTokenToKVPoolAllocator):
+            kv_page_overhead = allocator.page_size * kv_shard_size
+            if is_cp_sharded_padded():
+                kv_page_overhead = from_cp_sharded(kv_page_overhead)
         max_req_len, max_req_input_len = get_request_length_limits(
             self.model_config.context_len,
             kv_capacity,
@@ -602,7 +609,8 @@ class TpModelWorker(BaseTpWorker):
                 self.dllm_algorithm.block_size if self.dllm_algorithm is not None else 0
             ),
             num_reserved_tokens=compute_num_reserved_tokens(),
-            single_token_read=is_nemotron_decision(self.model_config.hf_config),
+            single_token_read=single_token_read,
+            kv_page_overhead=kv_page_overhead,
         )
         assert max_req_input_len >= 1, (
             f"No prompt fits: max_req_input_len={max_req_input_len} from "

@@ -131,19 +131,47 @@ class TestDcpLogicalCapacity(CustomTestCase):
         self.assertEqual(info[5], 64 * 3 - 6)
 
     def test_decision_worker_reserves_one_output_token(self):
-        """The legacy margin cut five slots from Decision's input budget."""
+        """Decision keeps full context when KV fits and stays schedulable on a fixed pool."""
+        from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
+        from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+
         worker = self.make_worker(1)
         worker.model_config.hf_config.architectures = ["NemotronForDecision"]
         worker.model_config.context_len = 131_073
 
-        for kv_capacity, expected in (
-            (262_144, (131_073, 131_072)),
-            (65_536, (65_536, 65_535)),
+        for kv_capacity, page_size, expected in (
+            (262_144, 1, (131_073, 131_072)),
+            (65_536, 1, (65_536, 65_534)),
+            (4_096, 16, (4_096, 4_079)),
         ):
-            with self.subTest(kv_capacity=kv_capacity):
+            with self.subTest(kv_capacity=kv_capacity, page_size=page_size):
+                allocator = object.__new__(TokenToKVPoolAllocator)
+                allocator.page_size = page_size
+                allocator.available_size = lambda c=kv_capacity: c
                 worker.model_runner.max_total_num_tokens = kv_capacity
+                worker.model_runner.token_to_kv_pool_allocator = allocator
                 info = TpModelWorker.get_worker_info(worker)
                 self.assertEqual(info[4:6], expected)
+                budget = PrefillBudget(
+                    allocator,
+                    NS(evictable_size=lambda: 0, supports_mamba=lambda: False),
+                )
+                admitted, _ = budget.check_prefill(
+                    extend_input_len=info[5],
+                    total_tokens=info[5] + page_size,
+                    max_new_tokens=0,
+                    input_tokens=info[5],
+                    chunk_limit=None,
+                )
+                self.assertTrue(admitted)
+                self.assertTrue(
+                    budget.can_allocate_prefill(
+                        paged_input=budget.ceil_paged_tokens(info[5]) + page_size,
+                        extend_input_len=info[5],
+                        max_new_tokens=0,
+                        chunk_limit=None,
+                    )
+                )
 
     def test_logical_capacity(self):
         for dcp_size in (1, 2, 8):
