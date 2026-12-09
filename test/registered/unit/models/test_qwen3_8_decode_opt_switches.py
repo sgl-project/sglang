@@ -51,7 +51,7 @@ def _rowwise_gemm_available(available: bool):
         stack.enter_context(
             patch.object(fp8_utils, "USE_ROWWISE_TORCH_SCALED_MM", available)
         )
-        stack.enter_context(patch.object(fp8_utils, "_use_aiter", False))
+        stack.enter_context(patch.object(fp8_utils, "_use_aiter_ck", False))
         stack.enter_context(
             patch.object(quark_w8a8_fp8, "cutlass_fp8_supported", lambda: False)
         )
@@ -91,9 +91,9 @@ class TestPerTokenFp8Activation(CustomTestCase):
 
     def test_supported_only_on_the_rowwise_gemm(self):
         with patch.object(fp8_utils, "USE_ROWWISE_TORCH_SCALED_MM", False):
-            with patch.object(fp8_utils, "_use_aiter", False):
+            with patch.object(fp8_utils, "_use_aiter_ck", False):
                 self.assertFalse(supports_prequantized_per_token_fp8_linear(False))
-            with patch.object(fp8_utils, "_use_aiter", True):
+            with patch.object(fp8_utils, "_use_aiter_ck", True):
                 self.assertTrue(supports_prequantized_per_token_fp8_linear(False))
                 self.assertFalse(supports_prequantized_per_token_fp8_linear(True))
         with patch.object(fp8_utils, "USE_ROWWISE_TORCH_SCALED_MM", True):
