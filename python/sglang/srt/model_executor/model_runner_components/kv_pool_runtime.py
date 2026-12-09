@@ -35,9 +35,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Fixed margin on top of the measured worst-shape transient: allocator
-# fragmentation across batch shapes, lazily allocated communication buffers,
-# overlapped batches in flight and sampling variants the replays do not reach.
+# Covers what the worst-shape replays miss: fragmentation, lazy buffers, overlap.
 POST_CAPTURE_FIXED_MARGIN_GB = 2.0
 
 
