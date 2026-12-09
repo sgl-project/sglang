@@ -20,7 +20,7 @@ pub(crate) struct Job {
     pub last_error: Option<String>,
     pub claim: Arc<Value>,
     pub released_revision: Option<u64>,
-    receipt: Arc<Value>,
+    pub(super) receipt: Arc<Value>,
     attempted: bool,
     cancel_sent: bool,
     claim_observed: bool,

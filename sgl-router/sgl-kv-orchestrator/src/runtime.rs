@@ -24,6 +24,10 @@ use tokio::sync::mpsc;
 
 const IDLE_CAPABILITY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+fn prefetch_backoff(poll_ms: u64) -> Duration {
+    Duration::from_millis(poll_ms.saturating_mul(4).clamp(100, 1000))
+}
+
 pub(crate) fn error(code: &str, reason: impl ToString) -> Value {
     json!({"success":false,"error":{"code":code,"reason":reason.to_string()}})
 }
@@ -157,6 +161,7 @@ struct EventReceipt {
 
 #[derive(Default)]
 struct Owner {
+    prefetch_backoff_until: Option<Instant>,
     caps: Option<Capabilities>,
     available: bool,
     discovery: Option<Instant>,
@@ -377,8 +382,13 @@ impl Actor {
                         .is_ok()
                 });
                 self.changed_route(&task, &worker, observed_at);
-                if let Some(end) =
-                    prefetch_end.filter(|_| associated && observed_at.elapsed() < self.ttl())
+                let backed_off = self
+                    .owners
+                    .get(&worker)
+                    .and_then(|o| o.prefetch_backoff_until)
+                    .is_some_and(|until| Instant::now() < until);
+                if let Some(end) = prefetch_end
+                    .filter(|_| associated && !backed_off && observed_at.elapsed() < self.ttl())
                 {
                     let id = IntentId {
                         task,
@@ -484,6 +494,9 @@ impl Actor {
                 owner.discovering = false;
                 owner.available = caps.is_ok();
                 if let Ok(caps) = caps {
+                    if owner.caps.as_ref().map(|c| &c.epoch) != Some(&caps.epoch) {
+                        owner.prefetch_backoff_until = None;
+                    }
                     for job in self.intents.values_mut().flat_map(|i| &mut i.jobs) {
                         if job.url == url && job.caps.epoch != caps.epoch {
                             job.mark_owner_lost();
@@ -503,6 +516,21 @@ impl Actor {
                 };
                 if current.owner_lost {
                     return;
+                }
+                if job.action == "sglang.prefetch" && job.done() {
+                    let update = &job.receipt["update"];
+                    if let Some(owner) = self.owners.get_mut(&job.url) {
+                        match (update["status"].as_str(), update["code"].as_str()) {
+                            (Some("deferred"), Some("queue_pressure" | "capacity")) => {
+                                owner.prefetch_backoff_until =
+                                    Some(Instant::now() + prefetch_backoff(self.config.poll_ms));
+                            }
+                            (Some("completed" | "partial"), _) => {
+                                owner.prefetch_backoff_until = None
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 let mut job = *job;
                 job.cancel_requested |= current.cancel_requested;
@@ -1129,12 +1157,10 @@ impl Actor {
 mod tests {
     use super::*;
 
-    #[test]
-    fn idle_discovery_is_slower_than_control_polling() {
-        let url = "http://worker";
+    pub(super) fn actor(workers: &[&str]) -> Actor {
         let config: OrchestrationConfig = serde_json::from_value(json!({
             "caller_id": "test", "control_bearer": "test", "queue_capacity": 4,
-            "max_operations": 4, "max_workers": 1, "max_engine_bytes": 8192,
+            "max_operations": 8, "max_workers": workers.len(), "max_engine_bytes": 8192,
             "rpc_timeout_ms": 500, "poll_ms": 10, "operation_ttl_ms": 2000,
             "limits": {
                 "max_sessions": 4, "max_branches": 4, "max_requests": 4,
@@ -1143,12 +1169,19 @@ mod tests {
             },
         }))
         .unwrap();
-        let mut actor = Actor::new(
+        let workers: Vec<String> = workers.iter().map(|url| url.to_string()).collect();
+        Actor::new(
             config,
-            Box::new(move || vec![url.into()]),
+            Box::new(move || workers.clone()),
             None,
             Arc::new(AtomicU64::new(0)),
-        );
+        )
+    }
+
+    #[test]
+    fn idle_discovery_is_slower_than_control_polling() {
+        let url = "http://worker";
+        let mut actor = actor(&[url]);
         actor.owners.entry(url.into()).or_default().discovery =
             Some(Instant::now() - Duration::from_millis(50));
         actor.pump();
@@ -1159,3 +1192,6 @@ mod tests {
         assert_eq!(actor.polls.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod backoff_tests;
