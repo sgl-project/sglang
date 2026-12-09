@@ -547,6 +547,8 @@ pub fn into_requests(
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
                 mm_buffers: Vec::new(),
+                // Native `/generate` sets it from an HTTP layer's extension.
+                ext: None,
                 dispatch_finish_time: DispatchFinishTime::default(),
             }
         },
@@ -792,6 +794,9 @@ pub struct GenerateRequest {
     /// per-item metadata, already placed inline or in shm. Pushed to the scheduler channel
     /// with the request by [`take_buffers`](Self::take_buffers).
     pub mm_buffers: Vec<Buffer>,
+    /// An HTTP layer's data for the scheduler (see [`crate::GenerateExt`]),
+    /// sent as the `ext` buffer by [`take_buffers`](Self::take_buffers).
+    pub ext: Option<crate::GenerateExt>,
     /// When the request was handed to the scheduler, set by the stage that
     /// pushes it.
     pub dispatch_finish_time: DispatchFinishTime,
@@ -1103,17 +1108,21 @@ impl GenerateRequest {
 
     /// Every non-scalar payload as a named buffer, in the shape the Python
     /// drain attaches: `input_ids` (already the scheduler's int64),
-    /// `token_ids_logprob` when present, then whatever the MM worker left in
-    /// `mm_buffers`. Pure moves -- no id is read here, and the header, the last
-    /// thing built from this request, never carries them.
+    /// `token_ids_logprob` when present, `ext` when a layer set one, then
+    /// whatever the MM worker left in `mm_buffers`. Pure moves -- no id is
+    /// read here, and the header, the last thing built from this request,
+    /// never carries them.
     pub fn take_buffers(&mut self) -> Vec<Buffer> {
-        let mut buffers = Vec::with_capacity(2 + self.mm_buffers.len());
+        let mut buffers = Vec::with_capacity(3 + self.mm_buffers.len());
         buffers.push(Buffer::inline(
             "input_ids",
             self.input_ids.take().unwrap_or_default(),
         ));
         if let Some(ids) = self.token_ids_logprob.take() {
             buffers.push(Buffer::inline("token_ids_logprob", ids));
+        }
+        if let Some(ext) = self.ext.take() {
+            buffers.push(Buffer::inline("ext", ext.0));
         }
         buffers.append(&mut self.mm_buffers);
         buffers
