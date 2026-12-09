@@ -19,7 +19,7 @@ class TestXPUCanaryPipelineParallel(CanaryE2EBase):
     model_mode = "mha"
     kv_canary_mode = CanaryMode.LOG
     # --disable-decode-cuda-graph --disable-prefill-cuda-graph is mandatory, not tuning: install_canary refuses a captured decode
-    # on a device that routes to the torch reference (host work and D2H, so replay checks nothing).
+    # on a device without the CUDA-JIT kernels (the fallback host-syncs, so replay checks nothing).
     extra_server_args = (
         "--device",
         "xpu",
@@ -28,8 +28,8 @@ class TestXPUCanaryPipelineParallel(CanaryE2EBase):
         "--pp",
         "2",
     )
-    # The torch reference folds the chain slot-by-slot on the host, so the workload is much
-    # smaller than the CUDA-tuned defaults on the shared base.
+    # The fallback runs eager and still folds the write chain on the host, so the workload is
+    # much smaller than the CUDA-tuned defaults on the shared base.
     default_parallel_n = 2
     default_max_new_tokens = 32
     default_request_timeout = 120.0
