@@ -18,6 +18,7 @@ in any of these branches before it reaches the expensive GPU path.
 """
 
 import contextlib
+import copy
 import inspect
 import json
 import os
@@ -1585,6 +1586,125 @@ class TestOwnerPreparesTheConfigLikeTheEngine(CustomTestCase):
         refusal = daemon.index("_builds_host_ple_table(model_config)")
         self.assertLess(daemon.index(call), refusal)
         self.assertLess(refusal, daemon.index("build_load_spec("))
+
+
+class TestTheEngineAndTheDaemonComputeOneSpec(CustomTestCase):
+    """Start a daemon (WeightCacheDaemon.load) and an engine
+    (load_model_with_memory_saver) from the same server args and checkpoint, and
+    serve the engine's fetch from the daemon over a real socket. In daemon mode
+    the engine refuses unless both computed an equal LoadSpec, so a step that
+    writes into the model config on one side only turns this red."""
+
+    def _load_both(self, hf_config, **server_args):
+        from sglang.srt.configs.model_config import ModelConfig
+        from sglang.srt.configs.shared_experts import SharedExpertsConfig
+        from sglang.srt.layers import moe
+        from sglang.srt.layers.quantization import fp4_utils, fp8_utils, unquant
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+        from sglang.srt.runtime_context import (
+            ParallelContext,
+            RuntimeContext,
+            use_context,
+        )
+        from sglang.srt.weight_cache import daemon
+
+        model = torch.nn.Linear(1, 1, bias=False)
+        with tempfile.TemporaryDirectory() as folder:
+            save_file({"weight": torch.ones(1, 1)}, Path(folder, "model.safetensors"))
+            socket_path = os.path.join(folder, "daemon.sock")
+
+            def model_config():
+                # Each side builds its own from the server args.
+                config = _model_config(
+                    hf_config=copy.deepcopy(hf_config), model_path=folder
+                )
+                config.model_impl = "auto"
+                config.is_generation = True
+                config.is_multimodal = False
+                return config
+
+            with (
+                use_context(RuntimeContext(ParallelContext())),
+                get_context().override_server_args(
+                    model_path=folder, **server_args
+                ) as args,
+                get_parallel().override(moe_dp_group=SimpleNamespace(world_size=1)),
+                mock.patch.object(
+                    daemon, "current_platform", device_type="cpu"
+                ) as platform,
+                mock.patch.object(torch, "set_num_threads"),
+                mock.patch.object(torch.cuda, "memory_reserved", return_value=0),
+                mock.patch.object(WeightCacheDaemon, "_init_distributed"),
+                mock.patch.object(
+                    WeightCacheDaemon, "_initialize_eplb_expert_location_metadata"
+                ),
+                mock.patch.object(moe, "initialize_moe_config"),
+                mock.patch.object(fp4_utils, "initialize_fp4_gemm_config"),
+                mock.patch.object(fp8_utils, "initialize_fp8_gemm_config"),
+                mock.patch.object(unquant, "initialize_bf16_gemm_config"),
+                mock.patch.object(
+                    ModelConfig,
+                    "from_server_args",
+                    side_effect=lambda _: model_config(),
+                ),
+                mock.patch(
+                    "sglang.srt.model_loader.loader.resolve_model_shared_experts",
+                    return_value=SharedExpertsConfig(),
+                ),
+                mock.patch.object(DefaultModelLoader, "load_model", return_value=model),
+                # Past the spec check, the engine maps the daemon's tensors.
+                mock.patch.object(
+                    WeightCacheModelLoader, "_load_zero_copy_mode", return_value=model
+                ),
+                mock.patch.object(
+                    WeightCacheModelLoader, "_start_daemon_liveness_watchdog"
+                ),
+            ):
+                platform.is_cuda_alike.return_value = True
+                platform.get_device_uuid.return_value = "cpu-parity"
+                cache = WeightCacheDaemon(args, gpu_id=0, tp_rank=0, pp_rank=0)
+                cache.load()
+
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                    server.bind(socket_path)
+                    server.listen(1)
+                    server.settimeout(10)
+
+                    def serve():
+                        conn, _ = server.accept()
+                        with conn:
+                            cache._handle_connection(conn)
+
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        served = executor.submit(serve)
+                        loaded = load_model_utils.load_model_with_memory_saver(
+                            model_config=model_config(),
+                            load_config=LoadConfig(
+                                load_format=LoadFormat.IPC_CACHE,
+                                weight_cache_socket=socket_path,
+                                weight_cache_mode="daemon",
+                            ),
+                            device="cpu",
+                            gpu_id=0,
+                            memory_saver_adapter=SimpleNamespace(
+                                region=lambda *_, **__: contextlib.nullcontext()
+                            ),
+                            is_draft_worker=False,
+                        )
+                        served.result(timeout=10)
+        return loaded.model, model
+
+    def test_a_qwen4_exp_engine_attaches_with_its_ple_settings(self):
+        hf_config = PretrainedConfig(architectures=["Qwen4ExpForConditionalGeneration"])
+        loaded, served = self._load_both(hf_config, ple_offload_embedding=False)
+        self.assertIs(loaded, served)
+
+    def test_an_engram_engine_attaches_with_its_tokenizer(self):
+        hf_config = PretrainedConfig(
+            architectures=["LlamaForCausalLM"], engram_layer_ids=[1]
+        )
+        loaded, served = self._load_both(hf_config)
+        self.assertIs(loaded, served)
 
 
 if __name__ == "__main__":
