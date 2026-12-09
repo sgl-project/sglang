@@ -197,7 +197,6 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
 
 
 class TestPostVerifyGraphs(CustomTestCase):
-            sampling_mask_batch_indices=None,
     def test_forced_lengths_are_one_stream_with_the_graphs_and_unchanged_without(self):
         """With the post-verify graphs on, they and the eager verify draw each round's
         forced length from the worker's one generator, seeded from the server seed:
@@ -249,7 +248,6 @@ class TestPostVerifyGraphs(CustomTestCase):
         self.assertEqual(drawn, before)
         self.assertTrue(torch.equal(torch.get_rng_state(), state))
 
-            sampling_mask_batch_indices=None,
     def test_a_packed_verify_result_is_one_buffer_holding_the_stock_values(self):
         """With SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST a sampled verify result goes to
         the TP group in one broadcast: predict, accept_index and num_correct_drafts
