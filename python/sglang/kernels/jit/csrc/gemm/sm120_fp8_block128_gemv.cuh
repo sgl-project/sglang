@@ -147,13 +147,13 @@ struct Sm120Fp8Block128GemvKernel {
     CHECK_HOST(KB.unwrap() == groups) << "scales must have K/128 = " << groups << " columns, got " << KB.unwrap();
     CHECK_HOST(ws.size(0) == n / kBlock128) << "weight scale must have N/128 = " << n / kBlock128 << " rows";
 
-    const uint32_t splits = div_ceil(groups, kGroupsPerSplit);
+    const uint32_t splits = host::div_ceil(groups, kGroupsPerSplit);
     const DLDevice dev = device.unwrap();
     // Held across both launches; empty when there is a single split.
     auto partial = ffi::alloc_workspace_tensor(splits > 1 ? static_cast<size_t>(splits) * n * sizeof(float) : 0, dev);
     float* partial_ptr = splits > 1 ? static_cast<float*>(partial.data_ptr()) : nullptr;
 
-    LaunchKernel(dim3(div_ceil(n, kNumWarps), splits), kNumWarps * kWarpThreads, dev)(
+    LaunchKernel(dim3(host::div_ceil(n, kNumWarps), splits), kNumWarps * kWarpThreads, dev)(
         sm120_fp8_block128_gemv_kernel<kNumWarps, kGroupsPerSplit>,
         static_cast<bf16_t*>(out.data_ptr()),
         partial_ptr,
@@ -164,7 +164,7 @@ struct Sm120Fp8Block128GemvKernel {
         n,
         groups);
     if (splits > 1) {
-      LaunchKernel(div_ceil(n, kReduceThreads), kReduceThreads, dev)(
+      LaunchKernel(host::div_ceil(n, kReduceThreads), kReduceThreads, dev)(
           sm120_fp8_block128_gemv_reduce_kernel, static_cast<bf16_t*>(out.data_ptr()), partial_ptr, n, splits);
     }
   }
