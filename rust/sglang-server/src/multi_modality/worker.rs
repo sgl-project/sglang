@@ -2,15 +2,19 @@
 //! and hand each request back with the expanded ids and the named feature
 //! buffers that ride the ring with it.
 
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use sglang_mm::pipeline::{Tensor, TensorData};
 use sglang_processor::MmOutput;
+use sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits as AudioDecodeLimits;
 use sglang_processor::dynamo_multimodal::processor::{self as dynamo, PositionOutput};
 
 use super::encoded::{MRope, MmEncodedEntry, MmEncodedItem, MmMeta, MmMetaValue, MmModality};
 use crate::message::buffers::{Buffer, BufferData, BufferStore, ExternalBuffer};
 use crate::message::config::MmSpec;
+use crate::message::multimodal::{MediaHints, MmItem};
 use crate::message::request::{MmData, Request, RequestKind};
 use crate::message::types::TokenIds;
 use crate::tokenizer_manager::to_scheduler::{Limits, input_length_error};
@@ -18,6 +22,7 @@ use crate::tokenizer_manager::wiring::TmEvent;
 use crate::utils::error::Error;
 use crate::utils::fsm::Event;
 use crate::utils::runtime::Runnable;
+use crate::utils::threads::ThreadPanics;
 
 /// Preserve legacy routing hints for observers. These do not override the
 /// full content identity computed by `make_buffers` for cache equality.
@@ -107,6 +112,29 @@ pub trait MmProcessor: Send + Sync {
         Ok(())
     }
 
+    /// Validate media and any caller-supplied token IDs before prefetch. This
+    /// runs on the async admission path, so it must not block. An `Err` rejects
+    /// the request as invalid input (HTTP 400). Overrides must call
+    /// [`Self::check_media`] to preserve the processor's prefetch checks.
+    ///
+    /// Text prompts have no token IDs at admission. The built-in processor
+    /// calls this hook again after tokenization, with the IDs available.
+    fn check_media_with_prompt(
+        &self,
+        mm: &MmData,
+        _input_ids: Option<&[i64]>,
+    ) -> Result<(), String> {
+        self.check_media(mm)
+    }
+
+    /// A processor may lower the whole-request media budget before fetch.
+    /// The prefetch layer charges I/O sources. Processors overriding this
+    /// hook can pass its return value to [`crate::resolve_media_work_with_budget`]
+    /// in `process` to apply the same cap to inline input.
+    fn media_byte_limit(&self) -> Option<u64> {
+        None
+    }
+
     /// One I/O-backed source the processor already holds (e.g. in a cache),
     /// its bytes charged to `budget`. Runs on an async worker before the
     /// source's blocking fetch is scheduled, so it must not block. `None`
@@ -143,8 +171,8 @@ pub trait MmProcessor: Send + Sync {
     }
 
     /// Finish item layout after caller hash overrides, before feature publication.
-    /// An item whose feature or metadata changes here must not keep a
-    /// precomputed `identity`.
+    /// An item whose feature, auxiliary tensors, or metadata change here must
+    /// not keep a precomputed `identity`.
     fn finalize(&self, _entry: &mut MmEncodedEntry) -> Result<(), String> {
         Ok(())
     }
@@ -175,8 +203,8 @@ pub trait MmProcessor: Send + Sync {
     /// Publish one request's item features in the processor's own transport
     /// (e.g. a device memory pool the scheduler reads) instead of the worker's
     /// inline or shm buffers: one entry per item, in order, `None` for a
-    /// feature it leaves to the worker (the default, for all of them). Once
-    /// any feature is published, the rest travel inline. Runs on the worker
+    /// feature it leaves to the worker (the default, for all of them), which
+    /// the worker lays out as if nothing were published. Runs on the worker
     /// after [`try_processed`](Self::try_processed); `Err` fails the request
     /// (500).
     fn publish_features(
@@ -196,71 +224,188 @@ pub trait MmProcessor: Send + Sync {
     }
 }
 
-/// The built-in path: SGLang's image pipeline (`sglang_processor::mm`) over the
+/// The built-in path: SGLang's pipeline (`sglang_processor::mm`) over the
 /// request's resolved media bytes.
-struct ImageMmProcessor {
+struct BuiltinMmProcessor {
     pipeline: sglang_processor::MmProcessor,
+    audio: Option<AudioInput>,
+    /// Encodes a video's timestamp text; `None` (no video spec, or no tokenizer as under
+    /// `skip_tokenizer_init`) refuses video.
+    text: Option<TimestampText>,
 }
 
-impl MmProcessor for ImageMmProcessor {
-    fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
-        if !mm.video_data.is_empty() || !mm.audio_data.is_empty() {
-            return Err(MediaError::Client(
-                "unsupported modality: video/audio input".into(),
-            ));
+/// Admission data for a single audio item with a start/pad/end placeholder.
+struct AudioInput {
+    limits: AudioDecodeLimits,
+    placeholder: [i64; 3],
+}
+
+impl AudioInput {
+    /// Mirrors `Qwen3AsrProcessor::layout_with_counts` in dynamo-multimodal.
+    /// Recheck its single-item placeholder rule when updating the dependency.
+    fn accepts_prompt(&self, ids: &[i64]) -> bool {
+        let [start, pad, end] = self.placeholder;
+        let mut parts = ids.split(|&id| id == pad);
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(before), Some(after), None)
+                if before.last() == Some(&start) && after.first() == Some(&end)
+        )
+    }
+}
+
+/// The server's tokenizer as `Qwen3VLProcessor` uses it for timestamps:
+/// `tokenizer.encode(text, add_special_tokens=False)`.
+struct TimestampText(Arc<sglang_processor::DynamoTokenizer>);
+
+impl dynamo::TextEncoder for TimestampText {
+    fn encode(&self, text: &str) -> sglang_processor::dynamo_multimodal::Result<Vec<i32>> {
+        use sglang_processor::TextTokenizer;
+        (self.0.encode(text, false))
+            .map_err(|e| sglang_processor::dynamo_multimodal::MmError::internal(e.to_string()))
+    }
+}
+
+impl MmProcessor for BuiltinMmProcessor {
+    fn media_byte_limit(&self) -> Option<u64> {
+        self.audio
+            .as_ref()
+            .map(|audio| audio.limits.max_bytes as u64)
+    }
+
+    fn check_media(&self, mm: &MmData) -> Result<(), String> {
+        if self.audio.is_some() {
+            if mm.audio_data.len() != 1 || !mm.image_data.is_empty() || !mm.video_data.is_empty() {
+                return Err(
+                    "native audio accepts exactly one audio item and no image/video".into(),
+                );
+            }
+            if let MmItem::Ref { hints, .. } = &mm.audio_data[0]
+                && *hints != MediaHints::default()
+            {
+                return Err("native audio does not accept media hints".into());
+            }
+            return Ok(());
         }
-        let media = super::payload::resolve_media_work(input_ids, mm)?;
+        if !mm.audio_data.is_empty() {
+            return Err("unsupported modality: audio input".into());
+        }
+        for item in &mm.video_data {
+            let MmItem::Ref { hints, .. } = item else {
+                continue;
+            };
+            let ignored = (hints.detail.is_some().then_some("detail"))
+                .or(hints
+                    .max_tokens_per_frame
+                    .is_some()
+                    .then_some("max_tokens_per_frame"))
+                .or(hints.unread.first().copied());
+            if let Some(field) = ignored {
+                return Err(format!("video input does not take the `{field}` hint"));
+            }
+        }
+        if !mm.video_data.is_empty() && self.text.is_none() {
+            return Err("unsupported modality: this server takes no video input".into());
+        }
+        Ok(())
+    }
+
+    fn check_media_with_prompt(
+        &self,
+        mm: &MmData,
+        input_ids: Option<&[i64]>,
+    ) -> Result<(), String> {
+        self.check_media(mm)?;
+        if let (Some(audio), Some(ids)) = (&self.audio, input_ids)
+            && !audio.accepts_prompt(ids)
+        {
+            return Err("native audio expects one start/pad/end placeholder".into());
+        }
+        Ok(())
+    }
+
+    fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
+        self.check_media_with_prompt(&mm, Some(&input_ids))
+            .map_err(MediaError::Client)?;
+        let media = crate::resolve_media_work_with_budget(input_ids, mm, self.media_byte_limit())?;
         let input_ids = (media.input_ids.iter())
             .map(|&id| {
                 i32::try_from(id)
                     .map_err(|_| MediaError::Server(format!("mm: token id {id} out of range")))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(audio) = &self.audio {
+            let output = self
+                .pipeline
+                .process_audio(&input_ids, &media.audios[0], &audio.limits)
+                .map_err(|error| match error {
+                    sglang_processor::ProcessorError::Internal(message) => {
+                        MediaError::Server(message)
+                    }
+                    other => MediaError::Client(other.to_string()),
+                })?;
+            return encode_output(output).map_err(MediaError::Server);
+        }
         let images: Vec<&[u8]> = media.images.iter().map(|image| image.as_ref()).collect();
-        // The pipeline fails on the request's images and prompt layout.
-        let output = (self.pipeline)
-            .process(&input_ids, &images)
-            .map_err(|error| MediaError::Client(error.to_string()))?;
+        let videos: Vec<sglang_processor::MmVideo> = (media.videos.iter())
+            .zip(&media.video_hints)
+            .map(|(bytes, hints)| sglang_processor::MmVideo {
+                bytes,
+                hints: sglang_processor::VideoHints {
+                    fps: hints.fps,
+                    num_frames: hints.num_frames,
+                    min_frames: hints.min_frames,
+                    max_frames: hints.max_frames,
+                },
+            })
+            .collect();
+        // The pipeline fails on the request's media and prompt layout.
+        let output = match &self.text {
+            Some(text) => (self.pipeline).process_media(&input_ids, &images, &videos, text),
+            None => (self.pipeline).process(&input_ids, &images),
+        }
+        .map_err(|error| MediaError::Client(error.to_string()))?;
         encode_output(output).map_err(MediaError::Server)
     }
 }
 
 /// Map the pipeline's output straight onto the common encoded result: each
 /// feature tensor is moved with its own shape and dtype, the per-item span
-/// and hash ride along, and every auxiliary tensor is translated once into
-/// the sidecar's metadata form. Nothing is reconstructed from lengths.
+/// and hash ride along. Audio aux tensors keep their shape. The image path
+/// still packs grid metadata in its existing form.
 fn encode_output(output: MmOutput) -> Result<MmProcessOutput, String> {
     let MmOutput {
         input_ids,
         items,
-        offsets,
         positions,
     } = output;
-    if items.len() != offsets.len() {
-        return Err(format!(
-            "mm: {} items but {} spans",
-            items.len(),
-            offsets.len()
-        ));
-    }
     let items = items
         .into_iter()
-        .zip(offsets)
-        .map(|(item, span)| {
+        .map(|item| {
+            let mut model_specific_data = BTreeMap::new();
+            let mut auxiliary_tensors = BTreeMap::new();
+            for (name, aux) in item.aux {
+                let aux = tensor(aux)?;
+                if item.modality == dynamo::Modality::Audio {
+                    auxiliary_tensors.insert(name, aux);
+                } else {
+                    let meta = aux_meta(&name, aux)?;
+                    model_specific_data.insert(name, meta);
+                }
+            }
             Ok(MmEncodedItem {
-                modality: MmModality::Image,
+                modality: match item.modality {
+                    dynamo::Modality::Image => MmModality::Image,
+                    dynamo::Modality::Video => MmModality::Video,
+                    dynamo::Modality::Audio => MmModality::Audio,
+                    other => return Err(format!("mm: no scheduler modality for {other:?}")),
+                },
                 feature: tensor(item.feature)?,
                 hash: item.hash,
                 identity: None,
-                offsets: vec![span],
-                model_specific_data: item
-                    .aux
-                    .into_iter()
-                    .map(|(name, aux)| {
-                        let meta = aux_meta(&name, tensor(aux)?)?;
-                        Ok((name, meta))
-                    })
-                    .collect::<Result<_, String>>()?,
+                offsets: item.offsets,
+                model_specific_data,
+                auxiliary_tensors,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -308,20 +453,47 @@ fn aux_meta(name: &str, tensor: Tensor) -> Result<MmMetaValue, String> {
 /// Shared state of the multimodal path, built once at worker startup.
 pub struct MmContext {
     pub processor: Arc<dyn MmProcessor>,
-    /// Place feature tensors in POSIX shm. Set by the Python launcher
-    /// (`RustMmProcessor._use_feature_shm`) exactly when the scheduler broadcasts
-    /// across TP ranks and will unwrap `ShmPointerMMData`.
+    /// Place the feature tensors the processor does not publish in POSIX
+    /// shm. Set by the Python launcher (`RustMmProcessor._use_feature_shm`,
+    /// or an embedding package's own rule) exactly when the scheduler
+    /// broadcasts across ranks and will unwrap `ShmPointerMMData`.
     pub feature_shm: bool,
     /// The intake limits for the expanded ids (`None`: unchecked).
     pub limits: Option<Limits>,
 }
 
 impl MmContext {
-    pub fn new(spec: MmSpec) -> Result<Self, String> {
-        let pipeline =
-            sglang_processor::MmProcessor::from_spec(spec.pipeline).map_err(|e| e.to_string())?;
+    pub fn new(
+        spec: MmSpec,
+        tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
+    ) -> Result<Self, String> {
+        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
+
+        let audio = match (spec.audio, &spec.pipeline) {
+            (None, ProcessorSpec::Qwen3Asr(_)) => {
+                return Err("an audio processor requires audio limits".into());
+            }
+            (None, _) => None,
+            (Some(limits), ProcessorSpec::Qwen3Asr(profile)) => Some(AudioInput {
+                limits,
+                placeholder: [
+                    profile.audio_start_id,
+                    profile.audio_token_id,
+                    profile.audio_end_id,
+                ]
+                .map(i64::from),
+            }),
+            (Some(_), _) => return Err("audio limits require an audio processor".into()),
+        };
+        let takes_video = spec.video.is_some();
+        let pipeline = sglang_processor::MmProcessor::from_spec(spec.pipeline, spec.video)
+            .map_err(|e| e.to_string())?;
         Ok(Self {
-            processor: Arc::new(ImageMmProcessor { pipeline }),
+            processor: Arc::new(BuiltinMmProcessor {
+                pipeline,
+                audio,
+                text: tokenizer.filter(|_| takes_video).map(TimestampText),
+            }),
             feature_shm: spec.feature_shm,
             limits: None,
         })
@@ -395,30 +567,49 @@ fn place_features(
         .collect()
 }
 
-/// Each item's feature as `mm.feature.{i}` with its tensor's shape: the
-/// processor's published buffer, else the tensor inline.
+/// Each item's feature as `mm.feature.{i}` with its tensor's shape, in item
+/// order: the processor's published buffer, else the tensor as
+/// [`place_features`] lays out the unpublished ones (in shm under `shm`).
 fn published_features(
     features: Vec<Tensor>,
     published: Vec<Option<Box<dyn ExternalBuffer>>>,
+    shm: bool,
+    segment_name: impl FnMut(usize) -> String,
 ) -> Vec<Buffer> {
-    features
+    let mut unpublished = Vec::new();
+    let slots: Vec<Option<Buffer>> = features
         .into_iter()
         .zip(published)
         .enumerate()
-        .map(|(i, (feature, external))| Buffer {
-            name: format!("mm.feature.{i}"),
-            shape: feature.shape,
-            store: match external {
-                Some(external) => BufferStore::External(external),
-                None => BufferStore::Inline(tensor_data(feature.data)),
-            },
+        .map(|(i, (feature, external))| match external {
+            Some(external) => Some(Buffer {
+                name: format!("mm.feature.{i}"),
+                shape: feature.shape,
+                store: BufferStore::External(external),
+            }),
+            None => {
+                unpublished.push((i, feature));
+                None
+            }
         })
+        .collect();
+    let (indices, tensors): (Vec<usize>, Vec<Tensor>) = unpublished.into_iter().unzip();
+    let mut placed = place_features(tensors, shm, segment_name)
+        .into_iter()
+        .zip(indices)
+        .map(|(buffer, i)| Buffer {
+            name: format!("mm.feature.{i}"),
+            ..buffer
+        });
+    slots
+        .into_iter()
+        .filter_map(|slot| slot.or_else(|| placed.next()))
         .collect()
 }
 
-/// The ring's named buffers for one result: the per-item features (those
-/// `processor` publishes, see [`published_features`], else see
-/// [`place_features`]), the M-RoPE positions, and the `mm.meta` sidecar --
+/// The ring's named buffers for one result: the per-item features (see
+/// [`published_features`]), inline auxiliary tensors, the M-RoPE positions,
+/// and the `mm.meta` sidecar --
 /// always last, so a reader that finds it knows the rest is present.
 fn make_buffers(
     entry: MmEncodedEntry,
@@ -435,14 +626,22 @@ fn make_buffers(
             items.len()
         ));
     }
-    let features: Vec<Tensor> = items.into_iter().map(|item| item.feature).collect();
-    let mut buffers = if published.iter().any(Option::is_some) {
-        published_features(features, published)
-    } else {
-        place_features(features, feature_shm, |_| {
-            crate::utils::shm::unique_name("mm")
-        })
-    };
+    let mut features = Vec::with_capacity(items.len());
+    let mut auxiliary = Vec::new();
+    for (index, item) in items.into_iter().enumerate() {
+        features.push(item.feature);
+        for (ordinal, tensor) in item.auxiliary_tensors.into_values().enumerate() {
+            auxiliary.push(Buffer::inline_shaped(
+                format!("mm.aux.{index}.{ordinal}"),
+                tensor.shape,
+                tensor_data(tensor.data),
+            )?);
+        }
+    }
+    let mut buffers = published_features(features, published, feature_shm, |_| {
+        crate::utils::shm::unique_name("mm")
+    });
+    buffers.extend(auxiliary);
     if let Some(mrope) = mrope {
         let len = mrope.positions.len() / 3;
         buffers.push(Buffer::inline_shaped(
@@ -522,12 +721,39 @@ fn process(
     })
 }
 
+/// Run `step` of one request on a thread of pool `pool`. A panic in it fails
+/// the request as an internal error and is counted in [`ThreadPanics`].
+/// Health is not affected, and the thread goes on, so the requests queued
+/// behind it are still answered.
+fn guarded<T>(
+    panics: &ThreadPanics,
+    pool: &str,
+    step: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    // The thread serves on after a panic here, so state shared across
+    // requests must tolerate poisoning (a poisoned lock is taken with
+    // `PoisonError::into_inner`), and a lazy init a request can reach must be
+    // infallible.
+    catch_unwind(AssertUnwindSafe(step)).unwrap_or_else(|payload| {
+        panics.record_request_panic(pool, &*payload);
+        Err(Error::Internal("media processing panicked".into()))
+    })
+}
+
 /// Write a request's outcome back and advance its FSM: on success, the
 /// expanded ids and the buffers laid out from `processed` (`EncodeDone` ->
 /// PreSendValidating); else `Error` -> Failed, which intake rejects to the
-/// client with the error's class.
-fn complete(ctx: &MmContext, req: &mut Request, processed: Result<Processed, Error>) {
-    let outcome = processed.and_then(|processed| processed.into_buffers(ctx));
+/// client with the error's class. Runs on a thread of pool `pool`; a panic
+/// laying out the buffers fails only this request (see [`guarded`]).
+fn complete(
+    ctx: &MmContext,
+    panics: &ThreadPanics,
+    pool: &str,
+    req: &mut Request,
+    processed: Result<Processed, Error>,
+) {
+    let outcome =
+        processed.and_then(|processed| guarded(panics, pool, || processed.into_buffers(ctx)));
     let event = match (outcome, &mut req.kind) {
         (Ok((input_ids, buffers)), RequestKind::Generate(g)) => {
             tracing::debug!(rid = %req.rid, tokens = input_ids.len(), "mm: processed");
@@ -556,7 +782,16 @@ pub struct MmWiring {
     pub tm_tx: flume::Sender<TmEvent>,
     /// Intake's limits, for the pool's [`MmContext::with_limits`].
     pub limits: Limits,
+    /// The server's tokenizer, for the built-in pipeline's video timestamps.
+    pub tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
 }
+
+/// The MM worker pool's name, its threads' prefix and its panics' label.
+pub(crate) const MM_WORKER_POOL: &str = "mm-worker";
+
+/// The feature publisher pool's name, its threads' prefix and its panics'
+/// label.
+pub(crate) const MM_PUBLISHER_POOL: &str = "mm-publisher";
 
 /// One MM worker, spawned via `Runtime::start_mm_workers` (which owns the
 /// pinning policy for this pool — see its docs).
@@ -564,21 +799,24 @@ pub struct MmWorker {
     mm_rx: flume::Receiver<Request>,
     tm_tx: flume::Sender<TmEvent>,
     ctx: Arc<MmContext>,
+    panics: Arc<ThreadPanics>,
     /// The feature publishers' queue, when the processor has publishers
     /// ([`MmProcessor::feature_publishers`]).
     publish_tx: Option<flume::Sender<Publication>>,
 }
 
 impl MmWorker {
-    pub fn new(
+    pub(crate) fn new(
         mm_rx: flume::Receiver<Request>,
         tm_tx: flume::Sender<TmEvent>,
         ctx: Arc<MmContext>,
+        panics: Arc<ThreadPanics>,
     ) -> Self {
         Self {
             mm_rx,
             tm_tx,
             ctx,
+            panics,
             publish_tx: None,
         }
     }
@@ -600,7 +838,7 @@ impl Runnable for MmWorker {
     /// request, process, write the result back, advance the FSM
     /// (see [`complete`]), and return the request as `Encoded`. With
     /// publishers, a processed request goes to them instead, and they finish
-    /// it.
+    /// it. A panic fails only its request (see [`guarded`]).
     fn run(self) {
         while let Ok(mut req) = self.mm_rx.recv() {
             // A request is never dropped here: a kind this pool cannot serve
@@ -618,7 +856,9 @@ impl Runnable for MmWorker {
                     runtime_rid: req.rid.as_str(),
                     bootstrap_room: g.bootstrap_room,
                 };
-                process(&self.ctx, request, input_ids, mm)
+                guarded(&self.panics, MM_WORKER_POOL, || {
+                    process(&self.ctx, request, input_ids, mm)
+                })
             } else {
                 tracing::error!(rid = %req.rid, "mm pool received a non-generate request");
                 Err(Error::Internal(
@@ -634,7 +874,7 @@ impl Runnable for MmWorker {
                 }
                 (processed, _) => processed,
             };
-            complete(&self.ctx, &mut req, processed);
+            complete(&self.ctx, &self.panics, MM_WORKER_POOL, &mut req, processed);
             if self.tm_tx.send(TmEvent::Encoded(req)).is_err() {
                 return; // to-scheduler gone: shutdown
             }
@@ -656,6 +896,7 @@ pub(crate) struct MmPublisher {
     publish_rx: flume::Receiver<Publication>,
     tm_tx: flume::Sender<TmEvent>,
     ctx: Arc<MmContext>,
+    panics: Arc<ThreadPanics>,
 }
 
 impl MmPublisher {
@@ -663,11 +904,13 @@ impl MmPublisher {
         publish_rx: flume::Receiver<Publication>,
         tm_tx: flume::Sender<TmEvent>,
         ctx: Arc<MmContext>,
+        panics: Arc<ThreadPanics>,
     ) -> Self {
         Self {
             publish_rx,
             tm_tx,
             ctx,
+            panics,
         }
     }
 }
@@ -676,7 +919,13 @@ impl Runnable for MmPublisher {
     /// Drain until every worker, each holding a sender, is gone.
     fn run(self) {
         while let Ok(Publication { mut req, processed }) = self.publish_rx.recv() {
-            complete(&self.ctx, &mut req, Ok(processed));
+            complete(
+                &self.ctx,
+                &self.panics,
+                MM_PUBLISHER_POOL,
+                &mut req,
+                Ok(processed),
+            );
             if self.tm_tx.send(TmEvent::Encoded(req)).is_err() {
                 return; // to-scheduler gone: shutdown
             }
@@ -721,6 +970,7 @@ mod tests {
                             "clip_index".to_owned(),
                             MmMetaValue::Int(3),
                         )]),
+                        auxiliary_tensors: BTreeMap::new(),
                     }],
                     token_ids: None,
                     mrope: None,
@@ -740,7 +990,8 @@ mod tests {
     /// carries over; 1-D positions leave `mrope` empty.
     #[test]
     fn pipeline_output_maps_directly() {
-        let item = |shape: Vec<usize>, hash| MmOutputItem {
+        let item = |shape: Vec<usize>, hash, offsets| MmOutputItem {
+            modality: dynamo::Modality::Image,
             feature: dynamo_tensor(shape, dynamo::TensorData::F32(vec![0.5; 12])),
             aux: vec![
                 (
@@ -752,12 +1003,15 @@ mod tests {
                     dynamo_tensor(vec![], dynamo::TensorData::I64(vec![7])),
                 ),
             ],
+            offsets,
             hash,
         };
         let output = MmOutput {
             input_ids: vec![1, 2, 2, 3],
-            items: vec![item(vec![6, 2], 11), item(vec![2, 6], 22)],
-            offsets: vec![(1, 2), (3, 3)],
+            items: vec![
+                item(vec![6, 2], 11, vec![(1, 2)]),
+                item(vec![2, 6], 22, vec![(3, 3)]),
+            ],
             positions: PositionOutput::MRope {
                 positions: vec![0; 12],
                 delta: -2,
@@ -785,7 +1039,6 @@ mod tests {
         let plain = MmOutput {
             input_ids: vec![1],
             items: vec![],
-            offsets: vec![],
             positions: PositionOutput::Rope1D,
         };
         assert!(encode_output(plain).unwrap().result.mrope.is_none());
@@ -793,20 +1046,101 @@ mod tests {
         let bad = MmOutput {
             input_ids: vec![1],
             items: vec![MmOutputItem {
+                modality: dynamo::Modality::Image,
                 feature: dynamo_tensor(vec![1], dynamo::TensorData::F32(vec![1.0])),
                 aux: vec![(
                     "scale".into(),
                     dynamo_tensor(vec![1], dynamo::TensorData::F32(vec![1.0])),
                 )],
+                offsets: vec![(0, 0)],
                 hash: 1,
             }],
-            offsets: vec![(0, 0)],
             positions: PositionOutput::Rope1D,
         };
         let Err(err) = encode_output(bad) else {
             panic!("an f32 aux tensor must be rejected");
         };
         assert!(err.contains("no metadata form"), "{err}");
+    }
+
+    /// A video item keeps its modality and one span per temporal patch.
+    #[test]
+    fn video_output_keeps_modality_and_spans() {
+        let output = MmOutput {
+            input_ids: vec![9; 8],
+            items: vec![MmOutputItem {
+                modality: dynamo::Modality::Video,
+                feature: dynamo_tensor(vec![2, 1], dynamo::TensorData::F32(vec![0.0; 2])),
+                aux: vec![(
+                    "video_grid_thw".into(),
+                    dynamo_tensor(vec![3], dynamo::TensorData::I64(vec![2, 1, 1])),
+                )],
+                offsets: vec![(2, 2), (5, 5)],
+                hash: 3,
+            }],
+            positions: PositionOutput::Rope1D,
+        };
+        let item = &encode_output(output).unwrap().result.items[0];
+        assert_eq!(item.modality, MmModality::Video);
+        assert_eq!(item.offsets, [(2, 2), (5, 5)]);
+    }
+
+    /// Video is refused before any fetch when the pipeline cannot honor it: a
+    /// `MediaRef` hint it does not read, or no video on this spec or server.
+    #[test]
+    fn builtin_check_media_refuses_unhonored_video() {
+        use sglang_processor::dynamo_multimodal::models::qwen_vl::{QwenVlSpec, Resampler};
+        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
+        let spec = MmSpec {
+            feature_shm: false,
+            pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
+                image_token_id: 1,
+                patch_size: 2,
+                merge_size: 2,
+                temporal_patch_size: 2,
+                min_pixels: 4,
+                max_pixels: 1 << 20,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+                resample: Resampler::AtenU8,
+                video: None,
+            }),
+            video: None,
+            audio: None,
+        };
+        let ctx = MmContext::new(spec, None).unwrap();
+        let video = |hints| MmData {
+            video_data: vec![MmItem::Ref {
+                url: "v".into(),
+                hints,
+            }],
+            ..Default::default()
+        };
+        let unread = crate::message::multimodal::MediaHints {
+            unread: vec!["max_pixels"],
+            ..Default::default()
+        };
+        let error = ctx.processor.check_media(&video(unread)).unwrap_err();
+        assert!(error.contains("`max_pixels`"), "{error}");
+        let per_frame_cap = crate::message::multimodal::MediaHints {
+            max_tokens_per_frame: Some(64),
+            ..Default::default()
+        };
+        let error = ctx
+            .processor
+            .check_media(&video(per_frame_cap))
+            .unwrap_err();
+        assert!(error.contains("`max_tokens_per_frame`"), "{error}");
+        let error = ctx
+            .processor
+            .check_media(&video(Default::default()))
+            .unwrap_err();
+        assert!(error.contains("takes no video"), "{error}");
+        let images = MmData {
+            image_data: vec![MmItem::Source("i".into())],
+            ..Default::default()
+        };
+        assert!(ctx.processor.check_media(&images).is_ok());
     }
 
     /// The built-in Qwen shape: two items with grids, spans and M-RoPE.
@@ -824,6 +1158,7 @@ mod tests {
                 "image_grid_thw".to_owned(),
                 MmMetaValue::Ints(grid.to_vec()),
             )]),
+            auxiliary_tensors: BTreeMap::new(),
         };
         MmEncodedEntry {
             items: vec![
@@ -930,35 +1265,41 @@ mod tests {
         assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
-    /// A feature the processor leaves travels inline beside the published
-    /// ones, even under `feature_shm`; with none published the worker's own
-    /// layout applies; a wrong entry count fails the request and drops (frees)
-    /// what was published.
+    /// A feature the processor leaves is laid out beside the published ones
+    /// as if nothing were published: in its own shm segment under
+    /// `feature_shm`, else inline, under its own name and shape in item
+    /// order. A wrong entry count fails the request and drops (frees) what
+    /// was published.
     #[test]
-    fn unpublished_features_travel_inline_and_a_miscount_fails() {
+    fn unpublished_features_take_the_worker_layout_and_a_miscount_fails() {
         let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let first_only = Publishing::new(|i| i == 0, &dropped);
-        let buffers = make_buffers(qwen_entry(), true, &first_only).unwrap();
-        assert!(matches!(
-            find(&buffers, "mm.feature.0").unwrap().store,
-            BufferStore::External(_)
-        ));
-        let second = find(&buffers, "mm.feature.1").unwrap();
-        assert!(matches!(
-            second.store,
-            BufferStore::Inline(BufferData::F32(_))
-        ));
-        assert_eq!(second.shape, [1, 2]);
+        let second_only = Publishing::new(|i| i == 1, &dropped);
+        let buffers = make_buffers(qwen_entry(), true, &second_only).unwrap();
+        let names: Vec<&str> = buffers.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["mm.feature.0", "mm.feature.1", "mm.mrope", "mm.meta"]
+        );
+        let BufferStore::Shm { segment, .. } = &buffers[0].store else {
+            panic!("under feature_shm the unpublished feature parks in shm");
+        };
+        let segment = segment.name().to_owned();
+        assert_eq!(buffers[0].shape, [2, 2]);
+        assert_eq!(
+            std::fs::read(shm_path(&segment)).unwrap(),
+            bytemuck::cast_slice::<f32, u8>(&[1.0, 2.0, 3.0, 4.0])
+        );
+        assert!(matches!(buffers[1].store, BufferStore::External(_)));
         drop(buffers);
+        assert!(!shm_path(&segment).exists(), "drop unlinks");
         assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 1);
 
-        let none = Publishing::new(|_| false, &dropped);
-        let buffers = make_buffers(qwen_entry(), false, &none).unwrap();
-        assert!(
-            buffers
-                .iter()
-                .all(|b| matches!(b.store, BufferStore::Inline(_)))
-        );
+        let buffers = make_buffers(qwen_entry(), false, &second_only).unwrap();
+        assert!(matches!(
+            &find(&buffers, "mm.feature.0").unwrap().store,
+            BufferStore::Inline(BufferData::F32(v)) if v == &[1.0, 2.0, 3.0, 4.0]
+        ));
+        drop(buffers);
 
         let short = Publishing {
             entries: Some(1),
@@ -969,7 +1310,7 @@ mod tests {
             error.contains("published 1 entries for 2 features"),
             "{error}"
         );
-        assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 3);
     }
 
     /// Inline: one shaped `mm.feature.{i}` per item owning its own tensor, the
@@ -1019,6 +1360,55 @@ mod tests {
         );
         assert_eq!(get(&meta, "mrope_delta").as_i64(), Some(-1));
         assert!(get(&meta, "token_ids").is_nil());
+    }
+
+    #[test]
+    fn audio_mask_reaches_the_scheduler_with_shape_dtype_and_identity() {
+        let mut entry = qwen_entry();
+        entry.items.truncate(1);
+        let item = &mut entry.items[0];
+        item.modality = MmModality::Audio;
+        item.model_specific_data.clear();
+        let without_mask = item.hash_identity().unwrap();
+        item.auxiliary_tensors.insert(
+            "feature_attention_mask".into(),
+            Tensor {
+                shape: vec![1, 2],
+                data: TensorData::I64(vec![1, 0]),
+            },
+        );
+        assert_ne!(item.hash_identity().unwrap(), without_mask);
+        let mask = item
+            .auxiliary_tensors
+            .get_mut("feature_attention_mask")
+            .unwrap();
+        mask.shape = vec![1, 3];
+        assert!(entry.validate(3).is_err());
+        entry.items[0]
+            .auxiliary_tensors
+            .get_mut("feature_attention_mask")
+            .unwrap()
+            .shape = vec![1, 2];
+        entry.validate(3).unwrap();
+        entry.resolve_identities().unwrap();
+
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let publisher = Publishing::new(|index| index == 0, &dropped);
+        let buffers = make_buffers(entry, false, &publisher).unwrap();
+        assert!(matches!(
+            find(&buffers, "mm.feature.0").unwrap().store,
+            BufferStore::External(_)
+        ));
+        let mask = find(&buffers, "mm.aux.0.0").unwrap();
+        assert_eq!(mask.shape, [1, 2]);
+        assert!(matches!(&mask.store, BufferStore::Inline(BufferData::I64(v)) if v == &[1, 0]));
+        let meta = decoded_meta(&buffers);
+        let item = &meta["items"][0];
+        assert_eq!(item["modality"].as_str(), Some("audio"));
+        assert_eq!(
+            item["auxiliary_tensor_names"][0].as_str(),
+            Some("feature_attention_mask")
+        );
     }
 
     /// Shm: each item's tensor lands in its own segment holding exactly its
@@ -1157,6 +1547,141 @@ mod tests {
         bootstrap_room: None,
     };
 
+    #[test]
+    fn native_audio_expansion_and_positions_reach_worker_buffers() {
+        use base64::Engine;
+        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, 1 << 20, 480_000), None).unwrap();
+        let samples = 16_001u32;
+        let bytes = 2 * samples;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes()); // PCM
+        wav.extend(1u16.to_le_bytes()); // mono
+        wav.extend(16_000u32.to_le_bytes());
+        wav.extend(32_000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes()); // block alignment
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(bytes.to_le_bytes());
+        wav.resize(wav.len() + bytes as usize, 0);
+        let wav = MmItem::Source(format!(
+            "data:audio/wav;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(wav),
+        ));
+        assert!(
+            ctx.processor
+                .check_media(&MmData {
+                    audio_data: vec![wav.clone(), wav.clone()],
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        let (input_ids, buffers) = process_to_buffers(
+            &ctx,
+            vec![7, 1, 2, 3, 9],
+            MmData {
+                audio_data: vec![wav],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expanded = [&[7, 1][..], &[2; 14], &[3, 9]].concat();
+        assert_eq!(input_ids.as_slice(), expanded);
+        assert_eq!(
+            find(&buffers, "mm.mrope").unwrap().shape,
+            [3, expanded.len()]
+        );
+        assert_eq!(
+            find(&buffers, "mm.feature.0").unwrap().shape,
+            [1, 128, 3000]
+        );
+        assert_eq!(find(&buffers, "mm.aux.0.0").unwrap().shape, [1, 3000]);
+        let meta = decoded_meta(&buffers);
+        assert_eq!(meta["items"][0]["modality"].as_str(), Some("audio"));
+        assert!(meta["token_ids"].is_nil());
+        assert_eq!(meta["mrope_delta"].as_i64(), Some(0));
+    }
+
+    #[test]
+    fn native_audio_requires_decode_limits_at_startup() {
+        let mut spec = MmSpec::qwen3_asr(2, 1, 3, 64, 480_000);
+        spec.audio = None;
+        assert_eq!(
+            MmContext::new(spec, None).err().as_deref(),
+            Some("an audio processor requires audio limits")
+        );
+    }
+
+    #[test]
+    fn native_audio_rejects_invalid_requests_before_decoding() {
+        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, 64, 480_000), None).unwrap();
+        let source = MmItem::Source("invalid base64!".into());
+        for ids in [
+            vec![],
+            vec![1, 3],
+            vec![1, 2, 2, 3],
+            vec![1, 2, 3, 2],
+            vec![1, 2, 3, 1, 2, 3],
+        ] {
+            let work = MmData {
+                audio_data: vec![source.clone()],
+                ..Default::default()
+            };
+            assert!(
+                matches!(ctx.processor.process(ids, work), Err(MediaError::Client(error)) if error.contains("placeholder"))
+            );
+        }
+        let hinted = MmItem::Ref {
+            url: "sample.wav".into(),
+            hints: MediaHints {
+                fps: Some(1.0),
+                ..Default::default()
+            },
+        };
+        for work in [
+            MmData {
+                audio_data: vec![hinted],
+                ..Default::default()
+            },
+            MmData {
+                audio_data: vec![source.clone()],
+                image_data: vec![source.clone()],
+                ..Default::default()
+            },
+            MmData {
+                audio_data: vec![source.clone()],
+                video_data: vec![source],
+                ..Default::default()
+            },
+        ] {
+            assert!(ctx.processor.check_media(&work).is_err());
+        }
+    }
+
+    #[test]
+    fn builtin_audio_budget_rejects_inline_bytes_before_decode() {
+        use base64::Engine as _;
+
+        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, 64, 480_000), None).unwrap();
+        assert_eq!(ctx.processor.media_byte_limit(), Some(64));
+        let encoded = base64::engine::general_purpose::STANDARD.encode([0u8; 65]);
+        let result = process_to_buffers(
+            &ctx,
+            vec![7, 1, 2, 3, 9],
+            MmData {
+                audio_data: vec![MmItem::Source(format!("data:audio/wav;base64,{encoded}"))],
+                ..Default::default()
+            },
+        );
+        let error = result.err().expect("oversized inline audio was accepted");
+        assert!(
+            error.to_string().contains("request media byte budget"),
+            "{error}"
+        );
+    }
+
     /// One request's ids and buffers, as the worker gets them: [`process`],
     /// then [`Processed::into_buffers`].
     fn process_to_buffers(
@@ -1230,6 +1755,7 @@ mod tests {
                     identity: None,
                     offsets: vec![(1, self.final_end)],
                     model_specific_data: BTreeMap::new(),
+                    auxiliary_tensors: BTreeMap::new(),
                 });
                 Ok(())
             }
@@ -1341,7 +1867,7 @@ mod tests {
         ));
         let worker = std::thread::spawn({
             let mm_rx = mm_rx.clone();
-            move || MmWorker::new(mm_rx, tm_tx, ok_ctx).run()
+            move || MmWorker::new(mm_rx, tm_tx, ok_ctx, Default::default()).run()
         });
         mm_tx.send(encoding_req("ok", vec![1, 2])).unwrap();
         drop(mm_tx); // closes the pool edge -> the loop exits after draining
@@ -1389,7 +1915,7 @@ mod tests {
             mm_tx.send(encoding_req("bad", vec![1, 2])).unwrap();
             drop(mm_tx);
             let logs = crate::utils::logging::capture_logs();
-            MmWorker::new(mm_rx, tm_tx, ctx).run();
+            MmWorker::new(mm_rx, tm_tx, ctx, Default::default()).run();
             assert_eq!(logs.text(), "");
             let TmEvent::Encoded(req) = tm_rx.try_recv().expect("returned") else {
                 panic!("expected Encoded");
@@ -1469,10 +1995,10 @@ mod tests {
         let (publish_tx, publish_rx) = flume::bounded(1);
         let publisher = std::thread::spawn({
             let (tm_tx, ctx) = (tm_tx.clone(), ctx.clone());
-            move || MmPublisher::new(publish_rx, tm_tx, ctx).run()
+            move || MmPublisher::new(publish_rx, tm_tx, ctx, Default::default()).run()
         });
         let worker = std::thread::spawn(move || {
-            MmWorker::new(mm_rx, tm_tx, ctx)
+            MmWorker::new(mm_rx, tm_tx, ctx, Default::default())
                 .publishing_to(publish_tx)
                 .run()
         });
@@ -1591,7 +2117,8 @@ mod tests {
         let ctx = Arc::new(MmContext::with_processor(processor.clone(), false));
         let (mm_tx, mm_rx) = flume::unbounded::<Request>();
         let (tm_tx, _tm_rx) = flume::unbounded::<TmEvent>();
-        let worker = std::thread::spawn(move || MmWorker::new(mm_rx, tm_tx, ctx).run());
+        let worker =
+            std::thread::spawn(move || MmWorker::new(mm_rx, tm_tx, ctx, Default::default()).run());
         let mut req = encoding_req("unused", vec![1, 2]);
         req.rid = crate::message::ids::Rid::from_client("client");
         let runtime_rid = req.rid.as_str().to_owned();
@@ -1693,7 +2220,7 @@ mod tests {
             })
             .unwrap();
         drop(mm_tx);
-        MmWorker::new(mm_rx, tm_tx, ctx).run();
+        MmWorker::new(mm_rx, tm_tx, ctx, Default::default()).run();
 
         let TmEvent::Encoded(req) = tm_rx.try_recv().expect("returned, not dropped") else {
             panic!("expected Encoded");

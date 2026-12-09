@@ -5,6 +5,8 @@ from typing import Any, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.multimodal.media_budget import MediaThreadPool
+from sglang.srt.multimodal.media_errors import media_load_error
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
     configure_worker_media_policy,
@@ -33,6 +35,8 @@ class MultimodalProcessorMixin:
     """Share media loading and preprocessing resources across training and serving."""
 
     gpu_image_decode = True  # Enable device image decoding by default
+    # False keeps images in their stored orientation, ignoring the EXIF tag.
+    apply_exif_orientation = True
     gpu_video_decode = True
     smart_rgb_conversion = False
     auto_mm_io_worker_num = 4
@@ -42,6 +46,8 @@ class MultimodalProcessorMixin:
     # `process_and_combine_mm_data` -- resolves that clone instead of
     # `self._processor`, so isolation does not depend on the subclass.
     supports_mm_processor_concurrency = True
+    # Model dtype that image and video pixel values are cast to before transport.
+    _pixel_values_dtype: Optional[torch.dtype] = None
     video_preprocessing_device = None
     precompute_hash_before_cpu_transfer = False
     keep_mm_features_on_device = False
@@ -89,7 +95,7 @@ class MultimodalProcessorMixin:
         else:
             self.mm_io_worker_num = self.auto_mm_io_worker_num
             io_worker_source = "auto"
-        self.io_executor = concurrent.futures.ThreadPoolExecutor(
+        self.io_executor = MediaThreadPool(
             max_workers=self.mm_io_worker_num,
             thread_name_prefix="sglang-mm-io",
             initializer=self._worker_thread_initializer(),
@@ -175,7 +181,20 @@ class MultimodalProcessorMixin:
         with torch.cuda.use_mem_pool(pool, device=device):
             yield
 
+    def _cast_pixel_values(self, value):
+        if (
+            self._pixel_values_dtype is not None
+            and isinstance(value, torch.Tensor)
+            and value.dtype == torch.float32
+        ):
+            return value.to(self._pixel_values_dtype)
+        return value
+
     def _move_processor_output_to_cpu(self, result):
+        # Cast while still on the GPU so the host copy moves half the bytes.
+        for key in ("pixel_values", "pixel_values_videos"):
+            if key in result:
+                result[key] = self._cast_pixel_values(result[key])
         # Deferred: the hash is computed on the GPU tensor first, and
         # _precompute_hashes_before_cpu_transfer moves it down afterwards.
         if (
@@ -210,7 +229,11 @@ class MultimodalProcessorMixin:
             return data
         try:
             if modality == Modality.IMAGE:
-                img, _ = load_image(data, cls.gpu_image_decode)
+                img, _ = load_image(
+                    data,
+                    cls.gpu_image_decode,
+                    apply_exif_orientation=cls.apply_exif_orientation,
+                )
                 if isinstance(img, torch.Tensor):
                     return img  # JPEG already decoded to a device tensor
                 # PIL decodes lazily; do it here in the io worker so the decode
@@ -232,15 +255,12 @@ class MultimodalProcessorMixin:
                 return load_audio(data, audio_sample_rate)
 
         except CLIENT_MEDIA_EXCEPTIONS as e:
-            data_str = str(data)
-            if len(data_str) > 100:
-                data_str = data_str[:100] + "..."
-            raise ValueError(f"Error while loading data {data_str}: {e}") from e
+            error, cause = media_load_error(ValueError, modality, data, e)
         except Exception as e:
-            data_str = str(data)
-            if len(data_str) > 100:
-                data_str = data_str[:100] + "..."
-            raise RuntimeError(f"Error while loading data {data_str}: {e}") from e
+            error, cause = media_load_error(RuntimeError, modality, data, e)
+        else:
+            return None
+        raise error from cause
 
     @staticmethod
     def _get_preprocessed_input_format(data):

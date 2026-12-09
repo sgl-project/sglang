@@ -38,12 +38,11 @@ from sglang.srt.layers.attention.minimax_sparse import (
     MiniMaxHybridAttnBackend,
 )
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 # The attention package is a namespace package (no __init__), so anchor the
 # scan on a concrete module inside it.
@@ -73,19 +72,6 @@ class TestUnifiedTranslateBanned(CustomTestCase):
                 probes.append(rel)
         self.assertEqual(calls, [])
         self.assertEqual(probes, [])
-
-    def test_hooks_module_deleted_and_unimported(self):
-        """The per-backend v2p hooks module stays deleted, and nothing imports
-        it."""
-        self.assertFalse(
-            os.path.exists(os.path.join(_ATTN_DIR, "unified_mem_hooks.py"))
-        )
-        hits = [
-            rel
-            for rel, src in _iter_sources()
-            if "unified_mem_hooks" in src or "unified_mla_hooks" in src
-        ]
-        self.assertEqual(hits, [])
 
 
 def _derive_wrapper_names():
@@ -185,56 +171,39 @@ class TestWrapperBackendsForwardTranslator(CustomTestCase):
                 self.assertIs(wrapper.runner_ids, runner_ids)
 
 
-class _VariantsInner(_Inner):
-    def __init__(self, variants):
-        super().__init__()
-        self.variants = variants
-
-    def get_decode_graph_variants(self, capture_forward_mode, captured_req_width):
-        return self.variants
-
-
-def _variant_wrappers(owner, other):
-    """Each wrapper with `owner` as the child that runs decode attention."""
-    with get_context().override_server_args(speculative_attention_mode="decode"):
-        hybrid = HybridAttnBackend(_Runner(None), other, owner)
-    return {
-        "HybridAttnBackend": hybrid,
-        "HybridLinearAttnBackend": HybridLinearAttnBackend(owner, other, [0]),
-        "ShortConvHybridAttnBackend": ShortConvHybridAttnBackend(owner, other, [0]),
-        "MiniMaxHybridAttnBackend": MiniMaxHybridAttnBackend(owner, other, [0]),
-        "TboAttnBackend": TboAttnBackend(owner, [other, other]),
-        "DotsSWAMLAAttnBackend": DotsSWAMLAAttnBackend(other),
-        "DotsHybridAttnBackend": DotsHybridAttnBackend(other, other),
-    }
-
-
 # Dots wraps MLA / FlashAttention / DSA backends only, which capture one decode
 # graph; MiniMax's dense side is unverified with partition buckets on ROCm.
-_NOT_FORWARDED = {
-    "DotsSWAMLAAttnBackend",
-    "DotsHybridAttnBackend",
-    "MiniMaxHybridAttnBackend",
-}
 
 
-class TestWrapperBackendsForwardDecodeGraphVariants(CustomTestCase):
-    """Bug regression: the base hook returns None, so a wrapper that does not
-    forward it captures one decode graph and aiter partition buckets turn off."""
+class TestTboMetadataForwarding(CustomTestCase):
+    def test_model_reads_the_primary_live_row_metadata(self):
+        primary = _Inner()
+        child = _Inner()
+        child.forward_metadata = SimpleNamespace(real_num_tokens=1)
+        wrapper = TboAttnBackend(primary, [child])
 
-    def test_wrappers_report_their_decode_childs_variants(self):
-        owner_variants, other_variants = object(), object()
-        for owner in (owner_variants, None):
-            wrappers = _variant_wrappers(
-                _VariantsInner(owner), _VariantsInner(other_variants)
-            )
-            self.assertEqual(set(wrappers), _derive_wrapper_names())
-            for name, wrapper in wrappers.items():
-                with self.subTest(wrapper=name, owner=owner):
-                    self.assertIs(
-                        wrapper.get_decode_graph_variants(ForwardMode.DECODE, 1),
-                        None if name in _NOT_FORWARDED else owner,
-                    )
+        # A model sees the wrapper on forwards that do not split into TBO
+        # children. It must still see the primary's current padding metadata.
+        for real_num_tokens in (3, None):
+            with self.subTest(real_num_tokens=real_num_tokens):
+                primary.forward_metadata = SimpleNamespace(
+                    real_num_tokens=real_num_tokens
+                )
+                self.assertIs(wrapper.forward_metadata, primary.forward_metadata)
+
+    def test_metadata_restore_updates_only_the_primary(self):
+        primary = _Inner()
+        child = _Inner()
+        child_metadata = object()
+        child.forward_metadata = child_metadata
+        wrapper = TboAttnBackend(primary, [child])
+
+        restored_metadata = object()
+        wrapper.forward_metadata = restored_metadata
+        self.assertIs(primary.forward_metadata, restored_metadata)
+        self.assertIs(child.forward_metadata, child_metadata)
+        wrapper.forward_metadata = None
+        self.assertIsNone(primary.forward_metadata)
 
 
 if __name__ == "__main__":

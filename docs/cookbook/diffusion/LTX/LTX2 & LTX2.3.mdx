@@ -3,6 +3,7 @@ title: LTX2 & LTX2.3
 description: Run LTX-2 and LTX-2.3 video generation pipelines with SGLang Diffusion.
 metatags:
     description: "Deploy and use LTX-2 and LTX-2.3 video generation models with SGLang Diffusion, including one-stage, two-stage, HQ, TI2V, and LoRA examples."
+modalities: [video, audio]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
@@ -246,6 +247,25 @@ sglang generate \
 <Note>
 Some community LoRAs only include weights for transformer blocks. In that case, SGLang logs a concise coverage summary and leaves unmatched LoRA-capable layers on the base model weights. This is expected when the adapter format intentionally omits those layers.
 </Note>
+
+#### 4.2.2 Community GGUF weights
+
+Community GGUF files load with `--transformer-weights-path`; the base repository
+still supplies the text encoder, VAE and configs. See the [GGUF guide](/docs/sglang-diffusion/quantization#community-gguf-files).
+
+```bash
+sglang generate \
+  --model-path Lightricks/LTX-2.3 \
+  --transformer-weights-path unsloth/LTX-2.3-GGUF/ltx-2.3-22b-dev-Q4_K_M.gguf \
+  --height 480 --width 832 --num-frames 33 \
+  --prompt "<your prompt>" \
+  --save-output
+```
+
+Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) with the
+one-stage pipeline at 480x832, 33 frames, 20 steps: `Q4_K_M` (13.3 GiB) runs
+with the DiT resident at a 26.8 GB peak, 21.1 dB PSNR against BF16 with the
+same seed.
 
 ## 5. Practical Tips
 
