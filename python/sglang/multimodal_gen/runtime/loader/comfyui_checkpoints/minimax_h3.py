@@ -11,6 +11,7 @@ import os
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTConfig
 from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.spec import (
     ComfyUICheckpointSpec,
+    is_comfyui_single_file,
     register_comfyui_checkpoint,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -29,6 +30,17 @@ def _build_dit_config(server_args: ServerArgs) -> MiniMaxH3DiTConfig:
     if has_vsa_gate(getattr(server_args, "model_path", None)):
         dit_config.arch_config.has_gate_compress = True
     return dit_config
+
+
+def use_comfyui_qkv_layout_for_override(arch_config, weights_path: str | None) -> None:
+    """A single-file transformer override is a ComfyUI release in runtime QKV order.
+
+    ``--component-weights-paths.transformer`` keeps the HF pipeline, whose arch
+    config defaults to the grouped reorder; applying it to a ComfyUI file
+    scrambles every attention layer.
+    """
+    if weights_path and is_comfyui_single_file(weights_path):
+        arch_config.qkv_checkpoint_grouped = False
 
 
 def has_vsa_gate(path: str | None) -> bool:

@@ -1164,6 +1164,22 @@ def test_comfyui_h3_spec_disables_grouped_qkv_reorder() -> None:
 
 
 @pytest.mark.usefixtures("single_process_model_parallel")
+def test_single_file_transformer_override_disables_grouped_qkv_reorder(
+    tmp_path,
+) -> None:
+    from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.minimax_h3 import (
+        use_comfyui_qkv_layout_for_override,
+    )
+
+    single_file = tmp_path / "minimax_h3_fl2va_pruned_bf16.safetensors"
+    single_file.write_bytes(b"")
+    arch = MiniMaxH3DiTArchConfig()
+    use_comfyui_qkv_layout_for_override(arch, str(tmp_path))
+    assert arch.qkv_checkpoint_grouped is True
+    use_comfyui_qkv_layout_for_override(arch, str(single_file))
+    assert arch.qkv_checkpoint_grouped is False
+
+
 def test_concat_qkv_attention_skips_grouped_weight_loader() -> None:
     concat_arch = MiniMaxH3DiTArchConfig(
         hidden_size=32,
