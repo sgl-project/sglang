@@ -435,6 +435,7 @@ jobs:
       rocm_version: ${{ matrix.rocm_version }}
       aiter_ref: ${{ inputs.aiter_ref }}
       amd_ci_image: ${{ inputs.amd_ci_image }}
+      pr_image: ${{ needs.check-changes.outputs.pr_image }}
       continue_on_error: true
     secrets: inherit
 
