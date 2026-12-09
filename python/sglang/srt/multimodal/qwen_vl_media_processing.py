@@ -171,6 +171,10 @@ def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
             e,
             len(indices),
         )
+        # The traceback pins the failed worker's decoder and the successful
+        # chunks' CUDA tensors in a cycle refcounting cannot break; drop it
+        # so the retry's empty_cache() can reclaim them.
+        e.__traceback__ = None
     # Outside the except block: the exception's traceback is released,
     # so the failed attempt's GPU tensors can be freed.
     torch.cuda.empty_cache()

@@ -7,7 +7,9 @@ models raised ``AttributeError``.
 """
 
 import asyncio
+import gc
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -167,6 +169,70 @@ class TestQwenVLCpuFallback(CustomTestCase):
 
         self.assertEqual(len(calls), 1)
         np.testing.assert_array_equal(video.numpy(), _frames(16, 28, 56)[[0, 1, 2]])
+
+    def test_parallel_decode_failure_releases_the_other_chunks(self):
+        """A failed parallel-decode chunk's reference cycle must not keep the
+        successful chunks' results alive past the retry's empty_cache()."""
+        # Automatic collection would eventually free the cycle anyway; keeping
+        # it off makes the assertion pin the traceback release under test.
+        gc.disable()
+        self.addCleanup(gc.enable)
+        vr = self._make_cuda_vr(device="cpu")
+        refs = {}
+
+        class _Frame:
+            def __init__(self, index):
+                self.index = index
+
+        class _FakeDecoder:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def get_frames_at(self, chunk):
+                frames = []
+                for index in chunk:
+                    frame = _Frame(int(index))
+                    if int(index) == 3:
+                        raise RuntimeError("Failed to create NVDEC decoder: 2")
+                    refs[int(index)] = weakref.ref(frame)
+                    frames.append(frame)
+                return SimpleNamespace(data=frames)
+
+        def parallel_decode(indices):
+            return VideoDecoderWrapper._parallel_decode(vr, indices, 4)
+
+        vr.get_frames_as_tensor = parallel_decode
+
+        def mock_wrapper(source, device="cpu", **kw):
+            w = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+            w._source = source
+            w.get_frames_as_tensor = lambda indices: torch.from_numpy(
+                _frames(16, 28, 56)[indices]
+            )
+            return w
+
+        from sglang.srt.multimodal.qwen_vl_media_processing import _decode_frames
+
+        with (
+            patch.object(VideoDecoderWrapper, "decodes_on_cuda", True),
+            patch.object(video_decoder, "VideoDecoder", _FakeDecoder, create=True),
+            patch(
+                "sglang.srt.multimodal.qwen_vl_media_processing.VideoDecoderWrapper",
+                mock_wrapper,
+            ),
+            # A MagicMock would record the failed exception in its call args
+            # and pin the very references this test asserts are released.
+            patch(
+                "sglang.srt.multimodal.qwen_vl_media_processing.logger",
+                SimpleNamespace(warning=lambda *args, **kwargs: None),
+            ),
+        ):
+            video = _decode_frames(vr, list(range(8)), True)
+
+        np.testing.assert_array_equal(
+            video.numpy(), _frames(16, 28, 56)[list(range(8))]
+        )
+        self.assertTrue(all(ref() is None for ref in refs.values()))
 
     def test_decode_error_flag_off(self):
         vr = self._make_cuda_vr()
