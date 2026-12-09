@@ -354,7 +354,6 @@ POSITIONAL_FIELD_ORDER = (
     "hicache_host_memory_mode",
     "hicache_ratio",
     "hicache_size",
-    "hicache_mamba_size",
     "hicache_write_policy",
     "hicache_io_backend",
     "hicache_mem_layout",
@@ -606,5 +605,6 @@ POSITIONAL_FIELD_ORDER = (
     "allowed_local_media_paths",
     "disaggregation_decode_radix_cache_prompt_only",
     "checkpoint_prepare_on_startup",
+    "hicache_mamba_size",
 )
 # fmt: on

@@ -28,15 +28,24 @@ def _fake_pool(size_bytes: int):
 class TestHicacheMambaSize(CustomTestCase):
     def test_cli_validation(self):
         with self.assertRaises(ValueError):
-            ServerArgs(model_path="dummy", hicache_size=100, hicache_mamba_size=-1)
+            ServerArgs(
+                model_path="dummy", hicache_size=100, hicache_mamba_size=-1
+            ).resolve_once()
         with self.assertRaises(ValueError):
-            ServerArgs(model_path="dummy", hicache_size=0, hicache_mamba_size=20)
+            ServerArgs(
+                model_path="dummy", hicache_size=0, hicache_mamba_size=20
+            ).resolve_once()
         with self.assertRaises(ValueError):
-            ServerArgs(model_path="dummy", hicache_size=100, hicache_mamba_size=100)
+            ServerArgs(
+                model_path="dummy", hicache_size=100, hicache_mamba_size=100
+            ).resolve_once()
         with self.assertRaises(ValueError):
-            ServerArgs(model_path="dummy", hicache_size=100, hicache_mamba_size=120)
+            ServerArgs(
+                model_path="dummy", hicache_size=100, hicache_mamba_size=120
+            ).resolve_once()
 
         sa = ServerArgs(model_path="dummy", hicache_size=120, hicache_mamba_size=28)
+        sa.resolve_once()
         self.assertEqual(sa.hicache_mamba_size, 28)
 
     def test_explicit_hicache_mamba_size_decouples_from_device_ratio(self):
