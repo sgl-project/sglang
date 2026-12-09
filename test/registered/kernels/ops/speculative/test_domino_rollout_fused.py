@@ -11,6 +11,7 @@ from sglang.kernels.ops.speculative import domino_rollout_fused
 from sglang.kernels.ops.speculative.domino_rollout_fused import (
     MAX_ROWS,
     MIN_WIDTH,
+    corrector_cand_scores_bf16,
     corrector_head_correction,
     corrector_norm_gemm,
     corrector_residual,
@@ -38,7 +39,7 @@ GEMM_INPUT_FLIPS = 4
 MAX_WIDTH = (
     max_width(torch.cuda.current_device()) if torch.cuda.is_available() else MIN_WIDTH
 )
-SHAPES = [(1, MIN_WIDTH), (MAX_ROWS, MAX_WIDTH)]
+SHAPES = [(1, MIN_WIDTH), (MAX_ROWS, MIN_WIDTH), (1, MAX_WIDTH), (MAX_ROWS, MAX_WIDTH)]
 
 
 def _randn(shape, gen, scale=1.0):
@@ -149,7 +150,9 @@ def test_gathered_streams_are_bitwise_for_strided_tokens_and_slots():
     _assert_gemm_close(out, torch.matmul(normed, w_qkv), normed, w_qkv)
 
 
-@pytest.mark.parametrize("bs,width,emb", [(1, MIN_WIDTH, 32), (8, MAX_WIDTH, 192)])
+@pytest.mark.parametrize(
+    "bs,width,emb", [(1, MIN_WIDTH, 32), (8, 256, 192), (8, MAX_WIDTH, 256)]
+)
 def test_head_correction_matches_the_unfused_head(bs, width, emb):
     slots, slot, hidden_size = 3, 1, 40
     gen = torch.Generator(device="cuda").manual_seed(bs * 1000 + width + emb)
@@ -167,6 +170,22 @@ def test_head_correction_matches_the_unfused_head(bs, width, emb):
     # FP32 throughout: reordering width products moves the sum by width * 2^-24 of |terms|.
     atol = width * 2.0**-24 * (state.abs() @ state_t.abs()).amax().item()
     torch.testing.assert_close(out, ref, rtol=1e-5, atol=atol)
+
+
+@pytest.mark.parametrize("bs,pool,emb", [(1, 2048, 192), (48, 2048, 256), (3, 100, 96)])
+def test_bf16_candidate_scores_match_the_fp32_baddbmm(bs, pool, emb):
+    """The BF16 pool rows are widened exactly; only the FP32 sum order differs."""
+    gen = torch.Generator(device="cuda").manual_seed(bs + pool + emb)
+    candidates = _randn((bs, pool, emb), gen)
+    correction = _randn((bs, emb), gen).float()
+    # a slot of [batch, slots, K]: strided rows
+    unary = _randn((bs, 3, pool), gen)[:, 1]
+    out = corrector_cand_scores_bf16(unary, candidates, correction)
+    ref = torch.baddbmm(
+        unary.float()[:, :, None], candidates.float(), correction[:, :, None]
+    )[:, :, 0]
+    atol = 1e-5 * (candidates.float().abs() @ correction.abs()[:, :, None]).amax()
+    torch.testing.assert_close(out, ref, rtol=0, atol=atol.item())
 
 
 def _propose(bs, width, layers, *, heads=2, emb=64, table_view=False):
@@ -218,7 +237,12 @@ ROLLOUT_ATOL_OF_MAX = 0.04
 
 @pytest.mark.parametrize(
     "bs,width,layers,emb",
-    [(1, MIN_WIDTH, 1, 64), (3, 256, 2, 256), (MAX_ROWS // 2, MAX_WIDTH, 2, 96)],
+    [
+        (1, MIN_WIDTH, 1, 64),
+        (3, 256, 2, 256),
+        (18, 256, 2, 256),
+        (MAX_ROWS // 2, MAX_WIDTH, 2, 96),
+    ],
 )
 def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
     """The rollout's wiring: which streams, weights and slot each launch reads."""
@@ -238,7 +262,8 @@ def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
         ) as head_correction,
     ):
         out, _, _ = _propose(bs, width, layers, emb=emb)
-    assert norm_gemm.call_count == 3 * layers * slots
+    # The (slots - 1) unary slots skip the last block's cross-attn and MLP norm_gemms.
+    assert norm_gemm.call_count == 3 * layers * slots - 2 * (slots - 1)
     # An emb that is neither a multiple of 64 nor a power of two keeps the unfused head.
     assert head_correction.call_count == (emb != 96)
     atol = ROLLOUT_ATOL_OF_MAX * ref.abs().amax().item()
@@ -255,7 +280,7 @@ def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
         dict(bs=2, width=MIN_WIDTH, table_view=True),
     ],
     ids=[
-        "9-requests",
+        "over-max-requests",
         "narrow",
         "wide",
         "width-96",
