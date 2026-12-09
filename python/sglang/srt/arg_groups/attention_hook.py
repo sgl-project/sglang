@@ -339,10 +339,12 @@ def handle_linear_attn_backend(server_args: Any):
         and not cfg.enable_linear_replayssm
         and get_platform().is_sm100
         and cfg.mamba_ssm_dtype == "bfloat16"
-        # Stage 4: flashinfer's recurrent_kda compiles the state slot stride
-        # as a free int64, so it reads the page-major/unified envelope-strided
-        # state correctly — the unified-memory skip is no longer needed (the
-        # page-major gate now allows flashinfer for linear-attn decode).
+        # FlashInfer's recurrent_kda computes slot offsets in 32 bits, which a
+        # unified-memory state view (strided by the whole entry) can overflow.
+        and not (
+            cfg.enable_unified_memory
+            and uses_kda_attention(model_config_of(server_args).hf_config)
+        )
     ):
         declare_resolution(
             server_args,
