@@ -244,7 +244,7 @@ from sglang.srt.managers.min_free_slots_delayer import (
     resolve_min_free_slots,
 )
 from sglang.srt.managers.mm_schedule import clear_mm_embedding_cache
-from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids
+from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids, join_padded_mm_turn
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
     RelayPayload,
@@ -361,7 +361,6 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 )
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
-from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.managers.utils import (
     EmbeddingBatchResult,
     GenerationBatchResult,
@@ -775,9 +774,6 @@ class Scheduler(
 
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
-        self.metrics_reporter.shortest_prefill_load_scaling = (
-            self.policy.shortest_prefill_load_scaling
-        )
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -1690,13 +1686,6 @@ class Scheduler(
             uniboost_rank_invariant=get_parallel().tp_size > 1
             or get_parallel().pp_size > 1,
             uniboost_step_clock=lambda: self.forward_ct,
-            shortest_prefill_load_scaling=ShortestPrefillLoadScaling.resolve(
-                chunked_prefill_size=self.chunked_prefill_size,
-                halving_chunks=get_schedule().shortest_prefill_boundary_halving_chunks,
-                decay_start_chunks=get_schedule().shortest_prefill_boundary_decay_start_chunks,
-                budget_min_ratio=get_schedule().shortest_prefill_budget_min_ratio,
-                budget_doubling_chunks=get_schedule().shortest_prefill_budget_doubling_chunks,
-            ),
         )
         self.policy._on_bounded_state_change = lambda active: (
             self.waiting_queue.set_on_leave(
@@ -3653,7 +3642,9 @@ class Scheduler(
         if prefix_len == 0:
             req.origin_input_ids = padded_input_ids
         else:
-            req.origin_input_ids = req.origin_input_ids[:prefix_len] + padded_input_ids
+            req.origin_input_ids = join_padded_mm_turn(
+                req.origin_input_ids[:prefix_len], padded_input_ids, image_inputs
+            )
         return True
 
     def _maybe_compute_mrope_positions(self, req) -> None:
@@ -3885,7 +3876,11 @@ class Scheduler(
             # TODO: set trace context
             if self.metrics_reporter.enable_metrics:
                 req.time_stats.set_metrics_collector(self.metrics_collector)
-            if isinstance(req.finished_reason, FINISH_ABORT):
+            # A turn the session rejected keeps a one-token stub for its ids, so
+            # it skips media assembly. dLLM retires its pending aborts below.
+            if isinstance(req.finished_reason, FINISH_ABORT) or (
+                self.dllm_config is None and isinstance(req.to_finish, FINISH_ABORT)
+            ):
                 self.init_req_max_new_tokens(req)
                 self._add_request_to_queue(req)
                 return
@@ -4066,7 +4061,11 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
-            SessionController.adjust_mm_offsets(recv_req, req, image_inputs)
+            prefix_len = (
+                len(req.origin_input_ids) - len(recv_req.input_ids)
+                if recv_req.session_params is not None
+                else 0
+            )
             req.media_prefix_enabled = (
                 self.tree_cache.supports_media_prefix
                 and self.disaggregation_mode == DisaggregationMode.NULL
@@ -4081,7 +4080,31 @@ class Scheduler(
                 and self.pad_input_ids_func
             ):
                 req.origin_input_ids = duplicate_pad_mm_input_ids(
-                    req.origin_input_ids, image_inputs, self.pad_input_ids_func
+                    req.origin_input_ids,
+                    image_inputs,
+                    self.pad_input_ids_func,
+                    prefix_len=prefix_len,
+                )
+            if prefix_len and image_inputs.num_image_tokens:
+                if (
+                    req.multimodal_inputs is not None
+                    and req.multimodal_inputs.num_image_tokens
+                ):
+                    req.set_finish_with_abort(
+                        "Appending another encoder block to an encoder-decoder session "
+                        "is not supported. Include the media together in a new request.",
+                        status_code=HTTPStatus.BAD_REQUEST,
+                    )
+                    self.init_req_max_new_tokens(req)
+                    self._add_request_to_queue(req)
+                    return
+                if req.session is not None and req.session.streaming:
+                    # New encoder slots precede the saved text, so its parked KV
+                    # no longer matches the prompt.
+                    self.tree_cache.release_session(req.session.session_id)
+            if prefix_len:
+                SessionController.adjust_mm_offsets(
+                    prefix_len, image_inputs, req.origin_input_ids
                 )
             req.extend_image_inputs(
                 image_inputs,
@@ -5267,7 +5290,6 @@ class Scheduler(
                     if self.disagg_prefill_bootstrap_queue is not None
                     else []
                 ),
-                chunked_req=self.chunked_req,
             )
         )
 
@@ -5296,14 +5318,6 @@ class Scheduler(
                 chunked_prefill_size = dynamic_size
         max_prefill_tokens = self.max_prefill_tokens
         num_mixed_decode_tokens = running_bs if self.is_mixed_chunk else 0
-        token_budget = self.policy.prefill_token_budget(
-            page_size=self.page_size, align=self.truncation_align_size
-        )
-        if token_budget is not None:
-            # The budget counts prefill tokens; the adder takes the decode rows out.
-            token_budget += num_mixed_decode_tokens
-            chunked_prefill_size = min(chunked_prefill_size, token_budget)
-            max_prefill_tokens = min(max_prefill_tokens, token_budget)
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -5416,13 +5430,6 @@ class Scheduler(
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
-                break
-            # Beside a continuing chunk, admission stops at the first request the
-            # shortest-prefill class boundary orders by arrival.
-            if (
-                self.chunked_req is not None
-                and not self.policy.can_join_continuing_chunk(req)
-            ):
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 if bounded_active:
