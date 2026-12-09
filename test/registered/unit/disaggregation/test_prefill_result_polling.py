@@ -1772,9 +1772,11 @@ class TestPPResultSend(CustomTestCase):
         its bootstrap completes, so whole is sent an iteration later, off the
         result path; "idle" pauses the result's iteration, so that it launches
         nothing, and "busy" lets it launch. "write_through": the cache publishes
-        whole only when its bootstrap completes, after chunked's first chunk."""
+        whole only when its bootstrap completes, after chunked's first chunk.
+        "write_back_at_bootstrap": the same, and the cache is no longer
+        write-through from the iteration that bootstrap completes in."""
         loop_size = pp_size + async_batch_depth
-        write_through = parked == "write_through"
+        write_through = parked in ("write_through", "write_back_at_bootstrap")
         shared = list(range(1, 9))
         # Its first chunk is checkpointed right before whole's result, or, for a
         # write-through cache, launched in the iteration of that result.
@@ -1805,11 +1807,17 @@ class TestPPResultSend(CustomTestCase):
             stage_kwargs.update(
                 paused={loop_size}, bootstrapped_at={"whole": loop_size + 1}
             )
+
+        def uses_write_through(cache):
+            if parked == "write_back_at_bootstrap" and stage.iteration > loop_size:
+                return False
+            return write_through
+
         with (
             published_topology(**topology),
             patch(
                 "sglang.srt.disaggregation.prefill._uses_write_through_cache",
-                return_value=write_through,
+                uses_write_through,
             ),
         ):
             stage = _PPPrefillStage(arrivals, **stage_kwargs)
@@ -1936,6 +1944,25 @@ class TestPPResultSend(CustomTestCase):
             ):
                 self._check_shared_prefix_sends(
                     pp_size, depth, read_done_fastpath, parked="write_through"
+                )
+
+    def test_parked_send_follows_a_checkpoint_after_the_write_policy_changed(self):
+        """A request parked behind a write-through cache is first published when its
+        bootstrap completes, also if the cache is write-back by then. The send's
+        event follows what that checkpoint did, not the write policy at the time."""
+        for (pp_size, depth), read_done_fastpath in itertools.product(
+            self.LOOPS, (True, False)
+        ):
+            with self.subTest(
+                pp_size=pp_size,
+                async_batch_depth=depth,
+                read_done_fastpath=read_done_fastpath,
+            ):
+                self._check_shared_prefix_sends(
+                    pp_size,
+                    depth,
+                    read_done_fastpath,
+                    parked="write_back_at_bootstrap",
                 )
 
 
