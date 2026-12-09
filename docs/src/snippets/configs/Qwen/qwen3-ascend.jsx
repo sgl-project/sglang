@@ -432,7 +432,7 @@ export const config = {
     },
     {
       "match": { "hw": "a3", "variant": "8b", "quant": "bf16", "strategy": "balanced", "nodes": "single" },
-      "verified": false,
+      "verified": true,
       "warn": "Uses the Qwen/Qwen3-8B BF16 checkpoint on one A3 card (two logical devices, TP2). See [the deployment tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_8b#single-node-online-deployment).",
       "flags": [
         "--model-path \"{{MODEL_PATH}}\"",
@@ -449,7 +449,7 @@ export const config = {
     },
     {
       "match": { "hw": "a3", "variant": "30b-a3b", "quant": "bf16", "strategy": "balanced", "nodes": "single" },
-      "verified": false,
+      "verified": true,
       "warn": "Uses Qwen/Qwen3-30B-A3B-Instruct-2507 BF16 on one A3 card (two logical devices, TP2). See [the deployment tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_30b_a3b#single-node-online-deployment).",
       "env": ["SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1"],
       "flags": [
@@ -465,8 +465,8 @@ export const config = {
     },
     {
       "match": { "hw": "a3", "variant": "0.6b", "quant": "bf16", "strategy": "balanced", "nodes": "single" },
-      "verified": false,
-      "warn": "Uses Qwen/Qwen3-0.6B on one logical A3 device (TP1). Launch flags are adapted from the [Ascend nightly GSM8K test](https://github.com/Ascend/ascend-sglang/blob/f30df723bf146d4a8037010b0b11939a601df423/test/registered/ascend/llm_models/test_npu_qwen3_0_6b.py); this Cookbook recipe has not been validated on hardware.",
+      "verified": true,
+      "warn": "Uses Qwen/Qwen3-0.6B on one logical A3 device (TP1). Launch flags are adapted from the [Ascend nightly GSM8K test](https://github.com/Ascend/ascend-sglang/blob/f30df723bf146d4a8037010b0b11939a601df423/test/registered/ascend/llm_models/test_npu_qwen3_0_6b.py).",
       "env": ["PYTORCH_NPU_ALLOC_CONF=expandable_segments:True"],
       "flags": [
         "--model-path \"{{MODEL_PATH}}\"",
