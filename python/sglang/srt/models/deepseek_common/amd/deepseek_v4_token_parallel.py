@@ -1075,7 +1075,7 @@ def forward_layer(
         else (layer.local_boundary, layer.next_boundary)
     )
 
-    state = mhc.mega_closed_seam(layer.attn_hc, state)
+    state = mhc.mega_closed_seam(layer.attn_hc, state, extend=local_boundary.extend)
     residual = state.residual
     x = mhc.combine(layer.attn_hc, state)
     precomputed = state.stats
