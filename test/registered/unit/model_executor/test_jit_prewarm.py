@@ -169,6 +169,10 @@ class TestJitPrewarm(unittest.TestCase):
             mock.patch(
                 "sglang.srt.configs.model_config.is_deepseek_dsa", return_value=False
             ),
+            mock.patch(
+                "sglang.srt.runtime_context.get_spec",
+                return_value=SimpleNamespace(speculative_algorithm=None),
+            ),
             mock.patch.object(jit_prewarm.importlib, "import_module") as load,
         ):
             self.assertEqual(jit_prewarm.collect_builders(_INPUTS), [])
@@ -231,6 +235,9 @@ class TestJitPrewarm(unittest.TestCase):
                 torch.tensor([4.0]),
             )
 
+
+class TestJitPrewarmProviders(unittest.TestCase):
+    # Outside TestJitPrewarm: its fake CUDA device breaks the provider imports.
     def test_providers_resolve(self):
         for entry in jit_prewarm.PROVIDERS:
             path = entry.path

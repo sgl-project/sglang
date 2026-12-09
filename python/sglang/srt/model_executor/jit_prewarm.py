@@ -65,6 +65,26 @@ def _dsa_topk_enabled(inputs: JitPrewarmInputs) -> bool:
     )
 
 
+def _eagle_enabled(_: JitPrewarmInputs) -> bool:
+    from sglang.srt.runtime_context import get_spec
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    return SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm).is_eagle()
+
+
+def _activation_enabled(inputs: JitPrewarmInputs) -> bool:
+    model = inputs.model_config
+    return (
+        getattr(model, "model_impl", None) in ("auto", "sglang")
+        and bool(getattr(model.hf_config, "architectures", None))
+        and model.hf_config.architectures[0]
+        in {"LlamaForCausalLM", "Qwen2ForCausalLM", "Qwen3ForCausalLM"}
+        and model.quantization is None
+        and getattr(model.hf_text_config, "hidden_act", None) == "silu"
+        and model.dtype in (torch.bfloat16, torch.float16)
+    )
+
+
 PROVIDERS = (
     Provider(
         "sglang.srt.mem_cache.pool_host.jit_kernels:hicache_jit_prewarm_builders",
@@ -75,6 +95,16 @@ PROVIDERS = (
         "sglang.srt.layers.attention.dsa.dsa_topk_backend:dsa_topk_jit_prewarm_builders",
         weight=40,
         enabled=_dsa_topk_enabled,
+    ),
+    Provider(
+        "sglang.srt.layers.activation:activation_jit_prewarm_builders",
+        weight=8,
+        enabled=_activation_enabled,
+    ),
+    Provider(
+        "sglang.srt.speculative.eagle_utils:eagle_tree_jit_prewarm_builders",
+        weight=5,
+        enabled=_eagle_enabled,
     ),
 )
 

@@ -65,10 +65,14 @@ _jit_act_max_vec_bytes: Optional[int] = None
 
 
 def _jit_act_supported(out: torch.Tensor) -> bool:
+    return _jit_act_shape_supported(out.shape[-1], out.dtype)
+
+
+def _jit_act_shape_supported(width: int, dtype: torch.dtype) -> bool:
     global _jit_act_max_vec_bytes
     if _jit_act_max_vec_bytes is None:
         _jit_act_max_vec_bytes = current_arch().cuda.max_vec_bytes
-    return out.shape[-1] % (_jit_act_max_vec_bytes // out.dtype.itemsize) == 0
+    return width % (_jit_act_max_vec_bytes // dtype.itemsize) == 0
 
 
 if _is_cuda:
@@ -581,3 +585,33 @@ def get_cross_encoder_activation_function(config: PretrainedConfig):
     else:
         # adapt bge-reranker
         return nn.Identity()
+
+
+def activation_jit_prewarm_builders(inputs) -> list:
+    """`jit_prewarm` provider: the JIT activation module of the model dtype.
+
+    Dense, unquantized SiLU MLPs use ``SiluAndMul`` on the unfused path.
+    """
+    import functools
+
+    from sglang.srt.model_executor.jit_prewarm import _activation_enabled
+
+    model_config = inputs.model_config
+    if not _is_cuda or not _activation_enabled(inputs):
+        return []
+    tp_size = get_parallel().tp_size
+    intermediate_size = model_config.hf_text_config.intermediate_size
+    op = SiluAndMul()
+    forward = op._forward_method or op._resolve_forward_method()
+    if (
+        forward != op.forward_cuda
+        or current_arch().cuda is None
+        or intermediate_size % tp_size
+        or not _jit_act_shape_supported(
+            intermediate_size // tp_size, model_config.dtype
+        )
+    ):
+        return []
+    from sglang.kernels.ops.activation.activation import activation_module
+
+    return [functools.partial(activation_module, model_config.dtype, fast_math=True)]
