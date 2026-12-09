@@ -27,6 +27,7 @@ from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import (
 )
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
     TokenSpaceProcessStrategy,
+    concat_media_features,
 )
 from sglang.srt.multimodal.token_space_mm_process.processor import (
     TokenSpaceProcessor,
@@ -497,6 +498,38 @@ class TestRetryOnCpuAfterGpuOom(CustomTestCase):
                 device="cuda:0",
             )
         self.assertEqual(calls, ["cuda:0"])
+
+    def test_merge_unites_mixed_device_features_on_cpu(self):
+        """A CPU-recovered item merges with its transport-resident siblings:
+        the mixed field is united on the CPU instead of failing torch.cat."""
+
+        class _GpuResident(torch.Tensor):
+            # A CPU-only stand-in for a sibling the transport keeps on the GPU.
+            @property
+            def device(self):
+                return torch.device("cuda:0")
+
+            def cpu(self):
+                return torch.Tensor(self.tolist())
+
+        gpu_resident = torch.ones(2, 2).as_subclass(_GpuResident)
+        recovered = torch.full((2, 2), 2.0)
+        merged = concat_media_features(
+            [
+                {
+                    "pixel_values_videos": gpu_resident,
+                    "video_grid_thw": torch.tensor([[1, 2, 2]]),
+                },
+                {
+                    "pixel_values_videos": recovered,
+                    "video_grid_thw": torch.tensor([[1, 2, 2]]),
+                },
+            ]
+        )
+        self.assertEqual(merged["pixel_values_videos"].device.type, "cpu")
+        self.assertEqual(merged["pixel_values_videos"].shape, (4, 2))
+        self.assertTrue(torch.equal(merged["pixel_values_videos"][2:], recovered))
+        self.assertEqual(merged["video_grid_thw"].shape, (2, 3))
 
     def test_gpu_oom_retries_on_cpu(self):
         """A processor that sets nothing retries on CPU; GLM-V did not and
