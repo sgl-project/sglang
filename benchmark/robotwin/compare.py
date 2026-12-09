@@ -134,12 +134,13 @@ def _report(pairs: list[tuple], *, args, same_noise: bool) -> dict:
 
 
 def _print_report(report: dict) -> None:
-    print(f"{'task':32s} {'base':>6s} {'cand':>6s} {'lost':>5s} {'gained':>6s}")
+    print(f"{'task':32s} {'base':>9s} {'cand':>9s} {'lost':>5s} {'gained':>6s}")
     for row in report["per_task"]:
         if row["lost"] or row["gained"]:
+            base = f"{row['baseline']}/{row['episodes']}"
+            cand = f"{row['candidate']}/{row['episodes']}"
             print(
-                f"{row['task']:32s} {row['baseline']:3d}/{row['episodes']:<3d}"
-                f"{row['candidate']:3d}/{row['episodes']:<3d}"
+                f"{row['task']:32s} {base:>9s} {cand:>9s} "
                 f"{row['lost']:5d} {row['gained']:6d}"
             )
     low, high = report["interval"]
