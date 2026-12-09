@@ -281,6 +281,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     Owns: static input buffers (DecodeInputBuffers), capture-bs list,
     attention backend, two-batch-overlap plugin, DeepEP adapter, and the
     pluggable self.backend that handles the actual capture/replay.
+
+    Subclasses outside SGLang override private methods, so keep their signatures
+    and call points: the NVIDIA megakernel's DSpark graph runners (installed through
+    ``ModelRunner.decode_graph_runner_cls``) override ``_private_input_slots``,
+    ``_init_capture_attn_metadata``, ``_run_in_graph_metadata_prep``,
+    ``_run_capture_tail_hooks``, ``_glue_key``, ``_take_staged_inputs``,
+    ``_init_replay_attn_metadata`` and ``_process_output_after_replay``.
     """
 
     _restage_skip = False
