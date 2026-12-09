@@ -1,4 +1,4 @@
-"""Unit tests for byte-bounded GPU chunking of Qwen-VL image preprocessing."""
+"""Unit tests for Qwen-VL image preprocessing (GPU chunking) and the pixel transport dtype."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -11,7 +11,14 @@ from unittest.mock import patch
 import torch
 from PIL import Image
 
-from sglang.srt.multimodal.processors import qwen_vl
+from sglang.srt.managers import multimodal_processor
+from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors import base_processor, kimi_k3, qwen_vl
+from sglang.srt.multimodal.processors.base_processor import (
+    _pixel_values_transport_dtype,
+)
 from sglang.srt.multimodal.processors.qwen_vl import (
     QwenVLImageProcessor,
     _chunk_by_byte_budget,
@@ -71,9 +78,9 @@ class TestChunkedRun(CustomTestCase):
         self.assertEqual(len(calls), 3)
         self.assertTrue(all(d == "cpu" for _, d in calls))
         self.assertEqual(g.shape, (3, 3))
-        self.assertEqual(f.shape[0], 12)
+        self.assertEqual([feature.shape[0] for feature in f], [4, 4, 4])
 
-    def test_multi_chunk_on_gpu_joined_on_cpu(self):
+    def test_multi_chunk_on_gpu_returns_a_cpu_feature_per_image(self):
         proc, calls = self._make()
         per = qwen_vl._estimate_preprocess_bytes(
             Image.new("RGB", (64, 64)),
@@ -87,7 +94,8 @@ class TestChunkedRun(CustomTestCase):
             )
         self.assertEqual([n for n, _ in calls], [2, 2, 1])
         self.assertEqual(g.shape, (5, 3))
-        self.assertEqual(f.device.type, "cpu")
+        self.assertEqual([feature.device.type for feature in f], ["cpu"] * 5)
+        self.assertEqual([feature[0, 0].item() for feature in f], [0, 1, 0, 1, 0])
 
     def test_oom_falls_back_to_cpu(self):
         proc, calls = self._make(fail_on_gpu=True)
@@ -133,6 +141,177 @@ class TestChunkedRun(CustomTestCase):
                 self._processor(), self._entries(2), {}, "cuda:0"
             )
         self.assertEqual([d for _, d in calls], ["cuda:0"])
+
+
+class TestPixelValuesTransportDtype(CustomTestCase):
+    def _make(self, model_dtype):
+        proc = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        proc._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
+        proc._feature_transport = SimpleNamespace(keep_mm_features_on_device=False)
+        proc.precompute_hash_before_cpu_transfer = False
+        proc.FEATURE_NAMES = ["pixel_values", "pixel_values_videos", "input_features"]
+        proc.processor_fingerprint = "test"
+        return proc
+
+    @staticmethod
+    def _pixels():
+        # Normalized 8-bit pixels, as the image processor emits; most are not
+        # representable in 16 bits, so the cast must round.
+        u8 = torch.randint(
+            0, 256, (64, 1536), generator=torch.Generator().manual_seed(0)
+        )
+        return (u8.to(torch.float32) / 255.0 - 0.5) / 0.5
+
+    def test_early_cast_matches_the_vision_tower_cast(self):
+        """Pixels cast before transport must reach the vision tower with the
+        bits the scheduler-side cast to the model dtype would have produced."""
+        pixels = self._pixels()
+        for dtype in (torch.bfloat16, torch.float16):
+            expected = materialize_multimodal_features(
+                [pixels], device=torch.device("cpu"), dtype=dtype
+            )
+            proc = self._make(dtype)
+            processor = SimpleNamespace(
+                image_processor=lambda **_: {
+                    "pixel_values": pixels,
+                    "image_grid_thw": torch.tensor([[1, 8, 8]]),
+                }
+            )
+            artifact_pixels, _ = proc._run_image_processor(processor, [], {}, None)
+            output = {
+                "pixel_values": pixels,
+                "pixel_values_videos": pixels,
+                "input_features": pixels,
+            }
+            proc._move_processor_output_to_cpu(output)
+            self.assertIs(output["input_features"], pixels)
+            items = [
+                MultimodalDataItem(modality=modality, feature=pixels)
+                for modality in (Modality.IMAGE, Modality.VIDEO, Modality.AUDIO)
+            ]
+            image, video, audio = proc._postprocess_mm_items_before_transport(
+                items, images=None
+            )
+            for sent in (
+                artifact_pixels,
+                output["pixel_values"],
+                output["pixel_values_videos"],
+                image.feature,
+                video.feature,
+            ):
+                with self.subTest(dtype=dtype):
+                    self.assertEqual(sent.dtype, dtype)
+                    received = materialize_multimodal_features(
+                        [sent], device=torch.device("cpu"), dtype=dtype
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            received.view(torch.int16), expected.view(torch.int16)
+                        )
+                    )
+            self.assertIs(audio.feature, pixels)
+
+    def test_full_precision_model_keeps_fp32_pixels(self):
+        pixels = self._pixels()
+        for model_dtype in (torch.float32, None):
+            proc = self._make(model_dtype)
+            (item,) = proc._postprocess_mm_items_before_transport(
+                [MultimodalDataItem(modality=Modality.IMAGE, feature=pixels)],
+                images=None,
+            )
+            self.assertIs(item.feature, pixels)
+
+    @staticmethod
+    def _bind(base_gpu_id, device_sms):
+        """Build a processor through get_mm_processor on visible GPUs with these
+        compute capabilities; an ordinal past the last one is not a device."""
+
+        class ExplicitConstructor(QwenVLImageProcessor):
+            def __init__(self, hf_config, server_args, _processor, transport_mode):
+                pass
+
+        with (
+            patch.object(
+                multimodal_processor,
+                "get_mm_processor_cls",
+                return_value=ExplicitConstructor,
+            ),
+            patch.object(base_processor, "is_cuda", return_value=True),
+            patch.object(torch.cuda, "device_count", return_value=len(device_sms)),
+            patch.object(
+                base_processor, "get_device_sm", side_effect=device_sms.__getitem__
+            ),
+        ):
+            return multimodal_processor.get_mm_processor(
+                hf_config=None,
+                server_args=SimpleNamespace(base_gpu_id=base_gpu_id),
+                processor=None,
+                transport_mode=None,
+                model_config=SimpleNamespace(dtype=torch.bfloat16),
+            )
+
+    def test_get_mm_processor_binds_model_dtype_after_construction(self):
+        """A processor whose constructor takes no extra keyword arguments still
+        builds, and without the model dtype it silently keeps sending fp32."""
+        proc = self._bind(base_gpu_id=1, device_sms=[90, 80])
+        self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
+
+    @staticmethod
+    def _kimi_processor():
+        proc = kimi_k3.KimiK3ImageProcessor.__new__(kimi_k3.KimiK3ImageProcessor)
+        proc._feature_transport = SimpleNamespace(mm_feature_transport="cpu")
+        proc._processor = SimpleNamespace(
+            preprocess_config=SimpleNamespace(
+                patch_size=14,
+                merge_kernel_size=2,
+                in_patch_limit=450,
+                patch_limit_on_one_side=512,
+                fixed_output_tokens=None,
+            )
+        )
+        return proc
+
+    def test_kimi_deferral_ignores_the_transport_dtype(self):
+        """Which images Kimi-K3 defers to the scheduler stays as before the
+        cast: the cutoff counts fp32 pixel values whatever dtype they travel in."""
+        proc = self._kimi_processor()
+        # Both resize to 296x296 and pad to 308x308, 1.1 MB of fp32 pixel values.
+        # The RGB image's raw 0.9 MB is smaller, the palette image's 12 MB larger.
+        images = {
+            "RGB": Image.new("RGB", (560, 560)),
+            "P": Image.new("P", (2000, 2000)),
+        }
+        with patch.object(kimi_k3, "is_cuda", return_value=True):
+            for dtype in (None, torch.bfloat16, torch.float16):
+                proc._pixel_values_dtype = dtype
+                for mode, image in images.items():
+                    with self.subTest(dtype=dtype, mode=mode):
+                        self.assertIs(
+                            proc._should_defer_gpu_preprocessing([image]), mode == "RGB"
+                        )
+
+    def test_fp16_transport_needs_no_device_probe(self):
+        with patch.object(base_processor, "is_cuda", side_effect=AssertionError):
+            self.assertIs(_pixel_values_transport_dtype(torch.float16), torch.float16)
+
+    def test_any_pre_sm80_gpu_keeps_fp32_pixels_for_bf16_model(self):
+        """Below sm80 the runner computes a bf16 checkpoint in fp16, so pixels
+        rounded to bf16 first would reach its vision tower with other bits. A
+        request may reach any visible GPU, e.g. a T4 behind a second DP replica;
+        an idle one costs only the fp32 transport the processor used before."""
+        for base_gpu_id in (0, 1):
+            with (
+                self.subTest(base_gpu_id=base_gpu_id),
+                self.assertLogs(base_processor.logger, "INFO"),
+            ):
+                proc = self._bind(base_gpu_id, device_sms=[80, 75])
+                self.assertIsNone(proc._pixel_values_dtype)
+
+    def test_receiver_with_one_visible_gpu_ignores_base_gpu_id(self):
+        """A scheduler-side receiver started with one visible device per process
+        sees only cuda:0, whatever --base-gpu-id says."""
+        proc = self._bind(base_gpu_id=1, device_sms=[90])
+        self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
 
 
 if __name__ == "__main__":

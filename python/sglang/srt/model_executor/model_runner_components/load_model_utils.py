@@ -404,7 +404,7 @@ def load_model_with_memory_saver(
                     get_exec().offload.ple_offload_dir
                 )
             else:
-                from sglang.srt.models.qwen4_exp_ple_table import (
+                from sglang.srt.layers.ple_host_table import (
                     check_file_backend_supported,
                     default_ple_table_dir,
                 )
