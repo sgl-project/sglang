@@ -403,6 +403,8 @@ class TestPrefillReleaseAfterDrain(CustomTestCase):
             with (
                 self.subTest(drain=drain),
                 envs.SGLANG_ENABLE_DISAGG_PREFILL_RELEASE_AFTER_DRAIN.override(drain),
+                # Only the worker dropping its count may end the wait.
+                envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.override(600),
             ):
                 manager = _manager()
                 TestMooncakeAbortNotification._prepare_worker(self, manager)
@@ -438,14 +440,19 @@ class TestPrefillReleaseAfterDrain(CustomTestCase):
                 scheduler.feed_watchdog = MagicMock()
                 scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
                 scheduler.request_retirer = MagicMock()
-                read_at_release = []
+                counted_at_release = []
                 scheduler.request_retirer.release.side_effect = lambda *args, **kwargs: (
-                    read_at_release.append(read_done.is_set())
+                    counted_at_release.append(manager.awaits_dequeued_chunk(ROOM))
                 )
-                sleep = time.sleep
+                sleep, sleeps = time.sleep, []
 
+                # The read ends at the wait's second sleep: a wait that gives up
+                # after one releases under it.
                 def chunk_ends(interval):
-                    read_done.set()
+                    sleeps.append(interval)
+                    self.assertLess(len(sleeps), 100000, "the count never fell")
+                    if len(sleeps) == 2:
+                        read_done.set()
                     sleep(interval)
 
                 with (
@@ -464,8 +471,9 @@ class TestPrefillReleaseAfterDrain(CustomTestCase):
                     )
                     self.assertNotIn(ROOM, manager.request_status)
                     scheduler._release_failed_transfer_req(req)
-                # Off, the rows are freed while the first chunk is still read.
-                self.assertEqual(read_at_release, [drain])
+                # On, the worker's count is zero at the release. Off, the rows
+                # are freed while the first chunk is still read.
+                self.assertEqual(counted_at_release, [not drain])
 
                 read_done.set()
                 worker.join(timeout=10)
