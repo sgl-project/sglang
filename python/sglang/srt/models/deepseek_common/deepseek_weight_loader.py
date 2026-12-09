@@ -67,14 +67,15 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_npu,
     _is_sail,
     _is_xpu,
-    _use_aiter_gfx95,
     awq_dequantize_func,
     enable_nextn_moe_bf16_cast_to_fp8,
     fuse_qkv_a_proj_tensors,
     is_wint4afp8_or_wint4a16_config,
 )
 from sglang.srt.utils import log_info_on_rank0
+from sglang.srt.utils.aiter import use_aiter_gfx95
 
+_use_aiter_gfx95 = use_aiter_gfx95()
 if _use_aiter_gfx95:
     from sglang.srt.layers.quantization.quark.utils import quark_post_load_weights
 

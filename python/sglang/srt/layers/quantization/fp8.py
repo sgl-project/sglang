@@ -61,8 +61,6 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.fp8_utils import (
     _deepgemm_block_fp8_supported,
-    _use_aiter_bpreshuffle_gfx95,
-    _use_aiter_gfx942,
     aiter_mxfp8_gfx1250_block_fp8_linear,
     apply_fp8_linear,
     block_fp8_scale_to_e8m0_128,
@@ -95,7 +93,7 @@ from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_VALUES
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     check_lora_marlin_fp8_moe_layer,
     prepare_fp8_layer_for_marlin,
-    repack_moe_fp8_layer_for_marlin,
+    prepare_moe_fp8_layer_for_marlin,
 )
 from sglang.srt.layers.quantization.mxfp8_block_convert import (
     mxfp8_block_convert_required,
@@ -143,13 +141,14 @@ from sglang.srt.utils import (
     print_warning_once,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 
 if TYPE_CHECKING:
     from sglang.srt.layers.linear import LinearBase
     from sglang.srt.layers.moe.moe_runner.aiter import AiterMoeQuantInfo
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
     from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config
-    from sglang.srt.models.utils import WeightsMapper
+    from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
@@ -175,7 +174,9 @@ _mxfp8_to_block_fp8_required = mxfp8_block_convert_required() or get_bool_env_va
     "SGLANG_FORCE_MXFP8_BLOCK_CONVERT"
 )
 _use_hip_int4 = get_bool_env_var("SGLANG_INT4_WEIGHT") and _is_hip
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
+_use_aiter_gfx942 = _use_aiter and _is_gfx942_supported
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 
@@ -3149,7 +3150,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             self.process_weights_hip_scale_padding(layer)
 
     def _process_weights_for_marlin(self, layer: Module) -> None:
-        if self.use_mxfp8 and not self.quant_config.is_checkpoint_fp8_serialized:
+        if not self.use_mxfp8:
+            prepare_moe_fp8_layer_for_marlin(
+                layer, self.weight_block_size, torch.bfloat16
+            )
+            return
+        if not self.quant_config.is_checkpoint_fp8_serialized:
             # Online MXFP8 uses the serialized checkpoint layout before repacking.
             for name in ("w13", "w2"):
                 weight = getattr(layer, f"{name}_weight").data
@@ -3167,12 +3173,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     f"{name}_weight_scale_inv",
                     Parameter(scale.view(experts, rows, k // 32), requires_grad=False),
                 )
-        repack_moe_fp8_layer_for_marlin(
-            layer,
-            "mxfp8" if self.use_mxfp8 else "block",
-            scales="weight_scale_inv",
-            block_n=None if self.use_mxfp8 else self.weight_block_size[0],
-        )
+        # BF16 Marlin scales are faster than the E8M0-scale kernel.
+        prepare_moe_fp8_layer_for_marlin(layer, [1, 32], torch.bfloat16)
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if self.use_marlin:

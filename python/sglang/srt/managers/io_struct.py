@@ -2165,6 +2165,58 @@ class FlushCacheReqOutput(BaseReq, kw_only=True):
     message: str = ""
 
 
+class CheckpointReqType(Enum):
+    # Also reports whether PREPARE would be refused, changing nothing.
+    STATE = 1
+    # Release the KV cache once the paused scheduler drains.
+    PREPARE = 2
+    RESTORE = 3
+
+
+class CheckpointState(str, Enum):
+    """Process checkpoint state of a scheduler. It serves only while RUNNING
+    and may go through the cycle any number of times."""
+
+    RUNNING = "running"
+    PREPARING = "preparing"
+    # Safe to capture.
+    PREPARED = "prepared"
+    # Only across ranks, while some restored and others are still prepared.
+    RESTORING = "restoring"
+    FAILED = "failed"
+
+
+class CheckpointReqInput(BaseReq, kw_only=True):
+    req_type: CheckpointReqType = CheckpointReqType.STATE
+    # A step the first pipeline stage sends to every stage, not a caller's request.
+    pp_probe: bool = False
+
+
+class CheckpointReqOutput(BaseReq, kw_only=True):
+    # False when the request was refused, with nothing changed.
+    success: bool
+    # Why it was refused, or why preparing or restoring failed.
+    message: str = ""
+    state: CheckpointState
+
+    @staticmethod
+    def merge(outputs: List[CheckpointReqOutput]) -> CheckpointReqOutput:
+        """One output for several ranks, which may be mid-transition. Failed if
+        any failed, otherwise the state all share or the transition."""
+        states = {out.state for out in outputs}
+        if CheckpointState.FAILED in states:
+            state = CheckpointState.FAILED
+        elif len(states) == 1:
+            state = states.pop()
+        elif CheckpointState.PREPARING in states:
+            state = CheckpointState.PREPARING
+        else:
+            state = CheckpointState.RESTORING
+        refused = [out for out in outputs if not out.success]
+        message = next((out.message for out in refused or outputs if out.message), "")
+        return CheckpointReqOutput(success=not refused, message=message, state=state)
+
+
 class AddExternalCorpusReqInput(BaseReq, kw_only=True):
     corpus_id: Optional[str] = None
     file_path: Optional[str] = None
@@ -2647,6 +2699,8 @@ class AbortReq(BaseReq, kw_only=True):
     abort_message: Optional[str] = None
     weight_versions: Optional[WeightVersionSpans] = None
     prefill_weight_versions: Optional[WeightVersionSpans] = None
+    # The sending tokenizer worker does not hold this rid; read only by the router.
+    from_non_owner: bool = False
 
     def __post_init__(self):
         # FIXME: This is a hack to keep the same with the old code

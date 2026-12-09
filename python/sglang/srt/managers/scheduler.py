@@ -168,6 +168,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     BeginWeightUpdateReqInput,
+    CheckpointReqInput,
     CheckWeightsReqInput,
     ClearHiCacheReqInput,
     ClearHiCacheReqOutput,
@@ -278,6 +279,9 @@ from sglang.srt.managers.schedule_policy import (
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     get_batch_result_processor_class,
 )
+from sglang.srt.managers.scheduler_components.checkpoint_manager import (
+    SchedulerCheckpointManager,
+)
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
@@ -357,7 +361,6 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 )
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
-from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.managers.utils import (
     EmbeddingBatchResult,
     GenerationBatchResult,
@@ -552,6 +555,8 @@ class Scheduler(
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
+    # The reason the abort recorded in `_pending_chunked_abort_req` came with, if any.
+    _pending_chunked_abort_reason: Optional[FINISH_ABORT] = None
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
@@ -769,9 +774,6 @@ class Scheduler(
 
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
-        self.metrics_reporter.shortest_prefill_load_scaling = (
-            self.policy.shortest_prefill_load_scaling
-        )
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -815,6 +817,7 @@ class Scheduler(
         self.check_truncation_align_fits_chunk()
 
         self.init_weight_updater()
+        self.init_checkpoint_manager()
 
         # Init request dispatcher
         self.init_request_dispatcher()
@@ -1390,18 +1393,7 @@ class Scheduler(
             _,
             _,
         ) = self.tp_worker.get_worker_info()
-        # DFlash auto-enables the legacy formula; other workloads opt in via
-        # --min-free-slots-delay. Built independently of the prefill delayer.
-        self.min_free_slots_delayer: Optional[MinFreeSlotsDelayer] = None
-        min_free_slots = resolve_min_free_slots(
-            get_schedule().min_free_slots_delay,
-            self.max_running_requests,
-            is_dflash_family=self.spec_algorithm.is_dflash_family(),
-        )
-        if min_free_slots is not None:
-            self.min_free_slots_delayer = MinFreeSlotsDelayer(
-                min_free_slots=min_free_slots
-            )
+        # Must precede resolve_min_free_slots, which sizes its threshold to it.
         if not get_parallel().pp_max_micro_batch_size:
             get_context().override(
                 "scheduler.pp_max_micro_batch_size_default",
@@ -1409,6 +1401,7 @@ class Scheduler(
                     self.max_running_requests // get_parallel().pp_size, 1
                 ),
             )
+        self.init_min_free_slots_delayer()
 
         self.tp_group = get_parallel().tp_group
         self.tp_cpu_group = self.tp_group.cpu_group
@@ -1693,13 +1686,6 @@ class Scheduler(
             uniboost_rank_invariant=get_parallel().tp_size > 1
             or get_parallel().pp_size > 1,
             uniboost_step_clock=lambda: self.forward_ct,
-            shortest_prefill_load_scaling=ShortestPrefillLoadScaling.resolve(
-                chunked_prefill_size=self.chunked_prefill_size,
-                halving_chunks=get_schedule().shortest_prefill_boundary_halving_chunks,
-                decay_start_chunks=get_schedule().shortest_prefill_boundary_decay_start_chunks,
-                budget_min_ratio=get_schedule().shortest_prefill_budget_min_ratio,
-                budget_doubling_chunks=get_schedule().shortest_prefill_budget_doubling_chunks,
-            ),
         )
         self.policy._on_bounded_state_change = lambda active: (
             self.waiting_queue.set_on_leave(
@@ -2194,6 +2180,7 @@ class Scheduler(
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
                 (FlushCacheReqInput, self.flush_wrapper.handle),
+                (CheckpointReqInput, self.checkpoint_manager.handle),
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                 (UpdateCacheLinkerReqInput, self.update_cache_linker_wrapped),
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
@@ -2701,6 +2688,7 @@ class Scheduler(
             self._linker_ingress_pending = None
 
         self.flush_wrapper.check_pending()
+        self.checkpoint_manager.check_pending()
         if self.external_corpus_manager is not None:
             self.external_corpus_manager.check_pending_load()
 
@@ -2890,6 +2878,19 @@ class Scheduler(
             is_fully_idle=self.is_fully_idle,
             scheduler=self,
             metrics_collector=self.metrics_collector,
+        )
+
+    def init_checkpoint_manager(self) -> None:
+        self.checkpoint_manager = SchedulerCheckpointManager(
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            offload_tags=self.weight_updater.offload_tags,
+            is_engine_paused=lambda: self.pause_state.paused,
+            is_fully_idle=self.is_fully_idle,
+            release_memory_occupation=self.weight_updater.release_memory_occupation,
+            resume_memory_occupation=self.weight_updater.resume_memory_occupation,
+            all_gather_object=control_request_all_gather_object,
+            send_output=self.send_control_output,
+            pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
         )
 
     def init_lora_drainer(self) -> None:
@@ -3470,6 +3471,7 @@ class Scheduler(
             checkpoint_interval=self.tree_cache.window_checkpoint_interval(),
             # Admission cuts a chunk on this alignment, so no smaller chunk runs.
             chunk_align=self.truncation_align_size,
+            shares_prefixes=retirement.shares_prefixes,
         )
         if max_new_tokens is None or (prefill_handoff and max_new_tokens < 1):
             req.set_finish_with_abort(
@@ -4765,6 +4767,8 @@ class Scheduler(
         if req is None or req.pp_linker_verdict_pending:
             # A held chunk still owns the forward rows its verdict reports on.
             return
+        abort_reason = self._pending_chunked_abort_reason
+        self._pending_chunked_abort_reason = None
         if self.chunked_req is not req:
             # Already past chunked prefill; the running-batch abort path handles
             # it. Drop the marker once the request is actually gone.
@@ -4774,10 +4778,17 @@ class Scheduler(
             # The request moved to another scheduler queue after abort_request
             # deferred it, so retry against its current location.
             self._pending_chunked_abort_req = None
-            self.abort_request(AbortReq(rid=req.rid))
+            self.abort_request(
+                AbortReq(
+                    rid=req.rid,
+                    finished_reason=abort_reason and abort_reason.to_json(),
+                    abort_message=abort_reason and abort_reason.message,
+                )
+            )
             return
 
-        reason = req.discard_output_reason or FINISH_ABORT("Aborted")
+        sent_reason = req.discard_output_reason or abort_reason
+        reason = sent_reason or FINISH_ABORT("Aborted")
         prepare_abort(req, reason.message, reason.status_code)
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
         req.clear_requested_finish()
@@ -4785,7 +4796,7 @@ class Scheduler(
             self.release_prefill_sender(req, abort_sender=True)
         # A client abort leaves the message to the tokenizer.
         self.request_retirer.abort(
-            req, finished_reason=req.discard_output_reason and reason.to_json()
+            req, finished_reason=sent_reason and reason.to_json()
         )
 
         self._pending_chunked_abort_req = None
@@ -5004,6 +5015,22 @@ class Scheduler(
             set_schedule_time_batch(ret)
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    def init_min_free_slots_delayer(self):
+        # DFlash auto-enables the legacy formula; other workloads opt in via
+        # --min-free-slots-delay. Built independently of the prefill delayer.
+        # Re-run when pp_max_micro_batch_size changes, which sizes the default.
+        self.min_free_slots_delayer: Optional[MinFreeSlotsDelayer] = None
+        min_free_slots = resolve_min_free_slots(
+            get_schedule().min_free_slots_delay,
+            self.max_running_requests,
+            is_dflash_family=self.spec_algorithm.is_dflash_family(),
+            admission_cap=get_parallel().pp_max_micro_batch_size,
+        )
+        if min_free_slots is not None:
+            self.min_free_slots_delayer = MinFreeSlotsDelayer(
+                min_free_slots=min_free_slots
+            )
 
     def get_num_allocatable_reqs(
         self,
@@ -5226,7 +5253,6 @@ class Scheduler(
                     if self.disagg_prefill_bootstrap_queue is not None
                     else []
                 ),
-                chunked_req=self.chunked_req,
             )
         )
 
@@ -5255,14 +5281,6 @@ class Scheduler(
                 chunked_prefill_size = dynamic_size
         max_prefill_tokens = self.max_prefill_tokens
         num_mixed_decode_tokens = running_bs if self.is_mixed_chunk else 0
-        token_budget = self.policy.prefill_token_budget(
-            page_size=self.page_size, align=self.truncation_align_size
-        )
-        if token_budget is not None:
-            # The budget counts prefill tokens; the adder takes the decode rows out.
-            token_budget += num_mixed_decode_tokens
-            chunked_prefill_size = min(chunked_prefill_size, token_budget)
-            max_prefill_tokens = min(max_prefill_tokens, token_budget)
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -5333,7 +5351,17 @@ class Scheduler(
                 )
 
         mamba_allocator = self.token_to_kv_pool_allocator.state_slots
-        if mamba_allocator is not None:
+        # State-aware admission binds copy-on-write slots with the request row.
+        state_aware_admission = (
+            getattr(getattr(adder, "memory_budget", None), "has_state_slots", False)
+            is True
+        )
+        use_mamba_alloc_group = (
+            mamba_allocator is not None
+            and not state_aware_admission
+            and not shares_memory(self.token_to_kv_pool_allocator)
+        )
+        if use_mamba_alloc_group:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # A parked chunk found no budget in this pass: admit no one ahead of it,
@@ -5365,13 +5393,6 @@ class Scheduler(
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
-                break
-            # Beside a continuing chunk, admission stops at the first request the
-            # shortest-prefill class boundary orders by arrival.
-            if (
-                self.chunked_req is not None
-                and not self.policy.can_join_continuing_chunk(req)
-            ):
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 if bounded_active:
@@ -5438,10 +5459,12 @@ class Scheduler(
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
 
-            # On a shared memory the match takes no state slot: admission prices
-            # it, and the slot is bound with the row. A request this pass leaves
-            # queued drops the copy its match staged.
-            defer_cow_slot = shares_memory(self.token_to_kv_pool_allocator)
+            # On a shared memory or state-aware pool, the match takes no state
+            # slot: admission prices it, and the slot is bound with the row. A
+            # request this pass leaves queued drops the copy its match staged.
+            defer_cow_slot = state_aware_admission or shares_memory(
+                self.token_to_kv_pool_allocator
+            )
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
             if adder.should_defer(req):
                 if defer_cow_slot:
@@ -5513,7 +5536,7 @@ class Scheduler(
                 ),
             )
 
-        if mamba_allocator is not None:
+        if use_mamba_alloc_group:
             mamba_allocator.alloc_group_end()
 
         # Update waiting queue
@@ -7282,6 +7305,15 @@ class Scheduler(
         if (chunked_req := self.chunked_req) is not None:
             if recv_req.matches(chunked_req.rid):
                 self._pending_chunked_abort_req = chunked_req
+                if recv_req.rid != chunked_req.rid:
+                    # Matched by prefix only: the reason belongs to another
+                    # request, so keep whatever this one already recorded.
+                    return
+                reason = recv_req.finished_reason
+                self._pending_chunked_abort_reason = reason and FINISH_ABORT(
+                    message=reason.get("message"),
+                    status_code=reason.get("status_code"),
+                )
 
     def abort_request(self, recv_req: AbortReq):
         # Encoder waiters were already aborted in arrival order by
