@@ -309,7 +309,9 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
                     sched = Scheduler.__new__(Scheduler)
                     sched.init_pp_loop_state = Mock()
                     sched.pp_loop_size = 1
-                    sched.pp_group = SimpleNamespace(cpu_group=object())
+                    sched.pp_group = SimpleNamespace(
+                        cpu_group=object(), is_last_rank=False
+                    )
                     sched.increment_scheduler_iterations = Mock(
                         side_effect=StopIteration
                     )
@@ -340,6 +342,10 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
                     all_gather.assert_called_once()
                     self.assertEqual(sched.disagg_prefill_early_send_on, all(votes))
                     self.assertEqual(sched._pp_pd_local_result_on, not any(votes))
+                    # An earlier stage then leaves decode's aux to the last one.
+                    self.assertEqual(
+                        sched.disagg_prefill_leaves_aux_to_last_stage, not any(votes)
+                    )
 
 
 class _SendBookkeeping(CommonKVManager):

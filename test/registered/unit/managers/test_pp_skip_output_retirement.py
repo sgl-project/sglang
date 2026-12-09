@@ -401,6 +401,7 @@ class TestLocalResult(CustomTestCase):
         stage, forward_stream, order = _run_loop(True, kv_writes)
         completion = order[0]
         self.assertEqual(order[1:], ["result", "release"])
+        self.assertIs(stage.disagg_prefill_leaves_aux_to_last_stage, False)
         self.assertIs(completion.stream, stage.copy_stream)
         ready, forward_done = completion.after
         self.assertIs(forward_done, stage.mb_metadata[0].forward_done)
@@ -416,6 +417,7 @@ class TestLocalResult(CustomTestCase):
         stage, forward_stream, order = _run_loop(False, ["this stage's layers"])
         completion = order[0]
         self.assertEqual(order[1:], ["result", "release"])
+        self.assertIs(stage.disagg_prefill_leaves_aux_to_last_stage, True)
         (forward_done,) = completion.after
         self.assertIs(forward_done, stage.mb_metadata[0].forward_done)
         self.assertIs(forward_done.stream, forward_stream)
@@ -467,12 +469,12 @@ class TestLocalResult(CustomTestCase):
                 return stage._pp_pd_local_result_enabled()
 
         self.assertTrue(vote())
+        # A request parked on its bootstrap leaves the aux to the last stage too.
+        self.assertTrue(vote(policy="prefill_complete"))
         for override in (
             dict(env=False),
             # Only the Mooncake sender can leave the aux to another stage.
             dict(backend="nixl"),
-            # A parked request sends its last chunk, and the aux, after its result.
-            dict(policy="prefill_complete"),
             dict(checksum=object()),
             dict(spec_relay=True),
             dict(routed_experts=True),
