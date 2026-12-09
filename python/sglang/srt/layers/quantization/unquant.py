@@ -1107,6 +1107,22 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if (
+            bias is None
+            and _is_gfx115
+            and not torch.compiler.is_compiling()
+            and not is_batch_invariant_mode_enabled()
+            and not get_exec().deterministic.enable_deterministic_inference
+            and get_bf16_gemm_backend().is_auto()
+            and type(layer.weight.data) is torch.Tensor
+        ):
+            from sglang.kernels.ops.gemm.inkling_gemv_gfx1151 import (
+                applies as inkling_gemv_applies,
+                gemv as inkling_gemv,
+            )
+
+            if inkling_gemv_applies(x, layer.weight):
+                return inkling_gemv(x, layer.weight)
         # _skip_aiter_unquant marks deterministic mode; the TLX plan also varies with M.
         if (
             _use_tlx_gemm
