@@ -287,6 +287,7 @@ mod tests {
         // Python replaces the post-processor, so one that already adds BOS gives one.
         let tokenizer = load_fixture("gemma-bos", true, gemma);
         assert_eq!(tokenizer.encode("Hi", true).unwrap(), vec![0, 2]);
+        assert_eq!(tokenizer.encode("<s>Hi", true).unwrap(), vec![0, 0, 2]);
 
         for (name, config) in [
             (
