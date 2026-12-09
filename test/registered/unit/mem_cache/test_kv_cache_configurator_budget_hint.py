@@ -154,7 +154,7 @@ class TestBudgetHint(CustomTestCase):
         # 1.000 at 3 decimals, yet raising --mem-fraction-static above 0.9995
         # still yields a positive KV budget.
         with self.assertRaises(ValueError) as raised:
-            _profile_rest_memory(
+            profile(
                 0.99,
                 available=0.05,
                 pre=100.0,
