@@ -61,37 +61,74 @@ class GitFixture:
 
 
 class TestPPUHostPythonCompat(unittest.TestCase):
-    def test_host_scripts_support_python36(self):
+    def assert_python36_source_compatible(self, source, label):
         # The 810E host runs these scripts before the container's Python is available.
         grammar = {"feature_version": (3, 6)} if sys.version_info >= (3, 8) else {}
         builtin_generics = {"list", "dict", "set", "tuple"}
+        forbidden_nodes = tuple(
+            node_cls
+            for node_cls in (
+                getattr(ast, "NamedExpr", None),
+                getattr(ast, "Match", None),
+                getattr(ast, "TryStar", None),
+            )
+            if node_cls is not None
+        )
+        try:
+            tree = ast.parse(source, filename=label, **grammar)
+        except SyntaxError as error:
+            self.fail(f"{label}: Python 3.6 incompatible syntax: {error}")
+
+        for node in ast.walk(tree):
+            where = f"{label}:{getattr(node, 'lineno', 1)}"
+            if forbidden_nodes and isinstance(node, forbidden_nodes):
+                self.fail(
+                    f"{where}: Python 3.8+ syntax ({type(node).__name__}) breaks Python 3.6"
+                )
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+            ) and getattr(node.args, "posonlyargs", ()):
+                self.fail(f"{where}: positional-only parameters break Python 3.6")
+            if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                names = [alias.name for alias in node.names]
+                self.assertNotIn("annotations", names, where)
+            elif isinstance(node, ast.Attribute):
+                self.assertNotIn(node.attr, {"is_relative_to", "readlink"}, where)
+            elif isinstance(node, ast.Call):
+                self.assert_compatible_call(node, where)
+
+            # A union or builtin generic parses but fails at annotation time.
+            annotation = getattr(node, "annotation", getattr(node, "returns", None))
+            if annotation is None:
+                continue
+            for part in ast.walk(annotation):
+                self.assertNotIsInstance(part, ast.BitOr, where)
+                if isinstance(part, ast.Subscript):
+                    base = getattr(part.value, "id", None)
+                    self.assertNotIn(base, builtin_generics, where)
+
+    def test_host_scripts_support_python36(self):
         for script in ("prepare_runtime.py", "host_runtime.py"):
             with self.subTest(script=script):
                 path = Path(__file__).with_name(script)
-                tree = ast.parse(path.read_text(), filename=str(path), **grammar)
-                for node in ast.walk(tree):
-                    where = f"{script}:{getattr(node, 'lineno', 1)}"
-                    if isinstance(node, ast.ImportFrom) and node.module == "__future__":
-                        names = [alias.name for alias in node.names]
-                        self.assertNotIn("annotations", names, where)
-                    elif isinstance(node, ast.Attribute):
-                        self.assertNotIn(
-                            node.attr, {"is_relative_to", "readlink"}, where
-                        )
-                    elif isinstance(node, ast.Call):
-                        self.assert_compatible_call(node, where)
+                self.assert_python36_source_compatible(path.read_text(), script)
 
-                    # A union or builtin generic parses but fails at annotation time.
-                    annotation = getattr(
-                        node, "annotation", getattr(node, "returns", None)
-                    )
-                    if annotation is None:
-                        continue
-                    for part in ast.walk(annotation):
-                        self.assertNotIsInstance(part, ast.BitOr, where)
-                        if isinstance(part, ast.Subscript):
-                            base = getattr(part.value, "id", None)
-                            self.assertNotIn(base, builtin_generics, where)
+    def test_host_python36_gate_rejects_unsupported_syntax(self):
+        # Negative controls: Python 3.9's ast.parse(feature_version=(3, 6))
+        # still parses `:=` as NamedExpr, so the AST walk must reject it.
+        samples = (
+            ("walrus", "if (x := 1):\n    pass\n"),
+            ("posonly", "def f(x, /):\n    return x\n"),
+            ("future_annotations", "from __future__ import annotations\n"),
+            ("is_relative_to", "def f(p, q):\n    return p.is_relative_to(q)\n"),
+            ("readlink", "def f(p):\n    return p.readlink()\n"),
+            ("builtin_generic", "def f(x: list[str]):\n    return x\n"),
+            ("pep604_union", "def f(x: str | None = None):\n    return x\n"),
+        )
+        for name, snippet in samples:
+            with self.subTest(sample=name):
+                with self.assertRaises(AssertionError):
+                    self.assert_python36_source_compatible(snippet, f"{name}.py")
 
     def assert_compatible_call(self, call, where):
         if not isinstance(call.func, ast.Attribute):
