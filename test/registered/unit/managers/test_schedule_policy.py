@@ -7,7 +7,11 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_policy import (
     CacheAgnosticPolicy,
     CacheAwarePolicy,
+    PrefillAdder,
     SchedulePolicy,
+)
+from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
+    ShortestPrefillTiers,
 )
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
@@ -31,6 +35,143 @@ def _make_req(rid, origin_input_text, origin_input_ids, sampling_params=None, **
         sampling_params,
         **kwargs,
     )
+
+
+class TestPrefillChunkShare(CustomTestCase):
+    def setUp(self):
+        # Charging encoder replay rows reads the published server config.
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+
+    def make_policy(self, share_min_tokens, *, schedule_policy="fcfs"):
+        return SchedulePolicy(
+            policy=schedule_policy,
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            prefill_chunk_share_min_tokens=share_min_tokens,
+        )
+
+    def make_req(self, rid, uncached, *, cached=0):
+        req = _make_req(rid, "", list(range(uncached + cached)))
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.num_matched_prefix_tokens = cached
+        req.prefix_len = cached
+        return req
+
+    def make_cached_turn(self, policy, *, cached, new):
+        """A turn whose first `cached` tokens are in the prefix cache."""
+        import torch
+
+        history = array("q", range(cached))
+        policy.tree_cache.insert(
+            InsertParams(
+                key=RadixKey(token_ids=history, extra_key=None),
+                value=torch.empty(len(history), dtype=torch.bool),
+            )
+        )
+        return _make_req("turn", "", list(history) + list(range(-new, 0)))
+
+    def limit(self, policy, waiting, budget, *, join_slots=8, kv_admits=None):
+        return policy.continuing_chunk_limit(
+            self.make_req("continuation", 300000),
+            waiting,
+            budget,
+            256,
+            processed_tokens=0,
+            join_slots=join_slots,
+            kv_admits=kv_admits or (lambda reqs: True),
+        )
+
+    def test_long_waiter_is_passed_over_not_a_stop(self):
+        """In queue order, a cold prompt ahead of a short turn does not keep the
+        turn out of the continuing chunk's batch."""
+        policy = self.make_policy(1024)
+        waiting = [self.make_req("cold", 200000), self.make_req("turn", 1500)]
+        self.assertEqual(self.limit(policy, waiting, 4096), 2560)
+
+    def test_continuation_keeps_the_page_rounded_minimum(self):
+        policy = self.make_policy(1000)
+        for budget, waiting, expected in [
+            # The second request would leave the continuation under 1024 tokens.
+            (4096, [self.make_req("a", 2000), self.make_req("b", 2000)], 2048),
+            # Mixed decode rows leave a budget off the page grid.
+            (4090, [self.make_req("a", 3000)], None),
+            (4090, [self.make_req("a", 2500)], 1280),
+        ]:
+            with self.subTest(budget=budget, waiting=[r.rid for r in waiting]):
+                self.assertEqual(self.limit(policy, waiting, budget), expected)
+
+    def test_reservation_is_bounded_by_the_requests_that_can_join(self):
+        """With no request slot or KV left to admit anyone, the chunk keeps the
+        whole pass; otherwise it reserves for at most that many requests."""
+        policy = self.make_policy(1024)
+        waiting = [self.make_req("a", 500), self.make_req("b", 500)]
+        for join_slots, expected in [(0, None), (1, 3584), (2, 3072)]:
+            with self.subTest(join_slots=join_slots):
+                self.assertEqual(
+                    self.limit(policy, waiting, 4096, join_slots=join_slots),
+                    expected,
+                )
+
+    def test_reservation_stops_where_the_kv_would_refuse_a_joiner(self):
+        """A capped chunk commits its unfinished rest to the KV budget; a request
+        the KV then refuses cannot join, so it reserves nothing, and admission
+        ends there, so neither does any request behind it."""
+        policy = self.make_policy(1024)
+        waiting = [self.make_req(rid, 500) for rid in "abc"]
+        for kv_room, expected in [(0, None), (1, 3584), (2, 3072)]:
+            with self.subTest(kv_room=kv_room):
+                self.assertEqual(
+                    self.limit(
+                        policy,
+                        waiting,
+                        4096,
+                        kv_admits=lambda reqs: len(reqs) <= kv_room,
+                    ),
+                    expected,
+                )
+
+    def test_cached_turn_is_sized_by_its_uncached_tail(self):
+        """FCFS never matches the waiting queue itself, so the reservation does:
+        a turn behind a long cached prefix fits by its new tokens alone."""
+        policy = self.make_policy(1024)
+        turn = self.make_cached_turn(policy, cached=100000, new=500)
+        self.assertEqual(turn.num_matched_prefix_tokens, 0)
+        self.assertEqual(self.limit(policy, [turn], 4096), 3584)
+        self.assertTrue(policy.fits_shared_chunk(turn, 512, 256))
+
+    def test_cached_turn_is_charged_its_encoder_replay_rows(self):
+        """Admission charges a hit up to 128 encoder replay rows beside the chunk;
+        the reservation and the join check must too, or the turn is admitted
+        into a pass with no room for its replay and ends admission."""
+        policy = self.make_policy(1024)
+        turn = self.make_cached_turn(policy, cached=100000, new=450)
+        with patch.object(
+            PrefillAdder,
+            "_replay_len",
+            staticmethod(lambda req, prefix_len: 128 if prefix_len else 0),
+        ):
+            # 512 page-ceiled new tokens plus 128 replay rows.
+            self.assertEqual(self.limit(policy, [turn], 8192), 7424)
+            self.assertFalse(policy.fits_shared_chunk(turn, 512, 256))
+            self.assertTrue(policy.fits_shared_chunk(turn, 640, 256))
+
+    def test_off_by_default_and_rejected_where_it_does_not_apply(self):
+        policy = self.make_policy(0)
+        self.assertIsNone(self.limit(policy, [self.make_req("turn", 512)], 4096))
+        self.assertTrue(policy.fits_shared_chunk(self.make_req("cold", 200000), 0, 256))
+        for schedule_policy, share_min_tokens in [
+            # Both reserve room for shorter prefills themselves.
+            ("shortest-prefill-first", 1024),
+            ("uniboost", 1024),
+            ("fcfs", -1),
+        ]:
+            with self.subTest(policy=schedule_policy, share=share_min_tokens):
+                with self.assertRaises(ValueError):
+                    self.make_policy(share_min_tokens, schedule_policy=schedule_policy)
 
 
 class TestSchedulePolicyMediaIdentity(CustomTestCase):
@@ -66,6 +207,165 @@ class TestSchedulePolicyMediaIdentity(CustomTestCase):
             [req.rid for req in policy.calc_priority(waiting)],
             ["first", "different-image", "other-tenant", "duplicate"],
         )
+
+
+class TestShortestPrefillTiers(CustomTestCase):
+    """Shortest-prefill-first with a 16K small class and 120 s / 240 s age caps."""
+
+    def setUp(self):
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+        self.policy = self.make_policy()
+
+    def make_policy(self, *, share_min_tokens=4096, schedule_policy=None):
+        return SchedulePolicy(
+            policy=schedule_policy or "shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            prefill_chunk_share_min_tokens=share_min_tokens,
+            shortest_prefill_tiers=ShortestPrefillTiers.from_args(
+                small_tokens=16384, soft_age_s=120.0, hard_age_s=None
+            ),
+        )
+
+    def make_req(self, rid, uncached, *, entered=None, arrived=0):
+        req = _make_req(rid, "", list(range(uncached)))
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.time_stats.wait_queue_entry_time = arrived
+        req.prefill_queue_clock = entered
+        return req
+
+    def rank(self, queue, now):
+        with patch.object(self.policy, "_compute_prefix_matches", return_value=set()):
+            return [r.rid for r in self.policy.calc_priority(queue, consensus_now=now)]
+
+    def test_admission_order_across_the_classes(self):
+        """Hard-aged oldest first, then small shortest first, then soft-aged
+        oldest first, then the rest shortest first; the hard cap defaults to
+        twice the soft one."""
+        now = 1000.0
+        queue = [
+            self.make_req("rest_long", 400000, entered=now - 10),
+            self.make_req("rest_mid", 40000, entered=now - 10),
+            self.make_req("soft_newer", 300000, entered=now - 130),
+            self.make_req("soft_older", 500000, entered=now - 200),
+            self.make_req("small_big", 16384, entered=now - 1),
+            self.make_req("small", 512, entered=now - 1),
+            self.make_req("hard_newer", 20000, entered=now - 250),
+            self.make_req("hard_older", 900000, entered=now - 400),
+        ]
+        self.assertEqual(
+            self.rank(queue, now),
+            [
+                "hard_older",
+                "hard_newer",
+                "small",
+                "small_big",
+                "soft_older",
+                "soft_newer",
+                "rest_mid",
+                "rest_long",
+            ],
+        )
+
+    def test_wait_accrues_from_the_first_ranking_pass(self):
+        """A request is stamped once, by the first pass that ranks it; restamping
+        every pass would keep its wait at zero and the age caps would never fire."""
+        long = self.make_req("long", 400000, arrived=0)
+        short = self.make_req("short", 40000, arrived=1)
+        self.assertEqual(self.rank([long, short], 1000.0), ["short", "long"])
+        self.assertEqual(long.prefill_queue_clock, 1000.0)
+        later = self.make_req("later", 20000, arrived=2)
+        self.assertEqual(
+            self.rank([long, short, later], 1121.0), ["long", "short", "later"]
+        )
+
+    def test_aged_chunk_still_shares_the_pass_with_the_small_class(self):
+        """A long prompt aged past the small class keeps at least the floor of each
+        pass and leaves the rest to small requests, not to other long ones."""
+        now = 1000.0
+        self.policy._clock_now = now
+        chunk = self.make_req("chunk", 300000, entered=now - 300)
+        waiting = [
+            self.make_req("small_a", 2000, entered=now),
+            self.make_req("rest", 20000, entered=now),
+            self.make_req("small_b", 3000, entered=now),
+            self.make_req("small_c", 9000, entered=now),
+        ]
+
+        def limit(join_slots=8, kv_admits=lambda reqs: True):
+            return self.policy.continuing_chunk_limit(
+                chunk,
+                waiting,
+                16384,
+                64,
+                processed_tokens=0,
+                join_slots=join_slots,
+                kv_admits=kv_admits,
+            )
+
+        # 2048 + 3008 fit beside the 4096 floor of a 16384 pass; 9024 would not.
+        self.assertEqual(limit(), 16384 - 2048 - 3008)
+        self.assertFalse(self.policy.fits_shared_chunk(waiting[1], 5056, 64))
+        self.assertTrue(self.policy.fits_shared_chunk(waiting[2], 5056, 64))
+        # Nobody can join, or the KV refuses the first joiner: the pass stays whole.
+        self.assertIsNone(limit(join_slots=0))
+        self.assertIsNone(limit(kv_admits=lambda reqs: False))
+
+    def test_hard_aged_chunk_keeps_half_the_pass_without_a_floor(self):
+        """Unset, the floor is one page; a hard-aged prompt then keeps half of
+        each pass, or a stream of small requests holds it to one page a pass."""
+        now = 1000.0
+        policy = self.make_policy(share_min_tokens=0)
+        policy._clock_now = now
+        small = [self.make_req("small", 8000, entered=now)]
+        fits = [self.make_req("fits", 2000, entered=now)]
+
+        def limit(chunk, waiting):
+            return policy.continuing_chunk_limit(
+                chunk,
+                waiting,
+                8192,
+                64,
+                processed_tokens=0,
+                join_slots=8,
+                kv_admits=lambda reqs: True,
+            )
+
+        hard = self.make_req("hard", 300000, entered=now - 300)
+        self.assertIsNone(limit(hard, small))
+        self.assertEqual(limit(hard, fits), 8192 - 2048)
+        # A chunk the small class outranks keeps one page, as before.
+        fresh = self.make_req("fresh", 300000, entered=now)
+        self.assertEqual(limit(fresh, small), 192)
+
+    def test_shared_prefix_leader_is_the_member_admitted_first(self):
+        """Of requests sharing a prefix only the leader runs; a hard-aged member
+        must lead, or it waits behind the whole queue for a newer, shorter one."""
+        now = 1000.0
+        shared = list(range(64))
+        aged = _make_req("aged", "", shared + list(range(1000, 61000)))
+        newer = _make_req("newer", "", shared + list(range(100000, 140000)))
+        other = _make_req("other", "", list(range(200000, 250000)))
+        small = _make_req("small", "", list(range(300000, 300512)))
+        for req, entered in ((aged, now - 400), (newer, now - 5)):
+            req.prefill_queue_clock = entered
+        for arrived, req in enumerate([aged, newer, other, small]):
+            req.full_untruncated_fill_ids = req.origin_input_ids[:]
+            req.time_stats.wait_queue_entry_time = arrived
+        queue = self.policy.calc_priority(
+            [aged, newer, other, small], consensus_now=now
+        )
+        self.assertEqual(
+            [req.rid for req in queue], ["aged", "small", "other", "newer"]
+        )
+
+    def test_rejected_where_it_does_not_apply(self):
+        with self.assertRaises(ValueError):
+            self.make_policy(schedule_policy="fcfs")
 
 
 class TestSchedulePolicyHRRN(CustomTestCase):

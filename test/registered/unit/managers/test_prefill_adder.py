@@ -316,6 +316,74 @@ class TestPrefillAdder(CustomTestCase):
         adder.add_one_req(joiner, has_chunked_req=True, truncation_align_size=None)
         self.assertEqual(joiner in adder.can_run_list, fits)
 
+    def test_committed_chunk_probe_agrees_with_admission_beside_a_capped_chunk(self):
+        """Chunk sharing asks, before it caps a chunk, whether a joiner still fits
+        once the capped chunk holds its rest; the answer must match what admission
+        then decides, and asking must change no budget."""
+        self.create_shortest_prefill_adder()
+        # As above: the capped chunk holds 5185 and the 256-token request needs 321.
+        for available, fits in ((5400, False), (5505, False), (5507, True)):
+            with self.subTest(available=available):
+                self.mock_token_allocator.available_size.return_value = available
+                long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
+                long_req.full_untruncated_fill_ids = list(range(6100))
+                long_req.prefix_len = 1024
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                # Waiting: its fill ids are built only when admission reaches it.
+                short.origin_input_ids = list(range(256))
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
+                )
+                budget = adder.memory_budget
+                before = (budget.total_offset, budget.current_offset)
+                self.assertEqual(
+                    adder.admits_beside_committed_chunk(long_req, [short]), fits
+                )
+                self.assertEqual((budget.total_offset, budget.current_offset), before)
+                adder.chunked_req_limit = 512
+                adder.add_chunked_req(long_req)
+                short.full_untruncated_fill_ids = list(range(256))
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertEqual(short in adder.can_run_list, fits)
+
+    def test_committed_chunk_probe_prices_a_window_rest_at_the_pass_limit(self):
+        """A sliding-window pool holds a capped chunk's rest only up to the pass's
+        chunk limit, so the probe must not refuse a joiner by pricing the whole
+        rest's window rows; it must still refuse when the window is short."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        # Window 128, pass limit 1024: the capped chunk and its 19.5k rest hold
+        # 513 + 1025 window rows and the 100-token joiner needs 102 more;
+        # priced whole, the rest alone would need 20k.
+        for swa_available, fits in ((4000, True), (1000, False)):
+            with self.subTest(swa_available=swa_available):
+                adder, long_req = self._build_hybrid_swa_chunked_req(
+                    page_size=1,
+                    rem_swa=swa_available,
+                    rem_chunk=1024,
+                    extend_input_len=20000,
+                    full_available=1_000_000,
+                )
+                long_req.sampling_params.max_new_tokens = 1
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                short.origin_input_ids = list(range(100))
+                budget = adder.memory_budget
+                before = (budget.total_offset, budget.swa_offset)
+                self.assertEqual(
+                    adder.admits_beside_committed_chunk(long_req, [short]), fits
+                )
+                self.assertEqual((budget.total_offset, budget.swa_offset), before)
+                adder.chunked_req_limit = 512
+                self.assertIs(adder.add_chunked_req(long_req), long_req)
+                short.full_untruncated_fill_ids = list(range(100))
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertEqual(short in adder.can_run_list, fits)
+
     def test_shortest_prefill_reserves_space_for_complete_waiting_requests(self):
         adder = self.create_shortest_prefill_adder()
         policy = SchedulePolicy(

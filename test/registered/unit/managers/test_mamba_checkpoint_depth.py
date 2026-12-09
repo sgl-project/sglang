@@ -263,6 +263,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         policy.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
         policy.shortest_prefill_aging_factor = 0.0
         policy.shortest_prefill_load_scaling = None
+        policy._tiers = None
         adder = self._adder(strict=True)
         prompt, prefix, chunks = 4096, 0, []
         while prefix < prompt:
