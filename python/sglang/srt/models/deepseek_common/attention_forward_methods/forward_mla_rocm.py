@@ -706,12 +706,22 @@ class DeepseekMLARocmForwardMixin:
         # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
         pre = self.__dict__.get("_mono_pre")
         if self.q_lora_rank is not None and pre is not None:
+            num_tokens = pre["latent"].shape[0]
             num_q_heads = (
                 self.num_local_heads * self.dcp_size
                 if q_replicate_active
                 else self.num_local_heads
             )
-            q = pre["q"].view(pre["latent"].shape[0], num_q_heads, self.qk_head_dim)
+            pre_q = pre["q"]
+            expected_q_shape = (num_tokens, num_q_heads, self.qk_head_dim)
+            expected_q_flat_shape = (num_tokens, num_q_heads * self.qk_head_dim)
+            if tuple(pre_q.shape) not in (expected_q_flat_shape, expected_q_shape):
+                raise ValueError(
+                    f"_mono_pre['q'] shape {tuple(pre_q.shape)} does not match "
+                    f"expected {expected_q_flat_shape} or {expected_q_shape} "
+                    f"(q_replicate_active={q_replicate_active})"
+                )
+            q = pre_q.view(expected_q_shape)
             latent_cache = pre["latent"]
             k_nope = pre["k_nope"].unsqueeze(1)
             if self.use_dsa:

@@ -267,6 +267,8 @@ class _MonoPreAttn(forward_mla_rocm.DeepseekMLARocmForwardMixin):
         self.dcp_size = dcp_size
         self.use_dsa = use_dsa
         self.use_deep_gemm_bmm = False
+        self.save_kv_cache = False
+        self.rotary_emb = None
         self.w_kc_qrep = torch.empty(1) if has_w_kc_qrep else None
         self.q_b_proj_qrep_weight = torch.empty(1) if has_q_b_proj_qrep else None
         self.indexer = indexer
@@ -303,12 +305,22 @@ def _mono_pre(*, rows: int, q_heads: int, include_q_lora: bool = True) -> dict:
     return pre
 
 
-def _prepare(attn: _MonoPreAttn, *, rows: int, prev_topk_indices=None):
-    # This stub stands in for the cross-rank DCP decode Q gather and returns its inputs.
+def _prepare(
+    attn: _MonoPreAttn,
+    *,
+    rows: int,
+    prev_topk_indices=None,
+    gather_calls=None,
+):
+    def _gather(q_nope_out, q_pe, dtype):
+        if gather_calls is not None:
+            gather_calls.append((q_nope_out, q_pe, dtype))
+        return q_nope_out, q_pe
+
     with mock.patch.object(
         forward_mla_rocm,
         "all_gather_q_for_mla_decode",
-        side_effect=lambda q_nope_out, q_pe, dtype: (q_nope_out, q_pe),
+        side_effect=_gather,
     ):
         return attn.forward_absorb_rocm_prepare(
             positions=torch.zeros(rows, dtype=torch.int64),
@@ -321,18 +333,18 @@ def _prepare(attn: _MonoPreAttn, *, rows: int, prev_topk_indices=None):
 
 class TestMonoPreQReplicateShape(CustomTestCase):
     def test_q_heads_follow_q_replicate_active(self):
-        """Replicated full-head Q keeps the token count.
+        """Replicated full-head Q keeps the token count and skips the DCP Q gather.
 
-        Q stays at local heads unless the q-replicate phase is on and both replicated weights exist.
+        Q stays at local heads and runs the DCP Q gather unless the q-replicate phase is on and both replicated weights exist.
         """
         cases = [
-            (True, True, True, 16),
-            (False, True, True, 2),
-            (True, False, False, 2),
-            (True, True, False, 2),
-            (True, False, True, 2),
+            (True, True, True, 16, False),
+            (False, True, True, 2, True),
+            (True, False, False, 2, True),
+            (True, True, False, 2, True),
+            (True, False, True, 2, True),
         ]
-        for q_rep_phase, has_w_kc, has_q_b, q_heads in cases:
+        for q_rep_phase, has_w_kc, has_q_b, q_heads, expect_gather in cases:
             with self.subTest(
                 q_rep_phase=q_rep_phase, has_w_kc=has_w_kc, has_q_b=has_q_b
             ):
@@ -344,22 +356,47 @@ class TestMonoPreQReplicateShape(CustomTestCase):
                     has_q_b_proj_qrep=has_q_b,
                     run_indexer=False,
                 )
-                q_pe = _prepare(attn, rows=4)[0]
+                gather_calls = []
+                result = _prepare(attn, rows=4, gather_calls=gather_calls)
+                q_pe, q_nope_out = result[0], result[2]
                 self.assertEqual(tuple(q_pe.shape), (4, q_heads, 4))
+                self.assertEqual(tuple(q_nope_out.shape), (4, q_heads, 8))
+                if expect_gather:
+                    self.assertEqual(len(gather_calls), 1)
+                    gathered_q_nope_out, gathered_q_pe, _ = gather_calls[0]
+                    self.assertEqual(tuple(gathered_q_pe.shape), (4, 2, 4))
+                    self.assertEqual(tuple(gathered_q_nope_out.shape), (4, 2, 8))
+                else:
+                    self.assertEqual(gather_calls, [])
 
     def test_mismatched_q_width_raises_instead_of_silently_reshaping(self):
-        """A Q that does not fit the latent rows is rejected; it must not change the token count."""
-        # 8 rows of local-width Q fill exactly one full-head row, so view(-1, ...) would pass
-        attn = _MonoPreAttn(
-            pre=_mono_pre(rows=8, q_heads=2),
-            dcp_size=8,
-            q_rep_phase=True,
-            has_w_kc_qrep=True,
-            has_q_b_proj_qrep=True,
-            run_indexer=False,
-        )
-        with self.assertRaisesRegex(RuntimeError, r"shape '\[8, 16, 8\]' is invalid"):
-            _prepare(attn, rows=8)
+        """A Q whose shape disagrees with the latent row count or active head width raises ValueError."""
+        cases = [
+            # 8 rows of local-width Q fill one full-head row, so view(-1, ...) would pass.
+            ("local_width_under_q_replicate", _mono_pre(rows=8, q_heads=2)),
+            # Same total elements (1024) as (8, 16, 8) with wrong row count, so bare view(8, 16, 8) would pass.
+            (
+                "same_numel_wrong_rows",
+                {
+                    **_mono_pre(rows=8, q_heads=16),
+                    "q": torch.zeros(16, 64, dtype=torch.bfloat16),
+                },
+            ),
+        ]
+        for label, pre in cases:
+            with self.subTest(case=label):
+                attn = _MonoPreAttn(
+                    pre=pre,
+                    dcp_size=8,
+                    q_rep_phase=True,
+                    has_w_kc_qrep=True,
+                    has_q_b_proj_qrep=True,
+                    run_indexer=False,
+                )
+                with self.assertRaisesRegex(
+                    ValueError, r"_mono_pre\['q'\].*q_replicate_active=True"
+                ):
+                    _prepare(attn, rows=8)
 
 
 class TestMonoPreIndexerGuard(CustomTestCase):
