@@ -13,7 +13,8 @@ its usual ``min(..., CLIP)`` and ``- len(output_ids)`` arithmetic to it. Stoppin
 spec-decode budgets, memory clamps of the request itself) is untouched, so outputs do not change; only which requests
 are admitted when, and how much KV is held back for them, can differ.
 
-Env: SGLANG_MSFP_LENGTHBLIND (default 1; 0 = stock behaviour, for A/Bs), SGLANG_MSFP_RESERVE_TOKENS (4096),
+Env: SGLANG_MSFP_LENGTHBLIND (default 1; 0 = stock behaviour, for A/Bs: max_new_tokens, ignore_eos and the
+new-token ratio are read as before), SGLANG_MSFP_RESERVE_TOKENS (4096),
 SGLANG_MSFP_RESERVE_FLOOR (256). Read once at import.
 """
 import os

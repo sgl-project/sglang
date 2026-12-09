@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import torch
 
+from sglang.srt.managers import msfp_lengthblind
 from sglang.srt.disaggregation.base import KVPoll  # noqa: E402
 from sglang.srt.disaggregation.decode import (  # noqa: E402
     DecodePreallocQueue,
@@ -514,6 +515,9 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         self.assertTrue(scheduler.is_fully_idle())
 
 
+# These cases pin the stock max_new_tokens reservation arithmetic; length-blind
+# admission is covered in test_msfp_lengthblind.py.
+@patch.object(msfp_lengthblind, "ENABLED", False)
 class TestDecodePreallocQueuePriority(CustomTestCase):
     def setUp(self):
         # The code under test reads its config from the bags.

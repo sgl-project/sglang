@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.managers import msfp_lengthblind
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -358,6 +359,9 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
         self.assertEqual(swa_capacity - swa_free, 12)
 
 
+# These cases pin the stock max_new_tokens / ignore_eos reservation arithmetic;
+# length-blind admission is covered in test_msfp_lengthblind.py.
+@patch.object(msfp_lengthblind, "ENABLED", False)
 class TestSharedPrefillAdmission(unittest.TestCase):
     def _new_admission(self, page_size, pool_pages, *, ignore_eos=False):
         allocator = _shared_allocator(
@@ -664,6 +668,9 @@ class _RetiringWindows(RadixCache):
         return 0
 
 
+# These cases pin the stock max_new_tokens / ignore_eos reservation arithmetic;
+# length-blind admission is covered in test_msfp_lengthblind.py.
+@patch.object(msfp_lengthblind, "ENABLED", False)
 class TestRunningDecodeReservation(CustomTestCase):
     def test_cached_admission_reserves_fixed_length_decode(self):
         # 900 tokens remain free. A new 600-token prompt with 100 output tokens

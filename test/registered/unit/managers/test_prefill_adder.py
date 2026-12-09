@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 import sglang.srt.managers.schedule_policy as schedule_policy
+from sglang.srt.managers import msfp_lengthblind
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     max_bootstrap_input_len,
@@ -82,6 +83,9 @@ class _RecordingDelayer:
         return self.allow
 
 
+# These cases pin the stock max_new_tokens reservation arithmetic; length-blind
+# admission is covered in test_msfp_lengthblind.py.
+@patch.object(msfp_lengthblind, "ENABLED", False)
 class TestPrefillAdder(CustomTestCase):
     def setUp(self):
         set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))

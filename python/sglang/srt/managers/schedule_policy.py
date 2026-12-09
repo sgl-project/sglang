@@ -1,4 +1,5 @@
 from __future__ import annotations
+from sglang.srt.managers import msfp_lengthblind as _lb
 from sglang.srt.managers.msfp_lengthblind import sched_max_new as _lb_max_new  # msfp lengthblind
 
 import logging
@@ -1555,8 +1556,12 @@ class PrefillAdder:
         )
 
     def _get_running_request_total_token_offset(self, req: Req) -> int:
-        # lengthblind (AUDIT-10 #8): constant ratio; admission never reads ignore_eos (an output-length flag).
-        ratio = 1.0
+        # Length-blind admission never reads ignore_eos (an output-length flag): constant ratio.
+        ratio = (
+            1.0
+            if _lb.ENABLED or req.sampling_params.ignore_eos
+            else self.new_token_ratio
+        )
         return beam_decode_budget(
             req,
             min(
@@ -2258,8 +2263,12 @@ class PrefillAdder:
             return AddReqResult.NO_TOKEN
 
         def add_req_state(r, insert_sort=False):
-            # lengthblind (AUDIT-10 #8): constant ratio, never read from ignore_eos.
-            new_token_ratio = 1.0
+            # Length-blind admission never reads ignore_eos: constant ratio.
+            new_token_ratio = (
+                1.0
+                if _lb.ENABLED or r.sampling_params.ignore_eos
+                else self.new_token_ratio
+            )
             tokens_left = _lb_max_new(r) * new_token_ratio - len(
                 r.output_ids
             )

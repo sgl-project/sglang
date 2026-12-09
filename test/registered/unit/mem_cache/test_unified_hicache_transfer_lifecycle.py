@@ -31,6 +31,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.managers import msfp_lengthblind
 from sglang.srt.managers import cache_controller
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
@@ -691,6 +692,9 @@ class TestSwaLoadBackReservation(_UnifiedHiCacheCase):
         self.cache.sanity_check()
 
 
+# These cases pin the stock max_new_tokens reservation arithmetic; length-blind
+# admission is covered in test_msfp_lengthblind.py.
+@mock.patch.object(msfp_lengthblind, "ENABLED", False)
 class TestLoadBackAdmission(_UnifiedHiCacheCase):
     """PrefillAdder load-back admission over the real cache and shared budget."""
 

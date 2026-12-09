@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.managers import msfp_lengthblind
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
@@ -364,6 +365,9 @@ class TestWindowRetirement(CustomTestCase):
                 self.assertEqual(retirement.decode_retire_lag, 10)
 
 
+# These cases pin the stock max_new_tokens reservation arithmetic; length-blind
+# admission is covered in test_msfp_lengthblind.py.
+@patch.object(msfp_lengthblind, "ENABLED", False)
 class TestAdmission(_AdderCase):
     # 144 token rows, a window row costing as much as a token row.
     POOL_BYTES = 4736
