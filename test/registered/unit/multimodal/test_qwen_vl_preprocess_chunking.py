@@ -124,10 +124,12 @@ class TestChunkedRun(CustomTestCase):
         on_gpu = self._run_five_images_in_three_chunks(gpu_pool_bytes=1 << 20)
         self.assertEqual(on_gpu, [True] * 5)
 
-    def test_multi_chunk_outputs_past_the_transport_pool_move_to_cpu(self):
-        # Each fake feature is 4 float32 rows, 16 bytes: the pool holds two of them.
-        on_gpu = self._run_five_images_in_three_chunks(gpu_pool_bytes=40)
-        self.assertEqual(on_gpu, [True, True, False, False, False])
+    def test_multi_chunk_outputs_stay_or_move_by_whole_chunk(self):
+        """A chunk past the transport pool moves to CPU whole:
+        one image kept on GPU is a view that holds the whole chunk's output."""
+        # Each fake feature is 4 float32 rows, 16 bytes: chunks of 32, 32 and 16.
+        on_gpu = self._run_five_images_in_three_chunks(gpu_pool_bytes=48)
+        self.assertEqual(on_gpu, [True, True, False, False, True])
 
     def test_oom_falls_back_to_cpu(self):
         proc, calls = self._make(fail_on_gpu=True)
