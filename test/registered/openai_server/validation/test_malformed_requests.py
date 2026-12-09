@@ -181,7 +181,7 @@ def _bound_cases(constraints) -> list[tuple[str, object]]:
             # and an after-validator runs once the type is valid.
             continue
         elif isinstance(c, BeforeValidator) and c.func is protocol._alias_off_effort:
-            # The alias maps one string to another and preserves every numeric bound.
+            # Only maps "off" to "none"; none of our malformed values change.
             continue
         elif getattr(c, "__dict__", None) == {"allow_inf_nan": False}:
             # JSON has no inf or nan.

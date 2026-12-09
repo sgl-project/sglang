@@ -860,3 +860,22 @@ register_kernel(
         capabilities=_SM90,
     )
 )
+
+
+register_kernel(
+    KernelSpec(
+        op="gemm.vidu_s3_int8_linear",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.vidu_s3_int8:int8_linear",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="gemm.vidu_s3_w4a8_linear",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.vidu_s3_w4a8:w4a8_linear",
+        capabilities=CUDA_ONLY,
+    )
+)
