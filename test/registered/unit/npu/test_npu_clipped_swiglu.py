@@ -154,6 +154,16 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
                 "libopapi.so, or libopapi.so not found.\n"
                 "[ERROR] 2026-12-09-17:00:00 (PID:1234, Device:0, RankID:0)"
             ),
+            (
+                "aclnnClippedSwiglu or aclnnClippedSwigluGetWorkspaceSize not in "
+                "libopapi.so, or libopapi.so not found.\n"
+                "[ERROR] 2026-12-09-17:00:00 (PID:161002, Device:0, RankID:0)"
+            ),
+            (
+                "aclnnClippedSwiglu or aclnnClippedSwigluGetWorkspaceSize not in "
+                "libopapi.so, or libopapi.so not found.\n"
+                "[ERROR] 2026-12-09-17:00:00 (PID:2161001, Device:0, RankID:0)"
+            ),
             "aclnnClippedSwigluGetWorkspaceSize not in libopapi.so",
             "Get aclnnClippedSwigluGetWorkspaceSize failed",
             "aclnnClippedSwiglu function not found.",
@@ -188,20 +198,26 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
                 )
 
     def test_oom_and_device_errors_are_reraised_not_swallowed(self):
-        raw = torch.randn((4, 16), dtype=torch.bfloat16)
+        raw = torch.randn((4, 16), dtype=torch.bfloat16) * 4.0
         act = NPUSwigluWithLimit(limit=7.0)
 
         for err in (
             torch.OutOfMemoryError("NPU out of memory"),
             RuntimeError("NPU out of memory while allocating workspace"),
             RuntimeError("AICore execution error: 507015"),
+            RuntimeError(
+                "aclnnClippedSwiglu failed, error code 507015: AICore execution error\n"
+                "No kernel name available"
+            ),
             RuntimeError("stream not found"),
             RuntimeError("aclnnClippedSwiglu: stream not found"),
+            RuntimeError("Could not run aclnnClippedSwiglu: stream not found"),
             RuntimeError("aclnnClippedSwiglu failed, error code 161001"),
             RuntimeError(
                 "aclnnClippedSwiglu failed, error code 161001: input shape is nullptr"
             ),
             RuntimeError("aclnnClippedSwiglu failed, error code 161002"),
+            NotImplementedError("aclnnClippedSwiglu failed, error code 161002"),
             RuntimeError(
                 "aclnnClippedSwiglu failed, error code 161002\n"
                 "[ERROR] 2026-12-09-17:00:00 (PID:1234, Device:0, RankID:0) "
@@ -214,16 +230,30 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
         ):
             with self.subTest(err=repr(err)):
                 _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
+                calls = 0
 
-                def raising_op(*args, **kwargs):
-                    raise err
+                def fail_once_then_succeed(
+                    x, *, alpha=1.0, limit=7.0, bias=0.0, interleaved=False
+                ):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        raise err
+                    return _ref_clipped_swiglu(
+                        x.as_subclass(torch.Tensor), limit=limit
+                    )
 
-                fake_ops = SimpleNamespace(npu_clipped_swiglu=raising_op)
+                fake_ops = SimpleNamespace(npu_clipped_swiglu=fail_once_then_succeed)
                 with patch.object(torch.ops, "npu", fake_ops, create=True):
                     with self.assertRaises(type(err)) as ctx:
                         act._apply_activation(_FakeNpuTensor(raw))
-                self.assertIs(ctx.exception, err)
-                self.assertNotIn((0, torch.bfloat16), _NPU_CLIPPED_SWIGLU_SUPPORT)
+                    self.assertIs(ctx.exception, err)
+                    self.assertNotIn((0, torch.bfloat16), _NPU_CLIPPED_SWIGLU_SUPPORT)
+                    # Next normal call must still invoke the fused op.
+                    out, _ = act._apply_activation(_FakeNpuTensor(raw))
+                self.assertEqual(calls, 2)
+                self.assertIs(_NPU_CLIPPED_SWIGLU_SUPPORT.get((0, torch.bfloat16)), True)
+                self.assertTrue(torch.equal(out, _ref_clipped_swiglu(raw, limit=7.0)))
 
     def test_shape_specific_failure_does_not_disable_cached_device_support(self):
         from sglang.srt.models.glm5_next import swiglu_clamped as _swiglu_clamped
@@ -303,6 +333,69 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
                 )
                 self.assertTrue(
                     torch.equal(out_ok, _ref_clipped_swiglu(raw_ok, limit=7.0))
+                )
+
+    def test_3d_not_implemented_error_falls_back_single_call_across_moe_and_vit(self):
+        from sglang.srt.models.glm5_next import swiglu_clamped as _swiglu_clamped
+        swiglu_clamped = getattr(_swiglu_clamped, "__wrapped__", _swiglu_clamped)
+
+        raw_3d = torch.randn((2, 4, 16), dtype=torch.bfloat16) * 4.0
+        raw_2d = torch.randn((4, 16), dtype=torch.bfloat16) * 4.0
+
+        for order in ("moe_3d_then_vit_2d", "vit_3d_then_moe_2d"):
+            with self.subTest(order=order):
+                _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
+                invoked_shapes = []
+
+                def only_2d_op(
+                    x, *, alpha=1.0, limit=7.0, bias=0.0, interleaved=False
+                ):
+                    invoked_shapes.append(tuple(x.shape))
+                    if x.ndim == 3:
+                        raise NotImplementedError(
+                            "npu_clipped_swiglu is not implemented for 3D inputs"
+                        )
+                    return _ref_clipped_swiglu(
+                        x.as_subclass(torch.Tensor), limit=limit
+                    )
+
+                fake_ops = SimpleNamespace(npu_clipped_swiglu=only_2d_op)
+                act = NPUSwigluWithLimit(limit=7.0)
+                with patch.object(torch.ops, "npu", fake_ops, create=True):
+                    if order == "moe_3d_then_vit_2d":
+                        out_3d, _ = act._apply_activation(_FakeNpuTensor(raw_3d))
+                        self.assertNotIn(
+                            (0, torch.bfloat16), _NPU_CLIPPED_SWIGLU_SUPPORT
+                        )
+                        out_2d = swiglu_clamped(_FakeNpuTensor(raw_2d), 7.0)
+                        self.assertTrue(
+                            torch.equal(out_3d, _ref_clipped_swiglu(raw_3d, limit=7.0))
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                out_2d.as_subclass(torch.Tensor),
+                                _ref_clipped_swiglu(raw_2d, limit=7.0),
+                            )
+                        )
+                    else:
+                        out_3d = swiglu_clamped(_FakeNpuTensor(raw_3d), 7.0)
+                        self.assertNotIn(
+                            (0, torch.bfloat16), _NPU_CLIPPED_SWIGLU_SUPPORT
+                        )
+                        out_2d, _ = act._apply_activation(_FakeNpuTensor(raw_2d))
+                        self.assertTrue(
+                            torch.equal(
+                                out_3d.as_subclass(torch.Tensor),
+                                _ref_vit_swiglu_clamped(raw_3d, 7.0),
+                            )
+                        )
+                        self.assertTrue(
+                            torch.equal(out_2d, _ref_clipped_swiglu(raw_2d, limit=7.0))
+                        )
+
+                self.assertEqual(invoked_shapes, [(2, 4, 16), (4, 16)])
+                self.assertIs(
+                    _NPU_CLIPPED_SWIGLU_SUPPORT.get((0, torch.bfloat16)), True
                 )
 
     def test_noncontiguous_layout_error_falls_back_without_disabling_op(self):

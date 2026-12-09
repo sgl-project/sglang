@@ -35,9 +35,23 @@ class NPUSwiglu(BaseActivation):
 
 _NPU_CLIPPED_SWIGLU_SUPPORT: dict[tuple[Optional[int], torch.dtype], bool] = {}
 
+_CANN_ERROR_CODE_RE = re.compile(
+    r"(?:\berror\s*(?:code)?|\berrcode|\bret(?:urn)?\s*(?:code)?"
+    r"|\bstatus\s*(?:code)?|\bcode)\s*[:=#]?\s*(\d{6})\b"
+)
+_FATAL_EXECUTION_ERROR_RE = re.compile(
+    r"(?:"
+    r"\bout\s+of\s+memory\b|\boom\b"
+    r"|\bstream\s+not\s+found\b|\binvalid\s+stream\b|\baclrt\b"
+    r"|\baicore\b|\bdevice\s+(?:error|fault|lost|reset|offline)\b"
+    r"|\bexecution\s+(?:error|failed|timeout)\b"
+    r"|\bhccl\b|\btask\s+timeout\b"
+    r")"
+)
 _INPUT_ATTR_RE = (
-    r"\b(?:shape|layout|stride|strides|dim|dims|dimension|dimensions"
-    r"|rank(?!\s*id\b)|dtype|data\s+type|contiguous|non-?contiguous)\b"
+    r"\b(?:shape|layout|stride|strides|dim|dims|dimension|dimensions|ndim"
+    r"|[0-8]d|batch\s*size|rank(?!\s*id\b)|dtype|data\s+type"
+    r"|contiguous|non-?contiguous)\b"
 )
 _INPUT_RESTRICTION_RE = (
     r"\b(?:unsupported|not\s+support(?:ed)?|does\s+not\s+support"
@@ -57,20 +71,26 @@ _MISSING_CLIPPED_SWIGLU_SYMBOL_RE = re.compile(
     r"|\bundefined\s+symbol:[^\n]*\baclnnclippedswiglu(?:getworkspacesize)?\b"
     r")"
 )
-_OP_UNAVAILABLE_MARKERS = (
-    "could not run",
-    "not implemented",
-    "unimplemented",
-    "no kernel",
-    "op not found",
-    "operator not found",
-    "symbol not found",
-    "unsupported on",
-    "not supported on",
-    "unsupported soc",
-    "unsupported cann",
-    "does not support this soc",
+_OP_UNAVAILABLE_RE = re.compile(
+    r"(?:"
+    r"\bcould\s+not\s+run\b[^\n]*\b(?:npu::npu_clipped_swiglu"
+    r"|with\s+arguments\s+from\s+the\s+['\"]?(?:privateuse1|npu)['\"]?\s+backend)\b"
+    r"|\bno\s+kernel\s+(?:is\s+)?(?:registered|implemented|available\s+for|found\s+for)\b"
+    r"|\b(?:op|operator|symbol)\s+not\s+found\b"
+    r"|\b(?:unsupported|not\s+supported)\s+on\s+(?:this\s+)?(?:cann|soc|ascend|npu|device|chip|platform)\b"
+    r"|\bunsupported\s+(?:soc|cann)\b"
+    r"|\bdoes\s+not\s+support\s+this\s+(?:soc|cann|device|chip)\b"
+    r"|\b(?:aclnnclippedswiglu|npu_clipped_swiglu|op|operator|kernel)[^\n]{0,40}"
+    r"\b(?:not\s+implemented|unimplemented)\b"
+    r"|\b(?:not\s+implemented|unimplemented)\s+(?:for\s+['\"]?(?:privateuse1|npu|ascend|cann|soc)['\"]?"
+    r"|on\s+(?:this\s+)?(?:cann|soc|ascend|npu|device|chip|platform))\b"
+    r")"
 )
+
+
+def _extract_cann_error_codes(msg: str) -> set[str]:
+    """Extract 6-digit CANN error codes from error-code fields, ignoring PIDs."""
+    return {m.group(1) for m in _CANN_ERROR_CODE_RE.finditer(msg)}
 
 
 def _classify_clipped_swiglu_error(exc: Exception) -> Optional[str]:
@@ -87,22 +107,31 @@ def _classify_clipped_swiglu_error(exc: Exception) -> Optional[str]:
     if isinstance(exc, torch.OutOfMemoryError):
         return None
     msg = str(exc).lower()
-    if "out of memory" in msg or "oom" in msg or "161001" in msg:
+    error_codes = _extract_cann_error_codes(msg)
+    if (
+        _FATAL_EXECUTION_ERROR_RE.search(msg)
+        or "161001" in error_codes
+        or "aclnn_err_param_nullptr" in msg
+        or any(code.startswith("507") for code in error_codes)
+    ):
         return None
     # Check explicit tensor-restriction diagnostics first (with word boundaries
-    # so log metadata like RankID:0 never triggers fallback) before
-    # NotImplementedError, ensuring input-only errors never poison device cache.
+    # so log metadata like RankID:0 never triggers fallback) so input-only
+    # errors (including NotImplementedError for 3D/shape/dtype) never poison
+    # the shared device cache.
     if _INPUT_UNSUPPORTED_RE.search(msg):
         return "input_unsupported"
-    if isinstance(exc, NotImplementedError):
-        return "op_unavailable"
     # Unattributed CANN 161002 (invalid param without a tensor restriction
-    # diagnostic) must re-raise verbatim rather than falling back or poisoning.
-    if "161002" in msg:
+    # diagnostic) must re-raise verbatim even if wrapped in NotImplementedError.
+    if "161002" in error_codes or "aclnn_err_param_invalid" in msg:
         return None
-    if _MISSING_CLIPPED_SWIGLU_SYMBOL_RE.search(msg):
+    if _MISSING_CLIPPED_SWIGLU_SYMBOL_RE.search(msg) or _OP_UNAVAILABLE_RE.search(msg):
         return "op_unavailable"
-    if any(marker in msg for marker in _OP_UNAVAILABLE_MARKERS):
+    if isinstance(exc, NotImplementedError) and msg.strip() in (
+        "",
+        "not implemented",
+        "unimplemented",
+    ):
         return "op_unavailable"
     return None
 
