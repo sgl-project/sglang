@@ -617,16 +617,13 @@ def _tree_parents(next_child: torch.Tensor, next_sibling: torch.Tensor) -> torch
 
 
 def _stop_token_ids(req, vocab_size: int) -> List[int]:
-    stop_ids = (
-        (req.sampling_params.stop_token_ids or set())
-        | (req.eos_token_ids or set())
-        | (req.tokenizer.additional_stop_token_ids or set())
-        | (
-            {req.tokenizer.eos_token_id}
-            if req.tokenizer.eos_token_id is not None
-            else set()
-        )
-    )
+    stop_ids = set(req.sampling_params.stop_token_ids or ())
+    # Grammar completion still ends the request when model EOS stopping is off.
+    if not req.disable_model_stop_tokens or req.grammar is not None:
+        stop_ids |= req.eos_token_ids or set()
+        stop_ids |= req.tokenizer.additional_stop_token_ids or set()
+        if req.tokenizer.eos_token_id is not None:
+            stop_ids.add(req.tokenizer.eos_token_id)
     # Out-of-vocab ids would index outside the penalty tensor.
     return [
         token_id

@@ -42,6 +42,7 @@ def _req(**sampling_params):
             else LogitBiasEntries.parse(params.logit_bias)
         ),
         eos_token_ids=None,
+        disable_model_stop_tokens=False,
         tokenizer=SimpleNamespace(eos_token_id=None, additional_stop_token_ids=None),
         custom_logit_processor=None,
         return_sampling_mask=False,
