@@ -2248,6 +2248,83 @@ def _qsa_float_reference(case, q, indices, row_requests):
 
 
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("prefix_lens", [(200, 75), (0, 75)])
+@pytest.mark.parametrize("use_metadata_slot_table", [True, False])
+def test_qsa_extend_reads_cached_prefix_in_place(
+    monkeypatch, cache_dtype, prefix_lens, use_metadata_slot_table
+):
+    """Non-CP extend with a cached prefix reads selected tokens straight from
+    the paged KV pool without packing the whole context; with bf16 K/V it
+    matches the packed fallback bit for bit."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8-capable CUDA GPU required")
+    from unittest.mock import Mock
+
+    torch.manual_seed(11)
+    extend_lens = [40, 27]
+    case = _qsa_prefix_case(cache_dtype, list(prefix_lens), extend_lens)
+    if not use_metadata_slot_table:
+        case.backend.forward_metadata = None
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        token_to_kv_pool=case.backend.token_to_kv_pool,
+        seq_lens_cpu=case.seq_lens,
+        extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32, device="cuda"),
+        extend_seq_lens_cpu=extend_lens,
+        req_pool_indices=torch.tensor(
+            case.req_indices, dtype=torch.int32, device="cuda"
+        ),
+        out_cache_loc=case.out_cache_loc,
+    )
+    positions = torch.cat(
+        [torch.arange(p, p + e) for p, e in zip(prefix_lens, extend_lens)]
+    )
+    requests = torch.repeat_interleave(
+        torch.arange(len(extend_lens)), torch.tensor(extend_lens)
+    ).tolist()
+    q = torch.randn(sum(extend_lens), 4, 64, device="cuda", dtype=torch.bfloat16)
+    indices = _qsa_selection(positions)
+
+    paged_spy = Mock(wraps=qsa_backend_module.sparse_gqa_paged_prefill_triton)
+    pack_spy = Mock(wraps=qsa_backend_module.pack_qsa_prefill_kv)
+    monkeypatch.setattr(
+        qsa_backend_module, "sparse_gqa_paged_prefill_triton", paged_spy
+    )
+    monkeypatch.setattr(qsa_backend_module, "pack_qsa_prefill_kv", pack_spy)
+
+    actual = case.backend.forward_extend(
+        q.flatten(1),
+        case.new_k.flatten(1),
+        case.new_v.flatten(1),
+        case.layer,
+        batch,
+        save_kv_cache=True,
+        topk_indices=indices,
+    )
+    paged_spy.assert_called_once()
+    pack_spy.assert_not_called()
+
+    expected = _qsa_float_reference(case, q, indices, requests)
+    torch.testing.assert_close(
+        actual.double(), expected.flatten(1), rtol=2e-2, atol=2e-2
+    )
+    if cache_dtype == torch.bfloat16:
+        # Pool already holds the current chunk; save_kv_cache=False runs the
+        # packed fallback on identical K/V values and must agree bit for bit.
+        packed_out = case.backend.forward_extend(
+            q.flatten(1),
+            case.new_k.flatten(1),
+            case.new_v.flatten(1),
+            case.layer,
+            batch,
+            save_kv_cache=False,
+            topk_indices=indices,
+        )
+        pack_spy.assert_called_once()
+        torch.testing.assert_close(packed_out, actual, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("prefix_lens", [(200, 75), (0, 75)])
 @pytest.mark.parametrize("prefetch", [False, True])
