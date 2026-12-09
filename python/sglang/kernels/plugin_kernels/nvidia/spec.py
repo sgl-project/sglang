@@ -170,6 +170,20 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     # loc) -> the merged FP8 query [rows, heads, kv_lora_rank + rope], with the layer's
     # KV rows written to kv_rows (its key buffer) at loc, where set_mla_kv_buffer writes.
     mla_query_kv_write: Optional[Callable[..., Optional[torch.Tensor]]] = None
+    # forward_absorb_prepare, in place of the q_a / kv_a projection and its attention-TP
+    # gather: (module, hidden_states, forward_batch) -> the latent
+    # [rows, q_lora_rank + kv_lora_rank + qk_rope_head_dim] of every row of the attention.
+    mla_qkv_latent: Optional[
+        Callable[[Any, torch.Tensor, Any], Optional[torch.Tensor]]
+    ] = None
+    # forward_absorb_prepare, in place of the q_a / kv_a RMSNorms: (module, q, k_nope) ->
+    # their outputs, as the latent's projection produced them; q is the q_lora downstream.
+    mla_qk_norms: Optional[
+        Callable[..., Optional[tuple[torch.Tensor, torch.Tensor]]]
+    ] = None
+    # Indexer._fused_k_weights, in place of the merged wk / weights_proj GEMM:
+    # (indexer, x) -> [rows, head_dim + n_heads], the [key | head gate] of every row.
+    indexer_key_gate: Optional[Callable[[Any, Any], Optional[torch.Tensor]]] = None
 
 
 class Step(msgspec.Struct, frozen=True):
