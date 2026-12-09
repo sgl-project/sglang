@@ -36,7 +36,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     expand_request_outputs,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.platforms.plugins import apply_plugin_hooks
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     select_output_rollout_trajectory,
@@ -46,7 +45,6 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.server_warmup import (
     run_sync_client_warmup,
     should_run_explicit_client_warmup,
-    should_run_synthetic_server_warmup,
 )
 from sglang.multimodal_gen.runtime.utils.device_errors import (
     DiffusionRuntimeError,
@@ -208,13 +206,7 @@ class DiffGenerator:
         return processes
 
     def _run_client_warmup_if_needed(self) -> None:
-        if not (
-            should_run_explicit_client_warmup(self.server_args)
-            or (
-                current_platform.is_cpu()
-                and should_run_synthetic_server_warmup(self.server_args)
-            )
-        ):
+        if not should_run_explicit_client_warmup(self.server_args):
             return
 
         run_sync_client_warmup(

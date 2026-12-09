@@ -252,7 +252,7 @@ On CPU, `--enable-torch-compile` enables the experimental diffusion CPU compile
 runner for the repeated DiT forward only. The denoising loop, scheduler, text
 encoder, and VAE remain outside the compiled callable. Dynamic shape inputs are
 explicitly marked on the latent batch/spatiotemporal axes and conditioning
-sequence axes. It is disabled by default; use
+sequence axes. `--enable-torch-compile` is disabled by default; use
 `SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC=0` to compare against static-shape
 compilation. This path is intended for CPU validation and benchmarking, and is
 not a replacement for the documented multi-GPU Wan2.2 deployment

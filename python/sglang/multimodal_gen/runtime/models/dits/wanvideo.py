@@ -26,7 +26,6 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_sp_group,
     get_sp_world_size,
     get_tp_world_size,
-    parallel_state,
     sequence_model_parallel_all_gather,
 )
 from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
@@ -73,7 +72,6 @@ from sglang.multimodal_gen.runtime.layers.visual_embedding import (
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     DENOISING_LOOP_STATE,
     get_forward_context,
-    get_forward_context_or_none,
     request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
@@ -86,7 +84,6 @@ from sglang.multimodal_gen.runtime.platforms import (
 )
 from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
-from sglang.multimodal_gen.runtime.utils.cpu_compile import in_cpu_compile_context
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.utils import is_device_stream_capturing, use_intel_amx_backend
@@ -189,14 +186,11 @@ class WanTimeTextImageEmbedding(nn.Module):
         encoder_hidden_states: torch.Tensor,
         encoder_hidden_states_image: torch.Tensor | None = None,
         timestep_seq_len: int | None = None,
-        *,
-        skip_text_embedder: bool = False,
     ):
         temb = self.time_embedder(timestep, timestep_seq_len)
         timestep_proj = self.time_modulation(temb)
 
-        if not skip_text_embedder:
-            encoder_hidden_states = self.text_embedder(encoder_hidden_states)
+        encoder_hidden_states = self.text_embedder(encoder_hidden_states)
         if encoder_hidden_states_image is not None:
             assert self.image_embedder is not None
             encoder_hidden_states_image = self.image_embedder(
@@ -1603,86 +1597,6 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             local_len, rank, frame_stride_local, width_local, device
         )
 
-    def prepare_cpu_compile_kwargs(
-        self, call_kwargs: dict[str, object]
-    ) -> dict[str, object]:
-        """Hoist loop-invariant cross-attention text K/V caching outside Dynamo."""
-        context_obj = get_forward_context_or_none()
-        req = None if context_obj is None else context_obj.forward_batch
-        if req is None or self.layerwise_offload_managers:
-            return call_kwargs
-
-        ehs_img = call_kwargs.get("encoder_hidden_states_image")
-        if isinstance(ehs_img, torch.Tensor) or (
-            isinstance(ehs_img, (list, tuple)) and len(ehs_img) > 0
-        ):
-            return call_kwargs
-
-        raw_ehs = call_kwargs.get("encoder_hidden_states")
-        source = (
-            raw_ehs[0]
-            if isinstance(raw_ehs, (list, tuple)) and len(raw_ehs) > 0
-            else raw_ehs
-        )
-        hidden_states = call_kwargs.get("hidden_states")
-        if not isinstance(source, torch.Tensor) or not isinstance(
-            hidden_states, torch.Tensor
-        ):
-            return call_kwargs
-
-        if not self._plain_blocks() or not all(
-            type(block.attn2) is WanT2VCrossAttention
-            and type(block.attn2.to_k) is ColumnParallelLinear
-            and type(block.attn2.to_v) is ColumnParallelLinear
-            for block in self.blocks
-        ):
-            return call_kwargs
-
-        cached = req.extra.setdefault(DENOISING_LOOP_STATE, {}).setdefault(
-            _TEXT_KV_STATE, {}
-        )
-        key = (id(self), id(source))
-        entry = cached.pop(key, None)
-        if (
-            entry is not None
-            and entry[0] is source
-            and entry[1][0][0].device == hidden_states.device
-        ):
-            cached[key] = entry
-            kvs = entry[1]
-        else:
-            mine = [k for k in cached if k[0] == id(self)]
-            for stale in [k for k in cached if k[0] != id(self)] + mine[:-1]:
-                del cached[stale]
-            del entry
-            with torch.no_grad():
-                text_ctx = self.condition_embedder.text_embedder(source)
-                if not current_platform.is_amp_supported():
-                    text_ctx = text_ctx.to(hidden_states.dtype)
-
-                def _detach_kv(tensor: torch.Tensor) -> torch.Tensor:
-                    if not tensor.is_contiguous():
-                        return tensor.contiguous()
-                    if (
-                        tensor._base is not None
-                        and tensor._base.numel() != tensor.numel()
-                    ):
-                        return tensor.clone()
-                    return tensor
-
-                kvs = tuple(
-                    tuple(
-                        _detach_kv(tensor)
-                        for tensor in block.attn2.project_context_kv(text_ctx)
-                    )
-                    for block in self.blocks
-                )
-            cached[key] = (source, kvs)
-
-        updated = dict(call_kwargs)
-        updated["precomputed_text_kvs"] = tuple(kvs)
-        return updated
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1692,32 +1606,18 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         guidance=None,
         **kwargs,
     ) -> torch.Tensor:
-        precomputed_text_kvs = kwargs.pop("precomputed_text_kvs", None)
-        compile_safe = in_cpu_compile_context() or getattr(
-            self, "_cpu_compile_safe_context", False
-        )
         text_source = encoder_hidden_states
-        if compile_safe:
-            forward_batch = None
-            sequence_shard_enabled = False
-            enable_teacache = False
-            enable_spectrum = False
+        forward_batch = get_forward_context().forward_batch
+        if forward_batch is not None:
+            sequence_shard_enabled = (
+                forward_batch.enable_sequence_shard and self.sp_size > 1
+            )
         else:
-            forward_batch = get_forward_context().forward_batch
-            if forward_batch is not None:
-                sequence_shard_enabled = (
-                    forward_batch.enable_sequence_shard and self.sp_size > 1
-                )
-            else:
-                sequence_shard_enabled = False
-            enable_teacache = (
-                forward_batch is not None and forward_batch.enable_teacache
-            )
-            enable_spectrum = (
-                forward_batch is not None and forward_batch.enable_spectrum
-            )
+            sequence_shard_enabled = False
+        enable_teacache = forward_batch is not None and forward_batch.enable_teacache
+        enable_spectrum = forward_batch is not None and forward_batch.enable_spectrum
 
-        if not compile_safe:
+        if not torch.compiler.is_compiling():
             self.enable_teacache = enable_teacache
 
         orig_dtype = hidden_states.dtype
@@ -1816,7 +1716,6 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             encoder_hidden_states,
             encoder_hidden_states_image,
             timestep_seq_len=ts_seq_len,
-            skip_text_embedder=precomputed_text_kvs is not None,
         )
         if ts_seq_len is not None:
             # batch_size, seq_len, 6, inner_dim
@@ -1852,10 +1751,9 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 [encoder_hidden_states_image, encoder_hidden_states], dim=1
             )
 
-        if precomputed_text_kvs is None:
-            if encoder_hidden_states.dtype != orig_dtype:
-                encoder_hidden_states = encoder_hidden_states.to(orig_dtype)
-            assert encoder_hidden_states.dtype == orig_dtype
+        if encoder_hidden_states.dtype != orig_dtype:
+            encoder_hidden_states = encoder_hidden_states.to(orig_dtype)
+        assert encoder_hidden_states.dtype == orig_dtype
 
         # 4. Transformer blocks
         run_transformer_blocks = self.begin_spectrum_step()
@@ -1885,11 +1783,7 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     ],
                     dim=-1,
                 )
-            text_kvs = (
-                precomputed_text_kvs
-                if precomputed_text_kvs is not None
-                else self._text_kvs(text_source, encoder_hidden_states)
-            )
+            text_kvs = self._text_kvs(text_source, encoder_hidden_states)
             text_kv_kwargs = [
                 {} if text_kvs is None else {"text_kv": kv}
                 for kv in (text_kvs or [None] * len(self.blocks))
@@ -1920,38 +1814,26 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     **text_kv_kwargs[-1],
                 )
             else:
-                if parallel_state._PP is None or parallel_state._PP.world_size == 1:
-                    for block, kv_kwargs in zip(self.blocks, text_kv_kwargs):
-                        hidden_states = block(
-                            hidden_states,
-                            encoder_hidden_states,
-                            timestep_proj,
-                            freqs_cis,
-                            rope_cos_sin_cache=rope_cos_sin_cache,
-                            complex_freqs=complex_freqs,
-                            **kv_kwargs,
-                        )
-                else:
-                    hidden_states = run_stage_blocks(
-                        self,
-                        self.blocks,
-                        hidden_states,
-                        lambda index, block, hidden: block(
-                            hidden,
-                            encoder_hidden_states,
-                            timestep_proj,
-                            freqs_cis,
-                            rope_cos_sin_cache=rope_cos_sin_cache,
-                            complex_freqs=complex_freqs,
-                            **text_kv_kwargs[index],
-                        ),
-                    )
+                hidden_states = run_stage_blocks(
+                    self,
+                    self.blocks,
+                    hidden_states,
+                    lambda index, block, hidden: block(
+                        hidden,
+                        encoder_hidden_states,
+                        timestep_proj,
+                        freqs_cis,
+                        rope_cos_sin_cache=rope_cos_sin_cache,
+                        complex_freqs=complex_freqs,
+                        **text_kv_kwargs[index],
+                    ),
+                )
             # if teacache is enabled, we need to cache the original hidden states
             if enable_teacache:
                 self.maybe_cache_states(hidden_states, original_hidden_states)
             if enable_spectrum:
                 self.spectrum_record_features(hidden_states)
-        if not compile_safe:
+        if not torch.compiler.is_compiling():
             self.cnt += 1
 
         if sequence_shard_enabled:
