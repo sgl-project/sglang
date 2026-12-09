@@ -1,5 +1,7 @@
 """A verify's deferred greedy pick over vocab shards must equal the gathered argmax."""
 
+import sys
+
 import pytest
 import torch
 
@@ -57,6 +59,4 @@ def test_shard_argmax_merge_is_the_gathered_argmax(dtype, cap, rows, ties):
 
 
 if __name__ == "__main__":
-    import sys
-
     sys.exit(pytest.main([__file__, "-v"]))
