@@ -146,6 +146,18 @@ class Disagg(msgspec.Struct):
         int,
         "The interval to poll requests in decode server. Can be set to >1 to reduce the overhead of this.",
     ] = 1
+    disaggregation_decode_soft_max_running_requests: A[
+        Optional[int],
+        "PD decode only: admit received requests up to this many running rows instead of --max-running-requests, which stays the hard limit every buffer is sized for. Requests that waited long in the decode queue may take up to --disaggregation-decode-overflow-rows rows above it. Unset: admit up to --max-running-requests.",
+    ] = None
+    disaggregation_decode_overflow_rows: A[
+        int,
+        "With --disaggregation-decode-soft-max-running-requests, how many rows above the soft limit (and at most up to --max-running-requests) requests may take while they cannot get a row under it and have waited at least --disaggregation-decode-overflow-age-forwards forwards. Running rows are never preempted; rows above the limit drain as their requests finish. 0 disables.",
+    ] = 0
+    disaggregation_decode_overflow_age_forwards: A[
+        int,
+        "Wait, in decode forwards, after which a queued request may take an overflow row (see --disaggregation-decode-overflow-rows). Counted in forwards, not seconds, so every TP rank decides alike. The default is about 3 s at 10.7 ms per forward.",
+    ] = 281
     enable_pd_role_switch: A[
         bool,
         "Allow runtime prefill<->decode role switch via /pd_role_switch (PD mode).",

@@ -113,6 +113,28 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "--disaggregation-decode-enable-radix-cache"
         )
 
+    # Checked in every mode: --enable-pd-role-switch can turn a prefill server
+    # into a decode one without running this hook again.
+    soft = cfg.disaggregation_decode_soft_max_running_requests
+    if soft is not None:
+        if soft < 1:
+            raise ValueError(
+                "--disaggregation-decode-soft-max-running-requests must be >= 1"
+            )
+        if cfg.disaggregation_decode_overflow_rows < 0:
+            raise ValueError("--disaggregation-decode-overflow-rows must be >= 0")
+        if cfg.disaggregation_decode_overflow_age_forwards < 0:
+            raise ValueError(
+                "--disaggregation-decode-overflow-age-forwards must be >= 0"
+            )
+        logger.info(
+            "Decode admission: soft limit %d running rows, up to %d more for "
+            "requests queued >= %d forwards",
+            soft,
+            cfg.disaggregation_decode_overflow_rows,
+            cfg.disaggregation_decode_overflow_age_forwards,
+        )
+
     if cfg.disaggregation_mode == "decode":
         if cfg.disaggregation_decode_enable_radix_cache:
             if cfg.enable_hisparse:

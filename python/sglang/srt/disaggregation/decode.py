@@ -4504,7 +4504,8 @@ class SchedulerDisaggregationDecodeMixin:
 
         curr_batch_size = running_batch.batch_size()
 
-        batch_size = min(self.req_to_token_pool.size, self.max_running_requests)
+        limit, open_rows = self._decode_admission_limit(curr_batch_size)
+        batch_size = min(self.req_to_token_pool.size, limit)
 
         num_not_used_batch = batch_size - curr_batch_size
         if num_not_used_batch <= 0:
@@ -4521,10 +4522,16 @@ class SchedulerDisaggregationDecodeMixin:
 
         for req in self.waiting_queue:
             # A request restored from host memory waits until its copy has finished.
-            if len(can_run_list) < num_not_used_batch and (
-                not host_restore
-                or req.kv.restore_done_event is None
-                or id(req) in restores_ready
+            if (
+                len(can_run_list) < num_not_used_batch
+                and (
+                    len(can_run_list) < open_rows or self._decode_overflow_eligible(req)
+                )
+                and (
+                    not host_restore
+                    or req.kv.restore_done_event is None
+                    or id(req) in restores_ready
+                )
             ):
                 can_run_list.append(req)
                 if req.kv.restore_done_event is not None:
@@ -4567,6 +4574,39 @@ class SchedulerDisaggregationDecodeMixin:
         # Replays the prefill node's output token into the penalty history.
         self.sampling_params_pool.admit(new_batch.reqs)
         return new_batch
+
+    def _decode_admission_limit(
+        self: Scheduler, curr_batch_size: int
+    ) -> tuple[int, int]:
+        """Running-row limit for this admission round, and how many of the rows
+        it leaves free any request may take.
+
+        With a soft limit, admission stops there, except that up to
+        `disaggregation_decode_overflow_rows` more rows go to requests that
+        waited at least `disaggregation_decode_overflow_age_forwards` forwards
+        (`_decode_overflow_eligible`); the rows under the soft limit go to any
+        request, in queue order. Nothing is preempted, so overflow rows drain
+        as they finish. The age is in forwards: every TP rank runs the same
+        batches, so all ranks admit the same rows without a collective.
+        """
+        hard = self.max_running_requests
+        disagg = get_disagg()
+        soft = disagg.disaggregation_decode_soft_max_running_requests
+        if soft is None or soft >= hard:
+            return hard, hard
+        forward_ct = self.forward_ct
+        for req in self.waiting_queue:
+            if req.decode_queued_forward is None:
+                req.decode_queued_forward = forward_ct
+        overflow = max(0, min(disagg.disaggregation_decode_overflow_rows, hard - soft))
+        return soft + overflow, max(0, soft - curr_batch_size)
+
+    def _decode_overflow_eligible(self: Scheduler, req: Req) -> bool:
+        """Whether `req` waited long enough to take a row above the soft limit."""
+        return (
+            self.forward_ct - req.decode_queued_forward
+            >= get_disagg().disaggregation_decode_overflow_age_forwards
+        )
 
     def _start_host_restores(self: Scheduler) -> None:
         """Start the host-to-device copy of every waiting request received into
