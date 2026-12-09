@@ -5,6 +5,9 @@ import triton
 import triton.language as tl
 
 _DRAFT_TOPK1_BLOCK = 8192
+# A NaN logit's score in the draft top-1: below every finite logit, above the -inf of
+# the masked vocabulary tail.
+DRAFT_TOPK1_NAN_SCORE = tl.constexpr(-1e30)
 
 
 @triton.jit
@@ -28,7 +31,7 @@ def _draft_topk1_partial_argmax_kernel(
         other=-float("inf"),
     ).to(tl.float32)
     # Keep NaNs on valid lanes from selecting the masked tail.
-    vals = tl.where(vals == vals, vals, -1e30)
+    vals = tl.where(vals == vals, vals, DRAFT_TOPK1_NAN_SCORE)
 
     max_val = tl.max(vals, axis=0)
     local_index = tl.argmax(vals, axis=0)
@@ -62,6 +65,31 @@ def _draft_topk1_finalize_kernel(
 
     split = tl.argmax(vals, axis=0)
     index = tl.load(partial_indices + row * num_splits + split).to(tl.int64)
+    _store_draft_token(
+        row,
+        index,
+        topk_p,
+        topk_index,
+        positions,
+        draft_tokens,
+        draft_tokens_stride,
+        draft_token_column,
+        WRITE_DRAFT_TOKEN,
+    )
+
+
+@triton.jit
+def _store_draft_token(
+    row,
+    index,
+    topk_p,
+    topk_index,
+    positions,
+    draft_tokens,
+    draft_tokens_stride,
+    draft_token_column,
+    WRITE_DRAFT_TOKEN: tl.constexpr,
+):
     tl.store(topk_index + row, index)
     tl.store(topk_p + row, 1.0)
     if WRITE_DRAFT_TOKEN:
@@ -69,6 +97,32 @@ def _draft_topk1_finalize_kernel(
 
     position = tl.load(positions + row)
     tl.store(positions + row, position + 1)
+
+
+@triton.jit
+def _draft_topk1_tokens_kernel(
+    tokens,
+    topk_p,
+    topk_index,
+    positions,
+    draft_tokens,
+    draft_tokens_stride,
+    draft_token_column,
+    WRITE_DRAFT_TOKEN: tl.constexpr,
+):
+    row = tl.program_id(0)
+    index = tl.load(tokens + row).to(tl.int64)
+    _store_draft_token(
+        row,
+        index,
+        topk_p,
+        topk_index,
+        positions,
+        draft_tokens,
+        draft_tokens_stride,
+        draft_token_column,
+        WRITE_DRAFT_TOKEN,
+    )
 
 
 def draft_topk1_postprocess(
@@ -145,6 +199,47 @@ def draft_topk1_postprocess(
         num_splits,
         WRITE_DRAFT_TOKEN=write_draft_token,
         BLOCK=triton.next_power_of_2(num_splits),
+        num_warps=1,
+    )
+    return topk_p, topk_index
+
+
+def draft_topk1_finalize_tokens(
+    tokens: torch.Tensor,
+    positions: torch.Tensor,
+    draft_tokens: torch.Tensor | None = None,
+    draft_token_column: int = 0,
+):
+    """draft_topk1_postprocess's outputs and writes for top-1 tokens chosen elsewhere
+    (for example from vocabulary shards): ``tokens`` [rows] int64 become topk_index,
+    topk_p is 1.0, positions advance, and ``draft_tokens[:, draft_token_column]``
+    takes them when given."""
+    assert tokens.ndim == 1 and tokens.is_contiguous()
+    assert positions.ndim == 1 and positions.is_contiguous()
+    assert positions.shape[0] == tokens.shape[0]
+    assert positions.device == tokens.device
+    write_draft_token = draft_tokens is not None
+    if write_draft_token:
+        assert draft_tokens.ndim == 2
+        assert draft_tokens.dtype == torch.long
+        assert draft_tokens.device == tokens.device
+        assert draft_tokens.shape[0] == tokens.shape[0]
+        assert draft_tokens.stride(1) == 1
+        assert 0 <= draft_token_column < draft_tokens.shape[1]
+    bs = tokens.shape[0]
+    topk_p = torch.empty((bs, 1), dtype=torch.float32, device=tokens.device)
+    topk_index = torch.empty((bs, 1), dtype=torch.int64, device=tokens.device)
+    if bs == 0:
+        return topk_p, topk_index
+    _draft_topk1_tokens_kernel[(bs,)](
+        tokens,
+        topk_p,
+        topk_index,
+        positions,
+        draft_tokens if write_draft_token else topk_index,
+        draft_tokens.stride(0) if write_draft_token else 0,
+        draft_token_column,
+        WRITE_DRAFT_TOKEN=write_draft_token,
         num_warps=1,
     )
     return topk_p, topk_index

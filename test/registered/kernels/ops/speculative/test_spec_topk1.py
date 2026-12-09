@@ -9,6 +9,7 @@ import torch
 
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
+    draft_topk1_finalize_tokens,
     draft_topk1_postprocess,
 )
 from sglang.test.test_utils import CustomTestCase
@@ -156,6 +157,30 @@ class TestSpecTopk1Triton(CustomTestCase):
         torch.testing.assert_close(
             positions, torch.ones_like(positions), rtol=0, atol=0
         )
+
+    def test_finalize_tokens_writes_what_postprocess_writes(self):
+        """Tokens chosen elsewhere take draft_topk1_postprocess's outputs, its draft
+        column write and its position advance."""
+        batch_size, vocab_size = 9, 50000
+        logits, _ = _make_logits_with_unique_argmax(
+            batch_size, vocab_size, dtype=torch.float32, device=self.device, seed=1
+        )
+        outputs = []
+        for finalize in (
+            lambda pos, cols: draft_topk1_postprocess(logits, pos, cols, 1),
+            lambda pos, cols: draft_topk1_finalize_tokens(
+                logits.argmax(dim=-1), pos, cols, 1
+            ),
+        ):
+            positions = torch.arange(batch_size, dtype=torch.long, device=self.device)
+            draft_tokens = torch.full(
+                (batch_size, 3), -1, dtype=torch.long, device=self.device
+            )
+            outputs.append(
+                (*finalize(positions, draft_tokens), positions, draft_tokens)
+            )
+        for got, expected in zip(*outputs):
+            torch.testing.assert_close(got, expected, rtol=0, atol=0)
 
     def test_row_strided_logits_view_matches_argmax(self):
         batch_size = 5
