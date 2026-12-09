@@ -1543,8 +1543,7 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_layers = full_attn_layers
         self.full_attn_backend = full_attn_backend
         self.linear_attn_backend = linear_attn_backend
-        # The accept commit's conv-window scatters read their indices uncast:
-        # verified on ROCm, and taken under the Kimi-K3.1 MI35x master only.
+        # uncast conv-window scatter indices are verified on ROCm only
         self.conv_scatter_raw_indices = (
             is_hip() and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
         )

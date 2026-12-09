@@ -767,9 +767,7 @@ class DFlashGroupedConv(nn.Module):
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV): the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
         self.fused = muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
-        # SGLANG_OPT_DFLASH_FUSED_CONV_ANY_GROUPS: the fused kernels also take a group
-        # count that is not a power of two (Kimi-K3.1 draft: 448); the normed output is
-        # then this kernel's FP32 RMSNorm instead of aiter's (within one BF16 ulp).
+        # the Kimi-K3.1 draft has 448 groups; its normed output is within one BF16 ulp of aiter's
         self.fused_any_num_groups = envs.SGLANG_OPT_DFLASH_FUSED_CONV_ANY_GROUPS.get()
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:

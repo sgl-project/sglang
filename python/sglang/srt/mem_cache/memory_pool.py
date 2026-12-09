@@ -5226,9 +5226,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         self.qk_rope_head_dim = qk_rope_head_dim
         self.use_dsa = use_dsa
         self.dcp_replicated = dcp_replicated
-        # A non-DSA raw-fp8 pool built with rocm_fp8_cast_on_write casts bf16 rows to
-        # fp8 inside the write kernel. Out-of-range values saturate there, where the
-        # torch cast ahead of the scatter writes NaN.
+        # the write kernel's cast saturates out-of-range values where the torch cast writes NaN
         self.rocm_fp8_cast_on_write = (
             rocm_fp8_cast_on_write
             and is_hip()
@@ -5454,7 +5452,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             and paged_layout(dst) is None
             and not get_parallel().dcp_enabled
         ):
-            # reserved_skip_index=-1: the index_put this replaces writes slot 0 too
+            # reserved_skip_index=-1: the torch index_put path writes slot 0 too
             rows = cache_k.reshape(cache_k.shape[0], -1)
             set_mla_kv_buffer_triton_fp8_quant(
                 dst,
