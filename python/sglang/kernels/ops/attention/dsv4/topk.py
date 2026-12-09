@@ -12,6 +12,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.jit.utils.compile.cpp_args import CPPArgList
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_xpu
 
@@ -30,12 +31,13 @@ def _jit_topk_v1_module():
     )
 
 
-@cache_once
-def _jit_topk_v2_module(
+def topk_v2_jit_flags(
     deterministic: bool = False,
     bf16_scores: bool = False,
     trigger_at_entry: bool = False,
-):
+) -> tuple[int, list[str], CPPArgList]:
+    """The top-k v2 build of this process: its mode, nvcc flags and kernel template
+    arguments. A kernel built from the same source with these runs as SGLang's."""
     from sglang.kernels.jit.utils.occupancy import (
         NoSchedulableClustersError,
         get_max_active_clusters,
@@ -68,6 +70,18 @@ def _jit_topk_v2_module(
                 f"-DSGL_TOPK_V2_MAX_C{cluster_size}_OCC{occupancy}={max_active_clusters}"
             )
     args = make_cpp_args(arch.cuda is not None and arch.supports_pdl)
+    return mode, extra_cuda_cflags, args
+
+
+@cache_once
+def _jit_topk_v2_module(
+    deterministic: bool = False,
+    bf16_scores: bool = False,
+    trigger_at_entry: bool = False,
+):
+    mode, extra_cuda_cflags, args = topk_v2_jit_flags(
+        deterministic, bf16_scores, trigger_at_entry
+    )
     kernel = f"TopKKernel<{args}>"
     wrappers = [
         ("topk_transform_paged", f"{kernel}::transform_paged"),
