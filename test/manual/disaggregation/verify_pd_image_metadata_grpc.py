@@ -48,7 +48,7 @@ def terminal(stub, body):
     frames = []
     for item in stub.Generate(body, timeout=90):
         if item.HasField("error"):
-            raise RuntimeError(item.error.message)
+            raise RuntimeError(item.error.error.message)
         if item.frame.meta_info.HasField("finish_reason"):
             frames.append(item.frame)
     if len(frames) != 1:
