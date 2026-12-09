@@ -183,7 +183,12 @@ def topk_transform_paged_sorted(
 _LEVEL_ONE_BLOCKS_PER_PROGRAM = 256
 
 
-@triton.jit
+# logits_stride stays specialized: it sets the vector width of the logits loads.
+# Long prompts are scored in row chunks, so seq_lens can start at any element.
+@triton.jit(
+    do_not_specialize=["width", "num_blocks", "out_stride"],
+    do_not_specialize_on_alignment=["seq_lens_ptr"],
+)
 def _candidate_block_scores_kernel(
     logits_ptr,
     seq_lens_ptr,
@@ -221,7 +226,9 @@ def _candidate_block_scores_kernel(
     tl.store(out_ptr + row * out_stride + blocks, scores, mask=in_table)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["width"], do_not_specialize_on_alignment=["seq_lens_ptr"]
+)
 def _gather_candidate_blocks_kernel(
     logits_ptr,
     seq_lens_ptr,
@@ -287,7 +294,7 @@ def candidate_block_scores(
     return scores
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"], do_not_specialize_on_alignment=["seq_lens_ptr"])
 def _candidate_lengths_kernel(
     seq_lens_ptr,
     block_lens_ptr,
@@ -313,7 +320,11 @@ def _candidate_lengths_kernel(
     )
 
 
-@triton.jit
+# The seq_lens and page-table rows of a row chunk can start at any element.
+@triton.jit(
+    do_not_specialize=["pt_stride", "n_pages"],
+    do_not_specialize_on_alignment=["seq_lens_ptr", "page_table_ptr"],
+)
 def _map_compact_selection_kernel(
     compact_pos_ptr,
     ids_ptr,
