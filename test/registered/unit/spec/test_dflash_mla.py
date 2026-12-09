@@ -10,7 +10,10 @@ from unittest.mock import patch
 import torch
 from transformers import Qwen3Config
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.mem_cache import kv_cache_configurator as kcc
+from sglang.srt.mem_cache import memory_pool
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -18,6 +21,7 @@ from sglang.srt.model_loader.loader import post_load_weights
 from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import BumpAllocator
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.parallel_groups import publish
@@ -340,10 +344,6 @@ class TestDFlashMLA(CustomTestCase):
     def test_only_the_dflash_draft_pool_casts_fp8_on_write(self):
         """The cast-on-write saturates an out-of-range key (a BF16 512 lands as 448 in
         e4m3fn), so with its switch on a target MLA pool must keep the torch cast."""
-        from sglang.srt.environ import envs
-        from sglang.srt.mem_cache import kv_cache_configurator as kcc
-        from sglang.srt.mem_cache import memory_pool
-        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         def build(*, is_draft_worker, spec_algorithm):
             configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
