@@ -28,6 +28,11 @@ rows straight from a host pointer. Two backends provide that pointer:
     page-cache folios and the table would otherwise creep towards full
     residency (see ``PleFileRssTrimmer``).
 
+``shared``
+    Page-locked like ``pinned``, but each tensor-parallel rank's shard is a
+    named file on a tmpfs that every server of the checkpoint on the node maps,
+    so the node holds one copy of the table (see ``ple_shared_host_table``).
+
 This module has no Triton or CUDA-kernel imports so that its allocator and
 prefetcher can be unit-tested on CPU.
 """
@@ -55,7 +60,7 @@ _WILLNEED_FAILED = False
 _SMAPS_HEADER = re.compile(r"^([0-9a-f]+)-([0-9a-f]+) ")
 _SMAPS_RSS = re.compile(r"^Rss:\s+(\d+) kB")
 
-PLE_OFFLOAD_BACKENDS = ("pinned", "file")
+PLE_OFFLOAD_BACKENDS = ("pinned", "file", "shared")
 
 # cudaDeviceAttr enum values (cuda_runtime_api.h).
 _CUDA_DEV_ATTR_PAGEABLE_MEMORY_ACCESS = 88
@@ -263,6 +268,14 @@ def allocate_ple_host_table(
                     return table
             return _alloc_cuda_host_table(tuple(shape), dtype)
         return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
+    if backend == "shared":
+        from sglang.srt.layers.ple_shared_host_table import open_shared_host_table
+
+        if table_dir is None:
+            raise ValueError("--ple-offload-backend shared needs a table directory")
+        return open_shared_host_table(
+            shape=shape, dtype=dtype, table_dir=table_dir, tag=tag
+        )
 
     numel = 1
     for d in shape:
@@ -364,10 +377,16 @@ def check_file_backend_supported(device_index: int = 0) -> None:
         )
 
 
+def safe_model_dir_name(model_path: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(model_path).rstrip("/")).strip("_")
+    return safe or "model"
+
+
 def default_ple_table_dir(model_path: str) -> str:
     """``$SGLANG_QWEN4_PLE_FILE_DIR/<model path>``, one directory per checkpoint."""
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(model_path).rstrip("/")).strip("_")
-    return os.path.join(envs.SGLANG_QWEN4_PLE_FILE_DIR.get(), safe or "model")
+    return os.path.join(
+        envs.SGLANG_QWEN4_PLE_FILE_DIR.get(), safe_model_dir_name(model_path)
+    )
 
 
 def ple_table_file_name(
@@ -591,9 +610,11 @@ def _clear_cuda_last_error() -> None:
             continue
 
 
-def _huge_page_bytes(start: int, length: int) -> Optional[int]:
-    """AnonHugePages of the mappings overlapping ``[start, start + length)``; None if
-    /proc/self/smaps cannot be read."""
+def _huge_page_bytes(
+    start: int, length: int, fields: Sequence[str] = ("AnonHugePages:",)
+) -> Optional[int]:
+    """The smaps ``fields`` (huge-page counters) of the mappings overlapping
+    ``[start, start + length)``, summed; None if /proc/self/smaps cannot be read."""
     end, total, inside = start + length, 0, False
     try:
         with open("/proc/self/smaps") as f:
@@ -602,7 +623,7 @@ def _huge_page_bytes(start: int, length: int) -> Optional[int]:
                 if not head.endswith(":"):  # a mapping's header: "lo-hi perms ..."
                     lo, hi = (int(x, 16) for x in head.split("-"))
                     inside = lo < end and hi > start
-                elif inside and head == "AnonHugePages:":
+                elif inside and head in fields:
                     total += int(line.split()[1]) << 10
     except (OSError, ValueError):
         return None

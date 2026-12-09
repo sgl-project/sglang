@@ -1305,8 +1305,12 @@ class ExecOffload(msgspec.Struct):
             "directly; use it on unified-memory devices (e.g. GB10 / DGX Spark) "
             "where pinned host memory comes out of the same pool as the model "
             "weights. Requires a device that reports "
-            "cudaDevAttrPageableMemoryAccess (GB10, or HMM).",
-            choices=["pinned", "file"],
+            "cudaDevAttrPageableMemoryAccess (GB10, or HMM). 'shared' (CUDA) "
+            "is page-locked like 'pinned', but servers of the same checkpoint "
+            "and TP size on one node map one copy of the table from a tmpfs "
+            "under --ple-offload-dir: the first server loads it, the others "
+            "skip loading it. Mount the tmpfs with huge=advise for huge pages.",
+            choices=["pinned", "file", "shared"],
         ),
     ] = "pinned"
     ple_offload_dir: A[
@@ -1316,7 +1320,9 @@ class ExecOffload(msgspec.Struct):
             "--ple-offload-backend is 'file'. Defaults to "
             "$SGLANG_CACHE_DIR/ple/<model path>, one directory per checkpoint. "
             "The file is sparse and reused across restarts; put it on fast "
-            "local storage (NVMe).",
+            "local storage (NVMe). With 'shared', the tmpfs root of the shared "
+            "tables (default /dev/shm/sglang-ple); each checkpoint gets a "
+            "subdirectory keyed by its path and safetensors files.",
         ),
     ] = None
     engram_config: A[

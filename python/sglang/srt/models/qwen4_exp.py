@@ -745,6 +745,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 ngram_embedding,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
                 table_dir=getattr(config, "ple_offload_dir", None),
+                table_name=ngram_prefix,
             )
         self.ngram_embedding = ngram_embedding
 
@@ -1025,8 +1026,11 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         *,
         backend: str = "pinned",
         table_dir: Optional[str] = None,
+        table_name: Optional[str] = None,
     ) -> None:
         nn.Module.__init__(self)
+        if backend == "shared" and _is_npu:
+            raise NotImplementedError("--ple-offload-backend shared is CUDA-only")
         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
             raise NotImplementedError(
                 "PLE embedding offload requires an unquantized embedding table"
@@ -1047,17 +1051,22 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.quant_method = None
 
         source_weight = embedding.weight
+        # Each TP rank holds a different vocabulary shard of the same shape.
+        tag = (
+            f"rows{self.shard_indices.org_vocab_start_index}"
+            f"-{self.shard_indices.org_vocab_end_index}"
+        )
+        if backend == "shared":
+            # The PLE layers' tables share a shape and a directory.
+            tag = f"{table_name}_{tag}"
         host_table = allocate_ple_host_table(
             shape=source_weight.shape,
             dtype=source_weight.dtype,
             backend=backend,
             table_dir=table_dir,
-            # Each TP rank holds a different vocabulary shard of the same shape.
-            tag=(
-                f"rows{self.shard_indices.org_vocab_start_index}"
-                f"-{self.shard_indices.org_vocab_end_index}"
-            ),
+            tag=tag,
         )
+        self._shared_table = getattr(host_table, "_sglang_ple_shared", None)
         # CUDA prefill gathers may stage file-backed rows on the host.
         table_path = getattr(host_table, "_sglang_ple_file_path", None)
         self._stages_on_host = (
@@ -1073,7 +1082,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         cpu_weight = nn.Parameter(host_table, requires_grad=False)
         for name, value in vars(source_weight).items():
             setattr(cpu_weight, name, value)
-        cpu_weight.weight_loader = self.weight_loader
+        cpu_weight.weight_loader = self._load_table_rows
         self.register_parameter("weight", cpu_weight)
         self._npu_uva_table = None
         if _is_npu:
@@ -1090,6 +1099,29 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
         del embedding.weight
         self._block_d = triton.next_power_of_2(self.embedding_dim)
+
+    def loads_table(self) -> bool:
+        """Whether checkpoint rows are written into this table: False for a reader of a
+        shared table, which another server loaded."""
+        shared = self._shared_table
+        if shared is None:
+            return True
+        if not shared.is_writer:
+            return False
+        if shared.published:
+            raise RuntimeError(
+                "--ple-offload-backend shared does not support updating weights: "
+                f"other servers map {shared.path}"
+            )
+        return True
+
+    def publish_shared_table(self) -> None:
+        if self._shared_table is not None:
+            self._shared_table.publish_ready()
+
+    def _load_table_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
+        if self.loads_table():
+            self.weight_loader(param, loaded_weight)
 
     def allocate_output(
         self, shape: Tuple[int, ...], device: torch.device
@@ -2801,7 +2833,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             shard_start = shard_idx * shard_size
             actual_rows = loaded_weight.shape[0]
             shard_end = shard_start + actual_rows
-            copy_ple_rows_to_tp_embedding(emb, loaded_weight, shard_start, shard_end)
+            if not isinstance(emb, Qwen4ExpPinnedHostEmbedding) or emb.loads_table():
+                copy_ple_rows_to_tp_embedding(
+                    emb, loaded_weight, shard_start, shard_end
+                )
             loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
             return True
 
@@ -3007,6 +3042,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
+            elif isinstance(module, Qwen4ExpPinnedHostEmbedding):
+                module.publish_shared_table()
 
         return loaded_params
 

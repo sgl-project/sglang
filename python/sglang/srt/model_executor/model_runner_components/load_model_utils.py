@@ -399,7 +399,19 @@ def load_model_with_memory_saver(
             model_config.hf_text_config.ple_offload_backend = (
                 get_exec().offload.ple_offload_backend
             )
-            if get_exec().offload.ple_offload_backend != "file":
+            if get_exec().offload.ple_offload_backend == "shared":
+                from sglang.srt.layers.ple_shared_host_table import (
+                    default_ple_shared_dir,
+                )
+
+                if ple_offload_embedding and device != "cuda":
+                    raise ValueError(
+                        "--ple-offload-backend shared is only supported on CUDA"
+                    )
+                model_config.hf_text_config.ple_offload_dir = default_ple_shared_dir(
+                    get_model().model_path, root=get_exec().offload.ple_offload_dir
+                )
+            elif get_exec().offload.ple_offload_backend != "file":
                 model_config.hf_text_config.ple_offload_dir = (
                     get_exec().offload.ple_offload_dir
                 )
