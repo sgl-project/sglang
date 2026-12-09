@@ -150,6 +150,57 @@ def _combine_topk_swa_indices_kernel(
     tl.store(combined_lens_ptr + token, topk_len + swa_len, mask=valid)
 
 
+def _launch_combine_topk_swa(
+    *,
+    combined_indices: torch.Tensor,
+    combined_lens: torch.Tensor,
+    topk_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    query_pos: torch.Tensor,
+    seq_lens: torch.Tensor,
+    gather_lens: torch.Tensor,
+    compressed_base: torch.Tensor,
+    swa_base: torch.Tensor,
+    swa_indices: Optional[torch.Tensor],
+    swa_lengths: Optional[torch.Tensor],
+    topk: int,
+    compress_ratio: int,
+    window_size: int,
+    combined_topk: int,
+    search_steps: int,
+) -> None:
+    num_tokens = topk_indices.shape[0]
+    num_reqs = seq_lens.shape[0]
+    block_t = 2  # Measured on B200 with num_warps=2, 16384 tokens, bs 1 to 64.
+    _combine_topk_swa_indices_kernel[(triton.cdiv(num_tokens, block_t),)](
+        combined_indices,
+        combined_indices.stride(0),
+        combined_lens,
+        topk_indices,
+        topk_indices.stride(0),
+        query_start_loc,
+        query_pos,
+        seq_lens,
+        gather_lens,
+        compressed_base,
+        swa_base,
+        swa_indices,
+        0 if swa_indices is None else swa_indices.stride(0),
+        swa_lengths,
+        num_tokens,
+        num_reqs,
+        top_k=topk,
+        EXPLICIT_SWA=swa_indices is not None,
+        COMPRESS_RATIO=compress_ratio,
+        WINDOW_SIZE=window_size,
+        WIDTH=combined_topk,
+        PADDED_WIDTH=triton.next_power_of_2(combined_topk),
+        BLOCK_T=block_t,
+        SEARCH_STEPS=search_steps,
+        num_warps=2,
+    )
+
+
 def combined_topk_width(topk: int, window_size: int) -> int:
     """Width of the padded combined_indices last dim that
     ``combine_topk_swa_indices`` would produce for these args."""
@@ -227,33 +278,24 @@ def combine_topk_swa_indices(
 
     if num_tokens == 0:
         return combined_indices, combined_lens
-    block_t = 2  # Measured on B200 with num_warps=2, 16384 tokens, bs 1 to 64.
-    _combine_topk_swa_indices_kernel[(triton.cdiv(num_tokens, block_t),)](
-        combined_indices,
-        combined_indices.stride(0),
-        combined_lens,
-        topk_indices,
-        topk_indices.stride(0),
-        query_start_loc,
-        query_pos,
-        seq_lens,
-        gather_lens,
-        compressed_base,
-        swa_base,
-        swa_indices,
-        0 if swa_indices is None else swa_indices.stride(0),
-        swa_lengths,
-        num_tokens,
-        num_reqs,
-        top_k=topk,
-        EXPLICIT_SWA=swa_indices is not None,
-        COMPRESS_RATIO=compress_ratio,
-        WINDOW_SIZE=window_size,
-        WIDTH=combined_topk,
-        PADDED_WIDTH=triton.next_power_of_2(combined_topk),
-        BLOCK_T=block_t,
-        SEARCH_STEPS=max(num_reqs, 1).bit_length(),
-        num_warps=2,
+    search_steps = max(num_reqs, 1).bit_length()
+    _launch_combine_topk_swa(
+        combined_indices=combined_indices,
+        combined_lens=combined_lens,
+        topk_indices=topk_indices,
+        query_start_loc=query_start_loc,
+        query_pos=query_pos,
+        seq_lens=seq_lens,
+        gather_lens=gather_lens,
+        compressed_base=compressed_base,
+        swa_base=swa_base,
+        swa_indices=swa_indices,
+        swa_lengths=swa_lengths,
+        topk=topk,
+        compress_ratio=compress_ratio,
+        window_size=window_size,
+        combined_topk=combined_topk,
+        search_steps=search_steps,
     )
     return combined_indices, combined_lens
 

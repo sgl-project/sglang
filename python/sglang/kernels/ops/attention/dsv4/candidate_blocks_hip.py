@@ -779,7 +779,35 @@ def topk_compact_candidate_rows(
         assert raw_indices.shape == (rows, topk) and raw_indices.stride(1) == 1
         assert raw_indices.stride(0) == page_indices.stride(0)
     assert not sort_output or topk & (topk - 1) == 0, topk
-    _map_compact_selection_kernel[(rows,)](
+    _launch_map_compact_selection(
+        compact_pos=compact_pos,
+        ids=ids,
+        seq_lens=seq_lens,
+        page_table=page_table,
+        page_indices=page_indices,
+        raw_indices=raw_indices,
+        block_size=block_size,
+        page_size=page_size,
+        topk=topk,
+        sort_output=sort_output,
+    )
+
+
+def _launch_map_compact_selection(
+    *,
+    compact_pos: torch.Tensor,
+    ids: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    page_indices: torch.Tensor,
+    raw_indices: Optional[torch.Tensor],
+    block_size: int,
+    page_size: int,
+    topk: int,
+    sort_output: bool,
+) -> None:
+    write_raw = raw_indices is not None
+    _map_compact_selection_kernel[(page_indices.shape[0],)](
         compact_pos,
         ids,
         seq_lens,
