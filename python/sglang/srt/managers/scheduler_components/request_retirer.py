@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -187,6 +187,28 @@ class RequestRetirer:
                 req.session.turns.pop(req.rid, None)
         if self.uocr_runtime is not None:
             self.uocr_runtime.on_req_dropped(req)
+
+
+def stream_then_release(
+    stream: Callable[[], None],
+    reqs: Sequence[Req],
+    release_ops: List[Callable[[], None]],
+) -> None:
+    """Send reqs, then run release_ops with each req's pre-send finished_len."""
+    lens_before = [req.finished_len for req in reqs]
+    stream()
+    lens_sent = [req.finished_len for req in reqs]
+    for req, finished_len in zip(reqs, lens_before):
+        req.finished_len = finished_len
+    run_release_ops(release_ops)
+    for req, finished_len in zip(reqs, lens_sent):
+        req.finished_len = finished_len
+
+
+def run_release_ops(release_ops: List[Callable[[], None]]) -> None:
+    for op in release_ops:
+        op()
+    release_ops.clear()
 
 
 def _leave_owner_list(req: Req) -> None:
