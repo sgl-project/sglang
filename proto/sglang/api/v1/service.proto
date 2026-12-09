@@ -279,10 +279,8 @@ message GetServerInfoResponse {
   // cluster-wide epoch, health check, or request-cleanup proof.
   string instance_id = 16;
 
-  // Names of the optional GenerateRequest fields this server honors, such as
-  // "mm_routing_labels". Clients use it to detect a field their peer predates:
-  // an unknown field is silently ignored on the wire. Empty when the peer does
-  // not report it.
+  // Optional GenerateRequest fields this server honors, such as
+  // "mm_routing_labels"; an older peer drops unknown fields silently.
   repeated string supported_generate_fields = 17;
 }
 
@@ -336,7 +334,6 @@ message KvEventSource {
   string endpoint = 2;
   string topic = 3;
   uint32 block_size = 4;
-  // The configured KV event format (`--kv-events-config` "format"), such as
-  // "default". Empty when the peer does not report it.
+  // The `--kv-events-config` "format", such as "dynamo"; empty from older peers.
   string format = 5;
 }

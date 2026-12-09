@@ -71,6 +71,22 @@ def _reported_deployment_info() -> api_types.DeploymentInfo:
 
 
 @pytest.mark.parametrize(
+    "kv_events_config,expected",
+    [(json.dumps({"publisher": "zmq", "format": "dynamo"}), "dynamo"), (None, "")],
+    ids=["configured", "unset"],
+)
+def test_kv_event_sources_report_the_configured_format(kv_events_config, expected):
+    """Clients pick their event decoder from this field; the publisher leaves
+    it off rank-local sources, so the Rust server's config must add it."""
+    with (
+        get_context().override_server_args(kv_events_config=kv_events_config),
+        get_parallel().override(attn_dp_rank=0, dp_rank=None),
+    ):
+        (source,) = _reported_deployment_info().kv_event_sources
+    assert source.format == expected
+
+
+@pytest.mark.parametrize(
     "server_args,ranks,expected",
     [
         ({"tp_size": 4, "attn_dp_size": 4}, {"attn_dp_rank": 2, "dp_rank": None}, 2),

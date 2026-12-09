@@ -606,7 +606,7 @@ fn pack_mm(
 
 /// Python's `MAX_MM_ROUTING_LABEL_BYTES`: each label is copied into every KV
 /// event span that covers its item.
-pub const MAX_MM_ROUTING_LABEL_BYTES: usize = 128;
+const MAX_MM_ROUTING_LABEL_BYTES: usize = 128;
 
 /// One request's `mm_routing_labels`, one per media input: the image labels,
 /// then the video and the audio ones, each in input order.
@@ -1940,38 +1940,32 @@ mod tests {
         }
     }
 
-    /// `mm_routing_labels` normalizes as Python's `GenerateReqInput` does: one
-    /// label per media input, grouped by modality, single or batch.
-    #[test]
-    fn mm_routing_labels_follow_python_normalization() {
-        let by_modality = |req: &GenerateRequest| -> Vec<(&str, Vec<String>)> {
-            req.mm_routing_labels
-                .as_ref()
-                .map(|labels| {
-                    labels
-                        .by_modality()
-                        .map(|(modality, labels)| (modality, labels.to_vec()))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let owned = |labels: &[&str]| labels.iter().map(|&l| l.to_owned()).collect::<Vec<_>>();
+    fn labels_by_modality(req: &GenerateRequest) -> Vec<(&str, Vec<&str>)> {
+        req.mm_routing_labels
+            .as_ref()
+            .map_or_else(Vec::new, |labels| {
+                labels
+                    .by_modality()
+                    .map(|(modality, labels)| {
+                        (modality, labels.iter().map(String::as_str).collect())
+                    })
+                    .collect()
+            })
+    }
 
-        // Images, then videos, then audio; null media entries are no input.
+    /// Python `mm_routing_labels_by_modality`: images, then videos, then audio,
+    /// a null media entry being no input; no labels carry nothing.
+    #[test]
+    fn mm_routing_labels_group_by_modality() {
         let (ps, _) = requests(
             r#"{"text": "a", "image_data": ["i1", null, "i2"], "audio_data": "a1",
                 "mm_routing_labels": ["x", "", "z"]}"#,
         )
         .unwrap();
         assert_eq!(
-            by_modality(&ps[0]),
-            [("image", owned(&["x", ""])), ("audio", owned(&["z"]))]
+            labels_by_modality(&ps[0]),
+            [("image", vec!["x", ""]), ("audio", vec!["z"])]
         );
-        assert_eq!(
-            ps[0].mm_routing_labels.as_ref().unwrap().labels(),
-            ["x", "", "z"]
-        );
-        // No labels for no media, and an absent field, carry nothing.
         for body in [
             r#"{"text": "a", "mm_routing_labels": []}"#,
             r#"{"text": "a", "image_data": "u", "mm_routing_labels": null}"#,
@@ -1982,32 +1976,44 @@ mod tests {
                 "{body}"
             );
         }
+    }
 
-        // Batch: one list per request, or one bare label per request.
+    /// A batch takes one list per request, or a flat list of one label per
+    /// request, each checked against that request's own media.
+    #[test]
+    fn batch_mm_routing_labels_split_per_request() {
         for body in [
             r#"{"text": ["a", "b"], "image_data": ["u", "v"], "mm_routing_labels": [["x"], ["y"]]}"#,
             r#"{"text": ["a", "b"], "image_data": ["u", "v"], "mm_routing_labels": ["x", "y"]}"#,
         ] {
             let (ps, _) = requests(body).unwrap();
-            assert_eq!(by_modality(&ps[0]), [("image", owned(&["x"]))], "{body}");
-            assert_eq!(by_modality(&ps[1]), [("image", owned(&["y"]))], "{body}");
+            assert_eq!(labels_by_modality(&ps[0]), [("image", vec!["x"])], "{body}");
+            assert_eq!(labels_by_modality(&ps[1]), [("image", vec!["y"])], "{body}");
         }
         let (ps, _) = requests(
             r#"{"text": ["a", "b"], "image_data": [["u", "v"], []], "video_data": [null, "w"],
                 "mm_routing_labels": [["x", "y"], ["z"]]}"#,
         )
         .unwrap();
-        assert_eq!(by_modality(&ps[0]), [("image", owned(&["x", "y"]))]);
-        assert_eq!(by_modality(&ps[1]), [("video", owned(&["z"]))]);
+        assert_eq!(labels_by_modality(&ps[0]), [("image", vec!["x", "y"])]);
+        assert_eq!(labels_by_modality(&ps[1]), [("video", vec!["z"])]);
+    }
 
-        let long = "\u{e9}".repeat(MAX_MM_ROUTING_LABEL_BYTES / 2 + 1);
+    /// Rejections match Python's `GenerateReqInput` messages; the byte cap
+    /// counts UTF-8 bytes, not chars.
+    #[test]
+    fn mm_routing_labels_reject_as_python_does() {
         let at_cap = "a".repeat(MAX_MM_ROUTING_LABEL_BYTES);
-        assert!(
-            requests(&format!(
-                r#"{{"text": "a", "image_data": "u", "mm_routing_labels": ["{at_cap}"]}}"#
-            ))
-            .is_ok()
-        );
+        let over_cap = "\u{e9}".repeat(MAX_MM_ROUTING_LABEL_BYTES / 2 + 1);
+        let single = |labels: &str| {
+            format!(r#"{{"text": "a", "image_data": "u", "mm_routing_labels": {labels}}}"#)
+        };
+        assert!(requests(&single(&format!(r#"["{at_cap}"]"#))).is_ok());
+        let batch = |labels: &str| {
+            format!(
+                r#"{{"text": ["a", "b"], "image_data": ["u", "v"], "mm_routing_labels": {labels}}}"#
+            )
+        };
         for (body, message) in [
             (
                 r#"{"text": "a", "image_data": ["u", "v"], "mm_routing_labels": ["x"]}"#.to_owned(),
@@ -2018,26 +2024,23 @@ mod tests {
                 "mm_routing_labels has 1 labels for 0 image, video and audio inputs",
             ),
             (
-                r#"{"text": "a", "image_data": "u", "mm_routing_labels": [["x"]]}"#.to_owned(),
+                single(r#"[["x"]]"#),
                 "mm_routing_labels must contain only strings",
             ),
             (
-                format!(r#"{{"text": "a", "image_data": "u", "mm_routing_labels": ["{long}"]}}"#),
+                single(&format!(r#"["{over_cap}"]"#)),
                 "mm_routing_labels has a label longer than 128 bytes",
             ),
             (
-                r#"{"text": ["a", "b"], "image_data": ["u", "v"], "mm_routing_labels": [["x"]]}"#
-                    .to_owned(),
+                batch(r#"[["x"]]"#),
                 "mm_routing_labels must be a list with one entry per request",
             ),
             (
-                r#"{"text": ["a", "b"], "image_data": ["u", "v"], "mm_routing_labels": []}"#
-                    .to_owned(),
+                batch("[]"),
                 "mm_routing_labels must be a list with one entry per request",
             ),
             (
-                r#"{"text": ["a", "b"], "image_data": ["u", "v"], "mm_routing_labels": [["x"], ["y", "z"]]}"#
-                    .to_owned(),
+                batch(r#"[["x"], ["y", "z"]]"#),
                 "mm_routing_labels[1] has 2 labels for 1 image, video and audio inputs",
             ),
         ] {

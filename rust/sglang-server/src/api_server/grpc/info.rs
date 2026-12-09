@@ -8,9 +8,8 @@ use sglang_api_types::api::v1 as api;
 
 use crate::message::info::{ModelInfo, ServerInfo};
 
-/// The optional `GenerateRequest` fields this server honors that a client may
-/// need to detect, since a peer that predates one ignores it silently. Append
-/// each newly added optional field a client must not send blindly.
+/// Optional `GenerateRequest` fields a client must detect before sending, since
+/// an older peer drops unknown fields silently.
 pub(crate) const SUPPORTED_GENERATE_FIELDS: &[&str] = &["mm_routing_labels"];
 
 pub(super) fn model_info(info: ModelInfo) -> Result<api::GetModelInfoResponse, String> {

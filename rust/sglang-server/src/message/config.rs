@@ -723,7 +723,7 @@ pub struct KvEventSource {
     pub endpoint: String,
     pub topic: String,
     pub block_size: u32,
-    /// The configured `--kv-events-config` format; empty when not reported.
+    /// The `--kv-events-config` format; empty when not reported.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub format: String,
 }
