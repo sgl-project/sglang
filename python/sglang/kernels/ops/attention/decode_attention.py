@@ -94,15 +94,15 @@ def _head_tiles_first(batch: int, head_tiles: int, core_count: int) -> bool:
     The kernel still falls back to the batch-first order when the KV read between
     two tiles of a request fits in L2 (see _head_tiles_first_flag).
     """
-    # Measured on L40S (142 SMs) and A100 (108 SMs) at batch 32-256: with 4 and 8 head
-    # tiles every shape gains from 2/3 of the SM count up (L40S up to 2.5x, A100 up to
-    # 1.17x); two tiles still lose 1-3% at 1k context until about 9/10. Below these
-    # L40S loses up to 12%. H200 gains nothing, so SM8x only, which also keeps HIP out:
-    # ROTATE_BATCH needs batch on axis 0.
+    # Measured on L40S (142 SMs), A100 (108) and A40 (84) at batch 32-256: with 4 and 8
+    # head tiles every shape gains from 2/3 of the SM count up (L40S up to 2.5x, A100 up
+    # to 1.17x, A40 up to 1.37x), two tiles from 3/4; below these L40S loses up to 12%.
+    # H200 gains nothing, so SM8x only, which also keeps HIP out: ROTATE_BATCH needs
+    # batch on axis 0.
     if head_tiles < 2:
         return False
     if head_tiles == 2:
-        large_batch = batch * 10 >= core_count * 9
+        large_batch = batch * 4 >= core_count * 3
     else:
         large_batch = batch * 3 >= core_count * 2
     return large_batch and current_arch().is_sm(major=8)
