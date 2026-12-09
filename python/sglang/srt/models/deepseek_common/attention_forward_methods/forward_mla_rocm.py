@@ -56,7 +56,7 @@ from sglang.srt.lora.deepseek_mla_correction import (
     is_kv_b_lora_active,
 )
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc, defer_dsa_kv_store
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, dsa_kv_store_writer
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_kv_layers,
@@ -534,6 +534,9 @@ def _indexer_front_can_store_kv(attn, forward_batch) -> bool:
         and attn.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
         and not attn.use_deep_gemm_bmm
         and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        # the pool that runs the store is the one that can defer it
+        and dsa_kv_store_writer(get_kv_layers().layer(attn.attn_mqa.layer_id))
+        is not None
     )
 
 
@@ -544,8 +547,9 @@ def _defer_kv_store_to_indexer_front(attn, forward_batch, k_nope, latent_cache):
     if not _indexer_front_can_store_kv(attn, forward_batch):
         yield
         return
-    with defer_dsa_kv_store():
-        get_kv_layers().layer(attn.attn_mqa.layer_id).store_mla(
+    kv_layer = get_kv_layers().layer(attn.attn_mqa.layer_id)
+    with dsa_kv_store_writer(kv_layer).defer_dsa_kv_store():
+        kv_layer.store_mla(
             attn.attn_mqa,
             KVWriteLoc.for_layer(forward_batch, attn.attn_mqa),
             k_nope,

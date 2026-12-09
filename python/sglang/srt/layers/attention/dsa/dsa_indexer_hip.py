@@ -410,7 +410,7 @@ def store_index_k_prenorm_and_q_gate(
         indexer_q_quant_head_gate,
     )
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
-    from sglang.srt.mem_cache.memory_pool import take_deferred_dsa_kv_store
+    from sglang.srt.mem_cache.memory_pool import dsa_kv_store_writer
     from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 
     query = query.view(-1, indexer.n_heads, indexer.head_dim)
@@ -422,6 +422,8 @@ def store_index_k_prenorm_and_q_gate(
             query, gate, indexer.softmax_scale, indexer.scale_fmt
         )
     kn = indexer.k_norm
+    kv_writer = dsa_kv_store_writer(pool.layer_router.layer(layer_id))
+    mla_kv_store = None if kv_writer is None else kv_writer.take_deferred_dsa_kv_store()
     return indexer_front(
         query,
         gate,
@@ -433,7 +435,7 @@ def store_index_k_prenorm_and_q_gate(
         kn.variance_epsilon,
         pool.get_index_k_with_scale_buffer(layer_id=layer_id).view(fp8_dtype),
         _index_k_store_slots(forward_batch, layer_id),
-        mla_kv_store=take_deferred_dsa_kv_store(),
+        mla_kv_store=mla_kv_store,
     )
 
 
