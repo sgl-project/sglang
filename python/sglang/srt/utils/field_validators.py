@@ -34,7 +34,9 @@ Usage::
 
 from __future__ import annotations
 
+import os
 from array import array
+from pathlib import Path
 from typing import Any
 
 
@@ -90,3 +92,41 @@ def input_embeds_union_tag(v: Any) -> str:
         and isinstance(v[0][0], list)
     )
     return "batch" if is_batch else "single"
+
+
+def validate_filename_component(
+    name: Any, field_name: str = "filename component"
+) -> None:
+    """Validate that a filename component is safe and stays within output_dir."""
+    if name is None or name == "":
+        return
+    if not isinstance(name, str):
+        raise ValueError(f"{field_name} must be a string; got {type(name).__name__}")
+    if (
+        os.path.isabs(name)
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or "\0" in name
+    ):
+        raise ValueError(
+            f"Invalid {field_name}: '{name}'. "
+            "Must be a safe filename component without path separators or traversal."
+        )
+
+
+def get_contained_path(base_dir: str | Path, filename: str) -> str:
+    """Join base_dir and filename and verify the resolved path stays inside base_dir."""
+    base_path = Path(base_dir).expanduser().resolve()
+    target_path = (base_path / filename).resolve()
+    if target_path == base_path:
+        raise ValueError(
+            f"Target path '{target_path}' escapes output directory '{base_path}'"
+        )
+    try:
+        target_path.relative_to(base_path)
+    except ValueError:
+        raise ValueError(
+            f"Target path '{target_path}' escapes output directory '{base_path}'"
+        ) from None
+    return str(target_path)
