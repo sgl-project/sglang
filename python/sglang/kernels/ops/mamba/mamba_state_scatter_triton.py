@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
+from sglang.srt.environ import envs
 from sglang.srt.utils.device import get_device_core_count
 
 
@@ -299,7 +300,8 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     tl.store(dst_ptr + dst_offset + offsets, data, mask=mask)
 
 
-# Pass the conv-window scatter's index tensors uncast; ROCm only, where it is verified.
+# Pass the conv-window scatter's index tensors uncast: ROCm only, where it is verified,
+# and under the Kimi-K3.1 MI35x master, so a server without it runs the cast path.
 _RAW_INDICES = torch.version.hip is not None
 
 
@@ -556,8 +558,13 @@ def fused_conv_window_scatter_with_mask(
     _require_entry_contiguous_dst(dst, 2, "fused_conv_window_scatter_with_mask")
 
     src_is_row = False
-    if _RAW_INDICES and all(
-        _is_raw_index(t) for t in (dst_indices_raw, step_indices_raw, src_indices_raw)
+    if (
+        _RAW_INDICES
+        and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        and all(
+            _is_raw_index(t)
+            for t in (dst_indices_raw, step_indices_raw, src_indices_raw)
+        )
     ):
         # the kernel widens whatever integer type it loads
         src_is_row = src_indices_raw is None

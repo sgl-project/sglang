@@ -37,6 +37,7 @@ except Exception as e:  # pragma: no cover
     scatter_mamba_states_after_mtp_verify = None
     _FUSED_IMPORT_ERROR = e
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.layout.token_major import (
     build_mamba_entry_views,
     mamba_entry_bytes,
@@ -281,7 +282,12 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
                 results = []
                 for raw in (False, True):
                     dst = before.clone()
-                    with mock.patch.object(scatter_module, "_RAW_INDICES", raw):
+                    with (
+                        mock.patch.object(scatter_module, "_RAW_INDICES", raw),
+                        envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.override(
+                            True
+                        ),
+                    ):
                         fused_conv_window_scatter_with_mask(
                             dst, src, dst_idx.to(dst_dtype), step, src_rows
                         )
