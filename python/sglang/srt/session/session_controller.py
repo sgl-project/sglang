@@ -17,6 +17,7 @@ import time
 import uuid
 from array import array
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Optional
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -75,6 +76,16 @@ class Session:
             return
         req.input_ids = req.input_ids[1:]
         if req.mm_inputs:
+            padded = req.mm_inputs.padded_input_ids
+            if padded is not None:
+                # A pre-padded turn is another representation of the same tokens.
+                # Drop stale or inconsistent buffers and let the model pad locally.
+                req.mm_inputs.padded_input_ids = (
+                    padded[1:]
+                    if len(padded) == len(req.input_ids) + 1
+                    and padded[0] == tokenizer.bos_token_id
+                    else None
+                )
             for item in req.mm_inputs.mm_items:
                 if item.offsets:
                     if any(s == 0 for s, _ in item.offsets):
@@ -86,6 +97,14 @@ class Session:
                         (max(0, s - 1), max(0, e - 1)) for s, e in item.offsets
                     ]
 
+    @staticmethod
+    def _visible_output_ids(last_req: Req):
+        limit = last_req.sampling_params.max_new_tokens
+        finished_len = last_req.finished_len
+        if finished_len is not None:
+            limit = finished_len if limit is None else min(finished_len, limit)
+        return last_req.output_ids[:limit]
+
     def _share_token_arrays(self, last_req: Req, new_input_ids):
         """Plain streaming append: reuse last_req's token arrays in place.
 
@@ -96,7 +115,7 @@ class Session:
         new input. Returns (input_ids, input_ids_unpadded, carry_fill);
         carry_fill (== the new origin) spares the first fill_ids rebuild.
         """
-        out_tail = last_req.output_ids[: last_req.sampling_params.max_new_tokens]
+        out_tail = self._visible_output_ids(last_req)
 
         input_ids = last_req.origin_input_ids
         del input_ids[self.committed_origin_len :]
@@ -136,7 +155,7 @@ class Session:
         last_req: Req, req: TokenizedGenerateReqInput, session_params
     ):
         """Copy-based assembly for non-streaming turns."""
-        out_tail = last_req.output_ids[: last_req.sampling_params.max_new_tokens]
+        out_tail = Session._visible_output_ids(last_req)
 
         input_ids = last_req.origin_input_ids + out_tail
         if session_params.drop_previous_output:
@@ -165,6 +184,7 @@ class Session:
         eos_token_ids=None,
         disagg_mode: Optional[DisaggregationMode] = None,
         req_factory: Callable[..., Req] = Req,
+        dllm_config=None,
     ):
         assert req.session_params is not None
         session_params = req.session_params
@@ -172,11 +192,26 @@ class Session:
         last_req = None
         abort = False
         abort_message = ""
+        if isinstance(req, TokenizedGenerateReqInput):
+            token_indices_to_pool = req.token_indices_to_pool
+            multi_item_delimiter_indices = req.multi_item_delimiter_indices
+        else:
+            token_indices_to_pool = None
+            multi_item_delimiter_indices = None
         if session_params.replace:
             abort = True
             abort_message = (
                 "Session replace is not supported. To branch from a turn, append "
                 "with its rid; to stop a running turn first, abort it."
+            )
+        elif (
+            token_indices_to_pool is not None
+            or multi_item_delimiter_indices is not None
+        ):
+            abort = True
+            abort_message = (
+                "Prompt readouts (token_indices_to_pool, multi_item_delimiter_indices) "
+                "are not supported with sessions."
             )
         elif self.streaming:
             # Streaming sessions: only simple appends allowed; reject otherwise.
@@ -256,6 +291,7 @@ class Session:
             return_sampling_mask=req.return_sampling_mask,
             sampling_logprobs_mode=req.sampling_logprobs_mode,
             vocab_size=vocab_size,
+            dllm_config=dllm_config,
             eos_token_ids=eos_token_ids,
             require_reasoning=req.require_reasoning,
             return_hidden_states=req.return_hidden_states,
@@ -275,8 +311,31 @@ class Session:
             time_stats=req.time_stats,
             filler_seed=req.filler_seed,
         )
+        if not abort and dllm_config is not None and not self.streaming:
+            if dllm_error := dllm_config.validate_request(new_req):
+                abort = True
+                abort_message = dllm_error
+
         if last_req is not None:
-            new_req.multimodal_inputs = last_req.multimodal_inputs
+            inherited = last_req.multimodal_inputs
+            if session_params.offset and inherited is not None:
+                kept = len(input_ids) - len(req.input_ids)
+                if kept == 0:
+                    inherited = None
+                elif not abort and (
+                    kept < (inherited.num_image_tokens or 0)
+                    or any(
+                        item.offsets
+                        and item.offsets[0][0] < kept <= item.offsets[-1][1]
+                        for item in inherited.mm_items
+                    )
+                ):
+                    abort = True
+                    abort_message = "A session branch cannot start inside media."
+                else:
+                    inherited = self._media_before(inherited, kept)
+            new_req.multimodal_inputs = inherited
+            new_req.media_prefix_enabled = last_req.media_prefix_enabled
             new_req.bind_multimodal_cache_namespace()
             # An offset can truncate inherited media.
             if not abort and not session_params.offset:
@@ -287,6 +346,8 @@ class Session:
 
         if abort:
             new_req.set_finish_with_abort(abort_message)
+            if self.streaming:
+                new_req.session = None
         elif self.streaming:
             self.last_active_time = time.monotonic()
             # turns is NOT updated here; finish_req() handles it.
@@ -296,6 +357,26 @@ class Session:
             self.turns[req.rid] = new_req
 
         return new_req
+
+    @staticmethod
+    def _media_before(inputs, kept: int):
+        """The media before token ``kept``; the caller rejects a cut inside an item."""
+        items = [
+            item
+            for item in inputs.mm_items
+            if not item.offsets or item.offsets[0][0] < kept
+        ]
+        if len(items) == len(inputs.mm_items):
+            return inputs
+        if not items:
+            return None
+        branch = replace(inputs, mm_items=items)
+        if inputs.image_offsets:
+            # LLaVA keeps one slot per image; a kept item keeps all its slots.
+            count = sum(start < kept for start in inputs.image_offsets)
+            branch.image_offsets = inputs.image_offsets[:count]
+            branch.image_pad_len = inputs.image_pad_len[:count]
+        return branch
 
     def finish_req(self, req):
         """Update turns after a streaming request finishes successfully."""
@@ -433,14 +514,19 @@ class SessionController:
         )
 
     @staticmethod
-    def adjust_mm_offsets(recv_req: TokenizedGenerateReqInput, req: Req, image_inputs):
-        # For session requests, adjust mm_inputs offsets by the prefix length.
-        # Session.create_req prepends previous context to origin_input_ids,
-        # so offsets from the new prompt need to be shifted.
-        if len(recv_req.input_ids) >= len(req.origin_input_ids):
-            return
-        prefix_len = len(req.origin_input_ids) - len(recv_req.input_ids)
+    def adjust_mm_offsets(prefix_len: int, image_inputs, padded_prompt: array):
+        # Padding runs in turn-local coordinates; shift to absolute positions after it.
+        if image_inputs.image_offsets:
+            image_inputs.image_offsets = [
+                x + prefix_len for x in image_inputs.image_offsets
+            ]
         for mm_item in image_inputs.mm_items:
+            if (
+                mm_item.is_video()
+                and "pre_chunked_input_ids" in mm_item.model_specific_data
+            ):
+                # EVS indexes this snapshot with the absolute frame offsets below.
+                mm_item.set("pre_chunked_input_ids", padded_prompt[:])
             if mm_item.offsets:
                 mm_item.offsets = [
                     (start + prefix_len, end + prefix_len)
