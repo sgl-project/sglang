@@ -66,6 +66,29 @@ class TestPlanRankReads(CustomTestCase):
                     self.assertEqual(end, file_size)
 
 
+class TestReaderSetup(CustomTestCase):
+    def test_staging_budget_reserves_retained_weights(self):
+        gib = 1 << 30
+        with mock.patch.object(
+            torch.cuda, "mem_get_info", return_value=(22 * gib, 32 * gib)
+        ):
+            for retained, expected in [(18, 0), (15, 1), (12, 2)]:
+                with self.subTest(retained=retained):
+                    self.assertEqual(
+                        parallel_safetensors.agree_on_buffer_count(
+                            3 * gib, retained * gib, torch.device("cuda"), None
+                        ),
+                        expected,
+                    )
+
+    def test_worker_setup_error_reaches_caller(self):
+        with mock.patch.object(
+            torch.cuda, "set_device", side_effect=RuntimeError("worker setup")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "worker setup"):
+                parallel_safetensors.ShardReader(torch.device("cuda"), 2)
+
+
 class TestSelection(CustomTestCase):
     def test_the_environment_switch_picks_it_unless_keys_are_filtered(self):
         with (
@@ -216,9 +239,15 @@ class TestParallelSafetensorsParity(CustomTestCase):
             raise OSError(errno.EIO, "simulated open error")
 
         real_open = parallel_safetensors.open_for_read
-        for failure in ("read", "open"):
+        real_header = parallel_safetensors.read_safetensors_header
+        for failure in ("read", "open", "header"):
             with self.subTest(failure=failure):
                 ranks = ThreadRanks(world_size=2)
+
+                def header_for_rank(path):
+                    if failure == "header" and ranks.local.rank == 1:
+                        raise OSError(errno.EIO, "simulated header error")
+                    return real_header(path)
 
                 def open_for_rank(path, use_direct_io):
                     opener = (
@@ -231,6 +260,9 @@ class TestParallelSafetensorsParity(CustomTestCase):
                 with (
                     mock.patch.object(
                         parallel_safetensors, "agree_on_buffer_count", return_value=2
+                    ),
+                    mock.patch.object(
+                        parallel_safetensors, "read_safetensors_header", header_for_rank
                     ),
                     mock.patch.object(
                         parallel_safetensors, "open_for_read", open_for_rank

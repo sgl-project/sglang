@@ -163,25 +163,41 @@ class ShardReader:
         self.device = device
         self.pending_reads: queue.SimpleQueue = queue.SimpleQueue()
         self.errors: list[BaseException] = []
-        self.threads = [
-            threading.Thread(target=self.read_loop, daemon=True)
-            for _ in range(num_threads)
-        ]
-        for thread in self.threads:
-            thread.start()
+        self.threads = []
+        ready = queue.SimpleQueue()
+        try:
+            for _ in range(num_threads):
+                thread = threading.Thread(
+                    target=self.read_loop, args=(ready,), daemon=True
+                )
+                thread.start()
+                self.threads.append(thread)
+            for _ in self.threads:
+                ready.get()
+            if self.errors:
+                raise self.errors[0]
+        except BaseException:
+            self.close()
+            raise
 
-    def read_loop(self) -> None:
-        torch.cuda.set_device(self.device)
-        stream = torch.cuda.Stream(device=self.device)
-        copy_done = torch.cuda.Event()
-        copy_done.record(stream)
-        padded = torch.empty(
-            READ_CHUNK_BYTES + DIRECT_IO_ALIGN, dtype=torch.uint8, pin_memory=True
-        )
-        # O_DIRECT needs an aligned destination address.
-        align_offset = -padded.data_ptr() % DIRECT_IO_ALIGN
-        staging = padded[align_offset : align_offset + READ_CHUNK_BYTES]
-        staging_view = memoryview(staging.numpy())
+    def read_loop(self, ready: queue.SimpleQueue) -> None:
+        try:
+            torch.cuda.set_device(self.device)
+            stream = torch.cuda.Stream(device=self.device)
+            copy_done = torch.cuda.Event()
+            copy_done.record(stream)
+            padded = torch.empty(
+                READ_CHUNK_BYTES + DIRECT_IO_ALIGN, dtype=torch.uint8, pin_memory=True
+            )
+            # O_DIRECT needs an aligned destination address.
+            align_offset = -padded.data_ptr() % DIRECT_IO_ALIGN
+            staging = padded[align_offset : align_offset + READ_CHUNK_BYTES]
+            staging_view = memoryview(staging.numpy())
+        except BaseException as error:
+            self.errors.append(error)
+            return
+        finally:
+            ready.put(None)
         while (request := self.pending_reads.get()) is not None:
             fd, is_direct, offset, length, destination, buffer_free, on_done = request
             try:
@@ -265,10 +281,15 @@ class PendingFile:
 
 
 def agree_on_buffer_count(
-    buffer_bytes: int, device: torch.device, group: dist.ProcessGroup | None
+    buffer_bytes: int,
+    retained_bytes: int,
+    device: torch.device,
+    group: dist.ProcessGroup | None,
 ) -> int:
     """How many whole-file staging buffers every rank of the group can afford."""
-    free_bytes = torch.cuda.mem_get_info(device)[0] - STAGING_HEADROOM_BYTES
+    free_bytes = (
+        torch.cuda.mem_get_info(device)[0] - retained_bytes - STAGING_HEADROOM_BYTES
+    )
     buffer_count = min(2, max(0, free_bytes // max(buffer_bytes, 1)))
     if group is not None:
         agreed = torch.tensor([buffer_count], device=device)
@@ -331,29 +352,46 @@ def stage_safetensors_on_gpu(
     device = torch.device("cuda", torch.cuda.current_device())
     world_size = dist.get_world_size(group) if group is not None else 1
     rank = dist.get_rank(group) if group is not None else 0
-    largest_file = max(os.path.getsize(path) for path in hf_weights_files)
+    if not hf_weights_files:
+        return
+    metadata_error = None
+    try:
+        sizes = [os.path.getsize(path) for path in hf_weights_files]
+        headers = [read_safetensors_header(path) for path in hf_weights_files]
+    except Exception as error:
+        metadata_error = error
+    agree_on_read_success(metadata_error, "checkpoint metadata", device, group)
+    total_bytes = sum(sizes)
+    largest_file = max(sizes)
     buffer_bytes = plan_rank_reads(largest_file, world_size, 0, num_threads)[0]
     buffer_bytes *= world_size
-    buffer_count = agree_on_buffer_count(buffer_bytes, device, group)
+    # callers may retain every yielded weight while the staging buffers are live
+    retained_bytes = sum(size - start for size, (start, _) in zip(sizes, headers))
+    buffer_count = agree_on_buffer_count(buffer_bytes, retained_bytes, device, group)
     if buffer_count == 0:
         logger.warning(
             "parallel_safetensors needs %.1f GB of free GPU memory to stage the "
             "largest checkpoint file; using the default safetensors loader",
-            (buffer_bytes + STAGING_HEADROOM_BYTES) / 1e9,
+            (retained_bytes + buffer_bytes + STAGING_HEADROOM_BYTES) / 1e9,
         )
         yield from SafetensorsMmapReader().iter_weights(
             hf_weights_files, device=str(device), to_cpu=False, show_progress=False
         )
         return
 
-    buffers = [
-        torch.empty(buffer_bytes, dtype=torch.uint8, device=device)
-        for _ in range(buffer_count)
-    ]
-    buffer_free = [torch.cuda.Event() for _ in buffers]
-    for event in buffer_free:
-        event.record()
-    reader = ShardReader(device, num_threads)
+    reader = None
+    setup_error = None
+    try:
+        buffers = [
+            torch.empty(buffer_bytes, dtype=torch.uint8, device=device)
+            for _ in range(buffer_count)
+        ]
+        buffer_free = [torch.cuda.Event() for _ in buffers]
+        for event in buffer_free:
+            event.record()
+        reader = ShardReader(device, num_threads)
+    except Exception as error:
+        setup_error = error
     start = time.perf_counter()
     direct_files = 0
 
@@ -368,7 +406,7 @@ def stage_safetensors_on_gpu(
         nonlocal direct_files
         path = hf_weights_files[file_index]
         buffer_index = file_index % buffer_count
-        file_size = os.path.getsize(path)
+        file_size = sizes[file_index]
         slab_bytes, reads = plan_rank_reads(file_size, world_size, rank, num_threads)
         if direct_io == "auto":
             use_direct_io = not page_cache_is_hot(path)
@@ -392,6 +430,7 @@ def stage_safetensors_on_gpu(
         return pending
 
     try:
+        agree_on_read_success(setup_error, "reader setup", device, group)
         upcoming = start_file(0)
         for file_index in range(len(hf_weights_files)):
             current = upcoming
@@ -411,7 +450,7 @@ def stage_safetensors_on_gpu(
                 ]
                 dist.all_gather_into_tensor(gathered, rank_slab, group=group)
             has_next = file_index + 1 < len(hf_weights_files)
-            data_start, header = read_safetensors_header(current.path)
+            data_start, header = headers[file_index]
             for tensor_index, (name, entry) in enumerate(header.items()):
                 begin, end = entry["data_offsets"]
                 dtype = SAFETENSORS_DTYPES.get(entry["dtype"])
@@ -428,10 +467,10 @@ def stage_safetensors_on_gpu(
             if has_next and (buffer_count == 1 or not header):
                 upcoming = start_file(file_index + 1)
     finally:
-        reader.close()
+        if reader is not None:
+            reader.close()
         torch.cuda.current_stream().synchronize()
     elapsed = time.perf_counter() - start
-    total_bytes = sum(os.path.getsize(path) for path in hf_weights_files)
     logger.info(
         "parallel_safetensors: %.1f GB in %.1fs (%.1f GB/s per node), %d/%d files "
         "with O_DIRECT, %d staging buffers",
