@@ -150,6 +150,28 @@ def _balanced_stage_sizes(span_sizes: Sequence[int], pp_size: int) -> list[int]:
     return sizes[::-1]
 
 
+def get_pp_layer_partition(pp_size: int) -> Optional[Tuple[int, ...]]:
+    """The layer count of each pipeline stage set by SGLANG_PP_LAYER_PARTITION,
+    or None for the even split."""
+    # partition_list_str can be set to None in sglang
+    partition_list_str = os.getenv("SGLANG_PP_LAYER_PARTITION", None)
+    if pp_size == 1:
+        # A singleton draft PP group owns every layer and must ignore the target's
+        # process-global pipeline partition list.
+        partition_list_str = None
+    if partition_list_str is None:
+        return None
+    try:
+        partitions = tuple(int(layer) for layer in partition_list_str.split(","))
+    except ValueError as err:
+        raise ValueError(
+            "Invalid partition string: {}".format(partition_list_str)
+        ) from err
+    if len(partitions) != pp_size:
+        raise ValueError(f"{len(partitions)=} does not match {pp_size=}.")
+    return partitions
+
+
 def get_pp_indices(
     num_hidden_layers: int,
     pp_rank: int,
@@ -161,34 +183,21 @@ def get_pp_indices(
     the last N partitions will have one extra layer, where N = remainder.
     With cross-layer KV sharing, a KV provider and its consumers share one stage.
     """
-    # partition_list_str can be set to None in sglang
-    partition_list_str = os.getenv("SGLANG_PP_LAYER_PARTITION", None)
-    if pp_size == 1:
-        # A singleton draft PP group owns every layer and must ignore the target's
-        # process-global pipeline partition list.
-        partition_list_str = None
     spans = (
         _kv_sharing_spans(kv_source_layers)
         if pp_size > 1 and kv_source_layers is not None
         else []
     )
     shares_kv = 0 < len(spans) < num_hidden_layers
-    if partition_list_str is not None:
-        try:
-            partitions = [int(layer) for layer in partition_list_str.split(",")]
-        except ValueError as err:
-            raise ValueError(
-                "Invalid partition string: {}".format(partition_list_str)
-            ) from err
-        if len(partitions) != pp_size:
-            raise ValueError(f"{len(partitions)=} does not match {pp_size=}.")
+    partitions = get_pp_layer_partition(pp_size)
+    if partitions is not None:
         if sum(partitions) != num_hidden_layers:
             raise ValueError(f"{sum(partitions)=} does not match {num_hidden_layers=}.")
         bounds = set(itertools.accumulate(partitions))
         for start, end in spans:
             if any(start < bound < end for bound in bounds):
                 raise ValueError(
-                    f"SGLANG_PP_LAYER_PARTITION={partition_list_str!r} splits the "
+                    f"SGLANG_PP_LAYER_PARTITION={partitions} splits the "
                     f"KV-sharing layers {start}-{end - 1} across pipeline stages."
                 )
     elif shares_kv:
