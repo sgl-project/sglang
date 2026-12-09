@@ -982,7 +982,9 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 ),
                 tp_worker=SimpleNamespace(
                     is_hybrid_swa=hybrid_swa,
-                    model_runner=SimpleNamespace(kv_cache_dtype_str="bfloat16"),
+                    model_runner=SimpleNamespace(
+                        kv_cache_dtype_str="bfloat16", watermark=None
+                    ),
                 ),
             ),
         )

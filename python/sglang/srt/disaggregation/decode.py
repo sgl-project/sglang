@@ -894,10 +894,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
-        if get_exec().features.enable_watermark:
-            kv_args.watermark_policy = pd_watermark_policy(
-                self.scheduler.tp_worker.model_runner.watermark
-            )
+        kv_args.watermark_policy = pd_watermark_policy(
+            self.scheduler.tp_worker.model_runner.watermark
+        )
 
         attn_tp_size = get_parallel().attn_tp_size
         kv_args.engine_rank = self.tp_rank % (attn_tp_size)

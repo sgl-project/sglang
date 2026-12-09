@@ -119,7 +119,6 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
-    get_exec,
     get_memory,
     get_parallel,
     get_schedule,
@@ -423,10 +422,9 @@ class PrefillBootstrapQueue:
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
-        if get_exec().features.enable_watermark:
-            kv_args.watermark_policy = pd_watermark_policy(
-                self.scheduler.tp_worker.model_runner.watermark
-            )
+        kv_args.watermark_policy = pd_watermark_policy(
+            self.scheduler.tp_worker.model_runner.watermark
+        )
         kv_args.engine_rank = self.tp_rank
         kv_args.pp_rank = self.pp_rank
         kv_args.system_dp_rank = get_parallel().dp_rank
