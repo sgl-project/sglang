@@ -25,7 +25,14 @@ SIM_CONFIGS = {
 
 
 class SGLangServingRunner:
-    def __init__(self, config_path: Path, tmp_path: Path, mode: str = "offline"):
+    def __init__(
+        self,
+        config_path: Path,
+        tmp_path: Path,
+        mode: str = "offline",
+        *,
+        engine_args=("--disable-overlap-schedule",),
+    ):
         self.mode = mode
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -56,7 +63,7 @@ class SGLangServingRunner:
             "8192",
             "--max-running-requests",
             "8",
-            "--disable-overlap-schedule",
+            *engine_args,
             f"--admin-api-key={ADMIN_API_KEY}",
         ]
         self.server_proc = subprocess.Popen(cmd, env=env, preexec_fn=os.setsid)
@@ -144,15 +151,78 @@ def assert_decode_metrics(metrics):
     assert metrics["input_throughput"] > 0
 
 
-@pytest.mark.parametrize("config_name", SIM_CONFIGS)
+@pytest.mark.parametrize("config_name", [*SIM_CONFIGS, "ml_blocking"])
 def test_benchmark(config_name, tmp_path):
-    runner = SGLangServingRunner(SIM_CONFIGS[config_name], tmp_path)
+    # Exercise deployment TP and the native scheduler default in the replay E2E.
+    engine_args = (
+        ("--tp-size", "2")
+        if config_name == "replay"
+        else ("--disable-overlap-schedule",)
+    )
+    config_path = SIM_CONFIGS["ml" if config_name == "ml_blocking" else config_name]
+    mode = "blocking" if config_name == "ml_blocking" else "offline"
+    runner = SGLangServingRunner(
+        config_path, tmp_path, mode=mode, engine_args=engine_args
+    )
     try:
         metrics = runner.benchmark(tmp_path / "benchmark.json")
     finally:
         runner.shutdown()
 
     assert_decode_metrics(metrics)
+    if config_name == "ml_blocking":
+        assert metrics["predictor_time_cost"] > 0
+    if config_name == "replay":
+        assert (
+            metrics["iterations"]
+            == metrics["replay_exact_match_steps"] + metrics["replay_miss_steps"]
+        )
+
+
+@pytest.mark.parametrize(
+    ("scheduler", "server_options", "expected"),
+    [
+        (
+            {"cp_size": 1},
+            ["--tp-size", "2"],
+            ("ERROR", "scheduler.cp_size", "--attn-cp-size"),
+        ),
+        ({}, ["--dp-size", "2"], ("NotImplementedError", "--dp-size=2")),
+        (
+            {},
+            ["--tp-size", "4", "--dcp-size", "2"],
+            ("NotImplementedError", "--dcp-size=2"),
+        ),
+    ],
+    ids=["legacy-scheduler-cp", "tp1-dp", "tp4-dcp"],
+)
+def test_reject_parallel_options(
+    tmp_path, monkeypatch, scheduler, server_options, expected
+):
+    monkeypatch.delenv("SGLANG_SIMULATOR_CONFIG_PATH", raising=False)
+    config = tmp_path / "sim.json"
+    config.write_text(json.dumps({"scheduler": scheduler}))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "sglang_simulator.simulation.sglang.launch_server",
+            "--model-path",
+            str(ASSETS / "qwen3-8b"),
+            *server_options,
+            "--sim-config-path",
+            str(config),
+        ],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "SGLANG_USE_CPU_ENGINE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode != 0
+    assert any(
+        all(fragment in line for fragment in expected)
+        for line in result.stderr.splitlines()
+    )
 
 
 def test_timestamp_trace(tmp_path):
@@ -204,14 +274,14 @@ def test_launch_server_and_usercustomize_autodetect_sglang_cpu(
         "from sglang_simulator.simulation.sglang import launch_server\n"
         "raw_args = argparse.Namespace(\n"
         "    load_format='auto', device='cuda', attention_backend=None,\n"
-        "    sampling_backend='flashinfer', disable_cuda_graph=False,\n"
+        "    sampling_backend='flashinfer', disable_decode_cuda_graph=False, disable_prefill_cuda_graph=False,\n"
         ")\n"
         "launch_server.apply_simulator_defaults(raw_args, [])\n"
         "assert raw_args.load_format == 'dummy'\n"
         f"assert (raw_args.device == 'cpu') is {expected_cpu!r}\n"
         f"assert (raw_args.attention_backend == 'torch_native') is {expected_cpu!r}\n"
         f"assert (raw_args.sampling_backend == 'pytorch') is {expected_cpu!r}\n"
-        f"assert raw_args.disable_cuda_graph is {expected_cpu!r}\n"
+        f"assert raw_args.disable_decode_cuda_graph is {expected_cpu!r}\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", script],
