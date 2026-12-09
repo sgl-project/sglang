@@ -3413,7 +3413,12 @@ class DeepseekV4AttnBackend(
             if with_tail
             else None
         )
-        if self.low_ratio_prefill_graph and forward_batch.forward_mode.is_extend():
+        # CP uses separate global compressor and local indexer buffers below.
+        if (
+            self.low_ratio_prefill_graph
+            and forward_batch.forward_mode.is_extend()
+            and not dsa_use_prefill_cp(forward_batch)
+        ):
             for ratio in self.low_ratios:
                 self._source_projection_buffers(
                     forward_batch.out_cache_loc.shape[0], ratio
