@@ -37,8 +37,10 @@ def _observation(seed, cameras, state_dim):
         ),
     ],
 )
-def test_lingbot_vla_v2_http(model_id, cameras, output_dim):
+def test_lingbot_vla_v2_http(model_id, cameras, output_dim, monkeypatch):
     """Both the cached graph and eager path must use the latest observation."""
+    # The action graph captures ten steps; the CI fast path would test eager twice.
+    monkeypatch.delenv("SGLANG_TEST_NUM_INFERENCE_STEPS", raising=False)
     manager = ServerManager(
         model=model_id,
         port=get_dynamic_server_port(),
