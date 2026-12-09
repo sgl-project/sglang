@@ -14,6 +14,7 @@
 
 import logging
 import re
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Union
 
@@ -261,6 +262,31 @@ class Gemma4SGLangProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             and not (request_obj is not None and request_obj.video_data)
             and isinstance(input_text, str)
             and not any(self._is_preprocessed_input(item) for item in image_data)
+            # Checked before preprocessing: a prompt the artifact path cannot
+            # compose would otherwise be preprocessed twice.
+            and self._has_one_plain_placeholder_per_image(input_text, len(image_data))
+        )
+
+    def _has_one_plain_placeholder_per_image(
+        self, input_text: str, num_images: int
+    ) -> bool:
+        """Whether the prompt holds one plain image placeholder per image and
+        nothing else to expand.
+
+        Full preprocessing takes any other prompt: it expands an already
+        expanded image span itself, and rejects a video or audio placeholder
+        that has no media. The artifact path would tokenize those as text.
+        """
+        processor = self._processor
+        if (
+            input_text.count(processor.image_token) != num_images
+            or processor.boi_token in input_text
+        ):
+            return False
+        return not any(
+            token in input_text
+            for token in (self.mm_tokens.video_token, self.mm_tokens.audio_token)
+            if token
         )
 
     def prepare_artifact_batch(
@@ -350,20 +376,19 @@ class Gemma4SGLangProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         Mirrors Gemma4Processor: each image placeholder becomes the begin-of-image
         token, one image token per soft token, and the end-of-image token, and
         the expanded text is tokenized once. Returns None when the prompt does
-        not hold exactly one plain placeholder per image (e.g. an already
-        expanded prompt), so the caller falls back to full preprocessing.
+        not hold exactly one plain placeholder per image and nothing else to
+        expand (e.g. an already expanded prompt, or a video placeholder), so
+        the caller falls back to full preprocessing.
         """
         processor, tokenizer = self._resolve_processor()
         image_token = processor.image_token
-        parts = input_text.split(image_token)
-        if len(parts) - 1 != len(artifacts) or processor.boi_token in input_text:
+        if not self._has_one_plain_placeholder_per_image(input_text, len(artifacts)):
             logger.debug(
-                "Gemma4 artifact path skipped: %d image placeholder(s) for %d "
-                "image(s); falling back to full preprocessing",
-                len(parts) - 1,
-                len(artifacts),
+                "Gemma4 artifact path skipped: the prompt does not hold one plain "
+                "placeholder per image; falling back to full preprocessing"
             )
             return None
+        parts = input_text.split(image_token)
 
         pieces = [parts[0]]
         for artifact, tail in zip(artifacts, parts[1:]):
@@ -405,7 +430,8 @@ class Gemma4SGLangProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 modality=Modality.IMAGE,
                 feature=artifact.feature,
                 offsets=[offset],
-                model_specific_data=dict(artifact.model_specific_data),
+                # The cached tensors stay shared; each request gets its own copy.
+                model_specific_data=deepcopy(artifact.model_specific_data),
             )
             item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
             mm_items.append(item)

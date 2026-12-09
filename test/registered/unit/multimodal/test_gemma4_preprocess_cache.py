@@ -15,11 +15,15 @@ One row per test: what it pins, then the test.
     storage pixels are held in the model dtype, one owned storage per image
             -> test_cached_pixels_use_model_dtype_and_own_their_storage
     fallback  prompts and requests the cache path does not cover keep full
-            preprocessing and its output
+            preprocessing and its output, and are not preprocessed for the cache first
             -> test_unsupported_requests_take_full_preprocessing
             -> test_expanded_prompt_falls_back_to_full_preprocessing
-    opt-out the encoder-free unified processor keeps full preprocessing
+            -> test_unaligned_prompts_are_not_preprocessed_twice
+            -> test_placeholder_without_media_is_rejected_with_the_cache
+    opt-out the encoder-free unified processor and EmbeddingGemma2 keep full
+            preprocessing
             -> test_unified_processor_keeps_full_preprocessing
+            -> test_embedding_gemma2_keeps_full_preprocessing
 """
 
 import asyncio
@@ -41,6 +45,9 @@ from transformers import (
     PreTrainedTokenizerFast,
 )
 
+from sglang.srt.multimodal.processors.embedding_gemma2 import (
+    EmbeddingGemma2SGLangProcessor,
+)
 from sglang.srt.multimodal.processors.gemma4 import (
     Gemma4ImagePreprocessArtifact,
     Gemma4SGLangProcessor,
@@ -184,12 +191,13 @@ class TestGemma4PreprocessCache(CustomTestCase):
             self.assertEqual(
                 [tuple(o) for o in got.offsets], [tuple(o) for o in want.offsets]
             )
-            want_pixels = want.feature.reshape(-1, want.feature.shape[-1])
-            got_pixels = got.feature.reshape(-1, got.feature.shape[-1])
+            # Full preprocessing may leave tensors on the fast processor's GPU.
+            want_pixels = want.feature.reshape(-1, want.feature.shape[-1]).cpu()
+            got_pixels = got.feature.reshape(-1, got.feature.shape[-1]).cpu()
             self.assertEqual(got_pixels.dtype, want_pixels.dtype)
             self.assertTrue(torch.equal(got_pixels, want_pixels))
-            want_positions = want.image_position_ids.reshape(-1, 2)
-            got_positions = got.image_position_ids.reshape(-1, 2)
+            want_positions = want.image_position_ids.reshape(-1, 2).cpu()
+            got_positions = got.image_position_ids.reshape(-1, 2).cpu()
             self.assertTrue(torch.equal(got_positions, want_positions))
 
     def test_cache_hit_and_miss_match_full_preprocessing(self):
@@ -344,11 +352,76 @@ class TestGemma4PreprocessCache(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "image"):
                     self._run(processor, self.images[:1], expanded)
 
+    def test_unaligned_prompts_are_not_preprocessed_twice(self):
+        """A prompt the cache path cannot compose goes straight to full
+        preprocessing: it is not preprocessed for the cache first."""
+        full = self._processor(cache_mb=0)
+        cached = self._processor(cache_mb=64)
+        image = self.images[:1]
+        ((start, end),) = self._run(full, image, _prompt(1)).mm_items[0].offsets
+        expanded = _prompt(1).replace(
+            "<|image|>", "<|image>" + "<|image|>" * (end - start + 1) + "<image|>"
+        )
+        prompts = {
+            "begin-of-image marker in text": _prompt(1).replace(
+                "look at", "<|image> look at"
+            ),
+            "already expanded": expanded,
+            "more placeholders than images": _prompt(2),
+        }
+        batches = []
+        prepare = cached.prepare_artifact_batch
+
+        def record(entries, **kwargs):
+            batches.append(len(entries))
+            return prepare(entries, **kwargs)
+
+        for name, prompt in prompts.items():
+            with self.subTest(prompt=name):
+                self.assertFalse(
+                    cached._can_use_image_artifacts(image, None, prompt, _Request())
+                )
+                with patch.object(cached, "prepare_artifact_batch", side_effect=record):
+                    try:
+                        self._run(cached, image, prompt)
+                    except ValueError:
+                        pass  # full preprocessing rejects some of them
+        self.assertEqual(batches, [])
+        self.assertEqual(len(cached.mm_preprocess_cache._entries), 0)
+
+    def test_placeholder_without_media_is_rejected_with_the_cache(self):
+        """A video or audio placeholder without media is rejected by full
+        preprocessing; the cache path must not tokenize it as text instead."""
+        image = self.images[:1]
+        for token in ("<|video|>", "<|audio|>"):
+            prompt = _prompt(1).replace("next", f"{token} next")
+            for cache_mb in (0, 64):
+                processor = self._processor(cache_mb=cache_mb)
+                with self.subTest(token=token, cache_mb=cache_mb):
+                    self.assertFalse(
+                        processor._can_use_image_artifacts(
+                            image, None, prompt, _Request()
+                        )
+                    )
+                    with self.assertRaises(ValueError):
+                        self._run(processor, image, prompt)
+
     def test_unified_processor_keeps_full_preprocessing(self):
         self.assertFalse(Gemma4UnifiedSGLangProcessor.supports_image_artifacts)
         self.assertFalse(Gemma4UnifiedSGLangProcessor.pixel_values_in_model_dtype)
         self.assertTrue(Gemma4SGLangProcessor.supports_image_artifacts)
         self.assertTrue(Gemma4SGLangProcessor.pixel_values_in_model_dtype)
+
+    def test_embedding_gemma2_keeps_full_preprocessing(self):
+        # Its prompt checks run in load_mm_data, which the cache path skips.
+        self.assertFalse(EmbeddingGemma2SGLangProcessor.supports_image_artifacts)
+        processor = self._processor(cache_mb=64, cls=EmbeddingGemma2SGLangProcessor)
+        image = self.images[:1]
+        self.assertFalse(
+            processor._can_use_image_artifacts(image, None, _prompt(1), _Request())
+        )
+        with self.assertRaisesRegex(ValueError, "placeholder"):
+            self._run(processor, image, _prompt(1).replace("next", "<|audio|> next"))
 
 
 if __name__ == "__main__":
