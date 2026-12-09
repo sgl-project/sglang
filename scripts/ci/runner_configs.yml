@@ -27,6 +27,16 @@ _anchors:
 kind_installs:
   diffusion: *diffusion
 
+# Optional execution profiles reuse a logical suite without changing its
+# default host mapping. They are selected explicitly by the native caller.
+execution_profiles:
+  nvidia-gb300:
+    suite: base-c-test-4-gpu-gb300
+    runs_on: nvoss-sg-l-gb300-4-a
+    image: lmsysorg/sglang-ci@sha256:a4da453ad9079d9e3aef2ba28d7be883a64f867dd40a3249cf41748566c9aded
+    uid: 1001
+    max_parallel: 1
+
 runner_configs:
   1-gpu-small:       { install: *default, artifact_version: v4, install_timeout: "20", runs_on: 1-gpu-5090 }
   1-gpu-large:       { install: *default, artifact_version: v4, install_timeout: "20", runs_on: 1-gpu-h100 }

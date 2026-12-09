@@ -18,9 +18,18 @@ from typing import List, Optional, Tuple
 
 import safetensors
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import log_info_on_rank0
 
 logger = logging.getLogger(__name__)
+
+
+def _raise_if_read_only_cache(reason: str) -> None:
+    if envs.SGLANG_HF_CACHE_READ_ONLY.get():
+        raise RuntimeError(
+            f"Read-only HF cache: {reason}. Repair or warm the source separately; "
+            "this process will not modify or download model files."
+        )
 
 
 def _get_per_run_marker_dir() -> str:
@@ -297,6 +306,7 @@ def _check_index_files_exist(snapshot_dir: str) -> Tuple[bool, Optional[str]]:
 
         # Check if index file is a broken symlink (exists in listing but blob missing)
         if os.path.islink(index_path) and not os.path.exists(index_path):
+            _raise_if_read_only_cache(f"broken index symlink {index_path}")
             # Broken symlink - clean it up so download can proceed
             try:
                 blob_path = os.path.realpath(index_path)
@@ -319,6 +329,7 @@ def _check_index_files_exist(snapshot_dir: str) -> Tuple[bool, Optional[str]]:
 
             weight_map = index_data.get("weight_map", {})
             if not weight_map:
+                _raise_if_read_only_cache(f"empty weight index {index_path}")
                 continue
 
             required_files = set(weight_map.values())
@@ -344,6 +355,7 @@ def _check_index_files_exist(snapshot_dir: str) -> Tuple[bool, Optional[str]]:
                 f"Index file {index_file} unreadable (will re-download)",
             )
         except Exception as e:
+            _raise_if_read_only_cache(f"invalid index {index_path}: {e}")
             logger.warning("Failed to read index file %s: %s", index_file, e)
             continue
 
@@ -438,6 +450,7 @@ def _validate_sharded_model(
 def _cleanup_corrupted_files_selective(
     model_name_or_path: str, corrupted_files: List[str]
 ) -> int:
+    _raise_if_read_only_cache(f"corrupt model files for {model_name_or_path}")
     cleaned_count = 0
 
     for file_path in corrupted_files:
@@ -484,6 +497,7 @@ def _cleanup_corrupted_files_selective(
 def _cleanup_corrupted_model_cache(
     model_name_or_path: str, snapshot_dir: str, reason: str
 ) -> None:
+    _raise_if_read_only_cache(f"invalid model cache for {model_name_or_path}: {reason}")
     # Full-cache delete: for when the affected files are unknown.
     # Navigate up to the model root directory: snapshots/hash -> snapshots -> model_root
     repo_folder = os.path.abspath(os.path.join(snapshot_dir, "..", ".."))
@@ -632,6 +646,7 @@ def _validate_weights_after_download(
 def _get_lock_file_path(
     model_name_or_path: str, cache_dir: Optional[str] = None
 ) -> str:
+    _raise_if_read_only_cache(f"download lock requested for {model_name_or_path}")
     key_hash = hashlib.sha256(model_name_or_path.encode()).hexdigest()[:16]
 
     # In CI, place lock on the shared HF cache directory so that ALL containers
@@ -654,6 +669,7 @@ def _get_lock_file_path(
 
 
 def _cleanup_incomplete_blobs(model_name_or_path: str, cache_dir: Optional[str]) -> int:
+    _raise_if_read_only_cache(f"incomplete-blob cleanup for {model_name_or_path}")
     # Only .incomplete files go, so retries keep the blobs already downloaded.
     try:
         import huggingface_hub.constants
@@ -706,6 +722,7 @@ def ci_download_with_validation_and_retry(
     Holds a filelock on the shared HF cache so that processes and containers on
     the same NFS mount take turns; the rest wait and reuse the cached result.
     """
+    _raise_if_read_only_cache(f"download retry requested for {model_name_or_path}")
     import filelock
     import huggingface_hub.constants
     from huggingface_hub import snapshot_download
@@ -932,4 +949,6 @@ def ci_validate_and_clean_hf_cache(model_path: str) -> None:
 
     except Exception as e:
         # Don't fail if validation itself fails - let HF handle it
+        if envs.SGLANG_HF_CACHE_READ_ONLY.get():
+            raise
         logger.debug("HF cache validation failed (non-fatal): %s", e)

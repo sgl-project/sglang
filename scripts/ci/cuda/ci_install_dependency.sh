@@ -107,6 +107,10 @@ configure_environment() {
         # rebuild unless the last install ran to completion.
         UV_VENV_COMPLETE_MARKER="$UV_VENV/.install-complete"
         if [ ! -f "$UV_VENV_COMPLETE_MARKER" ]; then
+            if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+                echo "ERROR: rootless CI requires the image's completed environment: $UV_VENV"
+                return 1
+            fi
             rm -rf "$UV_VENV"
             uv venv "$UV_VENV" --python "$CI_PYTHON_VER" --python-preference only-managed --seed
         fi
@@ -253,6 +257,9 @@ install_apt_packages() {
 
     if [ ${#MISSING_APT_PACKAGES[@]} -eq 0 ]; then
         echo "All required apt packages are already installed, skipping apt-get"
+    elif [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        echo "ERROR: rootless CI image lacks required system packages: ${MISSING_APT_PACKAGES[*]}"
+        return 1
     else
         echo "Installing missing apt packages: ${MISSING_APT_PACKAGES[*]}"
         apt-get update || true
@@ -297,6 +304,11 @@ install_gdrcopy() {
         echo "GDRCopy userspace library is already installed"
         mark_step_done "${FUNCNAME[0]}"
         return
+    fi
+
+    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        echo "ERROR: rootless image must provide libgdrapi.so; system installation is disabled"
+        return 1
     fi
 
     local gdrcopy_root=/opt/gdrcopy
@@ -371,7 +383,14 @@ clean_site_packages() {
     fi
 
     # Install protoc + Rust toolchain (needed by setuptools-rust, e.g. the native gRPC extension)
-    bash "${SCRIPT_DIR}/../utils/install_rust_protoc.sh"
+    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        # Protoc is an image prerequisite; never invoke its system installer.
+        command -v protoc >/dev/null || { echo "ERROR: rootless image must provide protoc"; return 1; }
+        protoc --version
+        bash "${SCRIPT_DIR}/../utils/install_rustup.sh"
+    else
+        bash "${SCRIPT_DIR}/../utils/install_rust_protoc.sh"
+    fi
     export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${PATH}"
 
     # Same-step counterpart of the PATH export above: install_rustup.sh exports
@@ -609,6 +628,10 @@ require_prebuilt_rust_exts() {
     # setup_pip_toolchain uninstalls sglang, so clearing it here still reaches
     # install_sglang below - setup.py reads it from the environment at build time.
     if [ "${SGLANG_BUILD_RUST_EXTS:-}" != "none" ]; then
+        if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+            echo "ERROR: rootless CI requires downloaded Rust artifacts; source-build fallback is disabled"
+            return 1
+        fi
         mark_step_done "${FUNCNAME[0]}"
         return
     fi
@@ -630,6 +653,10 @@ require_prebuilt_rust_exts() {
     [ -f "python/sglang/srt/mem_cache/rust_tree_core/mem_cache_inspection${suffix}" ] \
         || missing+=("mem_cache_inspection")
     if [ ${#missing[@]} -gt 0 ]; then
+        if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+            echo "ERROR: rootless CI lacks matching Rust artifacts ${suffix} for: ${missing[*]}; source-build fallback is disabled"
+            return 1
+        fi
         echo "::warning::no prebuilt Rust extension ${suffix} for: ${missing[*]}; building from source"
         ls -l python/sglang/srt/rust_extensions/_*.so 2>/dev/null || echo "(no extension modules at all)"
         ls -l python/sglang/srt/mem_cache/rust_tree_core/mem_cache*.so 2>/dev/null || true
@@ -939,7 +966,11 @@ install_msa() {
 }
 
 prepare_runner() {
-    bash "${SCRIPT_DIR}/prepare_runner.sh"
+    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        echo "Rootless job: shared model cache cleanup is disabled"
+    else
+        bash "${SCRIPT_DIR}/prepare_runner.sh"
+    fi
 
     mark_step_done "${FUNCNAME[0]}"
 }
@@ -1037,11 +1068,16 @@ if os.environ["SGLANG_CI_OPTIONAL_DEPS"] != "diffusion":
 # ---------------------------------------------------------------------------
 
 main() {
+    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        python3 "${SCRIPT_DIR}/rootless_runtime_contract.py" environment
+    fi
     configure_environment "$@"
     detect_host
-    kill_existing_processes
-    cleanup_stale_shm
-    repair_stale_nvidia_dkms
+    if [ "${SGLANG_CI_ROOTLESS:-0}" != "1" ]; then
+        kill_existing_processes
+        cleanup_stale_shm
+        repair_stale_nvidia_dkms
+    fi
     install_apt_packages
     install_gdrcopy
     clean_site_packages
