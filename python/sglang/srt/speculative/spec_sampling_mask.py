@@ -27,6 +27,7 @@ def validate_spec_sampling_mask_request(
     is_eagle = spec_algorithm in (
         SpeculativeAlgorithm.EAGLE,
         SpeculativeAlgorithm.EAGLE3,
+        SpeculativeAlgorithm.FROZEN_KV_MTP,
     )
     tree_verify = is_eagle or spec_algorithm is SpeculativeAlgorithm.NGRAM
     if not (spec_algorithm.is_dflash_family() or tree_verify):

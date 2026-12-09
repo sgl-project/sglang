@@ -93,10 +93,10 @@ class TestTreeSamplingMask(CustomTestCase):
                 False
             ),
         ):
-            for name in ("EAGLE", "EAGLE3", "NEXTN", "NGRAM"):
+            for name in ("EAGLE", "EAGLE3", "NEXTN", "NGRAM", "FROZEN_KV_MTP"):
                 with self.subTest(name=name):
                     self.assertIsNone(validate(req, alg.from_string(name)))
-            for member in (alg.FROZEN_KV_MTP, alg.UNO, alg.STANDALONE):
+            for member in (alg.UNO, alg.STANDALONE):
                 self.assertIn("not supported", validate(req, member))
             spec.enable_multi_layer_eagle = True
             self.assertIsNone(validate(req, alg.EAGLE))
