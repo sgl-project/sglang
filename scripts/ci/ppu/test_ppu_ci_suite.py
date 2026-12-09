@@ -71,6 +71,7 @@ class TestPPUCISuite(CustomTestCase):
                 "kernels/ops/activation/test_situ_and_mul.py",
                 "kernels/ops/moe/test_mask_topk_ids_to_int64.py",
                 "kernels/ops/quantization/test_sail_mxfp4.py",
+                "unit/layers/quantization/test_int8_linear_methods.py",
             ],
         )
 
