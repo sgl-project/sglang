@@ -401,7 +401,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     hopper_medium = get_platform().is_sm90 and 32 <= x_flat.shape[0] < 4096
     min_bf16_rows = (
         16
-        if get_platform().device_sm == 103 and envs.SGLANG_ENABLE_SM103_FAST_MHC.get()
+        if get_platform().device_sm == 103 and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
         else 32
     )
     if (
@@ -924,7 +924,6 @@ def _post_fusion(
             next.norm.variance_epsilon,
             quant=quant,
             moe_input=None if moe_input is None else moe_input.views(),
-            residual_ready_before_pdl=True,
         )
         if quant:
             return HcState(

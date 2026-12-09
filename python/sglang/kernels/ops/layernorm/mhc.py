@@ -2615,7 +2615,7 @@ def split_bf16_hc_weight(weight: torch.Tensor):
     low = (residual - middle.float()).bfloat16()
     if (
         current_arch().is_sm(10, 3)
-        and envs.SGLANG_ENABLE_SM103_FAST_MHC.get()
+        and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
         and not is_batch_invariant_mode_enabled()
         and weight.is_cuda
         and weight.shape == (24, 20480)
@@ -2713,7 +2713,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
     if (
         decode_grid
         and current_arch().is_sm(10, 3)
-        and envs.SGLANG_ENABLE_SM103_FAST_MHC.get()
+        and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
         and not is_batch_invariant_mode_enabled()
         and x.is_cuda
         and 0 < m <= 256
