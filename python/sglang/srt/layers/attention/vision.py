@@ -1471,7 +1471,11 @@ class VisionAttention(nn.Module):
                 "expected position_embeddings to be a tuple of two tensors,\n"
                 f"but got {type(position_embeddings)}, change if needed"
             )
-            position_embeddings = tuple(p.to(x.dtype) for p in position_embeddings)
+            # Integer position ids (Pixtral's (table, ids) pair) must stay integers.
+            position_embeddings = tuple(
+                p.to(x.dtype) if p.is_floating_point() else p
+                for p in position_embeddings
+            )
         x_shape = x.shape
         bsz, s, _ = x_shape
         head = self.num_attention_heads_per_partition

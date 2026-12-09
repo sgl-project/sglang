@@ -574,6 +574,12 @@ class VisionTransformer(nn.Module):
         # The single-tensor paths reshape a permuted view; the JIT RMSNorm needs contiguous rows.
         patch_embeds = self.ln_pre(patch_embeds.contiguous())
 
+        side = self.max_patches_per_side
+        if any(p.shape[-2] > side or p.shape[-1] > side for p in patch_embeds_list):
+            raise ValueError(
+                f"An image's patch grid exceeds the {side}x{side} RoPE table; "
+                f"resize images to at most {self.args.image_size} pixels per side."
+            )
         # positional embeddings
         positions = position_meshgrid(
             patch_embeds_list, expand_batch=True, device=patch_embeds.device
@@ -903,15 +909,17 @@ def _apply_pixtral_rotary_emb(
     x_shape: Tuple[int, ...],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     del x_shape
-    # The in-place kernel is tested for fp16/bf16 only (test_vision_rope_inplace).
+    cos_sin_cache, positions = position_embeddings
+    # The in-place kernel is tested for fp16/bf16 q/k only (test_vision_rope_inplace)
+    # and reads an fp32 table; RL on-policy mode casts the table to the model dtype.
     if (
         _is_cuda
         and q.dtype in (torch.float16, torch.bfloat16)
+        and cos_sin_cache.dtype == torch.float32
         and not torch.compiler.is_compiling()
     ):
         return apply_fused_qk_complex_rope_inplace(q, k, position_embeddings)
-    cos_sin_cache, positions = position_embeddings
-    cos, sin = cos_sin_cache[positions].chunk(2, dim=-1)
+    cos, sin = cos_sin_cache[positions].float().chunk(2, dim=-1)
     q_rot, k_rot = apply_rotary_emb_vit(
         q.unsqueeze(0), k.unsqueeze(0), freqs_cis=torch.complex(cos, sin)
     )
@@ -929,6 +937,8 @@ class TransformerBlock(nn.Module):
         self.attention = VisionAttention(
             embed_dim=args.hidden_size,
             num_heads=args.num_attention_heads,
+            # FA4 and FA3 take fp16/bf16 only; an fp32 model keeps SDPA, as the old tower did.
+            qkv_backend="sdpa" if torch.get_default_dtype() == torch.float32 else None,
             projection_size=args.hidden_size,
             use_qkv_parallel=True,
             dropout=0.0,
