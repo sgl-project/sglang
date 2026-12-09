@@ -20,7 +20,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
     Qwen3VLTextModel,
-    load_srt_text_weight,
+    SrtTextWeightLoader,
     srt_text_param_name,
 )
 
@@ -60,6 +60,9 @@ class IdeogramQwen3VLTextEncoder(TextEncoder):
             # row-parallel input shards of the output projections, nor at all
             # when nested: keep each projection whole on every rank.
             replicate_projections=self._uses_bitsandbytes_4bit,
+        )
+        self.param_names_mapping = self.language_model.checkpoint_names_mapping(
+            "language_model."
         )
 
     @torch.no_grad()
@@ -133,26 +136,33 @@ class IdeogramQwen3VLTextEncoder(TextEncoder):
 
         loaded_params: set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
+        load = SrtTextWeightLoader(params_dict)
         for name, loaded_weight in weights:
             if name.startswith("visual."):
                 continue
             if "rotary_emb.inv_freq" in name:
                 continue
-            loaded_params.add(self._load_text_weight(params_dict, name, loaded_weight))
+            if (
+                param_name := self._load_text_weight(load, name, loaded_weight)
+            ) is not None:
+                loaded_params.add(param_name)
         return loaded_params
 
     @staticmethod
-    def _load_text_weight(params_dict, name: str, loaded_weight: torch.Tensor) -> str:
-        if srt_text_param_name(params_dict, name)[0] not in params_dict:
+    def _load_text_weight(
+        load: SrtTextWeightLoader, name: str, loaded_weight: torch.Tensor
+    ) -> str | None:
+        if srt_text_param_name(load.params, name)[0] not in load.params:
             raise KeyError(
                 f"Unexpected weight name while loading Ideogram text encoder: {name}"
             )
-        return load_srt_text_weight(params_dict, name, loaded_weight)
+        return load(name, loaded_weight)
 
     def _load_bitsandbytes_4bit_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]]
     ):
         params_dict = dict(self.named_parameters(remove_duplicate=False))
+        load = SrtTextWeightLoader(params_dict)
         raw_quant_state: dict[str, torch.Tensor] = {}
         normal_weight_names: list[str] = []
         loaded_params: set[str] = set()
@@ -166,7 +176,10 @@ class IdeogramQwen3VLTextEncoder(TextEncoder):
                 continue
             if "rotary_emb.inv_freq" in name:
                 continue
-            loaded_params.add(self._load_text_weight(params_dict, name, loaded_weight))
+            if (
+                param_name := self._load_text_weight(load, name, loaded_weight)
+            ) is not None:
+                loaded_params.add(param_name)
             normal_weight_names.append(name)
 
         quant_states = build_bitsandbytes_4bit_quant_states(

@@ -397,18 +397,35 @@ def _build_rope_caches_on(model: nn.Module, device: torch.device) -> None:
             module.cos_sin_cache = cache.to(module.cos_sin_cache.device)
 
 
+def _maps_h3_text_layers(
+    model_config, keep_mapping: bool, quant_config, tp_size: int
+) -> bool:
+    """Whether MiniMax-H3's dense text layers keep their checkpoint's file
+    pages: one rank streaming them from a mapped host checkpoint."""
+    return (
+        isinstance(model_config, MiniMaxH3Qwen3VLConfig)
+        and keep_mapping
+        and quant_config is None
+        and tp_size == 1
+        and (current_platform.is_cuda() or current_platform.is_mps())
+    )
+
+
 def _require_quantized_encoder_layers(
     model: nn.Module,
     component_name: str,
     quant_config: QuantizationConfig | None = None,
 ) -> None:
+    linear_types = (LinearBase, SrtLinearBase)
     has_quantized_layers = any(
-        isinstance(module, (LinearBase, SrtLinearBase))
+        isinstance(module, linear_types)
         and module.quant_method is not None
         and not isinstance(
             module.quant_method,
             (UnquantizedLinearMethod, SrtUnquantizedLinearMethod),
         )
+        # a layer computed by linear layers inside it counts through them
+        and not any(isinstance(child, linear_types) for child in module.children())
         for module in model.modules()
     )
     if not has_quantized_layers:
@@ -742,12 +759,8 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                 )
             )
             init_params = {"config": model_config}
-            if (
-                isinstance(model_config, MiniMaxH3Qwen3VLConfig)
-                and keep_mapping
-                and quant_config is None
-                and encoder_tp_group.world_size == 1
-                and current_platform.is_cuda()
+            if _maps_h3_text_layers(
+                model_config, keep_mapping, quant_config, encoder_tp_group.world_size
             ):
                 init_params["map_text_layers"] = True
             model = initialize_model(model_cls, init_params, param_dtype, model_device)

@@ -301,6 +301,11 @@ class Qwen3_5Model(TextEncoder):
     """Qwen3.5 text-only prefill for diffusion conditioning."""
 
     layer_names = ["language_model.layers"]
+    # live weight updates resolve the checkpoint's gate/up as the startup load does
+    param_names_mapping = {
+        r"^(.*\.mlp)\.gate_proj\.": (r"\1.gate_up_proj.", 0, 2),
+        r"^(.*\.mlp)\.up_proj\.": (r"\1.gate_up_proj.", 1, 2),
+    }
     host_resident_table_names = ["language_model.embed_tokens"]
 
     _supported_attention_backends = {
@@ -323,6 +328,8 @@ class Qwen3_5Model(TextEncoder):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
         loaded = set()
+        # a fused gate/up counts as loaded once both of its halves have
+        halves: dict[str, set[int]] = {}
         for name, weight in weights:
             if not self.should_materialize_checkpoint_weight(name):
                 continue
@@ -330,6 +337,11 @@ class Qwen3_5Model(TextEncoder):
             target = load_stacked_weight(name, weight, params, _MLP_STACKED_PARAMS)
             if target is None:
                 raise KeyError(name)
+            half = next((i for _, part, i in _MLP_STACKED_PARAMS if part in name), None)
+            if half is not None:
+                halves.setdefault(target, set()).add(half)
+                if len(halves[target]) < len(_MLP_STACKED_PARAMS):
+                    continue
             loaded.add(target)
         return loaded
 

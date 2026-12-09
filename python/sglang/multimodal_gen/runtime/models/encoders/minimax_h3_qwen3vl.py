@@ -24,11 +24,14 @@ from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loa
 from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLModel
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
-    load_srt_text_weight,
+    SrtTextWeightLoader,
 )
 from sglang.multimodal_gen.runtime.weights.source import (
     materialize_weight,
     resolve_weight,
+)
+from sglang.srt.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding as SrtVocabParallelEmbedding,
 )
 from sglang.srt.runtime_context import get_parallel
 
@@ -296,7 +299,12 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
             # stream the three full-width mergers along with the replicated blocks
             self.layer_names = [*self.layer_names, "model.visual.deepstack_merger_list"]
         # H3 and ClipProj consume an unnormalized intermediate residual stream.
-        self.model.language_model.drop_final_norm()
+        language_model = self.model.language_model
+        language_model.drop_final_norm()
+        self.param_names_mapping = {
+            **_PARAM_NAMES_MAPPING,
+            **language_model.checkpoint_names_mapping("model.language_model."),
+        }
         self.image_token_id = int(arch.image_token_id)
         self.video_token_id = int(arch.video_token_id)
         self.selected_lm_layer = selected_layer
@@ -452,20 +460,33 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
     ) -> set[str]:
         params = dict(self.named_parameters(remove_duplicate=False))
         loaded: set[str] = set()
+        load_text = SrtTextWeightLoader(params)
+        language_model = getattr(self.model, "language_model", None)
+        table = getattr(language_model, "embed_tokens", None)
+        # a whole, unquantized vocabulary table can keep the checkpoint's pages
+        map_table = bool(
+            getattr(self, "_keep_checkpoint_mapping", False)
+            and isinstance(table, SrtVocabParallelEmbedding)
+            and table.tp_size == 1
+        )
+        map_layers = getattr(self, "map_text_layers", False)
         for name, loaded_weight in weights:
             name = _map_checkpoint_name(name)
             if not self.should_materialize_checkpoint_weight(name):
                 continue
             if name.startswith("model.language_model."):
-                loaded.add(
-                    load_srt_text_weight(
-                        params,
-                        name,
-                        loaded_weight,
-                        keep_mapping=self.map_text_layers
-                        and name.startswith("model.language_model.layers."),
+                param_name = load_text(
+                    name,
+                    loaded_weight,
+                    keep_mapping=(
+                        map_layers and name.startswith("model.language_model.layers.")
                     )
+                    or (
+                        map_table and name == "model.language_model.embed_tokens.weight"
+                    ),
                 )
+                if param_name is not None:
+                    loaded.add(param_name)
                 continue
             param_name = name
             param = params.get(param_name)

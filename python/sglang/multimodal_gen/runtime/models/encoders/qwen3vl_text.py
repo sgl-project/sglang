@@ -17,6 +17,7 @@ unquantized one keeps srt's fused layers.
 from __future__ import annotations
 
 import copy
+import re
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Iterable, Optional
@@ -46,6 +47,7 @@ from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
 from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.common import add_prefix
+from sglang.srt.layers.layernorm import RMSNorm as SrtRMSNorm
 from sglang.srt.layers.linear import LinearBase as SrtLinearBase
 from sglang.srt.layers.linear import QKVParallelLinear as SrtQKVParallelLinear
 from sglang.srt.layers.linear import RowParallelLinear as SrtRowParallelLinear
@@ -55,6 +57,7 @@ from sglang.srt.layers.quantization.base_config import (
 from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig as SrtQuantizationConfig,
 )
+from sglang.srt.layers.rotary_embedding import RotaryEmbedding as SrtRotaryEmbedding
 from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding as SrtVocabParallelEmbedding,
 )
@@ -65,6 +68,7 @@ from sglang.srt.model_executor.prefill_only import (
 )
 from sglang.srt.models.qwen3_vl import Qwen3LLMModel
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import cpu_has_amx_support, is_cpu
 
 # An encoder runs its whole layer stack on every rank of its TP group.
 _SINGLE_PIPELINE_STAGE = SimpleNamespace(
@@ -86,6 +90,11 @@ _STACKED_PARAMS = (
 _FUSED_PROJECTIONS = {
     "qkv_proj": ("q_proj", "k_proj", "v_proj"),
     "gate_up_proj": ("gate_proj", "up_proj"),
+}
+# fused srt projection -> the shard ids that complete it
+_FUSED_SHARDS = {
+    fused.strip("."): {shard for _, target, shard in _STACKED_PARAMS if target == fused}
+    for _, fused, _ in _STACKED_PARAMS
 }
 
 
@@ -336,6 +345,7 @@ class Qwen3VLTextModel(Qwen3LLMModel):
         replicate_projections: bool = False,
     ):
         srt_config = copy.copy(config)
+        _interleave_mrope(srt_config)
         srt_config.vision_config = SimpleNamespace(
             deepstack_visual_indexes=list(deepstack_visual_indexes)
         )
@@ -375,6 +385,9 @@ class Qwen3VLTextModel(Qwen3LLMModel):
                 )
             self.attn = causal_text_attention(config, get_parallel().attn_tp_size)
         self.replicated = replicate_projections
+        self.split_projections = projection_quant is not None
+        if torch.get_default_dtype() == torch.float32:
+            _run_fp32_natively(self)
 
     def drop_final_norm(self) -> None:
         """Return the last layer's residual stream instead of normalizing it."""
@@ -500,9 +513,30 @@ class Qwen3VLTextModel(Qwen3LLMModel):
             last_hidden_state=last_hidden_state, hidden_states=hidden_states
         )
 
-    def load_weight(self, name: str, loaded_weight: torch.Tensor) -> str:
-        """Load one checkpoint tensor, named relative to this module."""
-        return load_srt_text_weight(dict(self.named_parameters()), name, loaded_weight)
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Load checkpoint tensors named relative to this module."""
+        load = SrtTextWeightLoader(dict(self.named_parameters()))
+        return {name for name in (load(*weight) for weight in weights) if name}
+
+    def checkpoint_names_mapping(self, prefix: str) -> dict:
+        """``param_names_mapping`` entries from the checkpoint's projection
+        names under ``prefix`` to this model's parameters, with the shard ids
+        the startup loader uses, so live weight updates reach them too."""
+        under = rf"^({re.escape(prefix)}.*)"
+        if self.split_projections:
+            return {
+                rf"{under}\.(q|k|v)_proj\.": r"\1.qkv_proj.\2_proj.",
+                rf"{under}\.(gate|up)_proj\.": r"\1.gate_up_proj.\2_proj.",
+                rf"{under}\.(o|down)_proj\.": r"\1.\2_proj.\2_proj.",
+            }
+        return {
+            under + re.escape(part): (
+                rf"\1{fused}",
+                shard_id,
+                len(_FUSED_SHARDS[fused.strip(".")]),
+            )
+            for part, fused, shard_id in _STACKED_PARAMS
+        }
 
 
 class _ResidualReadout(nn.Module):
@@ -537,29 +571,61 @@ def srt_text_param_name(params: dict, name: str) -> tuple[str, object]:
     return f"{module}.{projection}.{leaf}", None
 
 
-def load_srt_text_weight(
-    params: dict, name: str, loaded_weight: torch.Tensor, *, keep_mapping: bool = False
-) -> str:
-    """Load a checkpoint tensor of the language model into srt's fused
-    projections (or the diffusion layers inside a quantized one); return the
-    name of the parameter it filled."""
-    target, shard_id = srt_text_param_name(params, name)
-    param = params[target]
-    # The host-constrained single-rank H3 path keeps one dense parameter per
-    # checkpoint projection so every streamed layer can retain its file views.
-    if (
-        keep_mapping
-        and shard_id is None
-        and param.device.type == loaded_weight.device.type == "cpu"
-        and param.shape == loaded_weight.shape
-        and param.dtype == loaded_weight.dtype
-    ):
-        param.data = loaded_weight
-        return target
-    weight_loader = getattr(param, "weight_loader", default_weight_loader)
-    loaded_weight = loaded_weight.to(param.dtype)
-    if shard_id is None:
-        weight_loader(param, loaded_weight)
-    else:
+class SrtTextWeightLoader:
+    """Loads checkpoint tensors of the language model into srt's fused
+    projections, or the diffusion layers inside a quantized one.
+
+    Returns the name of a parameter once it is complete: a fused projection
+    only after every checkpoint projection it packs has arrived, so a missing
+    one stays visible to the loader's missing-weight check.
+    """
+
+    def __init__(self, params: dict):
+        self.params = params
+        self._shards: dict[str, set] = {}
+
+    def __call__(
+        self, name: str, loaded_weight: torch.Tensor, *, keep_mapping: bool = False
+    ) -> Optional[str]:
+        """``keep_mapping`` adopts a CPU tensor that fills a whole parameter as
+        it is, so a file-mapped checkpoint keeps its pages."""
+        target, shard_id = srt_text_param_name(self.params, name)
+        param = self.params[target]
+        if (
+            keep_mapping
+            and shard_id is None
+            and param.device.type == loaded_weight.device.type == "cpu"
+            and param.shape == loaded_weight.shape
+            and param.dtype == loaded_weight.dtype
+        ):
+            param.data = loaded_weight
+            return target
+        weight_loader = getattr(param, "weight_loader", default_weight_loader)
+        loaded_weight = loaded_weight.to(param.dtype)
+        if shard_id is None:
+            weight_loader(param, loaded_weight)
+            return target
         weight_loader(param, loaded_weight, shard_id)
-    return target
+        shards = self._shards.setdefault(target, set())
+        shards.add(shard_id)
+        return target if shards >= _FUSED_SHARDS[target.split(".")[-2]] else None
+
+
+def _run_fp32_natively(model: nn.Module) -> None:
+    """srt's RMSNorm kernels, and its rotary kernels on AMX CPUs, take half
+    precision only: an FP32 encoder runs their reference implementations."""
+    amx = is_cpu() and cpu_has_amx_support()
+    for module in model.modules():
+        if isinstance(module, SrtRMSNorm) or (
+            amx and isinstance(module, SrtRotaryEmbedding)
+        ):
+            module._forward_method = module.forward_native
+
+
+def _interleave_mrope(config) -> None:
+    """Qwen3-VL interleaves its M-RoPE axes, as the in-tree stack always did;
+    srt reads the layout from the config and defaults it to off."""
+    for attr in ("rope_parameters", "rope_scaling"):
+        rope = getattr(config, attr, None)
+        if isinstance(rope, dict) and "mrope_section" in rope:
+            setattr(config, attr, {**rope, "mrope_interleaved": True})

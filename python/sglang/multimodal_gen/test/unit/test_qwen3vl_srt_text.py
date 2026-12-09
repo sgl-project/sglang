@@ -3,15 +3,20 @@
 ``test_two_ranks`` torchruns this file for the tensor-parallel cases.
 """
 
+import json
 import os
 import subprocess
 import sys
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 from transformers.models.qwen3_vl.modeling_qwen3_vl import (
     Qwen3VLTextModel as HFQwen3VLTextModel,
+)
+from transformers.models.qwen3_vl.modeling_qwen3_vl import (
+    apply_rotary_pos_emb,
 )
 
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
@@ -29,11 +34,28 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
+from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
+    ComponentCheckpointUnsupportedError,
+)
+from sglang.multimodal_gen.runtime.loader.component_loaders.text_encoder_loader import (
+    _get_encoder_quant_config,
+    _require_quantized_encoder_layers,
+)
 from sglang.multimodal_gen.runtime.loader.utils import set_default_torch_dtype
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.models.encoders import qwen3vl_text
+from sglang.multimodal_gen.runtime.models.encoders.minimax_h3_qwen3vl import (
+    MiniMaxH3Qwen3VLEncoder,
+)
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
     Qwen3VLTextModel,
+    srt_text_param_name,
 )
+from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+    _load_weights_into_module,
+)
+from sglang.srt.layers.layernorm import RMSNorm as SrtRMSNorm
+from sglang.srt.layers.rotary_embedding import RotaryEmbedding as SrtRotaryEmbedding
 
 _TWO_RANKS = int(os.environ.get("WORLD_SIZE", "1")) == 2
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -77,7 +99,14 @@ class _PerProjection(QuantizationConfig):
         return self.embedding
 
 
-def _text_config(num_layers=3):
+def _text_config(num_layers=3, mrope_interleaved=True):
+    rope = {
+        "rope_type": "default",
+        "rope_theta": 5_000_000.0,
+        "mrope_section": [4, 6, 6],
+    }
+    if mrope_interleaved is not None:
+        rope["mrope_interleaved"] = mrope_interleaved
     config = Qwen3VLTextConfig(
         vocab_size=512,
         hidden_size=128,
@@ -88,12 +117,7 @@ def _text_config(num_layers=3):
         head_dim=32,
         rms_norm_eps=1e-6,
         max_position_embeddings=4096,
-        rope_parameters={
-            "rope_type": "default",
-            "rope_theta": 5_000_000.0,
-            "mrope_section": [4, 6, 6],
-            "mrope_interleaved": True,
-        },
+        rope_parameters=rope,
     )
     config._attn_implementation = "sdpa"
     return config
@@ -123,17 +147,21 @@ def _models(config, deepstack_layers, dtype=torch.bfloat16, **kwargs):
             config, deepstack_visual_indexes=range(deepstack_layers), **kwargs
         )
     model.cuda()
-    fp8 = kwargs.get("weight_only_fp8", False)
+    model.load_weights(_checkpoint(ref, kwargs.get("weight_only_fp8", False)))
+    return ref, model
+
+
+def _checkpoint(ref, fp8=False):
+    """The reference's weights as checkpoint tensors. With weight-only FP8, the
+    projections are quantized and the reference takes their dequantized values."""
     for name, tensor in list(ref.state_dict().items()):
         if fp8 and name.endswith("proj.weight"):
             quantized, scale = _row_fp8(tensor)
-            dequantized = (quantized.float() * scale[:, None]).to(dtype)
-            ref.state_dict()[name].copy_(dequantized)
-            model.load_weight(name, quantized)
-            model.load_weight(name.replace(".weight", ".weight_scale"), scale)
+            tensor.copy_((quantized.float() * scale[:, None]).to(tensor.dtype))
+            yield name, quantized
+            yield name.replace(".weight", ".weight_scale"), scale
         else:
-            model.load_weight(name, tensor)
-    return ref, model
+            yield name, tensor
 
 
 def _inputs(config, batch=2, seq_len=37, deepstack_layers=2, dtype=torch.bfloat16):
@@ -189,8 +217,14 @@ def _reference(ref, embeds, position_ids, mask, deepstack):
     return last, layer_outputs
 
 
-def _check(output_hidden_states=True, tolerance=1e-2, dtype=torch.bfloat16, **kwargs):
-    config = _text_config()
+def _check(
+    output_hidden_states=True,
+    tolerance=1e-2,
+    dtype=torch.bfloat16,
+    config=None,
+    **kwargs,
+):
+    config = config or _text_config()
     ref, model = _models(config, deepstack_layers=2, dtype=dtype, **kwargs)
     embeds, position_ids, mask, deepstack = _inputs(config, dtype=dtype)
     with torch.no_grad(), set_forward_context(current_timestep=0, attn_metadata=None):
@@ -252,6 +286,32 @@ def test_fp32_matches_reference():
 
 @single_rank
 @pytest.mark.usefixtures("srt_runtime")
+def test_fp32_encoder_runs_reference_norms_and_rotary(monkeypatch):
+    # srt's norm kernels, and its rotary kernels on AMX CPUs, take half precision
+    monkeypatch.setattr(qwen3vl_text, "is_cpu", lambda: True)
+    monkeypatch.setattr(qwen3vl_text, "cpu_has_amx_support", lambda: True)
+
+    def ops(dtype):
+        with set_default_torch_dtype(dtype):
+            model = Qwen3VLTextModel(_text_config(1))
+        norms = [m for m in model.modules() if isinstance(m, SrtRMSNorm)]
+        rotary = [m for m in model.modules() if isinstance(m, SrtRotaryEmbedding)]
+        assert norms and rotary
+        return norms, rotary
+
+    norms, _ = ops(torch.bfloat16)
+    assert all(m._forward_method != m.forward_native for m in norms)
+    norms, rotary = ops(torch.float32)
+    try:
+        assert all(m._forward_method == m.forward_native for m in norms + rotary)
+    finally:
+        # srt caches rotary instances per config; leave its dispatch unresolved
+        for m in rotary:
+            m._forward_method = None
+
+
+@single_rank
+@pytest.mark.usefixtures("srt_runtime")
 def test_srt_text_model_without_final_norm_returns_the_residual_stream():
     config = _text_config()
     ref, model = _models(config, deepstack_layers=0)
@@ -268,16 +328,157 @@ def test_srt_text_model_without_final_norm_returns_the_residual_stream():
 
 @single_rank
 @pytest.mark.usefixtures("srt_runtime")
-def test_quantized_embedding_keeps_the_checkpoint_format():
+def test_quantized_embedding_keeps_the_checkpoint_format(tmp_path):
+    # a Comfy INT8 table with per-row scales, as the loader reads it
+    embed = "model.embed_tokens"
+    config = _text_config(1)
+    weights = (
+        torch.arange(config.vocab_size * config.hidden_size)
+        .reshape(config.vocab_size, config.hidden_size)
+        .remainder(251)
+        .sub(125)
+        .to(torch.int8)
+    )
+    scale = torch.arange(1, config.vocab_size + 1).float()[:, None] / 4099
+    checkpoint = tmp_path / "encoder.safetensors"
+    save_file(
+        {f"{embed}.weight": weights, f"{embed}.weight_scale": scale},
+        checkpoint,
+        metadata={
+            "_quantization_metadata": json.dumps(
+                {"layers": {embed: {"format": "int8_tensorwise"}}}
+            )
+        },
+    )
+    quant_config = _get_encoder_quant_config(
+        {}, str(tmp_path), str(checkpoint), MiniMaxH3Qwen3VLEncoder
+    )
     with set_default_torch_dtype(torch.bfloat16):
         model = Qwen3VLTextModel(
-            _text_config(1),
-            quant_config=_PerProjection(embedding=True),
-            prefix="model.language_model",
+            config, quant_config=quant_config, prefix="model.language_model"
         )
     model.keep_whole_embedding()
     assert isinstance(model.embed_tokens, VocabParallelEmbedding)
-    assert tuple(model.embed_tokens.weight.shape) == (512, 128)
+    model.cuda()
+    loaded = model.load_weights(
+        [("embed_tokens.weight", weights), ("embed_tokens.weight_scale", scale)]
+    )
+    assert loaded == {"embed_tokens.weight", "embed_tokens.weight_scale"}
+    ids = torch.tensor([0, 3, 7, config.vocab_size - 1])
+    expected = weights[ids].bfloat16() * scale[ids].bfloat16()
+    with torch.no_grad():
+        actual = model.embed_tokens(ids.cuda()).cpu()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@single_rank
+@pytest.mark.usefixtures("srt_runtime")
+def test_mrope_stays_interleaved_without_the_config_key():
+    # Qwen-Image-2.1's text config names the M-RoPE sections only
+    config = _text_config(mrope_interleaved=None)
+    ref, model = _models(config, deepstack_layers=0)
+    # a 6x6 image grid after four text tokens: the three axes differ per token
+    h, w = torch.arange(6).repeat_interleave(6), torch.arange(6).repeat(6)
+    positions = (torch.stack([torch.zeros(36).long(), h, w]) + 4).cuda()
+    gen = torch.Generator(device="cuda").manual_seed(2)
+    heads = (config.num_attention_heads, config.num_key_value_heads)
+    q, k = (
+        torch.randn(36, n * config.head_dim, generator=gen, device="cuda").to(
+            torch.bfloat16
+        )
+        for n in heads
+    )
+    cos, sin = ref.rotary_emb(q, positions[:, None])
+    expected = apply_rotary_pos_emb(
+        *(x.view(1, 36, n, -1).transpose(1, 2) for x, n in zip((q, k), heads)),
+        cos,
+        sin,
+    )
+    actual = model.layers[0].self_attn.rotary_emb(positions, q.clone(), k.clone())
+    for got, want in zip(actual, expected):
+        assert _relative_error(got, want.transpose(1, 2).reshape(36, -1)) < 1e-2
+    _check(output_hidden_states=False, config=config)
+
+
+@single_rank
+@pytest.mark.usefixtures("srt_runtime")
+def test_fused_weight_counts_as_loaded_only_with_all_its_shards():
+    config = _text_config(1)
+    ref, model = _models(config, deepstack_layers=0)
+    names = {name for name, _ in model.named_parameters()}
+    missing = ("layers.0.self_attn.k_proj.weight", "layers.0.mlp.up_proj.weight")
+    with set_default_torch_dtype(torch.bfloat16):
+        partial = Qwen3VLTextModel(config).cuda()
+        packed = Qwen3VLTextModel(config).cuda()
+    loaded = partial.load_weights(
+        (name, tensor)
+        for name, tensor in ref.state_dict().items()
+        if name not in missing
+    )
+    assert names - loaded == {
+        "layers.0.self_attn.qkv_proj.weight",
+        "layers.0.mlp.gate_up_proj.weight",
+    }
+    # a checkpoint that already packs the fused projections
+    assert packed.load_weights(model.named_parameters()) == names
+    for (name, got), (_, want) in zip(
+        packed.named_parameters(), model.named_parameters()
+    ):
+        assert torch.equal(got, want), name
+
+
+@single_rank
+@pytest.mark.usefixtures("srt_runtime")
+@pytest.mark.parametrize("case", sorted(_PROJECTION_CASES))
+def test_live_update_of_checkpoint_projections_matches_a_fresh_load(case):
+    kwargs = _PROJECTION_CASES[case]
+    fp8 = kwargs.get("weight_only_fp8", False)
+    config = _text_config(1)
+
+    def load(checkpoint):
+        with set_default_torch_dtype(torch.bfloat16):
+            model = Qwen3VLTextModel(config, **kwargs).cuda()
+        model.load_weights(checkpoint.items())
+        return model
+
+    torch.manual_seed(0)
+    ref = HFQwen3VLTextModel(config).cuda().to(torch.bfloat16)
+    for param in ref.parameters():
+        param.data.normal_(0, 0.05)
+    old = dict(_checkpoint(ref, fp8))
+    with torch.no_grad():
+        for name in (
+            "layers.0.self_attn.q_proj.weight",
+            "layers.0.mlp.gate_proj.weight",
+        ):
+            ref.state_dict()[name].normal_(0, 0.05)
+    new = dict(_checkpoint(ref, fp8))
+    update = {n: t for n, t in new.items() if not torch.equal(t, old[n])}
+    assert any("q_proj" in n for n in update) and any("gate_proj" in n for n in update)
+
+    live = load(old)
+    params = dict(live.named_parameters())
+    before = {name: param.clone() for name, param in params.items()}
+    live.param_names_mapping = live.checkpoint_names_mapping("")
+    _load_weights_into_module(live, iter(update.items()))
+    changed = set()
+    for (name, got), (_, want) in zip(
+        live.named_parameters(), load(new).named_parameters()
+    ):
+        assert torch.equal(got, want), name
+        if not torch.equal(got, before[name]):
+            changed.add(name)
+    assert changed == {srt_text_param_name(params, name)[0] for name in update}
+
+
+@single_rank
+@pytest.mark.usefixtures("srt_runtime")
+def test_quantized_layer_check_counts_the_checkpoint_projections():
+    # every projection dense inside srt's quantization-aware layers
+    with set_default_torch_dtype(torch.bfloat16):
+        model = Qwen3VLTextModel(_text_config(1), quant_config=_PerProjection())
+    with pytest.raises(ComponentCheckpointUnsupportedError, match="does not construct"):
+        _require_quantized_encoder_layers(model, "text_encoder")
 
 
 @single_rank
@@ -330,6 +531,32 @@ def test_whole_embedding_matches_the_sharded_table():
     assert (sharded.embed_tokens.tp_size, whole.embed_tokens.tp_size) == (2, 1)
     for model in (sharded, whole):
         model.cuda().to(torch.bfloat16)
-        model.load_weight("embed_tokens.weight", table)
+        model.load_weights([("embed_tokens.weight", table)])
         with torch.no_grad():
             assert torch.equal(model.embed_tokens(ids), table.cuda()[ids])
+
+
+@two_ranks
+@pytest.mark.usefixtures("tensor_parallel")
+@pytest.mark.parametrize("whole", [False, True])
+def test_mapped_h3_encoder_keeps_a_whole_table_in_checkpoint_storage(whole):
+    config = _text_config(1)
+    table = torch.randn(config.vocab_size, config.hidden_size).to(torch.bfloat16)
+    with set_default_torch_dtype(torch.bfloat16):
+        text = Qwen3VLTextModel(config)
+    if whole:
+        text.keep_whole_embedding()
+    encoder = MiniMaxH3Qwen3VLEncoder.__new__(MiniMaxH3Qwen3VLEncoder)
+    torch.nn.Module.__init__(encoder)
+    encoder.selected_lm_layer = 1
+    encoder._keep_checkpoint_mapping = True
+    encoder.model = torch.nn.Module()
+    encoder.model.language_model = text
+    name = "model.language_model.embed_tokens.weight"
+    assert encoder.load_weights([(name, table)]) == {name}
+    # the sharded table is a copy of this rank's rows
+    weight = text.embed_tokens.weight
+    assert (weight.data_ptr() == table.data_ptr()) == whole
+    ids = torch.randint(config.vocab_size, (2, 37))
+    with torch.no_grad():
+        assert torch.equal(text.cuda().embed_tokens(ids.cuda()), table.cuda()[ids])

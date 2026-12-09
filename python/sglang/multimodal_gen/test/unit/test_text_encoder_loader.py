@@ -583,6 +583,33 @@ class TestMiniMaxH3CheckpointFilter(unittest.TestCase):
             torch.tensor([1.0, 2.0]),
         )
 
+    def test_mapped_host_checkpoint_keeps_text_layers_on_cuda_and_mps(self):
+        from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
+            MiniMaxH3Qwen3VLConfig,
+        )
+        from sglang.multimodal_gen.runtime.loader.component_loaders import (
+            text_encoder_loader,
+        )
+
+        config = MiniMaxH3Qwen3VLConfig()
+        for platform, expected in (("cuda", True), ("mps", True), ("rocm", False)):
+            fake = SimpleNamespace(
+                is_cuda=lambda p=platform: p == "cuda",
+                is_mps=lambda p=platform: p == "mps",
+            )
+            with mock.patch.object(text_encoder_loader, "current_platform", fake):
+                self.assertEqual(
+                    text_encoder_loader._maps_h3_text_layers(config, True, None, 1),
+                    expected,
+                    platform,
+                )
+                self.assertFalse(
+                    text_encoder_loader._maps_h3_text_layers(config, True, None, 2)
+                )
+                self.assertFalse(
+                    text_encoder_loader._maps_h3_text_layers(config, False, None, 1)
+                )
+
     def test_comfy_language_checkpoint_name_maps_to_native_namespace(self):
         self._check_language_checkpoint(map_text_layers=False)
 

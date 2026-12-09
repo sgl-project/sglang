@@ -29,7 +29,7 @@ from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loa
 from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
     Qwen3VLTextModel,
-    load_srt_text_weight,
+    SrtTextWeightLoader,
 )
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_vision import (
     Qwen3VLVisionTransformer,
@@ -486,13 +486,20 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
         ):
             # Tied checkpoints may omit lm_head.weight, as Hugging Face does.
             # Keep one registered parameter so strict native loading stays safe.
-            embedding = self.model.get_input_embeddings().weight
-            if embedding.shape == self.lm_head.weight.shape:
-                self.lm_head.weight = embedding
-            else:
-                # srt's table is padded and split over the encoder's TP ranks;
-                # the head then loads the table's checkpoint tensor itself
+            table = self.model.get_input_embeddings()
+            if (
+                getattr(table, "tp_size", 1) > 1
+                or table.weight.shape != self.lm_head.weight.shape
+            ):
+                # srt's table is padded and split over the encoder's TP ranks,
+                # and may be replaced by a whole one; the head then loads the
+                # table's checkpoint tensor itself
                 self._lm_head_from_embedding = True
+            else:
+                self.lm_head.weight = table.weight
+        self.param_names_mapping = self.model.language_model.checkpoint_names_mapping(
+            "model.language_model."
+        )
 
     @torch.no_grad()
     def forward(
@@ -572,15 +579,15 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
         loaded_params: set[str] = set()
 
         params_dict = dict(self.named_parameters(remove_duplicate=False))
+        load_text = SrtTextWeightLoader(params_dict)
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
             if "visual." in name:
                 name = name.replace(".attn.qkv.", ".attn.qkv_proj.")
             if name.startswith("model.language_model."):
-                loaded_params.add(
-                    load_srt_text_weight(params_dict, name, loaded_weight)
-                )
+                if (param_name := load_text(name, loaded_weight)) is not None:
+                    loaded_params.add(param_name)
                 if (
                     self._lm_head_from_embedding
                     and name == "model.language_model.embed_tokens.weight"

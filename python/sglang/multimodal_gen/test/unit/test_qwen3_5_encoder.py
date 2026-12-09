@@ -132,6 +132,34 @@ def test_conditional_generation_checkpoint_loads_only_the_text_model(
     assert model.load_weights(weights) == set(dict(model.named_parameters()))
 
 
+def test_gate_up_halves_load_and_update_like_the_checkpoint(small_text_encoder):
+    from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+        _load_weights_into_module,
+    )
+
+    state_dict = small_text_encoder.state_dict()
+    gate = "language_model.layers.0.mlp.gate_proj.weight"
+    up = gate.replace("gate_proj", "up_proj")
+    fused = gate.replace("gate_proj", "gate_up_proj")
+    config = Qwen3_5EncoderConfig()
+    config.update_model_arch(small_text_encoder.config.to_dict())
+    config.post_diffusers_config_update()
+    with set_default_torch_dtype(small_text_encoder.dtype):
+        partial = Qwen3_5Model(config).eval()
+    loaded = partial.load_weights((n, t) for n, t in state_dict.items() if n != up)
+    assert set(dict(partial.named_parameters())) - loaded == {fused}
+
+    model = native_encoder(small_text_encoder)
+    changed = state_dict[gate] + 0.125
+    _load_weights_into_module(model, [(gate, changed)])
+    torch.testing.assert_close(
+        dict(model.named_parameters())[fused],
+        torch.cat([changed, state_dict[up]]),
+        rtol=0,
+        atol=0,
+    )
+
+
 @pytest.mark.parametrize("backend", [None, "torch_sdpa", "fa"])
 def test_text_attention_default_and_explicit_selection(small_text_encoder, backend):
     from sglang.multimodal_gen.runtime.platforms import (
