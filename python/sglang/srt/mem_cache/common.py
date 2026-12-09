@@ -212,14 +212,16 @@ def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     )
 
 
-def match_bidir_state_on_device(req: Req, tree_cache: BasePrefixCache) -> bool:
-    """Return whether ``req``'s whole block-bidirectional state is cached on device.
+def match_bidir_state_on_device(
+    req: Req, tree_cache: BasePrefixCache
+) -> Optional[MatchResult]:
+    """Match ``req``'s whole block-bidirectional state on device, or return None.
 
     A hit refreshes LRU recency along the cached path. Never mutates ``req``,
     allocates a Mamba slot, or probes an external KV store.
     """
     if tree_cache.disable or envs.SGLANG_RADIX_FORCE_MISS.get():
-        return False
+        return None
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
             key=_req_radix_key(
@@ -234,7 +236,9 @@ def match_bidir_state_on_device(req: Req, tree_cache: BasePrefixCache) -> bool:
             probe_external=False,
         )
     )
-    return match_result.device_prefix_len >= req.bidir_prefix_len
+    if match_result.device_prefix_len < req.bidir_prefix_len:
+        return None
+    return match_result
 
 
 def match_kv_cache(

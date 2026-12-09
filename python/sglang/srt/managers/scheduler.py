@@ -257,7 +257,7 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
 )
-from sglang.srt.managers.req import Req
+from sglang.srt.managers.req import Req, is_bidir_state_prefill
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
@@ -375,7 +375,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome, MatchResult
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
@@ -1525,7 +1525,11 @@ class Scheduler(
         self._pd_role_switch_unhealthy = False
         # Set by the ShutdownReq handler to break the event loop for graceful shutdown.
         self.gracefully_exit = False
-        self.waiting_queue = IndexedReqList(ListKind.WAITING, abort=self._abort_waiting)
+        self.waiting_queue = IndexedReqList(
+            ListKind.WAITING,
+            abort=self._abort_waiting,
+            track=is_bidir_state_prefill,
+        )
         # Read on every prefill pass, so cache it.
         self.log_schedule_decisions = get_observability().log_schedule_decisions
         # The running decoding batch for continuous batching
@@ -5158,33 +5162,39 @@ class Scheduler(
 
     def _finish_cached_bidir_state_prefills(self) -> None:
         """Finish queued state-only prefills whose whole state block is cached on device."""
+        candidates = self.waiting_queue.tracked()
+        if not candidates:
+            return
         if (
             self.disaggregation_mode != DisaggregationMode.NULL
             or get_parallel().pp_size > 1
             or getattr(self.tree_cache, "disable", False)
         ):
             return
-        candidates = [
-            req
-            for req in self.waiting_queue
-            if isinstance(req, Req) and req.is_bidir_state_prefill()
-        ]
-        if not candidates:
-            return
         finished: List[Req] = []
         now = time.perf_counter()
         for req in candidates:
-            if not match_bidir_state_on_device(req, self.tree_cache):
+            if not req.is_bidir_state_prefill():
                 continue
-            self._finish_cached_state_prefill(req, now)
+            match_result = match_bidir_state_on_device(req, self.tree_cache)
+            if match_result is None:
+                continue
+            self._finish_cached_state_prefill(req, match_result, now)
             finished.append(req)
         if finished:
             self.output_streamer.stream_output(finished, False)
 
-    def _finish_cached_state_prefill(self, req: Req, now: float) -> None:
+    def _finish_cached_state_prefill(
+        self, req: Req, match_result: MatchResult, now: float
+    ) -> None:
         """Finish a state-only prefill whose whole state block is cached on device.
         It has nothing to compute: its only effect is the cache entry, which
         the match has already refreshed."""
+        if (tracker := self.kv_weight_version_tracker) is not None:
+            slot_indices = self.tree_cache.path_device_indices(
+                match_result.last_device_node
+            )[: req.bidir_prefix_len]
+            tracker.fill_req_prefill_weight_versions(req, slot_indices=slot_indices)
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         req.prefix_len = req.bidir_prefix_len
         req.num_matched_prefix_tokens = req.bidir_prefix_len

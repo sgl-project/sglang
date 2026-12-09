@@ -107,7 +107,9 @@ class KvWeightVersionTracker:
         assert version is not None
         self._slot_version_ids[slot_indices] = self._versions.intern(version)
 
-    def fill_req_prefill_weight_versions(self, req: Req) -> None:
+    def fill_req_prefill_weight_versions(
+        self, req: Req, *, slot_indices: Optional[torch.Tensor] = None
+    ) -> None:
         num_prompt_tokens = len(req.origin_input_ids)
         if (spans := req.prefill_weight_versions) is not None:
             assert (spans[-1].end if spans else 0) == num_prompt_tokens, (
@@ -116,15 +118,20 @@ class KvWeightVersionTracker:
             assert not spans or spans[0].start == 0
             return
 
-        assert req.kv.kv_committed_len >= num_prompt_tokens, (
-            f"prefill finished with {req.kv.kv_committed_len} committed KV tokens "
-            f"for a {num_prompt_tokens}-token prompt"
-        )
-        req.prefill_weight_versions = self._lookup_spans(
-            self._req_to_token_pool.req_to_token[
+        if slot_indices is None:
+            assert req.kv.kv_committed_len >= num_prompt_tokens, (
+                f"prefill finished with {req.kv.kv_committed_len} committed KV tokens "
+                f"for a {num_prompt_tokens}-token prompt"
+            )
+            slot_indices = self._req_to_token_pool.req_to_token[
                 req.kv.req_pool_idx, :num_prompt_tokens
             ]
-        )
+        else:
+            assert len(slot_indices) == num_prompt_tokens, (
+                f"prefill finished with {len(slot_indices)} KV slots "
+                f"for a {num_prompt_tokens}-token prompt"
+            )
+        req.prefill_weight_versions = self._lookup_spans(slot_indices)
 
     def _lookup_spans(self, slot_indices: torch.Tensor) -> WeightVersionSpans:
         version_ids = self._slot_version_ids[slot_indices]

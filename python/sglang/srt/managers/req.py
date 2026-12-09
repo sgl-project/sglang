@@ -1789,3 +1789,7 @@ class Req(ReqDllmMixin):
             f"{self.grammar=}, "
             f"{self.sampling_params=})"
         )
+
+
+def is_bidir_state_prefill(req: Any) -> bool:
+    return isinstance(req, Req) and req.is_bidir_state_prefill()

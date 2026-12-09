@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Iterable
 from unittest.mock import MagicMock
 
+from sglang.srt.managers.req import is_bidir_state_prefill
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
@@ -96,7 +97,9 @@ def empty_request_lists(scheduler: Scheduler) -> None:
     """Give a scheduler built with `Scheduler.__new__` every request list, empty;
     the test then fills the ones it needs."""
     scheduler.waiting_queue = IndexedReqList(
-        ListKind.WAITING, abort=scheduler._abort_waiting
+        ListKind.WAITING,
+        abort=scheduler._abort_waiting,
+        track=is_bidir_state_prefill,
     )
     scheduler.grammar_manager = SimpleNamespace(
         grammar_queue=IndexedReqList(ListKind.GRAMMAR)

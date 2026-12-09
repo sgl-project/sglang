@@ -5,25 +5,36 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.managers.req import Req
+from sglang.srt.managers.req import Req, is_bidir_state_prefill
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
+    KeyedReqList,
     ListKind,
     move,
 )
-from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome, MatchResult
+from sglang.srt.mem_cache.base_prefix_cache import (
+    CacheRequestOutcome,
+    InsertParams,
+    MatchResult,
+)
 from sglang.srt.mem_cache.common import match_bidir_state_on_device
+from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.weight_versions import WeightVersionSpan
+from sglang.test.scheduler_test_utils import leaving_retirer
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
@@ -86,11 +97,12 @@ class _StubTreeCache:
         device_len, host_len = self._cached.get(params.key.extra_key, (0, 0))
         device_len = min(device_len, len(params.key))
         host_len = min(host_len, max(0, len(params.key) - device_len))
+        node = params.key.extra_key if device_len > 0 else None
         return MatchResult(
             device_prefix_len=device_len,
-            last_device_node=None,
-            last_host_node=None,
-            best_match_node=None,
+            last_device_node=node,
+            last_host_node=node,
+            best_match_node=node,
             host_hit_length=host_len,
             full_kv_hit_length=device_len + host_len,
         )
@@ -151,7 +163,10 @@ class TestBidirStatePrefill(CustomTestCase):
     ):
         req = _req(STATE, len(STATE))
         cache = _StubTreeCache({req.extra_key: (len(STATE), 0)})
-        self.assertTrue(match_bidir_state_on_device(req, cache))
+        match_result = match_bidir_state_on_device(req, cache)
+        self.assertIsNotNone(match_result)
+        self.assertEqual(match_result.device_prefix_len, len(STATE))
+        self.assertEqual(match_result.last_device_node, req.extra_key)
         self.assertEqual(len(cache.calls), 1)
         params = cache.calls[0]
         self.assertEqual(len(params.key), len(STATE))
@@ -178,7 +193,7 @@ class TestBidirStatePrefill(CustomTestCase):
             ),
         ):
             with self.subTest(name):
-                self.assertFalse(match_bidir_state_on_device(req, cache))
+                self.assertIsNone(match_bidir_state_on_device(req, cache))
                 self.assertEqual(req.prefix_len, 0)
                 if name == "disabled":
                     self.assertEqual(cache.calls, [])
@@ -188,22 +203,16 @@ class TestBidirStatePrefill(CustomTestCase):
             "sglang.srt.mem_cache.common.envs.SGLANG_RADIX_FORCE_MISS.get",
             return_value=True,
         ):
-            self.assertFalse(match_bidir_state_on_device(req, cache))
+            self.assertIsNone(match_bidir_state_on_device(req, cache))
         self.assertEqual(cache.calls, [])
 
-    def _scheduler(self, tree_cache):
+    def _scheduler(self, tree_cache, *, kv_weight_version_tracker=None):
         s = Scheduler.__new__(Scheduler)
         s.tree_cache = tree_cache
-        s.waiting_queue = IndexedReqList(ListKind.WAITING)
-        s.released = []
+        s.kv_weight_version_tracker = kv_weight_version_tracker
+        s.waiting_queue = IndexedReqList(ListKind.WAITING, track=is_bidir_state_prefill)
         s.streamed = []
-
-        def release(req, *, checkpoint):
-            s.released.append((req, checkpoint))
-            if req.owner_list is not None:
-                req.owner_list._leave([req])
-
-        s.request_retirer = SimpleNamespace(release=release)
+        s.request_retirer = leaving_retirer()
         s.output_streamer = SimpleNamespace(
             stream_output=lambda reqs, return_logprob: s.streamed.append(
                 (list(reqs), return_logprob)
@@ -222,6 +231,7 @@ class TestBidirStatePrefill(CustomTestCase):
         s._finish_cached_bidir_state_prefills()
 
         self.assertEqual(list(s.waiting_queue), [cold, question])
+        self.assertEqual(s.waiting_queue.tracked(), (cold,))
         self.assertEqual(cached.cached_tokens, len(STATE))
         self.assertEqual(cached.cached_tokens_device, len(STATE))
         self.assertEqual(cached.cached_tokens_host, 0)
@@ -242,10 +252,81 @@ class TestBidirStatePrefill(CustomTestCase):
             cache.finished,
             [(cached.cache_request_handle, CacheRequestOutcome.ABORT)],
         )
-        self.assertEqual(s.released, [(cached, False)])
+        s.request_retirer.release.assert_called_once_with(cached, checkpoint=False)
         self.assertEqual(s.streamed, [([cached], False)])
         self.assertIsNone(cold.finished_reason)
         self.assertIsNone(question.finished_reason)
+
+    def test_scheduler_preserves_prefill_weight_versions_from_matched_cache_slots(self):
+        cached = _req(STATE, len(STATE), rid="cached")
+        cold = _req(STATE_OTHER, len(STATE_OTHER), rid="cold")
+        state_slots = torch.arange(10, 10 + len(STATE), dtype=torch.int64)
+        extra_slots = torch.tensor([90, 91], dtype=torch.int64)
+        tracker = KvWeightVersionTracker(
+            num_slots=100,
+            device="cpu",
+            req_to_token_pool=None,
+        )
+        split = len(STATE) // 2
+        tracker.record(slot_indices=state_slots[:split], version="v0")
+        tracker.record(slot_indices=state_slots[split:], version="v1")
+        cache = RadixCache.create_simulated()
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", STATE + [5, 6]), extra_key=cached.extra_key),
+                value=torch.cat([state_slots, extra_slots]),
+            )
+        )
+        s = self._scheduler(cache, kv_weight_version_tracker=tracker)
+        move([cached, cold], s.waiting_queue)
+
+        s._finish_cached_bidir_state_prefills()
+
+        self.assertEqual(
+            cached.prefill_weight_versions,
+            [
+                WeightVersionSpan(version="v0", start=0, end=split),
+                WeightVersionSpan(version="v1", start=split, end=len(STATE)),
+            ],
+        )
+        self.assertIsNone(cold.prefill_weight_versions)
+        self.assertEqual(list(s.waiting_queue), [cold])
+
+    def test_scheduler_skips_waiting_queue_scan_without_bidir_state_prefills(self):
+        causal = _req(STATE, -1, rid="causal")
+        question = _req(STATE + [5, 6], len(STATE), rid="question")
+        state_prefill = _req(STATE_OTHER, len(STATE_OTHER), rid="state")
+        cache = _StubTreeCache({state_prefill.extra_key: (len(STATE_OTHER), 0)})
+        s = self._scheduler(cache)
+        move([causal, question], s.waiting_queue)
+        self.assertEqual(s.waiting_queue.tracked(), ())
+
+        with (
+            patch.object(
+                IndexedReqList,
+                "__iter__",
+                side_effect=AssertionError("waiting_queue should not be scanned"),
+            ),
+            patch(
+                "sglang.srt.managers.scheduler.current_disaggregation_mode",
+                side_effect=AssertionError("should exit before mode check"),
+            ),
+        ):
+            s._finish_cached_bidir_state_prefills()
+        self.assertEqual(cache.calls, [])
+
+        # Once a state prefill leaves the waiting queue, tracking returns to empty.
+        move([state_prefill], s.waiting_queue)
+        self.assertEqual(s.waiting_queue.tracked(), (state_prefill,))
+        move([state_prefill], KeyedReqList(ListKind.PREFILL_LAUNCHED))
+        self.assertEqual(s.waiting_queue.tracked(), ())
+        with patch.object(
+            IndexedReqList,
+            "__iter__",
+            side_effect=AssertionError("waiting_queue should not be scanned"),
+        ):
+            s._finish_cached_bidir_state_prefills()
+        self.assertEqual(cache.calls, [])
 
     def test_scheduler_skips_under_pd_or_pp(self):
         for name, disagg, pp_size in (
