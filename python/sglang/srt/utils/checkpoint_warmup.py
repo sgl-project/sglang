@@ -174,24 +174,29 @@ def _start_checkpoint_warmup(model_path: str) -> bool:
     return True
 
 
-def _gpu_shares_host_memory() -> bool:
-    """True on integrated GPUs (GB10 / DGX Spark), or when it cannot be told."""
+def _gpu_has_dedicated_memory() -> bool:
+    """True only for an NVIDIA CUDA GPU that is not integrated (not GB10 / DGX Spark).
+
+    ``is_integrated_gpu`` reads device properties on CUDA only; it is False on
+    ROCm even for an APU that uses system RAM, so other backends do not qualify.
+    """
     from sglang.srt.runtime_context import get_platform
 
     try:
-        return bool(get_platform().is_integrated_gpu)
+        platform = get_platform()
+        return bool(platform.is_cuda and not platform.is_integrated_gpu)
     except Exception as error:  # noqa: BLE001 -- unknown means stay out of the way
         logger.debug("Checkpoint warmup skipped, GPU type unknown: %s", error)
-        return True
+        return False
 
 
 def _start_readers(
     shards: queue.SimpleQueue, cancel: threading.Event, num_readers: int
 ) -> None:
     # The GPU query starts CUDA, so it runs here rather than on the launcher's
-    # main thread. On an integrated GPU the page cache and the GPU's allocations
-    # share one pool of RAM; how the two interact there is unmeasured, so skip.
-    if _gpu_shares_host_memory():
+    # main thread. Where the GPU uses system RAM the page cache and the GPU's
+    # allocations share one pool; how the two interact there is unmeasured, so skip.
+    if not _gpu_has_dedicated_memory():
         return
     for i in range(num_readers):
         threading.Thread(

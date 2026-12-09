@@ -17,7 +17,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(1.0, "base-a-test-cpu")
 
 _LOCAL_MOUNTS = [("/", "ext4")]
-_REAL_GPU_SHARES_HOST_MEMORY = cw._gpu_shares_host_memory
+_REAL_GPU_HAS_DEDICATED_MEMORY = cw._gpu_has_dedicated_memory
 
 
 def _join_starter(before):
@@ -62,7 +62,7 @@ class TestCheckpointWarmup(CustomTestCase):
                 "sglang.srt.mem_cache.host_memory.host_memory_headroom_bytes",
                 lambda: 1 << 40,
             ),
-            mock.patch.object(cw, "_gpu_shares_host_memory", lambda: False),
+            mock.patch.object(cw, "_gpu_has_dedicated_memory", lambda: True),
             mock.patch.dict(os.environ, {"SGLANG_ENABLE_CHECKPOINT_WARMUP": "1"}),
         ]
         for p in patches:
@@ -172,14 +172,22 @@ class TestCheckpointWarmup(CustomTestCase):
         self.assertEqual(len(reads), 1)
         self.assertLess(time.monotonic() - start, 5)
 
-    def test_integrated_gpu_starts_no_readers(self):
-        """On a GPU that shares host memory, or one that cannot be identified, nothing is read."""
-        integrated = mock.Mock(return_value=SimpleNamespace(is_integrated_gpu=True))
-        unknown = mock.Mock(side_effect=RuntimeError("no GPU"))
-        for get_platform in (integrated, unknown):
+    def test_only_gpus_with_dedicated_memory_start_readers(self):
+        """An integrated NVIDIA GPU, a non-CUDA backend (e.g. a ROCm APU, which
+        is_integrated_gpu reports as False) or an unknown GPU read nothing."""
+        platforms = (
+            mock.Mock(
+                return_value=SimpleNamespace(is_cuda=True, is_integrated_gpu=True)
+            ),
+            mock.Mock(
+                return_value=SimpleNamespace(is_cuda=False, is_integrated_gpu=False)
+            ),
+            mock.Mock(side_effect=RuntimeError("no GPU")),
+        )
+        for get_platform in platforms:
             with (
                 mock.patch.object(
-                    cw, "_gpu_shares_host_memory", _REAL_GPU_SHARES_HOST_MEMORY
+                    cw, "_gpu_has_dedicated_memory", _REAL_GPU_HAS_DEDICATED_MEMORY
                 ),
                 mock.patch("sglang.srt.runtime_context.get_platform", get_platform),
             ):
@@ -187,6 +195,9 @@ class TestCheckpointWarmup(CustomTestCase):
                 self.assertTrue(self._start())
                 _join_starter(before)
                 self.assertEqual(_readers(before), [])
+        discrete = SimpleNamespace(is_cuda=True, is_integrated_gpu=False)
+        with mock.patch("sglang.srt.runtime_context.get_platform", lambda: discrete):
+            self.assertTrue(_REAL_GPU_HAS_DEDICATED_MEMORY())
 
     def test_readers_are_daemon_threads(self):
         """Readers must not hold up interpreter exit after a failed start."""
