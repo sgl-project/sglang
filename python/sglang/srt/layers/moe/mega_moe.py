@@ -566,19 +566,26 @@ def mega_moe_symm_buffer(
     top_k: int,
     activation: str = "swiglu",
     num_shared_experts: int = 0,
+    num_max_tokens_per_rank: Optional[int] = None,
+    mma_type: Optional[str] = None,
 ) -> SymmBuffer:
-    """The symmetric buffer `run_mega_routed_experts` uses for these experts."""
+    """The symmetric buffer `run_mega_routed_experts` uses for these experts.
+    Callers that already hold the token cap or the MMA type pass them in."""
     from sglang.srt.runtime_context import get_parallel
 
+    if num_max_tokens_per_rank is None:
+        num_max_tokens_per_rank = (
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+        )
     return _get_mega_moe_symm_buffer(
         get_parallel().moe_ep_group.device_group,
         num_experts=experts.num_experts,
-        num_max_tokens_per_rank=envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get(),
+        num_max_tokens_per_rank=num_max_tokens_per_rank,
         num_topk=top_k,
         hidden=hidden_size,
         intermediate_hidden=intermediate_size,
         num_shared_experts=num_shared_experts,
-        mma_type=_mega_moe_mma_type(experts),
+        mma_type=mma_type or _mega_moe_mma_type(experts),
         activation=activation,
     )
 
@@ -631,6 +638,8 @@ def run_mega_routed_experts(
             top_k=top_k,
             activation=activation,
             num_shared_experts=num_shared_experts,
+            num_max_tokens_per_rank=num_max_tokens_per_rank,
+            mma_type=mma_type,
         )
 
     if routing_in_buffer:

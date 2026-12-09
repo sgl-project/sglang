@@ -88,19 +88,21 @@ class TestMegaMoEFusedRoutingGate(CustomTestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def _run(self, moe, *, switch=True):
-        with envs.SGLANG_OPT_MEGAMOE_FUSED_ROUTING.override(switch):
-            return MiniMaxM3MoE._route_and_stage_mega_moe(
-                moe, self.hidden, self.logits, self.batch
-            )
+    def _eligible(self, moe):
+        # Built once per layer in __init__, gated by the switch.
+        return MiniMaxM3MoE._mega_moe_fused_routing_config_ok(moe)
+
+    def _run(self, moe):
+        return MiniMaxM3MoE._route_and_stage_mega_moe(
+            moe, self.hidden, self.logits, self.batch
+        )
 
     def test_off_by_default(self):
         self.assertFalse(envs.SGLANG_OPT_MEGAMOE_FUSED_ROUTING.get())
-        self.assertFalse(self._run(_moe(), switch=False))
-        self.stage.assert_not_called()
 
     def test_stages_and_records_the_selection(self):
-        self.assertTrue(self._run(_moe()))
+        self.assertTrue(self._eligible(_moe()))
+        self.assertIs(self._run(_moe()), self.buf)
         self.stage.assert_called_once()
         args, kwargs = self.stage.call_args
         self.assertIs(args[0], self.logits)
@@ -110,6 +112,10 @@ class TestMegaMoEFusedRoutingGate(CustomTestCase):
         self.assertEqual(kwargs["routed_scaling_factor"], 1.0)
         self.assertTrue(kwargs["renormalize"])
         self.assertTrue(kwargs["apply_routed_scaling_factor_on_output"])
+        # The buffer lookup reuses the MMA type the gate already resolved.
+        self.assertEqual(
+            mega_moe.mega_moe_symm_buffer.call_args.kwargs["mma_type"], "nvfp4xnvfp4"
+        )
         # The recorder sees the ids the kernel stored for this rank's rows.
         recorded = self.recorder.on_select_experts.call_args.kwargs["topk_ids"]
         self.assertEqual(tuple(recorded.shape), (ROWS, TOP_K))
@@ -124,35 +130,39 @@ class TestMegaMoEFusedRoutingGate(CustomTestCase):
             dict(torch_native=True),
         ):
             with self.subTest(**{k: str(v) for k, v in overrides.items()}):
-                self.assertFalse(self._run(_moe(**overrides)))
-        self.stage.assert_not_called()
+                self.assertFalse(self._eligible(_moe(**overrides)))
+        moe = _moe()
+        moe.e_score_correction_bias = None
+        self.assertFalse(self._eligible(moe))
+        moe = _moe()
+        moe.topk.enable_waterfill = True
+        self.assertFalse(self._eligible(moe))
 
-    def test_other_expert_formats_and_missing_bias(self):
+    def test_other_expert_formats(self):
         moe = _moe()
         moe.experts._mega_moe_nvfp4 = False
         moe.experts._mega_moe_w4a4 = True
-        self.assertFalse(self._run(moe))
-        moe = _moe()
-        moe.e_score_correction_bias = None
-        self.assertFalse(self._run(moe))
+        self.assertIsNone(self._run(moe))
         self.stage.assert_not_called()
 
-    def test_eplb_and_capture_keep_the_stock_chain(self):
+    def test_eplb_and_simulation_are_load_time(self):
         with mock.patch.object(
             minimax_m3,
             "get_exec",
             return_value=SimpleNamespace(moe=SimpleNamespace(enable_eplb=True)),
         ):
-            self.assertFalse(self._run(_moe()))
+            self.assertFalse(self._eligible(_moe()))
+        with envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.override(True):
+            self.assertFalse(self._eligible(_moe()))
+
+    def test_capture_keeps_the_stock_chain(self):
         with mock.patch(
             "sglang.srt.state_capturer.routed_experts.get_global_experts_capturer",
             return_value=object(),
         ):
-            self.assertFalse(self._run(_moe()))
+            self.assertIsNone(self._run(_moe()))
             # A layer that never captures is not held back by the capturer.
-            self.assertTrue(self._run(_moe(allow_routed_experts_capture=False)))
-        with envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.override(True):
-            self.assertFalse(self._run(_moe()))
+            self.assertIs(self._run(_moe(allow_routed_experts_capture=False)), self.buf)
         self.assertEqual(self.stage.call_count, 1)
 
     def test_expert_placement_and_uncovered_inputs(self):
@@ -160,10 +170,117 @@ class TestMegaMoEFusedRoutingGate(CustomTestCase):
             "sglang.srt.layers.moe.topk.resolve_routing_inputs",
             return_value=(None, object()),
         ):
-            self.assertFalse(self._run(_moe()))
+            self.assertIsNone(self._run(_moe()))
         with mock.patch.object(megamoe_route_stage, "covered", return_value=False):
-            self.assertFalse(self._run(_moe()))
+            self.assertIsNone(self._run(_moe()))
         self.stage.assert_not_called()
+
+
+class TestForwardMegaMoEStaging(CustomTestCase):
+    """forward_mega_moe hands the staged buffer to the runner, and never calls
+    the staging method with the switch off."""
+
+    def setUp(self):
+        self.hidden = torch.zeros(ROWS, HIDDEN, dtype=torch.bfloat16)
+        self.batch = SimpleNamespace(
+            num_token_non_padded=None,
+            forward_mode=SimpleNamespace(is_decode=lambda: True),
+        )
+        self.runner = mock.Mock(return_value=torch.ones(ROWS, HIDDEN))
+        patches = [
+            mock.patch.object(mega_moe, "is_mega_moe_experts_ready", return_value=True),
+            mock.patch.object(mega_moe, "run_mega_routed_experts", self.runner),
+            mock.patch.object(minimax_m3, "get_is_capture_mode", return_value=False),
+            mock.patch.object(
+                minimax_m3,
+                "get_exec",
+                return_value=SimpleNamespace(moe=SimpleNamespace(enable_eplb=False)),
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _moe(self, switch, staged):
+        moe = _moe()
+        moe.mega_moe_fused_routing = switch
+        moe.alt_stream = None
+        moe.shared_experts = None
+        moe.trtllm_decode_with_mega_moe = False
+        moe.experts._minimax_activation = "swigluoai"
+        moe.config.swiglu_limit = None
+        moe._forward_shared_experts = lambda h: None
+        moe._compute_router_logits = lambda h: torch.zeros(ROWS, EXPERTS)
+        moe._add_shared = lambda out, shared, forked: out
+        moe._route_and_stage_mega_moe = mock.Mock(return_value=staged)
+        moe.topk = mock.Mock(
+            return_value=SimpleNamespace(
+                topk_ids=torch.zeros(ROWS, TOP_K, dtype=torch.int32),
+                topk_weights=torch.zeros(ROWS, TOP_K),
+            )
+        )
+        return moe
+
+    def test_switch_off_does_not_call_the_staging_method(self):
+        moe = self._moe(switch=False, staged=object())
+        MiniMaxM3MoE.forward_mega_moe(moe, self.hidden, self.batch)
+        moe._route_and_stage_mega_moe.assert_not_called()
+        moe.topk.assert_called_once()
+        kwargs = self.runner.call_args.kwargs
+        self.assertIsNone(kwargs["buf"])
+        self.assertFalse(kwargs["inputs_staged"])
+
+    def test_staged_buffer_goes_to_the_runner(self):
+        buf = object()
+        moe = self._moe(switch=True, staged=buf)
+        MiniMaxM3MoE.forward_mega_moe(moe, self.hidden, self.batch)
+        moe._route_and_stage_mega_moe.assert_called_once()
+        moe.topk.assert_not_called()
+        args, kwargs = self.runner.call_args
+        self.assertIsNone(args[2])
+        self.assertIs(kwargs["buf"], buf)
+        self.assertTrue(kwargs["inputs_staged"])
+
+    def test_fallback_when_not_staged(self):
+        moe = self._moe(switch=True, staged=None)
+        MiniMaxM3MoE.forward_mega_moe(moe, self.hidden, self.batch)
+        moe.topk.assert_called_once()
+        kwargs = self.runner.call_args.kwargs
+        self.assertIsNone(kwargs["buf"])
+        self.assertFalse(kwargs["inputs_staged"])
+
+
+class TestMegaMoESymmBufferArgs(CustomTestCase):
+    def _call(self, **kwargs):
+        experts = SimpleNamespace(
+            num_experts=EXPERTS, _mega_moe_nvfp4=True, _mega_moe_w4a4=False
+        )
+        parallel = SimpleNamespace(moe_ep_group=SimpleNamespace(device_group="g"))
+        with (
+            mock.patch.object(mega_moe, "_get_mega_moe_symm_buffer") as get_buf,
+            mock.patch(
+                "sglang.srt.runtime_context.get_parallel", return_value=parallel
+            ),
+        ):
+            mega_moe.mega_moe_symm_buffer(
+                experts,
+                hidden_size=HIDDEN,
+                intermediate_size=2 * HIDDEN,
+                top_k=TOP_K,
+                **kwargs,
+            )
+        return get_buf.call_args.kwargs
+
+    def test_caller_values_are_used(self):
+        kwargs = self._call(num_max_tokens_per_rank=7, mma_type="fp8xfp4")
+        self.assertEqual(kwargs["num_max_tokens_per_rank"], 7)
+        self.assertEqual(kwargs["mma_type"], "fp8xfp4")
+
+    def test_defaults_resolve_from_env_and_experts(self):
+        with envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(9):
+            kwargs = self._call()
+        self.assertEqual(kwargs["num_max_tokens_per_rank"], 9)
+        self.assertEqual(kwargs["mma_type"], "nvfp4xnvfp4")
 
 
 class TestCovered(CustomTestCase):
