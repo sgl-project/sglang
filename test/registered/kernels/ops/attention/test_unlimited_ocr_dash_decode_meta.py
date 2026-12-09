@@ -11,6 +11,7 @@ import torch
 
 from sglang.kernels.ops.attention.unlimited_ocr_dash.decode_meta import (
     local_union_fused,
+    page2d_cos_sin,
 )
 from sglang.kernels.ops.attention.unlimited_ocr_dash.page2d_rope import (
     apply_page2d_rope,
@@ -207,6 +208,43 @@ def test_cos_sin_2d(dim, page_pairs, mode, page_mod, dtype):
     tol = dict(atol=1e-5, rtol=0) if dtype == torch.float32 else dict(atol=8e-3, rtol=0)
     torch.testing.assert_close(cos, ref_cos, **tol)
     torch.testing.assert_close(sin, ref_sin, **tol)
+
+
+def test_cos_sin_2d_negative_page_mod_and_distinct_strides():
+    """Non-power-of-two dim, negative page_pos under page_mod, strided
+    positions, and differing cos/sin row strides must match the Torch reference."""
+    dim, page_pairs, page_mod = 96, 16, 5
+    rope = PageRope2D(dim, 10000.0, 100.0, page_pairs, "resample", page_mod)
+    tok_full = torch.tensor([3, 99, 7, 99, 11, 99, 15, 99], dtype=torch.int64, device="cuda")
+    page_full = torch.tensor([-1, 99, -6, 99, 0, 99, 2, 99], dtype=torch.int64, device="cuda")
+    tok_pos = tok_full[::2]
+    page_pos = page_full[::2]
+    cos_backing = torch.empty((4, 128), dtype=torch.float32, device="cuda")
+    out_cos = cos_backing[:, :dim]
+    out_sin = torch.empty((4, dim), dtype=torch.float32, device="cuda")
+    inv_tok = rope.inv_tok.cuda()
+    inv_page = rope.inv_page.cuda()
+    cos, sin = page2d_cos_sin(
+        inv_tok=inv_tok,
+        inv_page=inv_page,
+        tok_pos=tok_pos,
+        page_pos=page_pos,
+        dim=dim,
+        page_mod=page_mod,
+        dtype=torch.float32,
+        out_cos=out_cos,
+        out_sin=out_sin,
+    )
+    ref_cos, ref_sin = cos_sin_2d_reference(
+        inv_tok=inv_tok,
+        inv_page=inv_page,
+        tok_pos=tok_pos,
+        page_pos=page_pos,
+        page_mod=page_mod,
+        dtype=torch.float32,
+    )
+    torch.testing.assert_close(cos, ref_cos, atol=1e-5, rtol=0)
+    torch.testing.assert_close(sin, ref_sin, atol=1e-5, rtol=0)
 
 
 @pytest.mark.parametrize(

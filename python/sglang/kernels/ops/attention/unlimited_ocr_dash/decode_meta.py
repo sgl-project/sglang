@@ -186,8 +186,10 @@ def _cos_sin_2d_kernel(
     cos_ptr,  # [T, DIM] out
     sin_ptr,  # [T, DIM] out
     stride_c,
+    stride_s,
     HALF: tl.constexpr,
     N_TOK: tl.constexpr,
+    PAGE_PAIRS: tl.constexpr,
     DIM: tl.constexpr,
     PAGE_MOD: tl.constexpr,
     OUT_BF16: tl.constexpr,
@@ -202,25 +204,28 @@ def _cos_sin_2d_kernel(
     t = tl.load(tok_ptr + r).to(tl.float32)
     p = tl.load(page_ptr + r).to(tl.int64)
     if PAGE_MOD > 0:
-        # int64 remainder, matching the reference; float modulo drifts on large ids.
+        # Match torch.remainder (non-negative Euclidean modulo) on signed int64.
         p = p % PAGE_MOD
+        p = tl.where(p < 0, p + PAGE_MOD, p)
     pf = p.to(tl.float32)
 
     off = tl.arange(0, BLOCK)
+    m = off < DIM
     j = tl.where(off < HALF, off, off - HALF)
     is_tok = j < N_TOK
-    inv_t = tl.load(inv_tok_ptr + tl.minimum(j, N_TOK - 1))
-    inv_p = tl.load(inv_page_ptr + tl.maximum(j - N_TOK, 0))
+    tok_idx = tl.minimum(j, N_TOK - 1)
+    page_idx = tl.minimum(tl.maximum(j - N_TOK, 0), PAGE_PAIRS - 1)
+    inv_t = tl.load(inv_tok_ptr + tok_idx, mask=m & is_tok, other=0.0)
+    inv_p = tl.load(inv_page_ptr + page_idx, mask=m & ~is_tok, other=0.0)
     ang = tl.where(is_tok, t * inv_t, pf * inv_p)
 
-    m = off < DIM
     c = tl.cos(ang)
     s = tl.sin(ang)
     if OUT_BF16:
         c = c.to(tl.bfloat16)
         s = s.to(tl.bfloat16)
     tl.store(cos_ptr + r * stride_c + off, c, mask=m)
-    tl.store(sin_ptr + r * stride_c + off, s, mask=m)
+    tl.store(sin_ptr + r * stride_s + off, s, mask=m)
 
 
 @triton.jit
@@ -400,16 +405,19 @@ def page2d_cos_sin(
     """
     T = int(tok_pos.shape[0])
     cos, sin = out_cos[:T], out_sin[:T]
+    assert cos.stride(-1) == 1 and sin.stride(-1) == 1
     _cos_sin_2d_kernel[(T,)](
-        tok_pos,
-        page_pos,
+        tok_pos.contiguous(),
+        page_pos.contiguous(),
         inv_tok.contiguous(),
         inv_page.contiguous(),
         cos,
         sin,
         cos.stride(0),
+        sin.stride(0),
         HALF=dim // 2,
         N_TOK=int(inv_tok.shape[0]),
+        PAGE_PAIRS=int(inv_page.shape[0]),
         DIM=dim,
         PAGE_MOD=int(page_mod),
         OUT_BF16=dtype == torch.bfloat16,
