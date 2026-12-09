@@ -34,32 +34,65 @@ class NPUSwiglu(BaseActivation):
 
 _NPU_CLIPPED_SWIGLU_SUPPORT: dict[tuple[Optional[int], torch.dtype], bool] = {}
 
-_UNSUPPORTED_CLIPPED_SWIGLU_MARKERS = (
-    "not implemented",
-    "unimplemented",
+_INPUT_ATTR_MARKERS = ("shape", "layout", "contiguous", "stride", "dim", "dtype")
+_UNSUPPORTED_VERBS = (
     "unsupported",
     "not support",
     "does not support",
+    "not implemented",
+    "unimplemented",
+)
+_OP_UNAVAILABLE_EXACT_MARKERS = (
+    "not implemented",
+    "unimplemented",
     "no kernel",
-    "not found",
-    "cannot find",
-    "ez1001",
     "161001",
     "161002",
-    "561002",
+)
+_OP_SCOPE_MARKERS = (
+    "clippedswiglu",
+    "clipped_swiglu",
+    "aclnn",
+    "cann",
+    "soc",
+    "operator",
+    "kernel",
 )
 
 
-def _is_unsupported_clipped_swiglu_error(exc: Exception) -> bool:
-    """Return True only for op-missing/unsupported errors, never OOM or device faults."""
+def _classify_clipped_swiglu_error(exc: Exception) -> Optional[str]:
+    """Classify a ``npu_clipped_swiglu`` exception into fallback tiers.
+
+    Returns:
+        ``"input_unsupported"``: shape/layout/dtype-specific unsupported error
+            (single-call fallback only; do not negative-cache the device).
+        ``"op_unavailable"``: op/runtime/SoC lacks support
+            (safe to negative-cache ``(device, dtype) = False``).
+        ``None``: OOM, device execution fault, or unrelated runtime error
+            (must be re-raised verbatim).
+    """
     if isinstance(exc, torch.OutOfMemoryError):
-        return False
+        return None
     if isinstance(exc, NotImplementedError):
-        return True
+        return "op_unavailable"
     msg = str(exc).lower()
     if "out of memory" in msg or "oom" in msg:
-        return False
-    return any(marker in msg for marker in _UNSUPPORTED_CLIPPED_SWIGLU_MARKERS)
+        return None
+    if any(attr in msg for attr in _INPUT_ATTR_MARKERS) and (
+        any(verb in msg for verb in _UNSUPPORTED_VERBS)
+        or "ez1001" in msg
+        or "561002" in msg
+    ):
+        return "input_unsupported"
+    if any(marker in msg for marker in _OP_UNAVAILABLE_EXACT_MARKERS):
+        return "op_unavailable"
+    if any(scope in msg for scope in _OP_SCOPE_MARKERS) and (
+        any(verb in msg for verb in _UNSUPPORTED_VERBS)
+        or "not found" in msg
+        or "cannot find" in msg
+    ):
+        return "op_unavailable"
+    return None
 
 
 def try_npu_clipped_swiglu(
@@ -69,10 +102,10 @@ def try_npu_clipped_swiglu(
 
     A registered ``torch.ops.npu.npu_clipped_swiglu`` binding can still be
     unsupported by the underlying CANN build, Ascend SoC, or a specific input
-    shape/layout. Only known unsupported errors trigger fallback; OOM and
-    unrelated runtime/device errors are re-raised verbatim. Negative caching is
-    applied only when support has not yet been confirmed on ``(device, dtype)``
-    and a minimal contiguous ``(1, 2)`` probe also reports unsupported.
+    shape/layout. Only explicit op-unavailable or input-unsupported errors
+    trigger fallback; OOM and unrelated runtime errors are re-raised verbatim.
+    Negative caching is applied only for op/SoC unavailability, never for
+    input shape/layout errors.
     """
     if (
         hidden_states.device.type != "npu"
@@ -89,8 +122,7 @@ def try_npu_clipped_swiglu(
         return None
 
     cache_key = (getattr(hidden_states.device, "index", None), hidden_states.dtype)
-    cached_support = _NPU_CLIPPED_SWIGLU_SUPPORT.get(cache_key)
-    if cached_support is False:
+    if _NPU_CLIPPED_SWIGLU_SUPPORT.get(cache_key) is False:
         return None
 
     try:
@@ -102,30 +134,11 @@ def try_npu_clipped_swiglu(
             interleaved=False,
         )
     except (RuntimeError, NotImplementedError) as exc:
-        if not _is_unsupported_clipped_swiglu_error(exc):
+        err_kind = _classify_clipped_swiglu_error(exc)
+        if err_kind is None:
             raise
-        # Only negative-cache (device, dtype) when the op has never succeeded
-        # here and a minimal contiguous (1, 2) probe also reports unsupported.
-        # Input/shape-specific failures fall back for this call only.
-        if cached_support is None:
-            if hidden_states.is_contiguous() and hidden_states.shape == (1, 2):
-                _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = False
-            else:
-                try:
-                    probe = hidden_states.new_zeros((1, 2))
-                    clipped_op(
-                        probe,
-                        alpha=1.0,
-                        limit=float(limit),
-                        bias=0.0,
-                        interleaved=False,
-                    )
-                except (RuntimeError, NotImplementedError) as probe_exc:
-                    if not _is_unsupported_clipped_swiglu_error(probe_exc):
-                        raise exc from probe_exc
-                    _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = False
-                else:
-                    _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = True
+        if err_kind == "op_unavailable":
+            _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = False
         return None
 
     _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = True
