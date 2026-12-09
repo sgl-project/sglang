@@ -1,4 +1,4 @@
-"""Manual tests for elastic EP scale-up.
+"""Registered tests for elastic EP scale-up.
 
 Test classes:
   TestElasticScaleUp4To5CudaGraph       single-rank decode graph recapture
@@ -13,7 +13,7 @@ Test classes:
 Run (8-GPU CUDA graph scale-up):
 
     CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python -m pytest \\
-        test/manual/ep/test_elastic_scale.py::TestElasticScaleUp4To8CudaGraph \\
+        test/registered/ep/test_elastic_scale.py::TestElasticScaleUp4To8CudaGraph \\
         -v -s
 """
 
@@ -26,21 +26,30 @@ from types import SimpleNamespace
 import requests
 
 from sglang.srt.utils import kill_process_tree
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.server_fixtures.disaggregation_fixture import get_rdma_devices_args
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     ADMIN_HEADERS_FOR_TEST,
     ADMIN_LAUNCH_ARGS_FOR_TEST,
-    DEFAULT_MODEL_NAME_FOR_TEST_MLA,
+    DEFAULT_MLA_FP8_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     CustomTestCase,
+    is_in_ci,
     popen_launch_server,
 )
 
-TEST_MODEL = os.environ.get("NIXL_EP_TEST_MODEL", DEFAULT_MODEL_NAME_FOR_TEST_MLA)
+TEST_MODEL = os.environ.get("NIXL_EP_TEST_MODEL", DEFAULT_MLA_FP8_MODEL_NAME_FOR_TEST)
 os.environ.setdefault("SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", "1024")
 
 ib_devices = get_rdma_devices_args()
+
+register_cuda_ci(est_time=320, stage="extra-b", runner_config="8-gpu-h200")
+
+_SKIP_NONREPRESENTATIVE_CI = unittest.skipIf(
+    is_in_ci(),
+    "Only the representative 4-to-6 scale-up case runs in registered CI.",
+)
 
 
 def _extra_server_args() -> list[str]:
@@ -463,6 +472,7 @@ class _ElasticScaleUpEndToEndBase(CustomTestCase):
     _count_visible_gpus() >= MAX_EP_SIZE,
     f"Repeated attention-TP2 scale-up E2E needs {MAX_EP_SIZE} GPUs.",
 )
+@_SKIP_NONREPRESENTATIVE_CI
 class TestElasticScaleUpDP2TP4ToDP4TP8(_ElasticScaleUpEndToEndBase):
     """Admit two complete attention-TP2/DCP2 replicas."""
 
@@ -522,6 +532,7 @@ class TestElasticScaleUp4To6(_ElasticScaleUpEndToEndBase):
     _count_visible_gpus() >= 6,
     "4-to-5-to-6 scale-up E2E needs 6 GPUs.",
 )
+@_SKIP_NONREPRESENTATIVE_CI
 class TestElasticScaleUp4To5To6(_ElasticScaleUpEndToEndBase):
     """Scale from four to five and then from five to six ranks."""
 
@@ -565,6 +576,7 @@ class TestElasticScaleUp4To5To6(_ElasticScaleUpEndToEndBase):
     _count_visible_gpus() >= MAX_EP_SIZE,
     f"Full scale-up E2E needs {MAX_EP_SIZE} GPUs.",
 )
+@_SKIP_NONREPRESENTATIVE_CI
 class TestElasticScaleUp4To8(_ElasticScaleUpEndToEndBase):
     """Scale from four to eight ranks."""
 
@@ -582,6 +594,7 @@ class TestElasticScaleUp4To8(_ElasticScaleUpEndToEndBase):
     _count_visible_gpus() >= 5,
     "4-to-5 CUDA graph scale-up E2E needs 5 GPUs.",
 )
+@_SKIP_NONREPRESENTATIVE_CI
 class TestElasticScaleUp4To5CudaGraph(_ElasticScaleUpEndToEndBase):
     """Scale from four to five ranks and recapture decode CUDA graphs."""
 
@@ -598,6 +611,7 @@ class TestElasticScaleUp4To5CudaGraph(_ElasticScaleUpEndToEndBase):
     _count_visible_gpus() >= MAX_EP_SIZE,
     f"Full scale-up E2E needs {MAX_EP_SIZE} GPUs.",
 )
+@_SKIP_NONREPRESENTATIVE_CI
 class TestElasticScaleUp4To8CudaGraph(_ElasticScaleUpEndToEndBase):
     """Scale from four to eight ranks and recapture decode CUDA graphs."""
 
@@ -614,6 +628,7 @@ class TestElasticScaleUp4To8CudaGraph(_ElasticScaleUpEndToEndBase):
     _count_visible_gpus() >= 6,
     "4-to-6 CUDA graph scale-up E2E needs 6 GPUs.",
 )
+@_SKIP_NONREPRESENTATIVE_CI
 class TestElasticScaleUp4To6CudaGraph(TestElasticScaleUp4To6):
     """Recapture decode CUDA graphs across different local TP sizes."""
 
@@ -624,6 +639,7 @@ class TestElasticScaleUp4To6CudaGraph(TestElasticScaleUp4To6):
     _count_visible_gpus() >= 6,
     "4-to-5-to-6 CUDA graph scale-up E2E needs 6 GPUs.",
 )
+@_SKIP_NONREPRESENTATIVE_CI
 class TestElasticScaleUp4To5To6CudaGraph(TestElasticScaleUp4To5To6):
     """Recapture decode CUDA graphs across two scale operations."""
 
