@@ -71,7 +71,9 @@ def broadcast_pyobj(
     )
 
     if rank == src:
-        if len(data) == 0:
+        # Size 0 stands for the receivers' []: only a plain empty list. Any other
+        # empty object (a dict, a subclass carrying attributes) is pickled.
+        if type(data) is list and not data:
             tensor_size = torch.tensor([0], dtype=torch.long, device=device)
             dist.broadcast(tensor_size, src=src, group=dist_group)
         else:
@@ -120,7 +122,8 @@ def point_to_point_pyobj(
         send_func = dist.send
     if rank == src:
         p2p_works = []
-        if len(data) == 0:
+        # As in broadcast_pyobj: size 0 only for a plain empty list.
+        if type(data) is list and not data:
             tensor_size = torch.tensor(
                 [0],
                 dtype=torch.long,

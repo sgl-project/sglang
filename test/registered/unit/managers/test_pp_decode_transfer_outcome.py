@@ -7,13 +7,20 @@ transfers concluded but also on whether each one failed, and a failure on one
 stage must reach every stage down the release chain.
 """
 
+import os
+import tempfile
 import unittest
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.conn import KVTransferError
 from sglang.srt.disaggregation.decode import DecodeTransferQueue
+from sglang.srt.distributed import communication_op
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -21,9 +28,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 
 def _stage(first_rank: bool, succeeded, failed, prev=None):
@@ -64,10 +71,104 @@ class TestPPDecodeTransferOutcomeConsensus(CustomTestCase):
         )
         self.assertEqual(_consensus(stage), {"b": False})
 
-    def test_empty_previous_consensus_arrives_as_a_list(self):
-        # point_to_point_pyobj delivers an empty payload as [].
-        stage = _stage(first_rank=False, succeeded=["a"], failed=[], prev=[])
+    def test_empty_previous_consensus_releases_nothing(self):
+        stage = _stage(first_rank=False, succeeded=["a"], failed=[], prev={})
         self.assertEqual(_consensus(stage), {})
+
+
+class _GlooStage(SchedulerPPMixin):
+    """A PD decode PP stage with only what the transfer consensus, its release
+    and their transport read; it keeps what the transport last delivered."""
+
+    def __init__(self, stage, failed):
+        self.pp_group = SimpleNamespace(
+            is_first_rank=stage == 0, is_last_rank=stage == 1
+        )
+        self.world_group = SimpleNamespace(cpu_group=dist.group.WORLD)
+        self.disagg_decode_transfer_queue = SimpleNamespace(
+            queue=decode_queue(ListKind.PD_RECEIVING)
+        )
+        self.failed = failed
+
+    def get_rids(self, queue, is_send, *groups):
+        return [], list(self.failed)
+
+    def _pp_recv_pyobj_from_prev_stage(self, tag=0):
+        self.received = super()._pp_recv_pyobj_from_prev_stage(tag)
+        return self.received
+
+
+def _pp2_attn_tp2_worker(rank, store_path):
+    """One rank of PP2 x attention TP2: the transfer consensus goes to stage 1
+    and its release back to stage 0, over the real point_to_point_pyobj and the
+    real broadcast_pyobj under attn_cp_tp_broadcast_pyobj (the two attention
+    group lookups stand in for the parallel state, over real gloo subgroups)."""
+    store = dist.FileStore(store_path, 4)
+    dist.init_process_group(
+        "gloo", store=store, rank=rank, world_size=4, timeout=timedelta(seconds=60)
+    )
+    stage_groups = [dist.new_group(ranks) for ranks in ([0, 1], [2, 3])]
+    stage, attn_tp_rank = divmod(rank, 2)
+    attn_tp_group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=attn_tp_rank,
+        rank=rank,
+        ranks=[2 * stage, 2 * stage + 1],
+        cpu_group=stage_groups[stage],
+    )
+    attn_cp_group = SimpleNamespace(
+        world_size=1, rank_in_group=0, rank=rank, ranks=[rank]
+    )
+    with (
+        published_topology(
+            role="scheduler", ranks={"world_rank": rank}, tp_size=2, pp_size=2
+        ),
+        patch.object(communication_op, "get_attn_tp_group", return_value=attn_tp_group),
+        patch.object(communication_op, "get_attn_cp_group", return_value=attn_cp_group),
+    ):
+        # No transfer concluded, one failed, none again.
+        for failed in ([], ["r"], []):
+            node = _GlooStage(stage, failed)
+            expected = dict.fromkeys(failed, True)
+            consensus = SchedulerPPMixin._pp_pd_get_decode_transferred_ids(node)
+            assert consensus == expected, (rank, consensus)
+            if stage == 0:
+                works = node._pp_send_pyobj_to_next_stage(consensus, async_send=True)
+                release = node._pp_recv_pyobj_from_prev_stage()
+                assert type(release) is dict and release == expected, (rank, release)
+            else:
+                received = node.received
+                assert type(received) is dict and received == expected, (rank, received)
+                works, _ = SchedulerPPMixin._pp_pd_send_consensus_release_ids(
+                    node, [object()], 0, None, consensus
+                )
+            for work in works:
+                work.wait()
+            # A plain empty list still travels as a lone size 0 (one send, from
+            # the attention TP 0 rank) and arrives as [].
+            if stage == 0:
+                works = node._pp_send_pyobj_to_next_stage([], async_send=True)
+                assert len(works) == 1 - attn_tp_rank, (rank, works)
+                for work in works:
+                    work.wait()
+            else:
+                assert node._pp_recv_pyobj_from_prev_stage() == [], (rank,)
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+class TestPPDecodeTransferConsensusOnGloo(CustomTestCase):
+    def test_consensus_reaches_every_stage_and_attention_rank_as_sent(self):
+        """The consensus is a dict, empty when no transfer concluded; both
+        attention TP ranks of the receiving stage get it as a dict, not as the
+        [] the transport's size-0 shortcut stands for."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mp.spawn(
+                _pp2_attn_tp2_worker,
+                args=(os.path.join(tmp, "store"),),
+                nprocs=4,
+                join=True,
+            )
 
 
 class _Receiver:
