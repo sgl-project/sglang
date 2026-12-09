@@ -87,6 +87,13 @@ register_kernel(
         target="sglang.kernels.ops.speculative.pack_verify_mask:pack_verify_mask_into",
     )
 )
+register_kernel(
+    KernelSpec(
+        op="speculative.top_p_for_top_k_support",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.top_p_mass:top_p_for_top_k_support",
+    )
+)
 
 # Exactly SM90: an int8 wgmma kernel launched as a cooperative grid, tuned on
 # H100.
