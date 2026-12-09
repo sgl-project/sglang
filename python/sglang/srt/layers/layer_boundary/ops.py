@@ -50,6 +50,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.layer_boundary.adapters.attention import (
     attn_tp_gather,
     attn_tp_slice,
+    megakernel_attn_tp_collectives,
 )
 from sglang.srt.layers.layer_boundary.layout import (
     Layout,
@@ -146,6 +147,11 @@ def attn_tp_gather_input(
 def attn_tp_reduce_scatter(
     hidden_states: torch.Tensor,
 ) -> torch.Tensor:
+    collectives = megakernel_attn_tp_collectives()
+    if collectives is not None:
+        local_hidden_states = collectives.reduce_scatter(hidden_states)
+        if local_hidden_states is not None:
+            return local_hidden_states
     parallel = get_parallel()
     local_hidden_states = hidden_states.tensor_split(parallel.attn_tp_size)[
         parallel.attn_tp_rank
