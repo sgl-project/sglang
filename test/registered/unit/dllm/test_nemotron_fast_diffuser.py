@@ -624,6 +624,9 @@ class TestNemotronFastDiffuser(CustomTestCase):
 
                     from sglang.srt.disaggregation.mode import DisaggregationMode
                     from sglang.srt.managers.req import Req
+                    from sglang.srt.managers.scheduler_components.live_rids import (
+                        LiveRids,
+                    )
                     from sglang.srt.managers.scheduler_components.request_retirer import (
                         RequestRetirer,
                     )
@@ -676,6 +679,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         _flush_linker_ingress_batch=noop,
                         _uses_pp_linker_boundary=lambda: False,
                         invariant_checker=SimpleNamespace(expect_output=noop),
+                        live_rids=LiveRids(),
                         grammar_manager=SimpleNamespace(
                             process_req_with_grammar=lambda _r: False
                         ),

@@ -270,25 +270,36 @@ class LimitedCapacityDict(OrderedDict):
         super().__setitem__(key, value)
 
 
+def detokenize_state_key(
+    rid: str, detokenize_id: Optional[str]
+) -> str | tuple[str, str]:
+    return rid if detokenize_id is None else (rid, detokenize_id)
+
+
 class DetokenizeStateTable:
-    """The detokenizer's DetokenizeState by rid: started by a request's
-    DetokenizeHeader, released by its finished row or a DetokenizeReleaseReq;
-    past capacity, the oldest is evicted."""
+    """The detokenizer's DetokenizeState by rid (or (rid, detokenize_id) in
+    multi-worker mode): started by a request's DetokenizeHeader, released by
+    its finished row or a DetokenizeReleaseReq; past capacity, the oldest is
+    evicted."""
 
     def __init__(self, capacity: int):
         self._states = LimitedCapacityDict(capacity=capacity)
 
     def start(
-        self, *, rid: str, header: DetokenizeHeader, vocab_size: Optional[int]
+        self,
+        *,
+        rid: str | tuple[str, str],
+        header: DetokenizeHeader,
+        vocab_size: Optional[int],
     ) -> DetokenizeState:
-        # A request's first output; it replaces any stale state of a reused rid.
+        # A request's first output; it replaces any stale state of a reused key.
         self._states.pop(rid, None)
         s = DetokenizeState.from_header(header=header, vocab_size=vocab_size)
         self._states[rid] = s
         return s
 
-    def get(self, rid: str) -> Optional[DetokenizeState]:
+    def get(self, rid: str | tuple[str, str]) -> Optional[DetokenizeState]:
         return self._states.get(rid)
 
-    def release(self, rid: str) -> None:
+    def release(self, rid: str | tuple[str, str]) -> None:
         self._states.pop(rid, None)

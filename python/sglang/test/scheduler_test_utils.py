@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
+from sglang.srt.managers.scheduler_components.live_rids import LiveRids
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -99,6 +100,7 @@ def empty_request_lists(scheduler: Scheduler) -> None:
     scheduler.waiting_queue = IndexedReqList(
         ListKind.WAITING, abort=scheduler._abort_waiting
     )
+    scheduler.live_rids = LiveRids()
     scheduler.grammar_manager = SimpleNamespace(
         grammar_queue=IndexedReqList(ListKind.GRAMMAR)
     )
