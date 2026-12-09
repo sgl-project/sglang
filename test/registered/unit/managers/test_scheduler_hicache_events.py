@@ -18,25 +18,29 @@ from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
 )
+from sglang.srt.runtime_context import derive_attention_ranks
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestSchedulerHiCacheEvents(unittest.TestCase):
     def test_prewarm_uses_node_local_ranks(self):
-        for nnodes, node_rank, dp_size, dp_rank, tp_size, tp_rank, rank, size in (
-            (1, 0, 2, 1, 2, 1, 3, 4),
-            (2, 1, 1, 1, 8, 4, 0, 4),
-            (2, 1, 2, 1, 8, 4, 0, 4),
+        _, attention_dp_rank = derive_attention_ranks(
+            tp_rank=5, attn_tp_size=2, attn_cp_size=1
+        )
+        for layout, nnodes, node, dp_size, dp_rank, tp_size, tp_rank, rank, size in (
+            ("attention DP", 2, 1, 1, attention_dp_rank, 8, 5, 1, 4),
+            ("local replicas", 1, 0, 2, 1, 2, 1, 3, 4),
+            ("synthetic cross-node replicas", 2, 1, 2, 1, 8, 4, 0, 4),
         ):
             with (
-                self.subTest(nnodes=nnodes, dp_size=dp_size),
+                self.subTest(layout=layout),
                 patch.object(
                     scheduler,
                     "get_parallel",
                     return_value=SimpleNamespace(
                         nnodes=nnodes,
-                        node_rank=node_rank,
+                        node_rank=node,
                         dp_size=dp_size,
                         dp_rank=dp_rank,
                         tp_size=tp_size,
