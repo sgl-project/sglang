@@ -422,11 +422,22 @@ def _drop_cuda_graph_persistence(server_args: Any) -> None:
 def validate_cuda_graph_persistence(server_args: Any):
     """After handle_other_validations: reject features Foundry cannot persist,
     re-check the pins and the resolved graph config."""
-    if resolving_view(server_args).cuda_graph_persistence is None:
+    cfg = resolving_view(server_args)
+    if cfg.cuda_graph_persistence is None:
         return
     from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
-    get_foundry_adapter().validate_resolved_server_args(server_args)
+    get_foundry_adapter().validate_resolved_server_args(
+        server_args, unpersisted=_unpersisted_resolved_feature(cfg)
+    )
+
+
+def _unpersisted_resolved_feature(cfg: Any) -> Optional[str]:
+    # Resolved after handle_cuda_graph_persistence ran, so not in its list.
+    if cfg.enable_decoder_swa_bounded_replay:
+        # Its prefill-graph tail needs a warm-up forward before capture.
+        return "--enable-decoder-swa-bounded-replay"
+    return None
 
 
 def apply_inkling_prefill_cuda_graph_default(server_args: Any):

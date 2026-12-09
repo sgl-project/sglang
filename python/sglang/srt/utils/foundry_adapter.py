@@ -65,7 +65,9 @@ class FoundryAdapter:
     def pin_server_args(self, server_args: Any) -> None:
         pass
 
-    def validate_resolved_server_args(self, server_args: Any) -> None:
+    def validate_resolved_server_args(
+        self, server_args: Any, *, unpersisted: Optional[str] = None
+    ) -> None:
         pass
 
     # Process spawn.
@@ -180,7 +182,13 @@ class _FoundryAdapterReal(FoundryAdapter):
                     flush=True,
                 )
 
-    def validate_resolved_server_args(self, server_args):
+    def validate_resolved_server_args(self, server_args, *, unpersisted=None):
+        if unpersisted is not None and self._unsupported is None:
+            # Foundry is active by now: decline as Foundry itself does at this step.
+            self._deactivate(
+                self._api.Unsupported("server args", f"{unpersisted} is not supported")
+            )
+            return
         self._guarded(self._api.validate_resolved_server_args, server_args=server_args)
 
     def configure_subprocess(self, server_args=None):
