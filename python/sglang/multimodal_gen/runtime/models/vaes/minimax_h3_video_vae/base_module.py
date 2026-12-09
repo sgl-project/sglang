@@ -104,6 +104,7 @@ class FeedForward(nn.Module):
         if self.use_gated:
             if (
                 isinstance(self.act_fn, nn.SiLU)
+                and not current_platform.is_musa()
                 and hidden_states.is_cuda
                 and hidden_states.dtype in (torch.float16, torch.bfloat16)
                 and hidden_states.is_contiguous()
