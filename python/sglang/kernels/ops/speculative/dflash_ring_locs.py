@@ -65,7 +65,7 @@ def dflash_ring_block_locs(
     """Ring locs (int64 [num_tokens]) of ``positions``, ``block_size`` per request of
     ``req_pool_indices`` in order. With ``commit_lens`` [requests], step s of a block
     keeps its loc only when ``commit_lens - span <= s < commit_lens`` and is 0
-    otherwise (``DominoCorrectorContext.verify_locs``)."""
+    otherwise."""
     if req_pool_indices.dim() != 1 or positions.dim() != 1:
         raise ValueError(
             "DFLASH ring block locs take 1-D req_pool_indices and positions."

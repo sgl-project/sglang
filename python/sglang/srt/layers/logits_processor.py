@@ -1382,8 +1382,7 @@ class LogitsProcessor(nn.Module):
             and bool(self.final_logit_softcapping)
             and logits.is_cuda
             and not (_is_npu or _is_cpu)
-            # ROCm: a half-precision shard is gathered as is and cast in the softcap
-            # pass, bitwise the values of the gather, cast and softcap launches.
+            # ROCm: the softcap pass casts a half-precision shard, bitwise as before
             and (
                 logits.dtype == torch.float32
                 or (_is_hip and logits.dtype in (torch.bfloat16, torch.float16))

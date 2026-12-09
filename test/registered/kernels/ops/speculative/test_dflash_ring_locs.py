@@ -73,8 +73,8 @@ def test_paged_block_locs_match_ring_locs():
 
 @pytest.mark.parametrize("window", [256, 7])
 def test_corrector_verify_locs_keep_the_last_committed_window(window):
-    """The one-launch keep mask must equal the torch ops, ties of the window and
-    the commit length included."""
+    """The one-launch keep mask must equal the torch ops, blocks longer than the
+    window included."""
     corrector = SimpleNamespace(
         context_window=window,
         blocks=[
