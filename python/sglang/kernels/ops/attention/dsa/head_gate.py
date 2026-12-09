@@ -2,29 +2,32 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention.dsa.index_k_norm_store import (
+    _index_k_norm_store_token,
+)
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     _quantize_k_cache_store_body,
 )
 
 
-# ROWS is not specialized: one compile serves every decode / verify batch size
-@triton.jit(do_not_specialize=["ROWS"])
-def _indexer_q_quant_head_gate_kernel(
+@triton.jit
+def _indexer_q_quant_head_gate_block(
     Q,
     G,
     Q8,
     W,
     ROWS,
+    block_id,
     HEADS: tl.constexpr,
     GATE_STRIDE: tl.constexpr,
     GATE_SCALE: tl.constexpr,
     SOFTMAX_SCALE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
     BLOCK_M: tl.constexpr,
-    Q_STRIDE_T: tl.constexpr = 4096,
+    Q_STRIDE_T: tl.constexpr,
 ):
     # Keep act_quant's arithmetic and the BF16 gate rounding point unchanged.
-    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rows = block_id * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.arange(0, 128)
     q_off = (rows // HEADS) * Q_STRIDE_T + (rows % HEADS) * 128
     q = tl.load(Q + q_off[:, None] + cols[None, :], rows[:, None] < ROWS, other=0).to(
@@ -41,6 +44,39 @@ def _indexer_q_quant_head_gate_kernel(
     ).to(tl.float32)
     gate = (gate * GATE_SCALE).to(tl.bfloat16).to(tl.float32)
     tl.store(W + rows, gate * scale * SOFTMAX_SCALE, rows < ROWS)
+
+
+# ROWS is not specialized: one compile serves every decode / verify batch size
+@triton.jit(do_not_specialize=["ROWS"])
+def _indexer_q_quant_head_gate_kernel(
+    Q,
+    G,
+    Q8,
+    W,
+    ROWS,
+    HEADS: tl.constexpr,
+    GATE_STRIDE: tl.constexpr,
+    GATE_SCALE: tl.constexpr,
+    SOFTMAX_SCALE: tl.constexpr,
+    ROUND_SCALE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    Q_STRIDE_T: tl.constexpr,
+):
+    _indexer_q_quant_head_gate_block(
+        Q,
+        G,
+        Q8,
+        W,
+        ROWS,
+        tl.program_id(0),
+        HEADS,
+        GATE_STRIDE,
+        GATE_SCALE,
+        SOFTMAX_SCALE,
+        ROUND_SCALE,
+        BLOCK_M,
+        Q_STRIDE_T,
+    )
 
 
 def indexer_q_quant_head_gate(
@@ -163,6 +199,7 @@ def _indexer_front_kernel(
     D: tl.constexpr,
     PAGE: tl.constexpr,
     TOK_STRIDE: tl.constexpr,
+    Q_STRIDE_T: tl.constexpr,
     HAS_KV: tl.constexpr = False,
     KV_BLOCKS: tl.constexpr = 1,
     KV_ROW_STRIDE: tl.constexpr = 0,
@@ -175,30 +212,25 @@ def _indexer_front_kernel(
     KV_UE8M0: tl.constexpr = False,
     KV_DCP_RANK: tl.constexpr = 0,
     KV_DCP_WORLD: tl.constexpr = 1,
-    Q_STRIDE_T: tl.constexpr = 4096,
 ):
-    # _indexer_q_quant_head_gate_kernel on the first NQ_BLOCKS programs,
-    # _index_k_norm_store_kernel (one token each) on the rest; the arithmetic of
-    # each is copied unchanged.
+    # programs: NQ_BLOCKS q blocks, then one index-K token each, then the MLA KV store
     pid = tl.program_id(0)
     if pid < NQ_BLOCKS:
-        rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
-        cols = tl.arange(0, 128)
-        q_off = (rows // HEADS) * Q_STRIDE_T + (rows % HEADS) * 128
-        q = tl.load(
-            Q + q_off[:, None] + cols[None, :], rows[:, None] < ROWS, other=0
-        ).to(tl.float32)
-        amax = tl.maximum(tl.max(tl.abs(q), 1), 1e-4)
-        scale = amax * (1.0 / 448.0)
-        if ROUND_SCALE:
-            scale = tl.exp2(tl.ceil(tl.log2(scale)))
-        quant = tl.minimum(tl.maximum(q / scale[:, None], -448.0), 448.0)
-        tl.store(Q8 + rows[:, None] * 128 + cols[None, :], quant, rows[:, None] < ROWS)
-        gate = tl.load(
-            G + rows // HEADS * GATE_STRIDE + rows % HEADS, rows < ROWS, other=0
-        ).to(tl.float32)
-        gate = (gate * GATE_SCALE).to(tl.bfloat16).to(tl.float32)
-        tl.store(W + rows, gate * scale * SOFTMAX_SCALE, rows < ROWS)
+        _indexer_q_quant_head_gate_block(
+            Q,
+            G,
+            Q8,
+            W,
+            ROWS,
+            pid,
+            HEADS,
+            GATE_STRIDE,
+            GATE_SCALE,
+            SOFTMAX_SCALE,
+            ROUND_SCALE,
+            BLOCK_M,
+            Q_STRIDE_T,
+        )
     elif pid >= NQ_BLOCKS + TOKENS:
         if HAS_KV:
             # the deferred MLA KV store: _quantize_k_cache_store_kernel's
@@ -213,37 +245,20 @@ def _indexer_front_kernel(
                 KV_UE8M0, KV_DCP_RANK, KV_DCP_WORLD,
             )  # fmt: skip
     else:
-        t = pid - NQ_BLOCKS
-        slot = tl.load(SLOT + t)
-        if slot >= 0:
-            cols = tl.arange(0, D)
-            x = tl.load(K + t * k_stride + cols).to(tl.float32)[None, :]
-            mean = tl.sum(x, axis=1) / D
-            xbar = x - mean[:, None]
-            var = tl.sum(xbar * xbar, axis=1) / D
-            rstd = tl.rsqrt(var + eps)
-            w = tl.load(KW + cols).to(tl.float32)
-            b = tl.load(KB + cols).to(tl.float32)
-            y = (x - mean[:, None]) * rstd[:, None] * w[None, :] + b[None, :]
-            y = y.to(tl.bfloat16).to(tl.float32)
-            amax = tl.max(tl.abs(y), axis=1)
-            scale = tl.exp2(tl.ceil(tl.log2(tl.maximum(amax, 1e-4) / 448.0)))
-            q = tl.clamp(y / scale[:, None], -448.0, 448.0).to(CACHE_Q.dtype.element_ty)
-            slot = slot.to(tl.int64)
-            page_base = (slot // PAGE) * (PAGE * TOK_STRIDE)
-            tok = slot % PAGE
-            dst = (
-                page_base
-                + (tok // 16) * (16 * D)
-                + (cols // 16) * 256
-                + (tok % 16) * 16
-                + cols % 16
-            )
-            tl.store(CACHE_Q + dst[None, :], q)
-            tl.store(
-                CACHE_S + (page_base + PAGE * D + tok * 4) // 4 + tl.arange(0, 1),
-                scale,
-            )
+        _index_k_norm_store_token(
+            K,
+            KW,
+            KB,
+            SLOT,
+            CACHE_Q,
+            CACHE_S,
+            k_stride,
+            eps,
+            pid - NQ_BLOCKS,
+            D,
+            PAGE,
+            TOK_STRIDE,
+        )
 
 
 def indexer_front(
