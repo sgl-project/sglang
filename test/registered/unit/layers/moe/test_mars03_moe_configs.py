@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -50,6 +52,23 @@ class TestMars03MoeConfigs(unittest.TestCase):
             patch.object(triton, "__version__", triton_version),
         )
 
+    def _load_expected_disk_dict(
+        self, N: int, dtype_str: str | None, *, down_moe: bool
+    ) -> dict[int, dict]:
+        cfg_dir = os.path.join(
+            os.path.dirname(os.path.realpath(fm_cfg.__file__)),
+            "configs",
+            "triton_3_0_0",
+        )
+        fname = fm_cfg.get_config_file_name(
+            256, N, dtype_str, block_shape=None, per_channel_quant=False, down_moe=down_moe
+        )
+        path = os.path.join(cfg_dir, fname)
+        self.assertTrue(os.path.isfile(path), f"Missing expected config file: {path}")
+        with open(path, "r") as f:
+            raw = json.load(f)
+        return {int(k): v for k, v in raw.items()}
+
     def test_all_eight_configs_resolve_on_triton_3_0_0(self) -> None:
         p1, p2, p3 = self._mock_env(device_name="Mars 03", triton_version="3.0.0")
         with p1, p2, p3:
@@ -67,13 +86,20 @@ class TestMars03MoeConfigs(unittest.TestCase):
                     self.assertEqual(dtype_str, expect_dtype)
                     fm_cfg.get_moe_configs.cache_clear()
                     up_cfgs = fm_cfg.get_moe_configs(
-                        256, N, dtype_str, down_moe=False
+                        256, N, dtype_str, per_channel_quant=False, down_moe=False
                     )
                     down_cfgs = fm_cfg.get_moe_configs(
-                        256, N, dtype_str, down_moe=True
+                        256, N, dtype_str, per_channel_quant=False, down_moe=True
                     )
-                    self.assertIsNotNone(up_cfgs)
-                    self.assertIsNotNone(down_cfgs)
+                    self.assertEqual(
+                        up_cfgs, self._load_expected_disk_dict(N, dtype_str, down_moe=False)
+                    )
+                    self.assertEqual(
+                        down_cfgs, self._load_expected_disk_dict(N, dtype_str, down_moe=True)
+                    )
+                    # BF16 up and down configs are independently tuned and distinct
+                    if dtype_str is None:
+                        self.assertNotEqual(up_cfgs, down_cfgs)
                     self.assertEqual(set(up_cfgs.keys()), set(down_cfgs.keys()))
                     for m_key, up_cfg in up_cfgs.items():
                         down_cfg = down_cfgs[m_key]
@@ -84,29 +110,61 @@ class TestMars03MoeConfigs(unittest.TestCase):
                         # Shared moe_align_block_size requires matching BLOCK_SIZE_M
                         self.assertEqual(up_cfg["BLOCK_SIZE_M"], down_cfg["BLOCK_SIZE_M"])
 
-    def test_nearest_neighbor_and_tie_breaking_m_lookup(self) -> None:
+            # Removing _down.json must cause down lookup to return None (not silently pass)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                sub = os.path.join(tmpdir, "configs", "triton_3_0_0")
+                os.makedirs(sub, exist_ok=True)
+                fname_up = fm_cfg.get_config_file_name(256, 256, None, down_moe=False)
+                src_dir = os.path.join(
+                    os.path.dirname(os.path.realpath(fm_cfg.__file__)),
+                    "configs",
+                    "triton_3_0_0",
+                )
+                shutil.copy2(os.path.join(src_dir, fname_up), os.path.join(sub, fname_up))
+                os.environ["SGLANG_MOE_CONFIG_DIR"] = tmpdir
+                fm_cfg.get_moe_configs.cache_clear()
+                self.assertIsNotNone(fm_cfg.get_moe_configs(256, 256, None, down_moe=False))
+                self.assertIsNone(fm_cfg.get_moe_configs(256, 256, None, down_moe=True))
+                _, (down_c, _) = fm_cfg.try_get_optimal_moe_config(
+                    (256, 512, 2048),
+                    (256, 2048, 256),
+                    8,
+                    None,
+                    32,
+                    return_down_config=True,
+                )
+                self.assertIsNone(down_c)
+                os.environ.pop("SGLANG_MOE_CONFIG_DIR", None)
+                fm_cfg.get_moe_configs.cache_clear()
+
+    def test_nearest_neighbor_and_distinguishable_tie_break(self) -> None:
         p1, p2, p3 = self._mock_env(device_name="Mars 03", triton_version="3.0.0")
         with p1, p2, p3:
             fm_cfg.get_moe_configs.cache_clear()
             up_cfgs = fm_cfg.get_moe_configs(256, 256, "int8_w8a16", down_moe=False)
             self.assertIsNotNone(up_cfgs)
             keys_sorted = sorted(up_cfgs.keys())
-            # Exact hit & midpoint tie picks smaller key (min(..., key=abs(x - M)))
             for m in (1, 8, 32, 64, 128, 256):
                 up_c, (down_c, max_m) = fm_cfg.try_get_optimal_moe_config(
-                    (256, 512, 2048), (256, 2048, 256), 8, "int8_w8a16", m, return_down_config=True
+                    (256, 512, 2048),
+                    (256, 2048, 256),
+                    8,
+                    "int8_w8a16",
+                    m,
+                    return_down_config=True,
                 )
                 expected_key = min(keys_sorted, key=lambda x: abs(x - m))
-                self.assertEqual(up_c["BLOCK_SIZE_M"], up_cfgs[expected_key]["BLOCK_SIZE_M"])
+                self.assertEqual(up_c, dict(**up_cfgs[expected_key]))
                 self.assertIsNotNone(down_c)
                 self.assertEqual(up_c["BLOCK_SIZE_M"], down_c["BLOCK_SIZE_M"])
                 self.assertGreaterEqual(max_m, up_c["BLOCK_SIZE_M"])
 
+            # Verify tie-break picks smaller key on an adjacent pair with distinct schedules (e.g., 8 & 16 -> M=12)
             pair = next(
                 (
                     (a, b)
                     for a, b in zip(keys_sorted, keys_sorted[1:])
-                    if (a + b) % 2 == 0
+                    if (a + b) % 2 == 0 and up_cfgs[a] != up_cfgs[b]
                 ),
                 None,
             )
@@ -114,32 +172,44 @@ class TestMars03MoeConfigs(unittest.TestCase):
             k0, k1 = pair
             mid = (k0 + k1) // 2
             up_mid, _ = fm_cfg.try_get_optimal_moe_config(
-                (256, 512, 2048), (256, 2048, 256), 8, "int8_w8a16", mid, return_down_config=True
+                (256, 512, 2048),
+                (256, 2048, 256),
+                8,
+                "int8_w8a16",
+                mid,
+                return_down_config=True,
             )
             self.assertEqual(up_mid, dict(**up_cfgs[k0]))
+            self.assertNotEqual(up_mid, dict(**up_cfgs[k1]))
 
-    def test_newer_triton_version_fallback_and_non_collision(self) -> None:
-        # Cross-version fallback when Mars_03 runs on newer Triton
+    def test_newer_triton_fallback_and_non_collision(self) -> None:
+        # Cross-version fallback when Mars_03 runs on newer Triton must return triton_3_0_0 disk dict
         p1, p2, p3 = self._mock_env(device_name="Mars 03", triton_version="3.5.1")
         with p1, p2, p3:
             fm_cfg.get_moe_configs.cache_clear()
             cfgs = fm_cfg.get_moe_configs(256, 256, None, down_moe=False)
-            self.assertIsNotNone(cfgs)
+            with patch.object(triton, "__version__", "3.0.0"):
+                expected = self._load_expected_disk_dict(256, None, down_moe=False)
+            self.assertEqual(cfgs, expected)
 
-        # Unrelated device and fp8_w8a8 must not resolve Mars_03 configs
-        for other_dev in ("NVIDIA H100 80GB HBM3", "Unknown_GPU_No_Config"):
-            p1, p2, p3 = self._mock_env(
-                device_name=other_dev, triton_version="3.0.0"
-            )
-            with p1, p2, p3:
-                fm_cfg.get_moe_configs.cache_clear()
-                self.assertIsNone(fm_cfg.get_moe_configs(256, 256, None, down_moe=False))
+        # Unrelated device, fp8_w8a8, and per_channel_quant=True suffix must not resolve Mars_03 configs
+        p1, p2, p3 = self._mock_env(
+            device_name="Unknown_GPU_No_Config", triton_version="3.0.0"
+        )
+        with p1, p2, p3:
+            fm_cfg.get_moe_configs.cache_clear()
+            self.assertIsNone(fm_cfg.get_moe_configs(256, 256, None, down_moe=False))
 
         p1, p2, p3 = self._mock_env(device_name="Mars 03", triton_version="3.0.0")
         with p1, p2, p3:
             fm_cfg.get_moe_configs.cache_clear()
             self.assertIsNone(
                 fm_cfg.get_moe_configs(256, 256, "fp8_w8a8", down_moe=False)
+            )
+            self.assertIsNone(
+                fm_cfg.get_moe_configs(
+                    256, 256, "int8_w8a16", per_channel_quant=True, down_moe=False
+                )
             )
 
 
