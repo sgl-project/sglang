@@ -121,6 +121,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_npu,
     logger,
+    use_aiter,
 )
 from sglang.srt.utils.aiter import use_aiter
 
