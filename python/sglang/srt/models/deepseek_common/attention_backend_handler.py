@@ -8,6 +8,9 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_full_prefill_graph,
+)
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods import (
     AttnForwardMethod,
 )
@@ -114,6 +117,11 @@ def _handle_attention_backend(attn, forward_batch, backend_name):
     # normal MHA would write rank-local KV against full cache locations.
     if is_cp_active(forward_batch):
         return _dispatch_mla_subtype(attn, forward_batch)
+
+    if is_in_full_prefill_graph():
+        # Paged MLA reads live prefixes; MHA's CPU-dependent prefix gathers
+        # would be frozen at capture, including across recycled KV slots.
+        return AttnForwardMethod.MLA
 
     sum_extend_prefix_lens = _get_sum_extend_prefix_lens(forward_batch)
     disable_ragged = (backend_name in ["flashinfer", "flashmla"]) and (
