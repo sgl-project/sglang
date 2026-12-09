@@ -122,8 +122,11 @@ GLM_5_3_FLASH_PD_SEP_COMMON_ARGS = [
     # The DeepSWE agent (mini-swe-agent) drives the model through OpenAI tool
     # calls; without these parsers the engines return plain text and the agent
     # gives up after three format errors. The perf case does not need them.
+    # GLM-5.3 emits `<tool_call>name<arg_key>...` without the newline after the
+    # name that the legacy `glm` (GLM-4.5/4.6) detector requires, so use the
+    # GLM-4.7/5.x detector -- the same pairing as PythonChatTemplate GLM53_FLASH.
     "--tool-call-parser",
-    "glm",
+    "glm47",
     "--reasoning-parser",
     "glm45",
 ]
