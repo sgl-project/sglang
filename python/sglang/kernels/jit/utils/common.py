@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import threading
 from typing import Any, Callable, Dict, List, Sequence, TypeVar
 
 import torch
@@ -42,12 +43,19 @@ def cache_once(fn: F) -> F:
     So we manually implement a simple cache_once decorator to replace it.
     """
     result_map = {}
+    lock = threading.RLock()
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         key = (args, tuple(sorted(kwargs.items())))
         if key not in result_map:
-            result_map[key] = fn(*args, **kwargs)
+            if torch.compiler.is_compiling():
+                # Dynamo cannot trace a lock. Startup joins prewarm before capture.
+                result_map[key] = fn(*args, **kwargs)
+            else:
+                with lock:
+                    if key not in result_map:
+                        result_map[key] = fn(*args, **kwargs)
         return result_map[key]
 
     return wrapper  # type: ignore

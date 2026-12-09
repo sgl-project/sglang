@@ -6,6 +6,7 @@ from unittest import mock
 
 import torch
 
+from sglang.kernels.jit.utils import cache_once
 from sglang.srt.model_executor import jit_prewarm
 from sglang.srt.model_executor.jit_prewarm import JitPrewarm, JitPrewarmInputs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -181,6 +182,54 @@ class TestJitPrewarm(unittest.TestCase):
         prewarm.wait()
         self.assertEqual(done, [True])
         prewarm.wait()
+
+    def test_cache_once_does_not_build_same_key_twice(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def build_module(_):
+            started.set()
+            release.wait(5)
+            return object()
+
+        build = mock.Mock(side_effect=build_module)
+        cached = cache_once(build)
+        contender_started = threading.Event()
+        results = []
+
+        def contend():
+            contender_started.set()
+            results.append(cached(1))
+
+        first = threading.Thread(target=lambda: results.append(cached(1)))
+        second = threading.Thread(target=contend)
+        first.start()
+        try:
+            self.assertTrue(started.wait(5))
+            second.start()
+            self.assertTrue(contender_started.wait(5))
+            second.join(timeout=0.1)
+        finally:
+            release.set()
+            first.join(timeout=5)
+            if second.ident is not None:
+                second.join(timeout=5)
+        build.assert_called_once_with(1)
+        self.assertIs(results[0], results[1])
+
+    def test_cold_cache_once_can_be_traced(self):
+        @cache_once
+        def constant(value):
+            return value + 1
+
+        def forward(x):
+            return x + constant(2)
+
+        with mock.patch.object(torch.cuda, "is_available", return_value=False):
+            self.assertEqual(
+                torch.compile(forward, backend="eager", fullgraph=True)(torch.ones(1)),
+                torch.tensor([4.0]),
+            )
 
     def test_providers_resolve(self):
         for entry in jit_prewarm.PROVIDERS:
