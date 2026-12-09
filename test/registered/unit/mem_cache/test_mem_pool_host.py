@@ -258,77 +258,48 @@ class TestHostKVCache(CustomTestCase):
         )
         return index_pool, host
 
-    def test_index_k_host_buffer_ownership(self):
-        """Rebuilt index-K buffers must not retain views into their old backing."""
+    def test_index_k_host_pool_joins_a_host_pool_group(self):
+        """A real default-allocator rebuild must leave the index-K pool usable in a group."""
         for layout in ("layer_first", "page_first", "page_first_direct"):
             with self.subTest(layout=layout):
-                _, host = self._make_index_k_pools(layout)
-                self.addCleanup(host.destroy)
-                self.assertEqual(host.size, self.host_pool.size)
-                # Keep the original allocation alive to make stale pointers observable.
-                original = host.k_buffer
+                index_pool, index_host = self._make_index_k_pools(layout)
+                self.addCleanup(index_host.destroy)
+                # Keep the real default allocator covered as well as the mocked registration path.
+                original = index_host.k_buffer
                 with unittest.mock.patch(
                     "sglang.srt.mem_cache.pool_host.mha.make_kernel_ptr_table",
                     side_effect=RuntimeError("pointer table allocation failed"),
                 ):
                     with self.assertRaisesRegex(RuntimeError, "pointer table"):
-                        host._allocate_host_buffer()
-                self.assertIsNone(host.k_buffer)
-                self.assertIsNone(host.k_data_ptrs)
-                self.assertEqual(host.k_data_refs, [])
-
-                host._allocate_host_buffer()
-                self.assertIs(host.k_buffer, host.kv_buffer)
-                self.assertNotEqual(host.k_buffer.data_ptr(), original.data_ptr())
-                self.assertEqual(
-                    host.k_data_ptrs.tolist(),
-                    [view.data_ptr() for view in host.k_data_refs],
+                        index_host._allocate_host_buffer()
+                self.assertIsNone(index_host.k_buffer)
+                index_host._allocate_host_buffer()
+                self.assertNotEqual(index_host.k_buffer.data_ptr(), original.data_ptr())
+                group = HostPoolGroup(
+                    [
+                        PoolEntry(
+                            name=PoolName.KV,
+                            host_pool=self.host_pool,
+                            device_pool=self.device_pool,
+                            layer_mapper=lambda layer_id: layer_id,
+                            is_primary_index_anchor=True,
+                        ),
+                        PoolEntry(
+                            name=PoolName.INDEXER,
+                            host_pool=index_host,
+                            device_pool=index_pool,
+                            layer_mapper=lambda layer_id: layer_id,
+                        ),
+                    ]
                 )
-                expected_layers = 0 if layout == "page_first_direct" else host.layer_num
-                self.assertEqual(len(host.k_data_refs), expected_layers)
-                for layer, view in enumerate(host.k_data_refs):
-                    view.fill_(layer + 1)
-                    expected = (
-                        host.k_buffer[layer]
-                        if layout == "layer_first"
-                        else host.k_buffer[:, layer]
-                    )
-                    self.assertTrue(torch.all(expected == layer + 1))
-
-                host.destroy()
-                self.assertIsNone(host.k_buffer)
-                self.assertIsNone(host.k_data_ptrs)
-                self.assertEqual(host.k_data_refs, [])
-
-    def test_index_k_host_pool_joins_a_host_pool_group(self):
-        """Grouped index-K pools must retain base-pool identity and slot bookkeeping."""
-        index_pool, index_host = self._make_index_k_pools("layer_first")
-        self.addCleanup(index_host.destroy)
-        group = HostPoolGroup(
-            [
-                PoolEntry(
-                    name=PoolName.KV,
-                    host_pool=self.host_pool,
-                    device_pool=self.device_pool,
-                    layer_mapper=lambda layer_id: layer_id,
-                    is_primary_index_anchor=True,
-                ),
-                PoolEntry(
-                    name=PoolName.INDEXER,
-                    host_pool=index_host,
-                    device_pool=index_pool,
-                    layer_mapper=lambda layer_id: layer_id,
-                ),
-            ]
-        )
-        self.assertFalse(group.can_use_write_back_jit)
-        self.assertEqual(index_host.pool_label, "index_k")
-        capacity = index_host.available_size()
-        indices = group.alloc(self.page_size, pool=PoolName.INDEXER)
-        self.assertIsNotNone(indices)
-        self.assertEqual(index_host.available_size(), capacity - self.page_size)
-        group.free(indices, pool=PoolName.INDEXER)
-        self.assertEqual(index_host.available_size(), capacity)
+                self.assertFalse(group.can_use_write_back_jit)
+                self.assertEqual(index_host.pool_label, "index_k")
+                capacity = index_host.available_size()
+                indices = group.alloc(self.page_size, pool=PoolName.INDEXER)
+                self.assertIsNotNone(indices)
+                self.assertEqual(index_host.available_size(), capacity - self.page_size)
+                group.free(indices, pool=PoolName.INDEXER)
+                self.assertEqual(index_host.available_size(), capacity)
 
     def test_index_k_registered_backing_reallocation_and_retry(self):
         """Reallocation and recovery must release every registered backing exactly once."""
@@ -338,6 +309,7 @@ class TestHostKVCache(CustomTestCase):
             with self.subTest(layout=layout):
                 _, host = self._make_index_k_pools(layout)
                 self.addCleanup(host.destroy)
+                self.assertEqual(host.size, self.host_pool.size)
                 host.pin_memory = True
                 buffers = [host.k_buffer]
                 registered = {host.k_buffer.data_ptr()}
@@ -399,6 +371,15 @@ class TestHostKVCache(CustomTestCase):
                     self.assertEqual(host.k_data_refs, [])
                     host._allocate_host_buffer()
                     self.assertEqual(registered, {host.k_buffer.data_ptr()})
+                    self.assertIs(host.k_buffer, host.kv_buffer)
+                    self.assertEqual(
+                        host.k_data_ptrs.tolist(),
+                        [view.data_ptr() for view in host.k_data_refs],
+                    )
+                    expected_layers = (
+                        0 if layout == "page_first_direct" else host.layer_num
+                    )
+                    self.assertEqual(len(host.k_data_refs), expected_layers)
                     for layer, view in enumerate(host.k_data_refs):
                         view.fill_(layer + 1)
                         expected = (
@@ -409,6 +390,9 @@ class TestHostKVCache(CustomTestCase):
                         self.assertTrue(torch.all(expected == layer + 1))
                     host.destroy()
                     self.assertFalse(registered)
+                    self.assertIsNone(host.k_buffer)
+                    self.assertIsNone(host.k_data_ptrs)
+                    self.assertEqual(host.k_data_refs, [])
 
     @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires Linux FD inspection")
     def test_index_k_shm_reallocation_failure_retry_and_destroy(self):

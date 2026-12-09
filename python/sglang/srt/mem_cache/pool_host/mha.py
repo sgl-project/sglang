@@ -1122,11 +1122,6 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         """Rebuild backing; failure leaves it empty and requires retry before use."""
         self._release_host_buffer()
         self._destroyed = False
-        logger.info(
-            "Allocating MiniMax index-K host pool (layout=%s, tokens=%d).",
-            self.layout,
-            self.size,
-        )
         try:
             super()._allocate_host_buffer()
             self._post_init_host_buffers()
