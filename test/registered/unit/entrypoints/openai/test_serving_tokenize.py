@@ -135,7 +135,7 @@ class TestDetokenize(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
-        tm = Mock(tokenizer=_tokenizer(), model_config=Mock(vocab_size=len(WORDS)))
+        tm = Mock(tokenizer=_tokenizer(), model_config=Mock(vocab_size=len(WORDS), context_len=4096))
         serving = OpenAIServingDetokenize(tm)
 
         def detokenize(tokens):
