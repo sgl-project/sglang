@@ -1552,7 +1552,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_PP_PD_LOCAL_RESULT</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Keep a PP prefill micro-batch's result on each stage instead of sending it around the output ring (Mooncake only). The last stage alone sends the first token and draft state to decode, so every decode rank must pull the last prefill stage (a decode server without PP); a request whose decode runs PP fails with an error that names this switch. Requests that return logprobs or a sampling mask, use a grammar, or have no decode peer keep the ring. If any PP stage disables it or cannot support it, all stages keep the ring.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Keep a PP prefill micro-batch's result on each stage instead of sending it around the output ring (Mooncake only). The last stage alone sends the first token and draft state to decode, so every decode rank must pull the last prefill stage (a decode server without PP). When decode runs PP, such a request fails as soon as its prefill finishes: the prefill and decode logs give the reason, which names this switch, and a client behind a router receives only the router's own generic prefill failure. Requests that return logprobs or a sampling mask, use a grammar, or have no decode peer keep the ring. If any PP stage disables it or cannot support it, all stages keep the ring.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
