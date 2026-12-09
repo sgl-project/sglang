@@ -111,6 +111,13 @@ from sglang.srt.function_call.utils import (
     strip_structural_tag_excludes,
     without_schema_identifiers,
 )
+from sglang.srt.hf_transformers.mistral_utils import (
+    is_mistral_common_tokenizer,
+    mistral_template_renders_null_effort,
+    normalize_mistral_reasoning_effort,
+    prepare_mistral_common_template_inputs,
+    uses_mistral_common_image_placeholders,
+)
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.models.unlimited_ocr_v2_support.chat import ChatDocSplitter
 from sglang.srt.parser.conversation import generate_chat_conv
@@ -125,6 +132,7 @@ from sglang.srt.parser.jinja_template_utils import (
 )
 from sglang.srt.parser.python_chat_template import render_chat_segments
 from sglang.srt.parser.reasoning_parser import (
+    BaseReasoningFormatDetector,
     IQuestQ1ReasoningDetector,
     ReasoningParser,
 )
@@ -142,6 +150,7 @@ from sglang.srt.parser.template_detection import detect_inline_system_support
 from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
     set_request_reasoning_in_grammar,
+    set_request_reasoning_open,
 )
 from sglang.srt.utils.json_response import model_json_response
 from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
@@ -479,6 +488,9 @@ class OpenAIServingChat(OpenAIServingBase):
         except Exception:
             self._tokenizer_auto_adds_specials = True
         self._prompt_text_round_trip_is_lossy = self._probe_prompt_text_round_trip()
+        self._uses_mistral_common_tokenizer = is_mistral_common_tokenizer(
+            self.tokenizer_manager.tokenizer
+        )
         self._template_reads_reasoning_content = (
             self._chat_template_reads_reasoning_content()
         )
@@ -559,11 +571,29 @@ class OpenAIServingChat(OpenAIServingBase):
                 if request.continue_final_message:
                     # Extract content and remove the assistant message
                     assistant_prefix = last_content
+                    request._continuation_prefix = assistant_prefix
                     messages = messages[:-1]
                 elif messages[-1].get("reasoning_content") is None:
                     # Convert the last assistant message to user message
                     messages[-1] = {"role": "user", "content": last_content}
         return messages, assistant_prefix
+
+    def _continues_open_reasoning(self, request: ChatCompletionRequest) -> bool:
+        if not (
+            self.reasoning_parser
+            and request.continue_final_message
+            and request.messages
+            and request.messages[-1].role == "assistant"
+        ):
+            return False
+        detector = ReasoningParser(
+            model_type=self.reasoning_parser,
+            request=request,
+            tokenizer=self.tokenizer_manager.tokenizer,
+        ).detector
+        return (
+            isinstance(detector, BaseReasoningFormatDetector) and detector.in_reasoning
+        )
 
     def _append_assistant_prefix_to_prompt_ids(
         self, prompt_ids: list[int], assistant_prefix: str
@@ -1171,17 +1201,26 @@ class OpenAIServingChat(OpenAIServingBase):
         pre-rendered input_ids with single placeholder ids and leave the text
         empty; pass those through rather than re-tokenizing an empty prompt.
         """
-        # A lossy text round-trip makes the rendered prompt unusable, so send the
-        # ids instead. Only when nothing needs placeholder expansion: with media
-        # attached the MM processor still has to tokenize the text itself.
+        # Lossy tokenizers must preserve control-token IDs. Media usually needs text
+        # expansion; mistral-common image placeholders can be expanded from IDs.
+        has_media = (
+            processed_messages.image_data
+            or processed_messages.video_data
+            or processed_messages.audio_data
+        )
         prefers_prompt_ids = (
             self._prompt_text_round_trip_is_lossy
             and isinstance(processed_messages.prompt_ids, list)
             and processed_messages.prompt_ids
-            and not (
-                processed_messages.image_data
-                or processed_messages.video_data
-                or processed_messages.audio_data
+            and (
+                not has_media
+                or uses_mistral_common_image_placeholders(
+                    uses_mistral_common=self._uses_mistral_common_tokenizer,
+                    lossy_round_trip=self._prompt_text_round_trip_is_lossy,
+                    image_data=processed_messages.image_data,
+                    video_data=processed_messages.video_data,
+                    audio_data=processed_messages.audio_data,
+                )
             )
         )
         if (
@@ -1220,8 +1259,13 @@ class OpenAIServingChat(OpenAIServingBase):
 
     def _prepare_reasoning_effort(self, request: ChatCompletionRequest) -> None:
         reasoning_effort = None
-        if not uses_hunyuan_reasoning_effort(
-            self.reasoning_parser, self.template_manager.reasoning_config
+        # mistral-common resolves the field and kwargs together in _process_messages,
+        # which rejects a conflict that copying the kwargs value here would hide.
+        if (
+            not self._uses_mistral_common_tokenizer
+            and not uses_hunyuan_reasoning_effort(
+                self.reasoning_parser, self.template_manager.reasoning_config
+            )
         ):
             template_kwargs = request.chat_template_kwargs or {}
             reasoning_effort = template_kwargs.get("reasoning_effort")
@@ -1230,6 +1274,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 reasoning_effort is None
                 or self.chat_encoding_spec is not None
                 or self.template_manager.chat_template_name is not None
+            ) and not mistral_template_renders_null_effort(
+                request,
+                uses_mistral_common=self._uses_mistral_common_tokenizer,
+                reasoning_config=self.template_manager.reasoning_config,
             ):
                 template_kwargs.pop("reasoning_effort", None)
 
@@ -1292,6 +1340,11 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         set_request_reasoning_end_token_ids(
             sampling_params, processed_messages.reasoning_end_token_ids
+        )
+        set_request_reasoning_open(
+            sampling_params,
+            processed_messages.require_reasoning
+            and self._continues_open_reasoning(request),
         )
 
         # Handle single vs multiple requests
@@ -1963,6 +2016,10 @@ class OpenAIServingChat(OpenAIServingBase):
     def _apply_request_defaults(self, request: ChatCompletionRequest) -> None:
         """Settle the thinking and effort that rendering reads; repeating it
         changes nothing."""
+        requested_efforts = (
+            request.reasoning_effort,
+            (request.chat_template_kwargs or {}).get("reasoning_effort"),
+        )
         if self.is_minimax_m3:
             # Settle the request's own thinking and effort first; server defaults
             # only fill what it left unset.
@@ -1972,15 +2029,25 @@ class OpenAIServingChat(OpenAIServingBase):
             for k, v in self.default_chat_template_kwargs.items():
                 ctk.setdefault(k, v)
             request.chat_template_kwargs = ctk
-            effort = ctk.get("reasoning_effort")
-            if effort is not None and request.reasoning_effort is None:
-                request.reasoning_effort = effort
+        # Responses reaches here with its kwargs effort unpromoted; the template
+        # renders it, so the checkpoint fallback below must not replace it.
+        effort = (request.chat_template_kwargs or {}).get("reasoning_effort")
+        if effort is not None and request.reasoning_effort is None:
+            request.reasoning_effort = effort
 
         if self.is_minimax_m3:
             _normalize_minimax_m3_request(request)
 
         normalize_hunyuan_reasoning_effort(
             request, self.reasoning_parser, self.template_manager.reasoning_config
+        )
+        normalize_mistral_reasoning_effort(
+            request,
+            requested_efforts=requested_efforts,
+            uses_mistral_common=self._uses_mistral_common_tokenizer,
+            tokenizer=self.tokenizer_manager.tokenizer,
+            reasoning_config=self.template_manager.reasoning_config,
+            default_chat_template_kwargs=self.default_chat_template_kwargs,
         )
 
     @property
@@ -2177,12 +2244,26 @@ class OpenAIServingChat(OpenAIServingBase):
                         openai_compatible_messages, request
                     )
                 )
-
             extra_template_kwargs = {}
             if request.reasoning_effort is not None:
                 extra_template_kwargs["reasoning_effort"] = request.reasoning_effort
             if request.chat_template_kwargs:
                 extra_template_kwargs.update(request.chat_template_kwargs)
+            uses_image_placeholders = uses_mistral_common_image_placeholders(
+                uses_mistral_common=self._uses_mistral_common_tokenizer,
+                lossy_round_trip=self._prompt_text_round_trip_is_lossy,
+                image_data=image_data,
+                video_data=video_data,
+                audio_data=audio_data,
+            )
+            prepare_mistral_common_template_inputs(
+                openai_compatible_messages,
+                extra_template_kwargs,
+                uses_mistral_common=self._uses_mistral_common_tokenizer,
+                uses_image_placeholders=uses_image_placeholders,
+                image_data=image_data,
+                response_format=request.response_format,
+            )
 
             rc = self.template_manager.reasoning_config
             if rc is not None and rc.effort_kwarg is not None:
@@ -2218,7 +2299,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
                     encode_kwargs=encode_kwargs,
-                    use_cache=is_multimodal,
+                    use_cache=is_multimodal and not uses_image_placeholders,
                     add_generation_prompt=add_generation_prompt is not False,
                 )
             except Exception:
@@ -2235,7 +2316,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         tools=tools,
                         template_kwargs=extra_template_kwargs,
                         encode_kwargs=encode_kwargs,
-                        use_cache=is_multimodal,
+                        use_cache=is_multimodal and not uses_image_placeholders,
                         add_generation_prompt=add_generation_prompt is not False,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
@@ -2386,6 +2467,8 @@ class OpenAIServingChat(OpenAIServingBase):
             # Remove the auto-added blank assistant turn, if present.
             if conv.messages and conv.messages[-1][1] is None:
                 conv.messages.pop()
+            if conv.messages and isinstance(conv.messages[-1][1], str):
+                request._continuation_prefix = conv.messages[-1][1]
             # Rebuild the prompt from the conversation.
             prompt = conv.get_prompt()
             # Strip trailing stop tokens or separators that indicate end-of-assistant.
@@ -2454,6 +2537,11 @@ class OpenAIServingChat(OpenAIServingBase):
         raw_request: Request,
     ) -> StreamingResponse | ErrorResponse:
         """Handle streaming chat completion request"""
+        if (
+            raw_request is not None
+            and raw_request.headers.get("x-sgl-messages-stream") == "1"
+        ):
+            request._is_anthropic_messages = True
         wire_response = self.chat_wire.new_response(request, created=int(time.time()))
         generator = self._generate_chat_stream(
             adapted_request, request, raw_request, wire=wire_response
@@ -2570,7 +2658,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 request.stream_options,
                 get_serving().stream_response_default_include_usage,
             )
-            continuous_usage_stats &= wire.continuous_usage
+            kimi_messages = (
+                request._is_anthropic_messages and self.chat_encoding_spec == "kimi_k3"
+            )
+            continuous_usage_stats &= wire.continuous_usage and not kimi_messages
 
             return_input_ids = self._should_return_input_ids(request)
             return_output_ids = self._should_return_output_ids(request)
@@ -2686,6 +2777,19 @@ class OpenAIServingChat(OpenAIServingBase):
                         index=index,
                         role="assistant",
                         content="",
+                        usage=(
+                            UsageProcessor.calculate_token_usage(
+                                prompt_tokens=prompt_tokens[index],
+                                completion_tokens=0,
+                                cached_tokens=PromptTokensDetails(
+                                    cached_tokens=min(
+                                        cached_tokens[index] or 0, prompt_tokens[index]
+                                    )
+                                ),
+                            ).model_dump()
+                            if kimi_messages
+                            else None
+                        ),
                         reasoning_content=(
                             ""
                             if self.reasoning_parser == "k2_horizon"
@@ -2854,13 +2958,19 @@ class OpenAIServingChat(OpenAIServingBase):
                 total_video_tokens = sum(
                     tok for idx, tok in video_tokens.items() if idx % request.n == 0
                 )
+                if kimi_messages:
+                    cached_tokens = {
+                        idx: min(count or 0, prompt_tokens[idx])
+                        for idx, count in cached_tokens.items()
+                    }
                 usage = UsageProcessor.calculate_streaming_usage(
                     prompt_tokens,
                     reasoning_tokens,
                     completion_tokens,
                     cached_tokens=cached_tokens,
                     n_choices=request.n,
-                    enable_cache_report=get_serving().enable_cache_report,
+                    enable_cache_report=kimi_messages
+                    or get_serving().enable_cache_report,
                     image_tokens=total_image_tokens,
                     audio_tokens=total_audio_tokens,
                     video_tokens=total_video_tokens,
@@ -3524,14 +3634,12 @@ class OpenAIServingChat(OpenAIServingBase):
             request.skip_special_tokens = False
 
         if (
-            self.reasoning_parser in ["mistral"]
-            and request.reasoning_effort is not None
-            and request.reasoning_effort != "none"
-        ):
+            self.reasoning_parser == "mistral" or self._uses_mistral_common_tokenizer
+        ) and request.reasoning_effort not in (None, "none"):
             request.skip_special_tokens = False
         elif self.reasoning_parser == "inkling":
             request.skip_special_tokens = False
-        elif self.reasoning_parser == "muse":
+        elif self.reasoning_parser in ("muse", "qwen4"):
             request.skip_special_tokens = False
         elif self.reasoning_parser == "gigachat4" and request.separate_reasoning:
             request.skip_special_tokens = False
@@ -3640,7 +3748,9 @@ class OpenAIServingChat(OpenAIServingBase):
             config is None and self._reasoning_default_mode() == "mistral"
         )
         if is_mistral:
-            request.reasoning_effort = "medium" if enabled else "none"
+            # mistral-common accepts only none/high; other Mistral templates keep medium.
+            on_effort = "high" if self._uses_mistral_common_tokenizer else "medium"
+            request.reasoning_effort = on_effort if enabled else "none"
             return
 
         is_always_on = (config is not None and config.special_case == "always") or (
