@@ -460,9 +460,8 @@ __global__ __launch_bounds__(kThreads) void dcp_local_merge_kernel(
       });
 }
 
-// dsa_dcp_sharded._localize_compact_kernel on the block's slots (LDS, all kTopK written): this
-// rank's rows (slot % kWorld == rank, as slot // kWorld) first in slot order, -1 after, and their count.
-// Thread t takes slots 2t and 2t + 1, so one exclusive scan of the owned counts gives every rank.
+// dsa_dcp_sharded._localize_compact_kernel on the block's kTopK LDS slots: this rank's rows
+// (slot % kWorld == rank, as slot // kWorld) first in slot order, -1 after, and their count.
 template <int kWorld>
 SGL_DEVICE void
 localize_compact(const int32_t* slots, int rank, Smem& sm, int32_t* local_row, int32_t* lens, int64_t row) {
