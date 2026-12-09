@@ -428,6 +428,10 @@ class _TwoRankGroup:
     def bind(self, rank):
         self._rank.value = rank
 
+    @property
+    def rank_in_group(self):
+        return self._rank.value
+
     def _exchange(self, tensor):
         self._parts[self._rank.value] = tensor
         self._barrier.wait(timeout=30)
@@ -535,6 +539,113 @@ def test_corrector_candidate_pool_does_not_follow_the_device_topk_order(
     torch.testing.assert_close(
         scores, full[:, 1:].gather(2, candidate_ids[:, None, :].expand(-1, 3, -1))
     )
+
+
+def _bf16_values(bits):
+    return (bits & 0xFFFF).to(torch.int16).view(torch.bfloat16).float()
+
+
+def _packed_pool_kernels():
+    """CPU stand-ins for domino_pool_hip's ROCm kernels, to their docstrings."""
+
+    def pack(pool_scores, num_org, local_k):
+        scores = pool_scores.float()
+        scores[:, num_org:] = float("-inf")
+        order = scores.sort(dim=-1, descending=True, stable=True).indices
+        positions = order[:, :local_k].sort(dim=-1).values
+        bits = pool_scores.view(torch.int16).int() & 0xFFFF
+        bits[:, num_org:] = 0xFF80
+        packed = bits.gather(1, positions) | (positions.int() << 16)
+        return packed.view(torch.float32)
+
+    def pool_ids(
+        gathered, *, tp_size, batch_size, local_k, local_vocab_size, pool_size
+    ):
+        words = gathered.view(torch.int32).view(tp_size, batch_size, local_k)
+        ranks = torch.arange(tp_size).view(tp_size, 1, 1)
+        ids = ranks * local_vocab_size + ((words >> 16) & 0xFFFF).long()
+        values = _bf16_values(words)
+        values, ids = (
+            t.permute(1, 0, 2).reshape(batch_size, -1) for t in (values, ids)
+        )
+        order = values.sort(dim=-1, descending=True, stable=True).indices
+        return ids.gather(1, order[:, :pool_size])
+
+    def owned_base(local_logits, candidate_ids, *, org_vocab_start, num_org):
+        positions = candidate_ids - org_vocab_start
+        owned = (positions >= 0) & (positions < num_org)
+        base = local_logits.transpose(0, 1).gather(
+            2,
+            positions.clamp(0, max(num_org - 1, 0))[:, None, :].expand(
+                -1, local_logits.shape[0], -1
+            ),
+        )
+        return base.masked_fill(~owned[:, None, :], 0).contiguous()
+
+    return SimpleNamespace(
+        bf16_local_topk_pack_f32=pack,
+        bf16_tp_packed_pool_ids=pool_ids,
+        gather_owned_candidate_base=owned_base,
+    )
+
+
+def test_packed_candidate_pool_branch_is_taken_by_every_tp_rank(monkeypatch):
+    """A rank whose vocab shard holds no original token has a clamped
+    org_vocab_start; a branch keyed on it sends that rank to other collectives than
+    its peers, and the group hangs."""
+    from sglang.srt.speculative import domino_utils
+
+    monkeypatch.setattr(domino_utils, "_on_rocm_gpu", lambda x: True)
+    hidden = torch.tensor([[[1.0, 0], [1, 0], [0, 1]], [[0, 1], [1, 1], [1, 0]]])
+    hidden = hidden.bfloat16()
+    # Three tokens over two ranks of four rows: rank 1 holds padding only. Tokens 1
+    # and 2 tie for the last place of a pool of two.
+    weight = torch.tensor([[3.0, 3], [1, 2], [1, 2]]).bfloat16()
+    full = (hidden @ weight.T).float()
+
+    def head(rank):
+        rows = weight[4 * rank : 4 * rank + 4]
+        return SimpleNamespace(
+            weight=torch.cat([rows, torch.full((4 - len(rows), 2), 100.0).bfloat16()]),
+            shard_indices=SimpleNamespace(
+                num_org_elements_padded=4,
+                org_vocab_start_index=min(4 * rank, 3),
+                num_org_elements=len(rows),
+            ),
+        )
+
+    group, results = _TwoRankGroup(), {}
+
+    def run(rank):
+        group.bind(rank)
+        results[rank] = corrector_unary_scores(
+            hidden,
+            head(rank),
+            tp_group=group,
+            vocab_size=3,
+            # a unary slot takes _domino_tp_first_ids, which needs a token per rank
+            num_unary_slots=0,
+            candidate_pool_size=2,
+            in_cuda_graph=True,
+        )
+
+    modules = {"sglang.kernels.ops.speculative.domino_pool_hip": _packed_pool_kernels()}
+    with patch.dict(sys.modules, modules):
+        threads = [threading.Thread(target=run, args=(rank,)) for rank in (0, 1)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+    assert set(results) == {0, 1}, "a TP rank did not finish the candidate pool"
+    expected_ids = (
+        full.amax(dim=1).sort(dim=-1, descending=True, stable=True).indices[:, :2]
+    )
+    for rank in (0, 1):
+        _, scores, candidate_ids = results[rank]
+        torch.testing.assert_close(candidate_ids, expected_ids)
+        torch.testing.assert_close(
+            scores.float(), full.gather(2, expected_ids[:, None, :].expand(-1, 3, -1))
+        )
 
 
 def test_a_head_sharded_over_another_group_is_rejected(monkeypatch):
