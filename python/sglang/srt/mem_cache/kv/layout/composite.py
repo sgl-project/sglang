@@ -58,6 +58,10 @@ class UnitPart(ABC):
         """A byte multiple the page stride keeps, for the part's readers."""
         return ROW_ALIGN_BYTES
 
+    def alignment(self) -> int:
+        """Required byte alignment of this part's start within a page."""
+        return 1
+
     @abstractmethod
     def views(
         self,
@@ -208,16 +212,24 @@ class CompositeSubPoolSpec(SubPoolSpec):
 
     def token_bytes(self) -> int:
         """One token entry's per-token parts."""
-        raw = sum(p.nbytes(self.page_size) for p in self._of(PER_TOKEN))
-        return -(-raw // ROW_ALIGN_BYTES) * ROW_ALIGN_BYTES
+        raw = 0
+        per_token = self._of(PER_TOKEN)
+        for part in per_token:
+            raw = self._align(raw, part.alignment()) + part.nbytes(self.page_size)
+        align = math.lcm(ROW_ALIGN_BYTES, *(p.alignment() for p in per_token))
+        return -(-raw // align) * align
 
     def page_bytes(self) -> int:
         """One unit: the token entries, the per-page parts, padded to whole
         token entries and every part's grid."""
-        raw = self.page_size * self.token_bytes() + sum(
-            p.nbytes(self.page_size) for p in self._of(PER_PAGE)
+        raw = self.page_size * self.token_bytes()
+        for part in self._of(PER_PAGE):
+            raw = self._align(raw, part.alignment()) + part.nbytes(self.page_size)
+        grid = math.lcm(
+            self.page_size,
+            *(p.grid() for p in self.parts),
+            *(p.alignment() for p in self.parts),
         )
-        grid = math.lcm(self.page_size, *(p.grid() for p in self.parts))
         return -(-raw // grid) * grid
 
     def entry_bytes(self) -> int:
@@ -236,7 +248,7 @@ class CompositeSubPoolSpec(SubPoolSpec):
     @property
     def copies_whole_units(self) -> bool:
         # Per-page bytes past the token entries move only with their page.
-        return not self.uniform()
+        return bool(self._of(PER_PAGE)) or not self.uniform()
 
     def offsets(self) -> Dict[str, int]:
         """Each part's byte offset in page 0: per-token parts within the first
@@ -244,10 +256,16 @@ class CompositeSubPoolSpec(SubPoolSpec):
         found, token, page = {}, 0, self.page_size * self.token_bytes()
         for part in self.parts:
             if part.placement == PER_TOKEN:
+                token = self._align(token, part.alignment())
                 found[part.name], token = token, token + part.nbytes(self.page_size)
             else:
+                page = self._align(page, part.alignment())
                 found[part.name], page = page, page + part.nbytes(self.page_size)
         return found
+
+    @staticmethod
+    def _align(offset: int, alignment: int) -> int:
+        return -(-offset // alignment) * alignment
 
     def part(self, name: str) -> UnitPart:
         for part in self.parts:

@@ -8,6 +8,10 @@ from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
 import msgspec
 import torch
 
+from sglang.kernels.ops.kvcache.kvcache import (
+    can_use_store_paged_cache,
+    store_paged_cache,
+)
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     UnquantizedKVCacheMethod,
 )
@@ -21,9 +25,11 @@ from sglang.srt.mem_cache.kv.layout.base import (
     check_physical_id_bound,
     dense_rows,
 )
+from sglang.srt.mem_cache.kv.layout.composite import LayerMajorRows
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.layout.token_major import (
+    ROW_ALIGN_BYTES,
     DenseEntryLayout,
     DensePart,
     align_entry_bytes,
@@ -328,9 +334,7 @@ class MHAView(MHAKVView):
         self._sub_pool_name = sub_pool
         self.k_buffer, self.v_buffer = k_buffer, v_buffer
         # The pages the view spans, and one page envelope's bytes (all layers).
-        self.num_pages = (
-            k_buffer[0].shape[0] if k_buffer else arena.extent_entries(sub_pool)
-        ) // page_size
+        self.num_pages = self._bind_num_pages(k_buffer, arena, sub_pool, page_size)
         self.page_bytes = page_size * entry_bytes
         # Rows 0..page_size-1 are the padding sink; physical ids run to the rows.
         self.size = self.num_pages * page_size - page_size
@@ -357,6 +361,11 @@ class MHAView(MHAKVView):
             else None
         )
         self._init_data_ptrs_and_strides()
+
+    def _bind_num_pages(self, k_buffer, arena, sub_pool, page_size):
+        return (
+            k_buffer[0].shape[0] if k_buffer else arena.extent_entries(sub_pool)
+        ) // page_size
 
     def _init_data_ptrs_and_strides(self) -> None:
         """Per-layer pointers and row strides that HiCache's transfer kernels
@@ -753,6 +762,277 @@ class MHAView(MHAKVView):
         current_platform.synchronize()
 
 
+@dataclass(frozen=True, kw_only=True)
+class MHAPageRows(LayerMajorRows):
+    """Layer-major token rows, each containing the named MHA row families.
+
+    ``layout`` describes one layer's K/V (and optional scales) in one token
+    row. Keeping its family offsets separate preserves unequal K/V widths.
+    """
+
+    layout: DenseEntryLayout
+
+    def alignment(self) -> int:
+        return ROW_ALIGN_BYTES
+
+    def grid(self) -> int:
+        return ROW_ALIGN_BYTES
+
+    def typed_views(self, spec, arena, names=("k", "v")):
+        rows = spec.part_views(arena, self.name)
+        families = []
+        for name in names:
+            part = self.layout.part(name)
+            start = part.offset_bytes
+            families.append(
+                [
+                    row[..., start : start + part.row_bytes()]
+                    .view(part.dtype)
+                    .view(*row.shape[:2], *part.row_shape)
+                    for row in rows
+                ]
+            )
+        return tuple(families)
+
+    @classmethod
+    def from_geometry(cls, *, name, layer_num, geometry):
+        """One composite part holding layer-major MHA rows in each page."""
+        row_spec = MHASubPoolSpec(
+            name=name,
+            layer_num=1,
+            grow_direction="down",
+            head_num=geometry.head_num,
+            head_dim=geometry.head_dim,
+            v_head_dim=geometry.v_head_dim,
+            store_dtype=store_dtype_for(geometry.kv_cache_dtype),
+            kv_cache_dtype=geometry.kv_cache_dtype,
+        )
+        return cls(
+            name=name,
+            layer_num=layer_num,
+            row_bytes=row_spec.entry_bytes(),
+            layout=row_spec.layout(),
+        )
+
+    @classmethod
+    def from_draft(cls, part):
+        """One row layout per draft lane, separate from all target parts."""
+        single_lane = msgspec.structs.replace(part, runner_layers=((0,),))
+        layout = DenseEntryLayout(
+            entry_bytes=align_entry_bytes(draft_rows_bytes(single_lane)),
+            parts=draft_rows(single_lane, 0),
+        )
+        return cls(
+            name="draft",
+            layer_num=part.lane_num,
+            row_bytes=layout.entry_bytes,
+            layout=layout,
+        )
+
+
+class CompositeMHAView(MHAView):
+    """Page-addressed K/V, ``(pages, page_size, heads, dim)`` per layer.
+
+    Named extra parts share the same page envelope. Token-stride store and
+    transfer kernels cannot consume these views; IO moves the whole page.
+    """
+
+    @staticmethod
+    def _rows_are_dense(tensor):
+        return tensor.stride(-1) == 1 and (
+            tensor.shape[-2] == 1 or tensor.stride(-2) == tensor.shape[-1]
+        )
+
+    def _bind(self, **kwargs) -> None:
+        super()._bind(**kwargs, enable_alt_stream=False)
+
+    def _bind_num_pages(self, k_buffer, arena, sub_pool, page_size):
+        return (
+            k_buffer[0].shape[0]
+            if k_buffer
+            else arena.extent_entries(sub_pool) // page_size
+        )
+
+    def _init_data_ptrs_and_strides(self) -> None:
+        k_buffer, v_buffer = self.k_buffer, self.v_buffer
+        self.k_data_ptrs = torch.tensor(
+            [x.data_ptr() for x in k_buffer], dtype=torch.uint64, device=self.device
+        )
+        self.v_data_ptrs = torch.tensor(
+            [x.data_ptr() for x in v_buffer], dtype=torch.uint64, device=self.device
+        )
+        self.data_ptrs = torch.tensor(
+            [x.data_ptr() for x in (*k_buffer, *v_buffer)],
+            dtype=torch.uint64,
+            device=self.device,
+        )
+
+    def __init__(self, *, arena, spec, geometry, page_size, model_layer_ids):
+        from sglang.srt.mem_cache.kv.decl import KV_PART
+
+        if geometry.is_mxfp8:
+            raise NotImplementedError("Composite MHA pages do not support MXFP8 yet.")
+        assert spec.page_size == page_size
+        self._has_draft_parts = spec.draft_part is not None
+        part = spec.part(KV_PART)
+        k_buffer, v_buffer = part.typed_views(spec, arena)
+        self._spec = spec
+        self._bind(
+            arena=arena,
+            sub_pool=spec.name,
+            k_buffer=k_buffer,
+            v_buffer=v_buffer,
+            head_num=geometry.head_num,
+            head_dim=geometry.head_dim,
+            v_head_dim=geometry.v_head_dim,
+            dtype=geometry.kv_cache_dtype,
+            page_size=page_size,
+            entry_bytes=spec.entry_bytes(),
+            model_layer_ids=tuple(model_layer_ids),
+            start_layer=0,
+            end_layer=len(model_layer_ids) - 1,
+        )
+
+    def set_kv_buffer(
+        self,
+        layer,
+        loc_info,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        k_scale: Optional[float] = None,
+        v_scale: Optional[float] = None,
+        layer_id_override: Optional[int] = None,
+        dcp_kv_mask: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Scatter physical token rows without flattening the shared pages."""
+        loc, _, _ = unwrap_write_loc(loc_info)
+        if not write_loc_is_physical(loc_info):
+            raise ValueError(
+                "set_kv_buffer (composite MHA view): write loc is not marked physical. "
+                "Hand the view KVWriteLoc(loc, physical=True) with ids in its "
+                "sub-pool's space."
+            )
+        layer_id = (
+            layer_id_override if layer_id_override is not None else layer.layer_id
+        )
+        idx = layer_id - self.start_layer
+        k_buf, v_buf = self.k_buffer[idx], self.v_buffer[idx]
+        if dcp_kv_mask is not None:
+            loc, cache_k, cache_v = (
+                loc[dcp_kv_mask],
+                cache_k[dcp_kv_mask],
+                cache_v[dcp_kv_mask],
+            )
+        maybe_detect_oob(
+            loc, 0, self.size + self.page_size, "set_kv_buffer (composite MHA view)"
+        )
+        if cache_k.dtype != self.dtype:
+            if k_scale is not None:
+                cache_k = (
+                    cache_k / k_scale
+                    if dcp_kv_mask is not None
+                    else cache_k.div_(k_scale)
+                )
+            if v_scale is not None:
+                cache_v = (
+                    cache_v / v_scale
+                    if dcp_kv_mask is not None
+                    else cache_v.div_(v_scale)
+                )
+            cache_k = cache_k.to(self.dtype)
+            cache_v = cache_v.to(self.dtype)
+        if self.store_dtype != self.dtype:
+            cache_k = cache_k.view(self.store_dtype)
+            cache_v = cache_v.view(self.store_dtype)
+        if (
+            loc.numel() > 0
+            and k_buf.is_cuda
+            and self._rows_are_dense(k_buf)
+            and self._rows_are_dense(v_buf)
+        ):
+            if not self._rows_are_dense(cache_k):
+                cache_k = cache_k.contiguous()
+            if not self._rows_are_dense(cache_v):
+                cache_v = cache_v.contiguous()
+            k_rows = cache_k.view(cache_k.shape[0], self.row_dim)
+            v_rows = cache_v.view(cache_v.shape[0], self.v_row_dim)
+            k_pages, v_pages = k_buf.flatten(-2), v_buf.flatten(-2)
+            k_row_bytes = self.row_dim * cache_k.element_size()
+            v_row_bytes = self.v_row_dim * cache_v.element_size()
+            # Page and slot strides both participate in vectorized addresses.
+            aligned = all(
+                tensor.data_ptr() % 16 == 0
+                and all(
+                    stride * tensor.element_size() % 16 == 0
+                    for stride in tensor.stride()[:-1]
+                )
+                for tensor in (k_rows, v_rows, k_pages, v_pages)
+            )
+            if aligned and can_use_store_paged_cache(k_row_bytes, v_row_bytes):
+                store_paged_cache(
+                    k_rows,
+                    v_rows,
+                    k_pages,
+                    v_pages,
+                    loc,
+                    row_bytes=k_row_bytes,
+                    v_row_bytes=v_row_bytes,
+                    size_limit=self.size + self.page_size,
+                    reserved_skip_index=-1,
+                )
+                return
+        pages, in_page = loc // self.page_size, loc % self.page_size
+        self.k_buffer[idx][pages, in_page] = cache_k
+        self.v_buffer[idx][pages, in_page] = cache_v
+
+    def set_kv_buffer_prefix_valid(self, *args, **kwargs):
+        raise NotImplementedError(
+            "Composite MHA pages do not support set_kv_buffer_prefix_valid"
+        )
+
+    def get_contiguous_buf_infos(self):
+        raise NotImplementedError("composite MHA pages move whole units in the arena")
+
+    def get_device_pool_infos(self):
+        raise NotImplementedError(
+            "composite MHA pages expose whole units via host_layout()"
+        )
+
+    def host_layout(self):
+        from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
+
+        return page_envelope_host_layout(
+            self._arena,
+            self._sub_pool_name,
+            self.size
+            if self.host_capacity_tokens is None
+            else self.host_capacity_tokens,
+            self.page_size,
+        )
+
+    def get_cpu_copy(self, *args, **kwargs):
+        raise NotImplementedError("retraction copies whole units in the arena")
+
+    def load_cpu_copy(self, *args, **kwargs):
+        raise NotImplementedError("retraction copies whole units in the arena")
+
+
+def _validate_draft_layer_lanes(
+    layer_lanes, lane_num
+) -> Tuple[List[int], int, List[int]]:
+    layer_ids = sorted(layer_lanes)
+    assert layer_ids, "a fused draft view binds at least one layer"
+    start_layer = layer_ids[0]
+    assert layer_ids == list(range(start_layer, start_layer + len(layer_ids))), (
+        f"fused draft layer ids must be contiguous; got {layer_ids}"
+    )
+    lanes = [layer_lanes[layer_id] for layer_id in layer_ids]
+    assert len(set(lanes)) == len(lanes) and all(
+        0 <= lane < lane_num for lane in lanes
+    ), f"draft lanes {lanes} must be distinct and within range({lane_num})"
+    return layer_ids, start_layer, lanes
+
+
 class DraftMHAView(MHAView):
     """A fused draft runner's K and V: views of the draft parts inside every
     slot entry of its host sub-pool, one part lane per draft layer. Ids are
@@ -775,16 +1055,9 @@ class DraftMHAView(MHAView):
         )
         geometry = part.geometry
         self.token_replicas = part.token_replicas
-        layer_ids = sorted(layer_lanes)
-        assert layer_ids, "a fused draft view binds at least one layer"
-        start_layer = layer_ids[0]
-        assert layer_ids == list(range(start_layer, start_layer + len(layer_ids))), (
-            f"fused draft layer ids must be contiguous; got {layer_ids}"
+        layer_ids, start_layer, lanes = _validate_draft_layer_lanes(
+            layer_lanes, part.lane_num
         )
-        lanes = [layer_lanes[layer_id] for layer_id in layer_ids]
-        assert len(set(lanes)) == len(lanes) and all(
-            0 <= lane < part.lane_num for lane in lanes
-        ), f"draft lanes {lanes} must be distinct and within range({part.lane_num})"
         k_views, v_views = host_spec.draft_views(arena)
         self.layer_lanes = dict(layer_lanes)
         self._bind(
@@ -824,6 +1097,49 @@ class DraftMHAView(MHAView):
         self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
     ):
         raise NotImplementedError("CPU offloading is unsupported for fused draft KV")
+
+
+class CompositeDraftMHAView(CompositeMHAView, DraftMHAView):
+    """A fused draft runner's per-layer 4D K/V inside its host's page."""
+
+    def __init__(self, *, arena, host_spec, layer_lanes, page_size):
+        assert host_spec.page_size == page_size
+        part = host_spec.draft_part
+        assert part is not None
+        geometry = part.geometry
+        assert isinstance(geometry, MHAGeometry)
+        assert not geometry.is_mxfp8
+        assert part.token_replicas == 1
+        layer_ids, start_layer, lanes = _validate_draft_layer_lanes(
+            layer_lanes, part.lane_num
+        )
+        self.token_replicas = 1
+        self._has_draft_parts = True
+        self.layer_lanes = dict(layer_lanes)
+        self._spec = host_spec
+        draft_part_rows = host_spec.part("draft")
+        assert isinstance(draft_part_rows, MHAPageRows)
+        k_views, v_views = draft_part_rows.typed_views(
+            host_spec, arena, ("draft_k", "draft_v")
+        )
+        self._bind(
+            arena=arena,
+            sub_pool=host_spec.name,
+            k_buffer=[k_views[lane] for lane in lanes],
+            v_buffer=[v_views[lane] for lane in lanes],
+            head_num=geometry.head_num,
+            head_dim=geometry.head_dim,
+            v_head_dim=geometry.v_head_dim,
+            dtype=geometry.kv_cache_dtype,
+            page_size=page_size,
+            entry_bytes=host_spec.entry_bytes(),
+            model_layer_ids=tuple(layer_ids),
+            start_layer=start_layer,
+            end_layer=start_layer + len(layer_ids) - 1,
+        )
+
+    def host_layout(self):
+        raise NotImplementedError("fused draft KV rides in its host's envelopes")
 
 
 class MHAHostLayout(msgspec.Struct, frozen=True, kw_only=True):
