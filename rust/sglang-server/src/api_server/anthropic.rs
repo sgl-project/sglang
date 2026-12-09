@@ -748,7 +748,7 @@ impl Anthropic<'_> {
             false,
         )
         .await
-        .map_err(|(status, message)| AnthropicFailure::from_status(status, message))?;
+        .map_err(|err| AnthropicFailure::from_status(err.status, err.message))?;
         Ok(convert_response(response))
     }
 

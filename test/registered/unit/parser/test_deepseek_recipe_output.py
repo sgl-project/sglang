@@ -102,6 +102,71 @@ class TestDeepSeekRecipeOutputCompleteness(CustomTestCase):
         )
         self.assertEqual(mixed_parser.incomplete_tool_call_indices, {1})
 
+    def test_text_only_stream_does_not_poll_finished_twice_per_chunk(self):
+        """Text-only streaming chunks must not perform a post-push `.finished`
+        poll (at most one `.finished` check per `feed()` call)."""
+        parser = self._parser()
+        raw_processor = parser._processor
+
+        class CountingProcessor:
+            def __init__(self, inner):
+                self._inner = inner
+                self.finished_reads = 0
+
+            @property
+            def finished(self):
+                self.finished_reads += 1
+                return self._inner.finished
+
+            def push(self, chunk):
+                return self._inner.push(chunk)
+
+            def finish(self):
+                return self._inner.finish()
+
+        spy = CountingProcessor(raw_processor)
+        parser._processor = spy
+
+        token_ids = self._encode("Hello from a plain text stream with no tool calls.")
+        for token_id in token_ids:
+            reads_before = spy.finished_reads
+            parser.feed([token_id])
+            self.assertEqual(spy.finished_reads - reads_before, 1)
+
+        parser.finish([], {"type": "stop", "matched": None})
+        self.assertEqual(parser.incomplete_tool_call_indices, set())
+
+    def test_two_valid_calls_settle_before_second_call_opens_and_drop_buffers(self):
+        """Each valid DeepSeek call settles as soon as its JSON object closes
+        (before a second call opens and before `finish()`), dropping buffered
+        fragments immediately."""
+        first_call = (
+            "<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">Tokyo</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n"
+        )
+        second_call = (
+            '<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>"
+        )
+        parser = self._parser()
+        parser.feed(self._encode(first_call))
+        self.assertEqual(parser.incomplete_tool_call_indices, set())
+        self.assertIsNotNone(parser._open_call)
+        self.assertIsNone(parser._open_call.fragments)
+
+        parser.feed(self._encode(second_call))
+        self.assertEqual(parser.incomplete_tool_call_indices, set())
+        self.assertIsNotNone(parser._open_call)
+        self.assertIsNone(parser._open_call.fragments)
+
+        parser.finish([], {"type": "stop", "matched": None})
+        self.assertEqual(parser.incomplete_tool_call_indices, set())
+        self.assertIsNone(parser._open_call)
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -33,6 +33,8 @@ pub(super) struct KimiK3Detector {
     sent_normal_idx: usize,
     /// `current_tool_id + 1`: calls already streamed.
     streamed_calls: usize,
+    /// Indices of calls that opened or left a trailing header unclosed.
+    incomplete_tool_call_indices: Vec<usize>,
 }
 
 impl KimiK3Detector {
@@ -73,10 +75,12 @@ impl KimiK3Detector {
         (normal, calls)
     }
 
-    /// `finish`: an open tools channel drops what is left; otherwise the held-back
-    /// tail is released, minus a cut marker.
+    /// `finish`: an open tools channel drops what is left and records any
+    /// unclosed call or trailing call header; otherwise the held-back tail is
+    /// released, minus a cut marker.
     fn finish(&mut self) -> Parsed {
-        if self.buffer.contains(TOOLS_OPEN) {
+        if let Some(open_idx) = self.buffer.find(TOOLS_OPEN) {
+            self.incomplete_tool_call_indices = incomplete_indices_in_tools(&self.buffer, open_idx);
             return Default::default();
         }
         let pending = self.emit_normal_text(Some(self.buffer.len()));
@@ -126,6 +130,39 @@ impl ToolDetector for KimiK3Detector {
         }
         (normal, calls)
     }
+
+    fn non_stream_incomplete_tool_call_indices(&self, text: &str) -> Vec<usize> {
+        match text.find(TOOLS_OPEN) {
+            Some(open_idx) => incomplete_indices_in_tools(text, open_idx),
+            None => Vec::new(),
+        }
+    }
+
+    fn incomplete_tool_call_indices(&self) -> &[usize] {
+        &self.incomplete_tool_call_indices
+    }
+}
+
+/// Mirror Python `KimiK3Detector._scan_section`: flag a trailing `<|open|>call`
+/// after the last complete call, or an unclosed tools section with no complete
+/// calls.
+fn incomplete_indices_in_tools(text: &str, open_idx: usize) -> Vec<usize> {
+    let rest = &text[open_idx + TOOLS_OPEN.len()..];
+    let (section, has_close) = match rest.find(TOOLS_CLOSE) {
+        Some(close_idx) => (&rest[..close_idx], true),
+        None => (rest, false),
+    };
+    let (found, last_end) = blocks_with_end(section, CALL_OPEN, CALL_CLOSE);
+    let complete_calls = found
+        .into_iter()
+        .filter(|(attrs, body)| decode_call(attrs, body).is_some())
+        .count();
+    let trailing = &section[last_end..];
+    if trailing.contains(CALL_OPEN) || (!has_close && complete_calls == 0) {
+        vec![complete_calls]
+    } else {
+        Vec::new()
+    }
 }
 
 /// `_parse_calls`: `(name, arguments JSON)` of each complete call with a tool name.
@@ -160,8 +197,13 @@ fn decode_call(attrs: &str, body: &str) -> Option<(String, String)> {
 /// `(attrs, body)` of each `_CALL_RE` / `_ARG_RE` match: `open`, whitespace,
 /// attributes up to the first `<|sep|>`, then a body up to the first `close`.
 fn blocks<'a>(text: &'a str, open: &str, close: &str) -> Vec<(&'a str, &'a str)> {
+    blocks_with_end(text, open, close).0
+}
+
+fn blocks_with_end<'a>(text: &'a str, open: &str, close: &str) -> (Vec<(&'a str, &'a str)>, usize) {
     let mut found = Vec::new();
     let mut pos = 0;
+    let mut last_end = 0;
     while let Some(start) = text[pos..].find(open).map(|i| pos + i + open.len()) {
         let rest = &text[start..];
         let attrs_start = rest.len() - rest.trim_start_matches(py_space).len();
@@ -180,8 +222,9 @@ fn blocks<'a>(text: &'a str, open: &str, close: &str) -> Vec<(&'a str, &'a str)>
         };
         found.push((&rest[attrs_start..sep], &body[..end]));
         pos = start + sep + SEP.len() + end + close.len();
+        last_end = pos;
     }
-    found
+    (found, last_end)
 }
 
 /// `_parse_attrs(attrs).get(name)`: the last `name="..."`, unescaped.

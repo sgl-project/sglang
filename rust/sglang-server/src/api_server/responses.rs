@@ -1264,7 +1264,7 @@ impl Responses<'_> {
         )
         .await
         // Python answers every generation failure here as a 400.
-        .map_err(|(_, message)| ResponsesFailure::invalid(message))?;
+        .map_err(|err| ResponsesFailure::invalid(err.message))?;
         Ok(plan.shape_unary(chat))
     }
 }

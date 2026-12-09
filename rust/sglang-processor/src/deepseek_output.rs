@@ -292,7 +292,7 @@ impl DeepSeekOutputParser {
             logprobs: None,
         });
         let delta = self.deltas(chunks);
-        if self.finished {
+        if self.finished && !self.incomplete_tool_call_indices.is_empty() {
             self.reconcile_incomplete_tool_calls();
         }
         delta

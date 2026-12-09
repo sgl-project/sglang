@@ -2629,10 +2629,13 @@ class OpenAIServingChat(OpenAIServingBase):
                 finish_reason_type = finish_reason_data["type"]
                 incomplete_indices = _incomplete_tool_call_indices(parser_dict.get(idx))
 
-                # On natural stop with an unclosed/invalid tool call, always
-                # emit an explicit typed parse error frame (even when
-                # wire.errors_end_choices is True) instead of silently closing
-                # with finish_reason="stop" over malformed JSON.
+                # On natural stop with an unclosed/invalid tool call, route the
+                # parse failure through the wire policy: wires with
+                # `errors_end_choices` (Kimi K3) terminate the failed choice
+                # with `wire.finish_reason("abort")` (`server_interrupted`) and
+                # its choice usage; ordinary OpenAI wire emits a typed
+                # `tool_call_parse_error` SSE frame instead of silently closing
+                # with finish_reason="stop" or "tool_calls".
                 if finish_reason_type == "stop" and incomplete_indices:
                     rid = content["meta_info"]["id"]
                     logger.error(
@@ -2641,6 +2644,23 @@ class OpenAIServingChat(OpenAIServingBase):
                         idx,
                         rid,
                     )
+                    if wire.errors_end_choices:
+                        yield build_sse_content(
+                            omit_null_reasoning=wire.omit_null_delta,
+                            chunk_id=wire.response_id(rid),
+                            created=created,
+                            model=request.model,
+                            index=idx,
+                            finish_reason=wire.finish_reason("abort"),
+                            matched_stop=None,
+                            choice_usage=wire.choice_usage(
+                                prompt_tokens=prompt_tokens.get(idx, 0),
+                                completion_tokens=completion_tokens.get(idx, 0),
+                                reasoning_tokens=reasoning_tokens.get(idx, 0) or 0,
+                                cached_tokens=cached_tokens.get(idx, 0) or 0,
+                            ),
+                        )
+                        continue
                     error_aborted = True
                     error = self.create_streaming_error_response(
                         "Model stopped naturally with incomplete or invalid tool call arguments.",
@@ -3486,7 +3506,9 @@ class OpenAIServingChat(OpenAIServingBase):
             should_try_parser = not is_required or detector_owns_format
             if should_try_parser and parser.has_tool_call(text):
                 try:
-                    text, call_info_list = parser.parse_non_stream(text)
+                    text, call_info_list = parser.parse_non_stream(
+                        text, preserve_incomplete=(finish_reason["type"] == "stop")
+                    )
                 except Exception as e:
                     logger.error(f"Tool call parsing error: {e}")
                     return ToolCallProcessingResult(None, text, finish_reason)

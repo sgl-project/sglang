@@ -3137,14 +3137,21 @@ class OpenAIServingResponses(OpenAIServingChat):
                     )
                 )
             else:
-                incomplete_indices = (
-                    token_stream.incomplete_tool_call_indices
-                    if token_stream is not None
-                    else _incomplete_tool_call_indices(tool_parser)
-                )
-                item_status = (
-                    "incomplete" if tool_index in incomplete_indices else "completed"
-                )
+                if token_stream is not None:
+                    incomplete_indices = token_stream.incomplete_tool_call_indices
+                    if tool_index in incomplete_indices:
+                        try:
+                            parsed_args = json.loads(arguments)
+                        except (json.JSONDecodeError, TypeError):
+                            parsed_args = None
+                        if isinstance(parsed_args, dict):
+                            incomplete_indices.discard(tool_index)
+                    is_incomplete = tool_index in incomplete_indices
+                else:
+                    is_incomplete = tool_index in _incomplete_tool_call_indices(
+                        tool_parser
+                    )
+                item_status = "incomplete" if is_incomplete else "completed"
                 completed_item = ResponseFunctionToolCall(
                     arguments=arguments,
                     call_id=state["call_id"],

@@ -249,5 +249,28 @@ def test_detect_and_parse_tracks_incomplete_tool_calls() -> None:
     assert detector.incomplete_tool_call_indices == set()
 
 
+@pytest.mark.parametrize("size", [1, 7, 4096])
+def test_complete_first_call_with_truncated_second_header_parity(size: int) -> None:
+    """A complete first call followed by a second call header cut before
+    `<|sep|>` must flag index 1 as incomplete in both streaming and unary."""
+    tools = [_make_tool("write_note")]
+    text = (
+        TOOLS_OPEN
+        + _call_block("write_note", 1, {"text": ("string", "ok")})
+        + '<|open|>call tool="write_note" index="2"'
+    )
+
+    unary_detector = KimiK3Detector()
+    unary_result = unary_detector.detect_and_parse(text, tools)
+    assert len(unary_result.calls) == 1
+    assert unary_detector.incomplete_tool_call_indices == {1}
+
+    stream_detector = KimiK3Detector()
+    _, streamed_calls = _stream(stream_detector, _chunks(text, size), tools)
+    stream_detector.finish(tools)
+    assert [c.name for c in streamed_calls if c.name] == ["write_note"]
+    assert stream_detector.incomplete_tool_call_indices == {1}
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

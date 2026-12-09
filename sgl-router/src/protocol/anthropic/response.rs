@@ -17,6 +17,10 @@ pub fn chat_to_message(chat: &Value, echo: &EchoContext) -> Result<Value, String
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     };
+    let finish_reason = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str);
+    let truncated_by_length = finish_reason == Some("length");
     let mut content = Vec::new();
     if let Some(r) = str_field("reasoning_content") {
         // An empty signature fails Anthropic signature verifiers; absent means unsigned.
@@ -35,7 +39,11 @@ pub fn chat_to_message(chat: &Value, echo: &EchoContext) -> Result<Value, String
             .pointer("/function/arguments")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let input = tool_input(raw_args)?;
+        let input = match tool_input(raw_args) {
+            Ok(input) => input,
+            Err(_) if truncated_by_length => continue,
+            Err(err) => return Err(err),
+        };
         content.push(json!({
             "type": "tool_use",
             "id": tc.get("id").and_then(Value::as_str).map(str::to_owned)
@@ -48,9 +56,7 @@ pub fn chat_to_message(chat: &Value, echo: &EchoContext) -> Result<Value, String
         content.push(json!({"type": "text", "text": ""}));
     }
     let (reason, sequence) = stop_reason(
-        choice
-            .and_then(|c| c.get("finish_reason"))
-            .and_then(Value::as_str),
+        finish_reason,
         choice.and_then(|c| c.get("matched_stop")),
         echo,
     );
@@ -151,5 +157,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m["content"][0]["input"], json!({}));
+    }
+
+    #[test]
+    fn length_truncation_drops_unfinished_tool_block_and_maps_max_tokens() {
+        // Mixed thinking + text + complete call + cut call on finish_reason="length":
+        // omits the unfinished call, keeps earlier content and complete calls, maps max_tokens.
+        let m = chat_to_message(
+            &json!({"choices": [{"finish_reason": "length", "message": {"role": "assistant",
+            "reasoning_content": "thinking first",
+            "content": "partial reply",
+            "tool_calls": [
+                {"id": "call_ok", "type": "function",
+                 "function": {"name": "get_weather", "arguments": "{\"city\":\"bj\"}"}},
+                {"id": "call_cut", "type": "function",
+                 "function": {"name": "write_note", "arguments": "{\"text\": \"alpha "}}
+            ]}}]}),
+            &echo(),
+        )
+        .unwrap();
+        assert_eq!(m["stop_reason"], "max_tokens");
+        assert_eq!(
+            m["content"],
+            json!([
+                {"type": "thinking", "thinking": "thinking first"},
+                {"type": "text", "text": "partial reply"},
+                {"type": "tool_use", "id": "call_ok", "name": "get_weather", "input": {"city": "bj"}}
+            ])
+        );
+
+        // Unfinished tool call alone on finish_reason="length" falls back to empty text block.
+        let m = chat_to_message(
+            &json!({"choices": [{"finish_reason": "length", "message": {"role": "assistant",
+            "content": null,
+            "tool_calls": [
+                {"id": "call_cut", "type": "function",
+                 "function": {"name": "write_note", "arguments": "{\"text\": \"alpha "}}
+            ]}}]}),
+            &echo(),
+        )
+        .unwrap();
+        assert_eq!(m["stop_reason"], "max_tokens");
+        assert_eq!(m["content"], json!([{"type": "text", "text": ""}]));
     }
 }

@@ -24,6 +24,16 @@ pub(crate) trait ToolDetector: Send + Sync {
     fn parse_non_stream(&self, text: &str) -> Parsed;
     /// `parse_stream_chunk`, plus `parse_stream_end` when `flush`.
     fn parse_stream(&mut self, text: &str, flush: bool) -> Parsed;
+    /// Incomplete tool call indices observed by `parse_non_stream` on `text`.
+    #[cfg_attr(not(feature = "openai"), allow(dead_code))]
+    fn non_stream_incomplete_tool_call_indices(&self, _text: &str) -> Vec<usize> {
+        Vec::new()
+    }
+    /// Incomplete tool call indices observed by `parse_stream` so far.
+    #[cfg_attr(not(feature = "openai"), allow(dead_code))]
+    fn incomplete_tool_call_indices(&self) -> &[usize] {
+        &[]
+    }
 }
 
 /// Python's `call_` id: 24 hex digits of a UUID4.

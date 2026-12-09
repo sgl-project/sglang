@@ -1247,6 +1247,113 @@ class TestNativeToolLoading(CustomTestCase):
         self.assertNotIn("message_delta", anth_types)
         self.assertEqual(anth_types[-1], "message_stop")
 
+    def test_dsv41_responses_stream_two_valid_calls_both_complete(self):
+        """Two valid DeepSeek calls split across chunks must emit
+        output_item.done with status='completed' for both calls and preserve
+        status='completed' in response.completed.output[]; a valid first call
+        followed by a truncated second call still marks the first completed."""
+        from sglang.srt.entrypoints.openai.protocol import ResponsesRequest
+        from sglang.srt.entrypoints.openai.serving_responses import (
+            OpenAIServingResponses,
+        )
+
+        two_calls = (
+            "<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">Tokyo</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n"
+            '<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>"
+        )
+        mixed_calls = (
+            "<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">Tokyo</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n"
+            '<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">Par ZZSTOPZZ'
+        )
+
+        def run_stream(text, finish_reason, *, chunk_tokens=3):
+            token_ids = self.tokenizer.encode(text, add_special_tokens=False)
+            ends = [*range(chunk_tokens, len(token_ids), chunk_tokens), len(token_ids)]
+
+            def engine(adapted_request, raw_request):
+                async def generate():
+                    for end in ends:
+                        yield {
+                            "text": "",
+                            "output_ids": token_ids[:end],
+                            "meta_info": {
+                                "id": "rid-dsv41-two-calls",
+                                "prompt_tokens": len(adapted_request.input_ids),
+                                "completion_tokens": end,
+                                "cached_tokens": 0,
+                                "weight_version": "default",
+                                "finish_reason": (
+                                    finish_reason if end == len(token_ids) else None
+                                ),
+                            },
+                        }
+
+                return generate()
+
+            serving = _serving(
+                self,
+                self.tokenizer,
+                handler=OpenAIServingResponses,
+                engine=engine,
+                enable_response_store=True,
+            )
+            req = ResponsesRequest(
+                model="dummy",
+                input="weather in Tokyo and Paris?",
+                tools=[WEATHER_TOOL],
+                stop=["ZZSTOPZZ"],
+                stream=True,
+            )
+
+            async def _run():
+                res = await serving.create_responses(req)
+                return await _sse_payloads(res)
+
+            return asyncio.run(_run())
+
+        events = run_stream(two_calls, {"type": "stop", "matched": None})
+        done_items = [
+            ev["item"] for ev in events if ev.get("type") == "response.output_item.done"
+        ]
+        self.assertEqual(len(done_items), 2)
+        self.assertEqual(
+            [item["status"] for item in done_items], ["completed", "completed"]
+        )
+        self.assertEqual(
+            [json.loads(item["arguments"]) for item in done_items],
+            [{"city": "Tokyo"}, {"city": "Paris"}],
+        )
+        self.assertEqual(events[-1]["type"], "response.completed")
+        final_output = events[-1]["response"]["output"]
+        self.assertEqual(
+            [item["status"] for item in final_output], ["completed", "completed"]
+        )
+
+        mixed_events = run_stream(mixed_calls, {"type": "stop", "matched": "ZZSTOPZZ"})
+        mixed_done = [
+            ev["item"]
+            for ev in mixed_events
+            if ev.get("type") == "response.output_item.done"
+        ]
+        self.assertEqual(len(mixed_done), 2)
+        self.assertEqual(
+            [item["status"] for item in mixed_done], ["completed", "incomplete"]
+        )
+        self.assertEqual(mixed_events[-1]["type"], "response.failed")
+        self.assertEqual(
+            mixed_events[-1]["response"]["error"]["code"], "tool_call_parse_error"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

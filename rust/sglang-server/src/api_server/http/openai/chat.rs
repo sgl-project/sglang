@@ -39,9 +39,11 @@ use super::pd_routing::{HintRoute, PDRoutingFields};
 use super::template::{RenderedChat, render_chat};
 use super::tools::{apply_tool_constraint, chat_delta, chat_finish_reason, parse_chat_tool_calls};
 use super::{
-    AppState, ChatFormatter, ChatTemplateKwargs, batch_n_error, collect_output,
-    contains_audio_or_file, contains_media, error_payload, indexed_decode_stream, model_error,
-    n_error, openai_error, submit_generation, unix_seconds_u32,
+    AppState, ChatFormatter, ChatTemplateKwargs, TOOL_CALL_PARSE_ERROR_CODE,
+    TOOL_CALL_PARSE_ERROR_MESSAGE, batch_n_error, collect_output, contains_audio_or_file,
+    contains_media, error_payload, indexed_decode_stream, model_error, n_error, openai_error,
+    submit_generation, tool_call_parse_error_payload, tool_call_parse_error_response,
+    unix_seconds_u32,
 };
 use crate::api_server::core::{CoreEvent, CoreOutput, OpenAiRequest};
 use crate::api_server::handlers::CoreCall;
@@ -646,6 +648,35 @@ pub(crate) enum OutputParsing {
     DeepSeek(DeepSeekOutputOptions),
 }
 
+/// Error returned by [`unary_chat_response`], preserving typed
+/// `tool_call_parse_error` failures separately from ordinary HTTP errors.
+#[derive(Debug)]
+pub(crate) struct ChatResponseError {
+    pub(crate) status: StatusCode,
+    pub(crate) message: String,
+    pub(crate) code: Option<&'static str>,
+}
+
+impl ChatResponseError {
+    fn tool_call_parse_error() -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: TOOL_CALL_PARSE_ERROR_MESSAGE.into(),
+            code: Some(TOOL_CALL_PARSE_ERROR_CODE),
+        }
+    }
+}
+
+impl From<(StatusCode, String)> for ChatResponseError {
+    fn from((status, message): (StatusCode, String)) -> Self {
+        Self {
+            status,
+            message,
+            code: None,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn unary_chat(
     submitted: Vec<(usize, CoreCall)>,
@@ -674,7 +705,14 @@ pub(super) async fn unary_chat(
     .await
     {
         Ok(response) => Json(response).into_response(),
-        Err((status, message)) => openai_error(status, message, false),
+        Err(ChatResponseError {
+            code: Some(_),
+            message,
+            ..
+        }) => tool_call_parse_error_response(message, false),
+        Err(ChatResponseError {
+            status, message, ..
+        }) => openai_error(status, message, false),
     }
 }
 
@@ -692,7 +730,7 @@ pub(crate) async fn unary_chat_response(
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
-) -> Result<CreateChatCompletionResponse, (StatusCode, String)> {
+) -> Result<CreateChatCompletionResponse, ChatResponseError> {
     let mut choices = Vec::with_capacity(submitted.len());
     let mut prompt_tokens = 0;
     let mut cached_tokens = 0;
@@ -715,10 +753,14 @@ pub(crate) async fn unary_chat_response(
         let finish_reason = chat_finish_reason(&output);
         let (reasoning_text, content, tool_calls, finish_reason) = match &parsing {
             OutputParsing::DeepSeek(options) => {
-                let delta = options.parser().finish(
+                let mut parser = options.parser();
+                let delta = parser.finish(
                     &output.token_ids,
                     deepseek_finish(output.finish_reason.as_ref()),
                 );
+                if parser.has_incomplete_tool_calls() && stopped(&output) {
+                    return Err(ChatResponseError::tool_call_parse_error());
+                }
                 let calls: Vec<_> = delta
                     .whole_tool_calls()
                     .into_iter()
@@ -733,7 +775,10 @@ pub(crate) async fn unary_chat_response(
                     })
                     .collect();
                 // `parse_chat_response`: calls turn only a stop into `tool_calls`.
-                let finish_reason = match !calls.is_empty() && stopped(&output) {
+                let finish_reason = match !calls.is_empty()
+                    && !parser.has_incomplete_tool_calls()
+                    && stopped(&output)
+                {
                     true => Some(OpenAIFinishReason::ToolCalls),
                     false => finish_reason,
                 };
@@ -913,12 +958,18 @@ pub(crate) fn chat_event_stream(
             reasoning_tokens_by_choice[index] = output.reasoning_tokens;
             let mut finish_reason = chat_finish_reason(&output);
             let mut emitted = Vec::with_capacity(2);
+            let mut tool_call_parse_error = false;
             if let Some(parser) = deepseek_parsers.get_mut(index) {
                 let finish = finish_reason.map(|_| deepseek_finish(output.finish_reason.as_ref()));
                 let delta = parser.step(&output.token_ids, finish);
                 let logprobs = want_logprobs.then(|| chat_logprobs(output.extras.as_deref()));
                 emitted = deepseek_choices(index, delta, logprobs);
-                if parser.has_tool_calls()
+                if finish_reason.is_some()
+                    && stopped(&output)
+                    && parser.has_incomplete_tool_calls()
+                {
+                    tool_call_parse_error = true;
+                } else if parser.has_tool_calls()
                     && !parser.has_incomplete_tool_calls()
                     && stopped(&output)
                 {
@@ -985,19 +1036,24 @@ pub(crate) fn chat_event_stream(
                     });
                 }
             }
-            // The finish reason rides the last emitted chunk (the wire format
-            // the equivalence tests pin); a step whose text was entirely
-            // buffered inside a text parser still gets a frame. recipe emits
-            // nothing for a step it holds, as Python does.
-            match emitted.last_mut() {
-                Some(last) => last.finish_reason = finish_reason,
-                None if recipe_parses && finish_reason.is_none() => {}
-                None => emitted.push(ChatChoiceStream {
-                    index: u32::try_from(index).unwrap_or(u32::MAX),
-                    delta: chat_delta(None, None, None, None),
-                    finish_reason,
-                    logprobs: None,
-                }),
+            // On natural stop with an incomplete tool call, emit any final
+            // deltas without a normal finish reason and yield a typed
+            // `tool_call_parse_error` SSE frame in place of `stop`/`tool_calls`.
+            if !tool_call_parse_error {
+                // The finish reason rides the last emitted chunk (the wire format
+                // the equivalence tests pin); a step whose text was entirely
+                // buffered inside a text parser still gets a frame. recipe emits
+                // nothing for a step it holds, as Python does.
+                match emitted.last_mut() {
+                    Some(last) => last.finish_reason = finish_reason,
+                    None if recipe_parses && finish_reason.is_none() => {}
+                    None => emitted.push(ChatChoiceStream {
+                        index: u32::try_from(index).unwrap_or(u32::MAX),
+                        delta: chat_delta(None, None, None, None),
+                        finish_reason,
+                        logprobs: None,
+                    }),
+                }
             }
             for choice in emitted {
                 yield Annotated {
@@ -1015,6 +1071,17 @@ pub(crate) fn chat_event_stream(
                     event: None,
                     comment: None,
                     error: None,
+                };
+            }
+            if tool_call_parse_error {
+                yield Annotated {
+                    data: None,
+                    id: None,
+                    event: None,
+                    comment: None,
+                    error: Some(
+                        tool_call_parse_error_payload(TOOL_CALL_PARSE_ERROR_MESSAGE).to_string(),
+                    ),
                 };
             }
         }
@@ -1948,6 +2015,98 @@ mod tests {
         assert_eq!(value["choices"][0]["finish_reason"], "length");
         let call = &value["choices"][0]["message"]["tool_calls"][0];
         assert_eq!(call["function"]["name"], "get_weather");
+    }
+
+    /// Natural stop mid-DeepSeek argument returns HTTP 500 `tool_call_parse_error`
+    /// in unary Chat and emits a typed SSE error frame without `stop`/`tool_calls`
+    /// finish in streaming Chat.
+    #[tokio::test]
+    async fn deepseek_natural_stop_truncated_call_returns_tool_call_parse_error() {
+        let Some((formatter, tokenizer)) = deepseek_v41() else {
+            return;
+        };
+        let body = serde_json::json!({"messages": [{"role": "user", "content": "Weather?"}]});
+        let cut = &DSML_CALL[..DSML_CALL.find("Paris").unwrap()];
+        let stop = serde_json::json!({"type": "stop", "matched": "ZZSTOPZZ"});
+
+        // 1. Unary native route returns HTTP 500 with typed tool_call_parse_error payload.
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(ids_chunk("r0", &tokenizer, cut, stop.clone()))
+            .await
+            .unwrap();
+        let parsing = OutputParsing::DeepSeek(deepseek_options(&formatter, body.clone()));
+        let response = unary_chat(
+            vec![choice],
+            "id".into(),
+            "model".into(),
+            1,
+            false,
+            parsing,
+            0,
+            true,
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let value = body_json(response).await;
+        assert_eq!(value["error"]["code"], "tool_call_parse_error", "{value}");
+        assert_eq!(value["error"]["type"], "tool_call_parse_error", "{value}");
+
+        // 2. Streaming native route emits typed SSE error frame and no stop/tool_calls finish.
+        let (stream_choice, stream_tx) = chat_submitted(0, "r1");
+        let ids = tokenizer.encode(cut).unwrap().token_ids().to_vec();
+        let tok_clone = tokenizer.clone();
+        tokio::spawn(async move {
+            for id in ids {
+                let frame = ChunkEvent {
+                    rid: "r1".into(),
+                    token_ids: vec![i64::from(id)],
+                    completion_tokens: 1,
+                    ..Default::default()
+                };
+                stream_tx.send(ResponseItem::Frame(frame)).await.unwrap();
+            }
+            stream_tx
+                .send(ids_chunk("r1", &tok_clone, "", stop))
+                .await
+                .unwrap();
+        });
+        let stream_parsing = OutputParsing::DeepSeek(deepseek_options(&formatter, body));
+        let stream = chat_event_stream(
+            vec![stream_choice],
+            "id".into(),
+            "model".into(),
+            1,
+            false,
+            false,
+            stream_parsing,
+            0,
+            None,
+            false,
+            false,
+            None,
+            false,
+        );
+        let raw_frames: Vec<String> = stream.collect().await;
+        assert_eq!(raw_frames.last().map(String::as_str), Some("[DONE]"));
+        let payloads: Vec<serde_json::Value> = raw_frames
+            .iter()
+            .filter(|f| f.as_str() != "[DONE]")
+            .map(|f| serde_json::from_str(f).unwrap())
+            .collect();
+        let errors: Vec<&serde_json::Value> =
+            payloads.iter().filter_map(|p| p.get("error")).collect();
+        assert_eq!(errors.len(), 1, "{payloads:?}");
+        assert_eq!(errors[0]["code"], "tool_call_parse_error");
+        assert_eq!(errors[0]["type"], "tool_call_parse_error");
+        let finishes: Vec<&serde_json::Value> = payloads
+            .iter()
+            .filter_map(|p| p.get("choices").and_then(serde_json::Value::as_array))
+            .flatten()
+            .filter_map(|c| c.get("finish_reason").filter(|f| !f.is_null()))
+            .collect();
+        assert!(finishes.is_empty(), "unexpected finishes: {finishes:?}");
     }
 
     /// A streamed call is named once, its id on that first piece, and every

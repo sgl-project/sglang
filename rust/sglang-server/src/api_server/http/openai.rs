@@ -131,10 +131,37 @@ pub(crate) fn error_payload(code: StatusCode, message: impl Into<String>) -> ser
     })
 }
 
+pub(crate) const TOOL_CALL_PARSE_ERROR_CODE: &str = "tool_call_parse_error";
+pub(crate) const TOOL_CALL_PARSE_ERROR_MESSAGE: &str =
+    "Model stopped naturally with incomplete or invalid tool call arguments.";
+
+/// Typed error payload for natural-stop incomplete tool calls, matching
+/// `ChatResponder` and Python `OpenAIServingChat`.
+pub(crate) fn tool_call_parse_error_payload(message: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({
+        "error": {
+            "object": "error",
+            "message": message.into(),
+            "type": TOOL_CALL_PARSE_ERROR_CODE,
+            "param": null,
+            "code": TOOL_CALL_PARSE_ERROR_CODE,
+        }
+    })
+}
+
 /// Form an OpenAI error response: unary → `code` plus the JSON `body`,
 /// streaming → 200 with one SSE error frame + `[DONE]`.
 pub(crate) fn openai_error(code: StatusCode, message: impl Into<String>, stream: bool) -> Response {
     error_response(code, error_payload(code, message), stream)
+}
+
+/// Form a typed `tool_call_parse_error` HTTP/SSE response.
+pub(crate) fn tool_call_parse_error_response(message: impl Into<String>, stream: bool) -> Response {
+    error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        tool_call_parse_error_payload(message),
+        stream,
+    )
 }
 
 /// Drain one submitted request to its terminal output, fold frames, and map

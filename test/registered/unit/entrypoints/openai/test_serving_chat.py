@@ -3303,6 +3303,54 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(finish["finish_reason"], "length")
         self.assertFalse(any("error" in c for c in length_parsed))
 
+        # Unary Chat must match streaming for the exact same cut:
+        # natural stop -> HTTP 500 tool_call_parse_error; length -> HTTP 200
+        # finish_reason="length" with unfinished call omitted.
+        def run_unary(finish_reason):
+            async def generate():
+                yield {
+                    "text": '<call:get_weather>{"city":',
+                    "meta_info": {
+                        "id": "chatcmpl-truncated-call",
+                        "prompt_tokens": 5,
+                        "completion_tokens": 3,
+                        "cached_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "weight_version": "v",
+                        "finish_reason": finish_reason,
+                    },
+                    "index": 0,
+                }
+
+            self.tm.generate_request = Mock(return_value=generate())
+            unary_req = ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "Hi?"}],
+                stream=False,
+                tools=request.tools,
+            )
+            unary_req._response_parser_prefix = "<assistant>"
+            adapted = GenerateReqInput(
+                text="<assistant>",
+                sampling_params={},
+                stream=False,
+            )
+            return get_or_create_event_loop().run_until_complete(
+                self.chat._handle_non_streaming_request(
+                    adapted, unary_req, self.fastapi_request
+                )
+            )
+
+        stop_unary = run_unary({"type": "stop", "matched": "CUSTOM_STOP"})
+        self.assertEqual(stop_unary.status_code, 500)
+        stop_body = json.loads(bytes(stop_unary.body))
+        self.assertEqual(stop_body["code"], "tool_call_parse_error")
+        self.assertEqual(stop_body["type"], "tool_call_parse_error")
+
+        length_unary = run_unary({"type": "length", "length": 3})
+        self.assertEqual(length_unary.choices[0].finish_reason, "length")
+        self.assertIsNone(length_unary.choices[0].message.tool_calls)
+
     def _run_chat_stream(self, adapted_request, req):
         async def run_stream():
             chunks = []
@@ -5421,9 +5469,11 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         self.assertEqual(terminal["finish_reason"], "length")
 
     def test_kimik3_natural_stop_truncated_call_stream_and_non_stream_consistent(self):
-        """A Kimi-K3 tool call truncated at natural stop must return an explicit
-        tool_call_parse_error in both streaming (overriding errors_end_choices)
-        and non-streaming, while length truncation keeps finish_reason='length'."""
+        """On K3 wire (errors_end_choices=True), a truncated tool call on
+        natural stop ends the affected choice with finish_reason='server_interrupted'
+        and choice usage (no error-only frame); ordinary OpenAI wire emits a
+        typed tool_call_parse_error SSE frame; non-streaming returns HTTP 500
+        tool_call_parse_error; length truncation keeps finish_reason='length'."""
         self.chat.tool_call_parser = "kimi_k3"
         tools = [
             {
@@ -5443,9 +5493,71 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
             + '<|open|>argument key="text" type="string"<|sep|>alpha '
         )
 
-        # Streaming natural stop emits typed error frame, never silent stop/tool_calls.
+        # K3 streaming natural stop honors errors_end_choices: ends the choice
+        # with server_interrupted + usage and never emits an error-only frame.
         req_stream = self._req(tools=tools, stream=True)
-        frames = self._frames(
+        raw_chunks = self._stream(
+            [
+                self._event(
+                    text=truncated,
+                    finish={"type": "stop", "matched": "ZZSTOPZZ"},
+                )
+            ],
+            req_stream,
+        )
+        for chunk in raw_chunks:
+            self.assertNotIn('"error"', chunk, f"error-only frame on K3 wire: {chunk}")
+        frames = self._frames(raw_chunks)
+        ends = [
+            choice
+            for frame in frames
+            for choice in frame.get("choices", [])
+            if choice.get("finish_reason")
+        ]
+        self.assertEqual(len(ends), 1)
+        self.assertEqual(ends[0]["index"], 0)
+        self.assertEqual(ends[0]["finish_reason"], "server_interrupted")
+        self.assertIsInstance(ends[0]["usage"], dict)
+
+        # K3 n=2: failed choice 0 gets server_interrupted + usage, while
+        # healthy choice 1 still completes normally with finish_reason='stop'.
+        req_n2 = self._req(tools=tools, stream=True, n=2)
+        n2_raw = self._stream(
+            [
+                self._event(
+                    index=0,
+                    text=truncated,
+                    finish={"type": "stop", "matched": "ZZSTOPZZ"},
+                ),
+                self._event(
+                    index=1,
+                    text="plain answer",
+                    finish={"type": "stop"},
+                ),
+            ],
+            req_n2,
+        )
+        for chunk in n2_raw:
+            self.assertNotIn('"error"', chunk, f"error-only frame on K3 wire: {chunk}")
+        n2_frames = self._frames(n2_raw)
+        n2_ends = {
+            choice["index"]: choice
+            for frame in n2_frames
+            for choice in frame.get("choices", [])
+            if choice.get("finish_reason")
+        }
+        self.assertEqual(
+            {idx: c["finish_reason"] for idx, c in n2_ends.items()},
+            {0: "server_interrupted", 1: "stop"},
+        )
+        for idx in (0, 1):
+            self.assertIsInstance(n2_ends[idx]["usage"], dict)
+
+        # Ordinary OpenAI wire (errors_end_choices=False, e.g. Anthropic
+        # Messages stream over K3) still emits the typed tool_call_parse_error frame.
+        req_messages_stream = self._req(tools=tools, stream=True)
+        req_messages_stream._is_anthropic_messages = True
+        msg_frames = self._frames(
             self._stream(
                 [
                     self._event(
@@ -5453,16 +5565,16 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
                         finish={"type": "stop", "matched": "ZZSTOPZZ"},
                     )
                 ],
-                req_stream,
+                req_messages_stream,
             )
         )
-        errors = [f["error"] for f in frames if "error" in f]
+        errors = [f["error"] for f in msg_frames if "error" in f]
         self.assertEqual(len(errors), 1)
         self.assertEqual(errors[0]["code"], "tool_call_parse_error")
         self.assertEqual(errors[0]["type"], "tool_call_parse_error")
         finishes = [
             c["finish_reason"]
-            for f in frames
+            for f in msg_frames
             for c in f.get("choices", [])
             if c.get("finish_reason")
         ]

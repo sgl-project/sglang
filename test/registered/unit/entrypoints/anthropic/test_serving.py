@@ -1969,6 +1969,140 @@ class TestAnthropicServing(unittest.TestCase):
         message_delta = next(ev for ev in events if ev["type"] == "message_delta")
         self.assertEqual(message_delta["delta"]["stop_reason"], "max_tokens")
 
+    def test_anthropic_non_stream_length_truncation_drops_unfinished_tool_keeps_max_tokens(
+        self,
+    ):
+        """Unary conversion of a length-truncated Chat reply omits any
+        unfinished tool call block, preserves preceding thinking/text and
+        complete tool calls, and maps stop_reason='max_tokens' (not HTTP 500)."""
+
+        class _StaticChat(_FakeOpenAIServingChat):
+            def __init__(self, chat_response):
+                super().__init__()
+                self._chat_response = chat_response
+
+            def _validate_request(self, request):
+                return None
+
+            def _convert_to_internal_request(self, chat_request, raw_request):
+                return SimpleNamespace(), chat_request
+
+            async def _chat_completion_response(
+                self, adapted_request, processed_request, raw_request
+            ):
+                return self._chat_response
+
+        mixed_chat = ChatCompletionResponse.model_validate(
+            {
+                "id": "chatcmpl-len-mixed",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": "thinking first",
+                            "content": "partial reply",
+                            "tool_calls": [
+                                {
+                                    "id": "call_ok",
+                                    "index": 0,
+                                    "type": "function",
+                                    "function": {
+                                        "name": "get_weather",
+                                        "arguments": '{"city": "Tokyo"}',
+                                    },
+                                },
+                                {
+                                    "id": "call_cut",
+                                    "index": 1,
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write_note",
+                                        "arguments": '{"text": "alpha ',
+                                    },
+                                },
+                            ],
+                        },
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 8,
+                    "total_tokens": 18,
+                },
+            }
+        )
+        serving = AnthropicServing(_StaticChat(mixed_chat))
+        resp = asyncio.run(
+            serving.handle_messages(self._anthropic_request(stream=False), object())
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = json.loads(bytes(resp.body))
+        self.assertEqual(body["stop_reason"], "max_tokens")
+        self.assertEqual(
+            body["content"],
+            [
+                {"type": "thinking", "thinking": "thinking first"},
+                {"type": "text", "text": "partial reply"},
+                {
+                    "type": "tool_use",
+                    "id": "call_ok",
+                    "name": "get_weather",
+                    "input": {"city": "Tokyo"},
+                },
+            ],
+        )
+
+        # If the only block was an unfinished tool call on length, fall back to
+        # an empty text block with stop_reason="max_tokens".
+        only_cut_chat = ChatCompletionResponse.model_validate(
+            {
+                "id": "chatcmpl-len-only",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_cut",
+                                    "index": 0,
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write_note",
+                                        "arguments": '{"text": "alpha ',
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 4,
+                    "total_tokens": 14,
+                },
+            }
+        )
+        only_resp = asyncio.run(
+            AnthropicServing(_StaticChat(only_cut_chat)).handle_messages(
+                self._anthropic_request(stream=False), object()
+            )
+        )
+        self.assertEqual(only_resp.status_code, 200)
+        only_body = json.loads(bytes(only_resp.body))
+        self.assertEqual(only_body["stop_reason"], "max_tokens")
+        self.assertEqual(only_body["content"], [{"type": "text", "text": ""}])
+
 
 class TestDetectInlineSystemSupport(unittest.TestCase):
     """Chat-template detection for mid-conversation system messages (#28883)."""

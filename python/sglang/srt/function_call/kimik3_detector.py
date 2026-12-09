@@ -152,6 +152,31 @@ class KimiK3Detector(BaseFormatDetector):
             if (call := self._decode_call(m["attrs"], m["body"])) is not None
         ]
 
+    def _scan_section(
+        self, text: str, open_idx: int
+    ) -> tuple[list[ToolCallItem], bool]:
+        section_start = open_idx + len(self.bot_token)
+        close_idx = text.find(self.eot_token, section_start)
+        section = (
+            text[section_start:] if close_idx == -1 else text[section_start:close_idx]
+        )
+        calls: list[ToolCallItem] = []
+        last_end = 0
+        for m in _CALL_RE.finditer(section):
+            last_end = m.end()
+            decoded = self._decode_call(m["attrs"], m["body"])
+            if decoded is not None:
+                calls.append(
+                    ToolCallItem(
+                        tool_index=len(calls),
+                        name=decoded["name"],
+                        parameters=decoded["arguments"],
+                    )
+                )
+        trailing = section[last_end:]
+        has_incomplete = "<|open|>call" in trailing or (close_idx == -1 and not calls)
+        return calls, has_incomplete
+
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         self.incomplete_tool_call_indices.clear()
         open_idx = text.find(self.bot_token)
@@ -162,28 +187,8 @@ class KimiK3Detector(BaseFormatDetector):
         # the client.
         before = strip_response_wrappers(text[:open_idx])
         try:
-            section_start = open_idx + len(self.bot_token)
-            close_idx = text.find(self.eot_token, section_start)
-            section = (
-                text[section_start:]
-                if close_idx == -1
-                else text[section_start:close_idx]
-            )
-            calls: list[ToolCallItem] = []
-            last_end = 0
-            for m in _CALL_RE.finditer(section):
-                last_end = m.end()
-                decoded = self._decode_call(m["attrs"], m["body"])
-                if decoded is not None:
-                    calls.append(
-                        ToolCallItem(
-                            tool_index=len(calls),
-                            name=decoded["name"],
-                            parameters=decoded["arguments"],
-                        )
-                    )
-            trailing = section[last_end:]
-            if "<|open|>call" in trailing or (close_idx == -1 and not calls):
+            calls, has_incomplete = self._scan_section(text, open_idx)
+            if has_incomplete:
                 self.incomplete_tool_call_indices.add(len(calls))
             return StreamingParseResult(normal_text=before, calls=calls)
         except Exception as e:
@@ -327,12 +332,11 @@ class KimiK3Detector(BaseFormatDetector):
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         open_idx = self._buffer.find(self.bot_token)
         if open_idx != -1:
-            section = self._buffer[open_idx + len(self.bot_token) :]
-            if not self._parse_calls(section):
-                if not self.incomplete_tool_call_indices and (
-                    "<|open|>call" in section or self.eot_token not in section
-                ):
-                    self.incomplete_tool_call_indices.add(self.current_tool_id + 1)
+            calls, has_incomplete = self._scan_section(self._buffer, open_idx)
+            if has_incomplete and not self.incomplete_tool_call_indices:
+                self.incomplete_tool_call_indices.add(self.current_tool_id + 1)
+            if not calls:
+                section = self._buffer[open_idx + len(self.bot_token) :]
                 logger.warning(
                     "Kimi K3 tools section ended with no complete tool call; "
                     "dropping %d buffered chars",

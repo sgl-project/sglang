@@ -1650,6 +1650,17 @@ class AnthropicServing:
         choice = response.choices[0]
         content: list[AnthropicContentBlock] = []
 
+        # Map stop reason before validating tool calls so length truncation can
+        # drop an unfinished tool block and map to max_tokens rather than HTTP 500.
+        finish_reason = choice.finish_reason or "stop"
+        if finish_reason not in STOP_REASON_MAP:
+            logger.warning(
+                "Unmapped OpenAI finish_reason %r; defaulting to end_turn",
+                finish_reason,
+            )
+        stop_reason = STOP_REASON_MAP.get(finish_reason, "end_turn")
+        truncated_by_length = finish_reason == "length"
+
         # Add reasoning content as a thinking block. signature is omitted
         # entirely when the backend doesn't provide one — empty strings
         # would fail downstream Anthropic signature verifiers.
@@ -1663,9 +1674,14 @@ class AnthropicServing:
         # Add tool calls
         if choice.message.tool_calls:
             for tool_call in choice.message.tool_calls:
-                tool_input = _parse_anthropic_tool_input(
-                    tool_call.function.name, tool_call.function.arguments
-                )
+                try:
+                    tool_input = _parse_anthropic_tool_input(
+                        tool_call.function.name, tool_call.function.arguments
+                    )
+                except ToolCallParseError:
+                    if truncated_by_length:
+                        continue
+                    raise
                 content.append(
                     ToolUseBlock(
                         id=tool_call.id,
@@ -1673,15 +1689,6 @@ class AnthropicServing:
                         input=tool_input,
                     )
                 )
-
-        # Map stop reason
-        finish_reason = choice.finish_reason or "stop"
-        if finish_reason not in STOP_REASON_MAP:
-            logger.warning(
-                "Unmapped OpenAI finish_reason %r; defaulting to end_turn",
-                finish_reason,
-            )
-        stop_reason = STOP_REASON_MAP.get(finish_reason, "end_turn")
 
         # Anthropic requires ``content`` to contain at least one block.
         # Empty string completions (max_tokens=1 stop, content filter, etc.)
