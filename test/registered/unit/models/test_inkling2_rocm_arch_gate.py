@@ -13,9 +13,10 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 def _validate(monkeypatch, *, gfx95, gfx942, **cfg):
     monkeypatch.setattr(
-        inkling_hip, "get_platform", lambda: SimpleNamespace(is_gfx95=gfx95)
+        inkling_hip,
+        "_hip_gpu_arch_name",
+        lambda device: "gfx950" if gfx95 else "gfx942" if gfx942 else "gfx90a",
     )
-    monkeypatch.setattr(inkling_hip, "is_gfx942_supported", lambda: gfx942)
     args = dict(moe_a2a_backend="none", moe_runner_backend="auto") | cfg
     inkling_hip.validate(SimpleNamespace(**args))
 
@@ -33,6 +34,74 @@ def test_other_rocm_archs_refused(monkeypatch):
 def test_megamoe_still_refused_on_gfx942(monkeypatch):
     with pytest.raises(ValueError, match="MegaMoE"):
         _validate(monkeypatch, gfx95=False, gfx942=True, moe_a2a_backend="megamoe")
+
+
+@pytest.mark.parametrize(
+    "base,step,tp,pp,dp,nnodes,expected",
+    [
+        (1, 1, 1, 1, 1, 1, [1]),
+        (0, 2, 2, 1, 1, 1, [0, 2]),
+        (1, 1, 1, 1, 2, 1, [1, 2]),
+        (0, 1, 2, 2, 1, 1, [0, 1, 2, 3]),
+        (0, 1, 8, 2, 1, 4, [0, 1, 2, 3]),
+    ],
+)
+def test_gate_probes_assigned_worker_gpus(
+    monkeypatch, base, step, tp, pp, dp, nnodes, expected
+):
+    seen = []
+    monkeypatch.setattr(
+        inkling_hip,
+        "_hip_gpu_arch_name",
+        lambda device: seen.append(device) or "gfx942:sramecc+:xnack-",
+    )
+    inkling_hip.validate(
+        SimpleNamespace(
+            base_gpu_id=base,
+            gpu_id_step=step,
+            tp_size=tp,
+            pp_size=pp,
+            dp_size=dp,
+            nnodes=nnodes,
+            moe_a2a_backend="none",
+            moe_runner_backend="auto",
+        )
+    )
+    assert seen == expected
+
+
+def test_supported_device_zero_does_not_hide_unsupported_worker(monkeypatch):
+    monkeypatch.setattr(
+        inkling_hip,
+        "_hip_gpu_arch_name",
+        lambda device: "gfx942" if device == 0 else "gfx90a",
+    )
+    with pytest.raises(ValueError, match="assigned GPU 1 is gfx90a"):
+        inkling_hip.validate(
+            SimpleNamespace(
+                base_gpu_id=1, moe_a2a_backend="none", moe_runner_backend="auto"
+            )
+        )
+
+
+def test_gate_uses_triton_recovery_for_empty_torch_arch(monkeypatch):
+    import torch
+
+    from sglang.kernels.jit.utils.compile import toolchain
+
+    probe = toolchain.cache_once(toolchain._hip_gpu_arch_name.__wrapped__)
+    monkeypatch.setattr(inkling_hip, "_hip_gpu_arch_name", probe)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(gcnArchName=""),
+    )
+    monkeypatch.setattr(toolchain, "_triton_hip_arch", lambda device: "gfx942")
+    inkling_hip.validate(
+        SimpleNamespace(
+            base_gpu_id=1, moe_a2a_backend="none", moe_runner_backend="auto"
+        )
+    )
 
 
 if __name__ == "__main__":
