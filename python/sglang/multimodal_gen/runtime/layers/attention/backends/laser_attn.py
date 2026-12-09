@@ -37,8 +37,8 @@ if _is_npu:
 def _laser_attention_op(**kwargs):
     if not _is_npu:
         raise RuntimeError(
-            "Laser Attention is only supported on NPU and requires the "
-            "'attentions' module shipped with sgl_kernel_npu."
+            "Laser Attention is only supported on NPU and requires "
+            "sgl_kernel_npu."
         )
     return la(**kwargs)
 

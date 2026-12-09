@@ -28,9 +28,12 @@ if _is_npu:
 
 
 def _ada_block_sparse_attention(**kwargs) -> torch.Tensor:
-    if _is_npu:
-        return ada_block_sparse_attention(**kwargs)
-    return torch.ops.attentions.ada_block_sparse_attention(**kwargs)
+    if not _is_npu:
+        raise RuntimeError(
+            "Block Sparse Attention is only supported on NPU and requires "
+            "sgl_kernel_npu."
+        )
+    return ada_block_sparse_attention(**kwargs)
 
 
 class BlockSparseAttentionBackend(AttentionBackend):
