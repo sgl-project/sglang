@@ -332,9 +332,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                 calls.append((hidden_states, topk_output))
                 return hidden_states
 
-        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(
-            qwen2_moe.Qwen2MoeSparseMoeBlock
-        )
+        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)
         moe.enable_shared_expert_fusion = False
         moe.gate = lambda x: (x, None)
         moe.topk = lambda x, logits: SimpleNamespace()
