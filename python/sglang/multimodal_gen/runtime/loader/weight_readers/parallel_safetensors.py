@@ -18,6 +18,7 @@ import struct
 import threading
 import time
 from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from typing import ClassVar, Literal
 
 import torch
@@ -324,6 +325,18 @@ def agree_on_read_success(
         raise error
 
 
+@contextmanager
+def checkpoint_metadata_check(
+    device: torch.device, group: dist.ProcessGroup | None
+) -> Iterator[None]:
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    agree_on_read_success(error, "checkpoint metadata", device, group)
+
+
 def read_safetensors_header(path: str) -> tuple[int, dict[str, dict]]:
     with open(path, "rb") as file:
         (header_bytes,) = struct.unpack("<Q", file.read(8))
@@ -354,13 +367,9 @@ def stage_safetensors_on_gpu(
     rank = dist.get_rank(group) if group is not None else 0
     if not hf_weights_files:
         return
-    metadata_error = None
-    try:
+    with checkpoint_metadata_check(device, group):
         sizes = [os.path.getsize(path) for path in hf_weights_files]
         headers = [read_safetensors_header(path) for path in hf_weights_files]
-    except Exception as error:
-        metadata_error = error
-    agree_on_read_success(metadata_error, "checkpoint metadata", device, group)
     total_bytes = sum(sizes)
     largest_file = max(sizes)
     buffer_bytes = plan_rank_reads(largest_file, world_size, 0, num_threads)[0]

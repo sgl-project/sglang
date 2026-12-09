@@ -285,6 +285,36 @@ class TestParallelSafetensorsParity(CustomTestCase):
                 self.assertIsInstance(rank0_error, RuntimeError)
                 self.assertIn("rank 1 failed to read", str(rank0_error))
 
+    def test_iterator_header_scan_failure_reaches_all_ranks(self):
+        ranks = ThreadRanks(world_size=2)
+
+        def open_for_rank(path, **kwargs):
+            if ranks.local.rank == 1 and path == self.files[0]:
+                raise OSError(errno.EIO, "simulated checkpoint scan failure")
+            return safe_open(path, **kwargs)
+
+        with (
+            mock.patch.object(
+                weight_readers.envs, "SGLANG_DIFFUSION_PARALLEL_SAFETENSORS", True
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.loader.weight_utils.safe_open",
+                side_effect=open_for_rank,
+            ),
+        ):
+            plan = WeightLoadPlan(checkpoint_load_device=torch.device("cuda"))
+            peer, local = ranks.run(
+                lambda: dict(
+                    safetensors_weights_iterator(
+                        self.files, weight_load_plan=plan, load_group=ranks
+                    )
+                )
+            )
+        self.assertIsInstance(peer, RuntimeError)
+        self.assertIn("rank 1 failed to read", str(peer))
+        self.assertIsInstance(local, RuntimeError)
+        self.assertIn(os.path.basename(self.files[0]), str(local))
+
     def test_device_bound_load_reaches_the_reader(self):
         """The environment switch must take effect through the loader's iterator."""
         plan = WeightLoadPlan(checkpoint_load_device=torch.device("cuda"))
