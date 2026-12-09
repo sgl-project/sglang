@@ -220,6 +220,8 @@ def _bare_manager(**attrs: Any) -> UniflowKVManager:
         addr_to_rooms_tracker=defaultdict(set),
         enable_staging=False,
         _staging_handler=None,
+        kv_args=SimpleNamespace(page_size=1),
+        _put_room=None,
         attn_tp_rank=0,
         attn_cp_rank=0,
         attn_cp_size=1,
@@ -295,7 +297,9 @@ def _bare_sender(
         conclude_state=None,
         init_time=time.time(),
         curr_idx=0,
-        _early_send_wait_event=None,
+        _next_send_wait_event=None,
+        _prefill_complete_time=None,
+        _owns_bootstrap_room=True,
         _transfer_start_time=None,
         _transfer_metric=KVTransferMetric(),
         _transfer_num_kv_indices=0,
@@ -1244,7 +1248,7 @@ def test_sender_enqueues_chunks_in_order() -> None:
     mgr.add_transfer_request = lambda *args, **kwargs: calls.append((args, kwargs))
     sender = _bare_sender(mgr, room, num_kv_indices=4, aux_index=2)
     event = object()
-    sender._early_send_wait_event = event
+    sender._next_send_wait_event = event
 
     sender.send(np.array([1, 2], dtype=np.int64))
     sender.send(np.array([3, 5], dtype=np.int64), [[0]])
@@ -1271,7 +1275,7 @@ def test_sender_enqueues_chunks_in_order() -> None:
         wait_event=None,
         indices_event=None,
     )
-    assert sender._early_send_wait_event is None
+    assert sender._next_send_wait_event is None
     assert sender._transfer_start_time is not None
     assert sender._transfer_num_kv_indices == 4
     assert sender._transfer_num_state_indices == 1
@@ -1968,6 +1972,41 @@ def test_prefill_abort_during_last_put_reports_failed_to_decode() -> None:
     assert mgr.request_status[room] == KVPoll.Failed
 
 
+def test_prefill_abort_during_intermediate_put_reports_failed_after_the_put() -> None:
+    room = 0xC0FFEE_24A
+    mgr = _bare_manager()
+    calls = _record_transfer_calls(mgr)
+    _ready_room(mgr, room)
+    sender = _bare_sender(mgr, room, num_kv_indices=6)
+    put_kv = mgr._put_kv
+    frames_at_abort: list[int] = []
+
+    def put_then_abort(peer: Any, src: Any, dst: Any) -> None:
+        put_kv(peer, src, dst)
+        sender.abort()
+        frames_at_abort.append(len(calls.status_frames))
+
+    mgr._put_kv = put_then_abort
+
+    mgr._do_transfer_request(
+        room,
+        np.array([0, 1, 2], dtype=np.int32),
+        index_slice=slice(0, 3),
+        is_last=False,
+        aux_index=None,
+        state_indices=None,
+        wait_event=None,
+    )
+
+    # The abort lands while the put is still writing decode's pages, so it
+    # leaves the notice to the worker, which sends it once the put returns.
+    assert frames_at_abort == [0]
+    assert [frame for _, frame in calls.status_frames] == [
+        [GUARD, _ascii(room), _ascii(KVPoll.Failed), b"0", b"Aborted by AbortReq."]
+    ]
+    assert mgr.request_status[room] == KVPoll.Failed
+
+
 class _ClearAfterFirstGet(dict):
     """request_status whose first get() runs a hook, modelling a thread switch."""
 
@@ -2009,10 +2048,12 @@ def test_abort_and_clear_after_worker_check_do_not_stall_worker() -> None:
     )
 
     # The single worker must not sit out the bootstrap timeout for a room its
-    # sender already concluded; every other room is queued behind it.
+    # sender already concluded; every other room is queued behind it. The abort
+    # itself tells decode, which would otherwise hold its pages until timeout.
     assert time.monotonic() - start < 1.0
     assert calls.puts == []
-    assert calls.status_frames == []
+    assert calls.notified == [KVPoll.Failed]
+    assert calls.status_frames[0][0] == f"tcp://{LOCALHOST}:{DECODE_RANK_PORT + 1}"
 
 
 class _SignalOnGet(dict):
@@ -2213,6 +2254,7 @@ def cpu_pd(
             get_context().override_server_args(
                 host=host,
                 disaggregation_bootstrap_port=port,
+                disaggregation_transfer_backend="uniflow",
                 tp_size=1,
                 kv_cache_dtype="bfloat16",
             )

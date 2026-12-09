@@ -87,7 +87,8 @@ are separate put batches; each must complete within
 | ABORT_ACK | prefill to decode | 3 | common deferred-release ack, not `GUARD`-framed |
 
 Every message except ABORT_ACK starts with `GUARD`; the `conn.py` module
-docstring gives the layout. Prefill logs and drops messages without it, and
+docstring gives the layout. UniFlow speaks only the legacy control-plane wire
+(Header Ver 0), which is what it advertises on `/route`. Prefill logs and drops messages without it, and
 REGISTER, ABORT, or METADATA messages with fewer than 3, 3, or 8 frames. An
 ABORT's reason and decode address, and a METADATA's state indices and decode
 prefix length, are optional. Prefill ignores unknown message types without
@@ -142,6 +143,10 @@ worker skips queued chunks of rooms that already concluded.
   same room is acked again. The next transfer to that decode agent reconnects.
 - Other errors, such as a segment count mismatch or a missing aux index, fail the
   room and notify decode at once.
+- A prefill sender abort tells decode Failed, as the common sender does for every
+  backend. While the worker is putting that room's pages, the abort leaves the
+  notice to the worker, which sends it once the put returns, so a decode without
+  deferred release never frees pages a put still targets.
 
 ## Transport tiers and failed-put shutdown
 
