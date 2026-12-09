@@ -34,7 +34,7 @@ from sglang.srt.layers.moe.utils import AscendOpsConfig
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.aiter import use_aiter
-from sglang.srt.utils.common import get_bool_env_var, parse_connector_type
+from sglang.srt.utils.common import ceil_align, get_bool_env_var, parse_connector_type
 from sglang.srt.utils.device import is_gfx1250_supported, is_sm100_supported
 
 logger = logging.getLogger(__name__)
@@ -956,6 +956,85 @@ def validate_flashinfer_a2a_token_budget(server_args: Any) -> None:
             "or unset it to size from --chunked-prefill-size, or lower "
             "--chunked-prefill-size / the CUDA graph max batch sizes."
         )
+
+
+def _nixl_requests_per_worker(view: Any, max_running_requests: int) -> int:
+    """Largest decode batch one attention-DP worker runs: its share of
+    max_running_requests, rounded up to attn_tp_size the way
+    get_eager_max_batch_size pads the eager warmup batch."""
+    attn_tp_size = max(1, view.tp_size // view.attn_dp_size)
+    return ceil_align(max(1, max_running_requests // view.attn_dp_size), attn_tp_size)
+
+
+def handle_nixl_dispatch_token_budget(server_args: Any) -> None:
+    """Keep NIXL low-latency decode batches within the per-rank dispatch limit.
+
+    The eager warmup forward and the scheduler both size decode batches from
+    max_running_requests, and NIXL's low-latency dispatch asserts once one rank
+    sends more than SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK tokens.
+    Left unset, max_running_requests resolves to at least 2048 per worker
+    (KVCacheConfigurator.resolve_max_num_reqs), above NIXL's 1024 ceiling, so
+    resolve it here, and reject an explicit value that cannot fit.
+    """
+    view = resolved_view(server_args)
+    if view.moe_a2a_backend != "nixl" or view.deepep_mode == "normal":
+        return
+    if view.disaggregation_mode == "prefill":
+        return
+
+    limit = envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+    tokens_per_req = (
+        max_speculative_num_draft_tokens(server_args) or 1
+        if view.speculative_algorithm
+        else 1
+    )
+    attn_tp_size = max(1, view.tp_size // view.attn_dp_size)
+    # Round down to attn_tp_size so the eager warmup's round-up stays in budget.
+    per_worker_cap = (limit // tokens_per_req) // attn_tp_size * attn_tp_size
+    if per_worker_cap < 1:
+        raise ValueError(
+            "SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK="
+            f"{limit} cannot hold one decode step of {tokens_per_req} tokens "
+            f"per request on {attn_tp_size} attention-TP ranks. Raise it "
+            "(at most 1024) or lower --speculative-num-draft-tokens."
+        )
+    cap = per_worker_cap * view.attn_dp_size
+
+    requested = server_args.max_running_requests
+    if requested is not None:
+        per_worker = _nixl_requests_per_worker(view, requested)
+        if per_worker * tokens_per_req > limit:
+            raise ValueError(
+                "NIXL low-latency dispatch cannot hold the largest decode "
+                f"batch: --max-running-requests {requested} gives {per_worker} "
+                f"requests x {tokens_per_req} tokens per attention-DP worker, "
+                "above SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK="
+                f"{limit}. Lower --max-running-requests to {cap} or less, or "
+                "raise the env var (at most 1024)."
+            )
+        return
+
+    # Not set by the user: an earlier hook's default may still fit.
+    resolved = view.max_running_requests
+    if (
+        resolved is not None
+        and _nixl_requests_per_worker(view, resolved) * tokens_per_req <= limit
+    ):
+        return
+    declare_resolution(
+        server_args,
+        "handle_nixl_dispatch_token_budget",
+        max_running_requests=cap,
+    )
+    logger.warning(
+        "Setting max_running_requests to %d (%d per attention-DP worker) so "
+        "NIXL low-latency decode batches fit "
+        "SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=%d. Pass "
+        "--max-running-requests to choose a smaller value.",
+        cap,
+        per_worker_cap,
+        limit,
+    )
 
 
 def _resolve_mori_ep_v2(server_args: Any) -> bool:

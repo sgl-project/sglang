@@ -77,6 +77,7 @@ from sglang.srt.arg_groups.model_path_hook import handle_load_format
 from sglang.srt.arg_groups.moe_hook import (
     handle_a2a_moe,
     handle_moe_kernel_config,
+    handle_nixl_dispatch_token_budget,
     resolve_ascend_ops_speculative_draft,
     validate_deepep_v2_dispatch_token_budget,
     validate_deepep_v2_speculative_draft,
@@ -5036,6 +5037,68 @@ class TestDeepEPv2Args(CustomTestCase):
         args._resolved_overrides = [("test", {"moe_a2a_backend": "deepep"})]
         with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(1):
             validate_deepep_v2_dispatch_token_budget(args)
+
+
+class TestNixlEPDispatchTokenBudget(CustomTestCase):
+    """max_running_requests against NIXL's low-latency per-rank dispatch limit."""
+
+    def _args(self, **overrides):
+        server_args = ServerArgs(model_path="dummy", moe_a2a_backend="nixl")
+        server_args._resolved_overrides = []
+        # TP2 x attention-DP2, as in test_elastic_scale.py (issue #56481).
+        defaults = {"tp_size": 2, "attn_dp_size": 2, "deepep_mode": "low_latency"}
+        valid = {f.name for f in msgspec.structs.fields(ServerArgs)}
+        for key, value in {**defaults, **overrides}.items():
+            # Reject stale field names before setattr silently accepts them.
+            assert key in valid, f"{key} is not a ServerArgs field"
+            setattr(server_args, key, value)
+        return server_args
+
+    def _resolve(self, limit, **overrides):
+        args = self._args(**overrides)
+        with envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(limit):
+            handle_nixl_dispatch_token_budget(args)
+        return args
+
+    def test_unset_resolves_to_limit_per_worker(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        for mode in ("low_latency", "auto"):
+            args = self._resolve(1024, deepep_mode=mode)
+            # The user's field stays unset; the hook declares the value.
+            self.assertIsNone(args.max_running_requests)
+            self.assertEqual(resolved_view(args).max_running_requests, 2048)
+
+    def test_cap_rounds_down_to_attn_tp_size(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        # attn_tp_size=3: 1024 // 3 * 3 = 1023 per worker, so the eager
+        # warmup's round-up to a multiple of 3 stays at or under 1024.
+        args = self._resolve(1024, tp_size=3, attn_dp_size=1)
+        self.assertEqual(resolved_view(args).max_running_requests, 1023)
+
+    def test_explicit_value_within_limit_is_kept(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        # The workaround from #56481: 512 total, 256 per DP worker.
+        args = self._resolve(1024, max_running_requests=512)
+        self.assertEqual(resolved_view(args).max_running_requests, 512)
+
+    def test_explicit_value_over_limit_rejected(self):
+        with self.assertRaisesRegex(ValueError, "--max-running-requests 4096"):
+            self._resolve(1024, max_running_requests=4096)
+
+    def test_normal_mode_untouched(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        args = self._resolve(1024, deepep_mode="normal")
+        self.assertIsNone(resolved_view(args).max_running_requests)
+
+    def test_other_backend_untouched(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        args = self._resolve(128, moe_a2a_backend="deepep")
+        self.assertIsNone(resolved_view(args).max_running_requests)
 
 
 class TestHandleCrashDumpEnv(CustomTestCase):
