@@ -142,6 +142,74 @@ class TestQSADraftExtendOpts(CustomTestCase):
             mtp.config = SimpleNamespace()
             self.assertFalse(worker._can_split_prefill_draft_extend())
 
+    def test_prefill_split_runs_group_aligned_tails_on_the_next_embeddings(self):
+        # Prompts of 9 and 7 tokens at QSA ratio 4: tails of 1 and 3 rows.
+        extend_lens, seq_lens = [9, 7], torch.tensor([9, 7])
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            input_ids=torch.arange(100, 116),
+            out_cache_loc=torch.arange(16),
+            prefix_lens=[0, 0],
+            extend_lens=extend_lens,
+            extend_num_tokens=16,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens.clone(),
+            seq_lens_sum=16,
+            return_logprob=False,
+            extend_input_logprob_token_ids=None,
+            global_num_tokens=None,
+            draft_global_num_tokens=None,
+            chunked_req_next_prompt_token=None,
+        )
+        kv_forwards, tail_calls, split_tails = [], [], []
+        worker = eagle_mod.EagleDraftWorker.__new__(eagle_mod.EagleDraftWorker)
+        worker.can_split_prefill_draft_extend = True
+        worker.qsa_compress_ratio = 4
+        worker.draft_runtime = SimpleNamespace(note_draft_extend=lambda: None)
+        worker.draft_runner = SimpleNamespace(
+            prefill_cuda_graph_runner=None, forward=kv_forwards.append
+        )
+        worker.target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(prefill_cuda_graph_runner=None)
+        )
+        worker._draft_canary_ctx = lambda forward_batch: nullcontext()
+        worker._run_draft_extend_for_prefill = lambda b, **kw: tail_calls.append(
+            (b, kw)
+        )
+        mm_embeds = torch.arange(16, dtype=torch.float32)[:, None]
+        with (
+            patch.object(
+                eagle_mod,
+                "should_split_prefill_draft_extend",
+                lambda b, **kw: split_tails.append(kw["tail_lens"]) or True,
+            ),
+            patch.object(
+                eagle_mod.ForwardBatch,
+                "init_new",
+                lambda b, runner, **kw: SimpleNamespace(batch=b, mm_input_embeds=None),
+            ),
+        ):
+            worker._draft_extend_for_prefill(
+                batch,
+                target_hidden_states=torch.zeros(16, 2),
+                next_token_ids=torch.tensor([7, 8]),
+                mm_input_embeds=mm_embeds,
+            )
+        self.assertEqual(split_tails, [[1, 3]])
+        self.assertEqual(kv_forwards[0].batch.extend_lens, [8, 4])
+        torch.testing.assert_close(
+            kv_forwards[0].mm_input_embeds.flatten(),
+            torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13.0]),
+        )
+        tail_batch, tail_kwargs = tail_calls[0]
+        self.assertEqual(tail_batch.prefix_lens, [8, 4])
+        self.assertEqual(tail_batch.input_ids.tolist(), [7, 114, 115, 8])
+        # Each tail row takes the next prompt row's embedding; a request's last row
+        # is embedded from its tail token by the draft model.
+        torch.testing.assert_close(
+            tail_kwargs["mm_input_embeds"].flatten(), torch.tensor([8, 14, 15, 15.0])
+        )
+
     def test_forward_kv_only_preserves_multimodal_prefix_embeddings(self):
         mtp = Qwen4ExpForCausalLMMTP.__new__(Qwen4ExpForCausalLMMTP)
         seen = []
@@ -309,43 +377,6 @@ class TestQSADraftExtendOpts(CustomTestCase):
             ),
         ):
             self.assertIsNone(mtp._selected_layer_rows(batch))
-
-    def test_should_split_prefill_draft_extend_guards_qsa_compress_alignment(self):
-        from sglang.srt.speculative.eagle_utils import should_split_prefill_draft_extend
-
-        def _batch(seq_lens):
-            return SimpleNamespace(
-                forward_mode=ForwardMode.EXTEND,
-                input_embeds=None,
-                replace_embeds=None,
-                tbo_split_seq_index=None,
-                reqs=[SimpleNamespace(multimodal_inputs=None) for _ in seq_lens],
-                prefix_lens=[0] * len(seq_lens),
-                extend_lens=list(seq_lens),
-                extend_num_tokens=sum(seq_lens),
-                seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64),
-            )
-
-        # Tail starts at 8191, which is inside a ratio-4 compression group -> skip split.
-        self.assertFalse(
-            should_split_prefill_draft_extend(
-                _batch([8192]),
-                mm_input_embeds=None,
-                draft_prefill_graph_max_tokens=0,
-                target_prefill_graph_max_tokens=0,
-                qsa_compress_ratio=4,
-            )
-        )
-        # Tail starts at 8192 (multiple of 4) -> split allowed.
-        self.assertTrue(
-            should_split_prefill_draft_extend(
-                _batch([8193]),
-                mm_input_embeds=None,
-                draft_prefill_graph_max_tokens=0,
-                target_prefill_graph_max_tokens=0,
-                qsa_compress_ratio=4,
-            )
-        )
 
 
 if __name__ == "__main__":
