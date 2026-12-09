@@ -2036,15 +2036,22 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
         ):
+            row_lo, row_hi = 0, q_offset
+            shard_q_bounds = metadata.attn_metadata.shard_q_bounds
+            if shard_q_bounds is not None:
+                # ShardQ attends only this rank's rows; the other rows are never read.
+                rank = get_parallel().attn_tp_rank
+                row_lo, row_hi = shard_q_bounds[rank], shard_q_bounds[rank + 1]
             self._prefill_lite_topk(
-                q_fp8[:q_offset],
-                weights[:q_offset],
+                q_fp8[row_lo:row_hi],
+                weights[row_lo:row_hi],
                 k_fp8,
                 k_scale,
-                ks,
-                ke,
+                ks[row_lo:row_hi],
+                ke[row_lo:row_hi],
                 metadata,
-                topk_result[:q_offset],
+                topk_result[row_lo:row_hi],
+                row_lo=row_lo,
             )
             return topk_result
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
@@ -2257,11 +2264,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ke: torch.Tensor,
         metadata: DSAIndexerMetadata,
         out: torch.Tensor,
+        row_lo: int = 0,
     ) -> None:
         # The indexer always scores the ragged (gathered) index K, so rows of one request share KV tiles;
         # only the emitted indices differ: RAGGED adds the KV offsets, PAGED maps through the page table.
         # topk_indices_offset is set exactly for RAGGED.
         offsets = metadata.attn_metadata.topk_indices_offset
+        row_hi = row_lo + out.shape[0]
         fp8_indexer_topk(
             q_fp8,
             weights,
@@ -2270,7 +2279,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             ks,
             ke,
             self.index_topk,
-            out_offsets=None if offsets is None else offsets[: out.shape[0]],
+            out_offsets=None if offsets is None else offsets[row_lo:row_hi],
             out=out,
         )
         if metadata.topk_transform_method == TopkTransformMethod.PAGED:
@@ -2278,7 +2287,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             topk_page_table_transform_(
                 out,
                 metadata.get_page_table_64(),
-                metadata.get_token_to_batch_idx()[: out.shape[0]],
+                metadata.get_token_to_batch_idx()[row_lo:row_hi],
                 metadata.attn_metadata.page_size,
             )
 
