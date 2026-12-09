@@ -945,6 +945,7 @@ def _tree_accept(
         else None
     )
     mask_target_probs = None
+    mask_target_ids = None
     target_predict = None
     accept_lens = None
     if greedy:
@@ -1026,13 +1027,16 @@ def _tree_accept(
             sample_uno_tree_target_tokens,
         )
 
-        target_predict = sample_uno_tree_target_tokens(
+        target_predict, support_ids, support_probs = sample_uno_tree_target_tokens(
             next_token_logits=next_token_logits,
             sampling_info=sampling_info,
             batch_size=bs,
             verify_width=verify_input.draft_token_num,
             max_top_k=uno_target_max_top_k,
         )
+        if mask_rows is not None:
+            mask_target_ids = support_ids
+            mask_target_probs = support_probs
         if fused_verify:
             _chain_accept(
                 predict=predict,
@@ -1259,6 +1263,7 @@ def _tree_accept(
             accept_index,
             accept_lens,
             get_exec().features.sampling_mask_max_tokens,
+            target_ids=mask_target_ids,
         )
         # Every replica must make the same request-abort decision.
         tp_group = (

@@ -111,10 +111,28 @@ class TestTreeSamplingMask(CustomTestCase):
             with spec_sampling_mask.envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.override(
                 True
             ):
-                self.assertIn("compact", validate(req, alg.EAGLE3))
+                self.assertIsNone(validate(req, alg.EAGLE3))
             with patch.object(spec_sampling_mask, "is_cuda", return_value=False):
                 for member in (alg.EAGLE, alg.EAGLE3, alg.NGRAM):
                     self.assertIn("CUDA", validate(req, member))
+
+    def test_compact_support_uses_vocab_ids_on_committed_rows(self):
+        out = build_tree_sampling_mask(
+            SimpleNamespace(
+                sampling_mask_batch_indices=torch.tensor([0]),
+                sampling_support_logprobs_capture_indices=torch.tensor([0]),
+            ),
+            torch.tensor([[[0.75, 0.25], [1.0, 0.0], [0.6, 0.4]]]),
+            torch.tensor([5, 0, 23]),
+            torch.tensor([[0, 2]], dtype=torch.int32),
+            torch.tensor([2], dtype=torch.int32),
+            2,
+            target_ids=torch.tensor([[[5, 19], [2, 9], [7, 23]]]),
+        )
+        self.assertEqual(out.token_ids.tolist(), [[[5, 19], [7, 23]]])
+        torch.testing.assert_close(
+            out.selected_logprobs, torch.tensor([[0.75, 0.4]]).log()
+        )
 
     def test_reports_overflow_for_tied_support(self):
         out = build_tree_sampling_mask(

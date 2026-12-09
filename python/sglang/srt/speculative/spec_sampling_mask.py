@@ -43,10 +43,6 @@ def validate_spec_sampling_mask_request(
             return "EAGLE sampling masks require target-only verification."
         if cfg.enable_multi_layer_eagle and cfg.speculative_eagle_topk > 1:
             return "Multi-layer EAGLE sampling masks require chain drafting."
-        if envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get():
-            return (
-                "EAGLE sampling masks require compact verify sampling to be disabled."
-            )
 
     if req.sampling_params.min_p > 0:
         return "return_sampling_mask with speculative decoding does not support min_p."
@@ -126,6 +122,7 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
         accept_tokens: torch.Tensor,
         accept_lens: torch.Tensor,
         accept_index: torch.Tensor | None = None,
+        target_ids: torch.Tensor | None = None,
     ) -> SamplingMaskOutput:
         batch_indices = self.batch_indices
         output_tokens = accept_tokens.index_select(0, batch_indices).clone()
@@ -161,11 +158,21 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
             support_probs, support_tokens = torch.topk(
                 target_probs, k=max_top_k, dim=-1
             )
+            if target_ids is None:
+                selected_probs = target_probs.gather(
+                    -1, output_tokens.unsqueeze(-1)
+                ).squeeze(-1)
+            else:
+                # Compact rows contain candidate offsets. Map them to the
+                # original vocabulary only after selecting the committed rows.
+                ids = target_ids.flatten(0, 1)[rows]
+                support_tokens = ids.gather(-1, support_tokens)
+                selected_probs = target_probs.masked_fill(
+                    ids != output_tokens.unsqueeze(-1), 0
+                ).sum(dim=-1)
             support_tokens = support_tokens.to(torch.int32)
             support_lens = (support_probs > 0).sum(dim=-1, dtype=torch.int32)
-            selected_logprobs = torch.log(
-                target_probs.gather(-1, output_tokens.unsqueeze(-1)).squeeze(-1)
-            )
+            selected_logprobs = selected_probs.log()
             if self.support_capture_indices is not None:
                 support_logprobs = torch.log(
                     support_probs.index_select(0, self.support_capture_indices)
@@ -212,7 +219,14 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
 
 
 def build_tree_sampling_mask(
-    sampling_info, target_probs, predict, accept_index, accept_lens, max_tokens
+    sampling_info,
+    target_probs,
+    predict,
+    accept_index,
+    accept_lens,
+    max_tokens,
+    *,
+    target_ids=None,
 ):
     # Unused tree slots are -1. Materialization discards them using accept_lens.
     rows = accept_index.clamp_min(0)
@@ -225,7 +239,10 @@ def build_tree_sampling_mask(
         support_capture_indices=sampling_info.sampling_support_logprobs_capture_indices,
     )
     output = capture.build_output(
-        accept_tokens=predict[rows].long(), accept_lens=accept_lens, accept_index=rows
+        accept_tokens=predict[rows].long(),
+        accept_lens=accept_lens,
+        accept_index=rows,
+        target_ids=target_ids,
     )
     if output.token_ids.shape[-1] > max_tokens:
         output.statuses.masked_fill_(
