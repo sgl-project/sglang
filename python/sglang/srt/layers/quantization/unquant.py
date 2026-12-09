@@ -1122,6 +1122,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
         ):
             from sglang.kernels.ops.gemm.inkling_gemv_gfx1151 import (
                 applies as inkling_gemv_applies,
+            )
+            from sglang.kernels.ops.gemm.inkling_gemv_gfx1151 import (
                 gemv as inkling_gemv,
             )
 
