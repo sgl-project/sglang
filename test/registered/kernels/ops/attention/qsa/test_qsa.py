@@ -34,6 +34,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     sparse_gqa_paged_prefill_triton,
 )
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+    QSAMTPSharedSparseIndices,
     QwenSparseAttnBackend,
     QwenSparseMultiStepDraftBackend,
 )
@@ -357,6 +358,7 @@ def test_qsa_glue_builds_compressed_indexer(monkeypatch):
 
 
 def test_qsa_glue_fetches_indexer_metadata_without_model_unwrap():
+    from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
         HybridLinearAttnBackend,
     )
@@ -369,18 +371,20 @@ def test_qsa_glue_fetches_indexer_metadata_without_model_unwrap():
         runner_ids=None,
         needs_cpu_seq_lens=True,
     )
+    full.resolve = lambda forward_mode: full
     hybrid = HybridLinearAttnBackend(
         full_attn_backend=full,
         linear_attn_backend=SimpleNamespace(needs_cpu_seq_lens=True),
         full_attn_layers=[3],
     )
-    # Full-attention layers fetch through the hybrid wrapper directly.
-    assert get_qsa_indexer_metadata(hybrid, 3, object()) == "meta-3"
+    forward_batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+    # Full-attention layers fetch from the backend the hybrid wrapper resolves to.
+    assert get_qsa_indexer_metadata(hybrid, 3, forward_batch) == "meta-3"
     # A backend that provides no indexer metadata anywhere must surface an
     # explicit error instead of silently running without sparse selection.
-    empty = SimpleNamespace(get_indexer_metadata=lambda layer_id, batch: None)
+    empty = AttentionBackend()
     try:
-        get_qsa_indexer_metadata(empty, 3, object())
+        get_qsa_indexer_metadata(empty, 3, forward_batch)
     except RuntimeError as exc:
         assert "indexer metadata" in str(exc)
     else:
@@ -565,6 +569,24 @@ def test_qsa_mtp_cuda_graph_padding_stays_below_compression_boundary():
         [4, 1],
         [5, 1],
         [6, 1],
+    ]
+
+
+def test_qsa_mtp_draft_decode_rows_keep_valid_entries_first():
+    # The packed K/V gather reads each row's valid entries as a prefix.
+    state = QSAMTPSharedSparseIndices(
+        layer_ids=[3], num_requests=3, token_topk=8, tail_width=4, device="cpu"
+    )
+    selection = torch.tensor(
+        [[0, 1, 2, -1, -1, -1, -1, -1], [9, 2, 5, 7, 0, 4, 1, 3]], dtype=torch.int32
+    )
+    state.capture(selection, torch.tensor([0, 2]), torch.tensor([3, 10]), layer_id=3)
+
+    rows = state.lookup(torch.tensor([0, 2]), torch.tensor([4, 11]), layer_id=3)
+
+    assert rows.tolist() == [
+        [0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1],
+        [9, 2, 5, 7, 0, 4, 1, 3, 10, 11, -1, -1],
     ]
 
 

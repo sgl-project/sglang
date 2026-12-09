@@ -39,7 +39,7 @@ from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import empty_request_lists, leaving_retirer
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _req(rid):
@@ -403,7 +403,6 @@ class TestRunningReqsHooks(CustomTestCase):
             _bounded_active=False,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
-            prefill_token_budget=lambda **kwargs: None,
         )
         s.disagg_prefill_bootstrap_queue = None
         s.chunked_prefill_size = 8192
