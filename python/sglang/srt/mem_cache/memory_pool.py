@@ -5307,6 +5307,12 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 f"prefill={backends[0]!r}, decode={backends[1]!r})."
             )
         disagg = get_disagg()
+        if disagg.disaggregation_mode != "null":
+            raise ValueError(
+                "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 does not support "
+                "PD disaggregation yet: KV pages move verbatim and nothing checks "
+                "that both servers use the same layout."
+            )
         host_pool_features = {
             "--enable-hierarchical-cache": get_memory().enable_hierarchical_cache,
             "--disaggregation-decode-enable-offload-kvcache": (

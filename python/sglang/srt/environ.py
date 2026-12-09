@@ -1365,9 +1365,8 @@ class Envs:
     # writer must go through the pool. Startup raises unless: --attention-backend
     # aiter for prefill and decode, fp8_e4m3 KV, page size 64, a 512 + 64
     # latent, 8/16/32/64/128 heads per rank, no speculative decoding, sliding
-    # window or sinks, and no host KV pool (HiCache, decode KV offload,
-    # host_pool retraction). Under PD disaggregation the prefill server must
-    # set it too: pages move verbatim.
+    # window or sinks, no host KV pool (HiCache, decode KV offload, host_pool
+    # retraction), and no PD disaggregation.
     SGLANG_AITER_MLA_DECODE_BACKEND = EnvStr("auto")
     # Select the AITER MLA kernel for target verify, "asm" or "gluon".
     SGLANG_AITER_MLA_VERIFY_BACKEND = EnvStr("asm")

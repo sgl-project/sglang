@@ -274,6 +274,12 @@ def _check_gfx1250_fp8_prefill_attn_aiter() -> None:
 # Max qlen limitation of the asm ps kernels to handle q with bf16 dtype
 _MLA_ASM_PS_MAX_QLEN = 4
 
+# gfx1250 page-64 asm MLA decode KV splits: by default the power of two at or
+# below (2/3 CUs) / bs, capped at 8; tuned on 96 CUs at 9k context.
+_GFX1250_ASM_MLA_SPLIT_CU_SHARE = (2, 3)
+_GFX1250_ASM_MLA_MAX_AUTO_SPLITS = 8
+_GFX1250_ASM_MLA_MAX_SPLITS = 16
+
 # (query head count -> query lengths) at which aiter's scheduler treats the
 # count as native, on gfx950 with an fp8 query and KV. None means any length.
 # This map is copied from natively_supported in aiter/ops/attention.py. See
@@ -6102,7 +6108,7 @@ class AiterAttnBackend(AttentionBackend):
         # would leave the tensor unwritten for later eager forwards.
         self.asm_mla_split_indptr = {
             s: torch.arange(0, (max_reqs + 1) * s, s, dtype=torch.int32, device=dev)
-            for s in range(1, 17)
+            for s in range(1, _GFX1250_ASM_MLA_MAX_SPLITS + 1)
         }
         logger.info(
             "aiter MLA decode: gfx1250 non-persistent asm, %d heads, %d CUs",
@@ -6126,11 +6132,12 @@ class AiterAttnBackend(AttentionBackend):
 
     def _asm_mla_num_kv_splits(self, bs: int) -> int:
         if self.asm_mla_fixed_splits > 0:
-            return min(16, self.asm_mla_fixed_splits)
-        # Measured on 96 CUs at 9k context: 8 splits at bs 4, 4 at 16, 2 at 32,
-        # 1 from 64 up, i.e. the power of two at or below (2/3 CUs) / bs.
-        target = (2 * self.asm_mla_cu_num // 3) // max(bs, 1)
-        return 1 << max(0, min(3, target.bit_length() - 1)) if target > 0 else 1
+            return min(_GFX1250_ASM_MLA_MAX_SPLITS, self.asm_mla_fixed_splits)
+        num, den = _GFX1250_ASM_MLA_SPLIT_CU_SHARE
+        target = (self.asm_mla_cu_num * num // den) // max(bs, 1)
+        if target < 1:
+            return 1
+        return min(_GFX1250_ASM_MLA_MAX_AUTO_SPLITS, 1 << (target.bit_length() - 1))
 
     def _forward_gfx1250_asm_mla_decode(
         self,

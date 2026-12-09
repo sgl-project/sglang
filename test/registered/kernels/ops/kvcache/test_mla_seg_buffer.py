@@ -270,12 +270,14 @@ def _startup_guard(
     backup=None,
     decode_backend="asm",
     dcp=False,
+    pd_mode="null",
 ):
     from sglang.srt.environ import envs
     from sglang.srt.mem_cache import memory_pool
 
     memory = SimpleNamespace(enable_hierarchical_cache=hicache)
     disagg = SimpleNamespace(
+        disaggregation_mode=pd_mode,
         disaggregation_decode_enable_offload_kvcache=offload,
         disaggregation_decode_retraction_backup=backup,
     )
@@ -320,6 +322,12 @@ def test_startup_guard_rejects_other_backends(backends):
 def test_startup_guard_rejects_host_pools(kwargs):
     with pytest.raises(ValueError, match="host KV pools"):
         _startup_guard(**kwargs)
+
+
+@pytest.mark.parametrize("pd_mode", ["prefill", "decode"])
+def test_startup_guard_rejects_pd(pd_mode):
+    with pytest.raises(ValueError, match="PD disaggregation"):
+        _startup_guard(pd_mode=pd_mode)
 
 
 if __name__ == "__main__":
