@@ -80,7 +80,7 @@ class _Request:
     def finished(self):
         return self.abort_reason is not None
 
-    def set_finish_with_abort(self, reason):
+    def set_finish_with_abort(self, reason, *, log_msg=None):
         self.abort_reason = reason
 
 

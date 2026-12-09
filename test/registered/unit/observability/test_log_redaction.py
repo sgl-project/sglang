@@ -172,6 +172,26 @@ class TestLogRedaction(CustomTestCase):
         self.assertNotIn(CANARY, anthropic_logged)
         self.assertIn("HTTP 404", anthropic_logged)
 
+        # Remote byte-limit errors keep the byte limit in the response and log
+        # while redacting the signed URL.
+        limit_err = ValueError("Remote media exceeds the 1048576 byte download limit")
+        with mock.patch(
+            "sglang.srt.multimodal.cache.identity._read_media_bytes",
+            side_effect=limit_err,
+        ):
+            with self.assertRaises(ValueError) as limit_ctx:
+                snapshot_media(signed_url)
+        self.assertNotIn(CANARY, str(limit_ctx.exception))
+        self.assertIn(
+            "Remote media exceeds the 1048576 byte download limit",
+            str(limit_ctx.exception),
+        )
+        self.assertIn("<url scheme=https>", str(limit_ctx.exception))
+        self.assertIn(
+            "Remote media exceeds the 1048576 byte download limit",
+            redact_exception(limit_ctx.exception),
+        )
+
     def test_match_prefix_consensus_summary_digests_request_and_grammar_state(self):
         self._publish()
 
