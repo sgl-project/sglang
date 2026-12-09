@@ -2522,22 +2522,33 @@ class TestQwen3CoderDetector(unittest.TestCase):
             "<parameter=location>Boston</parameter>",
             "</function>",
             "</tool_call>",
-            "\n</invoke>\n\n</function>\n</tool_call>\n",
+            "\n</invoke>\n\n</func",
+            "tion>\n</tool_",
+            "call>\n",
+            "<tool_call>",
+            "<function=sql_interpreter>",
+            "<parameter=query>SELECT 1</parameter>",
+            "</function>",
+            "</tool_call>",
         ]
 
         detector = Qwen3CoderDetector()
-        collected_params = ""
+        collected_params = {}
 
         for chunk in chunks:
             result = detector.parse_streaming_increment(chunk, self.tools)
             for call in result.calls:
                 if call.parameters:
-                    collected_params += call.parameters
+                    collected_params[call.tool_index] = (
+                        collected_params.get(call.tool_index, "") + call.parameters
+                    )
 
         # The finished call's arguments stay valid JSON (the stray
-        # `</function>` used to append a second `}`).
-        params = json.loads(collected_params)
-        self.assertEqual(params["location"], "Boston")
+        # `</function>` used to append a second `}`), even when the stray
+        # closer is split across chunks, and a following call is unaffected.
+        self.assertEqual(sorted(collected_params), [0, 1])
+        self.assertEqual(json.loads(collected_params[0])["location"], "Boston")
+        self.assertEqual(json.loads(collected_params[1])["query"], "SELECT 1")
 
     # ==================== Parameter Type Tests ====================
 
