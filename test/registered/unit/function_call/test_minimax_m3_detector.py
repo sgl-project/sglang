@@ -583,6 +583,90 @@ class TestMinimaxM3Malformed(CustomTestCase):
         self.assertEqual(normal_text, "")
         self.assertEqual(_stream_segments(segments, tools), calls)
 
+    def test_children_inside_a_scalar_typed_value(self):
+        # anyOf branches are merged first-wins, so `default` is typed string here
+        # although the array branch allows a list. Stock raised TypeError ('str'
+        # object does not support item assignment) and returned the call as text.
+        field = {
+            "anyOf": [
+                {"type": "object", "properties": {"default": {"type": "string"}}},
+                {
+                    "type": "object",
+                    "properties": {
+                        "default": {"type": "array", "items": {"type": "string"}}
+                    },
+                },
+            ]
+        }
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="ask",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "fields": {
+                                "type": "object",
+                                "additionalProperties": field,
+                            }
+                        },
+                    },
+                ),
+            )
+        ]
+        segments = (
+            "<tool_call>",
+            '<invoke name="ask">',
+            "<fields>",
+            "<channels>",
+            "<default>",
+            "<item>email",
+            "</item>",
+            "<item>sms",
+            "</item>",
+            "</default>",
+            "</channels>",
+            "</fields>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        calls, _ = _parse_segments(segments, tools)
+        self.assertEqual(
+            calls,
+            [
+                {
+                    "name": "ask",
+                    "args": {"fields": {"channels": {"default": ["email", "sms"]}}},
+                }
+            ],
+        )
+        self.assertEqual(_stream_segments(segments, tools), calls)
+
+    def test_tag_inside_a_text_value_ends_it(self):
+        segments = (
+            "<tool_call>",
+            '<invoke name="create_event">',
+            "<location>",
+            "<city>NYC",
+            "<zip>10001",
+            "</zip>",
+            "</location>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        calls, _ = _parse_segments(segments, self.tools)
+        self.assertEqual(
+            calls,
+            [
+                {
+                    "name": "create_event",
+                    "args": {"location": {"city": "NYC", "zip": 10001}},
+                }
+            ],
+        )
+        self.assertEqual(_stream_segments(segments, self.tools), calls)
+
     def test_stray_closing_tag_outside_any_parameter_stays_text(self):
         text = _wire(
             "<tool_call>",

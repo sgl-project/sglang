@@ -608,6 +608,20 @@ class MinimaxM3Detector(BaseFormatDetector):
                 tag = chunk[1:gt].strip()
                 text = chunk[gt + 1 :]
                 parent_frame = stack[-1]
+                if not isinstance(parent_frame["value"], (dict, list)):
+                    # A tag inside a value parsed as a scalar. Without text, the
+                    # schema guess was wrong (anyOf branches merge first-wins, so
+                    # an array `default` can be typed string): it is a container.
+                    # With text, the value ended without its closing tag.
+                    if parent_frame["value"] in ("", None):
+                        parent_frame["value"] = {}
+                        parent_frame["schema"] = None
+                    else:
+                        frame = stack.pop()
+                        self._assign_child(
+                            stack[-1]["value"], frame["tag"], frame["value"]
+                        )
+                        parent_frame = stack[-1]
                 if self._is_untyped_schema(parent_frame["schema"]):
                     self._infer_untyped_container(parent_frame, tag)
                 child_schema = self._get_child_schema(
