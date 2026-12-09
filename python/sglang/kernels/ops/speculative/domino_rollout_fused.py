@@ -376,11 +376,8 @@ def corrector_candidate_scores(
     candidate_weight: torch.Tensor,
     correction: torch.Tensor,
 ) -> torch.Tensor:
-    """``unary_scores + candidate_weight @ correction``, [requests, K] FP32.
-
-    ``candidate_weight`` [requests, K, emb] is read in its own dtype and widened
-    in registers, so a BF16 pool is never copied to FP32.
-    """
+    """FP32 unary_scores + candidate_weight @ correction, [requests, K]; a BF16 pool
+    is widened in registers, not copied to FP32."""
     bs, pool, emb = candidate_weight.shape
     assert unary_scores.is_cuda and unary_scores.shape == (bs, pool)
     assert unary_scores.stride(1) == 1

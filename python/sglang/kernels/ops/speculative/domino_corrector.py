@@ -154,11 +154,11 @@ def _context_attention_kernel(
 @triton.jit
 def _context_attention_ring_kernel(
     QUERY,
-    RING_KV,  # [1 + req_pool_rows * WINDOW, LAYERS, 2 * WIDTH]
-    REQ_POOL_INDICES,  # [bs]
-    ANCHOR_POSITIONS,  # [bs] (may be strided by anchor_stride)
+    RING_KV,  # [1 + req_pool_rows * WINDOW, LAYERS, 2 * WIDTH]: a sink row, then the rings
+    REQ_POOL_INDICES,  # [requests]
+    ANCHOR_POSITIONS,  # request b's at ANCHOR_POSITIONS + b * anchor_stride
     anchor_stride,
-    MIN_POS,  # [req_pool_rows]
+    MIN_POS,  # [req_pool_rows]: a request's first valid position
     COS,
     SIN,
     OUT,
@@ -279,13 +279,14 @@ def corrector_history_attention(
     heads: int,
     stream1_only: bool = False,
 ) -> torch.Tensor:
-    """Attend a slot's two streams (or only stream 1 when ``stream1_only``)
-    to the slots up to it, and record the slot's token-stream KV.
+    """Attend a slot's two streams to the slots up to it, and record the slot.
 
     ``qkv`` is [batch, 2 streams, 3 * width]: a stream's query, then each head's
     key and value. ``history`` is [batch, heads, slots, 2 * head_dim], a slot's key
     then its value: slot ``slot`` is written from the token stream (0) and the
-    slots before it are read. Returns [batch, 1 if stream1_only else 2, width].
+    slots before it are read. Returns softmax(query . key) @ value over slots
+    ``0 .. slot``, [batch, 2, width], or [batch, 1, width] for stream 1 alone with
+    ``stream1_only``. The query carries the attention scale.
     """
     bs, streams, triple = qkv.shape
     width = triple // 3
@@ -388,9 +389,8 @@ def corrector_context_attention_ring(
     layer: int,
     heads: int,
 ) -> torch.Tensor:
-    """Attend a slot's stream(s) directly against ``CorrectorContext.kv``'s
-    unpaged ring, avoiding ``CorrectorContext.gather``'s copy and mask.
-    """
+    """``corrector_context_attention`` over ``CorrectorContext.gather``'s rows,
+    read in place from its unpaged ring ``ring_kv``."""
     bs, streams, width = query.shape
     head_dim = _check(query, width=width, heads=heads)
     half = head_dim // 2

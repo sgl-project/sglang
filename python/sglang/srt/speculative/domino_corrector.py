@@ -279,17 +279,8 @@ class TransformerCorrector(nn.Module):
         req_pool_indices: Optional[torch.Tensor] = None,
         anchor_positions: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """A slot's streams after every block: [batch, width] (stream 1 only)
-        when ``is_corrected`` is True, or [2 * batch, width] when False.
-
-        The streams and each step's rounding points are ``propose``'s unfused
-        loop's; the launches are ``domino_rollout_fused``'s. When
-        ``is_corrected`` is False (a unary slot whose final streams are never
-        read), the last block stops right after recording its history KV. On
-        the last block when ``is_corrected`` is True, stream 0 is dead after
-        history attention (only stream 1 feeds the output head), so cross
-        attention and the MLP run on stream 1 alone.
-        """
+        """A slot's streams, [2 * batch, width], after its blocks, as propose rounds;
+        a corrected slot ends with stream 1 alone, a unary slot once its history is set."""
         from sglang.kernels.ops.speculative.domino_corrector import (
             corrector_context_attention,
             corrector_context_attention_ring,
@@ -430,8 +421,7 @@ class TransformerCorrector(nn.Module):
         fused = self.fused_rollout and _fused_rollout(
             hidden_query, token_inputs, head_dim
         )
-        # The fused rollout keeps the pool's output rows in BF16 and scores them in
-        # FP32 (corrector_candidate_scores) instead of casting them all to FP32.
+        # the fused rollout scores the pool's BF16 rows without an FP32 copy
         bf16_candidates = (
             fused
             and candidate_ids is not None
@@ -852,7 +842,7 @@ class CorrectorDraftSampler:
         anchor_positions = positions.view(bs, self.block_size)[:, 0]
         req_indices = req_pool_indices[:bs]
         ring = self.context.ring
-        # The fused rollout reads an unpaged ring in place (corrector_context_attention_ring).
+        # corrector_context_attention_ring reads an unpaged ring of one window in place
         reads_ring_in_place = (
             self.corrector.fused_rollout
             and hidden_states.is_cuda
