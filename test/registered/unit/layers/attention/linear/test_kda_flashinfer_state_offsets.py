@@ -112,6 +112,22 @@ class TestKDAFlashInferStateOffsets(CustomTestCase):
         self.assertIsInstance(dispatcher.decode_kernel, _FlashInferKDAKernel)
         self.assertIsInstance(dispatcher.verify_kernel, _FlashInferKDAKernel)
 
+    def test_stage_without_kda_layers_selects_flashinfer(self):
+        # A pipeline stage holding only full-attention layers still builds the
+        # KDA backend, with an empty layer axis in its state views.
+        mamba_cache = MambaPool.SpeculativeState(
+            conv=[torch.empty(0, 2, *_CONV, device="meta")],
+            temporal=torch.empty(0, 2, _HV, _DIM, _DIM, device="meta"),
+            intermediate_ssm=torch.empty(
+                0, 2, _DRAFT_TOKENS, _HV, _DIM, _DIM, device="meta"
+            ),
+            intermediate_conv_window=[],
+        )
+        backend = _build_backend(mamba_cache)
+        self.assertIsInstance(
+            backend.kernel_dispatcher.decode_kernel, _FlashInferKDAKernel
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -90,14 +90,18 @@ def _validate_flashinfer_kda_state_offsets(
     state pool is the whole multi-layer entry, so a large pool exceeds that."""
     views = []
     if decode:
-        views.append(("state pool", mamba_cache.temporal[0]))
+        views.append(("state pool", mamba_cache.temporal))
     if (
         verify
         and isinstance(mamba_cache, MambaPool.SpeculativeState)
         and mamba_cache.intermediate_ssm is not None
     ):
-        views.append(("speculative state scratch", mamba_cache.intermediate_ssm[0]))
-    for name, view in views:
+        views.append(("speculative state scratch", mamba_cache.intermediate_ssm))
+    for name, layers in views:
+        # A pipeline stage that holds no KDA layer has an empty layer axis.
+        if len(layers) == 0:
+            continue
+        view = layers[0]
         span = 1 + sum((n - 1) * s for n, s in zip(view.shape, view.stride()))
         if span >= 2**31:
             raise ValueError(
