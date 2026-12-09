@@ -476,6 +476,16 @@ def load_model_with_memory_saver(
     if _is_npu:
         torch.npu.empty_cache()
     monkey_patch_vllm_parallel_state(reverse=True)
+    if device == "cuda":
+        from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
+            mark_quack_w4a16_model,
+        )
+
+        # A draft lives on the last pipeline stage only, so only the target reduces.
+        mark_quack_w4a16_model(
+            model=model,
+            pp_group=None if is_draft_worker else get_parallel().pp_group,
+        )
 
     return LoadedModel(
         loader=loader,

@@ -162,6 +162,33 @@ def _quack_w4a16_load(layer: torch.nn.Module) -> None:
     layer.quack_w4_split_k_ok = not get_exec().overlap.enable_two_batch_overlap
 
 
+def mark_quack_w4a16_model(model: torch.nn.Module, pp_group) -> None:
+    """Reject online weight updates for a model whose AWQ weights were repacked for QuACK.
+
+    Decided per model runner, so a bf16 draft next to a repacked AWQ target can still
+    be updated. The result is shared across ``pp_group``, so a pipeline stage that
+    holds no AWQ layer rejects together with the stages that do.
+    """
+    from sglang.kernels.ops.gemm.quack_w4a16 import quack_w4a16_enabled
+
+    if not quack_w4a16_enabled():  # rank-uniform, so either every rank reduces or none
+        return
+    used = any(getattr(m, "quack_w4", False) for m in model.modules())
+    if pp_group is not None and pp_group.world_size > 1:
+        flag = torch.tensor([int(used)], dtype=torch.int32)
+        torch.distributed.all_reduce(
+            flag, op=torch.distributed.ReduceOp.MAX, group=pp_group.cpu_group
+        )
+        used = bool(flag.item())
+    if used:
+        model._derived_weight_cache_error = (
+            "Online weight updates are not supported with SGLANG_USE_QUACK_W4A16: "
+            "AWQ weights are repacked into quack's layout at load (qweight / scales "
+            "hold the repacked tensors and qzeros is gone). Unset it to update "
+            "weights online."
+        )
+
+
 class AWQMarlinLinearKernel:
     def __init__(self, quant_config: Optional[QuantizationConfig] = None):
         self.quant_config = quant_config

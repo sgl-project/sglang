@@ -2,6 +2,7 @@
 
 import contextlib
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -169,24 +170,25 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
         self._check_parity(kernel, layer, w, 4096, 4096, gen, (1, 64))
 
     def test_online_weight_update_rejected(self):
-        """Every rank rejects, including a PP stage that holds no AWQ (QuACK) layer."""
+        """A model with repacked AWQ layers rejects; one without them does not."""
+        from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
+            mark_quack_w4a16_model,
+        )
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
             _unsupported_derived_weight_cache_error,
         )
 
         gen = torch.Generator(device="cuda").manual_seed(6)
         _, layer, _, _ = self._layer(4096, 4096, gen)
-        for model in (
-            torch.nn.Sequential(layer),
-            torch.nn.Sequential(torch.nn.Linear(8, 8)),
-        ):
-            with envs.SGLANG_USE_QUACK_W4A16.override(True):
-                self.assertIn(
-                    "SGLANG_USE_QUACK_W4A16",
-                    _unsupported_derived_weight_cache_error(model),
-                )
-            with envs.SGLANG_USE_QUACK_W4A16.override(False):
-                self.assertIsNone(_unsupported_derived_weight_cache_error(model))
+        target = torch.nn.Sequential(layer)
+        draft = torch.nn.Sequential(torch.nn.Linear(8, 8))
+        with envs.SGLANG_USE_QUACK_W4A16.override(True):
+            for model in (target, draft):
+                mark_quack_w4a16_model(model=model, pp_group=None)
+        self.assertIn(
+            "SGLANG_USE_QUACK_W4A16", _unsupported_derived_weight_cache_error(target)
+        )
+        self.assertIsNone(_unsupported_derived_weight_cache_error(draft))
 
     def test_split_k_off_under_two_batch_overlap(self):
         gen = torch.Generator(device="cuda").manual_seed(2)
@@ -209,6 +211,64 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
         _, layer, _, _ = self._layer(4096, 4096, gen, enabled=False)
         self.assertFalse(layer.quack_w4)
         self.assertTrue(hasattr(layer, "workspace"))
+
+
+class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
+    """The update guard follows the runner that repacked, shared across its PP stages."""
+
+    def _mark(self, model, pp_group=None):
+        from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
+            mark_quack_w4a16_model,
+        )
+
+        with patch(
+            "sglang.kernels.ops.gemm.quack_w4a16.quack_w4a16_enabled",
+            return_value=True,
+        ):
+            mark_quack_w4a16_model(model=model, pp_group=pp_group)
+        return model
+
+    def _error(self, model):
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _unsupported_derived_weight_cache_error,
+        )
+
+        with patch(
+            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
+            return_value=False,
+        ):
+            return _unsupported_derived_weight_cache_error(model)
+
+    def test_bf16_draft_updatable_next_to_repacked_target(self):
+        repacked = torch.nn.Linear(8, 8)
+        repacked.quack_w4 = True
+        target = self._mark(torch.nn.Sequential(repacked))
+        draft = self._mark(torch.nn.Sequential(torch.nn.Linear(8, 8)))
+        self.assertIn("SGLANG_USE_QUACK_W4A16", self._error(target))
+        self.assertIsNone(self._error(draft))
+
+    def test_pp_stage_without_awq_layers_rejects_with_its_peers(self):
+        pp_group = SimpleNamespace(world_size=2, cpu_group=None)
+
+        def peer_repacked(flag, op, group):
+            flag.fill_(1)
+
+        with patch("torch.distributed.all_reduce", side_effect=peer_repacked) as ar:
+            stage = self._mark(torch.nn.Sequential(torch.nn.Linear(8, 8)), pp_group)
+        ar.assert_called_once()
+        self.assertIn("SGLANG_USE_QUACK_W4A16", self._error(stage))
+
+    def test_disabled_flag_marks_nothing(self):
+        from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
+            mark_quack_w4a16_model,
+        )
+
+        layer = torch.nn.Linear(8, 8)
+        layer.quack_w4 = True
+        model = torch.nn.Sequential(layer)
+        with envs.SGLANG_USE_QUACK_W4A16.override(False):
+            mark_quack_w4a16_model(model=model, pp_group=None)
+        self.assertIsNone(self._error(model))
 
 
 if __name__ == "__main__":
