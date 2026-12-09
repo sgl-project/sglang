@@ -1,7 +1,7 @@
 //! Bounded Engine KV control HTTP adapter.
 use crate::{
     models::{Compatibility, PrefixTarget},
-    protocol::{validate_compatibility, ACTION_VERSION},
+    protocol::{is_storage_tier, valid_tier, validate_compatibility, ACTION_VERSION},
 };
 use bytes::BytesMut;
 use futures::StreamExt;
@@ -76,7 +76,7 @@ impl Capabilities {
         actual == expected
     }
     pub fn bind_location(&self, mut location: Value) -> Value {
-        if location["tier"] == "storage" {
+        if location["tier"].as_str().is_some_and(is_storage_tier) {
             location["backend"] = self.public["storage_backend"].clone();
             location["backend_namespace"] = self.public["backend_namespace"].clone();
         } else if location.is_object() {
@@ -84,16 +84,56 @@ impl Capabilities {
         }
         location
     }
-    pub fn path(&self, action: &str, source: &str, destination: &str) -> bool {
+    fn supports(&self, action: &str) -> bool {
         self.public["actions"][action]
             .as_array()
             .is_some_and(|a| a.iter().any(|v| v == ACTION_VERSION))
-            && self
-                .public
-                .get("transfer_paths")
-                .unwrap_or(&self.public["paths"])[action]
-                .as_array()
-                .is_some_and(|paths| paths.iter().any(|v| v == &json!([source, destination])))
+    }
+
+    pub fn transfer_path(
+        &self,
+        action: &str,
+        source: Option<&str>,
+        destination: Option<&str>,
+    ) -> Option<(&str, &str)> {
+        if !self.supports(action) {
+            return None;
+        }
+        self.public
+            .get("transfer_paths")
+            .unwrap_or(&self.public["paths"])[action]
+            .as_array()?
+            .iter()
+            .find_map(|path| {
+                let [src, dst] = path.as_array()?.as_slice() else {
+                    return None;
+                };
+                let (src, dst) = (src.as_str()?, dst.as_str()?);
+                (valid_tier(src)
+                    && valid_tier(dst)
+                    && source.is_none_or(|tier| tier == src)
+                    && destination.is_none_or(|tier| tier == dst))
+                .then_some((src, dst))
+            })
+    }
+
+    pub fn pin_tier(&self, requested: Option<&str>, conditions: &[Option<&str>]) -> Option<&str> {
+        if !self.supports("sglang.pin") {
+            return None;
+        }
+        let protections = self.public["pin_protections"].as_array()?;
+        protections.iter().find_map(|p| {
+            let tier = p["tier"].as_str()?;
+            (valid_tier(tier)
+                && p["condition"].is_string()
+                && requested.is_none_or(|requested| requested == tier)
+                && conditions.iter().flatten().all(|condition| {
+                    protections
+                        .iter()
+                        .any(|p| p["tier"] == tier && p["condition"] == *condition)
+                }))
+            .then_some(tier)
+        })
     }
 }
 #[derive(Clone)]
@@ -168,6 +208,58 @@ impl EngineClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_first_advertised_matching_transfer_path() {
+        for field in ["paths", "transfer_paths"] {
+            let mut public = json!({"actions":{"sglang.prefetch":["1.0"],"sglang.demote":["2.0"]}});
+            public[field] = json!({
+                "sglang.prefetch":[["storage_ssd","storage_dram"],["storage_dram","gpu"]],
+                "sglang.demote":[["gpu","storage"]]
+            });
+            let caps = test_capabilities(public);
+            assert_eq!(
+                caps.transfer_path("sglang.prefetch", None, None),
+                Some(("storage_ssd", "storage_dram"))
+            );
+            assert_eq!(
+                caps.transfer_path("sglang.prefetch", None, Some("gpu")),
+                Some(("storage_dram", "gpu"))
+            );
+            assert_eq!(
+                caps.transfer_path("sglang.prefetch", Some("storage_ssd"), Some("gpu")),
+                None
+            );
+            assert_eq!(caps.transfer_path("sglang.demote", None, None), None);
+        }
+    }
+
+    #[test]
+    fn pin_conditions_must_all_match_the_same_advertised_tier() {
+        let caps = test_capabilities(json!({
+            "actions":{"sglang.pin":["1.0"]},
+            "pin_protections":[
+                {"tier":"gpu","condition":"eviction_exclusion"},
+                {"tier":"host","condition":"eviction_priority"}
+            ]
+        }));
+        let ttl = Some("eviction_exclusion");
+        let priority = Some("eviction_priority");
+        assert_eq!(caps.pin_tier(None, &[ttl]), Some("gpu"));
+        assert_eq!(caps.pin_tier(None, &[priority]), Some("host"));
+        assert_eq!(caps.pin_tier(Some("gpu"), &[priority]), None);
+        assert_eq!(caps.pin_tier(None, &[ttl, priority]), None);
+        assert_eq!(caps.pin_tier(Some("host"), &[]), Some("host"));
+    }
+
+    fn test_capabilities(mut public: Value) -> Capabilities {
+        public["prefix"] = json!({"layout_id":"full:p1","page_size":1,
+            "components":["full"],"hash_scheme":crate::protocol::HASH_SCHEME});
+        Capabilities::parse(json!({"engine_id":"worker-a","engine_epoch":"epoch",
+            "namespace":"weights","public_protocol":public}))
+        .unwrap()
+    }
+
     #[test]
     fn live_engine_owns_salt_transformation() {
         let value = json!({"engine_id":"worker-a","engine_epoch":"epoch","namespace":"weights",

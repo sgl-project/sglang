@@ -42,6 +42,7 @@ struct EngineState {
     running: bool,
     fail_capabilities: bool,
     legacy_paths: bool,
+    linker: bool,
     pin_missing: bool,
     include_claim: bool,
     fail_claim: bool,
@@ -104,7 +105,18 @@ async fn capabilities(State(state): State<SharedEngine>) -> EngineReply {
         "transfer_paths":{"sglang.prefetch":[["storage","host"]],"sglang.demote":[["host","storage"]]},
         "pin_protections":[{"tier":"host","condition":"eviction_exclusion"},{"tier":"host","condition":"eviction_priority"}],
         "storage_backend":"mooncake","backend_namespace":"pool-a","prefix":{"layout_id":"full:p1","page_size":s.page_size.unwrap_or(1),"components":["full"],"hash_scheme":"sglang.sha256.u32le.i64.v1"}}});
-    if s.legacy_paths {
+    if s.linker {
+        let public = data["public_protocol"].as_object_mut().unwrap();
+        public.remove("transfer_paths");
+        public.insert(
+            "paths".into(),
+            json!({"sglang.prefetch":[["storage_ssd","storage_dram"]],"sglang.demote":[["gpu","storage"]]}),
+        );
+        public.insert(
+            "pin_protections".into(),
+            json!([{"tier":"gpu","condition":"eviction_exclusion"}]),
+        );
+    } else if s.legacy_paths {
         let paths = data["public_protocol"]
             .as_object_mut()
             .unwrap()
@@ -130,7 +142,7 @@ async fn command(State(state): State<SharedEngine>, Json(body): Json<Value>) -> 
 }
 
 fn command_now(s: &mut EngineState, body: Value) -> EngineReply {
-    let context = if s.legacy_paths && body["kind"] == "cancel" {
+    let context = if (s.legacy_paths || s.linker) && body["kind"] == "cancel" {
         assert!(body.get("context").is_none());
         &body["ref"]["context"]
     } else {
@@ -542,6 +554,148 @@ async fn passive_association_drives_lifecycle_actions_and_request_unbinding() {
     let rejected =
         json_reply(router.control(prefetch(&task, "inactive", json!(null), &engine))).await;
     assert_eq!(rejected["error"]["reason"], "task_started required");
+}
+
+#[tokio::test]
+async fn linker_prefetch_demote_and_lifecycle_use_advertised_locations() {
+    let engine = Engine::start().await;
+    engine.state().linker = true;
+    let router = router(&engine).await;
+    let task = task("linker");
+    router.event(&task, "task_started", 0).await;
+    inference_ok(
+        router
+            .generate(&task, 1, &TOKENS)
+            .header("x-kv-control-authorization", "Bearer test-control"),
+    )
+    .await;
+    let storage = |tier| json!({"tier":tier,"backend":"mooncake","backend_namespace":"pool-a"});
+    let gpu = json!({"tier":"gpu","engine_id":"mock-engine"});
+    let check_transfer =
+        |kind, source: &Value, destination: &Value, tokens: &[u32], reclaim_mode: Option<&str>| {
+            let state = engine.state();
+            let action = action(
+                state
+                    .commands
+                    .iter()
+                    .rfind(|c| c["kind"] == "submit")
+                    .unwrap(),
+            );
+            assert_eq!(action["action_type"], kind);
+            let payload = &action["payload"];
+            assert_eq!(payload["source"], *source);
+            assert_eq!(payload["destination"], *destination);
+            assert_eq!(payload["target"]["token_ids"], json!(tokens));
+            assert_eq!(
+                payload.get("reclaim_mode"),
+                reclaim_mode.map(Value::from).as_ref()
+            );
+        };
+    let ssd = storage("storage_ssd");
+    let dram = storage("storage_dram");
+    let store = storage("storage");
+    let route = poll(async || engine.state().commands.first().cloned()).await;
+    check_transfer("sglang.prefetch", &ssd, &dram, &TOKENS[..3], None);
+    assert_eq!(action(&route)["payload"]["allow_partial"], true);
+
+    for (event, revision, kind, source, destination) in [
+        ("prepare", 2, "sglang.prefetch", &ssd, &dram),
+        ("resume", 3, "sglang.prefetch", &ssd, &dram),
+        ("tool_wait", 4, "sglang.demote", &gpu, &store),
+    ] {
+        let mut body = lifecycle(&task, event, revision);
+        if event == "tool_wait" {
+            body["pressure"] = json!(true);
+        }
+        router.api(body).await;
+        router.completed(&task, event).await;
+        check_transfer(kind, source, destination, &TOKENS, None);
+    }
+
+    for mode in ["lazy", "immediate"] {
+        let mut body = json!({"kind":"submit","task":task,"message_id":mode,
+            "action":"sglang.demote","target":prefix(&TOKENS),"reclaim_mode":mode});
+        if mode == "immediate" {
+            body["source"] = json!({"tier":"gpu"});
+            body["destination"] = json!({"tier":"storage"});
+        }
+        router.api(body).await;
+        router.completed(&task, mode).await;
+        check_transfer("sglang.demote", &gpu, &store, &TOKENS, Some(mode));
+    }
+}
+
+#[tokio::test]
+async fn mixed_workers_admit_only_advertised_pin_protections_and_transfer_paths() {
+    let linker = Engine::start().await;
+    linker.state().linker = true;
+    let hicache = Engine::start().await;
+    let router = router_with(&[&linker, &hicache], false, orchestration()).await;
+    let task = task("mixed");
+    router.event(&task, "task_started", 0).await;
+    router.tree.insert(
+        &KvWorkerId::new(linker.url.clone(), 0),
+        None,
+        &compute_block_hashes(&TOKENS, 1),
+    );
+    inference_ok(router.generate(&task, 1, &TOKENS)).await;
+    assert_eq!(linker.state().inference.len(), 1);
+
+    let priority_pin = |message, worker_url: Option<&str>| {
+        json!({"kind":"submit","task":task,"message_id":message,"worker_url":worker_url,
+            "action":"sglang.pin","target":prefix(&TOKENS),"mode":"acquire",
+            "claim_id":message,"revision":1,"priority":10})
+    };
+    let mut requires_priority = priority_pin("required-priority", Some(&linker.url));
+    let fields = requires_priority.as_object_mut().unwrap();
+    fields.remove("priority");
+    fields.insert("ttl_seconds".into(), json!(60));
+    fields.insert("required_protection".into(), json!("eviction_priority"));
+    let ttl_pin = json!({"kind":"submit","task":task,"message_id":"ttl",
+        "worker_url":linker.url,"action":"sglang.pin","target":prefix(&TOKENS),
+        "mode":"acquire","claim_id":"ttl","revision":1,"ttl_seconds":60,
+        "required_protection":"eviction_exclusion"});
+    let mut wrong_tier = ttl_pin.clone();
+    wrong_tier["message_id"] = json!("unsupported-tier");
+    wrong_tier["location"] = json!({"tier":"host"});
+    for request in [
+        priority_pin("unsupported-priority", Some(&linker.url)),
+        requires_priority,
+        wrong_tier,
+        prefetch(&task, "unsupported-path", prefix(&TOKENS), &linker),
+    ] {
+        let view = router.api(request).await;
+        assert_eq!(view["operations"], json!([]));
+        assert_eq!(view["admission_gaps"].as_array().unwrap().len(), 1);
+    }
+    assert!(linker.state().commands.is_empty());
+
+    router.api(ttl_pin).await;
+    router.completed(&task, "ttl").await;
+    let linker_pin = action(&linker.state().commands[0])["payload"].clone();
+    assert_eq!(
+        linker_pin["location"],
+        json!({"tier":"gpu","engine_id":"mock-engine"})
+    );
+    assert_eq!(linker_pin["ttl_seconds"], 60);
+
+    // Discover HiCache explicitly, then let the preferred (Linker) worker fail the PIN match.
+    router
+        .api(prefetch(&task, READ, prefix(&TOKENS), &hicache))
+        .await;
+    router.completed(&task, READ).await;
+    router.api(priority_pin("priority", None)).await;
+    let view = router.completed(&task, "priority").await;
+    assert_eq!(op(&view)["worker_url"], hicache.url);
+    let state = hicache.state();
+    let pin = state
+        .commands
+        .iter()
+        .map(action)
+        .find(|a| a["action_type"] == "sglang.pin")
+        .unwrap();
+    assert_eq!(pin["payload"]["location"]["tier"], "host");
+    assert_eq!(pin["payload"]["priority"], 10);
 }
 
 #[tokio::test]

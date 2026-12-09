@@ -3,7 +3,7 @@ use crate::{
     engine_job::Job,
     ingress::{KvContext, Message},
     models::{PrefixTarget, SessionIdentity},
-    protocol::{validate_action_payload, ACTION_VERSION, MAX_INTEGER, MAX_SCOPE_TOKENS},
+    protocol::{valid_tier, validate_action_payload, ReclaimMode, MAX_INTEGER, MAX_SCOPE_TOKENS},
     session_index::{Association, RequestIdentity, SessionIndex},
     OrchestrationConfig,
 };
@@ -386,7 +386,7 @@ impl Actor {
                         ),
                     };
                     let command = json!({"action":"sglang.prefetch", "worker_url":worker,
-                        "source":{"tier":"storage"}, "destination":{"tier":"host"}, "allow_partial":true,
+                        "allow_partial":true,
                         "target":{"kind":"request","request_id":request.request_id,"request_incarnation":request.incarnation}});
                     if let Err(reason) = self.submit(&command, &id, Some(end)) {
                         tracing::debug!(%reason, "request prefetch unavailable");
@@ -646,7 +646,7 @@ impl Actor {
                 json!({"owners":owners})
             } else {
                 json!({"enabled":true,"caller_id":self.config.caller_id,"engine_session_required":false,
-                    "lifecycle":"explicit","pin_tier":"host","owners":owners,
+                    "lifecycle":"explicit","owners":owners,
                     "dropped_route_events":self.dropped_routes.load(Ordering::Relaxed),
                     "index":format!("{:?}",self.index.usage())})
             });
@@ -814,15 +814,13 @@ impl Actor {
                 let data = if event == "tool_wait" && value["pressure"] != true {
                     json!({"state":"skipped","reason":"pressure not asserted"})
                 } else {
-                    let (action, source, destination) = if event == "tool_wait" {
-                        ("sglang.demote", "host", "storage")
+                    let action = if event == "tool_wait" {
+                        "sglang.demote"
                     } else {
-                        ("sglang.prefetch", "storage", "host")
+                        "sglang.prefetch"
                     };
                     let mut command = value.clone();
                     command["action"] = json!(action);
-                    command["source"] = json!({"tier":source});
-                    command["destination"] = json!({"tier":destination});
                     intent = true;
                     self.submit(&command, key, None)?
                 };
@@ -887,11 +885,31 @@ impl Actor {
         }
         if pin {
             let claim = required_text(value, "claim_id")?;
-            if claim.is_empty()
-                || claim.len() > self.config.limits.max_identifier_bytes
-                || value["location"]["tier"].as_str().unwrap_or("host") != "host"
+            if claim.is_empty() || claim.len() > self.config.limits.max_identifier_bytes {
+                return Err("invalid PIN claim".into());
+            }
+        }
+        if !value["reclaim_mode"].is_null()
+            && (action != "sglang.demote"
+                || ReclaimMode::deserialize(&value["reclaim_mode"]).is_err())
+        {
+            return Err(
+                "reclaim_mode must be lazy or immediate and is only valid for sglang.demote".into(),
+            );
+        }
+        for &field in if pin {
+            &["location"][..]
+        } else {
+            &["source", "destination"]
+        } {
+            let location = &value[field];
+            if !location.is_null()
+                && (!location.is_object()
+                    || location
+                        .get("tier")
+                        .is_some_and(|tier| !tier.as_str().is_some_and(valid_tier)))
             {
-                return Err("invalid host PIN claim or location".into());
+                return Err(format!("invalid {field} location"));
             }
         }
 
@@ -903,8 +921,6 @@ impl Actor {
         if let Some((preferred, _)) = self.last_route.get(task) {
             workers.sort_by_key(|url| url != preferred);
         }
-        let source = value["source"]["tier"].as_str().unwrap_or("storage");
-        let destination = value["destination"]["tier"].as_str().unwrap_or("host");
         let deadline = Instant::now()
             + Duration::from_millis(
                 value["ttl_ms"]
@@ -954,33 +970,24 @@ impl Actor {
                     .values()
                     .flat_map(|i| &i.jobs)
                     .find(|job| job.claim_id() == Some(claim) && !job.done())
-                    .map(|job| (&job.url, &job.caps.epoch))
             });
             let chosen = workers
                 .iter()
                 .filter_map(|url| self.caps(url).map(|caps| (url, caps)))
-                .find(|(url, caps)| {
-                    caps.compatible(&prefix)
-                        && if pin {
-                            existing_owner
-                                .is_none_or(|(owner, epoch)| owner == *url && epoch == &caps.epoch)
-                                && caps.public["actions"][action]
-                                    .as_array()
-                                    .is_some_and(|a| a.iter().any(|v| v == ACTION_VERSION))
-                                && (value["priority"].is_null()
-                                    || caps.public["pin_protections"].as_array().is_some_and(
-                                        |ps| {
-                                            ps.iter().any(|p| {
-                                                p["tier"] == "host"
-                                                    && p["condition"] == "eviction_priority"
-                                            })
-                                        },
-                                    ))
-                        } else {
-                            caps.path(action, source, destination)
-                        }
+                .find_map(|(url, caps)| {
+                    if !caps.compatible(&prefix)
+                        || existing_owner
+                            .is_some_and(|job| job.url != *url || job.caps.epoch != caps.epoch)
+                    {
+                        return None;
+                    }
+                    let pinned_tier =
+                        existing_owner.and_then(|job| job.payload["location"]["tier"].as_str());
+                    let payload =
+                        self.payload(value, &prefix, caps, claim.as_deref(), pinned_tier)?;
+                    Some((url, caps, payload))
                 });
-            let Some((url, caps)) = chosen else {
+            let Some((url, caps, payload)) = chosen else {
                 intent
                     .admission_gaps
                     .push("no healthy compatible executable worker".into());
@@ -992,8 +999,6 @@ impl Actor {
                 .token_ids
                 .as_ref()
                 .map_or(0, |tokens| tokens.len() * size_of::<u32>());
-            let payload =
-                self.payload(value, &prefix, &caps, claim.as_deref(), source, destination);
             validate_action_payload(action, &payload).map_err(|e| format!("{e:?}"))?;
             self.job_counter += 1;
             let id = format!("router-{}-{}", self.instance, self.job_counter);
@@ -1017,29 +1022,49 @@ impl Actor {
         prefix: &PrefixTarget,
         caps: &Capabilities,
         claim: Option<&str>,
-        source: &str,
-        destination: &str,
-    ) -> Value {
+        pinned_tier: Option<&str>,
+    ) -> Option<Value> {
+        let location = |field: &str, tier: &str| {
+            let mut location = value[field].clone();
+            location["tier"] = json!(tier);
+            caps.bind_location(location)
+        };
         if let Some(claim_id) = claim {
-            let mut payload = json!({"target":prefix,"location":{"tier":"host","engine_id":caps.engine_id},
+            let requested = value["location"]["tier"].as_str();
+            if requested
+                .zip(pinned_tier)
+                .is_some_and(|(requested, pinned)| requested != pinned)
+            {
+                return None;
+            }
+            let tier = caps.pin_tier(
+                requested.or(pinned_tier),
+                &[
+                    (!value["ttl_seconds"].is_null()).then_some("eviction_exclusion"),
+                    (!value["priority"].is_null()).then_some("eviction_priority"),
+                    value["required_protection"].as_str(),
+                ],
+            )?;
+            let mut payload = json!({"target":prefix,"location":location("location",tier),
                 "mode":value["mode"],"claim_id":claim_id,"revision":value["revision"],"ttl_seconds":value["ttl_seconds"]});
             for field in ["priority", "required_protection"] {
                 if !value[field].is_null() {
                     payload[field] = value[field].clone();
                 }
             }
-            payload
+            Some(payload)
         } else {
-            let location = |field, tier| {
-                let location = &value[field];
-                caps.bind_location(if location.is_null() {
-                    json!({"tier":tier})
-                } else {
-                    location.clone()
-                })
-            };
-            json!({"target":prefix,"source":location("source",source),"destination":location("destination",destination),
-                "allow_partial":value["allow_partial"].as_bool().unwrap_or(false),"timeout_ms":self.config.operation_ttl_ms})
+            let (source, destination) = caps.transfer_path(
+                value["action"].as_str()?,
+                value["source"]["tier"].as_str(),
+                value["destination"]["tier"].as_str(),
+            )?;
+            let mut payload = json!({"target":prefix,"source":location("source",source),"destination":location("destination",destination),
+                "allow_partial":value["allow_partial"].as_bool().unwrap_or(false),"timeout_ms":self.config.operation_ttl_ms});
+            if !value["reclaim_mode"].is_null() {
+                payload["reclaim_mode"] = value["reclaim_mode"].clone();
+            }
+            Some(payload)
         }
     }
 
