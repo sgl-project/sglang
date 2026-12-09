@@ -5,12 +5,12 @@ import unittest
 
 import requests
 import torch
-from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
 
 from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
 from sglang.srt.entrypoints.engine import Engine
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kits.score_model_snapshot import download_score_model
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -34,7 +34,6 @@ def _engine_args(enable_mis):
         chunked_prefill_size=-1,
         disable_decode_cuda_graph=True,
         disable_prefill_cuda_graph=True,
-        language_only=True,
         mem_fraction_static=0.8,
         context_length=4096,
         max_running_requests=64,
@@ -57,7 +56,7 @@ class Qwen35ScoreAPIMixin:
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.model = snapshot_download(cls.model_id, revision=cls.revision)
+        cls.model = download_score_model(cls.model_id, cls.revision)
         cls.tokenizer = AutoTokenizer.from_pretrained(
             cls.model, trust_remote_code=False
         )
@@ -75,6 +74,8 @@ class Qwen35ScoreAPIMixin:
         def encode(text):
             return cls.tokenizer.encode(text, add_special_tokens=False)
 
+        cat = encode("cat")
+        assert len(cat) == 1, f"{cls.model_id}: expected 'cat' to be a single token"
         anchor_query = encode("Judge whether each passage describes an animal: ")
         candidates = [
             encode(f"Candidate A: a cat.{ANCHOR}"),
@@ -92,7 +93,7 @@ class Qwen35ScoreAPIMixin:
             },
             {
                 "query": [],
-                "items": [encode("cat") * length for length in (63, 64, 65)],
+                "items": [cat * length for length in (63, 64, 65)],
             },
             {
                 "query": anchor_query,
@@ -243,7 +244,11 @@ class Qwen35ScoreAPIMixin:
                     (True, 2.0, True),
                 ):
                     with self.subTest(
-                        enable_mis=enable_mis, case=index, normalized=normalized
+                        enable_mis=enable_mis,
+                        case=index,
+                        normalized=normalized,
+                        temperature=temperature,
+                        ragged=ragged,
                     ):
                         payload = self._payload(
                             case,

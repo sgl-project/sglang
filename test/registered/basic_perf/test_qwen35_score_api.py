@@ -9,11 +9,11 @@ import math
 import unittest
 
 import requests
-from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.perf_bench_kit import check_perf, reported
+from sglang.test.kits.score_model_snapshot import download_score_model
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -90,7 +90,7 @@ def _valid_scores(body, *, setwise):
 class TestQwen35ScorePerformance(CustomTestCase):
     def test_score_latency_and_throughput(self):
         for model_id, revision in MODELS:
-            model = snapshot_download(model_id, revision=revision)
+            model = download_score_model(model_id, revision)
             payloads = _payloads(AutoTokenizer.from_pretrained(model))
             for enable_mis in (False, True):
                 with self.subTest(model=model_id, mis=enable_mis):
@@ -100,7 +100,6 @@ class TestQwen35ScorePerformance(CustomTestCase):
         args = [
             "--dtype",
             "bfloat16",
-            "--language-only",
             "--attention-backend",
             "flashinfer",
             "--linear-attn-prefill-backend",
