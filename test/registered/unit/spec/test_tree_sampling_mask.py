@@ -99,7 +99,7 @@ class TestTreeSamplingMask(CustomTestCase):
             for member in (alg.FROZEN_KV_MTP, alg.UNO, alg.STANDALONE):
                 self.assertIn("not supported", validate(req, member))
             spec.enable_multi_layer_eagle = True
-            self.assertIn("chain", validate(req, alg.EAGLE))
+            self.assertIsNone(validate(req, alg.EAGLE))
             spec.speculative_eagle_topk = 1
             self.assertIsNone(validate(req, alg.EAGLE))
             spec.speculative_use_rejection_sampling = True
