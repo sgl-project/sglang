@@ -75,3 +75,127 @@ python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e.py -v -s
 ## Upstream status
 
 This plugin replaces the Core modifications of [#53817](https://github.com/sgl-project/sglang/pull/53817), keeping its candidate logic from the earlier [plugin prototype](https://github.com/Monstertail/sglang/tree/forward-hot-reload-plugin). It is rebased on upstream `main`; its CPU tests pass there, and its GPU tests on upstream `5e5e0d79` (see Evaluation).
+
+## Experimental follow-up: Prefill graph recapture
+
+This experimental, opt-in extension follows up
+[#53817](https://github.com/sgl-project/sglang/pull/53817). It is a draft, tested on GPU only with
+BREAKABLE prefill graphs, on DeepSeek-V4.1-Flash, Qwen2.5-0.5B-Instruct and
+Qwen3-8B at TP2 (MI355X), and NOT suitable for production serving.
+
+```python
+# Candidate module:
+import functools
+
+def make_forward(original):
+    @functools.wraps(original)
+    def forward(*args, **kwargs):
+        return original(*args, **kwargs)
+    return forward
+
+# FULL and BREAKABLE prefill capture an INNER transformer body forward.
+def make_layer_forward(original):
+    @functools.wraps(original)
+    def forward(*args, **kwargs):
+        # Replace an internal kernel call here; this example is a no-op.
+        return original(*args, **kwargs)
+    return forward
+
+# Engine controller:
+# hot_reload_forward(engine, "/path/to/candidate.py", prefill_graphs=True)
+```
+
+- `full`: experimental recapture via existing graph cleanup and
+  `ModelRunner.init_prefill_cuda_graph()` plus decode recapture.
+- `breakable`: **blocked unless** the isolated engine also sets
+  `SGLANG_FORWARD_HOT_RELOAD_EXPERIMENTAL_BREAKABLE=1`.
+  See [allocator/recapture issue #44284](https://github.com/sgl-project/sglang/issues/44284)
+  and [open fix #44296](https://github.com/sgl-project/sglang/pull/44296).
+  This is not a substitute for a verified Core-level graph lifecycle fix.
+- `disabled`: use existing eager-prefill behavior, no prefill recapture needed.
+- `tc_piecewise`: legacy/internal path; not supported by this draft.
+- Speculative **draft** graphs, distributed/DP/PP graph pools, and runtime
+  replacement of arbitrary new GPU binaries are out of scope. Target verification
+  uses the existing decode graph path.
+- The complete model, prefill backend and Candidate binding must remain stable
+  across repeated calls; failed recapture requires full rollback or fail-stop.
+  FULL prefill graphs are untested on GPU: on MI355X the aiter and triton
+  attention backends of SGLang `5e5e0d79` refuse `EXTEND` when they set up
+  CUDA graph metadata, so an engine with `--cuda-graph-backend-prefill full`
+  stops while capturing its first prefill graph, before any reload.
+
+
+### BREAKABLE implementation update — plugin-side segmented release
+
+This draft now explicitly resets the old Breakable CUDA Graph segments before
+tearing down the backend, drops their eager-break callbacks, releases Decode
+graphs, and recaptures Prefill and Decode in a **fresh graph pool** with the
+device and host allocator caches emptied, as
+[#44296](https://github.com/sgl-project/sglang/pull/44296) does for segment
+release. Releasing every graph of a pool drains it, and PyTorch's host
+allocator asserts when a capture revives a drained pool (`use_count > 0` in
+`CachingHostAllocator`, [#44284](https://github.com/sgl-project/sglang/issues/44284)):
+Qwen2.5-0.5B-Instruct TP2 hit it on its first swap, and its rollback failed the
+same way. DeepSeek-V4.1-Flash did not, because its speculative draft graphs
+stay in the pool. The fresh pool leaks only under custom all-reduce's
+registered capture: custom all-reduce registered every recapture's new buffer
+addresses as IPC handles, the other ranks kept the freed ones mapped, and on
+DeepSeek-V4.1-Flash TP2 (MI355X) each recapture of the default prefill shapes
+held about 3.8 GB outside PyTorch's accounting until the fourth cycle ran out of
+memory. With the copy-in capture below, the same engine stayed between 45.9 and
+48.8 GiB free per GPU over 6 cycles. Under the registered capture, or with
+`SGLANG_FORWARD_HOT_RELOAD_KEEP_GRAPH_POOL=1`, recapture keeps the pool
+instead.
+
+Prefill recapture captures custom all-reduce through its input buffer like any
+recapture (see **Custom all-reduce** above). With the registered capture, one
+DeepSeek-V4.1-Flash TP2 engine allowed about 44 recaptures of the default
+prefill shapes before a swap and its rollback failed with `Rank data buffer is
+overflowed`; with copy-in, an engine ran 54 recaptures of them without an
+overflow. The copy cost nothing measurable: a decode step took 7.6-7.7 ms at
+batch size 1 and 12.0-12.8 ms at batch size 8 with the startup graphs, the
+registered recapture and the copy-in recapture alike, and prefill stayed within
+noise. (Time per verify step, not per token: with DSpark the number of tokens
+accepted per step varies from run to run.)
+
+MI355X is capable of running BREAKABLE graphs, but HIP/ROCm prefill Graphs
+are not enabled by default on all setups. Explicitly select the backend:
+
+```bash
+# In an isolated MI355X test process; never enable on public serving.
+export SGLANG_FORWARD_HOT_RELOAD=1
+export SGLANG_FORWARD_HOT_RELOAD_EXPERIMENTAL_BREAKABLE=1
+export SGLANG_FORWARD_HOT_RELOAD_TEST_PREFILL=1
+export SGLANG_FORWARD_HOT_RELOAD_TEST_MODEL=Qwen/Qwen2.5-0.5B-Instruct
+export SGLANG_FORWARD_HOT_RELOAD_TEST_SERVER_ARGS='["--cuda-graph-backend-prefill","breakable"]'
+python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e_prefill.py -v -s
+```
+
+Each cycle, the GPU test swaps the outer and inner forwards and checks that
+every rank captured the candidate (`calls`), that prefill replays the
+recaptured graph, and that restore removes it. Replay is read from latency: the
+test candidate adds valid matmuls on prefill only and logs only when it runs
+eagerly or is being captured, so a replayed candidate graph makes prefill
+slower by about that work without logging. Greedy tokens are compared with the
+baseline only if four baseline runs agree. On Qwen2.5-0.5B-Instruct TP2 they
+do, with and without `--enable-deterministic-inference`, and the test passes
+with the tokens equal through 5 cycles; DeepSeek-V4.1-Flash TP2 does not repeat
+them between runs of the unmodified engine. The test does **not** prove that an
+optimized kernel was captured (profile a candidate separately), and does not
+guarantee graph pool or allocator robustness on other models or GPUs.
+
+For **DeepSeek-V4.1-Flash + DSpark + decoder SWA bounded replay**, verify
+the runtime carefully: [#48148](https://github.com/sgl-project/sglang/pull/48148)
+and [#48641](https://github.com/sgl-project/sglang/pull/48641) document
+HIP-specific prefill BREAKABLE incompatibilities and optimizations. Do not
+enable this combination blindly on upstream main.
+
+```bash
+python -m pytest -q examples/plugins/forward_hot_reload/tests/test_prefill_recapture.py
+```
+
+The CPU unit tests cover segment release, the fresh graph pool (FULL recapture
+gets it too) and when it is kept, cleanup order, opt-in gating, and failure
+paths. `test_e2e_prefill.py` checks the backend its server args name; with
+BREAKABLE it passes on DeepSeek-V4.1-Flash, Qwen2.5-0.5B-Instruct and Qwen3-8B
+TP2 (2 × MI355X).
