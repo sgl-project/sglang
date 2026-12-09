@@ -173,7 +173,8 @@ def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
     allow_kda = True
     calls = []
 
-    def fake_can_use(*args, **kwargs):
+    def fake_can_use(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k):
+        calls.append(("can_use", max_seqlen_k))
         return allow_kda
 
     def fake_kda(*args, **kwargs):
@@ -207,6 +208,7 @@ def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
             )
             is kda_sentinel
         )
+        assert fn(None, None, None, None, None, 1, 2048) is kda_sentinel
         allow_kda = False
         assert (
             fn(
@@ -220,7 +222,14 @@ def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
             )
             is fallback_sentinel
         )
-        assert calls == ["kda", "fallback"]
+        assert calls == [
+            ("can_use", 2048),
+            "kda",
+            ("can_use", 2048),
+            "kda",
+            ("can_use", 2048),
+            "fallback",
+        ]
     finally:
         resolver.cache_clear()
 

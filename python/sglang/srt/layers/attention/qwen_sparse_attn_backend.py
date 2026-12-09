@@ -223,26 +223,28 @@ def _resolve_flash_attn_varlen_func():
 
         fallback = None
 
-        def sm121_varlen_func(*args, **kwargs):
+        def sm121_varlen_func(
+            q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, **kwargs
+        ):
             nonlocal fallback
-            q = kwargs["q"] if "q" in kwargs else args[0]
-            k = kwargs["k"] if "k" in kwargs else args[1]
-            v = kwargs["v"] if "v" in kwargs else args[2]
-            cu_seqlens_q = (
-                kwargs["cu_seqlens_q"] if "cu_seqlens_q" in kwargs else args[3]
-            )
-            cu_seqlens_k = (
-                kwargs["cu_seqlens_k"] if "cu_seqlens_k" in kwargs else args[4]
-            )
-            max_seqlen_q = kwargs.get("max_seqlen_q", 1)
-            max_seqlen_k = kwargs.get("max_seqlen_k", 0)
             if max_seqlen_q == 1 and can_use_kda_qwen38_qsa_sm121(
                 q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k
             ):
-                return qwen38_qsa_sm121_varlen(*args, **kwargs)
-            if fallback is None:
-                fallback = _resolve_default_flash_attn_varlen_func()
-            return fallback(*args, **kwargs)
+                varlen_func = qwen38_qsa_sm121_varlen
+            else:
+                if fallback is None:
+                    fallback = _resolve_default_flash_attn_varlen_func()
+                varlen_func = fallback
+            return varlen_func(
+                q=q,
+                k=k,
+                v=v,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                **kwargs,
+            )
 
         return sm121_varlen_func
     return _resolve_default_flash_attn_varlen_func()
