@@ -2707,6 +2707,13 @@ class Envs:
     # FP8-weight small-M GEMMs (activations quantized in-kernel per row and K group) for the attention QKV / O
     # projections and the MoE unpooler at decode / verify widths; =0 keeps BF16 weights.
     SGLANG_ROCM_MUSE_DENSE_FP8 = EnvBool(True)
+    # Target verify on gfx950 at TP4 graph-padded rows (other rows, shapes and modes keep their kernels): QKV at
+    # 40-64 rows on a stream-K FP8 GEMM, O at 40-56 / 80 / 96 rows on a one-launch Triton FP8 GEMM, the unpooler at
+    # 40-96 rows on aiter's FlyDSL preshuffle GEMM with launches tuned on MI355X (kernels/ops/gemm/
+    # fp8w_verify_dense_gemm.py), from a preshuffled FP8 copy of each unpooler (TP4 only, about 2.1 GB per GPU). O
+    # and the unpooler move from BF16 to FP8 at those rows, so verify numerics depend on the padded batch size (refused
+    # with --enable-deterministic-inference). Needs SGLANG_ROCM_MUSE_DENSE_FP8.
+    SGLANG_ROCM_MUSE_VERIFY_DENSE_FP8 = EnvBool(False)
     # Prefill widths (plain extend, > 128 rows): the attention QKV / O projections and the MoE pooler / unpooler on
     # those FP8 weight copies through aiter's CK a8w8 GEMM, activations quantized per row by the boundary kernels or
     # one Triton pass; the Ulysses gathered projections are then kept in FP8 only. Needs SGLANG_ROCM_MUSE_DENSE_FP8;
