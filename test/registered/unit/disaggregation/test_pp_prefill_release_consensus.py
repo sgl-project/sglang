@@ -476,6 +476,16 @@ class TestPPPrefillReleaseConsensus(CustomTestCase):
             self.assertEqual(stage.streamed, [("x", req.finished_reason)])
             stage.request_retirer.release.assert_called_once_with(req, checkpoint=True)
 
+    def _pp1_real_sender(self, req, room):
+        """Give PP1's request its real sender, on a manager that can tell decode."""
+        mgr = _StoreManager(self.pp1.store)
+        mgr.transfer_infos[room] = {
+            "decode": SimpleNamespace(is_dummy=False, endpoint="host", dst_port=1)
+        }
+        mgr.send_kv_status_message = Mock()
+        req.disagg_kv_sender = mgr.open(room)
+        return mgr
+
     def test_stage_release_frees_each_stage_after_its_own_transfer(self):
         self._stage_release()
         reqs = self._both("x", 50)
@@ -657,12 +667,7 @@ class TestPPPrefillReleaseConsensus(CustomTestCase):
         # decode is told once, and the room is freed like on stage 0.
         self._stage_release(wait_s=0.2)
         reqs = self._both("x", 61)
-        mgr1 = _StoreManager(self.pp1.store)
-        mgr1.transfer_infos[61] = {
-            "decode": SimpleNamespace(is_dummy=False, endpoint="host", dst_port=1)
-        }
-        mgr1.send_kv_status_message = Mock()
-        reqs[1].disagg_kv_sender = mgr1.open(61)
+        mgr1 = self._pp1_real_sender(reqs[1], 61)
         self.pp0.store[61] = KVPoll.Success
         self._replicated(61, [KVPoll.Success, KVPoll.Transferring])
 
@@ -676,6 +681,35 @@ class TestPPPrefillReleaseConsensus(CustomTestCase):
         self.assertEqual(status, KVPoll.Failed)
         self.assertNotIn(61, self.pp1.store)
         self.pp1.metrics_collector.increment_transfer_failed_reqs.assert_called_once()
+
+    def test_stage_release_abort_reaching_the_real_sender_before_the_release(self):
+        # The order on a server: stage 0 releases, PP1's sender takes the abort of
+        # the same iteration, then PP1 applies the Success and does not wait.
+        self._stage_release(wait_s=0.2)
+        reqs = self._both("x", 63)
+        mgr1 = self._pp1_real_sender(reqs[1], 63)
+        self.pp0.store[63] = KVPoll.Success
+        self._replicated(63, [KVPoll.Success, KVPoll.Transferring])
+
+        with (
+            self._release_clock() as clock,
+            patch.object(prefill_module, "prepare_abort") as prepare_abort,
+            self.assertNoLogs(prefill_module.logger, "WARNING"),
+        ):
+            done0 = self.pp0.release()
+            reqs[1].disagg_kv_sender.abort()
+            done1 = self.pp1.release()
+
+        self.assertEqual(clock.now, 0.0)
+        self._assert_freed_alike(reqs, (done0, done1))
+        prepare_abort.assert_not_called()
+        mgr1.send_kv_status_message.assert_called_once()
+        told = mgr1.send_kv_status_message.call_args.kwargs
+        self.assertEqual(told["status"], KVPoll.Failed)
+        self.assertEqual(told["failure_reason"], ABORT_REASON_REQUEST)
+        self.assertNotIn(63, self.pp1.store)
+        for stage in (self.pp0, self.pp1):
+            stage.metrics_collector.increment_transfer_failed_reqs.assert_not_called()
 
 
 class _LocalSender:
