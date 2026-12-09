@@ -23,7 +23,11 @@ register_cuda_ci(est_time=240, stage="extra-b", runner_config="4-gpu-h100")
 # 24 layers, every fourth full attention: each stage holds 3 full-attention
 # and 9 linear-attention layers.
 QWEN_GDN_MODEL = "Qwen/Qwen3.5-0.8B"
-SERVER_ENV = {"SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM": "0"}
+# The hv1 REGISTER does not carry the decode's entry layer ids yet.
+SERVER_ENV = {
+    "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM": "0",
+    "SGLANG_DISAGGREGATION_MAX_HEADER_VER": "0",
+}
 
 UNIFIED_MEMORY_ARGS = [
     "--skip-tokenizer-init",
