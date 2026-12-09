@@ -141,6 +141,10 @@ class Memory(msgspec.Struct):
             choices=["write_back", "write_through", "write_through_selective"],
         ),
     ] = "write_through"
+    enable_swa_tail_window_protection: A[
+        bool,
+        "With --enable-hierarchical-cache on a sliding-window (SWA) model, keep the SWA window that ends a prompt, a prefill chunk or a matched prefix longer than plain LRU would, so a later request forking or rewinding to that point finds its window instead of recomputing back to an older one. Under --hicache-write-policy write_back the device tier backs such a window up to host before dropping it; the host tier evicts other windows first, sparing at most 60% of the host SWA pool. Kept windows along one chain are thinned to about 32k tokens apart. Requires the Python TreeCore (SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python); elsewhere it logs a warning and has no effect.",
+    ] = False
     hicache_io_backend: A[
         str,
         Arg(

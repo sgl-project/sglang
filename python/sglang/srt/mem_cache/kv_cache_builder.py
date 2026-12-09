@@ -541,6 +541,7 @@ def build_kv_cache(
         enable_mamba_extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
         enable_mamba_extra_buffer_lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
         decoder_swa_bounded_replay=get_exec().features.enable_decoder_swa_bounded_replay,
+        enable_swa_tail_window_protection=get_memory().enable_swa_tail_window_protection,
         pp_rank=parallel.pp_rank,
         pp_size=parallel.pp_size,
         pp_async_batch_depth=parallel.pp_async_batch_depth,

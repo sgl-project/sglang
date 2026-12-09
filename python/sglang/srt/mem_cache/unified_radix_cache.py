@@ -116,6 +116,10 @@ from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
     UnifiedSessionRefTracker,
 )
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
+from sglang.srt.mem_cache.unified_cache.swa_tail_window import (
+    protect_match_end,
+    protect_tail,
+)
 from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
     create_tree_core,
     select_tree_core_backend,
@@ -300,6 +304,9 @@ class UnifiedRadixCache(BasePrefixCache):
     _storage_event_groups: Optional[list] = None
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
+    # Whether --enable-swa-tail-window-protection applies to this cache; set at
+    # construction.
+    swa_tail_window_protection: bool = False
 
     def __init__(
         self,
@@ -419,6 +426,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 f"SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND={self._tree_core_backend!r} "
                 "has none."
             )
+        self._swa_tail_window_failures_logged: set[str] = set()
+        self.swa_tail_window_protection = self._resolve_swa_tail_window_protection(
+            params
+        )
 
         # Session ref tracking (--enable-session-radix-cache).
         self.session_refs = UnifiedSessionRefTracker(
@@ -823,6 +834,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         result = self.session.try_match_prefix(params)
         if result is not None:
+            self._protect_swa_match_end(params, result)
             return result
         result = self._match_tree(params)
         if (
@@ -835,6 +847,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self._msfp_touch_l3(result)
             except Exception as e:  # never break matching
                 logger.warning("msfp kvpool-cap l3 touch failed: %r", e)
+        self._protect_swa_match_end(params, result)
         return result
 
     def _msfp_touch_l3(self, result: MatchResult) -> None:
@@ -1992,6 +2005,93 @@ class UnifiedRadixCache(BasePrefixCache):
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
         if is_finished:
             self._release_request_mamba(req)
+        self._protect_swa_checkpoint_tail(req, up_to)
+
+    # ---- SWA tail-window protection (see unified_cache/swa_tail_window.py) ----
+
+    def _resolve_swa_tail_window_protection(self, params: CacheInitParams) -> bool:
+        if not params.enable_swa_tail_window_protection:
+            return False
+        from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+            UnifiedTreeCore,
+        )
+
+        if self.disable:
+            reason = "the radix cache is disabled"
+        elif not isinstance(self.tree_core, UnifiedTreeCore):
+            reason = (
+                "it needs the Python TreeCore "
+                "(SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python), and "
+                f"{type(self.tree_core).__name__} is in use"
+            )
+        elif not self.is_swa_enabled:
+            reason = "the model keeps no sliding-window KV"
+        else:
+            return True
+        try:
+            first_rank = get_parallel().tp_rank == 0
+        except (RuntimeError, ValueError):
+            # No rank published: a cache built outside a scheduler.
+            first_rank = True
+        if first_rank:
+            logger.warning(
+                "--enable-swa-tail-window-protection has no effect: %s.", reason
+            )
+        return False
+
+    def warn_swa_tail_window_failure(self, where: str, error: Exception) -> None:
+        """Log, once per step kind, a policy step that failed; the caller goes
+        on without the policy for that step."""
+        if where in self._swa_tail_window_failures_logged:
+            return
+        self._swa_tail_window_failures_logged.add(where)
+        logger.warning(
+            "SWA tail-window protection: %s failed, continuing without it for "
+            "this step: %r",
+            where,
+            error,
+        )
+
+    def _swa_tail_window(self) -> Optional[SWAComponent]:
+        return self.tree_core.component_of(TREE_WINDOW)
+
+    def _protect_swa_checkpoint_tail(self, req: Req, up_to: int) -> None:
+        """Mark the node a checkpoint left the request on when the checkpoint
+        reached at most one token past the prompt: a prompt end or a prefill
+        chunk frontier, never decoded output."""
+        if not self.swa_tail_window_protection:
+            return
+        try:
+            if up_to is None or up_to > len(req.origin_input_ids) + 1:
+                return
+            tree_core = self.tree_core
+            protect_tail(
+                tree_core.root_node,
+                tree_core._node_arena.get(req.last_node),
+                self._swa_tail_window,
+            )
+        except Exception as e:
+            self.warn_swa_tail_window_failure("checkpoint mark", e)
+
+    def _protect_swa_match_end(
+        self, params: MatchPrefixParams, result: MatchResult
+    ) -> None:
+        """Mark the deepest node a request's non-empty match accepted: a
+        demonstrated fork point."""
+        if not self.swa_tail_window_protection:
+            return
+        try:
+            if params.req is None:
+                return
+            if (result.device_prefix_len or 0) + (result.host_hit_length or 0) <= 0:
+                return
+            tree_core = self.tree_core
+            protect_match_end(
+                tree_core.root_node,
+                tree_core._node_arena.get(result.best_match_node),
+            )
+        except Exception as e:
+            self.warn_swa_tail_window_failure("match mark", e)
 
     def _checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         # A finished request hands its component state (mamba) to the tree
@@ -2695,6 +2795,10 @@ class UnifiedRadixCache(BasePrefixCache):
             BackupKV(node_ids=[node_id]), write_back=True
         )
         if written is None:
+            if self.swa_tail_window_protection and self.ongoing_write_through:
+                # Settle the write acks still pending before the caller goes
+                # on to free device state.
+                self.writing_check(write_back=True)
             return False
         self.writing_check(write_back=True)
         return True

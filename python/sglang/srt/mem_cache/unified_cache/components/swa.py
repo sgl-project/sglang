@@ -46,6 +46,11 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
     next_component_uuid,
     windows_stand_alone,
 )
+from sglang.srt.mem_cache.unified_cache.swa_tail_window import (
+    HOST_SKIP_POOL_FRACTION,
+    HOST_WALK_MAX_RESTARTS,
+    holds_tail_window,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -712,6 +717,14 @@ class SWAComponent(TreeComponent):
                 self.component_type
             ].get_lru_no_lock()
 
+    def _protects_tail_windows(self) -> bool:
+        """Whether this walk applies --enable-swa-tail-window-protection; the
+        session-aware walks keep their own order."""
+        return (
+            self.cache.swa_tail_window_protection
+            and not self.tree_core.enable_session_radix_cache
+        )
+
     def _evict_device_next_node(
         self,
         tracker: dict[ComponentType, int],
@@ -719,13 +732,46 @@ class SWAComponent(TreeComponent):
         host_frees: dict[ComponentType, list[torch.Tensor]],
         cache_actions: list[CacheAction | ComponentAction],
     ) -> NodeId | InternalStateBackup | None:
+        if self._protects_tail_windows():
+            try:
+                return self._evict_device_step(
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions,
+                    back_up_tail_windows=True,
+                )
+            except AssertionError:
+                raise
+            except Exception as e:
+                # The step is retried without the policy.
+                self.cache.warn_swa_tail_window_failure("device eviction", e)
+        return self._evict_device_step(
+            tracker,
+            device_frees,
+            host_frees,
+            cache_actions,
+            back_up_tail_windows=False,
+        )
+
+    def _evict_device_step(
+        self,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+        host_frees: dict[ComponentType, list[torch.Tensor]],
+        cache_actions: list[CacheAction | ComponentAction],
+        *,
+        back_up_tail_windows: bool,
+    ) -> NodeId | InternalStateBackup | None:
         """Advance one device-eviction step and return a leaf, if selected.
 
         An internal tombstone is one complete step so the caller can apply its
         pending frees and recheck allocator capacity before the next mutation.
         If the previous node's eviction removed the cursor, the walk resumes
         from the partition sentinel with session refs on, else it restarts at
-        the LRU tail.
+        the LRU tail. With ``back_up_tail_windows`` a protected window (see
+        swa_tail_window.py) is backed up to host before its tombstone even
+        when the node's Full KV is already there.
         """
         ct = self.component_type
         lru = self.tree_core.lru_lists[ct]
@@ -762,8 +808,11 @@ class SWAComponent(TreeComponent):
             and self.tree_core.is_write_back
             and self.tree_core.has_swa_host_pool
             and cd.host_value is None
-            and not x.backuped
             and x.component_data[BASE_COMPONENT_TYPE].value is not None
+            and (
+                not x.backuped
+                or (back_up_tail_windows and holds_tail_window(x, self))
+            )
         ):
             # Reserve the whole unbacked window, not just this victim, before
             # its best-effort host backup and resumed internal tombstone.
@@ -1444,8 +1493,16 @@ class SWAComponent(TreeComponent):
     ) -> None:
         """Evict SWA host resources.
         Internal nodes: private tombstone (free SWA host only).
-        Host leaves: atomic eviction via _evict_host_leaf."""
+        Host leaves: atomic eviction via _evict_host_leaf.
+        A first pass may spare protected windows (see swa_tail_window.py);
+        this walk evicts whatever it left short."""
         ct = self.component_type
+        if self._protects_tail_windows():
+            self._evict_host_sparing_tail_windows(
+                num_tokens, tracker, device_frees, host_frees, cache_actions
+            )
+            if tracker[ct] >= num_tokens:
+                return
         host_lru = self.tree_core.host_lru_lists[ct]
         enabled = self.tree_core.enable_session_radix_cache
         if enabled:
@@ -1489,6 +1546,78 @@ class SWAComponent(TreeComponent):
                 x = x_next
         if enabled:
             host_lru.cursor_end()
+
+    def _evict_host_sparing_tail_windows(
+        self,
+        num_tokens: int,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+        host_frees: dict[ComponentType, list[torch.Tensor]],
+        cache_actions: list[CacheAction | ComponentAction],
+    ) -> None:
+        """The host walk, skipping internal protected windows until they total
+        HOST_SKIP_POOL_FRACTION of the host pool. Host leaves are still
+        evicted whole, Full KV included."""
+        ct = self.component_type
+        tree_core = self.tree_core
+        host_lru = tree_core.host_lru_lists[ct]
+        pool = self._swa_kv_pool_host
+        # A host pool view without a size spares nothing.
+        skip_budget = (
+            int(HOST_SKIP_POOL_FRACTION * (getattr(pool, "size", 0) or 0))
+            if pool is not None
+            else 0
+        )
+        skipped = 0
+        skipped_ids: set[NodeId] = set()
+        restarts = 0
+        x = host_lru.get_lru_no_host_lock()
+        while tracker[ct] < num_tokens:
+            if x is None:
+                break
+            if not host_lru.in_list(x):
+                # A cascade removed the precomputed successor: restart at the
+                # LRU end, passing over the windows already spared.
+                restarts += 1
+                if restarts > HOST_WALK_MAX_RESTARTS:
+                    break
+                x = host_lru.get_lru_no_host_lock()
+                continue
+            x_next = host_lru.get_prev_no_host_lock(x)
+            cd = x.component_data[ct]
+            if x in tree_core.evictable_host_leaves:
+                tree_core._evict_host_leaf(
+                    x, tracker, device_frees, host_frees, cache_actions=cache_actions
+                )
+            else:
+                assert cd.host_value is not None
+                if x.id in skipped_ids:
+                    x = x_next
+                    continue
+                if skipped < skip_budget and holds_tail_window(x, self):
+                    skipped += len(cd.host_value)
+                    skipped_ids.add(x.id)
+                    x = x_next
+                    continue
+                tree_core._evict_component_and_detach_lru(
+                    x,
+                    self,
+                    target=EvictLayer.HOST,
+                    tracker=tracker,
+                    device_frees=device_frees,
+                    host_frees=host_frees,
+                    cache_actions=cache_actions,
+                )
+                tree_core._cascade_evict(
+                    x,
+                    self,
+                    tracker,
+                    device_frees=device_frees,
+                    host_frees=host_frees,
+                    target=EvictLayer.HOST,
+                    cache_actions=cache_actions,
+                )
+            x = x_next
 
     def free_host_values(self, host_values: list[torch.Tensor]) -> None:
         if self._swa_kv_pool_host is None:

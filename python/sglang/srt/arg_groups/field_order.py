@@ -617,5 +617,6 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_overflow_age_forwards",
     "enable_scheduler_async_logging",
     "hicache_load_block_quota",
+    "enable_swa_tail_window_protection",
 )
 # fmt: on
