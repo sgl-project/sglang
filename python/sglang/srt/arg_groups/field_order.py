@@ -351,10 +351,6 @@ POSITIONAL_FIELD_ORDER = (
     "linear_replayssm_cache_len",
     "enable_linear_replayssm_spec",
     "enable_hierarchical_cache",
-    "hicache_prefill_admission",
-    "hicache_prefill_min_ready_tokens",
-    "hicache_prefill_min_tokens",
-    "hicache_prefill_max_tokens",
     "hicache_host_memory_mode",
     "hicache_ratio",
     "hicache_size",
@@ -612,5 +608,9 @@ POSITIONAL_FIELD_ORDER = (
     "disable_mamba_decode_tracking",
     "allowed_local_media_paths",
     "disaggregation_decode_radix_cache_prompt_only",
+    "hicache_prefill_admission",
+    "hicache_prefill_min_ready_tokens",
+    "hicache_prefill_min_tokens",
+    "hicache_prefill_max_tokens",
 )
 # fmt: on
