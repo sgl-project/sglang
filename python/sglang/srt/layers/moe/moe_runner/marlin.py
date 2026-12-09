@@ -92,7 +92,6 @@ def fused_experts_none_to_marlin(
 ) -> StandardCombineInput:
     from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import fused_marlin_moe
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
-    from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
     hidden_states = dispatch_output.hidden_states
     topk_output = dispatch_output.topk_output
@@ -120,10 +119,6 @@ def fused_experts_none_to_marlin(
         raise ValueError(
             f"Unsupported Marlin MoE activation: {runner_config.activation}"
         )
-
-    # Use a per-call workspace so captured graphs cannot alias Marlin's
-    # inter-block reduction locks and deadlock during capture.
-    workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
 
     marlin_hidden_states = hidden_states
     # Avoid aliasing the MoE input buffer until Marlin output semantics are
@@ -163,7 +158,9 @@ def fused_experts_none_to_marlin(
         w2_global_scale=quant_info.w2_global_scale,
         w1_bias=quant_info.w13_bias,
         w2_bias=quant_info.w2_bias,
-        workspace=workspace,
+        # None: fused_marlin_moe allocates a per-call workspace (so captured graphs
+        # cannot alias Marlin's inter-block reduction locks) only on the paths that use one.
+        workspace=None,
         num_bits=quant_info.weight_bits,
         is_k_full=quant_info.is_k_full,
         inplace=marlin_inplace,
