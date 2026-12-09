@@ -104,3 +104,5 @@ python script/eval_policy_client_lingbotvla.py --config policy/ACT/deploy_policy
 ```
 
 The upstream client runs 100 episodes per task. For a split deployment, forward the policy server's loopback port to the simulation host. The simulator needs working NVIDIA Vulkan graphics, not just CUDA for the policy.
+
+To compare server options on identical episodes, use [`benchmark/robotwin`](https://github.com/sgl-project/sglang/tree/main/benchmark/robotwin). It pins the scene seed, instruction, and initial noise of every episode and reports the paired success-rate difference with a confidence interval. On 1,000 paired `demo_clean` episodes on one RTX PRO 6000 Blackwell, FP32 with ten steps succeeded on 92.5%, with five steps on 93.4%, with three steps on 92.8%, and with `--batching-max-size 4` on 93.0%. BF16 succeeded on 87.6%, 4.9 points below FP32 (95% CI 3.1 to 6.8).
