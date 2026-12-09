@@ -5,6 +5,7 @@ import warnings
 from unittest.mock import patch
 
 import xgrammar as xgr
+
 from sglang.srt.entrypoints.openai.protocol import (
     Function,
     Tool,
@@ -5825,6 +5826,7 @@ class TestGetStructureConstraint(unittest.TestCase):
 
     def test_inkling_auto_constrains_json_after_tool_trigger(self):
         import xgrammar as xgr
+
         from sglang.srt.parser.inkling_tokenizer import INKLING_SPECIAL_TOKEN_IDS
 
         parser = self._make_parser("inkling", strict=False)
@@ -6098,6 +6100,11 @@ class TestGemma4Detector(CustomTestCase):
                 {"location": "Paris, France", "unit": "celsius"},
             ),
             ('refs:[see [1]<|"|>]', {"refs": ["see [1]"]}),
+            ('refs:see [1]<|"|>', {"refs": "see [1]"}),
+            (
+                'code:print(x[0])<|"|>,lang:<|"|>py<|"|>',
+                {"code": "print(x[0])", "lang": "py"},
+            ),
             (
                 'location:42<|"|>,unit:<|"|>celsius<|"|>',
                 {"location": "42", "unit": "celsius"},

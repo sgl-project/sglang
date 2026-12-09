@@ -212,7 +212,8 @@ def _parse_gemma4_args(args_str: str) -> dict:
         # Bare value (number, boolean, etc.)
         else:
             val_start = i
-            while i < n and args_str[i] not in (",", "}", "]"):
+            # A closing bracket here can be part of a bare string.
+            while i < n and args_str[i] not in (",", "}"):
                 i += 1
             if i < n and args_str[i] == ",":
                 # A lone closing delimiter can mark a string containing commas.
