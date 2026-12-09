@@ -366,6 +366,14 @@ def handle_environment_variables(server_args: Any):
             "--enable-deepseek-v4-fp4-indexer requires SM100, SM120, or gfx95 GPUs "
             "with FP4 indexer support."
         )
+    # Not in the DeepSeek V4 model hook: speculative, CP, HiCache and SWA bounded
+    # replay are final only here, and a non-V4 model with the flag is rejected too.
+    if cfg.kv_cache_dtype == "bfloat16" or cfg.enable_bf16_indexer:
+        from sglang.srt.arg_groups.deepseek_v4_hook import (
+            validate_deepseek_v4_bf16_cache,
+        )
+
+        validate_deepseek_v4_bf16_cache(server_args)
     if cfg.enable_fp4_indexer and not get_platform().is_sm100:
         raise ValueError(
             "--enable-fp4-indexer requires SM100 GPUs with FP4 indexer support."

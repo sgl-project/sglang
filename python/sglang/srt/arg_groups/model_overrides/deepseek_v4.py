@@ -20,7 +20,7 @@ DSV4_PAGE_SIZE = 256
 DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO = 0.1
 
 
-@_register_for("DeepseekV4ForCausalLM")
+@_register_for("DeepseekV4ForCausalLM", "NexN3ForCausalLM")
 def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
     """Attention, page and MoE defaults; the rest lives in deepseek_v4_hook."""
     cfg = resolving_view(server_args)

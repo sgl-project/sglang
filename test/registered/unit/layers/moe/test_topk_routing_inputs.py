@@ -233,6 +233,20 @@ class TestTopKRoutingInputs(CustomTestCase):
                 output = router(self.hidden, self.logits, torch.arange(4))
         self.assertEqual(output.topk_ids.tolist(), [[2, 0], [0, 3], [-1, -1], [-1, -1]])
 
+    def test_softmax_noaux_refuses_the_grouped_router(self):
+        """Grouped routing would score softmax_noaux as sigmoid; the ungrouped
+        router the V4 runtime builds must accept it."""
+        with self.assertRaisesRegex(NotImplementedError, "softmax_noaux"):
+            TopK(
+                top_k=2,
+                layer_id=0,
+                use_grouped_topk=True,
+                num_expert_group=1,
+                topk_group=1,
+                scoring_func="softmax_noaux",
+            )
+        self._router(scoring_func="softmax_noaux")
+
     def test_vision_router_maps_routed_columns_and_masks_shared_rows_last(self):
         router = self._router(
             num_fused_shared_experts=1,

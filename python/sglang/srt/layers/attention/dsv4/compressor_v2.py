@@ -205,6 +205,8 @@ class CompressorBackendMixin:
                 kv_scale_cache = token_to_kv_pool.get_index_k_fp4_scale_buffer(layer_id)
             else:
                 kv_cache = token_to_kv_pool.get_index_k_with_scale_buffer(layer_id)
+                # BF16 indexer: unpadded 128-value BF16 rows in the c4 index-K pool.
+                bf16_store = token_to_kv_pool.use_bf16_indexer
         elif is_unified_kv_triton():
             kv_cache = token_to_kv_pool.get_unified_kv(layer_id)
             page_size = 1
@@ -224,6 +226,8 @@ class CompressorBackendMixin:
             page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             # The pool's page format (V4, or the V4.1 fp8 / fp4 layouts).
             kv_layout = token_to_kv_pool.get_extra_key_layout(layer_id)
+            # BF16 main KV: whole-head BF16 rows in the paged c4 / c128 pool.
+            bf16_store = token_to_kv_pool.main_kv_bf16
             if hasattr(compress_kv_pool, "translate_loc_to_hisparse_device"):
                 out_loc = compress_kv_pool._translate_loc_to_hisparse_device(out_loc)
         self._forward_compress_all_in_one(

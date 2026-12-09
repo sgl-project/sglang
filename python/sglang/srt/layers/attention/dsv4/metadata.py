@@ -193,6 +193,8 @@ class PagedIndexerMetadata:
     rows_per_request: int = 1
     # Schedule DeepGEMM's current paged API: varlen rows grouped by request indices.
     deep_gemm_varlen: bool = False
+    # BF16 index K: logits come from an in-tree kernel, so no DeepGEMM schedule.
+    use_bf16_indexer: bool = False
     # A list when the dynamic-budget forward is row-chunked: one schedule per chunk.
     deep_gemm_metadata: Any = field(init=False, repr=False)
     # The request of each query row of a chunk (all rows if unchunked) when the
@@ -216,6 +218,16 @@ class PagedIndexerMetadata:
             is_hip() or is_xpu() or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
         ) and not self.force_deep_gemm_metadata:
             self.deep_gemm_metadata = None
+        elif self.use_bf16_indexer:
+            self.deep_gemm_metadata = None
+            num_rows = self.compressed_seq_lens.shape[0]
+            self.mqa_logits_budget_bytes = self._mqa_logits_budget(num_rows=num_rows)
+            self.rows_per_chunk = plan_indexer_row_chunks(
+                num_rows=num_rows,
+                num_cols=self.max_compressed_seq_len,
+                budget_bytes=self.mqa_logits_budget_bytes,
+                sm120_row_cap=None,
+            )
         else:
             import deep_gemm
 
@@ -383,7 +395,7 @@ class PagedIndexerMetadata:
         chunked = isinstance(self.deep_gemm_metadata, list) or isinstance(
             other.deep_gemm_metadata, list
         )
-        if is_hip() or chunked:
+        if is_hip() or chunked or self.use_bf16_indexer:
             copy_fields = ["page_table", "compressed_seq_lens"]
             assign_fields = ["deep_gemm_metadata", "deep_gemm_indices", "nonpaged_plan"]
         else:
@@ -412,6 +424,7 @@ class PagedIndexerMetadata:
                 "use_topk_v2",
                 "rows_per_request",
                 "deep_gemm_varlen",
+                "use_bf16_indexer",
             ],
             copy_fields=copy_fields,
             assign_fields=assign_fields,
