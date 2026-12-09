@@ -38,12 +38,10 @@ logger = logging.getLogger(__name__)
 # Fixed margin on top of the measured worst-shape transient: allocator
 # fragmentation across batch shapes, lazily allocated communication buffers,
 # overlapped batches in flight and sampling variants the replays do not reach.
-# 2 GiB costs under 1% of the KV pool on a 275 GB device.
 POST_CAPTURE_FIXED_MARGIN_GB = 2.0
 
 
 def allocator_expandable_segments() -> bool:
-    """Whether the CUDA caching allocator was configured with expandable segments."""
     conf = ",".join(
         os.environ.get(name, "")
         for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
@@ -96,14 +94,13 @@ def compute_post_capture_kv_resize(
         cpu_group=get_parallel().world_group.cpu_group,
     )
     if caller_supplied(model_runner.server_args, "mem_fraction_static"):
-        # An explicit fraction keeps its meaning: memory outside it stays free.
         headroom_gb = model_runner.pre_model_load_memory * (
             1 - model_runner.mem_fraction_static
         )
         headroom_source = "--mem-fraction-static"
     else:
-        # The replays' blocks stay cached, which the free reading above already
-        # excludes; keep their size again plus a fixed margin for the rest.
+        # The free reading above empties the cache first, so the replays' blocks
+        # are back in it; keep their size plus a fixed margin for the rest.
         headroom_gb = (
             model_runner.post_capture_transient_bytes / (1 << 30)
             + POST_CAPTURE_FIXED_MARGIN_GB

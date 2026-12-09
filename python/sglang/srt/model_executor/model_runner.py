@@ -500,9 +500,7 @@ class ModelRunner:
         self._sampling_observer: Optional[SamplingObserver] = None
         self._forward_observer: Optional[ForwardObserver] = None
         self.sampling_prewarm_result = SamplingPrewarmResult()
-        # Allocator growth of the worst captured shapes, measured after capture.
         self.post_capture_transient_bytes = 0
-        # Worst shapes whose graph rejected the warmup batch (phase, size).
         self.post_capture_unreplayable_shapes: list[tuple[str, int]] = []
 
         self.init_startup_observability()

@@ -178,8 +178,6 @@ def record_foreign_defaults(
 
 
 def caller_supplied(server_args: Any, field: str) -> bool:
-    """Whether the launch input set ``field`` itself, before any resolution
-    handler declared a value for it."""
     return server_args._raw_input[field] is not None
 
 
@@ -2209,15 +2207,10 @@ def should_report_expert_balancedness(server_args: Any) -> bool:
 
 
 def record_post_capture_kv_sizing_plan(server_args: Any, planned: bool) -> None:
-    """Store the launch's single post-capture KV sizing decision."""
     server_args._post_capture_kv_sizing_plan = planned
 
 
 def post_capture_kv_sizing_plan(server_args: Any) -> bool:
-    """The decision mem_fraction_static was derived from.
-
-    Fails loudly when the inputs no longer give the same answer: the fraction
-    would then reserve memory for the wrong sizing path."""
     planned = server_args._post_capture_kv_sizing_plan
     current = post_capture_kv_sizing_planned(server_args)
     if planned != current:

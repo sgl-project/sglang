@@ -343,9 +343,7 @@ def handle_gpu_memory_settings(server_args: Any):
 
 
 def handle_mem_fraction_static(server_args: Any):
-    """Decide post-capture KV sizing once and derive mem_fraction_static from it.
-
-    Runs after every hook that changes the decision's inputs (model attention
+    """Runs after every hook that changes the decision's inputs (model attention
     defaults, backend fallbacks, CUDA graph backends and buckets, prefill CP),
     so the fraction and the runtime KV pool rely on the same decision.
     """
