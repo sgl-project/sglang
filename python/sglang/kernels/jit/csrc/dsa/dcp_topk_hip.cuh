@@ -460,14 +460,15 @@ __global__ __launch_bounds__(kThreads) void dcp_local_merge_kernel(
       });
 }
 
-// dsa_dcp_sharded._localize_compact_kernel on the block's slots (LDS `sl`, all kTopK written): this
+// dsa_dcp_sharded._localize_compact_kernel on the block's slots (LDS, all kTopK written): this
 // rank's rows (slot % kWorld == rank, as slot // kWorld) first in slot order, -1 after, and their count.
 // Thread t takes slots 2t and 2t + 1, so one exclusive scan of the owned counts gives every rank.
 template <int kWorld>
-SGL_DEVICE void localize_compact(const int32_t* sl, int rank, Smem& sm, int32_t* lo, int32_t* lens, int64_t row) {
+SGL_DEVICE void
+localize_compact(const int32_t* slots, int rank, Smem& sm, int32_t* local_row, int32_t* lens, int64_t row) {
   static_assert(kTopK == 2 * kThreads, "two slots a thread");
   const int e0 = 2 * static_cast<int>(threadIdx.x);
-  const int32_t x0 = sl[e0], x1 = sl[e0 + 1];
+  const int32_t x0 = slots[e0], x1 = slots[e0 + 1];
   const uint32_t own0 = (x0 >= 0 && x0 % kWorld == rank) ? 1u : 0u;
   const uint32_t own1 = (x1 >= 0 && x1 % kWorld == rank) ? 1u : 0u;
   uint32_t before, unused_b, n, unused_t;
@@ -475,8 +476,8 @@ SGL_DEVICE void localize_compact(const int32_t* sl, int rank, Smem& sm, int32_t*
   const uint32_t d0 = own0 ? before : n + e0 - before;
   const uint32_t b1 = before + own0;
   const uint32_t d1 = own1 ? b1 : n + (e0 + 1) - b1;
-  lo[d0] = own0 ? x0 / kWorld : -1;
-  lo[d1] = own1 ? x1 / kWorld : -1;
+  local_row[d0] = own0 ? x0 / kWorld : -1;
+  local_row[d1] = own1 ? x1 / kWorld : -1;
   if (threadIdx.x == 0) lens[row] = static_cast<int32_t>(n);
 }
 
@@ -495,7 +496,7 @@ __global__ __launch_bounds__(kThreads) void dcp_global_slots_kernel(
     int32_t* __restrict__ local_lens = nullptr) {
   using Keys = CandidateKeys<kWorld>;
   __shared__ Smem sm;
-  __shared__ int32_t sl[kLocalize ? kTopK : 1];
+  __shared__ int32_t slots[kLocalize ? kTopK : 1];
   const int tid = threadIdx.x;
   const int row = blockIdx.x;
   const int len = global_lens[row];
@@ -526,21 +527,21 @@ __global__ __launch_bounds__(kThreads) void dcp_global_slots_kernel(
       sm,
       [&](uint32_t e, uint32_t, int j) {
         const int c = j * kThreads + tid;
-        int32_t v = -1;
+        int32_t slot = -1;
         if (c / kTopK == rank) {
           const int p = pos[c % kTopK];
-          v = pt[p / span] * span + p % span;
+          slot = pt[p / span] * span + p % span;
         }
-        o[e] = v;
-        if constexpr (kLocalize) sl[e] = v;
+        o[e] = slot;
+        if constexpr (kLocalize) slots[e] = slot;
       },
       [&](int e) {
         o[e] = -1;
-        if constexpr (kLocalize) sl[e] = -1;
+        if constexpr (kLocalize) slots[e] = -1;
       });
   if constexpr (kLocalize) {
     lds_barrier();
-    localize_compact<kWorld>(sl, rank, sm, local_out + static_cast<int64_t>(row) * kTopK, local_lens, row);
+    localize_compact<kWorld>(slots, rank, sm, local_out + static_cast<int64_t>(row) * kTopK, local_lens, row);
   }
 }
 
