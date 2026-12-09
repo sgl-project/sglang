@@ -1795,18 +1795,11 @@ class ModelRunner:
         return ModelRole.DRAFT if self.is_draft_worker else ModelRole.TARGET
 
     def model_context(self):
-        """Select the per-model values of this runner's current model.
-
-        Values come from the entry resolved for the runner's role before its
-        model was built (none without one); the previous values are restored
-        on exit, including on exceptions.
-        """
+        """Select this runner's resolved entry and restore prior values on exit, even on error."""
         return get_model().override(**entry_leaf_values(self._execution_config()))
 
     def weight_update_scope(self):
-        """The scope a weight update of this runner runs in: its model scope,
-        which selects the MoE choices its layers were built with, since
-        post-processing prepares the reloaded weights for them."""
+        """Select this runner's model values for weight restore, loading, and post-processing."""
         return self.model_context()
 
     # Resolved here, once, only for a runner whose process installed no table
