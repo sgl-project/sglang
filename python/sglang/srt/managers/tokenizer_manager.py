@@ -1024,6 +1024,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.is_pause_cond = asyncio.Condition()
         # Future for awaiting pause/continue broadcast confirmation
         self._pause_continue_future: Optional[asyncio.Future] = None
+        # Serializes checkpoint prepare and restore within this process.
+        self.checkpoint_lock = asyncio.Lock()
+        # Whether the last checkpoint reply had a rank outside RUNNING, so
+        # continue_generation only asks the scheduler after a prepare.
+        self.checkpoint_active = False
 
         # Shrink admission gate, scoped to the slots that are leaving.
         self._elastic_shrink_pause_event = asyncio.Event()
@@ -1961,7 +1966,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return
         attn_chunk = self.model_config.attention_chunk_size
         sliding_window = self.model_config.sliding_window_size
-        budget_ratio = get_schedule().shortest_prefill_budget_min_ratio
         if (
             attention_backends()[0] != "triton"
             or get_schedule().page_size != 1
@@ -1976,19 +1980,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             or get_exec().deterministic.enable_deterministic_inference
             or get_parallel().attn_dcp_size > 1
             or get_exec().overlap.enable_two_batch_overlap
-            or (
-                get_schedule().shortest_prefill_boundary_halving_chunks
-                and (budget_ratio is None or 0 < budget_ratio < 1)
-            )
         ):
             raise ValueError(
                 "bidir_prefix_len requires --attention-backend triton with "
                 "--page-size 1 and no sliding-window or "
                 "chunked local attention, without "
-                "--enable-deterministic-inference, DCP, "
-                "--enable-two-batch-overlap, or a "
-                "--shortest-prefill-boundary-halving-chunks prefill token "
-                "budget."
+                "--enable-deterministic-inference, DCP, or "
+                "--enable-two-batch-overlap."
             )
         memory = get_memory()
         if memory.enable_flexkv or memory.radix_cache_backend == "flexkv":
@@ -3382,6 +3380,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await asyncio.sleep(1.0)
 
     async def continue_generation(self, obj: ContinueGenerationReqInput):
+        await self._refuse_continue_during_checkpoint()
         if self.tokenizer_ipc_name is not None:
             await self._pause_continue_through_router(obj)
             return
