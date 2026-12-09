@@ -25,7 +25,6 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
 )
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import (
     draft_model_build_scope,
     speculative_moe_a2a_backend_context,
@@ -799,28 +798,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
 
         with canary_outside_ctx:
-            runner = self.cuda_graph_runner
-            chain = None
-            if _is_npu and isinstance(runner, EAGLEDraftCudaGraphRunner):
-                # Participate in TP admission even if this rank cannot use a graph.
-                chain = self.draft_runtime.replay_draft_graph(
-                    runner=runner,
-                    batch=batch,
-                    forward_batch=forward_batch,
-                    can_run_graph=can_run_decode_cuda_graph,
-                )
-            step_forward = None
-            if chain is None:
-                step_forward = self.draft_runtime.select_draft_step_forward(
-                    runner=runner, forward_batch=forward_batch
-                )
-            if chain is not None:
-                parent_list = self._topk1_parents_prealloc[: chain.shape[0]]
-                top_scores_index = self._topk1_score_indices_prealloc[: chain.shape[0]]
-                draft_tokens, draft_probs = chain, None
-            elif can_run_decode_cuda_graph and step_forward is None:
+            # Run draft
+            if can_run_decode_cuda_graph:
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
-                    runner.execute(forward_batch)
+                    self.cuda_graph_runner.execute(forward_batch)
                 )
                 if draft_probs is not None:
                     # draft_probs is the one graph output read after the target
@@ -842,7 +823,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     self.draft_forward(
                         forward_batch,
                         greedy=forward_batch.sampling_info.facts.all_greedy,
-                        step_forward=step_forward,
                     )
                 )
 
@@ -871,13 +851,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return verify_input, parent_list, top_scores_index
         return verify_input
 
-    def draft_forward(
-        self,
-        forward_batch: ForwardBatch,
-        *,
-        greedy: bool,
-        step_forward: Optional[Callable[[ForwardBatch], LogitsProcessorOutput]] = None,
-    ):
+    def draft_forward(self, forward_batch: ForwardBatch, *, greedy: bool):
         # Parse args
         spec_info: EagleDraftInput = forward_batch.spec_info
         if forward_batch.forward_mode.is_idle():
@@ -994,11 +968,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     ),
                     canary_index_ctx,
                 ):
-                    logits_output = (
-                        self.draft_runner.forward(forward_batch).logits_output
-                        if step_forward is None
-                        else step_forward(forward_batch)
-                    )
+                    logits_output = self.draft_runner.forward(
+                        forward_batch
+                    ).logits_output
                 maybe_detect_nan(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )

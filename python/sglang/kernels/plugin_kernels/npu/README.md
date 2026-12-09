@@ -36,15 +36,11 @@ fallback graph. Replay uses an existing matching session and takes a TP-wide
 route decision before model execution begins. Execution failures propagate to
 the caller.
 
-A `nextn` binding supplies an `EagleDraftRuntime` for draft decode. The NPU
-worker calls `replay_draft_graph(*, runner, batch, forward_batch, can_run_graph)`
-before native draft execution. `can_run_graph` carries the host's graph
-eligibility decision for this rank. The provider uses the runner and batch to
-select a matching session. The worker also calls the method when
-`can_run_graph` is false so the provider can participate in TP admission.
-
-The default implementation returns `None`, which lets SGLang run native draft.
-A successful replay returns the seed and recurrent token IDs in a tensor of
-shape `[batch_size, speculative_num_steps]` for the standard EAGLE verify path.
+A `nextn` binding can install its draft runtime when it creates the draft
+graph backend. The Ascend provider uses the existing EAGLE round lifecycle
+for admission and returns the standard draft outputs from the backend's
+fused replay. In stepwise mode, the provider selects a single-step session
+once per round and supplies logits to the stock draft loop and sampler.
+If the provider declines, SGLang uses its native graph or eager path.
 Prefill and draft extend use native execution. The Ascend provider enables
 fused draft decode when `SGLANG_NPU_FUSE_DRAFT_DECODE=1`. Its default is `0`.
