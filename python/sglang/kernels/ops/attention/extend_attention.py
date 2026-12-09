@@ -1066,7 +1066,30 @@ def extend_attention_fwd(
             )
         # gfx1250, 1 KV head (TP8), 2048-token window, from 16 requests: one 64-row tile per request (8 tokens x
         # 8 heads, KV read once), 64-key tiles, 8 splits; faster than the default split-KV launch at these batches.
-        wide = _is_gfx1250 and k_extend.shape[1] == 1 and batch_size >= 16
+        kvh = k_extend.shape[1]
+        if _is_gfx1250 and kvh == 1 and batch_size >= 16:
+            splits, block_m, block_n = 8, 64, 64
+        elif not _is_gfx1250 and kvh == 2:
+            # gfx950 TP4 mid-high concurrency: wider Q tiles cut redundant KV loads up to 4x.
+            if batch_size >= 24:
+                splits, block_m, block_n = 8, 64, 64
+            elif batch_size >= 12:
+                splits, block_m, block_n = 8, 32, 64
+            else:
+                splits, block_m, block_n = 8, 16, 128
+        elif not _is_gfx1250 and kvh == 1:
+            # gfx950 TP8 mid-high concurrency: reduce split count and widen Q tiles from bs=16 up.
+            if batch_size >= 48:
+                splits, block_m, block_n = 8, 64, 64
+            elif batch_size >= 24:
+                splits, block_m, block_n = 8, 32, 64
+            elif batch_size >= 16:
+                splits, block_m, block_n = 8, 16, 128
+            else:
+                splits, block_m, block_n = 16, 16, 128
+        else:
+            splits = 8 if kvh == 2 else 16
+            block_m, block_n = 16, 128
         dflash_block_splitkv(
             q_extend,
             k_extend,
@@ -1079,12 +1102,12 @@ def extend_attention_fwd(
             kscale=k_scale,
             vscale=v_scale,
             softmax_scale=sm_scale,
-            splits=8 if k_extend.shape[1] == 2 or wide else 16,
+            splits=splits,
             pv_bf16=True,
             out=o_extend,
             window_left=sliding_window_size,
-            block_m=64 if wide else 16,
-            block_n=64 if wide else 128,
+            block_m=block_m,
+            block_n=block_n,
         )
         return
 

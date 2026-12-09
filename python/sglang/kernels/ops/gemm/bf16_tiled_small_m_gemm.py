@@ -70,10 +70,33 @@ ROW_MAJOR = {
     (8192, 7168, 32): (32, 256, 1, 4, 3),
     (8192, 7168, 64): (32, 256, 1, 4, 3),
     (8192, 7168, 128): (128, 64, 4, 4, 3),
-    # MLP gate/up [14336, 8192] up to 32 rows (40.4 vs 59.3 at 8, 40.4 vs 45.6 at 16, 40.1 vs 46.2 at 32; wider,
-    # hipBLASLt is faster).
+    # MLP gate/up [14336, 8192] up to 64 rows (40.4 vs 59.3 at 8, 40.4 vs 45.6 at 16, 40.1 vs 46.2 at 32,
+    # 43.0-44.9 vs 46.2-46.6 at 48-64).
     (14336, 8192, 16): (64, 256, 1, 4, 3),
     (14336, 8192, 32): (64, 256, 1, 8, 3),
+    (14336, 8192, 64): (64, 128, 1, 4, 3),
+    # TP8 DFlash draft MLP down [8192, 3584] (SK=1, beats tiled+sum 12.0 vs 14.3 at 32, 13.3-14.0 vs 16.5 at 48-64,
+    # 22.1 vs 23.5 hipBLASLt at 128) and gate/up [7168, 8192] (beats tiled+sum 22.8 vs 24.9 at 32, 26.0 vs 28.9 at 64,
+    # 35.4 vs 37.0 at 128).
+    (8192, 3584, 16): (32, 256, 1, 4, 3),
+    (8192, 3584, 32): (32, 256, 1, 4, 3),
+    (8192, 3584, 64): (32, 256, 1, 4, 3),
+    (8192, 3584, 128): (32, 128, 1, 4, 3),
+    (7168, 8192, 16): (32, 256, 1, 4, 3),
+    (7168, 8192, 32): (32, 256, 1, 4, 3),
+    (7168, 8192, 64): (32, 256, 1, 4, 3),
+    (7168, 8192, 128): (64, 128, 2, 4, 3),
+    # TP4 / TP8 DFlash draft context projections: fc [2048/1024, 40960] and TP8 stacked ctx KV [1280, 8192]
+    # (beats hipBLASLt: fc TP4 31.2 vs 43.0 at 32, 35.3 vs 41.7 at 48; fc TP8 17.5 vs 20.3 at 16, 18.8 vs 21.4 at 32;
+    # ctx KV TP8 7.9 vs 11.0 at 16, 8.7 vs 12.3 at 32, 10.4 vs 16.1 at 64).
+    (2048, 40960, 16): (64, 256, 8, 4, 3),
+    (2048, 40960, 32): (64, 256, 8, 4, 3),
+    (2048, 40960, 64): (64, 128, 8, 4, 3),
+    (1024, 40960, 16): (32, 256, 8, 4, 3),
+    (1024, 40960, 32): (64, 128, 16, 4, 3),
+    (1280, 8192, 16): (64, 128, 8, 4, 3),
+    (1280, 8192, 32): (64, 128, 8, 4, 3),
+    (1280, 8192, 64): (64, 128, 8, 4, 3),
 }
 # (N, K, BM) -> per-N-block K-start rotation stride (coprime to the per-split K-tile count, 16 or 32 here) of the
 # long-K launches, so concurrent workgroups stream different K tiles; 0 or absent: the canonical in-order K loop.
@@ -88,6 +111,31 @@ ROW_MAJOR_ROT = {
     (2560, 8192, 128): 3,
     (14336, 8192, 16): 7,
     (14336, 8192, 32): 7,
+    (14336, 8192, 64): 7,
+    (8192, 3584, 128): 5,
+    (7168, 8192, 16): 7,
+    (7168, 8192, 32): 7,
+    (7168, 8192, 64): 7,
+    (7168, 8192, 128): 5,
+    (2048, 40960, 16): 5,
+    (2048, 40960, 32): 5,
+    (2048, 40960, 64): 5,
+    (1024, 40960, 16): 5,
+    (1024, 40960, 32): 5,
+}
+# gfx950 fused gate_up GEMM + SiLU*mul for DFlash draft MLP:
+# (N, K, BM) -> (mode, bn, bk, sk, warps, stages, rot, waves_per_eu)
+# mode == 1: single-kernel _rowmajor_gate_up_silu_mul (BN is gate/up column tile on N // 2)
+# mode == 2: _rowmajor_partial(SK) + fused _sum_partials_silu_mul
+ROW_MAJOR_GATE_UP_SILU = {
+    (14336, 8192, 16): (1, 16, 256, 1, 4, 2, 7, 0),
+    (14336, 8192, 32): (1, 32, 256, 1, 4, 3, 7, 2),
+    (14336, 8192, 64): (1, 32, 128, 1, 4, 3, 7, 2),
+    (14336, 8192, 128): (1, 32, 128, 1, 4, 3, 7, 2),
+    (7168, 8192, 16): (1, 16, 256, 1, 4, 3, 7, 2),
+    (7168, 8192, 32): (1, 16, 256, 1, 4, 3, 7, 2),
+    (7168, 8192, 64): (1, 16, 256, 1, 4, 3, 7, 2),
+    (7168, 8192, 128): (2, 64, 128, 2, 4, 3, 5, 0),
 }
 
 
@@ -183,6 +231,7 @@ try:
     ):
         ROW_MAJOR.update(_GFX1250_ROW_MAJOR)
         FLYDSL.update(_GFX1250_FLYDSL)
+        ROW_MAJOR_GATE_UP_SILU.clear()
 except Exception:
     pass
 
@@ -438,3 +487,143 @@ def rowmajor_gemm_partials(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
         matrix_instr_nonkdim=16,
     )
     return p
+
+
+@triton.jit
+def _rowmajor_gate_up_silu_mul(
+    X,
+    W,
+    Y,
+    M,
+    N_HALF: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    ROT: tl.constexpr,
+):
+    pn = tl.program_id(0)
+    KT: tl.constexpr = K // BK
+    m = tl.arange(0, BM)
+    kk = tl.arange(0, BK)
+    n_g = pn * BN + tl.arange(0, BN)
+    n_u = n_g + N_HALF
+    acc_g = tl.zeros((BM, BN), tl.float32)
+    acc_u = tl.zeros((BM, BN), tl.float32)
+    if ROT > 0:
+        start = (pn * ROT) % KT
+        for i in range(KT):
+            kt = (start + i) % KT
+            k0 = kt * BK
+            a = tl.load(
+                X + m[:, None] * K + (k0 + kk)[None, :], mask=m[:, None] < M, other=0.0
+            )
+            b_gate = tl.load(
+                W + n_g[None, :].to(tl.int64) * K + (k0 + kk)[:, None],
+                cache_modifier=".cg",
+            )
+            b_up = tl.load(
+                W + n_u[None, :].to(tl.int64) * K + (k0 + kk)[:, None],
+                cache_modifier=".cg",
+            )
+            acc_g = tl.dot(a, b_gate, acc_g)
+            acc_u = tl.dot(a, b_up, acc_u)
+    else:
+        ap = X + m[:, None] * K + kk[None, :]
+        b_gate_p = W + n_g[None, :].to(tl.int64) * K + kk[:, None]
+        b_up_p = W + n_u[None, :].to(tl.int64) * K + kk[:, None]
+        for _ in range(KT):
+            a = tl.load(ap, mask=m[:, None] < M, other=0.0)
+            b_gate = tl.load(b_gate_p, cache_modifier=".cg")
+            b_up = tl.load(b_up_p, cache_modifier=".cg")
+            acc_g = tl.dot(a, b_gate, acc_g)
+            acc_u = tl.dot(a, b_up, acc_u)
+            ap += BK
+            b_gate_p += BK
+            b_up_p += BK
+    # Match BF16 gate_up materialization + FP32 SiLU * up.
+    g = acc_g.to(tl.bfloat16).to(tl.float32)
+    u = acc_u.to(tl.bfloat16).to(tl.float32)
+    out = (g * tl.sigmoid(g) * u).to(tl.bfloat16)
+    tl.store(Y + m[:, None] * N_HALF + n_g[None, :], out, mask=m[:, None] < M)
+
+
+@triton.jit
+def _sum_partials_silu_mul(
+    P,
+    Y,
+    M,
+    N_HALF: tl.constexpr,
+    SK: tl.constexpr,
+    B: tl.constexpr,
+):
+    idx = tl.program_id(0) * B + tl.arange(0, B)
+    total = M * N_HALF
+    msk = idx < total
+    row = idx // N_HALF
+    col = idx % N_HALF
+    N: tl.constexpr = 2 * N_HALF
+    off_g = row * N + col
+    off_u = off_g + N_HALF
+    mn = M * N
+    ag = tl.load(P + off_g, mask=msk, other=0.0)
+    au = tl.load(P + off_u, mask=msk, other=0.0)
+    for s in tl.static_range(1, SK):
+        ag += tl.load(P + s * mn + off_g, mask=msk, other=0.0)
+        au += tl.load(P + s * mn + off_u, mask=msk, other=0.0)
+    g = ag.to(tl.bfloat16).to(tl.float32)
+    u = au.to(tl.bfloat16).to(tl.float32)
+    tl.store(Y + idx, (g * tl.sigmoid(g) * u).to(tl.bfloat16), mask=msk)
+
+
+def rowmajor_gate_up_silu_mul_applies(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether ``rowmajor_gate_up_silu_mul(x, weight)`` covers these operands."""
+    return (
+        x.dim() == 2
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.dtype == weight.dtype == torch.bfloat16
+        and 0 < x.shape[0] <= ROW_MAX_M
+        and (*weight.shape, _bm(x.shape[0])) in ROW_MAJOR_GATE_UP_SILU
+        and weight.shape[1] == x.shape[1]
+    )
+
+
+def rowmajor_gate_up_silu_mul(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``SiLU(gate) * up`` from ``x @ weight.T`` where ``weight [2*N_half, K]`` is row-major BF16."""
+    m, k = x.shape
+    n = weight.shape[0]
+    n_half = n // 2
+    bm = _bm(m)
+    mode, bn, bk, sk, warps, stages, rot, wpe = ROW_MAJOR_GATE_UP_SILU[(n, k, bm)]
+    y = torch.empty((m, n_half), device=x.device, dtype=torch.bfloat16)
+    if mode == 1:
+        kwargs = dict(num_warps=warps, num_stages=stages, matrix_instr_nonkdim=16)
+        if wpe > 0:
+            kwargs["waves_per_eu"] = wpe
+        _rowmajor_gate_up_silu_mul[(n_half // bn,)](
+            x, weight, y, m, n_half, k, bm, bn, bk, rot, **kwargs
+        )
+        return y
+    p = torch.empty((sk, m, n), device=x.device, dtype=torch.float32)
+    _rowmajor_partial[(n // bn, sk)](
+        x,
+        weight,
+        p,
+        m,
+        n,
+        k,
+        bm,
+        bn,
+        bk,
+        sk,
+        rot,
+        num_warps=warps,
+        num_stages=stages,
+        matrix_instr_nonkdim=16,
+    )
+    b, nw = _sum_block(m * n_half)
+    _sum_partials_silu_mul[(triton.cdiv(m * n_half, b),)](
+        p, y, m, n_half, sk, b, num_warps=nw
+    )
+    return y
