@@ -402,9 +402,10 @@ class TestGraphPoolBorrow(CustomTestCase):
                     result.write_input_to(output)
                     with pool.graph_pool_replay_scope():
                         graph.replay()
+                    nested = SimpleNamespace(return_flat_raw_top_logprobs=False)
                     SchedulerBatchResultProcessor.move_logprobs_to_cpu(
                         None,
-                        batch=SimpleNamespace(return_logprob=True),
+                        batch=SimpleNamespace(return_logprob=True, reqs=[nested] * 2),
                         logits_output=output,
                     )
                     expected = torch.log_softmax(logits, dim=-1)

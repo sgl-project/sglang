@@ -270,8 +270,11 @@ def get_top_logprobs_chunk(
         log_normalizer: Per-row (max, logsumexp - max) of the logits
         precomputed_topk: (raw fp32 top values, indices) from the fused
             logsumexp+top-k kernel, sorted with lowest-index tie-breaking
-        copy_to_pinned_cpu: Copy gathered results to pinned CPU spans;
-            finalize_input_logprobs converts them to rows after the copy completes.
+        copy_to_pinned_cpu: Copy gathered results to pinned CPU spans
+            asynchronously; otherwise copy them to CPU spans now. Either way
+            each sequence gets one ``[rows, k]`` span per chunk, which
+            finalize_input_logprobs converts to rows for the requests that
+            take rows.
         candidates: Final (values, token ids) of every row, at least
             max(top_k_nums) wide, emitted in place of the top-k
 
@@ -285,14 +288,16 @@ def get_top_logprobs_chunk(
         values_tensor, indices_tensor = _top_logprobs(
             logprobs, max(top_k_nums), log_normalizer, precomputed_topk
         )
+    # Token ids fit int32, the flat arrays' dtype: narrowed here, on the
+    # device, they copy at half the size and need no host pass.
+    indices_tensor = indices_tensor.to(torch.int32)
     if copy_to_pinned_cpu:
         values = async_d2h(values_tensor)
         indices = async_d2h(indices_tensor)
-        rows_avail = values.shape[0]
     else:
-        values = values_tensor.tolist()
-        indices = indices_tensor.tolist()
-        rows_avail = len(values)
+        values = values_tensor.cpu()
+        indices = indices_tensor.cpu()
+    rows_avail = values.shape[0]
 
     next_split_pruned_len = 0
     chunk_rows = _chunk_rows(pruned_lens, split_pruned_len, rows_avail)
@@ -307,14 +312,10 @@ def get_top_logprobs_chunk(
         if hi - lo < pruned_len - done:
             next_split_pruned_len = done + hi - lo
 
-        # Get the top-k logprobs
-        if copy_to_pinned_cpu:
-            # Keep one span per sequence to avoid per-row tensor slicing.
-            val = [values[lo:hi, :k]] if hi > lo else []
-            idx = [indices[lo:hi, :k]] if hi > lo else []
-        else:
-            val = [row[:k] for row in values[lo:hi]]
-            idx = [row[:k] for row in indices[lo:hi]]
+        # One span per sequence: no per-row work here, and none at all for a
+        # request whose rows the scheduler assembles as arrays.
+        val = [values[lo:hi, :k]] if hi > lo else []
+        idx = [indices[lo:hi, :k]] if hi > lo else []
 
         # Append or extend based on whether the sequence was split across chunks
         # Split-sequence continuations extend; everyone else owns a fresh

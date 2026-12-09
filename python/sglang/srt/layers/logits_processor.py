@@ -19,7 +19,7 @@ import logging
 import os
 from contextlib import contextmanager
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -290,6 +290,8 @@ class LogitsProcessorOutput:
     # The logprobs of input tokens.        shape: [#token]
     input_token_logprobs: Optional[torch.Tensor] = None
     # The logprobs and ids of the top-k tokens in input positions.  shape: [#seq, #token, k]
+    # The chunked input logprob path gives each sequence [rows, k] CPU spans
+    # until finalize_input_logprobs turns them into rows.
     input_top_logprobs_val: Optional[List] = None
     input_top_logprobs_idx: Optional[List] = None
     # Per sequence, the [rows, k] float32 host spans of its input candidate
@@ -358,21 +360,41 @@ class LogitsProcessorOutput:
             self.next_token_logits_vocab_shard = None
         return self.next_token_logits
 
-    def finalize_input_logprobs(self) -> None:
-        if self.input_logprobs_copy_done is None:
-            return
-        self.input_logprobs_copy_done.synchronize()
-        self.input_logprobs_copy_done = None
-        # Only borrowed results contain spans within each sequence. Other
-        # producers (including multi-item scoring) keep their existing layout.
-        for sequences in (
-            self.input_top_logprobs_val,
-            self.input_top_logprobs_idx,
-            self.input_token_ids_logprobs_val,
-        ):
-            if sequences is not None:
-                for i, spans in enumerate(sequences):
-                    sequences[i] = [row for span in spans for row in span.tolist()]
+    def finalize_input_logprobs(
+        self, keep_top_logprob_spans: Optional[Sequence[bool]] = None
+    ) -> None:
+        """Wait for the input logprob copies, then turn each sequence's CPU
+        spans into rows. A sequence whose ``keep_top_logprob_spans`` entry is
+        set keeps its top-logprob spans: the scheduler assembles them into
+        flat arrays (``return_flat_raw_top_logprobs``) with no list per row."""
+        borrowed = self.input_logprobs_copy_done is not None
+        if borrowed:
+            self.input_logprobs_copy_done.synchronize()
+            self.input_logprobs_copy_done = None
+            # Only borrowed results contain token-id spans within each
+            # sequence. Other producers (including multi-item scoring) keep
+            # their existing layout.
+            if self.input_token_ids_logprobs_val is not None:
+                for i, spans in enumerate(self.input_token_ids_logprobs_val):
+                    self.input_token_ids_logprobs_val[i] = [
+                        row for span in spans for row in span.tolist()
+                    ]
+        keep = keep_top_logprob_spans
+        for sequences in (self.input_top_logprobs_val, self.input_top_logprobs_idx):
+            if sequences is None:
+                continue
+            assert keep is None or len(keep) == len(sequences)
+            for i, spans in enumerate(sequences):
+                # Rows already: another producer's layout, or finalized.
+                if not (
+                    isinstance(spans, list)
+                    and spans
+                    and isinstance(spans[0], torch.Tensor)
+                ):
+                    continue
+                if keep is not None and keep[i]:
+                    continue
+                sequences[i] = [row for span in spans for row in span.tolist()]
 
 
 def extend_reads_input_logprobs(forward_batch: ForwardBatch) -> bool:
