@@ -94,7 +94,7 @@ def store_fp4_index_k(
 def dcp_paged_logits_grid(dcp_size: int, rows: int) -> dict[str, int]:
     """chunk_k / waves_per_eu of the DCP decode / verify paged logits on gfx950, {} for
     AITER's defaults; a key's score never spans chunks, so the logits keep their bits."""
-    if dcp_size > 1 and 0 < rows <= 128:
+    if dcp_size > 1 and rows <= 128:
         return {"chunk_k": 128, "waves_per_eu": 8}
     return {}
 
