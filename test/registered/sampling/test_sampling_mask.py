@@ -353,6 +353,31 @@ class TestSamplingMaskCapture(CustomTestCase):
         self.assertIsNone(output.next_token_sampling_mask_idx[0])
         self.assertIsNone(output.next_token_sampling_mask_idx[2])
 
+    def test_pytorch_bounded_capture_preserves_replay_logprobs(self):
+        probs = torch.full((1, 4096), 0.13 / 4092, device="cuda")
+        probs[0, :4] = torch.tensor([0.40, 0.25, 0.14, 0.08], device="cuda")
+        with patch(
+            "torch.multinomial", side_effect=lambda p, **_: p.argmax(-1, keepdim=True)
+        ):
+            sampled, bounded = self._sample(probs, "pytorch", top_k=4, top_p=0.9)
+            with patch(
+                "sglang.srt.layers.sampler._try_bounded_sampling_mask_sort",
+                return_value=None,
+            ):
+                ref_sampled, full = self._sample(probs, "pytorch", top_k=4, top_p=0.9)
+        self.assertEqual(bounded.weights.shape[-1], 4)
+        self.assertEqual(full.weights.shape[-1], probs.shape[-1])
+        result = self._materialize(sampled, bounded, [0])
+        reference = self._materialize(ref_sampled, full, [0])
+        self.assertEqual(
+            result.next_token_sampling_mask_idx[0].tolist(),
+            reference.next_token_sampling_mask_idx[0].tolist(),
+        )
+        self.assertEqual(
+            result.next_token_sampling_logprobs[0].tolist(),
+            reference.next_token_sampling_logprobs[0].tolist(),
+        )
+
 
 class SamplingMaskTestMixin:
     @classmethod

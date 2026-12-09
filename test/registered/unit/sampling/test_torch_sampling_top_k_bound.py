@@ -85,23 +85,80 @@ class TestTorchSamplingTopKBound(CustomTestCase):
                 )
                 torch.testing.assert_close(bounded_ids, full_ids, rtol=0, atol=0)
 
-    def test_return_filtered_probs_keeps_full_sort(self):
-        probs = _probs(seed=0)
-        top_ks = torch.full((BATCH_SIZE,), 20, dtype=torch.int32)
-
-        _, filtered_probs, token_ids, _ = top_k_top_p_min_p_sampling_from_probs_torch(
-            probs.clone(),
-            top_ks,
-            torch.ones(BATCH_SIZE),
-            torch.zeros(BATCH_SIZE),
-            False,
-            None,
-            torch.zeros(BATCH_SIZE, dtype=torch.int64),
-            return_filtered_probs=True,
-            max_top_k=20,
+    def test_sampling_mask_capture_preserves_ordered_positive_support(self):
+        distinct = [0.41, 0.22, 0.16, 0.11, 0.07, 0.03]
+        tied = [0.40, 0.18, 0.18, 0.04, 0.18, 0.02]
+        cases = (
+            ("strict", [distinct], [4], [0.48], [0.0], False, True),
+            ("min_p", [distinct], [4], [0.99], [0.4], False, True),
+            (
+                "top_k_tie",
+                [tied, distinct],
+                [2, 3],
+                [1.0, 1.0],
+                [0.0, 0.0],
+                False,
+                False,
+            ),
+            ("top_p_tie", [tied], [4], [0.48], [0.0], False, False),
+            ("top_p_excludes_ties", [tied], [4], [0.3], [0.0], False, True),
+            ("min_p_excludes_ties", [tied], [4], [1.0], [0.6], False, True),
+            ("top_p_margin", [distinct], [4], [0.63], [0.0], False, False),
+            ("seeded", [distinct], [4], [0.48], [0.0], True, False),
         )
-        self.assertEqual(filtered_probs.shape[-1], VOCAB_SIZE)
-        self.assertEqual(token_ids.shape[-1], VOCAB_SIZE)
+        for name, rows, ks, ps, mins, seeded, use_prefix in cases:
+            with self.subTest(case=name):
+                probs = torch.tensor(rows, dtype=torch.float32)
+                top_ks = torch.tensor(ks, dtype=torch.int32)
+                top_ps = torch.tensor(ps, dtype=torch.float32)
+                min_ps = torch.tensor(mins, dtype=torch.float32)
+                seeds = torch.zeros(len(rows), dtype=torch.int64) if seeded else None
+                positions = torch.zeros(len(rows), dtype=torch.int64)
+
+                def run(limit):
+                    return top_k_top_p_min_p_sampling_from_probs_torch(
+                        probs.clone(),
+                        top_ks,
+                        top_ps,
+                        min_ps,
+                        any(mins),
+                        seeds,
+                        positions,
+                        return_filtered_probs=True,
+                        max_top_k=limit,
+                    )
+
+                with (
+                    mock.patch(
+                        "torch.multinomial",
+                        side_effect=lambda p, **_: p.argmax(-1, keepdim=True),
+                    ),
+                    mock.patch(
+                        "sglang.srt.layers.sampler.multinomial_with_seed",
+                        side_effect=lambda logp, *_: logp.argmax(-1, keepdim=True),
+                    ),
+                ):
+                    original = run(None)
+                    candidate = run(max(ks))
+                self.assertEqual(
+                    candidate[1].size(1), max(ks) if use_prefix else probs.size(1)
+                )
+                for a, b in zip(
+                    (original[0], original[3]), (candidate[0], candidate[3])
+                ):
+                    torch.testing.assert_close(a, b, rtol=0, atol=0)
+                for ref_weights, ref_ids, weights, ids in zip(
+                    original[1], original[2], candidate[1], candidate[2]
+                ):
+                    torch.testing.assert_close(
+                        ref_ids[ref_weights > 0], ids[weights > 0], rtol=0, atol=0
+                    )
+                    torch.testing.assert_close(
+                        ref_weights[ref_weights > 0],
+                        weights[weights > 0],
+                        rtol=0,
+                        atol=0,
+                    )
 
 
 if __name__ == "__main__":
