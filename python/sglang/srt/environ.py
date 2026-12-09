@@ -1166,6 +1166,11 @@ class Envs:
     SGLANG_AITER_INTREE_GEMM_TUNE = EnvBool(True)
     # TODO(aiter#6030): remove once ROCm/aiter#6030 is in the aiter pin
     SGLANG_AITER_INTREE_MHC_TILE_M16 = EnvBool(True)
+    # User policy: off keeps the in-tree HC mix (BLAS + Triton, or the FlyDSL fused site).
+    # Set 1 when serving a Qwen4-Exp model (Qwen3.8-Flash-Next, HC = 4) on gfx950 and you
+    # accept mix outputs that differ from that path by bf16 rounding, for the gfx950 Gluon
+    # mix kernels on decode rows past the fused site and on prefill rows. The default stays off.
+    SGLANG_ROCM_GFX950_HC = EnvBool(False)
     # Qwen4-Exp HC sites with <= 128 rows on gfx950: fold the per-branch norm and the
     # inject GEMV into a FlyDSL mix. Off by default: not bit-exact (~1 bf16 ulp).
     SGLANG_ROCM_OPT_QWEN4_FUSED_HC = EnvBool(False)
