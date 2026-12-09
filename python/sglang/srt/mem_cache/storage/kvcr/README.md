@@ -92,7 +92,7 @@ Keys and defaults (ports are bases; each rank adds its DP/TP/CP offset):
   both. Lower abandonment shortens a dead peer's stall; raise both for links
   slower than that rate.
 - `enable_remote_hint` and `publish_inventory` (`false`): see below.
-- `fetch_hinted_trailing` (`false`): let a hint vouch for trailing pools
+- `fetch_hinted_trailing` (`true`): let a hint vouch for trailing pools
   (SWA, Mamba); see below.
 - `enable_telemetry` (`false`): log KVCR's transfer telemetry (see
   Telemetry).
@@ -156,13 +156,20 @@ the request's own event IDs are fetched. A query is advisory; terminal
 delivery decides which pages are usable.
 
 A hint names logical pages, and the inventory advertises only pools that hold
-every page, so by default a trailing pool (SWA, Mamba) counts only pages in
-local DRAM. A replica therefore restores a hinted prefix only up to where it
-last wrote that request's trailing state itself. With `fetch_hinted_trailing`,
-a hinted page counts for trailing pools too, and the window is fetched from the
-peer with the rest of the prefix. If the peer no longer holds it, the hybrid
-prefetch is discarded whole and the request recomputes, as for a hinted full
-page that misses.
+every page, so it cannot prove that the peer holds a trailing pool's (SWA,
+Mamba) window. With `fetch_hinted_trailing` (the default), a hinted page counts
+for trailing pools too, and the window is fetched from the peer with the rest of
+the prefix. If the peer no longer holds it, the hybrid prefetch is discarded
+whole and the request recomputes, as for a hinted full page that misses. With
+it off, trailing pools count only pages in local DRAM, so a replica restores a
+hinted prefix only up to where it last wrote that request's trailing state
+itself, and a request new to the replica restores nothing. The option is an off
+switch until router hints carry trailing-state residency.
+
+Trailing windows are more likely to be present when each pool's
+`local_dram_pool_pages` matches its share of the writes. The default split
+follows the host pools, which can give SWA a much smaller share than SGLang
+writes to it, so its windows age out first.
 
 With an explicit `control_advertise_host`, remote hints also report the
 worker's control endpoint to a router (see below). Without

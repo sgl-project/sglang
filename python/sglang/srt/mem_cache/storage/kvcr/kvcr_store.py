@@ -235,10 +235,13 @@ class KVCRStore(HiCacheStorage):
         if unknown:
             logger.warning("KVCR ignores unknown extra-config keys: %s", unknown)
         self._remote_hint = _bool_option(self._extra, "enable_remote_hint")
-        # Count a router-hinted peer page as present for trailing pools too. A
-        # wrong guess costs one discarded prefetch: hybrid prefetches are
-        # all-or-nothing, as they already are for a hinted full page that misses.
-        self._fetch_hinted_trailing = _bool_option(self._extra, "fetch_hinted_trailing")
+        # Count a router-hinted peer page as present for trailing pools too, as
+        # for full pages. A wrong guess costs one discarded prefetch: hybrid
+        # prefetches are all-or-nothing, as they already are for a hinted full
+        # page that misses. An off switch until router hints carry trailing state.
+        self._fetch_hinted_trailing = _bool_option(
+            self._extra, "fetch_hinted_trailing", default=True
+        )
         self._enable_telemetry = _bool_option(self._extra, "enable_telemetry")
         self._telemetry = None
         if self._remote_hint and get_parallel().nnodes > 1:
@@ -1089,9 +1092,10 @@ class KVCRStore(HiCacheStorage):
             status = statuses.get(id(transfer))
             trailing = None
             # FETCHABLE only means a router hint named the logical page; it
-            # does not prove the peer holds this pool's checkpoint. A resume
-            # boundary needs that state, so trailing pools count local hits
-            # unless fetch_hinted_trailing trusts the hint.
+            # does not prove the peer holds this pool's checkpoint, which the
+            # inventory does not advertise. fetch_hinted_trailing (on by
+            # default) trusts the hint anyway; off, trailing pools count only
+            # local hits.
             accepted = (QueryStatus.HIT, QueryStatus.FETCHABLE)
             if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                 trailing = max(1, len(transfer.keys or []))
