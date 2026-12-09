@@ -1517,8 +1517,8 @@ class SchedulerDisaggregationPrefillMixin:
                     req.disagg_kv_sender.mark_prefill_complete()
                 if get_parallel().pp_size > 1:
                     # The checkpoint may have rebound the row to the slots of a
-                    # chunk launched after this request. The request's next send
-                    # waits for that forward: this one, or a parked request's.
+                    # chunk launched after this request. The request's next send,
+                    # below or once its bootstrap completes, waits for that forward.
                     req.disagg_kv_sender._next_send_wait_event = (
                         self.disagg_prefill_result_wait_event
                     )
