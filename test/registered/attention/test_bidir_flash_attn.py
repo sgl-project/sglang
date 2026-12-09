@@ -72,6 +72,7 @@ class TestBidirFlashAttn(CustomTestCase):
         boundaries,
         group_ids,
         shared_prefix_groups=None,
+        non_identity_v2p=False,
     ):
         torch.manual_seed(0)
         device = torch.device("cuda")
@@ -118,6 +119,25 @@ class TestBidirFlashAttn(CustomTestCase):
             v_ext[off : off + ext] = v_pool[slots]
             off += ext
 
+        read_source = None
+        k_kv_pool, v_kv_pool = k_pool, v_pool
+        if non_identity_v2p:
+            from sglang.srt.mem_cache.kv.alloc.runner_ids import ReadTable
+
+            v2p = torch.randperm(next_slot, dtype=torch.int64, device=device)
+            k_kv_pool = torch.empty_like(k_pool)
+            v_kv_pool = torch.empty_like(v_pool)
+            k_kv_pool[v2p] = k_pool
+            v_kv_pool[v2p] = v_pool
+            read_source = ReadTable(
+                ids=req_to_token,
+                row_ids=torch.arange(n_reqs, dtype=torch.int64, device=device),
+                row_stride=req_to_token.stride(0),
+                entry_page_size=1,
+                is_translated=True,
+                v2p=v2p,
+            )
+
         plan = plan_bidir_flash_extend(
             bidir_blocks=boundaries,
             extend_prefix_lens_cpu=prefix_lens,
@@ -126,6 +146,7 @@ class TestBidirFlashAttn(CustomTestCase):
             req_pool_indices=list(range(n_reqs)),
             req_to_token=req_to_token,
             device=device,
+            read_source=read_source,
         )
         layer = SimpleNamespace(
             tp_q_head_num=h_q,
@@ -144,8 +165,8 @@ class TestBidirFlashAttn(CustomTestCase):
             q=q_ext.view(-1, h_q * d),
             k=k_ext.view(-1, h_kv * d),
             v=v_ext.view(-1, h_kv * d),
-            key_cache=k_pool,
-            value_cache=v_pool,
+            key_cache=k_kv_pool,
+            value_cache=v_kv_pool,
             layer=layer,
             flash_attn_varlen_func=fa_varlen,
             ver=ver,
@@ -215,6 +236,22 @@ class TestBidirFlashAttn(CustomTestCase):
         )
         self.assertTrue(plan_q.q_is_identity)
         self.assertEqual(plan_q.q_group_kv_slots.numel(), 2048)
+
+    def test_non_identity_unified_memory_v2p_mapping(self):
+        # Simulates --enable-unified-memory after page moves: virtual IDs in
+        # req_to_token map through a non-identity v2p table to physical KV pages.
+        plan = self._run_case(
+            h_q=16,
+            h_kv=4,
+            d=256,
+            prefix_lens=[64, 128, 128, 48, 32],
+            extend_lens=[16, 20, 28, 42, 16],
+            boundaries=[(-1, -1), (128, 148), (128, 156), (90, 90), (20, 32)],
+            group_ids=[-1, 0, 0, -1, -1],
+            shared_prefix_groups=[None, 0, 0, None, None],
+            non_identity_v2p=True,
+        )
+        self.assertEqual(plan.q_group_kv_slots.numel(), 128)
 
 
 if __name__ == "__main__":

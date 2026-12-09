@@ -20,11 +20,27 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple
 
 import torch
 
 from sglang.srt.layers.attention.merge_state import merge_state
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.kv.alloc.runner_ids import ReadTable
+
+
+def can_use_bidir_flash_dtypes(
+    q_dtype: Optional[torch.dtype],
+    k_dtype: Optional[torch.dtype],
+    v_dtype: Optional[torch.dtype] = None,
+) -> bool:
+    """Return whether q/KV dtypes are eligible for the FA3/FA4 bidir fast path."""
+    if q_dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if k_dtype != q_dtype:
+        return False
+    return v_dtype is None or v_dtype == q_dtype
 
 
 def load_bidir_flash_varlen(
@@ -32,26 +48,40 @@ def load_bidir_flash_varlen(
 ) -> Tuple[Optional[Callable[..., object]], int]:
     """Load a FlashAttention varlen kernel for block-bidirectional extends.
 
-    Uses FA4 on Blackwell (SM >= 10) and FA3 on Hopper (SM 9). Returns
-    ``(None, 0)`` on older architectures or when the kernel package is absent,
+    Uses FA4 on Blackwell (SM >= 10) and FA3 on Hopper (SM 9), verifying that
+    the underlying native kernel implementation is actually loadable (not just
+    its lazy Python wrapper). Returns ``(None, 0)`` on older architectures or
+    when the kernel package is absent (e.g. aarch64 Hopper without sgl-fa3),
     letting the caller fall back to the masked Triton kernel.
     """
     major = device_capability[0]
     try:
         if major >= 10:
+            from sglang.kernels.ops.attention.flash_attention_v4 import (
+                is_flash_attention_v4_available,
+            )
             from sglang.srt.layers.attention.flashattention_backend import (
                 _load_fa4_kernels,
             )
 
+            if not is_flash_attention_v4_available():
+                return None, 0
             fn, _, _ = _load_fa4_kernels(device_capability)
             return fn, 4
         if major == 9:
             from sglang.kernels.ops.attention.flash_attention_v3 import (
+                _is_fa3_supported,
+                _load_fa3_kernels,
                 flash_attn_varlen_func,
             )
 
+            if not _is_fa3_supported():
+                return None, 0
+            kernels = _load_fa3_kernels()
+            if not kernels or "flash_attn_varlen_func" not in kernels:
+                return None, 0
             return flash_attn_varlen_func, 3
-    except ImportError:
+    except Exception:
         return None, 0
     return None, 0
 
@@ -113,10 +143,33 @@ def plan_bidir_flash_extend(
     req_pool_indices: Sequence[int],
     req_to_token: torch.Tensor,
     device: torch.device,
+    read_source: Optional[ReadTable] = None,
 ) -> Optional[BidirFlashPlan]:
-    """Partition every extend token in a block-bidirectional batch into FA buckets."""
+    """Partition every extend token in a block-bidirectional batch into FA buckets.
+
+    When ``read_source`` (from ``RunnerIds.read_source``) is provided, KV slot
+    reads follow its row table and optional ``v2p`` mapping so virtual-id pools
+    (``--enable-unified-memory``) address physical KV buffers after page moves.
+    """
     if extend_prefix_lens_cpu is None or extend_seq_lens_cpu is None:
         return None
+    if read_source is not None:
+        assert read_source.entry_page_size == 1, (
+            "bidir_prefix_len requires entry_page_size == 1, "
+            f"got {read_source.entry_page_size}"
+        )
+
+    def _row_slots(lane_idx: int, req_slot: int, length: int) -> torch.Tensor:
+        if read_source is None or read_source.ids is req_to_token:
+            return req_to_token[req_slot, :length]
+        # Prebuilt per-iteration translated table: indexed by batch lane via row_ids.
+        return read_source.ids[read_source.row_ids[lane_idx], :length]
+
+    def _finalize_slots(chunks: List[torch.Tensor]) -> torch.Tensor:
+        slots = torch.cat(chunks)
+        if read_source is not None and read_source.v2p is not None:
+            slots = read_source.v2p[slots.to(torch.int64)]
+        return slots
 
     fresh_idx: List[int] = []
     fresh_lens: List[int] = []
@@ -126,8 +179,8 @@ def plan_bidir_flash_extend(
     nc_kv_k_lens: List[int] = []
     nc_kv_slot_chunks: List[torch.Tensor] = []
 
-    # Ordered by first appearance: group_key -> (rep_req_pool_idx, state_len, [(lo, hi), ...])
-    q_groups: dict[object, Tuple[int, int, List[Tuple[int, int]]]] = {}
+    # Ordered by first appearance: group_key -> (rep_lane, rep_req_slot, state_len, [(lo, hi), ...])
+    q_groups: dict[object, Tuple[int, int, int, List[Tuple[int, int]]]] = {}
 
     causal_q_idx: List[int] = []
     causal_q_lens: List[int] = []
@@ -150,7 +203,7 @@ def plan_bidir_flash_extend(
             causal_q_idx.extend(range(off, off + ext_len))
             causal_q_lens.append(ext_len)
             causal_k_lens.append(seq_len)
-            causal_slot_chunks.append(req_to_token[req_slot, :seq_len])
+            causal_slot_chunks.append(_row_slots(i, req_slot, seq_len))
             off += ext_len
             continue
 
@@ -165,7 +218,7 @@ def plan_bidir_flash_extend(
                 nc_kv_q_idx.extend(range(off, off + n_state))
                 nc_kv_q_lens.append(n_state)
                 nc_kv_k_lens.append(s_hi)
-                nc_kv_slot_chunks.append(req_to_token[req_slot, :s_hi])
+                nc_kv_slot_chunks.append(_row_slots(i, req_slot, s_hi))
 
         # 2. Question tokens [max(prefix_len, state_end), min(question_end, seq_len))
         q_lo = max(prefix_len, state_end)
@@ -182,7 +235,7 @@ def plan_bidir_flash_extend(
                     nc_kv_q_idx.extend(range(tok_lo, tok_hi))
                     nc_kv_q_lens.append(n_q)
                     nc_kv_k_lens.append(q_hi)
-                    nc_kv_slot_chunks.append(req_to_token[req_slot, :q_hi])
+                    nc_kv_slot_chunks.append(_row_slots(i, req_slot, q_hi))
             elif prefix_len <= state_end:
                 gid = (
                     bidir_state_group_ids[i]
@@ -192,15 +245,15 @@ def plan_bidir_flash_extend(
                 )
                 entry = q_groups.get(gid)
                 if entry is None:
-                    q_groups[gid] = (req_slot, state_end, [(tok_lo, tok_hi)])
+                    q_groups[gid] = (i, req_slot, state_end, [(tok_lo, tok_hi)])
                 else:
-                    entry[2].append((tok_lo, tok_hi))
+                    entry[3].append((tok_lo, tok_hi))
             else:
                 # Defensive path for prefix_len > state_end (synthetic tests).
                 nc_kv_q_idx.extend(range(tok_lo, tok_hi))
                 nc_kv_q_lens.append(n_q)
                 nc_kv_k_lens.append(q_hi)
-                nc_kv_slot_chunks.append(req_to_token[req_slot, :q_hi])
+                nc_kv_slot_chunks.append(_row_slots(i, req_slot, q_hi))
 
         # 3. Retracted re-prefilled output tokens [max(prefix_len, question_end), seq_len)
         t_lo = max(prefix_len, question_end)
@@ -210,7 +263,7 @@ def plan_bidir_flash_extend(
             causal_q_idx.extend(range(tok_lo, tok_lo + n_tail))
             causal_q_lens.append(n_tail)
             causal_k_lens.append(seq_len)
-            causal_slot_chunks.append(req_to_token[req_slot, :seq_len])
+            causal_slot_chunks.append(_row_slots(i, req_slot, seq_len))
 
         off += ext_len
 
@@ -230,7 +283,7 @@ def plan_bidir_flash_extend(
         plan.nc_kv_q_idx = torch.tensor(nc_kv_q_idx, dtype=torch.int64, device=device)
         plan.nc_kv_cu_q = _cu_seqlens(nc_kv_q_lens, device)
         plan.nc_kv_cu_k = _cu_seqlens(nc_kv_k_lens, device)
-        plan.nc_kv_slots = torch.cat(nc_kv_slot_chunks)
+        plan.nc_kv_slots = _finalize_slots(nc_kv_slot_chunks)
         plan.nc_kv_max_q = max(nc_kv_q_lens)
         plan.nc_kv_max_k = max(nc_kv_k_lens)
 
@@ -240,7 +293,7 @@ def plan_bidir_flash_extend(
         q_group_k_lens: List[int] = []
         q_group_slot_chunks: List[torch.Tensor] = []
         q_self_lens: List[int] = []
-        for rep_slot, state_len, spans in q_groups.values():
+        for rep_lane, rep_slot, state_len, spans in q_groups.values():
             group_q = 0
             for lo, hi in spans:
                 q_idx_list.extend(range(lo, hi))
@@ -248,7 +301,7 @@ def plan_bidir_flash_extend(
                 group_q += hi - lo
             q_group_q_lens.append(group_q)
             q_group_k_lens.append(state_len)
-            q_group_slot_chunks.append(req_to_token[rep_slot, :state_len])
+            q_group_slot_chunks.append(_row_slots(rep_lane, rep_slot, state_len))
         plan.q_is_identity = _is_identity(q_idx_list, off)
         plan.q_idx = (
             None
@@ -257,7 +310,7 @@ def plan_bidir_flash_extend(
         )
         plan.q_group_cu_q = _cu_seqlens(q_group_q_lens, device)
         plan.q_group_cu_k = _cu_seqlens(q_group_k_lens, device)
-        plan.q_group_kv_slots = torch.cat(q_group_slot_chunks)
+        plan.q_group_kv_slots = _finalize_slots(q_group_slot_chunks)
         plan.q_group_max_q = max(q_group_q_lens)
         plan.q_group_max_k = max(q_group_k_lens)
         plan.q_self_cu = _cu_seqlens(q_self_lens, device)
@@ -267,7 +320,7 @@ def plan_bidir_flash_extend(
         plan.causal_q_idx = torch.tensor(causal_q_idx, dtype=torch.int64, device=device)
         plan.causal_cu_q = _cu_seqlens(causal_q_lens, device)
         plan.causal_cu_k = _cu_seqlens(causal_k_lens, device)
-        plan.causal_kv_slots = torch.cat(causal_slot_chunks)
+        plan.causal_kv_slots = _finalize_slots(causal_slot_chunks)
         plan.causal_max_q = max(causal_q_lens)
         plan.causal_max_k = max(causal_k_lens)
 

@@ -34,6 +34,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
 )
 from sglang.srt.layers.attention.bidir_flash_attn import (
     BidirFlashPlan,
+    can_use_bidir_flash_dtypes,
     forward_bidir_flash_extend,
     load_bidir_flash_varlen,
     plan_bidir_flash_extend,
@@ -316,7 +317,14 @@ class TritonAttnBackend(AttentionBackend):
             self.use_mla,
             self.use_verify_splitkv,
         )
-        if _is_cuda and not self.use_mla:
+        if (
+            _is_cuda
+            and not self.use_mla
+            and can_use_bidir_flash_dtypes(
+                getattr(model_runner, "dtype", None),
+                getattr(model_runner, "kv_cache_dtype", None),
+            )
+        ):
             from sglang.srt.utils.device import get_device_capability
 
             self._bidir_fa_varlen, self._bidir_fa_ver = load_bidir_flash_varlen(
@@ -1335,6 +1343,12 @@ class TritonAttnBackend(AttentionBackend):
                     if forward_batch.req_pool_indices_cpu is not None
                     else forward_batch.req_pool_indices[:bs].tolist()
                 )
+                bidir_read_source = self.runner_ids.read_source(
+                    forward_batch.iteration_ids,
+                    req_pool_indices=forward_batch.req_pool_indices[:bs],
+                    bs=bs,
+                    kind=IdSpaceKind.FULL,
+                )
                 bidir_plan = plan_bidir_flash_extend(
                     bidir_blocks=forward_batch.bidir_blocks,
                     extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
@@ -1343,6 +1357,7 @@ class TritonAttnBackend(AttentionBackend):
                     req_pool_indices=req_pool_cpu,
                     req_to_token=self.req_to_token,
                     device=self.device,
+                    read_source=bidir_read_source,
                 )
 
         self.forward_metadata = ForwardMetadata(
@@ -2252,7 +2267,7 @@ class TritonAttnBackend(AttentionBackend):
             and v_descale == 1.0
         ):
             key_cache, value_cache = self.kv_layers.read(layer.layer_id).kv()
-            if key_cache.dtype == q.dtype and value_cache.dtype == q.dtype:
+            if can_use_bidir_flash_dtypes(q.dtype, key_cache.dtype, value_cache.dtype):
                 return forward_bidir_flash_extend(
                     plan=self.forward_metadata.bidir_plan,
                     q=q,

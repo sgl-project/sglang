@@ -1,6 +1,7 @@
 """CPU unit tests for FlashAttention block-bidirectional planning and dispatch."""
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -171,7 +172,11 @@ class TestBidirFlashAttnPlan(CustomTestCase):
         v_buf = torch.zeros((16, 2, 8), dtype=torch.bfloat16)
         backend.token_to_kv_pool = SimpleNamespace(
             layer_router=SimpleNamespace(
-                read=lambda _lid: SimpleNamespace(kv=lambda: (k_buf, v_buf))
+                read=lambda _lid: SimpleNamespace(
+                    kv=lambda: (k_buf, v_buf),
+                    key=lambda: k_buf,
+                    value=lambda: v_buf,
+                )
             )
         )
         plan = plan_bidir_flash_extend(
@@ -235,6 +240,217 @@ class TestBidirFlashAttnPlan(CustomTestCase):
             )
         mock_fa.assert_called_once()
         self.assertIs(out, sentinel)
+
+    def test_triton_backend_keeps_float32_on_triton_kernel(self):
+        from unittest.mock import Mock, patch
+
+        from sglang.srt.layers.attention.triton_backend import (
+            ForwardMetadata,
+            TritonAttnBackend,
+        )
+        from sglang.srt.layers.radix_attention import AttentionType
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        backend = TritonAttnBackend.__new__(TritonAttnBackend)
+        backend.use_dense_fp8_chunked_prefill = False
+        backend.is_gfx950_m31_draft = False
+        backend.allow_bidirectional_attention_in_extend = False
+        backend.dcp_size = 1
+        backend.enable_deterministic = False
+        backend.use_verify_gfx115 = False
+        backend.verify_mla_draft_fwd = None
+        backend.use_verify_shared_kv = False
+        backend.use_verify_splitkv = False
+        backend.dllm_attention = None
+        backend.use_mla = False
+        backend._bidir_fa_varlen = Mock()
+        backend._bidir_fa_ver = 4
+        backend.page_size = 1
+        backend.draft_bf16_dot = False
+        backend._window_write_locs = lambda: None
+        backend._set_kv_buffer = Mock()
+        backend._custom_mask_for_layer = lambda _layer: (None, None)
+        backend._forward_extend_kernel = Mock()
+        k_buf = torch.zeros((16, 2, 8), dtype=torch.float32)
+        v_buf = torch.zeros((16, 2, 8), dtype=torch.float32)
+        backend.token_to_kv_pool = SimpleNamespace(
+            layer_router=SimpleNamespace(
+                read=lambda _lid: SimpleNamespace(
+                    kv=lambda: (k_buf, v_buf),
+                    key=lambda: k_buf,
+                    value=lambda: v_buf,
+                )
+            )
+        )
+        plan = plan_bidir_flash_extend(
+            bidir_blocks=[(4, 4)],
+            extend_prefix_lens_cpu=[0],
+            extend_seq_lens_cpu=[4],
+            bidir_state_group_ids=[-1],
+            req_pool_indices=[0],
+            req_to_token=_req_to_token([[0, 1, 2, 3]]),
+            device=torch.device("cpu"),
+        )
+        backend.forward_metadata = ForwardMetadata(
+            attn_logits=None,
+            attn_lse=None,
+            max_extend_len=4,
+            num_kv_splits=None,
+            kv_indptr=torch.tensor([0, 0], dtype=torch.int32),
+            kv_indices=torch.empty(0, dtype=torch.int64),
+            qo_indptr=torch.tensor([0, 4], dtype=torch.int32),
+            custom_mask=None,
+            mask_indptr=None,
+            windows={},
+            block_boundaries=torch.tensor([[4, 4]], dtype=torch.int32),
+            bidir_plan=plan,
+        )
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=4,
+            tp_k_head_num=2,
+            tp_v_head_num=2,
+            head_dim=8,
+            qk_head_dim=8,
+            v_head_dim=8,
+            scaling=8**-0.5,
+            logit_cap=0.0,
+            logit_capping_method="tanh",
+            sliding_window_size=-1,
+            window_anchor_at_start=False,
+            is_cross_attention=False,
+            attn_type=AttentionType.DECODER,
+            k_scale=None,
+            v_scale=None,
+            xai_temperature_len=-1,
+            pack_gqa=None,
+        )
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            mha_one_shot=False,
+            out_cache_loc=torch.arange(4, dtype=torch.int64),
+            extend_seq_lens_cpu=[4],
+        )
+        q = torch.zeros((4, 32), dtype=torch.float32)
+        k = torch.zeros((4, 16), dtype=torch.float32)
+        v = torch.zeros((4, 16), dtype=torch.float32)
+        with patch(
+            "sglang.srt.layers.attention.triton_backend.forward_bidir_flash_extend"
+        ) as mock_fa:
+            out = backend.forward_extend(
+                q, k, v, layer, forward_batch, save_kv_cache=False
+            )
+        mock_fa.assert_not_called()
+        backend._forward_extend_kernel.assert_called_once()
+        self.assertEqual(out.dtype, torch.float32)
+
+    def test_plan_translates_slots_through_read_source(self):
+        from sglang.srt.mem_cache.kv.alloc.runner_ids import ReadTable
+
+        # Virtual req_to_token rows:
+        #   row 0: cached-state question (state [10, 11, 12], q [20, 21])
+        #   row 1: sibling question sharing same state (state [10, 11, 12], q [22, 23])
+        #   row 2: hybrid partial-state tail (prefix 1, state_end 3 -> reads [30, 31, 32])
+        #   row 3: causal row (prefix 2, ext 1 -> reads [40, 41, 42])
+        req_to_token = torch.zeros((4, 8), dtype=torch.int32)
+        req_to_token[0, :5] = torch.tensor([10, 11, 12, 20, 21], dtype=torch.int32)
+        req_to_token[1, :5] = torch.tensor([10, 11, 12, 22, 23], dtype=torch.int32)
+        req_to_token[2, :3] = torch.tensor([30, 31, 32], dtype=torch.int32)
+        req_to_token[3, :3] = torch.tensor([40, 41, 42], dtype=torch.int32)
+
+        # Non-identity v2p mapping (simulates moved unified-memory pages).
+        v2p = torch.arange(64, dtype=torch.int64) + 100
+        read_source_v2p = ReadTable(
+            ids=req_to_token,
+            row_ids=torch.tensor([0, 1, 2, 3], dtype=torch.int64),
+            row_stride=req_to_token.stride(0),
+            entry_page_size=1,
+            is_translated=True,
+            v2p=v2p,
+        )
+        plan = plan_bidir_flash_extend(
+            bidir_blocks=[(3, 5), (3, 5), (3, 3), (-1, -1)],
+            extend_prefix_lens_cpu=[3, 3, 1, 2],
+            extend_seq_lens_cpu=[2, 2, 2, 1],
+            bidir_state_group_ids=[0, 0, -1, -1],
+            req_pool_indices=[0, 1, 2, 3],
+            req_to_token=req_to_token,
+            device=torch.device("cpu"),
+            read_source=read_source_v2p,
+        )
+        self.assertEqual(plan.q_group_kv_slots.tolist(), [110, 111, 112])
+        self.assertEqual(plan.nc_kv_slots.tolist(), [130, 131, 132])
+        self.assertEqual(plan.causal_kv_slots.tolist(), [140, 141, 142])
+
+        # Prebuilt translated table (ids != req_to_token, v2p=None, indexed by lane).
+        plan_table = v2p[req_to_token.long()]
+        read_source_table = ReadTable(
+            ids=plan_table,
+            row_ids=torch.tensor([0, 1, 2, 3], dtype=torch.int64),
+            row_stride=plan_table.stride(0),
+            entry_page_size=1,
+            is_translated=True,
+            v2p=None,
+        )
+        plan2 = plan_bidir_flash_extend(
+            bidir_blocks=[(3, 5), (3, 5), (3, 3), (-1, -1)],
+            extend_prefix_lens_cpu=[3, 3, 1, 2],
+            extend_seq_lens_cpu=[2, 2, 2, 1],
+            bidir_state_group_ids=[0, 0, -1, -1],
+            req_pool_indices=[0, 1, 2, 3],
+            req_to_token=req_to_token,
+            device=torch.device("cpu"),
+            read_source=read_source_table,
+        )
+        self.assertEqual(plan2.q_group_kv_slots.tolist(), [110, 111, 112])
+        self.assertEqual(plan2.nc_kv_slots.tolist(), [130, 131, 132])
+        self.assertEqual(plan2.causal_kv_slots.tolist(), [140, 141, 142])
+
+    def test_load_bidir_flash_varlen_checks_underlying_kernel_availability(self):
+        from unittest.mock import patch
+
+        with patch(
+            "sglang.kernels.ops.attention.flash_attention_v4.is_flash_attention_v4_available",
+            return_value=False,
+        ):
+            self.assertEqual(load_bidir_flash_varlen((10, 0)), (None, 0))
+
+        with (
+            patch(
+                "sglang.kernels.ops.attention.flash_attention_v3._is_fa3_supported",
+                return_value=True,
+            ),
+            patch(
+                "sglang.kernels.ops.attention.flash_attention_v3._load_fa3_kernels",
+                side_effect=ImportError("No module named 'sgl_fa3'"),
+            ),
+        ):
+            self.assertEqual(load_bidir_flash_varlen((9, 0)), (None, 0))
+
+    def test_can_use_bidir_flash_dtypes_rejects_fp32_and_fp8_kv(self):
+        from sglang.srt.layers.attention.bidir_flash_attn import (
+            can_use_bidir_flash_dtypes,
+        )
+
+        self.assertTrue(can_use_bidir_flash_dtypes(torch.bfloat16, torch.bfloat16))
+        self.assertTrue(
+            can_use_bidir_flash_dtypes(torch.float16, torch.float16, torch.float16)
+        )
+        # FP32 activations (even with auto FP32 KV) stay on Triton.
+        self.assertFalse(can_use_bidir_flash_dtypes(torch.float32, torch.float32))
+        self.assertFalse(
+            can_use_bidir_flash_dtypes(torch.float32, torch.float32, torch.float32)
+        )
+        # BF16 activations with FP8 KV cache skip planning and stay on Triton.
+        self.assertFalse(
+            can_use_bidir_flash_dtypes(torch.bfloat16, torch.float8_e4m3fn)
+        )
+        self.assertFalse(
+            can_use_bidir_flash_dtypes(
+                torch.bfloat16, torch.bfloat16, torch.float8_e4m3fn
+            )
+        )
+        self.assertFalse(can_use_bidir_flash_dtypes(None, torch.bfloat16))
 
 
 if __name__ == "__main__":
