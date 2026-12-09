@@ -116,8 +116,13 @@ for _bk in ("torch", "cute_dsl", "helion"):
     )
 del _bk
 
-# DSA prefill ShardQ exchange: peer pushes into symmetric-memory buffers.
-for _fn in ("push_rows_to_peers", "push_cols_to_peers"):
+# DSA prefill ShardQ exchange and DCP gathers: peer pushes into symmetric-memory buffers.
+for _fn in (
+    "push_rows_to_peers",
+    "push_cols_to_peers",
+    "multicast_rows",
+    "push_words_to_peers",
+):
     register_kernel(
         KernelSpec(
             op=f"communication.{_fn}",

@@ -30,7 +30,7 @@ they can also select and merge in one kernel (``DcpFusedTopK``).
 
 from __future__ import annotations
 
-from functools import partial
+from functools import lru_cache, partial
 from typing import Optional
 
 import torch
@@ -60,6 +60,10 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import 
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+from sglang.srt.layers.communication.shard_q_exchange import (
+    ShardQExchange,
+    get_shard_q_exchange,
+)
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import print_info_once
@@ -538,6 +542,67 @@ def dcp_gather_request_rows(
 
         return dsa_dcp_sharded_hip.dcp_gather_request_rows(local_rows, seq_lens_cpu)
     return all_gather_kv_cache_for_dcp(local_rows, local_rows[:, :0], seq_lens_cpu)
+
+
+def dcp_dst_rows(seq_lens: tuple[int, ...], world: int, rank: int) -> torch.Tensor:
+    """For each of this rank's local rows (request by request, position p on
+    rank p % world at local p // world), its row in the gathered layout."""
+    lens = torch.tensor(seq_lens, dtype=torch.int64)
+    local = torch.clamp((lens - rank + world - 1) // world, min=0)
+    req = torch.repeat_interleave(torch.arange(len(seq_lens)), local)
+    j = torch.arange(int(local.sum())) - (torch.cumsum(local, 0) - local)[req]
+    return ((torch.cumsum(lens, 0) - lens)[req] + j * world + rank).to(torch.int32)
+
+
+@lru_cache(maxsize=4)
+def _dcp_dst_rows_gpu(seq_lens, world, rank, device) -> torch.Tensor:
+    return dcp_dst_rows(seq_lens, world, rank).to(device)
+
+
+def _dcp_symm_exchange() -> Optional[ShardQExchange]:
+    # The same facts on every rank, and get_shard_q_exchange agrees on symmetric memory.
+    parallel = get_parallel()
+    if not current_arch().is_sm(10) or parallel.attn_dcp_size != parallel.attn_tp_size:
+        return None
+    return get_shard_q_exchange(parallel.dcp_group.device_group)
+
+
+def dcp_symm_gather_rows(
+    name: str,
+    src: torch.Tensor,
+    seq_lens_cpu: torch.Tensor,
+    *,
+    src_rows: Optional[torch.Tensor] = None,
+    side: Optional[torch.Tensor] = None,
+    pad_to: int = 1,
+) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    """``dcp_gather_request_rows`` over the DCP group's symmetric memory, each
+    rank multicasting its rows straight into the gathered layout. ``src``
+    ``[N, W]`` uint8 holds this rank's rows (``src_rows`` picks them, else the
+    first ones), ``side`` one 4-byte word per local row. Returns the rows
+    zero-padded to a multiple of ``pad_to`` and the side words, views valid
+    until the next gather of ``name``; None: take the NCCL path."""
+    exchange = _dcp_symm_exchange()
+    if (
+        exchange is None
+        or src.shape[1] % 16
+        or not src.is_contiguous()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    parallel = get_parallel()
+    seq_lens = tuple(seq_lens_cpu.tolist())
+    dst_rows = _dcp_dst_rows_gpu(
+        seq_lens, parallel.dcp_size, parallel.dcp_rank, src.device
+    )
+    total = sum(seq_lens)
+    rows = total + (-total % pad_to)
+    out = exchange.gather_rows(name, src, dst_rows, rows, src_rows=src_rows, side=side)
+    if out is None:
+        return None
+    main, side_out = out
+    main[total:].zero_()
+    return main, None if side_out is None else side_out[:total]
 
 
 class DcpFusedTopK:

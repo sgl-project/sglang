@@ -180,6 +180,73 @@ def test_request_ordered_byte_gather():
             assert torch.equal(actual, full)
 
 
+def test_symm_gather_matches_nccl_gather():
+    from sglang.srt.layers.attention.dsa import dsa_dcp_sharded as dsa_dcp
+    from sglang.srt.layers.communication.shard_q_exchange import get_shard_q_exchange
+
+    fixture._init_world()
+    group = ps._WORLD
+    rank, world = group.rank_in_group, group.world_size
+    exchange = get_shard_q_exchange(group.device_group)
+    assert exchange is not None, "symmetric memory unavailable"
+    # Empty local shares, request boundaries, page padding, buffer growth and reuse.
+    cases = [
+        ([1, 7, 9], 656, 64),
+        ([65, 63, 129], 656, 64),
+        ([131073], 656, 64),
+        ([5, 3], 656, 1),
+        ([1, 7, 9], 128, 1),
+        ([131073, 65], 128, 1),
+    ]
+    with (
+        published_topology(tp_size=world, dcp_size=world),
+        get_parallel().override(dcp_group=group, dcp_rank=rank, attn_dcp_rank=rank),
+    ):
+        if get_platform().is_sm100:
+            assert dsa_dcp._dcp_symm_exchange() is exchange
+        with patch.object(dsa_dcp, "_dcp_symm_exchange", return_value=exchange):
+            for lengths, width, pad_to in cases:
+                gen = torch.Generator(device="cuda").manual_seed(42 + rank)
+                seq_lens = torch.tensor(lengths)
+                n = int(torch.clamp((seq_lens - rank + world - 1) // world, 0).sum())
+                local = torch.randint(
+                    0, 256, (n, width), dtype=torch.uint8, device="cuda", generator=gen
+                )
+                scales = torch.randint(
+                    0, 256, (n, 4), dtype=torch.uint8, device="cuda", generator=gen
+                )
+                # The KV form: local rows scattered through a larger table.
+                table = torch.randint(
+                    0, 256, (2 * n + 3, width), dtype=torch.uint8, device="cuda"
+                )
+                ids = torch.randperm(table.shape[0], device="cuda")[:n]
+                table[ids] = local
+                want = dsa_dcp.dcp_gather_request_rows(
+                    torch.cat([local, scales], dim=-1), seq_lens
+                )
+                total = want.shape[0]
+                out = dsa_dcp.dcp_symm_gather_rows(
+                    "kv", table, seq_lens, src_rows=ids, pad_to=pad_to
+                )
+                if out is None:
+                    pytest.skip("no NVLink multicast")
+                got = out[0]
+                assert got.shape[0] == total + (-total % pad_to)
+                assert torch.equal(got[:total], want[:, :width])
+                assert torch.count_nonzero(got[total:]).item() == 0
+                if width == 128:
+                    got, got_scales = dsa_dcp.dcp_symm_gather_rows(
+                        "index_k",
+                        local,
+                        seq_lens,
+                        side=scales.view(torch.int32)[:, 0],
+                    )
+                    assert torch.equal(got, want[:, :width])
+                    assert torch.equal(
+                        got_scales.view(torch.uint8).view(-1, 4), want[:, width:]
+                    )
+
+
 def test_candidate_merge_scratch_and_graph_replay():
     from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
     from sglang.srt.layers.attention.dsa import dsa_dcp_sharded as dsa_dcp

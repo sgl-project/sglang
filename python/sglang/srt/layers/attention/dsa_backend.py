@@ -87,6 +87,7 @@ from sglang.srt.layers.attention.dsa.dsa_dcp import (
 )
 from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     dcp_gather_request_rows,
+    dcp_symm_gather_rows,
     init_dcp_candidate_all_gather,
     init_dcp_fused_topk,
     init_dcp_topk_merge,
@@ -1644,6 +1645,15 @@ class DeepseekSparseAttnBackend(
                 self, kv_cache, forward_batch, metadata
             )
         rows = kv_cache.view(torch.uint8).view(-1, self.kv_cache_dim)
+        symm = dcp_symm_gather_rows(
+            "kv",
+            rows,
+            forward_batch.seq_lens_cpu,
+            src_rows=metadata.dcp_local_kv_rows,
+            pad_to=self.physical_page_size,
+        )
+        if symm is not None:
+            return symm[0].view(kv_cache.dtype)
         gathered = dcp_gather_request_rows(
             rows[metadata.dcp_local_kv_rows], forward_batch.seq_lens_cpu
         )

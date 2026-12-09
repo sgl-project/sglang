@@ -4,7 +4,8 @@ One workspace per head-sharded group: a q buffer that receives every rank's
 heads of this rank's row block, and an output buffer that receives this rank's
 heads of every row. Peers push straight into them (kernels/ops/communication/
 shard_q_push.py); a barrier before a push keeps a peer from overwriting rows
-its owner still reads, and one after it publishes the writes.
+its owner still reads, and one after it publishes the writes. The DCP group's
+exchange also runs the prefill KV / index-K gathers (``gather_rows``).
 """
 
 from __future__ import annotations
@@ -16,8 +17,10 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
 from sglang.kernels.ops.communication.shard_q_push import (
+    multicast_rows,
     push_cols_to_peers,
     push_rows_to_peers,
+    push_words_to_peers,
 )
 
 
@@ -27,21 +30,78 @@ class ShardQExchange:
         self.world = dist.get_world_size(group)
         self.rank = dist.get_rank(group)
         self._buffers: dict[str, tuple[torch.Tensor, object, torch.Tensor]] = {}
+        self._unmappable: dict[str, int] = {}
 
-    def _buffer(self, name: str, nbytes: int, device: torch.device):
+    def _buffer(
+        self, name: str, nbytes: int, device: torch.device, *, may_fail: bool = False
+    ):
         """Symmetric byte buffer ``name`` of at least ``nbytes``, with its
-        handle and every rank's base address. Growing it is collective."""
+        handle and every rank's base address. Growing it is collective; with
+        ``may_fail`` a growth some rank cannot map returns None on every rank."""
         entry = self._buffers.get(name)
         if entry is None or entry[0].numel() < nbytes:
+            if nbytes >= self._unmappable.get(name, nbytes + 1):
+                return None
             if entry is not None:
                 entry[1].barrier(channel=0)
                 torch.cuda.current_stream().synchronize()
-            storage = symm_mem.empty(nbytes, dtype=torch.uint8, device=device)
+            if may_fail:
+                storage = self._try_empty(nbytes, device)
+                if storage is None:
+                    self._unmappable[name] = nbytes
+                    return None
+            else:
+                storage = symm_mem.empty(nbytes, dtype=torch.uint8, device=device)
             handle = symm_mem.rendezvous(storage, self.group)
             ptrs = torch.tensor(handle.buffer_ptrs, dtype=torch.int64, device=device)
             entry = (storage, handle, ptrs)
             self._buffers[name] = entry
         return entry
+
+    def _try_empty(self, nbytes: int, device: torch.device) -> Optional[torch.Tensor]:
+        # Symmetric memory is mapped outside the caching allocator: return its free blocks first.
+        torch.cuda.empty_cache()
+        try:
+            storage = symm_mem.empty(nbytes, dtype=torch.uint8, device=device)
+        except RuntimeError as error:
+            if "out of memory" not in str(error).lower():
+                raise
+            storage = None
+        ok = torch.tensor([storage is not None], dtype=torch.int32, device=device)
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=self.group)
+        return storage if ok.item() else None
+
+    def gather_rows(
+        self,
+        name: str,
+        src: torch.Tensor,
+        dst_rows: torch.Tensor,
+        rows: int,
+        *,
+        src_rows: Optional[torch.Tensor] = None,
+        side: Optional[torch.Tensor] = None,
+    ) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]:
+        """Every rank's local rows into one ``[rows, W]`` uint8 layout: row
+        ``src_rows[k]`` (or ``k``) of ``src`` ``[N, W]`` lands at row
+        ``dst_rows[k]``, and ``side[k]`` (a 4-byte word) at word ``dst_rows[k]``
+        of a ``[rows]`` int32 region. Views of the buffer, valid until the next
+        call with ``name``; None on every rank without multicast or memory."""
+        width = src.shape[1]
+        main_bytes = rows * width
+        side_bytes = rows * 4 if side is not None else 0
+        entry = self._buffer(name, main_bytes + side_bytes, src.device, may_fail=True)
+        if entry is None or not entry[1].multicast_ptr:
+            return None
+        storage, handle, ptrs = entry
+        handle.barrier(channel=0)
+        multicast_rows(src, dst_rows, handle.multicast_ptr, src_rows=src_rows)
+        if side is not None:
+            push_words_to_peers(side, dst_rows, ptrs, dst_off=main_bytes // 4)
+        handle.barrier(channel=0)
+        main = storage[:main_bytes].view(rows, width)
+        if side is None:
+            return main, None
+        return main, storage[main_bytes : main_bytes + side_bytes].view(torch.int32)
 
     def exchange_q(
         self, q: torch.Tensor, bounds: torch.Tensor, *, max_count: int, count: int

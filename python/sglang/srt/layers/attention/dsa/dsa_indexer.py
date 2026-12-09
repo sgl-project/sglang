@@ -35,6 +35,7 @@ from sglang.srt.layers.attention.dsa.dsa_dcp import (
 from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     dcp_gather_request_rows,
     dcp_local_topk,
+    dcp_symm_gather_rows,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
     BaseIndexerMetadata,
@@ -2311,6 +2312,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         rows = k_fp8.shape[0]
         k_bytes = k_fp8.view(torch.uint8).view(rows, -1)
         s_bytes = k_scale.view(torch.uint8).view(rows, -1)
+        if s_bytes.shape[1] == 4:
+            symm = dcp_symm_gather_rows(
+                "index_k", k_bytes, seq_lens_cpu, side=s_bytes.view(torch.int32)[:, 0]
+            )
+            if symm is not None:
+                return symm[0], symm[1].view(torch.uint8).view(-1, 4)
         gathered = dcp_gather_request_rows(
             torch.cat([k_bytes, s_bytes], dim=-1), seq_lens_cpu
         )
