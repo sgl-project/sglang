@@ -4,6 +4,7 @@ import concurrent.futures
 import dataclasses
 import logging
 import os
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -61,6 +62,7 @@ from sglang.srt.disaggregation.common.utils import (
     run_on_device,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.common import xfer2_trace as X2
 from sglang.srt.disaggregation.mooncake.buffers import (
     PEER_STAGING_KEY,
     BufferKeys,
@@ -102,6 +104,9 @@ from sglang.srt.disaggregation.utils import (
     slice_dsa_tail_dst_ptrs_for_pp,
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
+from sglang.srt.distributed.device_communicators.kv_transfer_engine import (  # p1207 port
+    TransferIntent,
+)
 from sglang.srt.environ import envs
 from sglang.srt.observability.mooncake_trace import (
     MooncakeRequestStage,
@@ -125,6 +130,145 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
+
+import triton  # noqa: E402  (MAXT-1 overlay: gather kernel launch)
+
+# MAXT-1 overlay: GPU-gathered head-sliced SWA / DFLASH-ring sends when prefill attn TP < decode attn TP.
+_MAXT_GATHER = os.environ.get("MAXT_HET_STATE_GATHER", "1") == "1"
+_MAXT_SCRATCH_MB = int(os.environ.get("MAXT_HET_SCRATCH_MB", "64"))
+
+
+def _maxt_gather_ok(src_tp: int, dst_tp: int) -> bool:
+    return _MAXT_GATHER and src_tp < dst_tp
+
+
+def _maxt_total_heads(*, st, src_item, dst_item, tokens_per_item, src_tp, dst_tp, target_total):
+    """Global KV heads of a state: the target's for SWA; for the DFLASH ring (its own head count), the
+    unique T with T/src_tp whole heads per prefill item and max(1, T/dst_tp) heads per decode item."""
+    if st == StateType.SWA:
+        return target_total
+    env = int(os.environ.get("MAXT_DRAFT_KV_HEADS", "0"))
+    cands = [env] if env else range(src_tp, 257, src_tp)
+    ok = []
+    for t in cands:
+        sh, dh = t // src_tp, max(1, t // dst_tp)
+        if sh and src_item % (tokens_per_item * sh) == 0:
+            hb = src_item // (tokens_per_item * sh)
+            if dst_item == tokens_per_item * dh * hb:
+                ok.append(t)
+    if len(ok) != 1:
+        raise RuntimeError(f"MAXT: cannot infer draft KV heads (cands {ok}); set MAXT_DRAFT_KV_HEADS")
+    return ok[0]
+
+
+# XFER-1 overlay: TP-down (prefill attn TP > decode attn TP) SWA window + DFLASH draft ring as ONE staged
+# "state chunk" per (request, prefill rank): GPU gather of whole prefill items -> one bulk write per state type
+# into the decode staging ring -> decode GPU scatter at the writer's head offset. Replaces ~188k per-token
+# 256 B blocks (SWA) + ~22k per-row blocks (ring) per prefill rank per request. Q1 (byte movement only).
+_XFER_STATE_STAGE_ENV = os.environ.get("XFER_TPDOWN_STATE_STAGE", "1") == "1"
+_XFER_DIGEST_ENV = os.environ.get("XFER_DIGEST", "0") == "1"
+# Runtime A/B switches (measurement only): files in XFER_CTL_DIR flip the path per request without a
+# restart: "stage_off" -> upstream per-token TP-down state path, "digest" -> log P/D KV digests.
+_XFER_CTL = os.environ.get("XFER_CTL_DIR", "")
+
+
+def _xfer_stage_on() -> bool:
+    return _XFER_STATE_STAGE_ENV and not (_XFER_CTL and os.path.exists(os.path.join(_XFER_CTL, "stage_off")))
+
+
+_XFER_EQTP_ENV = os.environ.get("XFER_EQTP_STAGE", "0") == "1"
+
+
+def _xfer_eqtp_on() -> bool:
+    """Equal attention TP through the staging ring (gather -> one bulk write per chunk -> scatter)."""
+    return _XFER_EQTP_ENV and not (_XFER_CTL and os.path.exists(os.path.join(_XFER_CTL, "eqtp_off")))
+
+
+# XFER-2: intake fixes, each env-defaulted and runtime-switchable for A/B with files
+# $XFER2_CTL_DIR/<name>_on | <name>_off (measurement only). Decided once per room where a flip mid-room matters.
+_X2_CTL = os.environ.get("XFER2_CTL_DIR", "")
+_X2_ENV = {
+    "skipdone": os.environ.get("XFER2_SKIP_DONE", "1") == "1",
+    "roomshard": os.environ.get("XFER2_ROOM_SHARD", "0") == "1",
+    "jit": os.environ.get("XFER2_JIT_STAGING", "0") == "1",
+    "gprio": os.environ.get("XFER2_GATHER_PRIO", "0") == "1",
+    "nbstream": os.environ.get("XFER2_NB_STREAM", "0") == "1",
+    "swint": os.environ.get("XFER2_SWITCH_INTERVAL", "0") == "1",
+    "ggpu": os.environ.get("XFER2_GATHER_GPU_TIME", "0") == "1",
+}
+# XFER-2 swint: process-wide sys.setswitchinterval while on (the GIL handoff interval, default 5 ms). Transfer workers
+# block in CUDA syncs / mooncake waits that drop the GIL; each re-acquire can wait a full interval while the scheduler
+# thread runs Python (forward launch, batch formation), so each handoff costs up to 5 ms per op.
+_X2_SWINT_S = float(os.environ.get("XFER2_SWITCH_INTERVAL_S", "0.0005"))
+_X2_SWINT_DEFAULT = sys.getswitchinterval()
+_X2_JIT_RSP_WAIT_S = float(os.environ.get("XFER2_JIT_RSP_WAIT_S", "0.02"))
+_X2_JIT_AHEAD = int(os.environ.get("XFER2_JIT_AHEAD", "1"))
+
+
+def _x2_flag(name: str) -> bool:
+    if _X2_CTL:
+        if os.path.exists(os.path.join(_X2_CTL, name + "_on")):
+            return True
+        if os.path.exists(os.path.join(_X2_CTL, name + "_off")):
+            return False
+    return _X2_ENV[name]
+
+
+def _xfer_digest_on() -> bool:
+    return _XFER_DIGEST_ENV or bool(_XFER_CTL and os.path.exists(os.path.join(_XFER_CTL, "digest")))
+_XFER_SCRATCH_MB = int(os.environ.get("XFER_STATE_SCRATCH_MB", "64"))
+_XFER_TAG = b"XSTATE"
+_XFER_STATE_TYPES = (StateType.SWA, StateType.DRAFT_RING)
+
+
+def _xfer_tpdown_item_check(src_ptrs, src_lens, dst_ptrs, dst_lens, ratio) -> Optional[str]:
+    if len(src_ptrs) != len(dst_ptrs) or len(src_lens) != len(dst_lens):
+        return f"entry count prefill={len(src_ptrs)} decode={len(dst_ptrs)}"
+    if not src_lens:
+        return None
+    s, d = int(src_lens[0]), int(dst_lens[0])
+    if any(int(x) != s for x in src_lens) or any(int(x) != d for x in dst_lens):
+        return "non-uniform item lens"
+    if d != ratio * s:
+        return f"decode item {d} != {ratio} x prefill item {s}"
+    return None
+
+
+def _xfer_hash(buf: torch.Tensor) -> int:
+    """Order-sensitive 64-bit digest of a byte tensor (debug only), in bounded-memory slices."""
+    n = buf.numel() // 4 * 4
+    x32 = buf[:n].view(torch.int32)
+    acc, tot, step = 0, 0, 1 << 24
+    for a in range(0, x32.numel(), step):
+        x = x32[a: a + step].to(torch.int64)
+        w = (torch.arange(a + 1, a + 1 + x.numel(), device=x.device, dtype=torch.int64) % 65521) + 1
+        acc += int((x * w).sum().item())
+        tot += int(x.sum().item())
+    return (acc ^ (tot << 17)) & ((1 << 64) - 1)
+
+
+def _xfer_gather(ptrs, page_idx, tpi, row_stride, row_off, row_len, out=None):
+    """Gather rows [row_off, row_off + row_len) of every token of the given items of each entry into a
+    contiguous int8 tensor laid out [entry][item][token][row_len] (same kernel as full-attn staging)."""
+    from sglang.srt.disaggregation.common.staging_buffer import _fused_gather_to_staging_kernel
+
+    dev = page_idx.device
+    n_tok = page_idx.numel() * tpi
+    per_entry = n_tok * row_len
+    if out is None:
+        out = torch.empty(per_entry * len(ptrs), dtype=torch.int8, device=dev)
+    ptr_tab = torch.tensor(list(ptrs), dtype=torch.int64, device=dev)
+    # XFER-2: grid y is capped at 65535; full-KV digests of >~100k-token requests overflowed it with BLOCK 1024
+    # ("Triton Error [CUDA]: invalid argument", which killed the transfer worker). The out layout is BLOCK-independent.
+    blk = 1024
+    while triton.cdiv(per_entry, blk) > 65535:
+        blk *= 2
+    grid = (len(ptrs), triton.cdiv(per_entry, blk))
+    _fused_gather_to_staging_kernel[grid](
+        ptr_tab, page_idx, out, n_tok, row_stride, row_off, per_entry, row_len, tpi, blk,
+        16, False,  # p1207 port: 1207 kernel adds ELEMS_PER_16B / ALIGNED_16; False = 1119 scalar path
+    )
+    return out
 
 _REPLICATED_STATE_TYPES = frozenset(
     {
@@ -395,6 +539,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if self.enable_staging:
                 self._init_staging_allocator()
             self.start_decode_thread()
+        X2.start(
+            "P" if self.disaggregation_mode == DisaggregationMode.PREFILL else "D",
+            self.kv_args.engine_rank,
+        )
 
     def init_engine(self):
         self.engine = get_mooncake_transfer_engine()
@@ -598,6 +746,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             kv_chunk.index_slice.start,
             len(kv_chunk.prefill_kv_indices),
         )
+        if not ready and c_offset == -1 and self.__dict__.get("_x2_jit", {}).get(kv_chunk.room):
+            # XFER-2 JIT: reserve this chunk (+ _X2_JIT_AHEAD) now and wait briefly for STAGING_RSP.
+            _x2t = X2.now()
+            fcp = staging_strategy.full_chunk_pages
+            ps = self.kv_buffer_tensors["page_size"]
+            # Reserve ahead only within the KV already enqueued (index_slice.stop, pages): a fresh prefill's next
+            # chunk is still being computed, and reserving it would pin the FIFO ring for a whole forward.
+            _x2_up = max((chunk_idx + 1) * fcp, min((chunk_idx + 1 + _X2_JIT_AHEAD) * fcp, kv_chunk.index_slice.stop))
+            self._prefetch_staging_reqs(kv_chunk.room, upto_tokens=_x2_up * ps, _x2_from_worker=True)
+            deadline = _x2t + _X2_JIT_RSP_WAIT_S
+            while True:
+                ready, chunk_idx, c_offset, _, _ = staging_strategy.check_ready(
+                    req, kv_chunk.index_slice.start, len(kv_chunk.prefill_kv_indices)
+                )
+                if ready or c_offset != -1 or X2.now() > deadline:
+                    break
+                with self._staging_ctx.watermark_cv:
+                    self._staging_ctx.watermark_cv.wait(0.0005)
+            X2.add("p.jit_rsp_wait", X2.now() - _x2t)
         if not ready:
             from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
 
@@ -613,11 +780,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # Not ready yet: wait (bounded) for a watermark advance, then
             # re-enqueue to retry. A plain block-until-ready would head-of-line
             # block other rooms on this single worker thread.
+            _x2t = X2.now()
             with self._staging_ctx.watermark_cv:
                 self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
+            X2.add("p.defer_alloc" if c_offset == -1 else "p.defer_wm", X2.now() - _x2t)
+            X2.mark(kv_chunk.room, "p_defer1")
             queue.put(kv_chunk)
             return (-1, True)
 
+        _x2sent = kv_chunk.__dict__.setdefault("_x2_sent", set())
+        if req.mooncake_session_id in _x2sent:
+            X2.add("p.resend")
+        _x2sent.add(req.mooncake_session_id)
+        _x2t = X2.now()
         ret = staging_strategy.transfer(
             req.mooncake_session_id,
             kv_chunk.prefill_kv_indices,
@@ -634,7 +809,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "reduce chunked_prefill_size."
             )
             return (-1, False)
+        X2.add("p.stg_transfer", X2.now() - _x2t)
         if ret == 0:
+            _x2t = X2.now()
             self.send_chunk_ready(
                 room=req.room,
                 chunk_idx=chunk_idx,
@@ -643,9 +820,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 writer_id=req.mooncake_session_id,
                 targets=[(req.endpoint, req.dst_port)],
             )
+            X2.add("p.chunk_ready_send", X2.now() - _x2t)
         return (ret, False)
 
-    def _prefetch_staging_reqs(self, room: int, upto_tokens: Optional[int] = None):
+    def _prefetch_staging_reqs(
+        self, room: int, upto_tokens: Optional[int] = None, _x2_from_worker: bool = False
+    ):
         if not self.enable_staging or self.kv_buffer_tensors is None:
             return
 
@@ -657,23 +837,55 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             != self.attn_tp_size
             for tinfo in room_infos.values()
         )
+        if not needs_staging and room_infos:
+            # XFER-1: equal attention TP through staging as well (the direct path sends one block per page run
+            # per layer, block-rate bound like TP-down SWA). Decided once per room, at its first prefetch.
+            decided = self.__dict__.setdefault("_xfer_eqtp_decided", {})
+            if room not in decided:
+                live = [t for t in room_infos.values() if not t.is_dummy]
+                decided[room] = bool(
+                    live
+                    and _xfer_eqtp_on()
+                    and all(
+                        t.dst_device_kv_indices is None
+                        and self._xfer_eqtp_ok(self.decode_kv_args_table.get(t.mooncake_session_id))
+                        for t in live
+                    )
+                )
+                if decided[room]:
+                    self.__dict__.setdefault("_xfer_eqtp_rooms", set()).add(room)
+            needs_staging = decided[room]
         if not needs_staging:
+            return
+        # XFER-2 JIT: no up-front reservation at batch formation; the transfer worker reserves each chunk
+        # when it starts on it (_do_staging_transfer), so the D ring holds only chunks being written.
+        jit = self.__dict__.setdefault("_x2_jit", {})
+        if room not in jit:
+            jit[room] = _x2_flag("jit")
+        if jit[room] and not _x2_from_worker:
             return
 
         from sglang.srt.disaggregation.common.staging_handler import (
             prefetch_staging_reqs,
         )
 
-        prefetch_staging_reqs(
-            room,
-            self.transfer_infos,
-            self.kv_buffer_tensors,
-            get_schedule().chunked_prefill_size,
-            self._staging_ctx.prefetch_requested,
-            self._staging_ctx.prefetch_sockets,
-            requester_pp_rank=self.pp_rank,
-            upto_tokens=upto_tokens,
-        )
+        # XFER-2: JIT sends STAGING_REQ from the transfer worker threads; the PUSH sockets in prefetch_sockets
+        # are shared and zmq sockets are not thread-safe (interleaved multipart frames crash the D decode
+        # thread: "invalid literal for int(): 'STAGING_REQ'"). Serialize every sender, scheduler included.
+        lk = self.__dict__.get("_x2_pf_lock")
+        if lk is None:
+            lk = self.__dict__.setdefault("_x2_pf_lock", threading.Lock())
+        with lk:
+            prefetch_staging_reqs(
+                room,
+                self.transfer_infos,
+                self.kv_buffer_tensors,
+                get_schedule().chunked_prefill_size,
+                self._staging_ctx.prefetch_requested,
+                self._staging_ctx.prefetch_sockets,
+                requester_pp_rank=self.pp_rank,
+                upto_tokens=upto_tokens,
+            )
 
     def send_kvcache_staged(
         self,
@@ -767,6 +979,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             gather_all_layers_to_staging,
         )
 
+        # XFER-2 gprio: gather on a high-priority stream so its blocks dispatch ahead of queued forward blocks
+        # (A/B knob; each worker owns its staging buffer, so swapping the stream is thread-local).
+        _x2_gp = _x2_flag("gprio")
+        if _x2_gp or getattr(staging_buffer, "_x2_lo", None) is not None:
+            if getattr(staging_buffer, "_x2_lo", None) is None:
+                staging_buffer._x2_lo = staging_buffer.get_gather_stream()
+                staging_buffer._x2_hi = torch.cuda.Stream(device=staging_buffer.device, priority=-1)
+            staging_buffer._gather_stream = staging_buffer._x2_hi if _x2_gp else staging_buffer._x2_lo
+        _x2_gg = _x2_flag("ggpu")
+        if _x2_gg:
+            # GPU-side span on the gather stream (producer wait + kernel); host span minus this = host/GIL time.
+            _x2_e0 = torch.cuda.Event(enable_timing=True)
+            _x2_e1 = torch.cuda.Event(enable_timing=True)
+            _x2_e0.record(staging_buffer.get_gather_stream())
+        _x2t = X2.now()
         gather_all_layers_to_staging(
             k_buffers,
             v_buffers,
@@ -779,6 +1006,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 STAGING_COPY_BUFFERS_ALIGNED_16_KEY, False
             ),
         )
+        X2.add("p.gather", X2.now() - _x2t, local_bytes)
+        if _x2_gg:
+            _x2_e1.record(staging_buffer.get_gather_stream())
+            _x2_e1.synchronize()
+            X2.add("p.gather_gpu", _x2_e0.elapsed_time(_x2_e1) * 1e-3, local_bytes)
 
         # dst_staging_ptr points inside the peer's single staging ring.
         dst_staging_base = self.decode_kv_args_table[
@@ -796,6 +1028,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 for src_idx, dst_idx in pairs
             ]
+        _x2t = X2.now()
         ret = self._transfer_copies(
             mooncake_session_id,
             [
@@ -806,6 +1039,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             ],
         )
+        X2.add("p.bts_kv", X2.now() - _x2t, local_bytes)
         if ret != 0:
             raise RuntimeError(
                 f"[Staging] Bulk RDMA transfer failed with ret={ret}. "
@@ -831,6 +1065,30 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
             return -1
         return 0
+
+    def _transfer_data(self, mooncake_session_id, transfer_blocks):
+        """[p1207 port] Raw (src_addr, dst_addr, length) write, as 1119's _transfer_data.
+
+        1207 routes its own sends through self.transport (registered buffer keys); the MAXT-1 /
+        DWDP-2 / XFER-1 overlay paths gather into their own registered scratch and write to absolute
+        decode addresses, so they keep the raw engine call (same call the transport makes).
+        """
+        if not transfer_blocks:
+            return 0
+
+        src_addrs, dst_addrs, lengths = zip(*transfer_blocks)
+        # The decode side is blocked on this KV, so it rides the foreground lane.
+        _x2t = X2.now()
+        ret = self.engine.batch_transfer_sync(
+            mooncake_session_id,
+            list(src_addrs),
+            list(dst_addrs),
+            list(lengths),
+            TransferIntent.FOREGROUND,
+        )
+        X2.add("p.bts_all", X2.now() - _x2t, sum(lengths))
+        X2.add("p.bts_blocks", 0.0, n=len(lengths))
+        return ret
 
     def _state_stride_mismatch(
         self,
@@ -1144,6 +1402,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.DRAFT_RING in state_types
             and self.kv_args.draft_kv_ring_paged
             and registration_info.dst_attn_tp_size != self.attn_tp_size
+            # MAXT-1 overlay: TP-up rings are head-sliced by _maxt_send_state_gathered.
+            and not _maxt_gather_ok(self.attn_tp_size, registration_info.dst_attn_tp_size)
+            # XFER-1: TP-down rings go through the staged state chunk (every writer, own head offset).
+            and not self._xfer_state_stage_ok(registration_info)
         ):
             # An MHA draft's ring rows hold this rank's head shard, sent unsliced.
             return False, (
@@ -1169,6 +1431,46 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if not dst_data_ptrs or not dst_item_lens:
                 # Nothing published for this component; let the send path report it.
                 fully_checked = False
+                continue
+            if (
+                st in (StateType.SWA, StateType.DRAFT_RING)
+                and not self.is_mla_backend
+                and not self.is_hybrid_mla_backend
+                and _maxt_gather_ok(self.attn_tp_size, registration_info.dst_attn_tp_size)
+            ):
+                # MAXT-1 overlay: TP-up SWA pages / ring rows are head-sliced by
+                # _maxt_send_state_gathered, so decode items are a head slice of
+                # prefill items (ring: prefill 2 heads x 128 B, decode 1 head).
+                # Check that the head split is consistent instead of equal lens.
+                if st == StateType.DRAFT_RING:
+                    try:
+                        _maxt_total_heads(
+                            st=st,
+                            src_item=self.kv_args.state_item_lens[i][0],
+                            dst_item=dst_item_lens[0],
+                            tokens_per_item=1,
+                            src_tp=self.attn_tp_size,
+                            dst_tp=registration_info.dst_attn_tp_size,
+                            target_total=0,
+                        )
+                    except Exception as e:
+                        return False, f"MAXT: {st} TP-up ring layout: {e}"
+                continue
+            if st in (StateType.SWA, StateType.DRAFT_RING) and self._xfer_state_stage_ok(
+                registration_info
+            ):
+                # XFER-1: TP-down SWA pages / ring rows are staged whole on the prefill
+                # side and scattered at the writer's head offset on decode: decode
+                # items hold ratio x the prefill item, entry for entry.
+                err = _xfer_tpdown_item_check(
+                    self.kv_args.state_data_ptrs[i],
+                    self.kv_args.state_item_lens[i],
+                    dst_data_ptrs,
+                    dst_item_lens,
+                    self.attn_tp_size // registration_info.dst_attn_tp_size,
+                )
+                if err is not None:
+                    return False, f"XFER-1: {st} TP-down staged layout: {err}"
                 continue
             try:
                 mismatch = self._state_stride_mismatch(
@@ -2568,6 +2870,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         prefill_state_indices: List,
         executor: concurrent.futures.ThreadPoolExecutor,
         target_rank_registration_info: Optional[KVArgsRegisterInfo] = None,
+        xfer_skip=(),
     ):
         rc = 0
         state_types = getattr(self.kv_args, "state_types", [])
@@ -2579,6 +2882,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 prefill_state_indices[i] if i < len(prefill_state_indices) else None
             )
             if indices is None:
+                continue
+            if i in xfer_skip:
+                # XFER-1: already delivered by the staged TP-down state chunk.
                 continue
             if (
                 st == StateType.DSA
@@ -2720,6 +3026,39 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     and self.attn_tp_size
                     != target_rank_registration_info.dst_attn_tp_size
                 )
+                if (
+                    has_heterogeneous_attn_tp
+                    and st in (StateType.SWA, StateType.DRAFT_RING)
+                    and not self.is_mla_backend
+                    and not self.is_hybrid_mla_backend
+                    and _maxt_gather_ok(
+                        self.attn_tp_size,
+                        target_rank_registration_info.dst_attn_tp_size,
+                    )
+                ):
+                    rc = (
+                        self._maxt_send_state_gathered(
+                            req=req,
+                            st=st,
+                            src_indices=list(indices),
+                            dst_indices=list(dst_indices),
+                            # p1207 port: 1207 passes buffer keys here; MAXT needs raw pointers
+                            src_data_ptrs=list(self.kv_args.state_data_ptrs[i]),
+                            src_item_lens=src_item_lens,
+                            dst_data_ptrs=list(
+                                target_rank_registration_info.dst_state_data_ptrs[i]
+                                if i < len(target_rank_registration_info.dst_state_data_ptrs)
+                                else []
+                            ),
+                            dst_item_lens=dst_item_lens,
+                            dst_tp_rank=target_rank_registration_info.dst_tp_rank,
+                            dst_attn_tp_size=(
+                                target_rank_registration_info.dst_attn_tp_size
+                            ),
+                        )
+                        or rc
+                    )
+                    continue
                 slice_kv_heads = (
                     has_heterogeneous_attn_tp
                     and not self.is_mla_backend
@@ -3119,6 +3458,467 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         return self._transfer_copies(req.mooncake_session_id, copies)
 
+    def _maxt_scratch(self, nbytes: int):
+        """Per-thread registered scratch for state gathers (MAXT-1 overlay)."""
+        tid = threading.get_ident()
+        bufs = self.__dict__.setdefault("_maxt_scratch_bufs", {})
+        buf = bufs.get(tid)
+        if buf is None or buf.get_size() < nbytes:
+            from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
+            from sglang.srt.disaggregation.common.staging_handler import (
+                _get_custom_mem_pool,
+            )
+
+            size = max(nbytes, _MAXT_SCRATCH_MB << 20)
+            gpu = self.kv_args.gpu_id
+            dev = f"cuda:{gpu}"
+            pool, _ = _get_custom_mem_pool(dev)
+            with self.__dict__.setdefault("_maxt_scratch_lock", threading.Lock()):
+                buf = StagingBuffer(size, dev, gpu, custom_mem_pool=pool)
+                self._register_staging_memory(buf.get_ptr(), buf.get_size())
+            bufs[tid] = buf
+            logger.info("MAXT gather scratch %.0f MB on %s (thread %s)", size / 2**20, dev, tid)
+        return buf
+
+    def _maxt_send_state_gathered(
+        self,
+        *,
+        req: TransferInfo,
+        st: StateType,
+        src_indices: List[int],
+        dst_indices: List[int],
+        src_data_ptrs: List[int],
+        src_item_lens: List[int],
+        dst_data_ptrs: List[int],
+        dst_item_lens: List[int],
+        dst_tp_rank: int,
+        dst_attn_tp_size: int,
+    ) -> int:
+        """TP-up head-sliced send of SWA pages / DFLASH ring rows (MAXT-1 overlay).
+
+        One GPU gather of this rank's head slice for the target decode rank into a
+        registered scratch laid out as the decode items, then one transfer per run
+        of consecutive decode items, instead of one transfer per token per layer.
+        """
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            _fused_gather_to_staging_kernel,
+            compute_head_slice_params,
+            resolve_total_kv_heads,
+        )
+        from sglang.srt.disaggregation.utils import draft_kv_ring_row_pairs
+
+        if len(src_indices) != len(dst_indices):
+            if st == StateType.DRAFT_RING:
+                raise RuntimeError(
+                    f"draft ring row count mismatch: {len(src_indices)} vs {len(dst_indices)}"
+                )
+            n = min(len(src_indices), len(dst_indices))
+            src_indices, dst_indices = src_indices[:n], dst_indices[:n]
+        if st == StateType.DRAFT_RING:
+            src_indices, dst_indices = draft_kv_ring_row_pairs(src_indices, dst_indices)
+            tokens_per_item = 1
+        else:
+            if self.kv_args.swa_kv_cache_layout != "nhd":
+                raise RuntimeError(
+                    f"MAXT gather needs NHD SWA pages, got {self.kv_args.swa_kv_cache_layout}"
+                )
+            tokens_per_item = self.kv_args.page_size
+        if not src_indices:
+            return 0
+        src_k, src_v, dst_k, dst_v, nl = self.get_mha_kv_ptrs_with_pp(src_data_ptrs, dst_data_ptrs)
+        _, _, dst_kl, dst_vl, _ = self.get_mha_kv_ptrs_with_pp(src_item_lens, dst_item_lens)
+        src_ptrs, dst_ptrs, dst_lens = src_k + src_v, dst_k + dst_v, dst_kl + dst_vl
+        if len(src_ptrs) != len(src_data_ptrs) or 2 * nl != len(src_data_ptrs):
+            raise RuntimeError(f"MAXT gather: unpaired {st} entries {len(src_data_ptrs)}")
+        src_item, dst_item = src_item_lens[0], dst_lens[0]
+        if any(x != src_item for x in src_item_lens) or any(x != dst_item for x in dst_lens):
+            raise RuntimeError(f"MAXT gather: non-uniform {st} item lens")
+        total = _maxt_total_heads(
+            st=st,
+            src_item=src_item,
+            dst_item=dst_item,
+            tokens_per_item=tokens_per_item,
+            src_tp=self.attn_tp_size,
+            dst_tp=dst_attn_tp_size,
+            target_total=resolve_total_kv_heads(self.kv_args, self.attn_tp_size),
+        )
+        src_heads = total // self.attn_tp_size
+        dst_heads = max(1, total // dst_attn_tp_size)
+        head_bytes = src_item // (tokens_per_item * src_heads)
+        src_head_start, nh, dst_head_start, _ = compute_head_slice_params(
+            src_attn_tp_size=self.attn_tp_size,
+            dst_attn_tp_size=dst_attn_tp_size,
+            src_tp_rank=self.kv_args.engine_rank,
+            dst_tp_rank=dst_tp_rank,
+            total_kv_heads=total,
+        )
+        assert nh == dst_heads and dst_head_start == 0
+        n_items = len(src_indices)
+        elems_per_token = nh * head_bytes
+        per_entry = n_items * tokens_per_item * elems_per_token
+        assert per_entry == n_items * dst_item
+        n_entries = len(src_ptrs)
+        scratch = self._maxt_scratch(per_entry * n_entries)
+        gpu = self.kv_args.gpu_id
+        dev = torch.device("cuda", gpu)
+        with torch.cuda.device(gpu):
+            stream = scratch.get_gather_stream()
+            stream.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(stream):
+                ptr_tab = torch.tensor(src_ptrs, dtype=torch.int64, device=dev)
+                idx = torch.tensor(src_indices, dtype=torch.int64, device=dev)
+                out = scratch.buffer[: per_entry * n_entries].view(torch.int8)
+                grid = (n_entries, triton.cdiv(per_entry, 1024))
+                _fused_gather_to_staging_kernel[grid](
+                    ptr_tab,
+                    idx,
+                    out,
+                    n_items * tokens_per_item,
+                    src_heads * head_bytes,
+                    src_head_start * head_bytes,
+                    per_entry,
+                    elems_per_token,
+                    tokens_per_item,
+                    1024,
+                    16,  # p1207 port: ELEMS_PER_16B (int8)
+                    False,  # p1207 port: ALIGNED_16 off = 1119 behaviour
+                )
+            stream.synchronize()
+        base = scratch.get_ptr()
+        dst_arr = np.asarray(dst_indices, dtype=np.int64)
+        brk = np.flatnonzero(np.diff(dst_arr) != 1) + 1
+        starts = np.concatenate(([0], brk))
+        ends = np.concatenate((brk, [n_items]))
+        blocks = []
+        for e in range(n_entries):
+            for a, b in zip(starts.tolist(), ends.tolist()):
+                blocks.append(
+                    (
+                        base + e * per_entry + a * dst_item,
+                        dst_ptrs[e] + int(dst_arr[a]) * dst_item,
+                        (b - a) * dst_item,
+                    )
+                )
+        logger.warning_once(
+            "MAXT gathered %s TP-up send: prefill tp=%d -> decode tp=%d, total heads %d, "
+            "%d entries x %d items, %d blocks"
+            % (st, self.attn_tp_size, dst_attn_tp_size, total, n_entries, n_items, len(blocks))
+        )
+        return self._transfer_data(req.mooncake_session_id, blocks)
+
+    # ------------------------------------------------------------------
+    # XFER-1 overlay: staged TP-down state chunk (SWA window + DFLASH ring)
+    # ------------------------------------------------------------------
+    def _xfer_state_stage_ok(self, info) -> bool:
+        """Prefill side: does this decode peer take SWA/ring via the staged state chunk?"""
+        return bool(
+            self.enable_staging
+            and info is not None
+            and not self.is_mla_backend
+            and not getattr(self, "is_hybrid_mla_backend", False)
+            and getattr(self, "pp_size", 1) == 1
+            and self.attn_tp_size > info.dst_attn_tp_size
+            and (info.staging_base_ptr != 0 or info.staging_total_size != 0)
+        )
+
+    def _xfer_eqtp_ok(self, info) -> bool:
+        """Prefill side: can this equal-attention-TP decode peer take KV through its staging ring?"""
+        return bool(
+            self.enable_staging
+            and info is not None
+            and self.kv_buffer_tensors is not None
+            and not self.is_mla_backend
+            and not getattr(self, "is_hybrid_mla_backend", False)
+            and getattr(self, "pp_size", 1) == 1
+            and self.attn_tp_size == info.dst_attn_tp_size
+            and not getattr(info, "requires_dcp_relayout", False)
+            and (info.staging_base_ptr != 0 or info.staging_total_size != 0)
+        )
+
+    def _xfer_state_chunk_idx(self, req: TransferInfo) -> int:
+        """Staging chunk index of the state chunk: one past the request's last KV chunk."""
+        from sglang.srt.disaggregation.common.staging_buffer import staging_grid_tokens
+
+        ps = (self.kv_buffer_tensors or {}).get("page_size") or self.kv_args.page_size
+        fcp = max(1, staging_grid_tokens(get_schedule().chunked_prefill_size, ps) // ps)
+        return (len(req.dst_kv_indices) + fcp - 1) // fcp
+
+    def _xfer_state_segments(self, req: TransferInfo, prefill_state_indices, info):
+        """One segment per staged state type: src items (this rank's whole rows) and decode items."""
+        from sglang.srt.disaggregation.utils import draft_kv_ring_row_pairs
+
+        state_types = getattr(self.kv_args, "state_types", [])
+        aligned = align_window_tails(self.kv_args, prefill_state_indices, req.dst_state_indices)
+        ratio = self.attn_tp_size // info.dst_attn_tp_size
+        segs = []
+        for i, st in enumerate(state_types):
+            if st not in _XFER_STATE_TYPES:
+                continue
+            idx = aligned[i] if i < len(aligned) else None
+            if idx is None:
+                continue
+            src_ptrs = self.kv_args.state_data_ptrs[i]
+            dst_ptrs = info.dst_state_data_ptrs[i] if i < len(info.dst_state_data_ptrs) else []
+            if not src_ptrs or not dst_ptrs:
+                continue
+            src_lens = self.kv_args.state_item_lens[i]
+            err = _xfer_tpdown_item_check(src_ptrs, src_lens, dst_ptrs, info.dst_state_item_lens[i], ratio)
+            if err is not None:
+                raise RuntimeError(f"XFER-1 {st}: {err}")
+            src_idx = [int(x) for x in idx]
+            dst_idx = [int(x) for x in (req.dst_state_indices[i] if i < len(req.dst_state_indices) else [])]
+            if len(src_idx) != len(dst_idx):
+                if self._requires_exact_state_index_match(st):
+                    raise RuntimeError(
+                        f"{st.upper()} state index length mismatch: prefill={len(src_idx)}, dst={len(dst_idx)}"
+                    )
+                n = min(len(src_idx), len(dst_idx))
+                src_idx, dst_idx = src_idx[:n], dst_idx[:n]
+            if st == StateType.DRAFT_RING:
+                src_idx, dst_idx = draft_kv_ring_row_pairs(src_idx, dst_idx)
+                src_idx, dst_idx = [int(x) for x in src_idx], [int(x) for x in dst_idx]
+                tpi = 1
+            else:
+                if self.kv_args.swa_kv_cache_layout != "nhd":
+                    raise RuntimeError(f"XFER-1 needs NHD SWA pages, got {self.kv_args.swa_kv_cache_layout}")
+                tpi = self.kv_args.page_size
+            if not src_idx:
+                continue
+            item = int(src_lens[0])
+            segs.append({"i": i, "st": st, "src_ptrs": list(src_ptrs), "src_idx": src_idx, "dst": dst_idx,
+                         "tpi": tpi, "item": item, "ne": len(src_ptrs), "wb": len(src_idx) * item * len(src_ptrs)})
+        return segs, ratio
+
+    def _xfer_scratch(self, nbytes: int):
+        """Per-thread registered gather scratch for the state chunk."""
+        tid = threading.get_ident()
+        bufs = self.__dict__.setdefault("_xfer_scratch_bufs", {})
+        buf = bufs.get(tid)
+        if buf is None or buf.get_size() < nbytes:
+            from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
+            from sglang.srt.disaggregation.common.staging_handler import _get_custom_mem_pool
+
+            size = max(nbytes, _XFER_SCRATCH_MB << 20)
+            gpu = self.kv_args.gpu_id
+            dev = f"cuda:{gpu}"
+            pool, _ = _get_custom_mem_pool(dev)
+            with self.__dict__.setdefault("_xfer_scratch_lock", threading.Lock()):
+                buf = StagingBuffer(size, dev, gpu, custom_mem_pool=pool)
+                self._register_staging_memory(buf.get_ptr(), buf.get_size())
+            bufs[tid] = buf
+            logger.info("XFER-1 state scratch %.0f MB on %s (thread %s)", size / 2**20, dev, tid)
+        return buf
+
+    def _xfer_defer(self, kv_chunk, sid: str, queue) -> None:
+        # The KV of this (last) chunk is already written for `sid`: a retry must not rewrite it
+        # (its staging slot may be scattered and freed by then).
+        kv_chunk.__dict__.setdefault("_xfer_kv_done", set()).add(sid)
+        with self._staging_ctx.watermark_cv:
+            self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
+        queue.put(kv_chunk)
+
+    def _xfer_send_state(self, req: TransferInfo, kv_chunk, info, segs, ratio: int, queue) -> int:
+        """Send the state chunk. 0 = written + CHUNK_READY sent; 1 = deferred (re-enqueued); -1 = failed."""
+        import json
+
+        from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
+
+        room, sid = kv_chunk.room, req.mooncake_session_id
+        k = self._xfer_state_chunk_idx(req)
+        per_writer = sum(s["wb"] for s in segs)
+        total = ratio * per_writer
+        stg = req.staging
+        off = stg.offsets[k] if (stg is not None and k < len(stg.offsets)) else -1
+        if off == StagingAllocator.ALLOC_OVERSIZED:
+            logger.error(
+                "[XFER-1] state chunk (%d B) does not fit the decode staging ring; failing the request. "
+                "Increase SGLANG_DISAGG_STAGING_POOL_SIZE_MB on decode.", total
+            )
+            return -1
+        if off < 0:
+            req_set = self.__dict__.setdefault("_xfer_state_requested", set())
+            if (room, sid) not in req_set:
+                req_set.add((room, sid))
+                parts = [b"STAGING_REQ", str(room).encode("ascii"), str(k).encode("ascii"), b"0",
+                         sid.encode("ascii"), str(self.pp_rank).encode("ascii"), _XFER_TAG,
+                         str(total).encode("ascii")]
+                na = NetworkAddress(req.endpoint, req.dst_port)
+                self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+            self._xfer_defer(kv_chunk, sid, queue)
+            return 1
+        rnd, end = stg.rounds[k], stg.ends[k]
+        if end - off < total:
+            logger.error("[XFER-1] state alloc too small room=%s: %d < %d", room, end - off, total)
+            return -1
+        if not self._is_watermark_ready(sid, rnd, end):
+            self._xfer_defer(kv_chunk, sid, queue)
+            return 1
+        scratch = self._xfer_scratch(per_writer)
+        w = (self.kv_args.engine_rank % self.attn_tp_size) % ratio
+        gpu = self.kv_args.gpu_id
+        dev = torch.device("cuda", gpu)
+        base, dst0 = scratch.get_ptr(), info.staging_base_ptr + off
+        blocks, soff, doff = [], 0, 0
+        with torch.cuda.device(gpu):
+            stream = scratch.get_gather_stream()
+            stream.wait_stream(scratch.producer_stream())
+            with torch.cuda.stream(stream):
+                for s in segs:
+                    row = s["item"] // s["tpi"]
+                    idx = torch.tensor(s["src_idx"], dtype=torch.int64, device=dev)
+                    _xfer_gather(s["src_ptrs"], idx, s["tpi"], row, 0, row,
+                                 out=scratch.buffer[soff: soff + s["wb"]].view(torch.int8))
+                    blocks.append((base + soff, dst0 + doff + w * s["wb"], s["wb"]))
+                    soff += s["wb"]
+                    doff += ratio * s["wb"]
+            stream.synchronize()
+        t0 = time.perf_counter()
+        ret = self._transfer_data(sid, blocks)
+        if ret != 0:
+            logger.error("[XFER-1] state chunk transfer failed room=%s ret=%s", room, ret)
+            return -1
+        meta = {"r": ratio, "w": w, "segs": [{"i": s["i"], "n": len(s["src_idx"]), "tpi": s["tpi"],
+                                              "item": s["item"], "ne": s["ne"], "wb": s["wb"], "dst": s["dst"]}
+                                             for s in segs]}
+        parts = [b"CHUNK_READY", str(room).encode("ascii"), str(k).encode("ascii"), b"-1", b"0",
+                 sid.encode("ascii"), str(self._prefill_unique_rank()).encode("ascii"), _XFER_TAG,
+                 json.dumps(meta).encode("ascii")]
+        na = NetworkAddress(req.endpoint, req.dst_port)
+        self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+        self.__dict__.setdefault("_xfer_state_requested", set()).discard((room, sid))
+        if not self.__dict__.get("_xfer_logged"):
+            self._xfer_logged = True
+            logger.warning(
+                "XFER-1 staged TP-down state: prefill tp=%d -> decode tp=%d, %s, %d B/writer in %d blocks",
+                self.attn_tp_size, info.dst_attn_tp_size,
+                ",".join(f"{s['st']}:{len(s['src_idx'])}x{s['ne']}x{s['item']}" for s in segs), per_writer,
+                len(blocks),
+            )
+        if _xfer_digest_on():
+            self._xfer_digest_prefill(room, segs, w, time.perf_counter() - t0)
+        return 0
+
+    def _xfer_digest_prefill(self, room, segs, w, xfer_s):
+        dev = torch.device("cuda", self.kv_args.gpu_id)
+        with torch.cuda.device(dev):
+            for s in segs:
+                row = s["item"] // s["tpi"]
+                idx = torch.tensor(s["src_idx"], dtype=torch.int64, device=dev)
+                h = _xfer_hash(_xfer_gather(s["src_ptrs"], idx, s["tpi"], row, 0, row))
+                logger.warning("XFER-DIGEST room=%s side=P w=%d kind=%s n=%d h=%016x", room, w, s["st"],
+                               len(s["src_idx"]), h)
+            pages = self.__dict__.setdefault("_xfer_dig_pages", {}).pop(room, [])
+            if pages and self.kv_args.kv_data_ptrs:
+                p = np.concatenate([np.asarray(x, dtype=np.int64) for x in pages])
+                idx = torch.from_numpy(p).to(dev)
+                ps = self.kv_args.page_size
+                hs = []
+                lens = sorted(set(int(x) for x in self.kv_args.kv_item_lens))
+                for L in lens:
+                    ptrs = [pt for pt, it in zip(self.kv_args.kv_data_ptrs, self.kv_args.kv_item_lens) if int(it) == L]
+                    hs.append(_xfer_hash(_xfer_gather(ptrs, idx, ps, L // ps, 0, L // ps)))
+                logger.warning("XFER-DIGEST room=%s side=P w=%d kind=full n=%d h=%s xfer_ms=%.2f", room, w,
+                               len(p), ",".join(f"{h:016x}" for h in hs), xfer_s * 1e3)
+
+    def _xfer_digest_note_pages(self, room, pages) -> None:
+        if _xfer_digest_on():
+            self.__dict__.setdefault("_xfer_dig_pages", {}).setdefault(room, []).append(np.asarray(pages).copy())
+
+    def handle_chunk_ready(self, msg: List[bytes]) -> bool:
+        # Decode side: stash the XFER-1 state-chunk metadata (per writer) before the generic fan-in,
+        # which may scatter synchronously once the last writer's notice arrives.
+        if msg and msg[0] == b"CHUNK_READY" and len(msg) > 8 and msg[7] == _XFER_TAG:
+            import json
+
+            try:
+                room = int(msg[1].decode("ascii"))
+                self.__dict__.setdefault("_xfer_state_meta", {}).setdefault(room, {})[
+                    msg[6].decode("ascii")
+                ] = json.loads(msg[8].decode("ascii"))
+            except Exception as e:
+                logger.warning("XFER-1: bad state CHUNK_READY: %s", e)
+        return super().handle_chunk_ready(msg)
+
+    def _xfer_scatter_state(self, staging_view, decode_req, handler, num_writers: int) -> bool:
+        """Decode side (on the scatter stream): place every writer's staged SWA pages / ring rows at its
+        head offset. Layout per state type: [writer][entry][item][token][prefill row]."""
+        from sglang.srt.disaggregation.common.staging_buffer import _launch_scatter
+
+        room = decode_req.req.bootstrap_room
+        metas = self.__dict__.setdefault("_xfer_state_meta", {}).pop(room, {})
+        if len(metas) < num_writers:
+            logger.error("[XFER-1] state chunk room=%s: %d of %d writer notices", room, len(metas), num_writers)
+            return False
+        ms = list(metas.values())
+        m0 = ms[0]
+        ratio = int(m0["r"])
+        key0 = [(s["i"], s["n"], s["wb"], s["dst"][: s["n"]]) for s in m0["segs"]]
+        if sorted(int(m["w"]) for m in ms) != list(range(ratio)) or any(
+            [(s["i"], s["n"], s["wb"], s["dst"][: s["n"]]) for s in m["segs"]] != key0 for m in ms[1:]
+        ):
+            logger.error("[XFER-1] state chunk room=%s: writers disagree on layout %s", room,
+                         [(m["w"], [(s["i"], s["n"], s["wb"]) for s in m["segs"]]) for m in ms])
+            return False
+        dev = staging_view.device
+        doff = 0
+        for s in m0["segs"]:
+            i, tpi, n, ne = int(s["i"]), int(s["tpi"]), int(s["n"]), int(s["ne"])
+            dst_ptrs = self.kv_args.state_data_ptrs[i]
+            dst_item = int(self.kv_args.state_item_lens[i][0])
+            src_row, dst_row = int(s["item"]) // tpi, dst_item // tpi
+            if dst_row != ratio * src_row or len(dst_ptrs) != ne:
+                logger.error("[XFER-1] state room=%s entry %d: decode row %d entries %d vs prefill row %d x %d, %d",
+                             room, i, dst_row, len(dst_ptrs), src_row, ratio, ne)
+                return False
+            # Pinned + non_blocking: this may run on the forward stream (SGLANG_PLB_SCATTER_DEFER), where a
+            # pageable H2D copy would block the scheduler thread behind the queued forward.
+            def _dev(v):
+                return torch.tensor(v, dtype=torch.int64).pin_memory().to(dev, non_blocking=True)
+
+            page_idx = _dev(s["dst"][:n])
+            layer_ptrs = _dev(list(dst_ptrs))
+            head_offsets = _dev([w * src_row for w in range(ratio)])
+            region = staging_view[doff: doff + ratio * int(s["wb"])].view(torch.int8)
+            _launch_scatter(layer_ptrs, page_idx, region, head_offsets, n * tpi, dst_row, n * tpi * src_row,
+                            src_row, tpi, ne, ratio, 0,
+                            16, False)  # p1207 port: 1207 adds elems_per_16b / aligned_16
+            doff += ratio * int(s["wb"])
+        if _xfer_digest_on():
+            self._xfer_digest_decode(room, m0, ratio, decode_req, handler)
+        return True
+
+    def _xfer_digest_decode(self, room, m0, ratio, decode_req, handler):
+        torch.cuda.current_stream().synchronize()
+        dev = torch.device("cuda", self.kv_args.gpu_id)
+        for s in m0["segs"]:
+            i, tpi, n = int(s["i"]), int(s["tpi"]), int(s["n"])
+            src_row = int(s["item"]) // tpi
+            dst_row = int(self.kv_args.state_item_lens[i][0]) // tpi
+            idx = torch.tensor(s["dst"][:n], dtype=torch.int64, device=dev)
+            for w in range(ratio):
+                h = _xfer_hash(_xfer_gather(self.kv_args.state_data_ptrs[i], idx, tpi, dst_row, w * src_row, src_row))
+                st = self.kv_args.state_types[i]
+                logger.warning("XFER-DIGEST room=%s side=D w=%d kind=%s n=%d h=%016x", room, w, st, n, h)
+        try:
+            ps = self.kv_args.page_size
+            prefix = decode_req.req.kv.cache_protected_len
+            row = handler.scheduler.req_to_token_pool.req_to_token[decode_req.req.kv.req_pool_idx]
+            seq = len(decode_req.req.origin_input_ids)
+            ntok = ((seq - prefix + ps - 1) // ps) * ps
+            toks = row[prefix: prefix + ntok]
+            idx = (toks[::ps] // ps).to(torch.int64).contiguous()
+            lens = sorted(set(int(x) for x in self.kv_args.kv_item_lens))
+            for w in range(ratio):
+                hs = []
+                for L in lens:
+                    ptrs = [pt for pt, it in zip(self.kv_args.kv_data_ptrs, self.kv_args.kv_item_lens) if int(it) == L]
+                    srow = L // ps // ratio
+                    hs.append(_xfer_hash(_xfer_gather(ptrs, idx, ps, L // ps, w * srow, srow)))
+                logger.warning("XFER-DIGEST room=%s side=D w=%d kind=full n=%d h=%s", room, w, idx.numel(),
+                               ",".join(f"{h:016x}" for h in hs))
+        except Exception as e:
+            logger.warning("XFER-DIGEST room=%s full-KV digest failed: %s", room, e)
+
     def _send_swa_state_slice(
         self,
         req: TransferInfo,
@@ -3200,7 +4000,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 dp_rank=self.attn_dp_rank,
             )
 
+        # XFER-2 nbstream: the worker's current stream is the legacy default stream, so the gather's page-table
+        # H2D copies and its producer edge (wait_stream on the current stream) implicitly synchronize with every
+        # blocking stream on the device, incl. the other workers' mooncake copies on cudaStreamPerThread. That
+        # serializes the transfer threads through one queue. A private non-blocking stream per worker removes it.
+        _x2_dev = torch.device("cuda", self.kv_args.gpu_id)
+        _x2_nb = None
+        if worker_index == 0:
+            # Engage line (PLATFORM-3 official-run check): one per P rank.
+            logger.warning("XFER-2 intake: ENABLED skipdone=%d roomshard=%d jit=%d gprio=%d nbstream=%d swint=%d",
+                           *(int(_x2_flag(k)) for k in ("skipdone", "roomshard", "jit", "gprio", "nbstream", "swint")))
         while True:
+            _x2_si = _X2_SWINT_S if _x2_flag("swint") else _X2_SWINT_DEFAULT
+            if sys.getswitchinterval() != _x2_si:
+                sys.setswitchinterval(_x2_si)
+            if _x2_flag("nbstream"):
+                if _x2_nb is None:
+                    _x2_nb = torch.cuda.Stream(device=_x2_dev)
+                torch.cuda.set_stream(_x2_nb)
+            elif _x2_nb is not None:
+                torch.cuda.set_stream(torch.cuda.default_stream(_x2_dev))
             kv_chunk: Optional[TransferKVChunk] = None
             try:
                 kv_chunk = queue.get()
@@ -3216,6 +4035,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
                     )
 
+                _x2c0 = X2.now()
+                if X2.ON and not kv_chunk.__dict__.get("_x2_deq"):
+                    kv_chunk._x2_deq = True
+                    X2.add("p.qwait", _x2c0 - kv_chunk.__dict__.get("_x2_tq", _x2c0))
+                    X2.mark(kv_chunk.room, "p_deq1")
                 # Counted at dequeue, before the status check, so
                 # `outstanding == 0` means nothing is dequeued or in flight --
                 # the predicate the abort ack relies on. The flag survives
@@ -3277,8 +4101,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # When staging transfer is not yet ready (watermark/allocation pending),
                 # the chunk is re-enqueued and we break out of the req loop to retry later.
                 staging_deferred = False
+                _x2_done = kv_chunk.__dict__.setdefault("_x2_done", set())
+                _x2_skipdone = _x2_flag("skipdone")
                 for req in reqs_to_be_processed:
                     start_ts = time.perf_counter()
+                    # XFER-2: a target fully served on an earlier pass of this (deferred, re-enqueued) chunk is
+                    # not re-sent: no duplicate KV write into a ring region D may already have freed, no
+                    # duplicate CHUNK_READY, state or aux. Its poll still counts toward the conclusion.
+                    _x2_skip = _x2_skipdone and req.mooncake_session_id in _x2_done
+                    if _x2_skip:
+                        X2.add("p.skip_done")
                     if not req.is_dummy:
                         # Early exit if the request has failed
                         with self.session_lock:
@@ -3365,6 +4197,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
                             or skip_kv
+                            # XFER-1: the KV of this last chunk was written before its state
+                            # chunk deferred; do not rewrite it on the retry.
+                            or req.mooncake_session_id
+                            in kv_chunk.__dict__.get("_xfer_kv_done", ())
+                            or _x2_skip
                         ):
                             ret = 0
                         elif is_dcp_transfer:
@@ -3421,7 +4258,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or self.is_hybrid_mla_backend
                             or self.attn_tp_size
                             == target_rank_registration_info.dst_attn_tp_size
-                        ):
+                        ) and kv_chunk.room not in self.__dict__.get("_xfer_eqtp_rooms", ()):
                             ret = self.send_kvcache(
                                 req.mooncake_session_id,
                                 kv_chunk.prefill_kv_indices,
@@ -3482,6 +4319,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 staging_deferred = True
                                 # Chunk re-enqueued; stop processing remaining reqs for this chunk
                                 break
+                            if ret == 0 and _xfer_digest_on():
+                                self._xfer_digest_note_pages(kv_chunk.room, kv_chunk.prefill_kv_indices)
                         else:
                             ret = self.send_kvcache_slice(
                                 req.mooncake_session_id,
@@ -3524,13 +4363,44 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 kv_chunk.state_indices
                                 and not skip_state
                                 and is_request_peer
+                                and not _x2_skip
                             ):
+                                # XFER-1: TP-down SWA window + DFLASH ring as one staged bulk chunk.
+                                xfer_skip = ()
+                                if self._xfer_state_stage_ok(target_rank_registration_info):
+                                    xfer_segs, xfer_ratio = self._xfer_state_segments(
+                                        req, kv_chunk.state_indices, target_rank_registration_info
+                                    )
+                                    if not _xfer_stage_on():
+                                        # A/B switch: upstream per-token SWA; a TP-down ring has no upstream path.
+                                        xfer_segs = [s for s in xfer_segs if s["st"] == StateType.DRAFT_RING]
+                                    if xfer_segs:
+                                        xrc = self._xfer_send_state(
+                                            req, kv_chunk, target_rank_registration_info,
+                                            xfer_segs, xfer_ratio, queue,
+                                        )
+                                        if xrc == 1:
+                                            staging_deferred = True
+                                            break
+                                        if xrc != 0:
+                                            self._poison_unsettled_send(kv_chunk.room)
+                                            self.conclude_failure(
+                                                bootstrap_room=kv_chunk.room,
+                                                failure_reason=(
+                                                    f"XFER-1: staged state chunk of {kv_chunk.room} failed"
+                                                ),
+                                            )
+                                            break
+                                        xfer_skip = {s["i"] for s in xfer_segs}
+                                _x2t = X2.now()
                                 state_rc = self.maybe_send_extra(
                                     req,
                                     kv_chunk.state_indices,
                                     executor,
                                     target_rank_registration_info,
+                                    xfer_skip=xfer_skip,
                                 )
+                                X2.add("p.extra_state", X2.now() - _x2t)
                                 # Before the Failed check: an ABORT during the
                                 # send also marks the room Failed.
                                 if state_rc != 0:
@@ -3574,6 +4444,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     dst_tp_rank=target_rank_registration_info.dst_tp_rank,
                                     dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                                 )
+                                and not _x2_skip
                                 else 0
                             )
                             if ret != 0:
@@ -3591,6 +4462,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
                             # Only sync status when all the dst ranks have received the kvcache
                             if len(polls) == req.required_dst_info_num:
+                                if X2.ON:
+                                    X2.mark(req.room, "p_concl")
+                                    X2.finish(req.room, [
+                                        ("p.lag.enq_last->concl", "p_enq_last", "p_concl"),
+                                        ("p.lag.enq->concl", "p_enq", "p_concl"),
+                                        ("p.lag.enq->deq1", "p_enq", "p_deq1"),
+                                        ("p.lag.defer1->concl", "p_defer1", "p_concl"),
+                                    ])
+                                self.__dict__.get("_x2_jit", {}).pop(req.room, None)
                                 status = KVPoll.Success if all(polls) else KVPoll.Failed
                                 self.conclude_transfer(
                                     bootstrap_room=req.room,
@@ -3602,6 +4482,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                         else f"Failed to send aux data of {req.room}"
                                     ),
                                 )
+                        if not _x2_skip:
+                            _x2_done.add(req.mooncake_session_id)
                     else:
                         # Dummy request means the decode instance is not used, so its status can be marked as success directly
                         # Dummy request does not need to sync status to decode endpoint
@@ -3623,7 +4505,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
 
                 if staging_deferred:
+                    X2.add("p.chunk_proc_deferred", X2.now() - _x2c0)
                     continue
+                X2.add("p.chunk_proc", X2.now() - _x2c0)
 
                 # A room started anew since this chunk was counted no longer
                 # counts it: the decrement and the report find nothing.
@@ -3655,6 +4539,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             if key[0] == kv_chunk.room:
                                 self._staging_ctx.prefetch_requested.discard(key)
                         self._staging_ctx.prefetched_rooms.discard(kv_chunk.room)
+                        self.__dict__.get("_xfer_eqtp_rooms", set()).discard(kv_chunk.room)
+                        self.__dict__.get("_xfer_eqtp_decided", {}).pop(kv_chunk.room, None)
                     # Publish worker cleanup last: deferred allocation must not
                     # acknowledge Success while this worker can still erase
                     # bookkeeping for a subsequent transfer using the same room.
@@ -3944,6 +4830,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_infos = self.transfer_infos[kv_chunk.room].keys()
         session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
         shard_idx = session_port_sum % len(self.transfer_queues)
+        # XFER-2: shard by room so one P rank's rooms use every worker thread (TP-up: every room has the
+        # same D sessions, so the port sum put them all on one thread). Per-room chunk order is kept.
+        bootstrap_room = kv_chunk.room
+        x2s = self.__dict__.setdefault("_x2_room_shard", {})
+        if bootstrap_room not in x2s:
+            x2s[bootstrap_room] = (
+                bootstrap_room % len(self.transfer_queues) if _x2_flag("roomshard") else shard_idx
+            )
+        shard_idx = x2s[bootstrap_room]
+        if kv_chunk.is_last_chunk:
+            x2s.pop(bootstrap_room, None)
+        if X2.ON:
+            kv_chunk._x2_tq = X2.now()
+            X2.mark(bootstrap_room, "p_enq")
+            if kv_chunk.is_last_chunk:
+                X2.mark(bootstrap_room, "p_enq_last")
+            X2.add("p.enq_shard%d" % shard_idx)
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def get_session_id(self):
@@ -4123,7 +5026,23 @@ class MooncakeKVSender(CommonKVSender):
 
 
 class MooncakeKVReceiver(CommonKVReceiver):
-    pass
+    def init(self, *args, **kwargs):
+        ret = super().init(*args, **kwargs)
+        # XFER-1: an equal-attention-TP prefill may send through this decode's staging ring
+        # (XFER_EQTP_STAGE=1 on both). Staged rooms complete only after their scatters; a room the prefill
+        # sends directly allocates nothing and completes on Success as before.
+        if (
+            _XFER_EQTP_ENV
+            and self.kv_mgr.enable_staging
+            and not self.require_staging
+            and getattr(self, "prefill_info", None) is not None
+            and self.prefill_info.attn_tp_size == self.kv_mgr.attn_tp_size
+            and not self.kv_mgr.is_mla_backend
+            and self.kv_mgr._staging_ctx is not None
+            and self.kv_mgr._staging_ctx.allocator is not None
+        ):
+            self.require_staging = True
+        return ret
 
 
 class MooncakeKVBootstrapServer(CommonKVBootstrapServer):
