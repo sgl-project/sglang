@@ -92,6 +92,7 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     decode_logical_positions: Optional[torch.Tensor] = None
     pending_ring_slots: Optional[torch.Tensor] = None
     compress_group_ring_locs: Optional[torch.Tensor] = None
+    ring_write_locs: Optional[torch.Tensor] = None
     extend_rope_matrix: Optional[torch.Tensor] = None
     graph_ring_group_locs: Optional[torch.Tensor] = None
     defer_block_expansion: bool = False
@@ -247,10 +248,13 @@ def build_pending_ring_slots(
     logical_positions: torch.Tensor,
     compress_ratio: int,
     is_extend: bool,
+    prefix_lens: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Pending-ring slot ``req_pool_idx * ratio + position % ratio`` per token.
     On extend, tokens before the pending tail dump into rows [0, ratio),
-    which no request owns (request slot 0 is never allocated); CUDA-graph safe."""
+    which no request owns (request slot 0 is never allocated); CUDA-graph safe.
+    When ``prefix_lens`` is given (mixed extend+decode batches), straddling
+    groups that start before ``prefix_lens`` also stay in the ring."""
     rows = token_to_batch_idx.long()[: logical_positions.numel()]
     requests = req_pool_indices.long()[rows]
     positions = logical_positions.long()
@@ -258,6 +262,11 @@ def build_pending_ring_slots(
     if is_extend:
         lengths = sequence_lengths.long()[rows]
         pending = positions >= (lengths // compress_ratio) * compress_ratio
+        if prefix_lens is not None:
+            head_end = (
+                (prefix_lens.long()[rows] + compress_ratio - 1) // compress_ratio
+            ) * compress_ratio
+            pending = pending | (positions < head_end)
         slots = torch.where(pending, slots, positions % compress_ratio)
     return slots
 
