@@ -214,12 +214,9 @@ SGL_DEVICE u32 bf16x2_rne(float lo, float hi) {
 }
 
 // =============================================================================================
-// sort: AITER moe_sorting's output for this path (sorted_ids = (slot << 24) | token, each expert's rows
-// padded to whole BM blocks with (topk << 24) | T; expert_ids per block; num_valid[0] = padded rows) as a
-// counting sort in three launches: per-workgroup expert histograms into a global count, one workgroup
-// for the block offsets and padding, then a scatter that reserves each workgroup's range per expert.
-// Rows of an expert come in no particular order: gate/up and down are per row and the reduce gathers
-// by (token, slot), so no result depends on it.
+// sort: AITER moe_sorting's layout as a counting sort. sorted_ids = (slot << 24) | token, each expert's
+// rows padded to whole BM blocks with (topk << 24) | T; expert_ids per block; num_valid[0] = padded rows.
+// Rows of one expert come in any order: gate/up and down are per row and the reduce gathers by (token, slot).
 // =============================================================================================
 constexpr int kSortThreads = 256;
 constexpr int kSortPerThread = 16;  // routes a thread handles in the count and scatter passes
@@ -244,7 +241,7 @@ __global__ __launch_bounds__(kSortThreads) void sort_count_kernel(
     if (hist[e]) atomicAdd(&count[e], hist[e]);
 }
 
-// One workgroup of 1024: count -> first row per expert (cursor), expert_ids, padding rows, num_valid.
+// One workgroup, a thread per expert, E <= 1024.
 __global__ __launch_bounds__(1024) void sort_offsets_kernel(
     int* __restrict__ count,
     int E,
@@ -975,7 +972,6 @@ struct K3A8W4MoE {
     RuntimeCheck(E >= 1 && E <= 1024, "the sort takes 1 to 1024 experts, got ", E);
     RuntimeCheck(V_.unwrap() >= 2, "num_valid must hold 2 ints");
     const int64_t n = T_.unwrap() * K_.unwrap();
-    // every expert's rows padded to whole blocks: at most n + E * (block_m - 1) rows
     RuntimeCheck(
         S_.unwrap() >= n + E * (block_m - 1) && B_.unwrap() * block_m >= S_.unwrap(),
         "sorted_ids / expert_ids must hold every expert padded to whole blocks");
