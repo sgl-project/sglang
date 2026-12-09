@@ -611,6 +611,7 @@ class TestMooncakeGroupSemantics(CustomTestCase):
 
         class RecordingKVDraftPool:
             page_size = 1
+            storage_format_tag = None
 
             def __init__(self):
                 self.kv_buffer = torch.empty((128,), dtype=torch.uint8)

@@ -141,6 +141,8 @@ class HiCacheFastFile(HiCacheFile):
             threading.Lock() for _ in range(self._WRITE_LOCK_STRIPES)
         )
         self._pool_direct_io: dict[str, bool] = {}
+        # FP4 sidecar pool -> storage_format_tag, so recipes never share a file.
+        self._sidecar_key_tags: dict[str, str] = {}
         self._warned_partial_eviction = False
         self._metrics_lock = threading.Lock()
         self._prefetch_pgs: list[int] = []
@@ -236,6 +238,18 @@ class HiCacheFastFile(HiCacheFile):
         self._pool_direct_io[host_pool_name] = self._supports_direct_io(host_pool)
         if host_pool_name == PoolName.KV:
             self.mem_pool_host = host_pool
+        else:
+            from sglang.srt.mem_cache.pool_host.mha_fp4 import MHATokenToKVPoolFP4Host
+
+            tag = (
+                host_pool.storage_format_tag
+                if isinstance(host_pool, MHATokenToKVPoolFP4Host)
+                else None
+            )
+            if tag:
+                self._sidecar_key_tags[host_pool_name] = tag
+            else:
+                self._sidecar_key_tags.pop(host_pool_name, None)
         logger.info(
             "HiCacheFastFile registered host pool=%s layout=%s direct_io=%s",
             host_pool_name,
@@ -245,17 +259,8 @@ class HiCacheFastFile(HiCacheFile):
 
     def _log_key(self, pool_name: str, key: str) -> str:
         storage_key = super()._log_key(pool_name, key)
-        if pool_name != PoolName.KV:
-            from sglang.srt.mem_cache.pool_host.mha_fp4 import MHATokenToKVPoolFP4Host
-
-            pools = self.__dict__.get("registered_pools")
-            host_pool = pools.get(pool_name) if pools is not None else None
-            if (
-                isinstance(host_pool, MHATokenToKVPoolFP4Host)
-                and host_pool.storage_format_tag
-            ):
-                return f"{storage_key}.{host_pool.storage_format_tag}"
-        return storage_key
+        tag = self._sidecar_key_tags.get(pool_name)
+        return f"{storage_key}.{tag}" if tag else storage_key
 
     def _check_side_pool(self, host_pool: HostKVCache, host_pool_name) -> None:
         if host_pool_name == PoolName.KV:

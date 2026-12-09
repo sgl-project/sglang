@@ -541,8 +541,7 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
             host_nv.destroy()
             host_mx.destroy()
 
-    def test_tma_stage_limit_disables_scale_jit_above_32k(self):
-        from sglang.kernels.ops.kvcache.hicache import TMA_STAGE_BYTES
+    def test_tma_stage_limit_disables_scale_jit(self):
         from sglang.srt.mem_cache.pool_host import mha_fp4
 
         info = _make_fp4_buffer_info()
@@ -580,11 +579,12 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
                 )
                 try:
                     self.assertFalse(host_big.can_use_scale_jit)
-                    self.assertGreater(TMA_STAGE_BYTES, 1)
                 finally:
                     host_big.destroy()
 
     def test_fast_file_flattens_segments_and_file_rejects_fp4_host(self):
+        from types import SimpleNamespace
+
         from sglang.srt.mem_cache.hicache_storage import HiCacheFile
         from sglang.srt.mem_cache.storage.fast_file.fast_file_store import (
             HiCacheFastFile,
@@ -609,10 +609,14 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
             fast._unified_suffixes = None
             fast._vector_io_supported = True
             fast._pool_direct_io = {}
+            fast._sidecar_key_tags = {}
+            fast._evictor = SimpleNamespace(configured=False)
+            fast._is_rank_replicated = False
+            fast._tp_size = 1
             fast.register_mem_pool_host(host)
             self.assertTrue(fast._pool_direct_io["kv"])
             host.storage_format_tag = "nvfp4"
-            fast.registered_pools["draft"] = host
+            fast.register_mem_host_pool_v2(host, "draft")
             self.assertEqual(fast._log_key("draft", "k1"), "k1.draft.nvfp4")
             self.assertEqual(fast._log_key("kv", "k1"), "k1")
             pages = fast._pool_page_buffers(
@@ -649,7 +653,7 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
         finally:
             host.destroy()
 
-    def test_hashed_draft_tag_mooncake_draft_keys_and_attach_rollback(self):
+    def test_hashed_draft_tag_mooncake_draft_keys_and_attach_precheck(self):
         from types import SimpleNamespace
 
         from sglang.srt.mem_cache.hicache_storage import PoolName

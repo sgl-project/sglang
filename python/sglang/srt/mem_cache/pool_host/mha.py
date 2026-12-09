@@ -225,7 +225,6 @@ class MHATokenToKVPoolHost(HostKVCache):
             require_kvcacheio_ops(
                 pool=type(self).__name__, layout=layout, ops=self._kvcacheio_ops
             )
-
         infos = (buffer_info, *draft_buffer_infos)
         for info in infos:
             if info.scales is not None and (

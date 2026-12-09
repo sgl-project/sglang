@@ -1281,7 +1281,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             if isinstance(draft_pool, MLATokenToKVPoolHost):
                 suffixes = [f"_{self.mla_suffix}_{PoolName.DRAFT}_k"]
             else:
-                tag = getattr(draft_pool, "storage_format_tag", None)
+                tag = draft_pool.storage_format_tag
                 draft_ns = f"{PoolName.DRAFT}_{tag}" if tag else str(PoolName.DRAFT)
                 suffixes = [
                     f"_{self.mha_suffix}_{draft_ns}_k",
@@ -1297,7 +1297,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             ):
                 suffixes = [f"_{self.mla_suffix}_{pool_name}"]
             elif isinstance(host_pool, MHATokenToKVPoolHost):
-                tag = getattr(host_pool, "storage_format_tag", None)
+                tag = host_pool.storage_format_tag
                 draft_ns = f"{pool_name}_{tag}" if tag else str(pool_name)
                 suffixes = [
                     f"_{self.mha_suffix}_{draft_ns}_k",

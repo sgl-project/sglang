@@ -116,13 +116,6 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
         host_token_capacity: int | None = None,
         io_backend: str = "kernel",
     ):
-        if _is_xpu:
-            # The packed K/V payload moves through the base pool's transfers.
-            require_kvcacheio_ops(
-                pool=type(self).__name__,
-                layout=layout,
-                ops=MHATokenToKVPoolHost._kvcacheio_ops,
-            )
         if layout not in _SUPPORTED_FP4_LAYOUTS:
             raise NotImplementedError(
                 f"{pool_label}: FP4 KV host pool supports layouts {_SUPPORTED_FP4_LAYOUTS}, "
@@ -132,6 +125,13 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
             raise ValueError(
                 f"{pool_label}: FP4 KV host pool requires host page_size ({page_size}) "
                 f"to equal device page_size ({buffer_info.page_size})."
+            )
+        if _is_xpu:
+            # The packed K/V payload moves through the base pool's transfers.
+            require_kvcacheio_ops(
+                pool=type(self).__name__,
+                layout=layout,
+                ops=MHATokenToKVPoolHost._kvcacheio_ops,
             )
         infos = (buffer_info, *draft_buffer_infos)
         k_scales, v_scales, self.k_sf_token_bytes, self.v_sf_token_bytes = (
