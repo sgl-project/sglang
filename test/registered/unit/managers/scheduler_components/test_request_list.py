@@ -231,22 +231,27 @@ class TestMove(CustomTestCase):
     def test_tracked_subset_follows_join_leave_and_reorder(self):
         a, b, c = _reqs("abc")
         queue = IndexedReqList(ListKind.WAITING, track=lambda r: r.rid in {"a", "c"})
+        self.assertFalse(queue.has_tracked)
         self.assertEqual(queue.tracked(), ())
 
         move([a, b, c], queue)
+        self.assertTrue(queue.has_tracked)
         self.assertEqual(queue.tracked(), (a, c))
 
         queue.reorder([c, b, a])
+        self.assertTrue(queue.has_tracked)
         self.assertEqual(queue.tracked(), (a, c))
 
         other = KeyedReqList(ListKind.DECODING)
         move([a], other)
+        self.assertTrue(queue.has_tracked)
         self.assertEqual(queue.tracked(), (c,))
 
         move([a], queue)
         self.assertEqual(queue.tracked(), (c, a))
 
         queue._leave([c, a])
+        self.assertFalse(queue.has_tracked)
         self.assertEqual(queue.tracked(), ())
 
 

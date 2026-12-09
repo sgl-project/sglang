@@ -299,25 +299,45 @@ class TestBidirStatePrefill(CustomTestCase):
         cache = _StubTreeCache({state_prefill.extra_key: (len(STATE_OTHER), 0)})
         s = self._scheduler(cache)
         move([causal, question], s.waiting_queue)
+        self.assertFalse(s.waiting_queue.has_tracked)
         self.assertEqual(s.waiting_queue.tracked(), ())
 
-        with patch.object(
-            IndexedReqList,
-            "__iter__",
-            side_effect=AssertionError("waiting_queue should not be scanned"),
+        with (
+            patch.object(
+                IndexedReqList,
+                "__iter__",
+                side_effect=AssertionError("waiting_queue should not be scanned"),
+            ),
+            patch.object(
+                IndexedReqList,
+                "tracked",
+                side_effect=AssertionError("should exit before copying tracked()"),
+            ),
+            patch(
+                "sglang.srt.managers.scheduler.current_disaggregation_mode",
+                side_effect=AssertionError("should exit before mode check"),
+            ),
         ):
             s._finish_cached_bidir_state_prefills()
         self.assertEqual(cache.calls, [])
 
         # Once a state prefill leaves the waiting queue, tracking returns to empty.
         move([state_prefill], s.waiting_queue)
+        self.assertTrue(s.waiting_queue.has_tracked)
         self.assertEqual(s.waiting_queue.tracked(), (state_prefill,))
         move([state_prefill], KeyedReqList(ListKind.PREFILL_LAUNCHED))
+        self.assertFalse(s.waiting_queue.has_tracked)
         self.assertEqual(s.waiting_queue.tracked(), ())
-        with patch.object(
-            IndexedReqList,
-            "__iter__",
-            side_effect=AssertionError("waiting_queue should not be scanned"),
+        with (
+            patch.object(
+                IndexedReqList,
+                "__iter__",
+                side_effect=AssertionError("waiting_queue should not be scanned"),
+            ),
+            patch(
+                "sglang.srt.managers.scheduler.current_disaggregation_mode",
+                side_effect=AssertionError("should exit before mode check"),
+            ),
         ):
             s._finish_cached_bidir_state_prefills()
         self.assertEqual(cache.calls, [])

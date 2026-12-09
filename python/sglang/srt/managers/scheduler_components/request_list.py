@@ -169,6 +169,11 @@ class IndexedReqList(ReqList):
     def set_on_leave(self, callback: Optional[Callable[[List[Req]], None]]) -> None:
         self._on_leave = callback
 
+    @property
+    def has_tracked(self) -> bool:
+        """Whether any live request matches `track`."""
+        return bool(self._tracked)
+
     def tracked(self) -> Tuple[Req, ...]:
         """The live requests matching `track`, in join order."""
         return tuple(self._tracked) if self._tracked else ()
