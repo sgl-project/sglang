@@ -103,6 +103,20 @@ class ServingCompletionTestCase(unittest.TestCase):
                         error, f"logprobs must be in [0, 32000], got {logprobs}."
                     )
 
+    def test_validate_request_rejects_unsupported_best_of(self):
+        """best_of other than 1 must be a 400: the server samples each choice
+        once, so accepting it would return a plain sample as the best one."""
+        for best_of, ok in ((None, True), (1, True), (0, False), (4, False)):
+            with self.subTest(best_of=best_of):
+                req = CompletionRequest(model="x", prompt="Hi", best_of=best_of)
+                error = self.sc._validate_request(req)
+                if ok:
+                    self.assertIsNone(error)
+                else:
+                    self.assertEqual(
+                        error, "best_of values greater than 1 are not supported"
+                    )
+
     # ---------- prompt-handling ----------
 
     def test_cache_salt_and_extra_key_remain_distinct(self):

@@ -66,6 +66,10 @@ class OpenAIServingCompletion(OpenAIServingBase):
         if not prompt or (isinstance(prompt, list) and all(not p for p in prompt)):
             return "Prompt cannot be empty"
 
+        # Same check and message as the Rust server's completions handler.
+        if request.best_of is not None and request.best_of != 1:
+            return "best_of values greater than 1 are not supported"
+
         return self._top_logprobs_error("logprobs", request.logprobs)
 
     def _convert_to_internal_request(
