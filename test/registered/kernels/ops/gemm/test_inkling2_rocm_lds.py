@@ -32,6 +32,7 @@ def arch(monkeypatch, request):
         "lds_layout",
         lambda device: (LDS_BYTES[request.param], request.param == "gfx942"),
     )
+    linear._k_group_partials_stages.cache_clear()
     return request.param
 
 
@@ -101,6 +102,7 @@ def test_one_stage_that_does_not_fit_raises(arch):
 
 
 def test_lds_is_read_from_the_tensors_device(monkeypatch):
+    linear._k_group_partials_stages.cache_clear()
     monkeypatch.setattr(linear, "_is_hip", True)
     monkeypatch.setattr(linear.torch.cuda, "current_device", lambda: 0)
     asked = []
@@ -113,3 +115,21 @@ def test_lds_is_read_from_the_tensors_device(monkeypatch):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_stage_selection_cached_by_device_tile_dtype_and_request(monkeypatch):
+    linear._k_group_partials_stages.cache_clear()
+    monkeypatch.setattr(linear, "_is_hip", True)
+    calls = []
+    monkeypatch.setattr(
+        linear, "lds_layout", lambda device: calls.append(device) or (65536, True)
+    )
+    choose = linear._k_group_partials_stages
+    for _ in range(3):
+        assert choose(64, 32, 256, 2, DEVICE, 3) == 2
+    assert calls == [0]
+    choose(32, 32, 256, 2, DEVICE, 3)
+    choose(64, 32, 256, 1, DEVICE, 3)
+    choose(64, 32, 256, 2, DEVICE, 2)
+    choose(64, 32, 256, 2, torch.device("cuda", 3), 3)
+    assert calls == [0, 0, 0, 0, 3]

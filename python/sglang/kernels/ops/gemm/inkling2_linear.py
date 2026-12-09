@@ -187,6 +187,7 @@ def fit_num_stages(num_stages: int, stage_bytes: int, device: torch.device) -> i
     return num_stages
 
 
+@functools.cache
 def _k_group_partials_stages(
     block_m, block_n, block_k, element_size, device, num_stages=3
 ):
@@ -220,8 +221,14 @@ def _launch_k_group_partials(
         x2,
         weight2,
         num_warps=8 if wide else 4,
-        num_stages=_k_group_partials_stages(
-            block_m, block_n, block_k, x.element_size(), x.device, num_stages
+        num_stages=(
+            _k_group_partials_stages(
+                block_m, block_n, block_k, x.element_size(), x.device, num_stages
+            )
+            if _is_hip
+            else min(num_stages, 2)
+            if wide
+            else num_stages
         ),
         enable_fp_fusion=False,
         **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
