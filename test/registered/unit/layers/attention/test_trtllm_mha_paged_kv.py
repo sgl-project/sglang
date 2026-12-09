@@ -25,13 +25,15 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-
 from sglang.srt.layers.attention import trtllm_mha_backend
 from sglang.srt.layers.attention.trtllm_mha_backend import (
     TRTLLMHAAttnBackend,
     TRTLLMMHAMetadata,
 )
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.mem_cache.kv.layout.mha import MHAView
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -191,7 +193,7 @@ class TestTRTLLMHAPagedKV(CustomTestCase):
         runner = _fake_runner(req_to_token_row_width=512)
         runner.page_size = 256
         runner.is_draft_worker = True
-        runner.token_to_kv_pool = SimpleNamespace(use_hnd=False)
+        runner.token_to_kv_pool = object.__new__(MHAView)
         backend, _ = _construct_backend(runner, xqa=True)
         layer = SimpleNamespace(tp_k_head_num=2, tp_v_head_num=2)
         keys = _strided_rows(512, (2, 8), 32)
@@ -210,9 +212,13 @@ class TestTRTLLMHAPagedKV(CustomTestCase):
         runner = _fake_runner(req_to_token_row_width=512)
         runner.page_size = 256
         runner.is_draft_worker = True
-        runner.token_to_kv_pool = SimpleNamespace(use_hnd=True)
-        with self.assertRaisesRegex(ValueError, "slot-major"):
-            _construct_backend(runner, xqa=True)
+        pool = object.__new__(MHATokenToKVPool)
+        pool.use_hnd = True
+        for unsupported_pool in (pool, object.__new__(SWAKVPool), SimpleNamespace()):
+            with self.subTest(pool_type=type(unsupported_pool).__name__):
+                runner.token_to_kv_pool = unsupported_pool
+                with self.assertRaisesRegex(ValueError, "slot-major"):
+                    _construct_backend(runner, xqa=True)
 
     def test_graph_variants_keep_decode_prefix_sums_and_verify_row_map_alive(self):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)

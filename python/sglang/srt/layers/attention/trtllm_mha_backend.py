@@ -18,7 +18,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
-
 from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
     Q_MODE_NONE,
     Q_MODE_STRIDED,
@@ -53,8 +52,13 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 )
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.layout.mha import MHAView
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
+from sglang.srt.mem_cache.memory_pool import (
+    KVWriteLoc,
+    MHATokenToKVPool,
+    window_write_locs,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
@@ -663,11 +667,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             raise ValueError(
                 "trtllm_mha draft pages larger than 128 must be multiples of 64."
             )
-        if self.is_nvfp4_kvcache or getattr(
-            model_runner.token_to_kv_pool, "use_hnd", False
+        pool = model_runner.token_to_kv_pool
+        if (
+            self.is_nvfp4_kvcache
+            or not isinstance(pool, (MHATokenToKVPool, MHAView))
+            or pool.use_hnd
         ):
             raise ValueError(
-                "trtllm_mha needs a slot-major, non-NVFP4 KV cache to read "
+                "trtllm_mha needs a plain slot-major, non-NVFP4 MHA KV cache to read "
                 f"{page_size}-token draft pages as 64-token pages."
             )
         return 64
