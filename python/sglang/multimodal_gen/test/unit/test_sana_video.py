@@ -34,7 +34,7 @@ _DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 def test_sana_video_registry_resolution(monkeypatch):
     monkeypatch.setattr(
         "sglang.multimodal_gen.registry.maybe_download_model_index",
-        lambda _: {"_class_name": "SanaVideoPipeline"},
+        lambda _, *, revision=None: {"_class_name": "SanaVideoPipeline"},
     )
     get_model_info.cache_clear()
     model_info = get_model_info("Efficient-Large-Model/SANA-Video_2B_480p_diffusers")

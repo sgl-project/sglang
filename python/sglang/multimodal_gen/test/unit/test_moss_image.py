@@ -177,7 +177,9 @@ def test_model_identifiers_resolve_native_configs(name, monkeypatch, tmp_path):
     from sglang.multimodal_gen import registry
 
     config = {"_class_name": "MOSSImagePipeline", "_diffusers_version": "0.38.0"}
-    monkeypatch.setattr(registry, "maybe_download_model_index", lambda _: config)
+    monkeypatch.setattr(
+        registry, "maybe_download_model_index", lambda _, *, revision=None: config
+    )
     for path in (
         f"OpenMOSS-Team/MOSS-Image-{name}",
         str(tmp_path / f"MOSS-Image-{name}"),
