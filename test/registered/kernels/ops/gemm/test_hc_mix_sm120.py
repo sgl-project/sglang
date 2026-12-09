@@ -96,6 +96,7 @@ def test_hc_mix_sm120_cuda_graph(rows: int):
 _SM120_HC_KERNELS = [
     ("sglang.kernels.ops.gemm.hc_mix_sm120", "hc_norm_mix_sm120"),
     ("sglang.kernels.ops.gemm.hc_mix_sm120", "hc_mix_sm120"),
+    ("sglang.kernels.ops.gemm.hc_boundary_sm120", "hc_boundary_sm120"),
 ]
 
 
