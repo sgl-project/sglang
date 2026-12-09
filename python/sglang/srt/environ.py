@@ -1169,6 +1169,11 @@ class Envs:
     # Qwen4-Exp HC sites with <= 128 rows on gfx950: fold the per-branch norm and the
     # inject GEMV into a FlyDSL mix. Off by default: not bit-exact (~1 bf16 ulp).
     SGLANG_ROCM_OPT_QWEN4_FUSED_HC = EnvBool(False)
+    # User policy: off keeps the in-tree trtllm/FlyDSL QSA sparse attention. Set 1 when
+    # serving a QSA model (Qwen3.8-Flash-Next) on gfx950 and you accept outputs that differ
+    # from that path by bf16 rounding, for the faster gfx950 Gluon prefill and decode
+    # kernel that reads FP8 KV in place. The default stays off.
+    SGLANG_ROCM_GFX950_QSA_ATTN = EnvBool(False)
     # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
     # insertion. Requires an AITER build with the fp8_e4m3_unit cache contract.
     # Enabled by default for supported configurations; set to 0 to disable.
