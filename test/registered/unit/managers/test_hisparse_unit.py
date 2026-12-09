@@ -7,7 +7,9 @@ Tests cover:
 - Batch multi-request correctness
 """
 
+import importlib.util
 import os
+import tempfile
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -508,6 +510,47 @@ class TestHiSparseUnit(unittest.TestCase):
     # ==================================================================
     # Test: Kernel correctness — long sequence (cache miss + host DMA)
     # ==================================================================
+    def test_umbp_shared_index_file_refill(self):
+        if (
+            is_xpu()
+            or importlib.util.find_spec("mori") is None
+            or importlib.util.find_spec("mori.umbp_sparse") is None
+        ):
+            self.skipTest(
+                "requires the optional MORI sparse refill package and CUDA or ROCm"
+            )
+        from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.coordinator = HiSparseCoordinator(
+            self.req_to_token_pool,
+            self.allocator,
+            TOP_K,
+            DEVICE_BUFFER_SIZE,
+            DEVICE,
+            self.tp_group,
+            host_to_device_ratio=HOST_TO_DEVICE_RATIO,
+            shared_index_layers=[False, True],
+            umbp_refill={"backend": "file", "directory": directory},
+        )
+        self.addCleanup(self.coordinator.destroy)
+        length = DEVICE_BUFFER_SIZE + self.page_size * 2
+        req = _make_req("umbp-shared", list(range(length)))
+        self._alloc_req_slot(req)
+        kv = self._alloc_kv(req, length, logical_only=True)
+        host_ids = self._populate_host_pool(req, length)
+        self.coordinator.admit_request_direct(req)
+        self.addCleanup(self._cleanup_req, req, kv)
+        # A silent recovery from the mirror must fail this comparison.
+        self.coordinator.mem_pool_host.kv_buffer[1][host_ids.cpu()] = 0
+        tokens = self._build_topk_tokens(length - 1)
+        rpi, sls = self._make_batch_tensors([req], [length])
+        batch = tokens.unsqueeze(0)
+        anchor = self._swap_in_selected_pages(rpi, sls, batch, 0)
+        skip = self._swap_in_selected_pages(rpi, sls, batch, 1)
+        self.assertTrue(torch.equal(anchor, skip))
+        self._assert_kv_correct(skip[0], tokens, 1, TOP_K)
+
     def test_kernel_correctness_long_seq(self):
         """Long seq (len > device_buffer_size): kernel loads from host,
         matching naive_load_topk for data correctness."""
