@@ -296,5 +296,9 @@
     "registered/disaggregation/test_epd_disaggregation.py",
     "registered/e2e/models/test_vlm_models.py",
     "registered/perf/models/test_vlms_perf.py"
+  ],
+  "cli": [
+    "registered/unit/cli/",
+    "registered/e2e/cli/"
   ]
 }

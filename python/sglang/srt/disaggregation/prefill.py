@@ -854,6 +854,9 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
     disagg_prefill_deferred_frees: Mapping[Req, list] = MappingProxyType({})
+    # Event of the newest forward launched before the current iteration of the PP
+    # prefill loop, which sets it.
+    disagg_prefill_result_wait_event: Optional[object] = None
     # SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE: seconds a stage waits at one
     # release pass for its own transfers; None when off. The PP prefill loop sets
     # it, on every stage or none.
@@ -1519,6 +1522,13 @@ class SchedulerDisaggregationPrefillMixin:
                     if req.pending_bootstrap and self._can_send_kv_on_transfer_info():
                         self.send_kv_on_transfer_info(req)
                     req.disagg_kv_sender.mark_prefill_complete()
+                if get_parallel().pp_size > 1:
+                    # The checkpoint may have rebound the row to the slots of a
+                    # chunk launched after this request. The request's next send,
+                    # below or once its bootstrap completes, waits for that forward.
+                    req.disagg_kv_sender._next_send_wait_event = (
+                        self.disagg_prefill_result_wait_event
+                    )
                 if not req.pending_bootstrap:
                     # A request prefill answers by itself writes no metadata
                     # row, so its send has nothing to wait for.
@@ -1941,8 +1951,8 @@ class SchedulerDisaggregationPrefillMixin:
     def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
         """Build a parked request's last send now, on the scheduler thread; the
         KV manager holds it and queues it when decode's transfer info arrives.
-        Under prefill_complete decode holds no prefix, and no prefill cache is
-        write-through, so finalize's second checkpoint is not needed."""
+        Under prefill_complete decode holds no prefix, and startup admits no
+        write-through prefill cache, so finalize's second checkpoint is not needed."""
         self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
         self.send_kv(req)
         req.kv_sent_on_transfer_info = True
@@ -2033,7 +2043,15 @@ class SchedulerDisaggregationPrefillMixin:
         request leaves the transfer queue through the retirer.
         """
         for req, poll in zip(parked, polls, strict=True):
+            protected_len = req.kv.cache_protected_len
             if self.handle_pending_bootstrap(req, poll):
+                # The sender carries the wait event of the request's result. If the
+                # checkpoint above published more of the request, as the first one
+                # behind a write-through cache does, it rebound the row after that.
+                if req.kv.cache_protected_len > protected_len:
+                    req.disagg_kv_sender._next_send_wait_event = (
+                        self.disagg_prefill_result_wait_event
+                    )
                 self.send_kv(req)
 
     def process_prefill_chunk(
