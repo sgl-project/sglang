@@ -193,6 +193,9 @@ def _transfer_rows(buffer: torch.Tensor, info: MHABufferInfo) -> torch.Tensor:
 
 
 class MHATokenToKVPoolHost(HostKVCache):
+    # Set by the FP4 host pool, which moves per-token scales itself.
+    _accepts_token_scales = False
+
     def __init__(
         self,
         buffer_info: MHABufferInfo,
@@ -222,7 +225,6 @@ class MHATokenToKVPoolHost(HostKVCache):
             require_kvcacheio_ops(
                 pool=type(self).__name__, layout=layout, ops=self._kvcacheio_ops
             )
-        from sglang.srt.mem_cache.pool_host.mha_fp4 import MHATokenToKVPoolFP4Host
 
         infos = (buffer_info, *draft_buffer_infos)
         for info in infos:
@@ -234,7 +236,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                 )
                 and not (
                     info.scales.layout == KVScaleLayout.TOKEN
-                    and isinstance(self, MHATokenToKVPoolFP4Host)
+                    and self._accepts_token_scales
                 )
             ):
                 raise ValueError(

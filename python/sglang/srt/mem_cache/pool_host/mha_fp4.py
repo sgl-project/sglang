@@ -22,6 +22,7 @@ from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_one_layer_mla as jit_transfer_hicache_one_layer_mla,
 )
 from sglang.srt.mem_cache.device_pool_info import KVScaleLayout, MHABufferInfo
+from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     _cuda_host_unregister,
@@ -91,6 +92,8 @@ def _extract_token_scales(
 class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
     """L2/L3 host mirror for FP4 MHA KV pools with per-token block scales."""
 
+    _accepts_token_scales = True
+
     def __init__(
         self,
         buffer_info: MHABufferInfo,
@@ -113,6 +116,13 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
         host_token_capacity: int | None = None,
         io_backend: str = "kernel",
     ):
+        if _is_xpu:
+            # The packed K/V payload moves through the base pool's transfers.
+            require_kvcacheio_ops(
+                pool=type(self).__name__,
+                layout=layout,
+                ops=MHATokenToKVPoolHost._kvcacheio_ops,
+            )
         if layout not in _SUPPORTED_FP4_LAYOUTS:
             raise NotImplementedError(
                 f"{pool_label}: FP4 KV host pool supports layouts {_SUPPORTED_FP4_LAYOUTS}, "
@@ -319,14 +329,10 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
         _kvcacheio_ops = {
             "kernel": {
                 "layer_first": (
-                    "transfer_kv_per_layer",
-                    "transfer_kv_all_layer",
                     "transfer_kv_per_layer_mla",
                     "transfer_kv_all_layer_mla",
                 ),
                 "page_first": (
-                    "transfer_kv_per_layer_pf_lf",
-                    "transfer_kv_all_layer_lf_pf",
                     "transfer_kv_per_layer_mla_pf_lf",
                     "transfer_kv_all_layer_mla_lf_pf",
                 ),
