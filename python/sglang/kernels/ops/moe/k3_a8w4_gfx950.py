@@ -30,10 +30,10 @@ def _module() -> Module:
         "k3_a8w4_moe_gfx950",
         cuda_files=["moe/k3_a8w4_gfx950.cuh"],
         cuda_wrappers=[
+            ("sort", "K3A8W4MoE::sort"),
             ("gateup", "K3A8W4MoE::gateup"),
             ("down", "K3A8W4MoE::down"),
             ("reduce", "K3A8W4MoE::reduce"),
-            ("sort", "K3A8W4MoE::sort"),
         ],
         extra_cuda_cflags=["-O3"],
     )

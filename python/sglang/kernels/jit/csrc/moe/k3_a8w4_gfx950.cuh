@@ -214,6 +214,101 @@ SGL_DEVICE u32 bf16x2_rne(float lo, float hi) {
 }
 
 // =============================================================================================
+// sort: AITER moe_sorting's output for this path (sorted_ids = (slot << 24) | token, each expert's rows
+// padded to whole BM blocks with (topk << 24) | T; expert_ids per block; num_valid[0] = padded rows) as a
+// counting sort in three launches: per-workgroup expert histograms into a global count, one workgroup
+// for the block offsets and padding, then a scatter that reserves each workgroup's range per expert.
+// Rows of an expert come in no particular order: gate/up and down are per row and the reduce gathers
+// by (token, slot), so no result depends on it.
+// =============================================================================================
+constexpr int kSortThreads = 256;
+constexpr int kSortPerThread = 16;  // routes a thread handles in the count and scatter passes
+constexpr int kSortMaxE = 1024;
+
+__global__ __launch_bounds__(kSortThreads) void sort_count_kernel(
+    const int* __restrict__ topk_ids, int n, int E, int* __restrict__ count) {
+  __shared__ int h[kSortMaxE];
+  for (int e = threadIdx.x; e < E; e += kSortThreads)
+    h[e] = 0;
+  __syncthreads();
+  const int base = blockIdx.x * kSortThreads * kSortPerThread;
+#pragma unroll 4
+  for (int k = 0; k < kSortPerThread; ++k) {
+    const int i = base + k * kSortThreads + threadIdx.x;
+    if (i < n) {
+      const int e = topk_ids[i];
+      if (e >= 0 && e < E) atomicAdd(&h[e], 1);
+    }
+  }
+  __syncthreads();
+  for (int e = threadIdx.x; e < E; e += kSortThreads)
+    if (h[e]) atomicAdd(&count[e], h[e]);
+}
+
+// One workgroup of 1024: count -> first row per expert (cursor), expert_ids, padding rows, num_valid.
+__global__ __launch_bounds__(1024) void sort_offsets_kernel(
+    int* __restrict__ count,
+    int E,
+    int T,
+    int topk,
+    int bm,
+    int* __restrict__ sorted_ids,
+    int* __restrict__ expert_ids,
+    int* __restrict__ num_valid) {
+  __shared__ int scan[1024];
+  const int t = threadIdx.x;
+  const int c = t < E ? count[t] : 0;
+  const int nb = (c + bm - 1) / bm;
+  scan[t] = nb;
+  __syncthreads();
+  for (int o = 1; o < 1024; o <<= 1) {
+    const int v = t >= o ? scan[t - o] : 0;
+    __syncthreads();
+    scan[t] += v;
+    __syncthreads();
+  }
+  const int b0 = scan[t] - nb;
+  for (int b = 0; b < nb; ++b)
+    expert_ids[b0 + b] = t;
+  for (int r = b0 * bm + c; r < (b0 + nb) * bm; ++r)
+    sorted_ids[r] = (topk << 24) | T;
+  if (t < E) count[t] = b0 * bm;  // becomes the expert's write cursor
+  if (t == 1023) {
+    num_valid[0] = scan[t] * bm;
+    num_valid[1] = T;
+  }
+}
+
+__global__ __launch_bounds__(kSortThreads) void sort_scatter_kernel(
+    const int* __restrict__ topk_ids, int n, int topk, int E, int* __restrict__ cursor, int* __restrict__ sorted_ids) {
+  __shared__ int h[kSortMaxE];
+  for (int e = threadIdx.x; e < E; e += kSortThreads)
+    h[e] = 0;
+  __syncthreads();
+  const int base = blockIdx.x * kSortThreads * kSortPerThread;
+  int ex[kSortPerThread], rk[kSortPerThread];
+#pragma unroll
+  for (int k = 0; k < kSortPerThread; ++k) {
+    const int i = base + k * kSortThreads + threadIdx.x;
+    ex[k] = i < n ? topk_ids[i] : -1;
+    rk[k] = (ex[k] >= 0 && ex[k] < E) ? atomicAdd(&h[ex[k]], 1) : 0;
+  }
+  __syncthreads();
+  // reserve this workgroup's rows of each expert; h becomes the range start
+  for (int e = threadIdx.x; e < E; e += kSortThreads)
+    if (h[e]) h[e] = atomicAdd(&cursor[e], h[e]);
+  __syncthreads();
+#pragma unroll
+  for (int k = 0; k < kSortPerThread; ++k) {
+    const int i = base + k * kSortThreads + threadIdx.x;
+    if (ex[k] >= 0 && ex[k] < E) {
+      const int tok = i / topk;
+      sorted_ids[h[ex[k]] + rk[k]] = ((i - tok * topk) << 24) | tok;
+    }
+  }
+}
+
+// =============================================================================================
 // gate/up: one workgroup = BM sorted rows of one expert x BN inter columns (gate and up both).
 // Wave w owns NT consecutive 16-column tiles; NT is even so a wave holds whole 32-column MXFP8
 // groups of the output and quantizes them without leaving registers.
@@ -780,104 +875,30 @@ __global__ __launch_bounds__(256) void reduce_kernel(
   }
 }
 
-// =============================================================================================
-// sort: AITER moe_sorting's output for this path (sorted_ids = (slot << 24) | token, each expert's rows
-// padded to whole BM blocks with (topk << 24) | T; expert_ids per block; num_valid[0] = padded rows) as a
-// counting sort in three launches: per-workgroup expert histograms into a global count, one workgroup
-// for the block offsets and padding, then a scatter that reserves each workgroup's range per expert.
-// Rows of an expert come in no particular order: gate/up and down are per row and the reduce gathers
-// by (token, slot), so no result depends on it.
-// =============================================================================================
-constexpr int kSortThreads = 256;
-constexpr int kSortPerThread = 16;  // routes a thread handles in the count and scatter passes
-constexpr int kSortMaxE = 1024;
-
-__global__ __launch_bounds__(kSortThreads) void sort_count_kernel(
-    const int* __restrict__ topk_ids, int n, int E, int* __restrict__ count) {
-  __shared__ int h[kSortMaxE];
-  for (int e = threadIdx.x; e < E; e += kSortThreads)
-    h[e] = 0;
-  __syncthreads();
-  const int base = blockIdx.x * kSortThreads * kSortPerThread;
-#pragma unroll 4
-  for (int k = 0; k < kSortPerThread; ++k) {
-    const int i = base + k * kSortThreads + threadIdx.x;
-    if (i < n) {
-      const int e = topk_ids[i];
-      if (e >= 0 && e < E) atomicAdd(&h[e], 1);
-    }
-  }
-  __syncthreads();
-  for (int e = threadIdx.x; e < E; e += kSortThreads)
-    if (h[e]) atomicAdd(&count[e], h[e]);
-}
-
-// One workgroup of 1024: count -> first row per expert (cursor), expert_ids, padding rows, num_valid.
-__global__ __launch_bounds__(1024) void sort_offsets_kernel(
-    int* __restrict__ count,
-    int E,
-    int T,
-    int topk,
-    int bm,
-    int* __restrict__ sorted_ids,
-    int* __restrict__ expert_ids,
-    int* __restrict__ num_valid) {
-  __shared__ int scan[1024];
-  const int t = threadIdx.x;
-  const int c = t < E ? count[t] : 0;
-  const int nb = (c + bm - 1) / bm;
-  scan[t] = nb;
-  __syncthreads();
-  for (int o = 1; o < 1024; o <<= 1) {
-    const int v = t >= o ? scan[t - o] : 0;
-    __syncthreads();
-    scan[t] += v;
-    __syncthreads();
-  }
-  const int b0 = scan[t] - nb;
-  for (int b = 0; b < nb; ++b)
-    expert_ids[b0 + b] = t;
-  for (int r = b0 * bm + c; r < (b0 + nb) * bm; ++r)
-    sorted_ids[r] = (topk << 24) | T;
-  if (t < E) count[t] = b0 * bm;  // becomes the expert's write cursor
-  if (t == 1023) {
-    num_valid[0] = scan[t] * bm;
-    num_valid[1] = T;
-  }
-}
-
-__global__ __launch_bounds__(kSortThreads) void sort_scatter_kernel(
-    const int* __restrict__ topk_ids, int n, int topk, int E, int* __restrict__ cursor, int* __restrict__ sorted_ids) {
-  __shared__ int h[kSortMaxE];
-  for (int e = threadIdx.x; e < E; e += kSortThreads)
-    h[e] = 0;
-  __syncthreads();
-  const int base = blockIdx.x * kSortThreads * kSortPerThread;
-  int ex[kSortPerThread], rk[kSortPerThread];
-#pragma unroll
-  for (int k = 0; k < kSortPerThread; ++k) {
-    const int i = base + k * kSortThreads + threadIdx.x;
-    ex[k] = i < n ? topk_ids[i] : -1;
-    rk[k] = (ex[k] >= 0 && ex[k] < E) ? atomicAdd(&h[ex[k]], 1) : 0;
-  }
-  __syncthreads();
-  // reserve this workgroup's rows of each expert; h becomes the range start
-  for (int e = threadIdx.x; e < E; e += kSortThreads)
-    if (h[e]) h[e] = atomicAdd(&cursor[e], h[e]);
-  __syncthreads();
-#pragma unroll
-  for (int k = 0; k < kSortPerThread; ++k) {
-    const int i = base + k * kSortThreads + threadIdx.x;
-    if (ex[k] >= 0 && ex[k] < E) {
-      const int tok = i / topk;
-      sorted_ids[h[ex[k]] + rk[k]] = ((i - tok * topk) << 24) | tok;
-    }
-  }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Host launchers.
 // ---------------------------------------------------------------------------------------------
+inline void launch_sort(
+    const int* topk_ids,
+    int* count,
+    int* sorted_ids,
+    int* expert_ids,
+    int* num_valid,
+    int n,
+    int T,
+    int topk,
+    int E,
+    int bm,
+    hipStream_t stream) {
+  const int grid = (n + kSortThreads * kSortPerThread - 1) / (kSortThreads * kSortPerThread);
+  if (grid > 0) hipLaunchKernelGGL(sort_count_kernel, dim3(grid), dim3(kSortThreads), 0, stream, topk_ids, n, E, count);
+  hipLaunchKernelGGL(
+      sort_offsets_kernel, dim3(1), dim3(1024), 0, stream, count, E, T, topk, bm, sorted_ids, expert_ids, num_valid);
+  if (grid > 0)
+    hipLaunchKernelGGL(
+        sort_scatter_kernel, dim3(grid), dim3(kSortThreads), 0, stream, topk_ids, n, topk, E, count, sorted_ids);
+}
+
 template <int BM, int NW, int NT>
 inline void launch_gateup(const GateUpParams& p, hipStream_t stream) {
   using C = GateUpCfg<BM, NW, NT>;
@@ -929,6 +950,53 @@ namespace sglang {
 
 /// Host entry points of the K3 A8W4 MoE. Byte tensors (e4m3, e8m0, packed e2m1) arrive as uint8.
 struct K3A8W4MoE {
+  /// \brief AITER moe_sorting's (sorted_ids, expert_ids, num_valid) for topk_ids; count [E] arrives zeroed.
+  static void sort(
+      const tvm::ffi::TensorView topk_ids,
+      const tvm::ffi::TensorView sorted_ids,
+      const tvm::ffi::TensorView expert_ids,
+      const tvm::ffi::TensorView num_valid,
+      const tvm::ffi::TensorView count,
+      const int64_t block_m) {
+    using namespace host;
+    auto T_ = SymbolicSize{"num_tokens"};
+    auto K_ = SymbolicSize{"topk"};
+    auto S_ = SymbolicSize{"max_sorted"};
+    auto B_ = SymbolicSize{"max_blocks"};
+    auto V_ = SymbolicSize{"num_valid"};
+    auto E_ = SymbolicSize{"num_experts"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+    TensorMatcher({T_, K_}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
+    TensorMatcher({S_}).with_dtype<int32_t>().with_device(device_).verify(sorted_ids);
+    TensorMatcher({B_}).with_dtype<int32_t>().with_device(device_).verify(expert_ids);
+    TensorMatcher({V_}).with_dtype<int32_t>().with_device(device_).verify(num_valid);
+    TensorMatcher({E_}).with_dtype<int32_t>().with_device(device_).verify(count);
+    const int64_t E = E_.unwrap();
+    RuntimeCheck(E >= 1 && E <= k3_a8w4::kSortMaxE, "1..1024 experts");
+    RuntimeCheck(V_.unwrap() >= 2, "num_valid holds 2 ints");
+    const int64_t n = T_.unwrap() * K_.unwrap();
+    // every expert's rows padded to whole blocks: at most n + E * (block_m - 1) rows
+    RuntimeCheck(
+        S_.unwrap() >= n + E * (block_m - 1) && B_.unwrap() * block_m >= S_.unwrap(),
+        "sorted_ids / expert_ids too short");
+    RuntimeCheck(T_.unwrap() < (1 << 24) && K_.unwrap() < 128 && n < (1LL << 31), "token / slot packing");
+    const auto stream = LaunchKernel::resolve_device(device_.unwrap());
+    k3_a8w4::launch_sort(
+        static_cast<const int*>(topk_ids.data_ptr()),
+        static_cast<int*>(count.data_ptr()),
+        static_cast<int*>(sorted_ids.data_ptr()),
+        static_cast<int*>(expert_ids.data_ptr()),
+        static_cast<int*>(num_valid.data_ptr()),
+        static_cast<int>(n),
+        static_cast<int>(T_.unwrap()),
+        static_cast<int>(K_.unwrap()),
+        static_cast<int>(E),
+        static_cast<int>(block_m),
+        stream);
+    RuntimeDeviceCheck();
+  }
+
   /// \brief inter[p] = MXFP8(SiTUv2(gate, up)) for every sorted row p of a BM block.
   static void gateup(
       const tvm::ffi::TensorView a,
@@ -1112,75 +1180,6 @@ struct K3A8W4MoE {
       go(std::integral_constant<int, 3>{});
     else
       go(std::integral_constant<int, 4>{});
-    RuntimeDeviceCheck();
-  }
-
-  /// \brief AITER moe_sorting's (sorted_ids, expert_ids, num_valid) for topk_ids; count [E] arrives zeroed.
-  static void sort(
-      const tvm::ffi::TensorView topk_ids,
-      const tvm::ffi::TensorView sorted_ids,
-      const tvm::ffi::TensorView expert_ids,
-      const tvm::ffi::TensorView num_valid,
-      const tvm::ffi::TensorView count,
-      const int64_t block_m) {
-    using namespace host;
-    auto T_ = SymbolicSize{"num_tokens"};
-    auto K_ = SymbolicSize{"topk"};
-    auto S_ = SymbolicSize{"max_sorted"};
-    auto B_ = SymbolicSize{"max_blocks"};
-    auto V_ = SymbolicSize{"num_valid"};
-    auto E_ = SymbolicSize{"num_experts"};
-    auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
-    TensorMatcher({T_, K_}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
-    TensorMatcher({S_}).with_dtype<int32_t>().with_device(device_).verify(sorted_ids);
-    TensorMatcher({B_}).with_dtype<int32_t>().with_device(device_).verify(expert_ids);
-    TensorMatcher({V_}).with_dtype<int32_t>().with_device(device_).verify(num_valid);
-    TensorMatcher({E_}).with_dtype<int32_t>().with_device(device_).verify(count);
-    const int64_t E = E_.unwrap();
-    RuntimeCheck(E >= 1 && E <= k3_a8w4::kSortMaxE, "1..1024 experts");
-    RuntimeCheck(V_.unwrap() >= 2, "num_valid holds 2 ints");
-    const int64_t n = T_.unwrap() * K_.unwrap();
-    // every expert's rows padded to whole blocks: at most n + E * (block_m - 1) rows
-    RuntimeCheck(
-        S_.unwrap() >= n + E * (block_m - 1) && B_.unwrap() * block_m >= S_.unwrap(),
-        "sorted_ids / expert_ids too short");
-    RuntimeCheck(T_.unwrap() < (1 << 24) && K_.unwrap() < 128 && n < (1LL << 31), "token / slot packing");
-    const auto stream = LaunchKernel::resolve_device(device_.unwrap());
-    const int grid = static_cast<int>(
-        (n + k3_a8w4::kSortThreads * k3_a8w4::kSortPerThread - 1) / (k3_a8w4::kSortThreads * k3_a8w4::kSortPerThread));
-    const int* ids = static_cast<const int*>(topk_ids.data_ptr());
-    int* cnt = static_cast<int*>(count.data_ptr());
-    if (grid > 0)
-      hipLaunchKernelGGL(
-          k3_a8w4::sort_count_kernel, dim3(grid), dim3(k3_a8w4::kSortThreads), 0, stream, ids, (int)n, (int)E, cnt);
-    hipLaunchKernelGGL(
-        k3_a8w4::sort_offsets_kernel,
-        dim3(1),
-        dim3(1024),
-        0,
-        stream,
-        cnt,
-        (int)E,
-        (int)T_.unwrap(),
-        (int)K_.unwrap(),
-        (int)block_m,
-        static_cast<int*>(sorted_ids.data_ptr()),
-        static_cast<int*>(expert_ids.data_ptr()),
-        static_cast<int*>(num_valid.data_ptr()));
-    if (grid > 0)
-      hipLaunchKernelGGL(
-          k3_a8w4::sort_scatter_kernel,
-          dim3(grid),
-          dim3(k3_a8w4::kSortThreads),
-          0,
-          stream,
-          ids,
-          (int)n,
-          (int)K_.unwrap(),
-          (int)E,
-          cnt,
-          static_cast<int*>(sorted_ids.data_ptr()));
     RuntimeDeviceCheck();
   }
 
