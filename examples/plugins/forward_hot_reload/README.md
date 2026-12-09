@@ -107,11 +107,11 @@ def make_layer_forward(original):
 
 - `full`: experimental recapture via existing graph cleanup and
   `ModelRunner.init_prefill_cuda_graph()` plus decode recapture.
-- `breakable`: **blocked unless** the isolated engine also sets
-  `SGLANG_FORWARD_HOT_RELOAD_EXPERIMENTAL_BREAKABLE=1`.
-  See [allocator/recapture issue #44284](https://github.com/sgl-project/sglang/issues/44284)
-  and [open fix #44296](https://github.com/sgl-project/sglang/pull/44296).
-  This is not a substitute for a verified Core-level graph lifecycle fix.
+- `breakable`: recapture through the breakable backend's own `cleanup()`, which
+  resets the graph segments and releases the shared graph pool. That needs the
+  Core fix for [#44284](https://github.com/sgl-project/sglang/issues/44284)
+  (`BreakableCUDAGraph.reset()`); without it, and under custom all-reduce's
+  registered capture, BREAKABLE recapture is refused.
 - `disabled`: use existing eager-prefill behavior, no prefill recapture needed.
 - `tc_piecewise`: legacy/internal path; not supported by this draft.
 - Speculative **draft** graphs, distributed/DP/PP graph pools, and runtime
@@ -125,27 +125,28 @@ def make_layer_forward(original):
   stops while capturing its first prefill graph, before any reload.
 
 
-### BREAKABLE implementation update — plugin-side segmented release
+### Graph release and the graph pool
 
-This draft now explicitly resets the old Breakable CUDA Graph segments before
-tearing down the backend, drops their eager-break callbacks, releases Decode
-graphs, and recaptures Prefill and Decode in a **fresh graph pool** with the
-device and host allocator caches emptied, as
-[#44296](https://github.com/sgl-project/sglang/pull/44296) does for segment
-release. Releasing every graph of a pool drains it, and PyTorch's host
-allocator asserts when a capture revives a drained pool (`use_count > 0` in
-`CachingHostAllocator`, [#44284](https://github.com/sgl-project/sglang/issues/44284)):
+Recapture releases the Decode graphs, then the old Prefill graphs through their
+backend's `cleanup()`, and captures Prefill and Decode again in a **fresh graph
+pool**. Releasing every graph of a pool drains it, and PyTorch asserts when a
+capture revives a drained pool (`use_count > 0` in `CachingHostAllocator`,
+[#44284](https://github.com/sgl-project/sglang/issues/44284)):
 Qwen2.5-0.5B-Instruct TP2 hit it on its first swap, and its rollback failed the
 same way. DeepSeek-V4.1-Flash did not, because its speculative draft graphs
-stay in the pool. The fresh pool leaks only under custom all-reduce's
-registered capture: custom all-reduce registered every recapture's new buffer
-addresses as IPC handles, the other ranks kept the freed ones mapped, and on
-DeepSeek-V4.1-Flash TP2 (MI355X) each recapture of the default prefill shapes
-held about 3.8 GB outside PyTorch's accounting until the fourth cycle ran out of
-memory. With the copy-in capture below, the same engine stayed between 45.9 and
-48.8 GiB free per GPU over 6 cycles. Under the registered capture, or with
-`SGLANG_FORWARD_HOT_RELOAD_KEEP_GRAPH_POOL=1`, recapture keeps the pool
-instead.
+stay in the pool. A breakable backend's `cleanup()` resets its segments and
+releases the pool itself; a full backend's keeps the pool, so the plugin starts
+the fresh one for FULL.
+
+The fresh pool leaks only under custom all-reduce's registered capture: custom
+all-reduce registered every recapture's new buffer addresses as IPC handles, the
+other ranks kept the freed ones mapped, and on DeepSeek-V4.1-Flash TP2 (MI355X)
+each recapture of the default prefill shapes held about 3.8 GB outside
+PyTorch's accounting until the fourth cycle ran out of memory. With the copy-in
+capture below, the same engine stayed between 45.9 and 48.8 GiB free per GPU
+over 6 cycles. Under the registered capture a FULL recapture keeps the pool, as
+it does with `SGLANG_FORWARD_HOT_RELOAD_KEEP_GRAPH_POOL=1`, and a BREAKABLE one
+is refused.
 
 Prefill recapture captures custom all-reduce through its input buffer like any
 recapture (see **Custom all-reduce** above). With the registered capture, one
@@ -164,7 +165,6 @@ are not enabled by default on all setups. Explicitly select the backend:
 ```bash
 # In an isolated MI355X test process; never enable on public serving.
 export SGLANG_FORWARD_HOT_RELOAD=1
-export SGLANG_FORWARD_HOT_RELOAD_EXPERIMENTAL_BREAKABLE=1
 export SGLANG_FORWARD_HOT_RELOAD_TEST_PREFILL=1
 export SGLANG_FORWARD_HOT_RELOAD_TEST_MODEL=Qwen/Qwen2.5-0.5B-Instruct
 export SGLANG_FORWARD_HOT_RELOAD_TEST_SERVER_ARGS='["--cuda-graph-backend-prefill","breakable"]'
@@ -194,8 +194,8 @@ enable this combination blindly on upstream main.
 python -m pytest -q examples/plugins/forward_hot_reload/tests/test_prefill_recapture.py
 ```
 
-The CPU unit tests cover segment release, the fresh graph pool (FULL recapture
-gets it too) and when it is kept, cleanup order, opt-in gating, and failure
-paths. `test_e2e_prefill.py` checks the backend its server args name; with
-BREAKABLE it passes on DeepSeek-V4.1-Flash, Qwen2.5-0.5B-Instruct and Qwen3-8B
-TP2 (2 × MI355X).
+The CPU unit tests cover cleanup order, FULL's fresh graph pool and when it is
+kept, the refusals of BREAKABLE recapture, and failure paths.
+`test_e2e_prefill.py` checks the backend its server args name; with BREAKABLE
+and the plugin's earlier, private segment release it passed on
+DeepSeek-V4.1-Flash, Qwen2.5-0.5B-Instruct and Qwen3-8B TP2 (2 × MI355X).

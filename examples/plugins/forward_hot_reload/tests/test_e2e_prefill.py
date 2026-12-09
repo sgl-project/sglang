@@ -132,7 +132,6 @@ class TestBreakablePrefillEndToEnd(unittest.TestCase):
             self.skipTest("requires a CUDA/HIP GPU")
 
         os.environ["SGLANG_FORWARD_HOT_RELOAD"] = "1"
-        os.environ["SGLANG_FORWARD_HOT_RELOAD_EXPERIMENTAL_BREAKABLE"] = "1"
         from sglang_forward_hot_reload import hot_reload_forward, restore_forward
 
         import sglang as sgl
