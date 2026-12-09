@@ -33,6 +33,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     CudaGraphConfig,
     PhaseConfig,
 )
+from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.runner import flashinfer_autotune as autotune
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel
@@ -40,17 +41,17 @@ from sglang.test.test_utils import CustomTestCase
 
 
 def _make_model_runner(*, is_draft_worker: bool = False):
-    return SimpleNamespace(
-        device="cuda",
-        gpu_id=0,
-        dtype=torch.bfloat16,
-        is_draft_worker=is_draft_worker,
-        _kernel_warmed_up=False,
-        model=SimpleNamespace(),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(), quantization=None),
-        spec_algorithm=SimpleNamespace(is_speculative=lambda: False),
-        model_context=contextlib.nullcontext,
-    )
+    mr = ModelRunner.__new__(ModelRunner)
+    mr.device = "cuda"
+    mr.gpu_id = 0
+    mr.dtype = torch.bfloat16
+    mr.is_draft_worker = is_draft_worker
+    mr._kernel_warmed_up = False
+    mr.model = SimpleNamespace()
+    mr.model_config = SimpleNamespace(hf_config=SimpleNamespace(), quantization=None)
+    mr.spec_algorithm = SimpleNamespace(is_speculative=lambda: False)
+    mr.model_context = contextlib.nullcontext
+    return mr
 
 
 def _decode_cg_config(decode_backend: str) -> CudaGraphConfig:
@@ -116,12 +117,16 @@ class TestElasticEpJoinerFlashInferAutotune(_PublishedConfig):
                 tp_size=2, attn_dp_size=2, moe_ep_size=2, max_ep_size=4
             ),
         ):
-            # Primary rank still runs FlashInfer autotune normally.
+            # Primary rank still runs FlashInfer autotune normally, and short-circuits
+            # before consulting model_runner._joiner_ready_is_deferred().
             with get_exec().moe.override(
                 elastic_ep_backend="mooncake",
                 is_ep_offset_joiner=False,
             ):
                 self.assertTrue(autotune.should_run_flashinfer_autotune(mr))
+                self.assertFalse(
+                    autotune.is_solo_elastic_ep_joiner_warmup(SimpleNamespace())
+                )
 
             # Scale joiner and offset-recover joiner both skip solo autotune.
             for join_mode in ("scale", "recover"):
@@ -162,10 +167,18 @@ class TestElasticEpJoinerFlashInferAutotune(_PublishedConfig):
             # Target joiner defers warmup into _recapture_elastic_cuda_graphs
             # where primary and joiner run together, so both must agree.
             self.assertTrue(autotune.should_run_flashinfer_autotune(target_mr))
-            # Minimal stub without is_draft_worker defaults to non-draft.
+            # Uninitialized ModelRunner inherits class default is_draft_worker=False.
             self.assertFalse(
-                autotune.is_solo_elastic_ep_joiner_warmup(SimpleNamespace())
+                autotune.is_solo_elastic_ep_joiner_warmup(
+                    ModelRunner.__new__(ModelRunner)
+                )
             )
+            # Delegating to ModelRunner._joiner_ready_is_deferred() keeps the
+            # solo-warmup guard in sync if the deferral rule changes.
+            with patch.object(
+                target_mr, "_joiner_ready_is_deferred", return_value=False
+            ):
+                self.assertTrue(autotune.is_solo_elastic_ep_joiner_warmup(target_mr))
             # Draft workers never join _recapture_elastic_cuda_graphs.
             self.assertFalse(
                 autotune.should_run_flashinfer_autotune(

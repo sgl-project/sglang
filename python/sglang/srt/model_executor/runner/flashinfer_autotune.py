@@ -27,11 +27,6 @@ import torch
 from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
-from sglang.srt.model_executor.cuda_graph_config import (
-    Backend,
-    Phase,
-    check_cuda_graph_backend,
-)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
@@ -87,24 +82,17 @@ def _serves_block_fp8_as_mxfp8_on_flashinfer(model_runner: ModelRunner) -> bool:
 def is_solo_elastic_ep_joiner_warmup(model_runner: ModelRunner) -> bool:
     """Whether an elastic-EP offset joiner warms up outside cohort recapture.
 
-    With decode CUDA graphs enabled (``Backend.FULL``), a target joiner defers
-    warmup until ``_recapture_elastic_cuda_graphs``, where primary and joiner
-    ranks run the autotune dummy forward together. Otherwise the joiner runs
-    ``EagerRunner.warmup`` alone while the primary is not calling NIXL
+    When ``ModelRunner._joiner_ready_is_deferred()`` is true, a target joiner
+    defers warmup until ``_recapture_elastic_cuda_graphs``, where primary and
+    joiner ranks run the autotune dummy forward together. Otherwise the joiner
+    runs ``EagerRunner.warmup`` alone while the primary is not calling NIXL
     ``connect_ranks``, so an autotune dummy forward would deadlock the NIXL
     rendezvous.
     """
-    if not get_exec().moe.is_ep_offset_joiner:
-        return False
-    parallel = get_parallel()
-    defer_to_recapture = (
-        not getattr(model_runner, "is_draft_worker", False)
-        and get_exec().moe.elastic_ep_backend is not None
-        and parallel.max_ep_size is not None
-        and parallel.max_ep_size > parallel.tp_size
-        and check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
+    return bool(
+        get_exec().moe.is_ep_offset_joiner
+        and not model_runner._joiner_ready_is_deferred()
     )
-    return not defer_to_recapture
 
 
 def maybe_load_flashinfer_autotune_cache(model_runner: ModelRunner) -> bool:
