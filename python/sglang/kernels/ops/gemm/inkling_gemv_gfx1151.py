@@ -4,6 +4,8 @@ One weight tile serves all input rows. The split-K partials are reduced by a
 separate kernel so CUDA graph replay never resets atomic counters.
 """
 
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
@@ -15,16 +17,35 @@ _BLOCK_K = 256
 _ALLOWED_SHAPES = {(8600, 2304), (2304, 3072)}
 
 
+@lru_cache(maxsize=8)
+def _is_gfx1151_device(device: int) -> bool:
+    if torch.version.hip is None:
+        return False
+    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
+    return arch.startswith("gfx1151")
+
+
+def _is_gfx1151() -> bool:
+    return torch.cuda.is_available() and _is_gfx1151_device(torch.cuda.current_device())
+
+
 def applies(x: torch.Tensor, weight: torch.Tensor, max_m: int = 3) -> bool:
     shape = tuple(weight.shape)
     return (
         use_gfx115_kernels()
+        and _is_gfx1151()
         and x.dim() == 2
         and 1 <= x.shape[0] <= max_m
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
+        and x.is_cuda
+        and not x.requires_grad
         and weight.dtype == torch.bfloat16
+        and not weight.requires_grad
+        and weight.is_cuda
+        and x.device == weight.device
         and shape in _ALLOWED_SHAPES
+        and x.shape[1] == shape[1]
         and weight.stride(1) == 1
     )
 

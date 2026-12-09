@@ -173,10 +173,14 @@ def test_gfx115_row_gemv_config_gate(monkeypatch):
     from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
 
     monkeypatch.setattr(experts_hip, "use_gfx115_kernels", lambda: True)
+    monkeypatch.setattr(experts_hip, "_is_gfx1151", lambda: True)
     assert experts_hip.default_config(8, 64, width=2304, out_size=2304).bm == 1
     assert experts_hip.default_config(8, 64, width=1152, out_size=2304).bm == 1
     assert experts_hip.default_config(9, 64, width=2304, out_size=2304).bm == 16
     assert experts_hip.default_config(8, 64, width=1024, out_size=512).bm == 16
+    monkeypatch.setattr(experts_hip, "_is_gfx1151", lambda: False)
+    assert experts_hip.default_config(8, 64, width=2304, out_size=2304).bm == 16
+    monkeypatch.setattr(experts_hip, "_is_gfx1151", lambda: True)
     monkeypatch.setattr(experts_hip, "use_gfx115_kernels", lambda: False)
     assert experts_hip.default_config(8, 64, width=2304, out_size=2304).bm == 16
 
@@ -196,6 +200,7 @@ def test_hip_model_configs_share_route_block_m(monkeypatch):
             return False
 
     monkeypatch.setattr(experts_hip, "use_gfx115_kernels", lambda: True)
+    monkeypatch.setattr(experts_hip, "_is_gfx1151", lambda: True)
     block_m, cfg13, cfg2 = inkling2_moe_hip._expert_configs(FakeExperts(), 8)
     assert block_m == 1 and (cfg13.bm, cfg2.bm) == (1, 1)
 

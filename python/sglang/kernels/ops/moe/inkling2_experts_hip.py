@@ -8,6 +8,7 @@ GEMM runs FP16 MMA on natively converted weights; MXFP8 weights convert to BF16 
 their UE8M0 scale in one step. The GEMM reads the rows routed to this rank's experts
 through dst2src and writes each result back to its source row."""
 
+from functools import lru_cache
 from typing import NamedTuple
 
 import torch
@@ -104,6 +105,18 @@ else:
 MFMA_ORDER = experts_gluon is not None
 # Measured on gfx1151 at TP1; other output widths and TP shards keep the MMA path.
 _GFX115_ROW_GEMV_SHAPES = {(2304, 2304), (1152, 2304)}
+
+
+@lru_cache(maxsize=8)
+def _is_gfx1151_device(device: int) -> bool:
+    if torch.version.hip is None:
+        return False
+    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
+    return arch.startswith("gfx1151")
+
+
+def _is_gfx1151() -> bool:
+    return torch.cuda.is_available() and _is_gfx1151_device(torch.cuda.current_device())
 
 
 @triton.jit
@@ -413,6 +426,7 @@ def default_config(
         rows <= 8
         and (width, out_size) in _GFX115_ROW_GEMV_SHAPES
         and use_gfx115_kernels()
+        and _is_gfx1151()
     ):
         return GemmConfig(1, 64, 128, 3, 4, 1)
     # MTP verify at c1 is 64 rows (8 draft tokens x top-8); above 64 rows the
