@@ -963,7 +963,8 @@ class DSANPUIndexerMixin:
                         layout_k="PA_BBND",
                         mask_mode=3,
                         cmp_ratio=1,
-                    ).squeeze(1)
+                    )
+                    topk_indices = topk_indices.squeeze(1)
             else:
                 topk_indices = lightning_indexer(
                     query=query,
