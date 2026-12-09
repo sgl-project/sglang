@@ -566,6 +566,13 @@ class SWAComponent(TreeComponent):
             result.swa_branch_inserted = len(params.key) >= branching_seqlen
 
         if not is_new_leaf:
+            # An earlier checkpoint or another request may have built this window.
+            if (
+                params.swa_prompt_end
+                and node is not self.tree_core.root_node
+                and node.component_data[self.component_type].value is not None
+            ):
+                self._mark_prompt_end(node)
             return
 
         # Another window may have split this leaf; use the full aligned insert span.
@@ -583,6 +590,38 @@ class SWAComponent(TreeComponent):
             cap_leaf=True,
             cache_actions=cache_actions,
         )
+        if params.swa_prompt_end and end > params.get_evicted_seqlen(
+            self.component_type
+        ):
+            self._mark_prompt_end(node)
+
+    def _mark_prompt_end(self, node: UnifiedTreeNode) -> None:
+        """Mark ``node`` as a prompt end; the previous prompt end on its path,
+        which this prompt runs through, loses its mark."""
+        ct = self.component_type
+        metadata = node.component_data[ct].metadata
+        if metadata.get("prompt_end"):
+            return
+        metadata["prompt_end"] = True
+        x = node.parent
+        while x is not self.tree_core.root_node:
+            if x.component_data[ct].metadata.pop("prompt_end", None):
+                self._unspare_window_above(x)
+                return
+            x = x.parent
+
+    def _unspare_window_above(self, node: UnifiedTreeNode) -> None:
+        """Unspare ``node`` and its ancestors less than one window above its end,
+        so the next walk checks them again."""
+        lru = self.tree_core.lru_lists[self.component_type]
+        tokens_above = 0
+        while (
+            node is not self.tree_core.root_node
+            and tokens_above < self.sliding_window_size
+        ):
+            lru.unspare(node)
+            tokens_above += len(node.key)
+            node = node.parent
 
     def _maybe_split_leaf_for_swa_lock(
         self,
@@ -665,6 +704,7 @@ class SWAComponent(TreeComponent):
             freed = self.reclaimable_value_len(node)
             self.tree_core.component_evictable_size_[ct] -= freed
             cd.value = None
+            cd.metadata.pop("prompt_end", None)
 
         # Host layer
         host_lru = self.tree_core.host_lru_lists[ct]
@@ -696,18 +736,18 @@ class SWAComponent(TreeComponent):
         entry on a device leaf strips this component only, leaving Full."""
         super().evict_device_start(request_cnt)
         self._evict_device_collapse_leaves = collapse_leaves
-        # A joint walk picks each victim itself, so it must not skip past one.
-        self._evict_device_spares_tails = collapse_leaves
 
     def collapses_leaves(self) -> bool:
         return self._evict_device_collapse_leaves
 
     def _is_in_branch_tail(self, node: UnifiedTreeNode) -> bool:
-        """Whether a branch ends or forks less than one window below ``node``,
-        so tombstoning it leaves that match boundary without a full window."""
+        """Whether tombstoning ``node`` leaves a match point without a full window:
+        a leaf, a fork or a prompt-end checkpoint lies less than one window below it."""
         ct = self.component_type
         tokens_below = 0
-        while len(node.children) == 1:
+        while not node.component_data[ct].metadata.get("prompt_end"):
+            if len(node.children) != 1:
+                return True
             (node,) = node.children.values()
             cd = node.component_data[ct]
             if cd.value is None and cd.host_value is None:
@@ -725,22 +765,32 @@ class SWAComponent(TreeComponent):
         else:
             self._evict_device_cursor = lru.get_lru_no_lock()
 
-    def _skip_branch_tails(self) -> None:
-        """Move the cursor past branch tails; reclaim them once no unreferenced window is left."""
+    def _start_first_pass(self) -> None:
         lru = self.tree_core.lru_lists[self.component_type]
+        if self.tree_core.enable_session_radix_cache:
+            lru.cursor_begin_after_spared()
+            self._evict_device_cursor = lru.cursor_next()
+        else:
+            self._evict_device_cursor = lru.get_first_unspared_no_lock()
+
+    def _skip_branch_tails(self) -> None:
+        """Move branch tails into the spare partition;
+        reclaim them once no unreferenced window is left."""
+        ct = self.component_type
+        lru = self.tree_core.lru_lists[ct]
         enabled = self.tree_core.enable_session_radix_cache
         while self._evict_device_spares_tails:
             x = self._evict_device_cursor
             # Session-referenced windows still go after every unreferenced one.
-            if x is None or x.component_data[self.component_type].session_ref > 0:
+            if x is None or x.component_data[ct].session_ref > 0:
                 self._evict_device_spares_tails = False
-                if self._evict_device_spared_tail:
+                if lru.has_spared():
                     self._restart_device_walk()
             elif self._is_in_branch_tail(x):
-                self._evict_device_spared_tail = True
                 self._evict_device_cursor = (
                     lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
                 )
+                lru.spare(x)
             else:
                 return
 
@@ -748,8 +798,7 @@ class SWAComponent(TreeComponent):
         """Begin the device-eviction walk from this component's LRU cursor."""
         self._evict_device_request_cnt = request_cnt
         self._evict_device_spares_tails = True
-        self._evict_device_spared_tail = False
-        self._restart_device_walk()
+        self._start_first_pass()
 
     def _evict_device_next_node(
         self,
@@ -764,7 +813,7 @@ class SWAComponent(TreeComponent):
         pending frees and recheck allocator capacity before the next mutation.
         If the previous node's eviction removed the cursor, the walk resumes
         from the partition sentinel with session refs on, else it restarts at
-        the LRU tail.
+        the LRU tail (past the spare partition while branch tails are spared).
         """
         ct = self.component_type
         lru = self.tree_core.lru_lists[ct]
@@ -772,9 +821,12 @@ class SWAComponent(TreeComponent):
         if self._evict_device_cursor is not None and not lru.in_list(
             self._evict_device_cursor
         ):
-            self._evict_device_cursor = (
-                lru.cursor_next() if enabled else lru.get_lru_no_lock()
-            )
+            if enabled:
+                self._evict_device_cursor = lru.cursor_next()
+            elif self._evict_device_spares_tails:
+                self._evict_device_cursor = lru.get_first_unspared_no_lock()
+            else:
+                self._evict_device_cursor = lru.get_lru_no_lock()
         if tracker[ct] >= self._evict_device_request_cnt:
             return None
         self._skip_branch_tails()

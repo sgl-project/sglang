@@ -194,8 +194,8 @@ impl SwaComponent {
         unbacked
     }
 
-    /// Whether a branch ends or forks less than one window below `node_id`,
-    /// so tombstoning it leaves that match boundary without a full window.
+    /// Whether tombstoning `node_id` leaves a match point without a full window:
+    /// a leaf, a fork or a prompt-end checkpoint lies less than one window below it.
     fn is_in_branch_tail_<K: ChildKeyType>(
         &self,
         tree_core: &UnifiedTreeCore<K>,
@@ -203,7 +203,10 @@ impl SwaComponent {
     ) -> bool {
         let mut node = tree_core.arena.node(node_id);
         let mut tokens_below = 0;
-        while node.children.len() == 1 {
+        while !node.swa_prompt_end {
+            if node.children.len() != 1 {
+                return true;
+            }
             node = tree_core
                 .arena
                 .node(*node.children.values().next().unwrap());
@@ -218,7 +221,45 @@ impl SwaComponent {
         true
     }
 
-    /// Move the cursor past branch tails; reclaim them once nothing else is left.
+    /// Mark `node_id` as a prompt end; the previous prompt end on its path,
+    /// which this prompt runs through, loses its mark.
+    fn mark_prompt_end_<K: ChildKeyType>(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+    ) {
+        if std::mem::replace(&mut tree_core.arena.node_mut(node_id).swa_prompt_end, true) {
+            return;
+        }
+        let mut cur = tree_core.arena.node(node_id).parent();
+        while !tree_core.arena.node(cur).is_root() {
+            let node = tree_core.arena.node_mut(cur);
+            if std::mem::take(&mut node.swa_prompt_end) {
+                self.unspare_window_above_(tree_core, cur);
+                return;
+            }
+            cur = node.parent();
+        }
+    }
+
+    /// Unspare `node_id` and its ancestors less than one window above its end,
+    /// so the next walk checks them again.
+    fn unspare_window_above_<K: ChildKeyType>(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        mut node_id: NodeIdx_,
+    ) {
+        let mut tokens_above = 0;
+        while !tree_core.arena.node(node_id).is_root() && tokens_above < self.sliding_window_size {
+            tree_core.device_lru_list_mut(SWA).unspare(node_id);
+            let node = tree_core.arena.node(node_id);
+            tokens_above += node.key.atom_len();
+            node_id = node.parent();
+        }
+    }
+
+    /// Move branch tails into the spare partition;
+    /// reclaim them once nothing else is left.
     fn skip_branch_tails_<K: ChildKeyType>(
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
@@ -226,22 +267,20 @@ impl SwaComponent {
     ) -> Option<NodeIdx_> {
         while tree_core.component_state(SWA).evict_device_spares_tails {
             let Some(x) = cursor else {
-                let state = tree_core.component_state_mut(SWA);
-                state.evict_device_spares_tails = false;
-                if state.evict_device_spared_tail {
-                    cursor = tree_core
-                        .device_lru_list(SWA)
-                        .get_lru_no_lock(&tree_core.arena);
+                tree_core.component_state_mut(SWA).evict_device_spares_tails = false;
+                let lru = tree_core.device_lru_list(SWA);
+                if lru.has_spared() {
+                    cursor = lru.get_lru_no_lock(&tree_core.arena);
                 }
                 break;
             };
             if !self.is_in_branch_tail_(tree_core, x) {
                 break;
             }
-            tree_core.component_state_mut(SWA).evict_device_spared_tail = true;
             cursor = tree_core
                 .device_lru_list(SWA)
                 .get_prev_no_lock(x, &tree_core.arena);
+            tree_core.device_lru_list_mut(SWA).spare(x);
         }
         cursor
     }
@@ -657,6 +696,13 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         }
 
         if !is_new_leaf {
+            // An earlier checkpoint or another request may have built this window.
+            if params.swa_prompt_end
+                && !tree_core.arena.node(node_id).is_root()
+                && tree_core.arena.has_device_value(node_id, SWA)
+            {
+                self.mark_prompt_end_(tree_core, node_id);
+            }
             return;
         }
 
@@ -696,6 +742,9 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             node_id: tree_core.arena.node(node_id).id,
             source_value: tree_core.arena.device_value(node_id, FULL).shallow_clone(),
         }));
+        if params.swa_prompt_end {
+            self.mark_prompt_end_(tree_core, node_id);
+        }
     }
 
     fn redistribute_on_node_split(
@@ -758,7 +807,9 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 .or_default()
                 .push(node.device_value(FULL).shallow_clone());
             freed = tree_core.component_reclaimable_value_len_(node_id, SWA);
-            let _ = tree_core.arena.node_mut(node_id).take_device_value(SWA);
+            let node = tree_core.arena.node_mut(node_id);
+            let _ = node.take_device_value(SWA);
+            node.swa_prompt_end = false;
             tree_core.dec_evictable_size(SWA, freed);
         }
 
@@ -796,7 +847,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         tree_core.set_evict_device_start(SWA, request_cnt);
         let cursor = tree_core
             .device_lru_list(SWA)
-            .get_lru_no_lock(&tree_core.arena);
+            .get_first_unspared_no_lock(&tree_core.arena);
         tree_core.component_state_mut(SWA).evict_device_cursor = cursor;
     }
 
@@ -825,12 +876,15 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             "finish the pending internal SWA eviction before advancing"
         );
         let mut cursor = tree_core.component_state(SWA).evict_device_cursor;
-        // The cursor is re-validated (reset to LRU head) if the previous
-        // node's eviction removed it.
+        // The cursor is re-validated if the previous node's eviction removed it:
+        // reset to the LRU end, or past the spare partition while tails are spared.
         if cursor.is_some_and(|c| !tree_core.device_lru_list(SWA).in_list(Some(c))) {
-            cursor = tree_core
-                .device_lru_list(SWA)
-                .get_lru_no_lock(&tree_core.arena);
+            let lru = tree_core.device_lru_list(SWA);
+            cursor = if tree_core.component_state(SWA).evict_device_spares_tails {
+                lru.get_first_unspared_no_lock(&tree_core.arena)
+            } else {
+                lru.get_lru_no_lock(&tree_core.arena)
+            };
         }
         let next = 'step: {
             if tracker[&ct] >= tree_core.component_state(SWA).evict_device_request_cnt {

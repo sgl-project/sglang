@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import EvictLayer
 from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
     UnifiedLRUList,
+    UnifiedTreeCore,
     UnifiedTreeNode,
 )
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
@@ -1008,6 +1009,128 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         )
         third = shared + self._make_seq(7000, 1)
         self.assertEqual(self._swa_match_len(cache, third), len(shared))
+        cache.sanity_check()
+
+    def _swa_evict(self, cache, num_tokens) -> None:
+        name = cache.window_sub_pool_of_slot(ComponentType.SWA)
+        cache.evict(EvictParams(window_num_tokens={name: num_tokens}))
+
+    def _swa_window_seqs(self, allocator, *specs) -> list[list[int]]:
+        """One sequence per ``(start, windows)``, each that many page-aligned windows;
+        skips the config when the pools cannot hold them all."""
+        window_pages = -(-self.cfg.sliding_window_size // self.cfg.page_size)
+        seqs = [self._make_seq(start, n * window_pages) for start, n in specs]
+        needed = sum(len(seq) for seq in seqs)
+        if needed > min(
+            allocator.full_attn_allocator.available_size(),
+            allocator.swa_attn_allocator.available_size(),
+        ):
+            self.skipTest("insufficient pool for this config")
+        return seqs
+
+    @requires_swa_only
+    def test_swa_evict_treats_a_window_above_a_tombstone_as_stale(self):
+        """A window right above a freed node ends no branch,
+        so it goes before an older conversation's tail."""
+        page_size = self.cfg.page_size
+        if self.cfg.sliding_window_size <= 2 * page_size:
+            self.skipTest("needs a freed page and a live page within one window")
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        idle, chunk, rest = self._swa_window_seqs(
+            allocator, (1, 1), (5000, 1), (6000, 1)
+        )
+        self._insert(cache, allocator, req_to_token_pool, idle)
+        self._insert(cache, allocator, req_to_token_pool, chunk)
+        # A request that freed the page right below chunk's window before caching;
+        # that page and the live one below it span less than one window.
+        tokens = chunk + rest[: 2 * page_size]
+        value = self._alloc(allocator, len(tokens))
+        params = InsertParams(key=RadixKey(array("q", tokens)), value=value)
+        params.set_evicted_seqlen(ComponentType.SWA, len(chunk) + page_size)
+        cache.insert(params)
+
+        self._swa_evict(cache, len(chunk))
+        self.assertEqual(self._swa_match_len(cache, idle), len(idle))
+        self.assertEqual(self._swa_match_len(cache, chunk), 0)
+        cache.sanity_check()
+
+    def _finish_turn(self, cache, allocator, req_to_token_pool, prompt, reply) -> None:
+        req, _ = self._make_inflight_req(
+            cache, allocator, req_to_token_pool, prompt, reply, allocated=True
+        )
+        cache.checkpoint(req, up_to=len(prompt))
+        req.finished_reason = FINISH_LENGTH(length=len(reply))
+        release_kv_cache(req, cache, checkpoint=True)
+
+    @requires_swa_only
+    def test_swa_evict_spares_a_finished_prompt_end(self):
+        """A follow-up that re-renders the reply resumes at the previous prompt end,
+        so that window outlives an older conversation's while the reply sits below it."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        older, prompt, reply = self._swa_window_seqs(
+            allocator, (1, 1), (5000, 1), (9000, 1)
+        )
+        self._insert(cache, allocator, req_to_token_pool, older)
+        self._finish_turn(cache, allocator, req_to_token_pool, prompt, reply)
+
+        self._swa_evict(cache, len(older))
+        self.assertEqual(self._swa_match_len(cache, older), 0)
+        follow_up = prompt + self._make_seq(7000, 1)
+        self.assertEqual(self._swa_match_len(cache, follow_up), len(prompt))
+        cache.sanity_check()
+
+    @requires_swa_only
+    def test_swa_evict_spares_only_the_latest_prompt_end(self):
+        """A turn whose prompt carries the reply resumes past the last prompt end,
+        so that window goes first again, even after a walk spared it."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        prompt, reply, tool, next_reply = self._swa_window_seqs(
+            allocator, (5000, 1), (9000, 2), (13000, 1), (17000, 1)
+        )
+        self._finish_turn(cache, allocator, req_to_token_pool, prompt, reply)
+        # Spares the prompt end and frees the reply's first, stale window.
+        self._swa_evict(cache, len(prompt))
+        next_prompt = prompt + reply + tool
+        self._finish_turn(cache, allocator, req_to_token_pool, next_prompt, next_reply)
+
+        self._swa_evict(cache, len(prompt))
+        self.assertEqual(self._swa_match_len(cache, prompt), 0)
+        follow_up = next_prompt + self._make_seq(7000, 1)
+        self.assertEqual(self._swa_match_len(cache, follow_up), len(next_prompt))
+        cache.sanity_check()
+
+    @requires_swa_only
+    def test_swa_evict_checks_each_branch_tail_once(self):
+        """A walk moves the branch tails it passes over behind the spare marker,
+        so the next walk does not check them again."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        if not isinstance(cache.tree_core, UnifiedTreeCore):
+            self.skipTest("counts the Python core's branch-tail checks")
+        *idle, first, second = self._swa_window_seqs(
+            allocator, (1000, 1), (2000, 1), (3000, 1), (6000, 2), (7000, 2)
+        )
+        # The later two leave a stale window above their last one.
+        for tokens in (*idle, first, second):
+            self._insert(cache, allocator, req_to_token_pool, tokens)
+        half = len(first) // 2
+        swa = cache.tree_core.components_by_type[ComponentType.SWA]
+        is_tail = swa._is_in_branch_tail
+        checked = []
+
+        def record(node):
+            spared = is_tail(node)
+            checked.append((node, spared))
+            return spared
+
+        with mock.patch.object(swa, "_is_in_branch_tail", side_effect=record):
+            self._swa_evict(cache, half)
+            spared = {node for node, was_spared in checked if was_spared}
+            checked.clear()
+            self._swa_evict(cache, half)
+        self.assertGreaterEqual(len(spared), len(idle))
+        self.assertFalse(spared & {node for node, _ in checked})
+        for tokens in (first, second):
+            self.assertEqual(self._swa_match_len(cache, tokens[:half]), 0)
         cache.sanity_check()
 
     @requires_swa_and_mamba

@@ -1893,6 +1893,16 @@ class UnifiedRadixCache(BasePrefixCache):
         radix_key = radix_key.page_aligned(self.page_size)
         page_aligned_len = len(radix_key)
         values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
+        prompt_key = RadixKey.from_req(
+            req,
+            req.origin_input_ids,
+            is_bigram=self.tree_core.is_eagle,
+        ).page_aligned(self.page_size)
+        # A follow-up that re-renders the reply resumes at the prompt end;
+        # the chunk before the last ends there too when the last is under a page.
+        insert_params.swa_prompt_end = not is_finished and page_aligned_len == len(
+            prompt_key
+        )
 
         insert_params.key = radix_key
         insert_params.value = values
@@ -1945,11 +1955,6 @@ class UnifiedRadixCache(BasePrefixCache):
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
-        prompt_key = RadixKey.from_req(
-            req,
-            req.origin_input_ids,
-            is_bigram=self.tree_core.is_eagle,
-        ).page_aligned(self.page_size)
         if (
             len(self._components_tuple) == 1
             and self._components_tuple[0].component_type == BASE_COMPONENT_TYPE
