@@ -454,8 +454,9 @@ class SessionShareHistoryKitMixin:
     into the prefix cache, and a sessionless request with its context reuses it."""
 
     # The reused prefix must answer as a fresh prefill does: the same tokens, and
-    # logprobs within this gap (decoded KV differs from prefilled KV by ~1e-3 on a
-    # dense model; 0 on a deterministic server).
+    # logprobs within this gap. Shared KV of output tokens is written by decode,
+    # which differs from a prefill by ~1e-3 on a dense model; run this on a model
+    # whose greedy tokens that cannot flip (a mxfp4 MoE moves them by ~0.2).
     logprob_atol = 0.25
 
     def _session_generate(self, input_ids, **payload) -> requests.Response:
