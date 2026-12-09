@@ -2053,6 +2053,19 @@ def test_weights_are_copied_when_they_fit(tmp_path, monkeypatch):
     assert manager._consolidated_cpu_weights[0]
 
 
+def test_an_update_writes_in_place_only_into_a_copied_weight(tmp_path, monkeypatch):
+    if not pathlib.Path("/proc/self/maps").exists():
+        pytest.skip("needs /proc to tell a mapping from anonymous memory")
+    copied = _mapped_manager(tmp_path, monkeypatch, available_gib=64)
+    assert copied.cpu_weight_is_writable("blocks.0.weight")
+    assert not copied.cpu_weight_is_writable("blocks.0.missing")
+    (tmp_path / "mapped").mkdir()
+    mapped = _mapped_manager(
+        tmp_path / "mapped", monkeypatch, available_gib=0.001, pin_budget_bytes=0
+    )
+    assert not mapped.cpu_weight_is_writable("blocks.0.weight")
+
+
 def test_a_mapped_weight_is_not_written_back(tmp_path, monkeypatch):
     if not pathlib.Path("/proc/self/maps").exists():
         pytest.skip("needs /proc to tell a mapping from anonymous memory")

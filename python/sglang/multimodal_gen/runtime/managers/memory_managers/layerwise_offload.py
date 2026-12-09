@@ -2652,6 +2652,16 @@ class LayerwiseOffloadManager:
         meta_layer = self._weight_metadata.get(layer_idx)
         return bool(meta_layer and name in meta_layer)
 
+    def cpu_weight_is_writable(self, name: str) -> bool:
+        """True if ``name``'s CPU tensor is a buffer of this manager's own, which
+        an update may write in place and then pass to ``update_cpu_weights``.
+        A weight kept as a file mapping may be read-only, and the MPS store
+        keeps the tensors it is given, so an update replaces those instead."""
+        if self._synchronous_mps or not self.has_cpu_weight(name):
+            return False
+        meta = self._weight_metadata[self._match_layer_idx(name)][name]
+        return not meta.get("mapped", False)
+
     def iter_cpu_weights(self):
         """Yield (name, tensor) pairs from consolidated CPU buffers.
 

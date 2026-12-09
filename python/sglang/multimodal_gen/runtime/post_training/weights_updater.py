@@ -227,35 +227,83 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
 def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
     """Update through the module's own ``load_weights``, so name mapping, fused
     shards, TP partitioning and derived weights such as a copied tied head match
-    a fresh load. A dry run against shape-only parameters checks every tensor
-    first, so an update that fails writes nothing."""
+    a fresh load.
+
+    A tensor with a parameter's own name, local shape and dtype is this rank's
+    value of it, and is copied as other modules copy it. Every tensor is checked
+    against shape-only parameters before anything is written; the parameters
+    are then written a group at a time, a group being the parameters some
+    tensors fill together, so at most one group's read-only host values are
+    copied.
+    """
     entries = list(weights_iter)
-    shapes = _UpdateTargets(module, shape_only=True)
-    accepted = []
-    for entry in entries:
+    check = _UpdateTargets(module, shape_only=True)
+    whole_only = getattr(module, "updates_need_full_tensor", frozenset())
+    local: set[int] = set()
+    writes: list[tuple[int, set[int]]] = []
+    for index, (name, tensor) in enumerate(entries):
+        if name not in whole_only and check.is_local_value(name, tensor):
+            local.add(index)
+            writes.append((index, {check.param_id(name)}))
+            continue
+        check.read.clear()
         try:
-            module.load_weights([entry], params=shapes)
+            module.load_weights([(name, tensor)], params=check)
         except KeyError:
             # as for other modules, a tensor with no parameter is skipped
             logger.warning(
                 "Skipping weight update for %s: no parameter for %r",
                 type(module).__name__,
-                entry[0],
+                name,
             )
             continue
-        accepted.append(entry)
+        if check.read:
+            writes.append((index, set(check.read)))
+
     targets = _UpdateTargets(module, shape_only=False)
-    module.load_weights(accepted, params=targets)
-    targets.commit()
+    for indices in _group_by_parameter(writes):
+        if len(indices) == 1 and indices[0] in local:
+            targets.write_local(*entries[indices[0]])
+            continue
+        for index in indices:
+            if index in local:
+                name, tensor = entries[index]
+                targets[name].data.copy_(tensor)
+            else:
+                module.load_weights([entries[index]], params=targets)
+        targets.commit()
+
+
+def _group_by_parameter(writes: list[tuple[int, set[int]]]) -> list[list[int]]:
+    """Entry indices grouped so that entries writing one parameter share a
+    group, in the order of each group's first entry."""
+    owner: dict[int, int] = {}
+    parent = list(range(len(writes)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for position, (_, param_ids) in enumerate(writes):
+        for param_id in param_ids:
+            other = owner.setdefault(param_id, position)
+            parent[root(position)] = root(other)
+    groups: dict[int, list[int]] = {}
+    for position, (index, _) in enumerate(writes):
+        groups.setdefault(root(position), []).append(index)
+    return sorted(groups.values(), key=lambda indices: indices[0])
 
 
 class _UpdateTargets(Mapping):
     """A module's parameters as its ``load_weights`` sees them in an update.
 
-    With ``shape_only`` each parameter is a meta tensor of its real shape.
-    Otherwise a resident parameter is written in place, and one whose value
-    lives on the host, layerwise-offloaded or parked, loads into a copy of that
-    value that ``commit`` installs.
+    With ``shape_only`` each parameter is a meta tensor of its real shape, and
+    the parameters read are recorded in ``read``. Otherwise a parameter loads
+    in place into its value, on the host for one layerwise-offloaded or
+    parked, or into a copy where that value is a read-only mapping; ``commit``
+    installs the host values.
     """
 
     def __init__(self, module: torch.nn.Module, *, shape_only: bool):
@@ -274,15 +322,10 @@ class _UpdateTargets(Mapping):
         }
         self._targets: dict[int, torch.nn.Parameter] = {}
         self._staged: list[tuple] = []
+        self.read: set[int] = set()
 
-    def __getitem__(self, name: str) -> torch.nn.Parameter:
-        param = self._params.get(name)
-        if param is None:
-            raise KeyError(name)
-        target = self._targets.get(id(param))
-        if target is not None:
-            return target
-        manager, host = next(
+    def _host_value(self, name: str, param: torch.nn.Parameter):
+        return next(
             (
                 (m, w)
                 for m in self._managers
@@ -290,13 +333,54 @@ class _UpdateTargets(Mapping):
             ),
             (None, self._parked.get(id(param))),
         )
+
+    def param_id(self, name: str) -> int:
+        return id(self._params[name])
+
+    def is_local_value(self, name: str, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` has the parameter's own name, local shape and dtype."""
+        param = self._params.get(name)
+        if param is None:
+            return False
+        _, host = self._host_value(name, param)
+        value = param if host is None else host
+        return tensor.shape == value.shape and tensor.dtype == value.dtype
+
+    def write_local(self, name: str, tensor: torch.Tensor) -> None:
+        """Copy this rank's value of a parameter as other modules' updates do."""
+        param = self._params[name]
+        manager, host = self._host_value(name, param)
+        if manager is not None:
+            # also refreshes a layer that is resident on the device
+            manager.update_cpu_weights({name: tensor})
+            return
+        if host is not None:
+            host.copy_(tensor)
+            if param.shape != tensor.shape:
+                return
+        param.data.copy_(tensor)
+
+    def __getitem__(self, name: str) -> torch.nn.Parameter:
+        param = self._params.get(name)
+        if param is None:
+            raise KeyError(name)
+        if self._shape_only:
+            self.read.add(id(param))
+        target = self._targets.get(id(param))
+        if target is not None:
+            return target
+        manager, host = self._host_value(name, param)
         if not self._shape_only and host is None:
             return param
         from sglang.multimodal_gen.runtime.loader.fsdp_load import _make_param_like
 
-        source = param if host is None else host
-        value = torch.empty_like(source, device="meta") if self._shape_only else None
-        target = _make_param_like(param, host.clone() if value is None else value)
+        if self._shape_only:
+            value = torch.empty_like(param if host is None else host, device="meta")
+        elif manager is None or manager.cpu_weight_is_writable(name):
+            value = host
+        else:
+            value = host.clone()
+        target = _make_param_like(param, value)
         self._targets[id(param)] = target
         if not self._shape_only:
             self._staged.append((name, param, target, manager, host))
@@ -312,7 +396,10 @@ class _UpdateTargets(Mapping):
         return len(self._params)
 
     def commit(self) -> None:
-        for name, param, target, manager, host in self._staged:
+        staged, self._staged = self._staged, []
+        self._targets.clear()
+        for name, param, target, manager, host in staged:
+            # usually the host value itself, which copy_ then leaves alone
             value = target.detach()
             if manager is not None:
                 # also refreshes a layer that is resident on the device
