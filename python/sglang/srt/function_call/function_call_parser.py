@@ -454,8 +454,9 @@ class FunctionCallParser:
         # marker that ends it implicitly belongs to the turn after it.
         text = self._thinking_tail + chunk_text
         end, _ = self._implicit_end_in_thinking(text)
-        self._thinking_ended_at_marker = end != -1
-        if end == -1:
+        if end != -1:
+            self._thinking_ended_at_marker = True
+        else:
             end = text.find(self._thinking_end)
             if end == -1:
                 # Keep what may be the start of a marker split across chunks.

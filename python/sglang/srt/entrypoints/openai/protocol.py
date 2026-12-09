@@ -2675,6 +2675,7 @@ class MessageProcessingResult:
     # The tool-call constraint also holds the final answer to the requested
     # JSON format, so the format must not be applied on its own.
     tool_call_constraint_covers_answer: bool = False
+    stop_regex: Optional[Union[str, List[str]]] = None
 
 
 class ToolCallProcessingResult(NamedTuple):

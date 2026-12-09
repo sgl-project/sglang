@@ -43,7 +43,7 @@ from sglang.srt.entrypoints.openai.serving_responses import (
     OpenAIServingResponses,
     _MediaInputValidationError,
 )
-from sglang.srt.function_call.kimik3_format import TOOLS_CLOSE, TOOLS_OPEN
+from sglang.srt.function_call.kimik3_format import CALL_CLOSE, TOOLS_CLOSE, TOOLS_OPEN
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
@@ -375,18 +375,23 @@ class InputMessageConstructionTestCase(CustomTestCase):
         self.assertTrue(request._response_parser_answer_excludes_calls)
         self.assertTrue(request._response_parser_json_answer_channel)
 
+    def _kimi_responses_serving(self):
+        serving = make_serving()
+        serving.tool_call_parser = "kimi_k3"
+        serving.chat_encoding_spec = "kimi_k3"
+        serving.default_chat_template_kwargs = {}
+        serving.template_manager.chat_template_name = None
+        serving.template_manager.jinja_template_content_format = "string"
+        serving.tokenizer_manager.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        return serving
+
     def test_kimi_compact_json_answer_keeps_tools_callable(self):
         """With --constrained-json-disable-any-whitespace the Kimi grammar still
         holds both the calls and the text.format answer, so the request is not
         refused for combining them, and an empty response closed before the
         calls parses as those calls with stream=false."""
-        serving = make_serving()
-        serving.tool_call_parser = "kimi_k3"
-        serving.default_chat_template_kwargs = {}
-        serving.template_manager.chat_template_name = None
-        serving.template_manager.jinja_template_content_format = "string"
+        serving = self._kimi_responses_serving()
         tokenizer = serving.tokenizer_manager.tokenizer
-        tokenizer.apply_chat_template.return_value = [1, 2, 3]
         schema = {
             "type": "object",
             "properties": {"word": {"type": "string"}},
@@ -398,6 +403,15 @@ class InputMessageConstructionTestCase(CustomTestCase):
             "<|close|>argument<|sep|><|close|>call<|sep|>" + TOOLS_CLOSE
         )
         opener, closer = "<|open|>response<|sep|>", "<|close|>response<|sep|>"
+        tool = {
+            "type": "function",
+            "name": "read_file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+            },
+            "strict": True,
+        }
         for compact in (False, True):
             with (
                 self.subTest(compact=compact),
@@ -409,18 +423,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
                     model="x",
                     input="Read note.txt, report the word.",
                     store=False,
-                    tools=[
-                        {
-                            "type": "function",
-                            "name": "read_file",
-                            "parameters": {
-                                "type": "object",
-                                "properties": {"path": {"type": "string"}},
-                            },
-                            # Strict arguments compile without a tokenizer.
-                            "strict": True,
-                        }
-                    ],
+                    tools=[tool],
                     text={
                         "format": {
                             "type": "json_schema",
@@ -437,16 +440,14 @@ class InputMessageConstructionTestCase(CustomTestCase):
                     {},
                     stop=processed.stop,
                     tool_call_constraint=processed.tool_call_constraint,
-                    tool_call_constraint_covers_answer=(
-                        processed.tool_call_constraint_covers_answer
-                    ),
+                    tool_call_constraint_covers_answer=processed.tool_call_constraint_covers_answer,
                 )
-
                 self.assertNotIn("json_schema", params)
                 grammar = Grammar.from_structural_tag(params["structural_tag"])
-                spaced = '{\n"word": "hi"\n}'
                 self.assertEqual(
-                    _is_grammar_accept_string(grammar, opener + spaced + closer),
+                    _is_grammar_accept_string(
+                        grammar, opener + '{\n"word": "hi"\n}' + closer
+                    ),
                     not compact,
                 )
                 for raw in (opener + closer + call, closer + call):
@@ -461,6 +462,44 @@ class InputMessageConstructionTestCase(CustomTestCase):
                         [(c.name, json.loads(c.parameters)) for c in calls],
                         [("read_file", {"path": "note.txt"})],
                     )
+
+    def test_kimi_section_stop_reaches_responses_sampling_params(self):
+        import re
+
+        serving = self._kimi_responses_serving()
+        call_output = (
+            TOOLS_OPEN
+            + '<|open|>call tool="ping" index="1"<|sep|>'
+            + CALL_CLOSE
+            + TOOLS_CLOSE
+        )
+
+        async def fake_generate(req, *_):
+            yield {
+                "text": call_output,
+                "meta_info": {"finish_reason": {"type": "stop"}},
+            }
+
+        serving.tokenizer_manager.generate_request = Mock(side_effect=fake_generate)
+        request = ResponsesRequest(
+            model="x",
+            input="ping",
+            store=False,
+            max_output_tokens=16,
+            tools=[
+                {
+                    "type": "function",
+                    "name": "ping",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
+        )
+        response = asyncio.run(serving.create_responses(request))
+        self.assertEqual(response.status, "completed")
+        sent_req = serving.tokenizer_manager.generate_request.call_args.args[0]
+        self.assertIn(
+            re.escape(CALL_CLOSE + TOOLS_CLOSE), sent_req.sampling_params["stop_regex"]
+        )
 
 
 class ResponseTemplateRequiredToolTestCase(CustomTestCase):

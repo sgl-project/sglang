@@ -23,7 +23,11 @@ from sglang.srt.constrained.torch_ops.token_filter_torch_ops import (
     set_token_filter_torch,
 )
 from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
-from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest, Tool
+from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionRequest,
+    Function,
+    Tool,
+)
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.inkling_detector import (
     InklingDetector as InklingToolDetector,
@@ -32,6 +36,9 @@ from sglang.srt.function_call.kimik3_format import (
     RESPONSE_OPEN,
     THINK_CLOSE,
     TOOLS_OPEN,
+)
+from sglang.srt.function_call.kimik3_structural_tag import (
+    get_kimik3_answer_structural_tag,
 )
 from sglang.srt.parser.inkling_tokenizer import (
     CONTENT_INVOKE_TOOL_JSON,
@@ -1310,6 +1317,94 @@ class TestRespelledImplicitEnd(CustomTestCase):
                 for token in tokens[-k:]:
                     rolled.accept_token(token)
                 self.assertEqual(snapshot(rolled), snapshot(obj), (tokens, k))
+
+    def test_precomputed_vocab_skips_decode_and_masks_opener_suffix_token(self):
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+        from transformers import PreTrainedTokenizerFast
+
+        vocab = {
+            "<eos>": 0,
+            THINK_CLOSE: 1,
+            TOOLS_OPEN: 2,
+            RESPONSE_OPEN: 3,
+            "<|open|>": 4,
+            "response": 5,
+            "<|sep|": 6,
+            ">": 7,
+            ">\n": 8,
+            ">{}": 9,
+            ">{": 10,
+            "}": 11,
+            "{}": 12,
+            '"word"': 13,
+            ":": 14,
+            '"ok"': 15,
+            "<|close|>": 16,
+            "alpha": 17,
+            "beta": 18,
+        }
+        bt = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<eos>"))
+        bt.pre_tokenizer = pre_tokenizers.ByteLevel(
+            add_prefix_space=False, use_regex=False
+        )
+        bt.decoder = decoders.ByteLevel()
+        tok = PreTrainedTokenizerFast(
+            tokenizer_object=bt, eos_token="<eos>", pad_token="<eos>"
+        )
+        decode_calls = []
+        orig_decode = tok.decode
+        tok.decode = lambda *a, **kw: (
+            decode_calls.append(a[0]),
+            orig_decode(*a, **kw),
+        )[1]
+
+        reasoner = ReasonerGrammarBackend(
+            XGrammarGrammarBackend(tok, len(vocab)),
+            SimpleNamespace(detector=KimiK3ReasoningDetector()),
+            tok,
+        )
+        tag = get_kimik3_answer_structural_tag(
+            [
+                Tool(
+                    type="function",
+                    function=Function(
+                        name="ping", parameters={"type": "object", "properties": {}}
+                    ),
+                )
+            ],
+            {
+                "type": "object",
+                "properties": {"word": {"type": "string"}},
+                "required": ["word"],
+            },
+        )
+        obj = reasoner._init_value_dispatch(
+            ("structural_tag", json.dumps(tag.model_dump(by_alias=True))), True
+        )
+        decode_calls.clear()
+        for tid in (17, 18):
+            obj.accept_token(tid)
+        self.assertEqual(decode_calls, [])
+
+        for tid in (4, 5, 6):
+            obj.accept_token(tid)
+        mask = obj.allocate_vocab_mask(len(vocab), 1, "cpu")
+        obj.fill_vocab_mask(mask, 0)
+        self.assertEqual(_allowed_token_ids(mask, [7, 8, 9, 10]), [7, 8, 10])
+
+        obj.accept_token(8)  # ">\n" opens the answer and enters the grammar
+        self.assertTrue(obj._is_generation())
+        mask2 = obj.allocate_vocab_mask(len(vocab), 1, "cpu")
+        obj.fill_vocab_mask(mask2, 0)
+        self.assertEqual(_allowed_token_ids(mask2, [12, 16]), [16])
+
+        obj.rollback(1)
+        self.assertTrue(obj._is_thinking())
+        obj.accept_token(10)  # ">{" opens the answer directly into JSON
+        self.assertTrue(obj._is_generation())
+        mask3 = obj.allocate_vocab_mask(len(vocab), 1, "cpu")
+        obj.fill_vocab_mask(mask3, 0)
+        self.assertEqual(_allowed_token_ids(mask3, [11, 13]), [13])
 
 
 class TestImplicitToolStartOnRealBackends(CustomTestCase):

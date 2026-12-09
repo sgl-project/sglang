@@ -663,6 +663,18 @@ class OpenAIServingResponses(OpenAIServingChat):
                         and processed_messages.uses_response_template
                     ):
                         sampling_params["spaces_between_special_tokens"] = False
+                    if processed_messages is not None and processed_messages.stop_regex:
+                        existing = sampling_params.get("stop_regex")
+                        extra = processed_messages.stop_regex
+                        extra_list = [extra] if isinstance(extra, str) else list(extra)
+                        merged = (
+                            [existing]
+                            if isinstance(existing, str)
+                            else list(existing or ())
+                        )
+                        sampling_params["stop_regex"] = merged + [
+                            p for p in extra_list if p not in merged
+                        ]
 
                     context: ConversationContext
                     if self.use_harmony:

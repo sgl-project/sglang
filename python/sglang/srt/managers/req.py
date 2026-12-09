@@ -80,6 +80,7 @@ from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, ge
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.stop_regex import stop_regex_needs_prefix_fallback
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
@@ -1410,7 +1411,9 @@ class Req(ReqDllmMixin):
                         finished_len = self._locate_str_stop_finished_len(
                             new_accepted_len, stop_regex=stop_regex_str
                         )
-                    elif new_accepted_len > 1:
+                    elif new_accepted_len > 1 and stop_regex_needs_prefix_fallback(
+                        stop_regex_str
+                    ):
                         # An end-anchored pattern can match after a token
                         # accepted mid-step but not after the last one.
                         finished_len = self._locate_str_stop_finished_len(

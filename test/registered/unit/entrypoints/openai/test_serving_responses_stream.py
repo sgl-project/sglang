@@ -335,6 +335,7 @@ class NonHarmonyStreamTestCase(CustomTestCase):
         """Without a reasoning parser, GLM's leading thinking block and the
         Kimi-K3 response markers stay out of a JSON answer, streamed or not,
         and a quoted call marker does not turn the answer into a call."""
+        end = "<|close|>response<|sep|><|close|>message<|sep|>"
         cases = (
             (
                 "glm47",
@@ -348,17 +349,11 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                 'Plan.</think>{"word": "<tool_call>"}',
                 '{"word": "<tool_call>"}',
             ),
+            ("kimi_k3", "", '{"word": "a</think>b"}' + end, '{"word": "a</think>b"}'),
             (
                 "kimi_k3",
                 "",
-                '{"word": "a</think>b"}<|close|>response<|sep|><|close|>message<|sep|>',
-                '{"word": "a</think>b"}',
-            ),
-            (
-                "kimi_k3",
-                "",
-                '<|open|>response<|sep|>{"word": "a<|close|>response<|sep|>b"}'
-                "<|close|>response<|sep|><|close|>message<|sep|>",
+                '<|open|>response<|sep|>{"word": "a<|close|>response<|sep|>b"}' + end,
                 '{"word": "a<|close|>response<|sep|>b"}',
             ),
         )

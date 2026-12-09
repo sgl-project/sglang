@@ -140,6 +140,21 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertEqual(req.finished_reason.matched, r"[.!?]\s*$")
         self.assertEqual(req.finished_len, 2)
 
+    def test_unanchored_stop_regex_skips_prefix_fallback(self):
+        calls = 0
+        req = _make_req([10, 11, 12, 13, 14, 15, 16, 17], stop_regex=[r"XY"])
+        orig_decode = req.tokenizer.decode
+
+        def counting_decode(ids):
+            nonlocal calls
+            calls += 1
+            return orig_decode(ids)
+
+        req.tokenizer.decode = counting_decode
+        req.update_finish_state(new_accepted_len=4)
+        self.assertFalse(req.finished())
+        self.assertEqual(calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

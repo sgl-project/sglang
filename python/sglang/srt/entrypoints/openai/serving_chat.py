@@ -2232,6 +2232,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 request, result, template_tool_parser
             )
         result.skip_special_tokens = request.skip_special_tokens
+        result.stop_regex = request.stop_regex
         if self.reasoning_parser == "k2_horizon" and thinking_mode:
             parser = ReasoningParser(
                 model_type=self.reasoning_parser,
