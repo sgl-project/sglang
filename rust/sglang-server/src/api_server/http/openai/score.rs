@@ -144,17 +144,27 @@ fn prompts_and_labels(
     let Some(items) = request.items.as_ref().and_then(|v| v.value.as_ref()) else {
         return Err(bad("items must be provided"));
     };
-    let query = request.query.as_ref().and_then(|v| v.value.as_ref());
+    // Match Python's item-only scoring when the shared query is omitted.
+    let empty_query = match items {
+        Items::IdsList(_) => Query::Ids(Default::default()),
+        _ => Query::Text(String::new()),
+    };
+    let query = request
+        .query
+        .as_ref()
+        .and_then(|v| v.value.as_ref())
+        .unwrap_or(&empty_query);
     let prompts: Vec<Prompt> = match (query, items) {
-        (Some(Query::Text(query)), Items::Text(item)) => {
+        (_, Items::Text(item)) if item.is_empty() => Vec::new(),
+        (Query::Text(query), Items::Text(item)) => {
             vec![concat_text(query, item, request.item_first)]
         }
-        (Some(Query::Text(query)), Items::Texts(items)) => items
+        (Query::Text(query), Items::Texts(items)) => items
             .items
             .iter()
             .map(|item| concat_text(query, item, request.item_first))
             .collect(),
-        (Some(Query::Ids(query)), Items::IdsList(items)) => items
+        (Query::Ids(query), Items::IdsList(items)) => items
             .items
             .iter()
             .map(|item| {
