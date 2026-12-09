@@ -13,11 +13,12 @@
 export const config = {
   modelName: "DaisyRose-27B",
 
-  supportedHardware: ["gb300", "h200", "rtxpro6000", "rtx5090", "dgx-spark"],
+  supportedHardware: ["gb300", "h200", "rtxpro6000", "rtx5090", "dgx-spark", "arc_b"],
 
   hardware: [
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "blackwell" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
 
   matchDims: [
@@ -43,6 +44,8 @@ export const config = {
         { id: "none", label: "None" },
         {
           id: "eagle", label: "EAGLE",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG only supports no speculative decoding",
           // EAGLE and DSPARK need opposite mem-fraction corrections on the
           // 32GB RTX 5090, so each option strips the cell's value and re-pins
           // its own.
@@ -68,6 +71,8 @@ export const config = {
         },
         {
           id: "dspark", label: "DSPARK",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG only supports no speculative decoding",
           // The draft model is trained on Qwen3.8-27B; on DaisyRose-27B it is
           // accepted for 3.4-3.5 tokens per step.
           stripPrefixes: (sel) =>
@@ -110,8 +115,12 @@ export const config = {
       stripPrefixes: ["--mamba-radix-cache-strategy"],
       options: [
         { id: "low-latency", label: "Low-Latency",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG does not support the GDN radix-cache serving strategy",
           flags: ["--mamba-radix-cache-strategy extra_buffer"] },
         { id: "high-throughput", label: "High-Throughput",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG does not support the GDN radix-cache serving strategy",
           flags: ["--mamba-radix-cache-strategy extra_buffer_lazy"] },
       ],
     },
@@ -120,8 +129,14 @@ export const config = {
       title: "Mamba SSM Dtype",
       default: "float32",
       options: [
-        { id: "float32",  label: "float32",  flags: ["--mamba-ssm-dtype float32"] },
-        { id: "bfloat16", label: "bfloat16", flags: ["--mamba-ssm-dtype bfloat16"] },
+        { id: "float32",  label: "float32",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG does not support selecting the Mamba SSM dtype",
+          flags: ["--mamba-ssm-dtype float32"] },
+        { id: "bfloat16", label: "bfloat16",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG does not support selecting the Mamba SSM dtype",
+          flags: ["--mamba-ssm-dtype bfloat16"] },
       ],
     },
   ],
@@ -169,6 +184,8 @@ export const config = {
     ["gsm8k_pct", "GSM8K", "%"],
   ],
 
+  runModes: (s) => s.hw === "arc_b" ? ["python"] : ["python", "docker"],
+
   dockerImages: {
     h200:    "lmsysorg/sglang:latest",
     rtxpro6000: "lmsysorg/sglang:latest",
@@ -182,6 +199,7 @@ export const config = {
   },
 
   playgroundFeatures: {
+    normalizeDeltas: (deltas, derived, base) => base.hw === "arc_b" ? {} : deltas,
 
     // ----- Card: "Parsers" -----
     // Baked into every cell, so this card is an opt-out: without the parsers
@@ -504,6 +522,36 @@ export const config = {
         "--chunked-prefill-size 2048",
         "--reasoning-parser qwen3",
         "--tool-call-parser qwen3_coder",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "default", quant: "bf16", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--linear-attn-backend intel_xpu",
+        "--tp 4",
+        "--mem-fraction-static 0.8",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "default", quant: "fp8", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--linear-attn-backend intel_xpu",
+        "--tp 2",
+        "--mem-fraction-static 0.8",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
