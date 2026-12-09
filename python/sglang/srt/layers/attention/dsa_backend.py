@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     List,
     Literal,
@@ -29,6 +30,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
+    get_forward,
     get_parallel,
     get_platform,
     get_schedule,
@@ -350,6 +352,12 @@ def _apply_q_row_plan(
                 ]
             )
     return q, indices
+
+
+def _megakernel_sparse_mla_decode() -> Optional[Callable[..., Optional[torch.Tensor]]]:
+    """The sparse MLA kernel a covered megakernel step runs, or None."""
+    slots = get_forward().megakernel_slots
+    return None if slots is None else slots.sparse_mla_decode
 
 
 def _restore_live_rows(output: torch.Tensor, plan: Optional[_RowPlan]) -> torch.Tensor:
@@ -5234,6 +5242,32 @@ class DeepseekSparseAttnBackend(
                 and not torch.cuda.is_current_stream_capturing(),
             )
 
+        if row_plan.meta_pad_rows:
+            # CP graph metadata includes the physical shard's padding; its
+            # eager attention bridge can narrow Q to the live local rows.
+            seq_lens = seq_lens[: row_plan.live_rows]
+
+        sparse_mla = _megakernel_sparse_mla_decode()
+        if (
+            sparse_mla is not None
+            and self.attn_dcp_size == 1
+            and sparse_mla_top_k_lens is None
+            and envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get() is None
+            and num_heads == layer.tp_q_head_num
+        ):
+            out = sparse_mla(
+                layer=layer,
+                q=q_all,
+                kv_cache=kv_cache,
+                page_table=page_table_1,
+                seq_lens=seq_lens,
+                sparse_mla_top_k=sparse_mla_top_k,
+                bmm1_scale=bmm1_scale,
+                max_seq_len=metadata.max_seq_len_k,
+            )
+            if out is not None:
+                return _restore_live_rows(out, row_plan)
+
         multi_ctas_kv_counter_buffer = self._multi_ctas_kv_counter_for(batch_size)
 
         kernel_heads = trtllm_padded_heads(num_heads)
@@ -5244,10 +5278,6 @@ class DeepseekSparseAttnBackend(
         q = q_all.view(batch_size, 1, kernel_heads, head_dim)
         kv = kv_cache.view(-1, 1, self.physical_page_size, self.kv_cache_dim)
         block_tables = page_table_1.unsqueeze(1)
-        if row_plan.meta_pad_rows:
-            # CP graph metadata includes the physical shard's padding; its
-            # eager attention bridge can narrow Q to the live local rows.
-            seq_lens = seq_lens[: row_plan.live_rows]
 
         attention_kwargs = dict(
             kv_cache=kv,
