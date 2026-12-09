@@ -13,7 +13,6 @@ With Qwen3-0.6B in the Ascend model cache, run:
     ASCEND_RT_VISIBLE_DEVICES=0 python test/manual/ascend/test_npu_deterministic_inference.py -v
 """
 
-import os
 import unittest
 
 from sglang.test.ascend.test_ascend_utils import QWEN3_0_6B_WEIGHTS_PATH
@@ -49,8 +48,6 @@ DETERMINISTIC_ARGS = (
     "1024",
     "--enable-deterministic-inference",
 )
-
-HAVE_MODEL = os.path.isfile(os.path.join(QWEN3_0_6B_WEIGHTS_PATH, "config.json"))
 
 
 def _require_batch_invariant_ops():
@@ -150,13 +147,11 @@ class _DeterministicServerCase:
         cls._server.__exit__(None, None, None)
 
 
-@unittest.skipUnless(HAVE_MODEL, f"model not found: {QWEN3_0_6B_WEIGHTS_PATH}")
 class TestNpuDeterministicInference(_DeterministicServerCase, CustomTestCase):
     def test_01_bs1_matches_bsn_bitwise(self):
         _assert_bitwise_determinism(self, self.trials, "deterministic inference")
 
 
-@unittest.skipUnless(HAVE_MODEL, f"model not found: {QWEN3_0_6B_WEIGHTS_PATH}")
 class TestNpuDeterministicInferenceOnPolicyTarget(
     _DeterministicServerCase, CustomTestCase
 ):
