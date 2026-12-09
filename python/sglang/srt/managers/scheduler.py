@@ -7514,7 +7514,7 @@ class Scheduler(
                 req.time_stats.set_retract_time()
                 self.disagg_decode_prealloc_queue.hold_rebootstrap(req)
             else:
-                self._add_request_to_queue(req)
+                self._add_request_to_queue(req, is_retracted=True)
 
     def _publish_paused_state(self):
         # Surface the paused state to dashboards immediately. The scheduler
