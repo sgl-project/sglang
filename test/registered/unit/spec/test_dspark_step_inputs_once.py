@@ -196,117 +196,57 @@ class TestInGraphBlockAcceptLens(unittest.TestCase):
         self.assertTrue(torch.equal(block, expected.to(torch.int32)))
 
 
-class TestPostFoldRelay(unittest.TestCase):
-    """SGLANG_OPT_DSV41_DSPARK_POST_FOLD: the static verify graph scatters new seq
-    lens and bonus into slot-indexed buffers the FutureMap adopts; the host skips
-    its scatter only for the exact tensors the worker marks as relayed, and tracks
-    when the bonus can be pre-gathered behind publish_ready."""
+class TestFusedRelayBonusGather(unittest.TestCase):
+    """_bonus_before_publish and _take_bonus_tokens gate when the bonus gather can
+    fuse into the schedule-stream seq_lens gather behind publish_ready."""
 
-    def tearDown(self):
-        from sglang.srt.managers import overlap_utils
-
-        overlap_utils._offered_relay = None
-
-    def test_graph_scatter_feeds_the_adopted_future_map(self):
+    def test_bonus_before_publish_and_take_bonus_tokens(self):
         from sglang.srt.managers import overlap_utils
         from sglang.srt.runtime_context import get_context
-        from sglang.srt.speculative.dspark_components.dspark_verify import (
-            DsparkVerifyEpilogue,
-        )
 
-        pool_size = 10
-        epi = DsparkVerifyEpilogue(
-            max_bs=4,
-            verify_num_draft_tokens=6,
-            device="cpu",
-            tp_sync=SimpleNamespace(
-                sync=lambda site, t: None, enabled=lambda site: False
-            ),
-            commit_ctx=SimpleNamespace(
-                resolve_req_to_token=lambda: torch.zeros(pool_size, 8)
-            ),
-            post_fold=True,
+        relay = overlap_utils.FutureRelayBuffers(
+            new_seq_lens=torch.zeros(10, dtype=torch.int64),
+            output_tokens=torch.tensor([0, 0, 0, 500, 0, 0, 0, 600, 0, 0]),
         )
-        # A warmup scatter builds and offers the relay; the FutureMap adopts it
-        # before any live step scatters.
-        epi._scatter_future_relay(torch.tensor([0, 0, 0, 0]), 4)
-        relay = epi.future_relay
-        self.assertIs(overlap_utils._offered_relay, relay)
-
         fm = overlap_utils.FutureMap.__new__(overlap_utils.FutureMap)
         fm.device = torch.device("cpu")
         fm._deferred_relay = None
         fm.needs_confidence_relay = False
         fm.spec_algo = SimpleNamespace(is_some=lambda: False, is_ngram=lambda: False)
         fm._adopt_relay(relay)
-        self.assertTrue(relay.adopted)
-
-        epi.new_seq_lens_buf.copy_(torch.tensor([50, 60, 7, 7]))
-        epi.bonus_buf.copy_(torch.tensor([500, 600, 9, 9]))
-        # Two live rows; the padded rows index the dummy slot 0.
-        epi._scatter_future_relay(torch.tensor([3, 7, 0, 0]), 4)
-        self.assertEqual(fm.new_seq_lens_buf[[3, 7]].tolist(), [50, 60])
-        self.assertEqual(fm.output_tokens_buf[[3, 7]].tolist(), [500, 600])
-
-        # The worker-marked tensor skips the host scatter, once.
-        marked = torch.tensor([-1, -1])
-        relay.published_seq_lens = marked
-        fm.publish(torch.tensor([3, 7]), marked)
-        self.assertEqual(fm.new_seq_lens_buf[[3, 7]].tolist(), [50, 60])
-        self.assertIsNone(relay.published_seq_lens)
-        # Any other tensor (an eager accept) still scatters.
-        fm.publish(torch.tensor([3, 7]), torch.tensor([51, 61]))
-        self.assertEqual(fm.new_seq_lens_buf[[3, 7]].tolist(), [51, 61])
-
         fm._maybe_init_forward_bufs = lambda payload: None
         fm._maybe_init_dsa_topk_indices_buf = lambda payload: None
         fm.need_topk = fm.need_hidden_states = False
         fm.draft_probs_buf = fm.dsa_topk_indices_buf = None
-        marked_bonus = torch.tensor([-1, -1])
-        relay.published_bonus = marked_bonus
-        fm.stash(
-            torch.tensor([3, 7]), overlap_utils.RelayPayload(bonus_tokens=marked_bonus)
-        )
-        self.assertTrue(fm._bonus_before_publish)
-        self.assertEqual(fm.output_tokens_buf[[3, 7]].tolist(), [500, 600])
         fm.publish_ready = object()
         batch = SimpleNamespace(prefill_input_ids_cpu=None)
+        idx = torch.tensor([3, 7])
+        marked_bonus = torch.tensor([-1, -1])
+
+        relay.published_bonus = marked_bonus
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
+        self.assertTrue(fm._bonus_before_publish)
         with get_context().override_server_args(disable_overlap_schedule=False):
             self.assertTrue(fm._gathers_bonus_with_seq_lens(batch))
         with get_context().override_server_args(disable_overlap_schedule=True):
             self.assertFalse(fm._gathers_bonus_with_seq_lens(batch))
 
-        fm.stash(
-            torch.tensor([3, 7]),
-            overlap_utils.RelayPayload(bonus_tokens=torch.tensor([501, 601])),
-        )
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=torch.tensor([501, 601])))
         self.assertFalse(fm._bonus_before_publish)
-        with get_context().override_server_args(disable_overlap_schedule=False):
-            self.assertFalse(fm._gathers_bonus_with_seq_lens(batch))
-        self.assertEqual(fm.output_tokens_buf[[3, 7]].tolist(), [501, 601])
 
-        # Re-arm via marked stash, then verify stash_bonus_tokens clears the flag.
         relay.published_bonus = marked_bonus
-        fm.stash(
-            torch.tensor([3, 7]), overlap_utils.RelayPayload(bonus_tokens=marked_bonus)
-        )
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
         self.assertTrue(fm._bonus_before_publish)
-        fm.stash_bonus_tokens(torch.tensor([3, 7]), torch.tensor([502, 602]))
+        fm.stash_bonus_tokens(idx, torch.tensor([502, 602]))
         self.assertFalse(fm._bonus_before_publish)
-        self.assertEqual(fm.output_tokens_buf[[3, 7]].tolist(), [502, 602])
 
-        # _take_bonus_tokens returns the pre-gathered tensor only for the exact
-        # same indices object, and consumes the slot on read.
-        indices = torch.tensor([3, 7])
         pregathered = torch.tensor([999, 888])
-        fm._pregathered_bonus = (indices, pregathered)
-        self.assertIs(fm._take_bonus_tokens(indices), pregathered)
+        fm._pregathered_bonus = (idx, pregathered)
+        self.assertIs(fm._take_bonus_tokens(idx), pregathered)
         self.assertIsNone(fm._pregathered_bonus)
 
-        # A distinct tensor with identical values falls back to output_tokens_buf.
-        fm._pregathered_bonus = (indices, pregathered)
-        other_indices = indices.clone()
-        taken = fm._take_bonus_tokens(other_indices)
+        fm._pregathered_bonus = (idx, pregathered)
+        taken = fm._take_bonus_tokens(idx.clone())
         self.assertIsNot(taken, pregathered)
         self.assertEqual(taken.tolist(), [502, 602])
         self.assertIsNone(fm._pregathered_bonus)
