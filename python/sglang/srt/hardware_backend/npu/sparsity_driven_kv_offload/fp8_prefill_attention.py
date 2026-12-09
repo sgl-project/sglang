@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import NamedTuple
 
 import torch
-import torch_npu
 
+from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
     copy_fp8_kv_rows,
 )
@@ -82,13 +82,6 @@ def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices
             plan.destination,
             plan.valid,
         )
-    heads = layer.tp_q_head_num
-    query = torch.cat(
-        (q.reshape(-1, heads, 512), q_rope.reshape(-1, heads, 64)), dim=-1
-    )
-    padded_heads = manager.budget.copy_sfa_query_heads
-    if heads < padded_heads:
-        query = torch.nn.functional.pad(query, (0, 0, 0, padded_heads - heads))
     shard = get_dsa_token_shard_plan(batch)
     if shard is not None:
         # KV publication is batch-wide, but attention sees this rank's queries.
@@ -102,28 +95,16 @@ def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices
         else:
             ends = ends[:batch_size]
         visible_lengths = batch.seq_lens[:batch_size].to(torch.int32)
-    cache = packed.view(torch.float8_e4m3fn)
-    result = torch_npu.npu_kv_quant_sparse_flash_attention(
-        query=query.contiguous(),
-        key=cache,
-        value=cache,
-        sparse_indices=topk_indices.reshape(-1, 1, manager.sparse_topk),
-        scale_value=layer.scaling,
-        key_quant_mode=2,
-        value_quant_mode=2,
-        key_dequant_scale=None,
-        value_dequant_scale=None,
-        actual_seq_lengths_query=ends.to(device=q.device, dtype=torch.int32),
-        actual_seq_lengths_kv=visible_lengths,
+    heads = layer.tp_q_head_num
+    return backend._forward_fp8_sparse(
+        q.reshape(-1, heads, 512),
+        q_rope.reshape(-1, heads, 64),
+        packed.view(torch.float8_e4m3fn),
+        topk_indices.reshape(-1, 1, manager.sparse_topk),
+        layer,
+        ends,
+        visible_lengths,
         block_table=plan.block_table,
-        sparse_block_size=1,
-        layout_query="TND",
-        layout_kv="PA_BSND",
-        sparse_mode=3,
-        attention_mode=2,
-        quant_scale_repo_mode=1,
-        tile_size=128,
-        rope_head_dim=64,
+        padded_heads=manager.budget.copy_sfa_query_heads,
+        tile_size=DSA_KV_QUANT_BLOCK_SIZE,
     )
-    out = result[0] if isinstance(result, tuple) else result
-    return out[:, :heads].contiguous()

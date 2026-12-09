@@ -914,11 +914,12 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
     def test_decode_writes_and_reads_the_packed_record(self):
         """Sparse attention reads the record by the pool's packed flag, not the
         FP8 dtype: INT8 on A2 and FP8 on arch35."""
+        block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
         for dtype, arch35 in ((INT8, False), (FP8, True)):
             with self.subTest(dtype=dtype):
                 self.torch_npu.reset_mock()
                 pool = _build_pool(dtype, arch35=arch35)
-                _, quant_attn, bf16_attn = self._decode(pool)
+                _, quant_attn, bf16_attn = self._decode(pool, block_table=block_table)
                 bf16_attn.assert_not_called()
                 self.assertEqual(
                     self.torch_npu.npu_dynamic_quant.call_args.kwargs["dst_type"],
@@ -930,6 +931,62 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
                 key = quant_attn.call_args.kwargs["key"]
                 self.assertEqual(key.dtype, dtype)
                 self.assertEqual(key.shape[-1], PACKED_KV_CACHE_DIM)
+                self.assertIs(quant_attn.call_args.kwargs["block_table"], block_table)
+
+    def test_prefill_reader_uses_plan_pages_and_crops_padded_query_heads(self):
+        backend = object.__new__(AscendAttnBackend)
+        backend.qk_rope_head_dim = QK_ROPE_HEAD_DIM
+        backend.token_to_kv_pool = SimpleNamespace(quant_block_size=64)
+        backend.forward_metadata = ForwardMetadata(
+            block_tables=torch.tensor([[7], [8]], dtype=torch.int32)
+        )
+        plan_table = torch.tensor([[0], [1]], dtype=torch.int32)
+        query = torch.ones(2, 2, KV_LORA_RANK, dtype=torch.bfloat16)
+        query_rope = torch.full((2, 2, QK_ROPE_HEAD_DIM), 2, dtype=torch.bfloat16)
+        packed_kv = torch.empty((2, 128, 1, PACKED_KV_CACHE_DIM), dtype=FP8)
+        indices = torch.zeros((2, 1, 8), dtype=torch.int32)
+        kernel_output = (
+            torch.arange(8, dtype=torch.bfloat16)
+            .reshape(2, 4, 1)
+            .repeat(1, 1, KV_LORA_RANK)
+        )
+        with patch(
+            "sglang.srt.hardware_backend.npu.attention.ascend_backend."
+            "kv_quant_sparse_flash_attention_torch_npu",
+            return_value=(kernel_output, None, None),
+        ) as quant_attn:
+            output = backend._forward_fp8_sparse(
+                query,
+                query_rope,
+                packed_kv,
+                indices,
+                SimpleNamespace(scaling=0.1),
+                torch.tensor([1, 2]),
+                torch.tensor([5, 6]),
+                block_table=plan_table,
+                padded_heads=4,
+                tile_size=128,
+            )
+
+        kwargs = quant_attn.call_args.kwargs
+        self.assertIs(kwargs["block_table"], plan_table)
+        self.assertIs(kwargs["key"], packed_kv)
+        self.assertIs(kwargs["value"], packed_kv)
+        self.assertIs(kwargs["sparse_indices"], indices)
+        self.assertEqual(kwargs["tile_size"], 128)
+        torch.testing.assert_close(
+            kwargs["query"][:, :2], torch.cat((query, query_rope), dim=-1)
+        )
+        self.assertEqual(kwargs["query"].shape, (2, 4, KV_LORA_RANK + QK_ROPE_HEAD_DIM))
+        self.assertEqual(kwargs["query"][:, 2:].count_nonzero().item(), 0)
+        torch.testing.assert_close(
+            kwargs["actual_seq_lengths_query"], torch.tensor([1, 2], dtype=torch.int32)
+        )
+        torch.testing.assert_close(
+            kwargs["actual_seq_lengths_kv"], torch.tensor([5, 6], dtype=torch.int32)
+        )
+        torch.testing.assert_close(output, kernel_output[:, :2])
+        self.assertTrue(output.is_contiguous())
 
     def test_the_packed_record_is_read_through_the_hybrid_wrapper(self):
         """HybridLinearKVPool forwards the packed flag and the K buffer but
@@ -1002,11 +1059,14 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         """A 528-byte row must reach the reader that accepts empty query RoPE."""
         pool = _build_pool(INT8, arch35=False, qk_rope_head_dim=0, kv_cache_dim=528)
         expected = torch.ones(2, 4, KV_LORA_RANK, dtype=torch.bfloat16)
+        block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
         with patch(
             "sgl_kernel_npu.operators.attention.kv_quant_sparse_flash_attention",
             return_value=(expected, None, None),
         ) as custom_reader:
-            result, _, _ = self._decode(pool, qk_rope_head_dim=0)
+            result, _, _ = self._decode(
+                pool, qk_rope_head_dim=0, block_table=block_table
+            )
 
         self.assertIs(result, expected)
         written = self.torch_npu.npu_scatter_nd_update_.call_args.args[2]
@@ -1016,9 +1076,10 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         key = kwargs["packed_kv"]
         self.assertEqual((key.dtype, key.shape[-1]), (INT8, 528))
         self.assertEqual(key.data_ptr(), pool.get_kv_buffer(1)[0].data_ptr())
+        self.assertIs(kwargs["block_table"], block_table)
         self.assertFalse(kwargs["return_softmax_lse"])
 
-    def _decode(self, pool, *, qk_rope_head_dim=QK_ROPE_HEAD_DIM):
+    def _decode(self, pool, *, qk_rope_head_dim=QK_ROPE_HEAD_DIM, block_table=None):
         backend = object.__new__(AscendAttnBackend)
         backend.kv_lora_rank = KV_LORA_RANK
         backend.qk_rope_head_dim = qk_rope_head_dim
@@ -1026,7 +1087,11 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         backend.dsa_dcp_target = False
         backend.speculative_num_draft_tokens = None
         backend.forward_metadata = ForwardMetadata(
-            block_tables=torch.zeros(2, 4, dtype=torch.int32),
+            block_tables=(
+                torch.zeros(2, 4, dtype=torch.int32)
+                if block_table is None
+                else block_table
+            ),
             actual_seq_lengths_kv=torch.tensor([5, 6], dtype=torch.int32),
         )
         tokens, heads = 2, 4

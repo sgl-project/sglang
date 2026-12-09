@@ -184,11 +184,6 @@ def fp8_prefill():
         destination[destination_rows[valid]] = source[source_rows[valid]]
 
     copy_fp8_kv_rows = Mock(side_effect=copy_fp8_kv_rows_impl)
-    quant_attention = Mock(
-        side_effect=lambda **kwargs: torch.zeros(
-            (kwargs["query"].shape[0], kwargs["query"].shape[1], 512)
-        )
-    )
     shard = SimpleNamespace(
         get_dsa_token_shard_plan=Mock(return_value=None),
         dsa_token_shard_cumulative_query_lens=Mock(),
@@ -196,8 +191,8 @@ def fp8_prefill():
     )
     stubs = {
         "sglang.srt.layers.attention.dsa.dsa_token_shard": shard,
-        "torch_npu": SimpleNamespace(
-            npu_kv_quant_sparse_flash_attention=quant_attention
+        "sglang.srt.hardware_backend.npu.kv_capability": SimpleNamespace(
+            DSA_KV_QUANT_BLOCK_SIZE=128
         ),
         "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager": SimpleNamespace(
             copy_fp8_kv_rows=copy_fp8_kv_rows
@@ -234,16 +229,18 @@ def fp8_prefill():
         sparse_kv_manager=manager,
         forward_metadata=SimpleNamespace(
             actual_seq_lengths_q=torch.tensor([1, 2, 999]),
+            block_tables=torch.tensor([[7, 8], [9, 10]], dtype=torch.int32),
             sparse_kv_fused_prefill_plan=None,
         ),
+        _forward_fp8_sparse=Mock(side_effect=lambda q_nope, *_args, **_kwargs: q_nope),
     )
-    return module, backend, quant_attention, copy_fp8_kv_rows, shard
+    return module, backend, copy_fp8_kv_rows, shard
 
 
 def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
     fp8_prefill,
 ):
-    module, backend, quant_attention, copy_fp8_kv_rows, _ = fp8_prefill
+    module, backend, copy_fp8_kv_rows, _ = fp8_prefill
     batch = SimpleNamespace(
         batch_size=2,
         req_pool_indices=torch.tensor([1, 2, -1]),
@@ -261,18 +258,24 @@ def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
         torch.zeros((2, 3), dtype=torch.int32),
     )
 
-    assert result.shape == (2, 1, 512)
     copy_fp8_kv_rows.assert_called_once()
-    kwargs = quant_attention.call_args.kwargs
-    assert kwargs["actual_seq_lengths_query"].tolist() == [1, 2]
-    assert kwargs["actual_seq_lengths_kv"].tolist() == [1, 129]
-    assert kwargs["block_table"].tolist() == [[0, 0], [1, 2]]
+    backend._forward_fp8_sparse.assert_called_once()
+    args, kwargs = backend._forward_fp8_sparse.call_args
+    assert result is args[0]
+    assert args[5].tolist() == [1, 2]
+    assert args[6].tolist() == [1, 129]
+    plan = backend.forward_metadata.sparse_kv_fused_prefill_plan
+    assert kwargs["block_table"] is plan.block_table
+    assert plan.block_table.tolist() == [[0, 0], [1, 2]]
+    assert kwargs["block_table"] is not backend.forward_metadata.block_tables
+    assert kwargs["padded_heads"] == 2
+    assert kwargs["tile_size"] == 128
 
 
 def test_fp8_prefill_uses_rank_local_lengths_for_token_sharded_queries(
     fp8_prefill,
 ):
-    module, backend, quant_attention, _, shard = fp8_prefill
+    module, backend, _, shard = fp8_prefill
     # Rank 6 of TP8 owns token 6 of an eight-token prefill and all its heads.
     batch = SimpleNamespace(
         batch_size=1,
@@ -286,7 +289,7 @@ def test_fp8_prefill_uses_rank_local_lengths_for_token_sharded_queries(
     shard.dsa_token_shard_cumulative_query_lens.return_value = torch.tensor([1])
     shard.dsa_token_shard_key_lens.return_value = torch.tensor([7])
     indices = torch.tensor([[6, 5, 4]], dtype=torch.int32)
-    result = module.forward_fp8_prefill_attention(
+    module.forward_fp8_prefill_attention(
         backend,
         torch.zeros((1, 64, 512)),
         torch.zeros((1, 64, 64)),
@@ -294,12 +297,14 @@ def test_fp8_prefill_uses_rank_local_lengths_for_token_sharded_queries(
         batch,
         indices,
     )
-    args = quant_attention.call_args.kwargs
-    assert result.shape == (1, 64, 512)
-    assert args["query"].shape == (1, 64, 576)
-    torch.testing.assert_close(args["sparse_indices"], indices[:, None])
-    assert args["actual_seq_lengths_query"].tolist() == [1]
-    assert args["actual_seq_lengths_kv"].tolist() == [7]
+    q_nope, q_pe, _, sparse_indices, _, query_lens, kv_lens = (
+        backend._forward_fp8_sparse.call_args.args
+    )
+    assert q_nope.shape == (1, 64, 512)
+    assert q_pe.shape == (1, 64, 64)
+    torch.testing.assert_close(sparse_indices, indices[:, None])
+    assert query_lens.tolist() == [1]
+    assert kv_lens.tolist() == [7]
 
 
 @pytest.mark.parametrize(
@@ -313,7 +318,7 @@ def test_fp8_prefill_uses_rank_local_lengths_for_token_sharded_queries(
 def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
     fp8_prefill, graph_mode, mode, reuse
 ):
-    module, backend, quant_attention, copy_fp8_kv_rows, _ = fp8_prefill
+    module, backend, copy_fp8_kv_rows, _ = fp8_prefill
     backend.graph_mode = graph_mode
     q = torch.zeros((2, 1, 512))
     q_rope = torch.zeros((2, 1, 64))
@@ -350,7 +355,7 @@ def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
             (forward_index + 1) * builds_per_forward
         )
         copies = copy_fp8_kv_rows.call_args_list[-2:]
-        calls = quant_attention.call_args_list[-2:]
+        calls = backend._forward_fp8_sparse.call_args_list[-2:]
         assert (copies[0].args[2] is copies[1].args[2]) == reuse
         table = calls[0].kwargs["block_table"]
         assert (table is calls[1].kwargs["block_table"]) == reuse
@@ -367,7 +372,9 @@ def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
                 expected_segments.append(
                     torch.zeros(padded_length - length, dtype=torch.int8)
                 )
-            actual_rows = call.kwargs["key"].view(torch.int8).reshape(-1, 656)[:, 0]
+            packed_kv = call.args[2]
+            assert packed_kv.dtype == torch.float8_e4m3fn
+            actual_rows = packed_kv.view(torch.int8).reshape(-1, 656)[:, 0]
             torch.testing.assert_close(actual_rows, torch.cat(expected_segments))
 
 

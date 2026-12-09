@@ -2019,6 +2019,7 @@ class AscendAttnBackend(AttentionBackend):
                 layer,
                 actual_seq_qlen,
                 actual_seq_lengths_kv,
+                block_table=self.forward_metadata.block_tables,
             )
         return self._forward_unquantized_sparse(
             q_nope=q_nope,
@@ -2085,6 +2086,10 @@ class AscendAttnBackend(AttentionBackend):
         layer,
         actual_seq_qlen,
         actual_seq_lengths_kv,
+        *,
+        block_table,
+        padded_heads=None,
+        tile_size=None,
     ):
         if self.qk_rope_head_dim == 0 and (
             packed_kv.dtype == torch.int8 or is_npu_arch35()
@@ -2103,7 +2108,7 @@ class AscendAttnBackend(AttentionBackend):
                 query_rope=q_pe,
                 packed_kv=packed_kv,
                 sparse_indices=topk_indices,
-                block_table=self.forward_metadata.block_tables,
+                block_table=block_table,
                 actual_seq_lengths_query=actual_seq_qlen.to(
                     device=q_nope.device, dtype=torch.int32
                 ),
@@ -2116,9 +2121,17 @@ class AscendAttnBackend(AttentionBackend):
             return output
 
         assert q_nope.dtype == q_pe.dtype == torch.bfloat16
-        # A packed pool hands back its K buffer in the record's one-byte dtype.
-        return kv_quant_sparse_flash_attention_torch_npu(
-            query=torch.cat((q_nope, q_pe), dim=-1).contiguous(),
+        query = torch.cat((q_nope, q_pe), dim=-1).contiguous()
+        heads = query.shape[1]
+        if padded_heads is not None and heads < padded_heads:
+            query = torch.nn.functional.pad(query, (0, 0, 0, padded_heads - heads))
+        if tile_size is None:
+            tile_size = (
+                getattr(self.token_to_kv_pool, "quant_block_size", None)
+                or DSA_KV_QUANT_BLOCK_SIZE
+            )
+        output = kv_quant_sparse_flash_attention_torch_npu(
+            query=query,
             key=packed_kv,
             value=packed_kv,
             sparse_indices=topk_indices,
@@ -2133,19 +2146,19 @@ class AscendAttnBackend(AttentionBackend):
             actual_seq_lengths_kv=actual_seq_lengths_kv.to(
                 device=q_nope.device, dtype=torch.int32
             ),
-            block_table=self.forward_metadata.block_tables,
+            block_table=block_table,
             sparse_block_size=1,
             layout_query="TND",
             layout_kv="PA_BSND",
             sparse_mode=3,
             attention_mode=2,
             quant_scale_repo_mode=1,
-            # The pool's record tile, with a fallback for pool objects
-            # that do not carry the attribute.
-            tile_size=getattr(self.token_to_kv_pool, "quant_block_size", None)
-            or DSA_KV_QUANT_BLOCK_SIZE,
+            tile_size=tile_size,
             rope_head_dim=self.qk_rope_head_dim,
         )
+        if isinstance(output, tuple):
+            output = output[0]
+        return output[:, :heads].contiguous() if padded_heads is not None else output
 
     def do_cp_attn_fia(
         self,
@@ -2394,6 +2407,7 @@ class AscendAttnBackend(AttentionBackend):
                     layer,
                     actual_seq_qlen,
                     actual_seq_lengths_kv,
+                    block_table=self.forward_metadata.block_tables,
                 )
             else:
                 attn_out = self._forward_unquantized_sparse(
