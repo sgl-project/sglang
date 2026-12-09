@@ -3227,7 +3227,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # Counted at dequeue, before the status check, so
                 # `outstanding == 0` means nothing is dequeued or in flight --
                 # the predicate the abort ack relies on. The flag survives
-                # re-enqueue on defer.
+                # re-enqueue on defer; the last-chunk relay sets it too.
                 if not kv_chunk.staging_counted:
                     self._add_staging_outstanding(kv_chunk.room, 1)
                     kv_chunk.staging_counted = True
@@ -4125,6 +4125,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # Waiting for this chunk's forward on the FIFO transfer worker holds
             # every ready chunk behind it. No send of a room follows its last
             # chunk, so the others can pass it without reordering a room.
+            # Counted as at a worker's dequeue: the room must not read as drained
+            # while the relay holds its last chunk.
+            self._add_staging_outstanding(kv_chunk.room, 1)
+            kv_chunk.staging_counted = True
             self.last_chunk_relay.put((kv_chunk, queue))
             return
         queue.put(kv_chunk)

@@ -28,8 +28,9 @@ class TransferKVChunk:
     trace_ctx: Union[TraceReqContext, TraceNullContext] = dataclasses.field(
         default_factory=TraceNullContext
     )
-    # Set when the staging worker first counts this chunk toward the per-room
-    # outstanding count; stays set across re-enqueue on a watermark defer.
+    # Set when this chunk is first counted toward the per-room outstanding count
+    # (worker dequeue, or entry to the last-chunk relay); stays set across
+    # re-enqueue on a watermark defer.
     staging_counted: bool = False
     # GPU event to synchronize before reading KV a forward may still write (optional).
     wait_event: Optional[object] = None

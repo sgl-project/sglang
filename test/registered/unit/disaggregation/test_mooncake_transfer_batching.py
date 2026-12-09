@@ -946,6 +946,10 @@ class TestMooncakeEarlySend(CustomTestCase):
                     last_chunk_relay=relay,
                     request_status={1: KVPoll.WaitingForInput},
                     check_status=lambda room: KVPoll.WaitingForInput,
+                    _staging_outstanding={},
+                )
+                manager._add_staging_outstanding = partial(
+                    MooncakeKVManager._add_staging_outstanding, manager
                 )
                 forward = MagicMock()
                 # Room 1: a chunk of an earlier forward, then its last chunk, of the
@@ -964,8 +968,11 @@ class TestMooncakeEarlySend(CustomTestCase):
                 if relay is None:
                     self.assertEqual(queued, sends)
                     self.assertIs(sends[1].wait_event, forward)
+                    self.assertEqual(manager._staging_outstanding, {})
                     continue
                 self.assertEqual(queued, [sends[0], sends[2]])
+                # Only the chunk in the relay is counted before a worker has it.
+                self.assertEqual(manager._staging_outstanding, {1: 1})
                 forward.synchronize.assert_not_called()
                 relay.put(None)
                 MooncakeKVManager.last_chunk_relay_worker(manager, relay)
@@ -983,14 +990,22 @@ class TestMooncakeEarlySend(CustomTestCase):
                 chunk = TransferKVChunk(
                     1, [0], slice(0, 1), True, None, None, wait_event=forward
                 )
+                relay = SimpleQueue()
+                vars(manager).update(
+                    transfer_infos={1: {"peer:8001": None}},
+                    transfer_queues=[queue],
+                    last_chunk_relay=relay,
+                )
+                MooncakeKVManager._queue_transfer_chunk(manager, chunk)
+                # While the relay holds the chunk, the room counts it, as it
+                # counts a chunk a worker dequeued: its sends are not drained.
+                self.assertEqual(manager._staging_outstanding, {1: 1})
                 if fails == "before the wait":
                     manager.request_status[1] = KVPoll.Failed
                 else:
                     forward.synchronize.side_effect = lambda: (
                         manager.request_status.update({1: KVPoll.Failed})
                     )
-                relay = SimpleQueue()
-                relay.put((chunk, queue))
                 relay.put(None)
                 MooncakeKVManager.last_chunk_relay_worker(manager, relay)
                 self.assertEqual(
@@ -1002,6 +1017,34 @@ class TestMooncakeEarlySend(CustomTestCase):
                 manager.send_kvcache.assert_not_called()
                 manager._maybe_ack_drained_abort.assert_called_once_with(1)
                 self.assertNotIn(1, manager._staging_outstanding)
+
+    def test_worker_does_not_count_a_chunk_from_the_relay_again(self):
+        manager, queue = self._worker(None)
+        queue.get_nowait(), queue.get_nowait()  # Only this test's chunk.
+        # A dummy target: the worker concludes the room without a transfer.
+        peer = SimpleNamespace(is_dummy=True, room=1)
+        relay = SimpleQueue()
+        vars(manager).update(
+            transfer_infos={1: {"peer:8001": peer}},
+            transfer_queues=[queue],
+            last_chunk_relay=relay,
+            req_to_decode_prefix_len={},
+            update_status=lambda room, status: manager.request_status.update(
+                {room: status}
+            ),
+        )
+        chunk = TransferKVChunk(
+            1, [0], slice(0, 1), True, None, None, wait_event=MagicMock()
+        )
+        MooncakeKVManager._queue_transfer_chunk(manager, chunk)
+        relay.put(None)
+        MooncakeKVManager.last_chunk_relay_worker(manager, relay)
+        self.assertEqual(manager._staging_outstanding, {1: 1})
+        queue.put(None)
+        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
+        self.assertEqual(manager.request_status[1], KVPoll.Success)
+        # One count, settled once: a second one would hold the room for good.
+        self.assertNotIn(1, manager._staging_outstanding)
 
     def test_relay_leaves_a_wait_that_raised_to_the_transfer_worker(self):
         forward = MagicMock()
