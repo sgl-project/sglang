@@ -40,6 +40,7 @@ from multiprocessing import shared_memory
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from unittest.mock import patch
 
+import msgspec
 import torch
 import torch.distributed
 from torch.distributed import Backend, ProcessGroup
@@ -52,6 +53,9 @@ from sglang.srt.distributed.utils import (
     set_global_tcp_store,
 )
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
+    record_arc_allreduce,
+)
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -179,6 +183,40 @@ def _split_tensor_dict(
     return metadata_list, tensor_list
 
 
+def _is_send_allgather_slice(
+    value: TensorMetadata, all_gather_group: Optional["GroupCoordinator"]
+) -> bool:
+    """Whether the sender split this tensor for a send-allgather and sent only
+    this rank's slice."""
+    numel = value.size.numel()
+    return (
+        all_gather_group is not None
+        and numel > 0
+        and numel % all_gather_group.world_size == 0
+    )
+
+
+def _recv_buffer(
+    value: TensorMetadata, all_gather_group: Optional["GroupCoordinator"]
+) -> torch.Tensor:
+    """The buffer one tensor of a tensor dict message is received into."""
+    tensor = torch.empty(value.size, dtype=value.dtype, device=value.device)
+    if _is_send_allgather_slice(value, all_gather_group):
+        tensor = tensor.reshape(all_gather_group.world_size, -1)[
+            all_gather_group.rank_in_group
+        ]
+    return tensor
+
+
+class HostTensorDictPart(msgspec.Struct, frozen=True):
+    """The CPU-group half of one tensor dict message: its metadata and its CPU
+    tensors (already sliced for a send-allgather), from
+    ``GroupCoordinator.recv_tensor_dict_host_part``."""
+
+    metadata_list: List[Tuple[str, Any]]
+    cpu_tensors: Dict[str, torch.Tensor]
+
+
 _group_name_counter: Dict[str, int] = {}
 
 
@@ -269,6 +307,32 @@ def reg_reduce_scatter_tensor(
     if group is None:
         raise ValueError(f"Group {group_name} is destroyed.")
     group._reduce_scatter_tensor(output, input)
+
+
+@register_custom_op(mutates_args=["output"])
+def reg_reduce_scatterv(
+    output: torch.Tensor,
+    input: torch.Tensor,
+    sizes: list[int] | None,
+    group_name: str,
+) -> None:
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    group._reduce_scatterv(output, input, sizes)
+
+
+@register_custom_op(mutates_args=["output"])
+def reg_all_gatherv(
+    output: torch.Tensor,
+    input: torch.Tensor,
+    sizes: list[int] | None,
+    group_name: str,
+) -> None:
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    group._all_gatherv(output, input, sizes)
 
 
 @register_custom_op(mutates_args=["output"])
@@ -835,7 +899,9 @@ class GroupCoordinator:
             return input_
 
         try:
-            from torch_npu import npu_dynamic_quant
+            from sgl_kernel_npu.operators.quant import (
+                dynamic_quant as npu_dynamic_quant,
+            )
         except ImportError:
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
@@ -1125,6 +1191,8 @@ class GroupCoordinator:
             torch_symm_mem_comm.all_reduce(input_, out=input_)
         else:
             torch.distributed.all_reduce(input_, group=self.device_group)
+            if input_.is_xpu:
+                record_arc_allreduce(self.device_group, input_)
 
     def reduce_scatter_along_dim(
         self, input_: torch.Tensor, dim: int = -1
@@ -1302,6 +1370,25 @@ class GroupCoordinator:
         output.copy_(reduced.narrow(0, offset, chunk_size))
         return output
 
+    def _reduce_scatterv(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        sizes: list[int] | None,
+    ) -> None:
+        group = self.device_group
+        if self.world_size == 1:
+            output.copy_(input)
+        elif sizes is not None:
+            input_list = []
+            offset = 0
+            for size in sizes:
+                input_list.append(input[offset : offset + size])
+                offset += size
+            torch.distributed.reduce_scatter(output, input_list, group=group)
+        else:
+            reduce_scatter_single(output, input, group=group)
+
     def reduce_scatterv(
         self,
         input_: torch.Tensor,
@@ -1313,32 +1400,40 @@ class GroupCoordinator:
         if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
             return self._deterministic_reduce_scatterv(input_, output, sizes)
 
-        pynccl_comm = self.require_pynccl_comm("reduce_scatterv")
-        with pynccl_comm.change_state(enable=True):
-            if sizes is not None:
-                assert len(sizes) == world_size
-                assert input_.shape[0] == sum(sizes)
-                chunk_size = sizes[self.rank_in_group]
-            else:
-                assert input_.shape[0] % world_size == 0
-                chunk_size = input_.shape[0] // world_size
-            output_shape = (chunk_size,) + input_.shape[1:]
+        if sizes is not None:
+            assert len(sizes) == world_size
+            assert input_.shape[0] == sum(sizes)
+            chunk_size = sizes[self.rank_in_group]
+        else:
+            assert input_.shape[0] % world_size == 0
+            chunk_size = input_.shape[0] // world_size
+        output_shape = (chunk_size,) + input_.shape[1:]
 
-            if output is None:
-                output = torch.empty(
-                    output_shape, dtype=input_.dtype, device=input_.device
-                )
-            else:
-                assert output.shape == output_shape
+        if output is None:
+            output = torch.empty(output_shape, dtype=input_.dtype, device=input_.device)
+        else:
+            assert output.shape == output_shape
 
-            pynccl_comm.reduce_scatter(output, input_, sizes=sizes)
-            return output
+        pynccl_comm = (
+            self.require_pynccl_comm("reduce_scatterv")
+            if self.pynccl_comm is not None
+            else None
+        )
+        if pynccl_comm is not None:
+            with pynccl_comm.change_state(enable=True):
+                pynccl_comm.reduce_scatter(output, input_, sizes=sizes)
+        elif _is_cpu:
+            self._reduce_scatterv(output, input_, sizes)
+        else:
+            reg_reduce_scatterv(output, input_, sizes, self.unique_name)
+        return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
-        # Aiter custom all-gather (ROCm). Set SGLANG_USE_AITER_AG=0 to disable.
-        # Aiter's should_custom_ag still owns shape/layout validation:
-        # 16B alignment, weak-contiguous, supported topology, and per-rank
-        # size <= max_size/(world*2).
+        # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4.
+        # Set SGLANG_USE_AITER_AG=0 to disable both.
+        # The communicator's should_custom_ag owns shape/layout validation
+        # (for AITER: 16B alignment, weak-contiguous, supported topology, and
+        # per-rank size <= max_size/(world*2)).
         # On a hit, writes directly into the caller's pre-allocated `output` via
         # all_gather_reg during CUDA-graph capture, and all_gather_unreg
         # under torch_memory_saver and other paths.
@@ -1390,6 +1485,44 @@ class GroupCoordinator:
             torch.ops.sgl_kernel.shm_allgather_into_tensor(output, input)
         else:
             all_gather_single(output, input, group=self.device_group)
+
+    def aiter_all_gather_staged(
+        self, output: torch.Tensor, input: torch.Tensor, stage
+    ) -> bool:
+        """all_gather_into_tensor(output, input) on the aiter custom all-gather, with
+        stage(dst, src) writing input into the registered input pool (dst has input's
+        shape and dtype) in place of the plain copy-in. False when the custom path does
+        not take this call; the caller then runs its own gather."""
+        ca_comm = self.ca_comm
+        if not (
+            is_hip()
+            and envs.SGLANG_USE_AITER_AG.get()
+            and self._has_aiter_custom_all_gather()
+            and input.is_contiguous()
+            and output.is_contiguous()
+            and input.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            and ca_comm.should_custom_ag(input)
+        ):
+            return False
+        try:
+            pool = ca_comm._pool["input"].tensor
+        except (AttributeError, KeyError, RuntimeError):
+            return False
+        nbytes = input.numel() * input.element_size()
+        if nbytes > pool.numel():
+            return False
+        if (
+            getattr(ca_comm, "_IS_CAPTURING", False)
+            and not torch.cuda.is_current_stream_capturing()
+            and not is_in_tc_piecewise_cuda_graph()
+        ):
+            # True CUDA graph warmup: avoid a different host collective.
+            output.zero_()
+            return True
+        staged = pool[:nbytes].view(input.dtype).view(input.shape)
+        stage(staged, input)
+        ca_comm.all_gather_reg(staged, out=output, dim=0)
+        return True
 
     def _has_aiter_custom_all_gather(self) -> bool:
         if self._deterministic_collectives_enabled():
@@ -1486,6 +1619,35 @@ class GroupCoordinator:
         )
         return output_tensor
 
+    def _all_gatherv(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        sizes: list[int] | None,
+    ) -> None:
+        group = self.device_group
+        if self.world_size == 1:
+            output.copy_(input)
+        elif output.numel() == 0:
+            return
+        elif sizes is None or all(size == sizes[0] for size in sizes):
+            all_gather_single(output, input, group=group)
+        elif torch.distributed.get_backend(group) == "cncl":
+            torch.distributed.all_gather(list(output.split(sizes)), input, group=group)
+        else:
+            # Other backends may require equal-sized tensors (e.g. Gloo).
+            max_size = max(sizes)
+            padded_input = input.new_zeros((max_size,) + input.shape[1:])
+            padded_input[: input.shape[0]].copy_(input)
+            gathered = input.new_empty((self.world_size * max_size,) + input.shape[1:])
+            all_gather_single(gathered, padded_input, group=group)
+            offset = 0
+            for rank, size in enumerate(sizes):
+                output[offset : offset + size].copy_(
+                    gathered.narrow(0, rank * max_size, size)
+                )
+                offset += size
+
     def all_gatherv(
         self,
         input_: Union[torch.Tensor, List[torch.Tensor]],
@@ -1496,13 +1658,22 @@ class GroupCoordinator:
         Supports varying sizes per rank and input tensor list.
         `sizes`: a list of len(world_size) with the number of items per rank to gather.
         `output`: optional pre-allocated destination buffer (single-tensor input only).
-            When given, NCCL writes the gathered result directly into it, avoiding an
-            extra output allocation + caller-side copy.
+            When given, the gathered result is written into this buffer.
+        Returns a list and falls back to torch.distributed when no PyNccl
+        communicator is present. All ranks must supply the same sizes.
         """
         world_size = self.world_size
-        pynccl_comm = self.require_pynccl_comm("all_gatherv")
+        pynccl_comm = (
+            self.require_pynccl_comm("all_gatherv")
+            if self.pynccl_comm is not None
+            else None
+        )
 
-        with pynccl_comm.change_state(enable=True):
+        with (
+            pynccl_comm.change_state(enable=True)
+            if pynccl_comm is not None
+            else nullcontext()
+        ):
 
             def _all_gather_allocate_output(
                 input_: torch.Tensor,
@@ -1547,10 +1718,17 @@ class GroupCoordinator:
                 output_list.append(output_tensor)
                 size_list.append(s)
 
-            pynccl_comm.group_start()
-            for i, inp in enumerate(input_):
-                pynccl_comm.all_gather(output_list[i], inp, sizes=size_list[i])
-            pynccl_comm.group_end()
+            if pynccl_comm is not None:
+                pynccl_comm.group_start()
+                for i, inp in enumerate(input_):
+                    pynccl_comm.all_gather(output_list[i], inp, sizes=size_list[i])
+                pynccl_comm.group_end()
+            else:
+                for out, inp, s in zip(output_list, input_, size_list):
+                    if _is_cpu:
+                        self._all_gatherv(out, inp, s)
+                    else:
+                        reg_all_gatherv(out, inp, s, self.unique_name)
 
             return output_list
 
@@ -1846,22 +2024,43 @@ class GroupCoordinator:
                 p2p_works.append(P2PWork(work, tensor))
         return p2p_works
 
+    def recv_tensor_dict_host_part(
+        self,
+        src: Optional[int] = None,
+        all_gather_group: Optional["GroupCoordinator"] = None,
+    ) -> HostTensorDictPart:
+        """The CPU-group half of ``recv_tensor_dict`` (a multi-rank group): the
+        metadata, then each non-empty CPU tensor in key order. It allocates no
+        device memory and posts nothing on the device group, so another thread may
+        run it ahead of the device half.
+        """
+        if src is None:
+            src = (self.rank_in_group - 1) % self.world_size
+        metadata_list = self.recv_object(src=src)
+        cpu_tensors: Dict[str, torch.Tensor] = {}
+        for key, value in metadata_list:
+            if isinstance(value, TensorMetadata) and value.device == "cpu":
+                tensor = _recv_buffer(value, all_gather_group)
+                if tensor.numel() > 0:
+                    torch.distributed.irecv(
+                        tensor, src=self.ranks[src], group=self.cpu_group
+                    ).wait()
+                    cpu_tensors[key] = tensor
+        return HostTensorDictPart(metadata_list=metadata_list, cpu_tensors=cpu_tensors)
+
     def recv_tensor_dict(
         self,
         src: Optional[int] = None,
         all_gather_group: Optional["GroupCoordinator"] = None,
+        host_part: Optional[HostTensorDictPart] = None,
     ) -> Optional[Dict[str, Union[torch.Tensor, Any]]]:
         """Recv the input tensor dictionary.
         NOTE: `src` is the local rank of the source rank.
+        `host_part`: this message's ``recv_tensor_dict_host_part``, already received.
         """
         # Bypass the function if we are using only 1 GPU.
         if not torch.distributed.is_initialized() or self.world_size == 1:
             return None
-
-        all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
-        all_gather_rank = (
-            0 if all_gather_group is None else all_gather_group.rank_in_group
-        )
 
         group = self.device_group
         metadata_group = self.cpu_group
@@ -1870,36 +2069,32 @@ class GroupCoordinator:
             src = (self.rank_in_group - 1) % self.world_size
         assert src < self.world_size, f"Invalid src rank ({src})"
 
-        recv_metadata_list = self.recv_object(src=src)
+        recv_metadata_list = (
+            self.recv_object(src=src) if host_part is None else host_part.metadata_list
+        )
         tensor_dict: Dict[str, Any] = {}
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
-                tensor = torch.empty(value.size, dtype=value.dtype, device=value.device)
-                if tensor.numel() == 0:
-                    # Skip broadcasting empty tensors.
-                    tensor_dict[key] = tensor
-                    continue
-
                 # send-allgather: send only a slice, then do allgather.
-                use_all_gather = (
-                    all_gather_group is not None
-                    and tensor.numel() % all_gather_size == 0
-                )
-
-                if use_all_gather:
-                    orig_shape = tensor.shape
-                    tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
-
-                # We have to use irecv here to make it work for both isend and send.
-                comm_group = metadata_group if tensor.is_cpu else group
-                work = torch.distributed.irecv(
-                    tensor, src=self.ranks[src], group=comm_group
-                )
-                work.wait()
+                use_all_gather = _is_send_allgather_slice(value, all_gather_group)
+                if host_part is not None and key in host_part.cpu_tensors:
+                    tensor = host_part.cpu_tensors[key]
+                else:
+                    tensor = _recv_buffer(value, all_gather_group)
+                    if tensor.numel() == 0:
+                        # Skip broadcasting empty tensors.
+                        tensor_dict[key] = tensor
+                        continue
+                    # We have to use irecv here to make it work for both isend and send.
+                    comm_group = metadata_group if tensor.is_cpu else group
+                    work = torch.distributed.irecv(
+                        tensor, src=self.ranks[src], group=comm_group
+                    )
+                    work.wait()
 
                 if use_all_gather:
                     tensor = all_gather_group.all_gather(tensor, dim=0)
-                    tensor = tensor.reshape(orig_shape)
+                    tensor = tensor.reshape(value.size)
 
                 tensor_dict[key] = tensor
             else:
@@ -2244,10 +2439,6 @@ def get_shared_experts_tp_group() -> GroupCoordinator:
 
 def get_attn_cp_group() -> GroupCoordinator:
     return get_parallel().attn_cp_group
-
-
-def get_dcp_group_no_assert() -> Optional[GroupCoordinator]:
-    return _DCP
 
 
 def get_dcp_group() -> GroupCoordinator:
@@ -2736,20 +2927,34 @@ def initialize_model_parallel(
                 dcp_group_ranks.append(
                     tp_group[start : start + decode_context_parallel_size]
                 )
-        _DCP = init_model_parallel_group(
-            dcp_group_ranks,
-            get_world_group().local_rank,
-            backend,
-            # Current DCP paths use all-gather/reduce-scatter, all-to-all, or
-            # FP32 all-reduce. QuickAllReduce does not serve these collectives,
-            # but its communicator reserves a large workspace on every rank.
-            use_quick_allreduce=False,
-            use_message_queue_broadcaster=_use_message_queue_broadcaster(),
-            group_name="dcp",
-            recovered_rank=recovered_rank,
-            rank_offset=rank_offset,
-            max_world_size=max_world_size,
-        )
+        dcp_reuses_tp = False
+        if is_hip():
+            from sglang.srt.distributed.parallel_state_rocm import dcp_can_reuse_tp
+
+            dcp_reuses_tp = dcp_can_reuse_tp(
+                dcp_size=decode_context_parallel_size,
+                tp_size=tensor_model_parallel_size,
+                tp_group=_TP,
+                world_group=get_world_group(),
+                elastic_ep=get_exec().moe.elastic_ep_backend is not None,
+            )
+        if dcp_reuses_tp:
+            # Full-width DCP preserves TP rank order.
+            _DCP = _TP
+        else:
+            _DCP = init_model_parallel_group(
+                dcp_group_ranks,
+                get_world_group().local_rank,
+                backend,
+                # A quantized QR regime would round DCP's bf16 MHA-merge all-reduce,
+                # and the QR communicator reserves a large workspace on every rank.
+                use_quick_allreduce=False,
+                use_message_queue_broadcaster=_use_message_queue_broadcaster(),
+                group_name="dcp",
+                recovered_rank=recovered_rank,
+                rank_offset=rank_offset,
+                max_world_size=max_world_size,
+            )
         if _TP.rank_in_group == 0:
             logger.info(
                 f"DCP enabled, dcp_size={decode_context_parallel_size}, tp_size={tensor_model_parallel_size}"
@@ -3284,65 +3489,43 @@ def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     from sglang.srt.distributed.bootstrap import reset_parallel_initialised
     from sglang.srt.platforms import current_platform
+    from sglang.srt.runtime_context import get_resources
 
     # Release platform buffers tied to the process groups before they die.
     current_platform.on_destroy_model_parallel()
     reset_parallel_initialised()
     get_parallel().clear_stamp()
+    get_resources().attn_tp_push_comm = None
     dwdp_mgr = get_global_dwdp_manager()
     if dwdp_mgr is not None:
         dwdp_mgr.cleanup()
         set_global_dwdp_manager(None)
 
-    global _SHARED_EXPERTS_TP
-    global _ATTN_TP
-    global _TP
-    if (
-        _SHARED_EXPERTS_TP is not None
-        and _SHARED_EXPERTS_TP is not _ATTN_TP
-        and _SHARED_EXPERTS_TP is not _TP
-    ):
-        _SHARED_EXPERTS_TP.destroy()
-    _SHARED_EXPERTS_TP = None
+    global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
+    global _ATTN_CP, _ATTN_TP
+    _destroy_groups_once(
+        _SHARED_EXPERTS_TP,
+        _TP,
+        _PP,
+        _DCP,
+        _MOE_EP,
+        _MOE_TP,
+        _MOE_DP,
+        _ATTN_CP,
+        _ATTN_TP,
+    )
+    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = None
+    _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
 
-    if _TP:
-        _TP.destroy()
-    _TP = None
 
-    global _PP
-    if _PP:
-        _PP.destroy()
-    _PP = None
-
-    global _DCP
-    if _DCP:
-        _DCP.destroy()
-    _DCP = None
-
-    global _MOE_EP
-    if _MOE_EP:
-        _MOE_EP.destroy()
-    _MOE_EP = None
-
-    global _MOE_TP
-    if _MOE_TP:
-        _MOE_TP.destroy()
-    _MOE_TP = None
-
-    global _ATTN_CP
-    global _MOE_DP
-    # Destroy _MOE_DP before _ATTN_CP since it may alias _ATTN_CP.
-    # Only destroy if not aliasing another group.
-    if _MOE_DP and _MOE_DP is not _ATTN_CP and _MOE_DP is not _TP:
-        _MOE_DP.destroy()
-    _MOE_DP = None
-    if _ATTN_CP:
-        _ATTN_CP.destroy()
-    _ATTN_CP = None
-
-    if _ATTN_TP:
-        _ATTN_TP.destroy()
-    _ATTN_TP = None
+def _destroy_groups_once(*groups: Optional[GroupCoordinator]) -> None:
+    # Several groups (_DCP, _ATTN_CP, _ATTN_TP, _MOE_*) may alias _TP or each other.
+    destroyed: set[int] = set()
+    for group in groups:
+        if group is None or id(group) in destroyed:
+            continue
+        destroyed.add(id(group))
+        group.destroy()
 
 
 def destroy_distributed_environment():

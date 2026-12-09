@@ -191,7 +191,6 @@ class DynamicChunkSizer:
                 self.token_to_kv_pool_allocator,
                 self.tree_cache,
                 self.model_config,
-                False,
                 self.spec_algorithm,
             )
 

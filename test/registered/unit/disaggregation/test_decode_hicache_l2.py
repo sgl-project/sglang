@@ -40,7 +40,7 @@ from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
 
 # The TP case spawns two gloo workers that each re-import torch and sglang.
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 
 
 class _Event:
@@ -158,9 +158,8 @@ class TestDecodeHiCacheL2(CustomTestCase):
 
     def _insert(self, length):
         key = RadixKey(self.tokens[:length])
-        slots = self.allocator.alloc(length)
-        result = self.cache.insert(InsertParams(key=key, value=slots))
-        self.allocator.free(slots[: result.prefix_len])
+        # The cache frees the duplicate prefix of the inserted value itself.
+        self.cache.insert(InsertParams(key=key, value=self.allocator.alloc(length)))
         return self.cache.match_prefix(MatchPrefixParams(key=key)).last_device_node
 
     def _backup(self, node):

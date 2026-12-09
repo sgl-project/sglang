@@ -56,7 +56,6 @@ def _write_sim_config(tmp_path: Path) -> Path:
             "miss_strategy": "knn",
             "miss_knn_k": 1,
         },
-        "scheduler": {"tp_size": 1, "ep_size": 1, "dp_size": 1},
     }
     config_path = tmp_path / "sim_config.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")

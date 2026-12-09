@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import torch
@@ -17,6 +18,8 @@ from sglang.srt.runtime_context import get_parallel
 if TYPE_CHECKING:
     from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
 
+logger = logging.getLogger(__name__)
+
 # Packed MXFP4 routed-expert shards (w13, w2) per TP size.
 _EXPERT_SHARDS = {
     8: ((896, 768, 1792), (896, 3584, 192)),
@@ -30,6 +33,35 @@ def covers_short_verify(forward_batch, query_width):
     if lengths is None:
         return False
     return int(lengths.max()) + query_width <= 2048
+
+
+def attach_verify_head(lm, rows):
+    """Give the logits processor the plugin's verify lm_head (one split-K GEMM instead of
+    cuBLAS's GEMM + split-K reduce) where SGLang would run a plain BF16 matmul; logs why not
+    otherwise. Same decision on every rank (same weights, flags and installed plugin)."""
+    from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+
+    try:
+        from sgl_nvidia_mega.kimi_k31.verify_head import verify_head
+    except ImportError:
+        verify_head = None
+    processor, lm_head = lm.logits_processor, lm.lm_head
+    if verify_head is None:
+        head, why = None, "the installed megakernel has no verify head"
+    elif hasattr(lm_head, "set_lora"):
+        head, why = None, "LoRA lm_head"
+    elif should_apply_lm_head_quant_method(
+        lm_head, getattr(lm_head, "quant_method", None)
+    ):
+        head, why = None, "quantized lm_head"
+    elif processor.use_fp32_lm_head or processor.use_fp32_lm_head_output:
+        head, why = None, "FP32 lm_head"
+    else:
+        head, why = verify_head(lm_head.weight, rows)
+    processor.verify_lm_head = head
+    logger.info(
+        "K31 verify lm_head: %s", why if head is None else "megakernel split-K GEMM"
+    )
 
 
 class K31VerifyHostBinding:
@@ -196,7 +228,7 @@ class K31VerifyHostBinding:
             )
         if (len(full_ids), len(linear_ids)) != (24, 69):
             raise ValueError("K31 verify requires 24 MLA and 69 KDA layers")
-        return VerifyWeights(
+        weights = VerifyWeights(
             tuple(records),
             backbone.embed_tokens.weight,
             (
@@ -218,6 +250,8 @@ class K31VerifyHostBinding:
             int(context_length),
             query_width=int(query_width),
         )
+        attach_verify_head(lm, [query_width * b for b in weights.request_batches])
+        return weights
 
     def can_run_graph(self, built, forward_batch):
         return forward_batch.forward_mode.is_target_verify() and covers_short_verify(

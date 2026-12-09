@@ -121,6 +121,21 @@ class HunyuanVideoArchConfig(DiTArchConfig):
             # 7. Final layers mapping:
             r"^norm_out\.linear\.(.*)$": r"final_layer.adaLN_modulation.linear.\1",
             r"^proj_out\.(.*)$": r"final_layer.linear.\1",
+            # Original HunyuanVideo names, kept by community GGUF files; most
+            # already match the runtime modules.
+            r"^double_blocks\.(\d+)\.(img|txt)_mlp\.fc1\.(.*)$": r"double_blocks.\1.\2_mlp.fc_in.\3",
+            r"^double_blocks\.(\d+)\.(img|txt)_mlp\.fc2\.(.*)$": r"double_blocks.\1.\2_mlp.fc_out.\3",
+            r"^(time_in|guidance_in|txt_in\.t_embedder)\.mlp\.0\.(.*)$": r"\1.mlp.fc_in.\2",
+            r"^(time_in|guidance_in|txt_in\.t_embedder)\.mlp\.2\.(.*)$": r"\1.mlp.fc_out.\2",
+            r"^vector_in\.in_layer\.(.*)$": r"vector_in.fc_in.\1",
+            r"^vector_in\.out_layer\.(.*)$": r"vector_in.fc_out.\1",
+            r"^txt_in\.c_embedder\.linear_1\.(.*)$": r"txt_in.c_embedder.fc_in.\1",
+            r"^txt_in\.c_embedder\.linear_2\.(.*)$": r"txt_in.c_embedder.fc_out.\1",
+            r"^txt_in\.individual_token_refiner\.blocks\.(\d+)\.adaLN_modulation\.1\.(.*)$": r"txt_in.refiner_blocks.\1.adaLN_modulation.linear.\2",
+            r"^txt_in\.individual_token_refiner\.blocks\.(\d+)\.mlp\.fc1\.(.*)$": r"txt_in.refiner_blocks.\1.mlp.fc_in.\2",
+            r"^txt_in\.individual_token_refiner\.blocks\.(\d+)\.mlp\.fc2\.(.*)$": r"txt_in.refiner_blocks.\1.mlp.fc_out.\2",
+            r"^txt_in\.individual_token_refiner\.blocks\.(\d+)\.(.*)$": r"txt_in.refiner_blocks.\1.\2",
+            r"^final_layer\.adaLN_modulation\.1\.(.*)$": r"final_layer.adaLN_modulation.linear.\1",
         }
     )
 

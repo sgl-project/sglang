@@ -67,15 +67,8 @@ class HiDreamO1ImagePipelineConfig(ImagePipelineConfig):
                 "--ulysses-degree 1 --ring-degree 1 and use --tp-size or "
                 "--cfg-parallel-size for multi-GPU instead."
             )
-        if server_args.enable_breakable_cuda_graph:
-            # The denoising stage's prompt_embeds are token ids, which the BCG
-            # text-bucket padder would treat as length-1 embeddings and pad the
-            # [B, 1, S, S] mask into a shape the transformer rejects.
-            raise ValueError(
-                "HiDream-O1-Image conditions on token ids rather than text "
-                "embeddings, which the breakable CUDA graph prompt padding does "
-                "not support yet. Drop --enable-breakable-cuda-graph."
-            )
+        if server_args.enable_breakable_cuda_graph and server_args.num_gpus != 1:
+            raise ValueError("HiDream-O1-Image breakable CUDA graphs require one GPU.")
         # The pipeline builds the transformer straight from the base checkpoint
         # with no quant config, so these would otherwise be silently ignored.
         # --enable-svdquant is covered: it requires --transformer-weights-path.

@@ -9,7 +9,6 @@ from tvm_ffi import Module
 
 from sglang.kernels.jit.utils import (
     cache_once,
-    cuda_stubs_dir,
     empty_sentinel,
     is_arch_support_pdl,
     lazy_register_class,
@@ -205,7 +204,6 @@ class Communicator(tvm_ffi.Object):
 def _init_ipc_manager() -> None:
     module = load_jit(
         "cuda_ipc",
-        extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],
         cuda_files=["distributed/ipc.cuh"],
         cuda_wrappers=[("register_once", "register_ipc_manager")],
     )
@@ -233,11 +231,24 @@ SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 @cache_once
 def get_all_reduce_module(dtype: torch.dtype, world_size: int) -> Module:
     args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
+    wrappers = [("all_reduce", f"AllReduceKernel<{args}>::run")]
+    flags = []
+    if torch.version.hip and torch.cuda.get_device_properties().gcnArchName.startswith(
+        "gfx1250"
+    ):
+        wrappers.append(("all_reduce_inbox", f"AllReduceKernel<{args}>::run_inbox"))
+        wrappers.append(
+            ("all_gather_inbox", f"AllReduceKernel<{args}>::run_all_gather_inbox")
+        )
+        # Applies to the whole module: the inbox kernels' scalar arguments go to
+        # SGPRs; kernels whose first argument is a struct compile as before.
+        flags = ["-mllvm", "--amdgpu-kernarg-preload-count=32"]
     return load_jit(
         "custom_all_reduce",
         *args,
         cuda_files=["distributed/custom_all_reduce.cuh"],
-        cuda_wrappers=[("all_reduce", f"AllReduceKernel<{args}>::run")],
+        cuda_wrappers=wrappers,
+        extra_cuda_cflags=flags,
     )
 
 

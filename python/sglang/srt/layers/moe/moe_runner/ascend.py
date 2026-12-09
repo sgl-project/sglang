@@ -33,12 +33,13 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
 )
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUMXFP8MoEMethod,
+    NPUW4A4MXFP4MoEMethod,
     NPUW4A8Int8MoEMethod,
     NPUW4A8MXFP4MoEMethod,
     NPUW8A8Int8MoEMethod,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, process_model_config
 
 
 def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
@@ -49,14 +50,32 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
     # applied (NPUSwigluMxfp8Quant / NPUSwigluStepAndMul below).
     has_clamp = config.swiglu_limit is not None and config.swiglu_limit > 0
 
-    if config.activation == "situ":
-        return False
-    if not isinstance(kernel, (NPUMXFP8MoEMethod, NPUW4A8MXFP4MoEMethod)):
+    if not isinstance(
+        kernel, (NPUMXFP8MoEMethod, NPUW4A8MXFP4MoEMethod, NPUW4A4MXFP4MoEMethod)
+    ):
         return False
     if has_clamp:
-        return False  # Keep the separate activation to preserve the clamp.
+        if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
+            raise NotImplementedError(
+                "NPUW4A4MXFP4MoEMethod does not support swiglu_limit."
+            )
+        return False  # Keep main's separate MXFP8/W4A8 clamped activation.
+    if config.activation == "situ":
+        return False
     if isinstance(kernel, NPUMXFP8MoEMethod):
         return True
+    if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
+        # Only opt in to plain, bias-free SiLU on the no-A2A path. The fused
+        # operator cannot preserve expert bias or custom activation parameters.
+        return (
+            kernel.use_fused_gmm1
+            and config.activation == "silu"
+            and config.gemm1_alpha is None
+            and config.gemm1_clamp_limit is None
+            and get_moe_a2a_backend().is_none()
+            and getattr(config.layer, "w13_weight_bias", None) is None
+            and getattr(config.layer, "w13_scale_bias", None) is None
+        )
     return kernel.use_fused_gmm1
 
 
@@ -89,15 +108,15 @@ if TYPE_CHECKING:
         AscendOpsDispatchOutput,
         _MegaMoEState,
     )
-    from sglang.srt.layers.moe.token_dispatcher.standard import (
-        StandardCombineInput,
-        StandardDispatchOutput,
-    )
     from sglang.srt.layers.moe.token_dispatcher.deepep import (
         DeepEPLLCombineInput,
         DeepEPLLDispatchOutput,
         DeepEPNormalCombineInput,
         DeepEPNormalDispatchOutput,
+    )
+    from sglang.srt.layers.moe.token_dispatcher.standard import (
+        StandardCombineInput,
+        StandardDispatchOutput,
     )
 
 from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_a2a_backend
@@ -145,7 +164,27 @@ class AscendRunnerCore(MoeRunnerCore):
 
         super().__init__(config)
 
+        w13_kernel = config.layer.w13_kernel
         kernel = config.layer.w2_kernel
+        self._fused_int8_swiglu_limit: Optional[float] = None
+        swiglu_limit = config.swiglu_limit
+        if (
+            envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get()
+            and isinstance(w13_kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
+            and isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
+            and config.activation == "silu"
+            and config.is_gated
+            and config.gemm1_alpha is None
+            and config.gemm1_clamp_limit is None
+            and not config.use_tp_all_gather_activation
+            and (swiglu_limit is None or 0 < swiglu_limit < float("inf"))
+            # The W4A8 integration was validated with clipped SwiGLU.
+            and (
+                swiglu_limit is not None or isinstance(w13_kernel, NPUW8A8Int8MoEMethod)
+            )
+        ):
+            self._fused_int8_swiglu_limit = swiglu_limit or 0.0
+
         # A3 W4A8/W8A8 checkpoints retain DSV4's clip-before-SiLU semantics.
         # Leave the A5 MX and existing unclipped activation paths unchanged.
         swiglu_limit = (
@@ -159,8 +198,8 @@ class AscendRunnerCore(MoeRunnerCore):
         )
 
         # W13 decides fusion; W2 determines the separate activation's format.
-        if _uses_fused_gmm1(config.layer.w13_kernel, config):
-            # Fused methods (MXFP8; MXFP4 W4A8 via use_fused_gmm1) fold
+        if _uses_fused_gmm1(w13_kernel, config):
+            # Fused methods (MXFP8, W4A8, and no-A2A W4A4) fold
             # gate/up + swiglu + requant into gmm1, so there is no separate
             # activation step — run() skips it. Left None on purpose so that
             # reaching for it fails loudly instead of silently applying an
@@ -212,6 +251,9 @@ class AscendRunnerCore(MoeRunnerCore):
                     alpha=config.gemm1_alpha,
                     limit=config.gemm1_clamp_limit,
                     swiglu_limit=swiglu_limit,
+                    # DSV4 only: clamps as min(silu(g), limit), not clip-before-SiLU.
+                    fused_limit=swiglu_limit is not None
+                    and process_model_config().hf_config.model_type != "deepseek_v41",
                 )
         else:
             # Non-DeepEP, no-A2A routing path
@@ -269,7 +311,21 @@ class AscendRunnerCore(MoeRunnerCore):
 
         w13_kernel = self.config.layer.w13_kernel
 
-        if _uses_fused_gmm1(w13_kernel, self.config):
+        fused_int8 = None
+        swiglu_limit = self._fused_int8_swiglu_limit
+        if swiglu_limit is not None:
+            fused_int8 = w13_kernel.try_apply_fused_gmm1_swiglu(
+                quant_info,
+                x,
+                expert_tokens,
+                pertoken_scale=runner_input.hidden_states_scale,
+                group_list_type=group_list_type,
+                swiglu_limit=swiglu_limit,
+            )
+
+        if fused_int8 is not None:
+            hidden_states, pertoken_scale = fused_int8
+        elif _uses_fused_gmm1(w13_kernel, self.config):
             # --- w13 projection + activation, fused into one kernel ---
             # The fused gmm1 returns activations already requantised for gmm2,
             # so there is no separate activation step to run.

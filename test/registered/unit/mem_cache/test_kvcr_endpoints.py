@@ -22,7 +22,11 @@ class TestKVCRRankEndpoints(CustomTestCase):
             attn_cp_rank=0,
             pp_size=1,
             pp_rank=0,
+            dp_rank=0,
         )
+        for host in ("*", "0.0.0.0", "::"):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                endpoints.control_address(config, {"control_advertise_host": host})
         for dp_rank, base_port, valid in (
             (0, 65534, True),
             (0, 65535, False),
@@ -60,53 +64,38 @@ class TestKVCRRankEndpoints(CustomTestCase):
             "tcp://source.example:32115",
         )
 
-    def test_ipv6_host_and_zero_offset_remain_unambiguous(self):
-        for source, offset, expected in (
+    def test_rank_endpoint_never_selects_another_source(self):
+        """Valid addresses shift unambiguously; anything else is rejected."""
+        cases = [
             ("tcp://127.0.0.1:32100", 0, "tcp://127.0.0.1:32100"),
             ("tcp://source.example:32100", 2, "tcp://source.example:32102"),
             ("tcp://source.example:32102", -2, "tcp://source.example:32100"),
             ("tcp://[2001:db8::1]:32100", 2, "tcp://[2001:db8::1]:32102"),
             ("tcp://source.example:65535", 0, "tcp://source.example:65535"),
-        ):
+            ("tcp://source.example:65535", 1, None),
+            ("tcp://source.example:1", -1, None),
+        ]
+        cases += [
+            (source, 1, None)
+            for source in (
+                "http://source.example:32100",
+                "tcp://source.example",
+                "tcp://source.example:bad",
+                "tcp://source.example:0",
+                "tcp://source.example:65536",
+                "tcp://source.example:32100/path",
+                "tcp://source.example:32100?query",
+                "tcp://source.example:32100#fragment",
+                "tcp://user:password@source.example:32100",
+                "tcp://[2001:db8::1:32100",
+                "tcp://:32100",
+                None,
+            )
+        ]
+        cases += [("tcp://source.example:32100", bad, None) for bad in (True, 0.5, "1")]
+        for source, offset, expected in cases:
             with self.subTest(source=source, offset=offset):
                 self.assertEqual(rank_endpoint(source, offset), expected)
-
-    def test_invalid_addresses_cannot_select_another_source(self):
-        for source in (
-            "http://source.example:32100",
-            "tcp://source.example",
-            "tcp://source.example:bad",
-            "tcp://source.example:0",
-            "tcp://source.example:65536",
-            "tcp://source.example:32100/path",
-            "tcp://source.example:32100?query",
-            "tcp://source.example:32100#fragment",
-            "tcp://user:password@source.example:32100",
-            "tcp://[2001:db8::1:32100",
-            "tcp://:32100",
-            None,
-        ):
-            with self.subTest(source=source):
-                self.assertIsNone(rank_endpoint(source, 1))
-        self.assertIsNone(rank_endpoint("tcp://source.example:65535", 1))
-        self.assertIsNone(rank_endpoint("tcp://source.example:1", -1))
-        for offset in (True, 0.5, "1"):
-            with self.subTest(offset=offset):
-                self.assertIsNone(rank_endpoint("tcp://source.example:32100", offset))
-
-    def test_unspecified_control_hosts_are_rejected(self):
-        config = SimpleNamespace(
-            tp_size=1,
-            tp_rank=0,
-            attn_cp_size=1,
-            attn_cp_rank=0,
-            pp_size=1,
-            pp_rank=0,
-            dp_rank=0,
-        )
-        for host in ("*", "0.0.0.0", "::"):
-            with self.subTest(host=host), self.assertRaises(ValueError):
-                endpoints.control_address(config, {"control_advertise_host": host})
 
     def test_endpoint_helpers_do_not_import_the_optional_runtime(self):
         result = subprocess.run(

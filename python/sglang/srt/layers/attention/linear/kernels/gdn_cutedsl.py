@@ -20,6 +20,9 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
 from sglang.srt.layers.attention.linear.kernels.state_pool_io import state_pool_indices
+from sglang.srt.layers.attention.linear.selection import (
+    cutedsl_gdn_prefill_supported,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +40,10 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
     def __init__(self):
         # The extend kernel uses tcgen05/TMA-bulk-swizzle features that exist
         # only on SM10x. The decode kernel does work on SM90+.
-        self.supports_prefill = current_arch().is_sm(10)
+        cuda = current_arch().cuda
+        self.supports_prefill = cutedsl_gdn_prefill_supported(
+            cuda.capability if cuda is not None else None
+        )
 
         # Heavy CuteDSL imports are deferred to extend() so SM90 boxes can
         # still construct the kernel just for decode.

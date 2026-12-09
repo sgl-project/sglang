@@ -11,12 +11,10 @@ import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
 from sglang.kernels.ops.quantization.aiter_fp8_quant_triton import swiglu_oai_fp8
-from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     NormReadout,
     _is_gfx95_supported,
-    _use_aiter,
 )
 from sglang.srt.layers.layer_boundary.residual.add_norm_hip import gemma_norm_fp8
 from sglang.srt.layers.layernorm import GemmaRMSNorm
@@ -28,7 +26,9 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 )
 from sglang.srt.runtime_context import get_memory, get_parallel
 from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils.aiter import use_aiter
 
+_use_aiter = use_aiter()
 _FP8_KV_DTYPES = (
     torch.float8_e4m3fn,
     torch.float8_e5m2,
@@ -141,7 +141,7 @@ def norm_quant(layer) -> Optional["Gfx950NormQuant"]:
     # the DP and scattered attention-TP gathers after a norm take a tensor, not its
     # (fp8, scale) tuple
     if (
-        not envs.SGLANG_USE_AITER.get()
+        not use_aiter()
         or is_dp_attention_enabled()
         or get_parallel().enable_attn_tp_input_scattered
     ):
@@ -193,6 +193,7 @@ class Gfx950NormQuant:
     (the dense gate_up in dense layers)."""
 
     def __init__(self, layer):
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.layer = layer
 
     def attn_quant_format(self, num_tokens: int) -> str:
@@ -205,8 +206,8 @@ class Gfx950NormQuant:
             return layer.mlp.gate_up_proj
         if (
             layer.mlp.shared_experts is None
-            or get_moe_a2a_backend().is_megamoe()
-            or get_moe_a2a_backend().is_deepep()
+            or self.moe_a2a_backend.is_megamoe()
+            or self.moe_a2a_backend.is_deepep()
         ):
             # only forward_normal splits the input for the shared expert
             return None

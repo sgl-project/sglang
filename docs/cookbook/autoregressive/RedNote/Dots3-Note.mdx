@@ -2,6 +2,7 @@
 title: Dots3-Note
 description: "Deploy RedNote dots3.note with SGLang — a native multimodal omni model (MoE ViT + Whisper-derived audio encoder + native video flattening) on the dots3 hybrid MLA/SWA language model, with DSA and full-sharing MTP speculative decoding."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

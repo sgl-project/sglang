@@ -12,6 +12,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _LAYERS_DIR = Path(activation.__file__).parent
+_SRT_DIR = _LAYERS_DIR.parent
 # Boolean switches declared in environ.py that gate a ROCm path at import time.
 _SWITCHES = (envs.SGLANG_USE_AITER, envs.SGLANG_ROCM_DISABLE_LINEARQUANT)
 # Top-level modules and subpackages of srt/layers that hold those gates.
@@ -23,20 +24,19 @@ _READER_ROOTS = (
     "layer_boundary",
     "moe",
 )
-# The MoRI dispatcher is not covered: it parses its switches itself.
-_UNCOVERED = ("moe/token_dispatcher/moriep.py",)
 _RAW_READ = re.compile(
     r"""(get_bool_env_var|getenv|environ(\.get)?)\s*[\(\[]\s*["'](%s)["']"""
     % "|".join(switch.name for switch in _SWITCHES)
 )
 
+# A read of the AITER switch itself, through envs or by its literal name.
+_AITER_READ = re.compile(r"""envs\.SGLANG_USE_AITER\b|["']SGLANG_USE_AITER["']""")
+
 
 def _reader_sources():
     for root in _READER_ROOTS:
         path = _LAYERS_DIR / root
-        for source in sorted(path.rglob("*.py")) if path.is_dir() else [path]:
-            if source.relative_to(_LAYERS_DIR).as_posix() not in _UNCOVERED:
-                yield source
+        yield from sorted(path.rglob("*.py")) if path.is_dir() else [path]
 
 
 class TestRocmGateEnvReaders(CustomTestCase):
@@ -65,6 +65,16 @@ class TestRocmGateEnvReaders(CustomTestCase):
             if _RAW_READ.search(path.read_text(encoding="utf-8"))
         ]
         self.assertEqual(raw_readers, [])
+
+    def test_only_use_aiter_reads_the_aiter_switch(self):
+        allowed = {_SRT_DIR / "environ.py", _SRT_DIR / "utils" / "aiter.py"}
+        readers = [
+            str(path.relative_to(_SRT_DIR))
+            for path in sorted(_SRT_DIR.rglob("*.py"))
+            if path not in allowed
+            and _AITER_READ.search(path.read_text(encoding="utf-8"))
+        ]
+        self.assertEqual(readers, [])
 
 
 if __name__ == "__main__":

@@ -232,6 +232,23 @@ jobs:
             fi
           done
 
+      - name: Resolve case name
+        id: case_name
+        if: always()
+        run: |
+          # Shared by Run test, Collect node logs and Upload metrics artifact.
+          # Keep it a separate (successful) step: this containerised runner
+          # drops a step's outputs when that step fails, and reusing Run test's
+          # output on failure left the upload path as the shared perf/ dir.
+          test_case="${{ inputs.test_case }}"
+          tc_name=${test_case##*/}
+          tc_name=${tc_name%.*}
+          if [ -z "${tc_name}" ]; then
+            echo "Cannot derive the case name from test_case='${{ inputs.test_case }}'" >&2
+            exit 1
+          fi
+          echo "name=${tc_name}" >> "$GITHUB_OUTPUT"
+
       - name: Run test
         id: run_test
         timeout-minutes: 300
@@ -245,9 +262,7 @@ jobs:
           echo "Source code path: ${sglang_source_path}"
 
           test_case="${{ inputs.test_case }}"
-          tc_name=${test_case##*/}
-          tc_name=${tc_name%.*}
-          echo "name=${tc_name}" >> "$GITHUB_OUTPUT"
+          tc_name="${{ steps.case_name.outputs.name }}"
 
           if [ ! -f "${sglang_source_path}/${test_case}" ]; then
             echo "The testcase does not exit: ${sglang_source_path}/${test_case}"
@@ -378,9 +393,7 @@ jobs:
         if: ${{ always() && steps.run_test.outcome != 'success' }}
         continue-on-error: true
         run: |
-          tc_name="${{ inputs.test_case }}"
-          tc_name="${tc_name##*/}"
-          tc_name="${tc_name%.*}"
+          tc_name="${{ steps.case_name.outputs.name }}"
 
           collected=0
           for out_dir in /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/${tc_name}; do
@@ -412,7 +425,7 @@ jobs:
         with:
           name: npu-metrics-${{ inputs.test_config_name }}-attempt-${{ github.run_attempt }}
           path: |
-            /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/${{ steps.run_test.outputs.name }}
+            /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/${{ steps.case_name.outputs.name }}
             /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/commit_id
           if-no-files-found: ignore
           retention-days: 7

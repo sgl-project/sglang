@@ -656,15 +656,20 @@ async fn get_server_info(state: State<Arc<AppState>>) -> Response {
     server_info(state).await
 }
 
-/// `GET /ping` — Python's `is_healthy()`: up and not shutting down; an
-/// intentional pause still answers 200. An empty body either way.
+/// `GET /ping` — Python's `is_healthy()`: up, not shutting down, and no
+/// runtime thread dead of a panic; an intentional pause still answers 200.
+/// An empty body either way.
 async fn ping(State(state): State<Arc<AppState>>) -> Response {
-    flag_status(state.core.is_ready() && !state.core.is_draining())
+    flag_status(is_healthy(&state))
 }
 
 /// `GET /ready` — Python's `is_ready()`: healthy and not paused.
 async fn ready(State(state): State<Arc<AppState>>) -> Response {
-    flag_status(state.core.is_ready() && !state.core.is_draining() && !state.core.is_paused())
+    flag_status(is_healthy(&state) && !state.core.is_paused())
+}
+
+fn is_healthy(state: &AppState) -> bool {
+    state.core.is_ready() && !state.core.is_draining() && !state.core.thread_panicked()
 }
 
 fn flag_status(ok: bool) -> Response {
@@ -1150,6 +1155,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -3097,7 +3103,7 @@ mod tests {
 
     /// `/ping` answers the liveness flag and `/ready` the readiness flag,
     /// both as bare statuses: a pause keeps `/ping` at 200 and turns
-    /// `/ready` to 503; a drain turns both.
+    /// `/ready` to 503; a drain or a runtime thread's death turns both.
     #[tokio::test]
     async fn ping_and_ready_answer_bare_flag_statuses() {
         let (state, _intake_rx, _abort_rx) = test_state(ServerArgs::default());
@@ -3139,6 +3145,24 @@ mod tests {
             probe("/ready").await.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+
+        // A runtime thread's death by panic turns both, for good.
+        let (state, _intake_rx, _abort_rx) = test_state(ServerArgs::default());
+        state.core.record_thread_death_for_test();
+        for uri in ["/ping", "/ready"] {
+            let response = routes()
+                .with_state(state.clone())
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        }
     }
 
     /// `/get_hicache_l3_cache_layout` answers the merged layout as the bare

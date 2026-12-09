@@ -6,14 +6,14 @@ metatags:
 Apart from the OpenAI compatible APIs, the SGLang Runtime also provides its native server APIs. We introduce the following APIs:
 
 - `/generate` (text generation model)
-- `/get_model_info`
+- `/model_info`
 - `/server_info`
 - `/health`
 - `/health_generate`
 - `/flush_cache`
-- `/update_weights`
+- `/update_weights_from_disk`
 - `/encode`(embedding model)
-- `/v1/rerank`(cross encoder rerank model)
+- `/v1/rerank`(rerank model)
 - `/v1/score`(decoder-only scoring)
 - `/v1/decisions`(typed decisions on a chat model)
 - `/classify`(reward model)
@@ -65,10 +65,15 @@ print_highlight(response.json())
 Get the information of the model.
 
 - `model_path`: The path/name of the model.
+- `served_model_name`: The model name the server answers to (`--served-model-name`; defaults to `model_path`).
 - `is_generation`: Whether the model is used as generation model or embedding model.
 - `tokenizer_path`: The path/name of the tokenizer.
 - `preferred_sampling_params`: The default sampling params specified via `--preferred-sampling-params`. `None` is returned in this example as we did not explicitly configure it in server args.
 - `weight_version`: This field contains the version of the model weights. This is often used to track changes or updates to the model’s trained parameters.
+- `load_format`: The weight load format (`--load-format`).
+- `reasoning_parser`: The configured `--reasoning-parser`, or `None`.
+- `tool_call_parser`: The configured `--tool-call-parser`, or `None`.
+- `disaggregation_mode`: The PD disaggregation mode (`--disaggregation-mode`).
 - `has_image_understanding`: Whether the model has image-understanding capability.
 - `has_audio_understanding`: Whether the model has audio-understanding capability.
 - `model_type`: The model type from the HuggingFace config (e.g., "qwen2", "llama").
@@ -76,7 +81,7 @@ Get the information of the model.
 - `embedding`: The resolved embedding-serving plan. It includes pooling, normalization, execution and attention style, Matryoshka dimensions, cache policy, and effective BCG prefill settings. This field is available when the model configuration exposes an embedding capability contract.
 
 ```python Example
-url = f"http://localhost:{port}/get_model_info"
+url = f"http://localhost:{port}/model_info"
 
 response = requests.get(url)
 response_json = response.json()
@@ -87,10 +92,15 @@ assert response_json["tokenizer_path"] == "qwen/qwen2.5-0.5b-instruct"
 assert response_json["preferred_sampling_params"] is None
 assert response_json.keys() == {
     "model_path",
+    "served_model_name",
     "is_generation",
     "tokenizer_path",
     "preferred_sampling_params",
     "weight_version",
+    "load_format",
+    "reasoning_parser",
+    "tool_call_parser",
+    "disaggregation_mode",
     "has_image_understanding",
     "has_audio_understanding",
     "model_type",
@@ -101,10 +111,7 @@ assert response_json.keys() == {
 
 ## Get Server Info
 Gets the server information including CLI arguments, token limits, and memory pool sizes.
-- Note: `get_server_info` merges the following deprecated endpoints:
-  - `get_server_args`
-  - `get_memory_pool_size`
-  - `get_max_total_num_tokens`
+- Note: `/get_model_info` and `/get_server_info` are deprecated aliases of `/model_info` and `/server_info`.
 
 ```python Example
 url = f"http://localhost:{port}/server_info"
@@ -114,7 +121,7 @@ print_highlight(response.text)
 ```
 
 ## Health Check
-- `/health`: Check the health of the server.
+- `/health`: Check the health of the server. By default it also generates one token, like `/health_generate`; set `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=false` to make it return 200 without running a generation.
 - `/health_generate`: Check the health of the server by generating one token.
 - `/ready`: Returns 200 when the server accepts new requests; 503 while starting, paused, unhealthy, or shutting down.
 - `/ping`: SageMaker health check. Returns 200 once the server is up; 503 while starting, unhealthy, or shutting down. Stays 200 while generation is paused. A failed `/health` or `/health_generate` probe marks the server unhealthy until a later probe succeeds.
@@ -135,7 +142,7 @@ print_highlight(response.text)
 
 ## Flush Cache
 
-Flush the radix cache. It will be automatically triggered when the model weights are updated by the `/update_weights` API.
+Flush the radix cache. It will be automatically triggered when the model weights are updated by the `/update_weights_from_disk` API.
 
 Parameters:
 - `timeout` (query, float, default `0`, unit: seconds): Wait time for idle state before flushing. `0` means fail fast if not idle. When HiCache async operations are in-flight, a non-zero timeout allows the server to wait until idle before flushing, avoiding unnecessary 400 errors.
@@ -221,8 +228,8 @@ print_highlight(f"Text embedding (first 10): {response_json['embedding'][:10]}")
 terminate_process(embedding_process)
 ```
 
-## v1/rerank (cross encoder rerank model)
-Rerank a list of documents given a query using a cross-encoder model. Note that this API is only available for cross encoder model like [BAAI/bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3) with `attention-backend` `triton` and `torch_native`.
+## v1/rerank (rerank model)
+Rerank a list of documents given a query. This API serves cross-encoder models like [BAAI/bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3) (with `attention-backend` `triton` and `torch_native`) and decoder-only rerankers such as Qwen3-Reranker and Qwen3-VL-Reranker. See [Rerank Models](../supported-models/rerank_models) for the launch command of each kind.
 
 ```python Example
 reranker_process, port = launch_server_cmd("""

@@ -8,7 +8,7 @@ from sglang.srt.configs.model_config import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _make_text_config(**overrides):
@@ -140,6 +140,63 @@ class TestModelConfigShapes(CustomTestCase):
             rope_scaling=None,
         )
         self.assertEqual(self._derive_shapes(mla).attention_arch, AttentionArch.MLA)
+
+    def test_bailing_hybrid_draft_config_describes_one_full_attention_layer(self):
+        """The draft's config, not its model constructor, narrows a hybrid
+        Bailing NextN draft to its single full-attention layer."""
+        from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
+
+        for arch in ("BailingMoeV3ForCausalLM", "BailingMoeForCausalLMNextN"):
+            with self.subTest(arch=arch):
+                hf_config = BailingHybridConfig(
+                    num_hidden_layers=8, layer_group_size=4, architectures=[arch]
+                )
+                self.assertIn("linear_attention", hf_config.layers_block_type)
+                model_config = ModelConfig.__new__(ModelConfig)
+                model_config.is_draft_model = True
+                model_config.speculative_algorithm = "EAGLE"
+                model_config.hf_config = hf_config
+                model_config.hf_text_config = hf_config
+                model_config._config_draft_model()
+                self.assertEqual(
+                    hf_config.architectures[0], "BailingMoeForCausalLMNextN"
+                )
+                self.assertEqual(hf_config.layers_block_type, ["attention"])
+                self.assertEqual(hf_config.full_attention_layer_ids, [0])
+                self.assertEqual(hf_config.linear_layer_ids, [])
+
+        # A KDA (Ling-V3) draft: its linear-state cache describes no layers.
+        from sglang.srt.runtime_context import get_context
+
+        kda = BailingHybridConfig(
+            num_hidden_layers=8,
+            layer_group_size=4,
+            short_conv_kernel_size=4,
+            architectures=["BailingMoeV3ForCausalLM"],
+        )
+        self.assertTrue(kda.use_kda)
+        model_config = ModelConfig.__new__(ModelConfig)
+        model_config.is_draft_model = True
+        model_config.speculative_algorithm = "EAGLE"
+        model_config.hf_config = kda
+        model_config.hf_text_config = kda
+        model_config._config_draft_model()
+        self.assertEqual(kda.linear_layer_ids, [])
+        with get_context().override_server_args():
+            self.assertEqual(kda.mamba2_cache_params.layers, [])
+
+        target = BailingHybridConfig(
+            num_hidden_layers=8,
+            layer_group_size=4,
+            architectures=["BailingMoeV3ForCausalLM"],
+        )
+        model_config = ModelConfig.__new__(ModelConfig)
+        model_config.is_draft_model = False
+        model_config.speculative_algorithm = "EAGLE"
+        model_config.hf_config = target
+        model_config.hf_text_config = target
+        model_config._config_draft_model()
+        self.assertIn("linear_attention", target.layers_block_type)
 
 
 if __name__ == "__main__":

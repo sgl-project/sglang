@@ -35,6 +35,7 @@ from sglang.srt.entrypoints.systemone.joint_schema import (
 )
 from sglang.srt.entrypoints.systemone.kev import encode_kev
 from sglang.srt.entrypoints.systemone.protocol import (
+    NemotronDecisionRequest,
     SystemOneChoiceAnswer,
     SystemOneChoiceQuestion,
     SystemOneNoulAnswer,
@@ -81,8 +82,24 @@ class SystemOneServing(OpenAIServingDecisions):
         return "systemone-"
 
     def _validate_request(self, request: SystemOneRequest) -> Optional[str]:
+        error = self._validate_read_kwargs(request.read_kwargs)
+        if error is not None:
+            return error
         if self.joint_head_config is not None or self.pointer_head is not None:
             return self._validate_joint_schema_request(request)
+        if self.question_encoder is not None:
+            error = self.question_encoder.validate_request(request)
+            if error is not None:
+                return error
+            if (
+                isinstance(request, NemotronDecisionRequest)
+                and request.packing is not None
+            ):
+                return "Use read_kwargs.decision_attention_layout to select packing."
+            if isinstance(
+                request, NemotronDecisionRequest
+            ) and request.long_mode not in (None, "full"):
+                return "This model reads the full prompt; compaction is not supported."
         return (
             self._validate_server(request.model)
             or self._validate_images(request.images)
@@ -310,6 +327,21 @@ class SystemOneServing(OpenAIServingDecisions):
         self, request: SystemOneRequest, views: List[QuestionView]
     ) -> Iterator[EncodedQuestion]:
         """Prompt and label ids for each question, in request order."""
+        if self.question_encoder is not None:
+            for question_id, view in zip(request.questions, views):
+                if view.kind == "score":
+                    try:
+                        _check_legend(question_id, view)
+                    except ValueError as error:
+                        raise ValueError(
+                            f"question {question_id!r}: {error}"
+                        ) from error
+            yield from self.question_encoder.encode_questions(
+                request.state,
+                request.questions,
+                self._chat_template_kwargs(request.chat_template_kwargs),
+            )
+            return
         text = render_text(request.state)
         chat_template_kwargs = self._chat_template_kwargs(request.chat_template_kwargs)
         pair_labels = None
@@ -427,9 +459,16 @@ class SystemOneServing(OpenAIServingDecisions):
         )
         answers = {}
         for i, question_id in enumerate(request.questions):
+            probabilities = result.scores[i]
+            if self.question_encoder is not None:
+                probabilities = self.question_encoder.calibrate(
+                    request.questions[question_id].type,
+                    probabilities,
+                    result.token_logprobs[i],
+                )
             answers[question_id] = _answer(
                 view=views[i],
-                probabilities=result.scores[i],
+                probabilities=probabilities,
                 mass=label_mass(result.token_logprobs[i]),
                 question_id=question_id,
             )

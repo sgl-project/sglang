@@ -5,7 +5,7 @@ import functools
 import os
 from collections.abc import Sequence
 from contextlib import nullcontext
-from typing import Type
+from typing import Literal, Type
 
 import torch
 import torch.nn as nn
@@ -27,6 +27,12 @@ from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
     sequence_model_parallel_all_to_all_4D,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_kv_gather import (
+    ENABLED as _IPC_KV_GATHER_ENABLED,
+)
+from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_kv_gather import (
+    ipc_kv_gather as _ipc_kv_gather,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_parallel_rank,
     get_ring_parallel_world_size,
@@ -37,6 +43,9 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
 )
+
+# a module import: it imports this package back, so its names resolve at call time
+from sglang.multimodal_gen.runtime.layers.attention import ulysses_fp8_exchange
 from sglang.multimodal_gen.runtime.layers.attention.autotune import (
     install as install_attention_backend_autotune,
 )
@@ -68,13 +77,18 @@ from sglang.multimodal_gen.runtime.layers.usp import (
     _usp_output_all_to_all,
     _usp_output_all_to_all_varlen,
     ring_attn,
+    ulysses_attention_in_format,
+    ulysses_head_group_pipelined_attention,
     uncached_a2a_staging,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     ForwardContext,
     get_forward_context,
 )
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 from sglang.multimodal_gen.runtime.utils.precision import get_compute_dtype
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -764,6 +778,8 @@ class LocalAttention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        *,
+        native_masked_gqa: bool = False,
     ) -> torch.Tensor:
         """
         Apply local attention between query, key and value tensors.
@@ -795,7 +811,7 @@ class LocalAttention(nn.Module):
             v_ = v.transpose(1, 2)
             mask = prepare_sdpa_mask(attn_mask, dtype=q_.dtype, device=q_.device)
 
-            if q_.shape[1] != k_.shape[1]:
+            if q_.shape[1] != k_.shape[1] and not native_masked_gqa:
                 repeat_factor = q_.shape[1] // k_.shape[1]
                 k_ = k_.repeat_interleave(repeat_factor, dim=1)
                 v_ = v_.repeat_interleave(repeat_factor, dim=1)
@@ -811,6 +827,8 @@ class LocalAttention(nn.Module):
                 "is_causal": False,
                 "scale": self.softmax_scale,
             }
+            if native_masked_gqa:
+                attn_kwargs["enable_gqa"] = True
             with sdpa_context:
                 return torch.nn.functional.scaled_dot_product_attention(
                     q_,
@@ -828,6 +846,8 @@ class LocalAttention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        *,
+        native_masked_gqa: bool = False,
     ) -> torch.Tensor:
         return _new_attention_output(q, v)
 
@@ -859,7 +879,7 @@ class USPAttention(nn.Module):
         skip_sequence_parallel: bool = False,
         enable_packed_qkv_input_a2a: bool = False,
         is_cross_attention: bool = False,
-        capture_dense_attention: bool = False,
+        capture_dense_attention: bool | Literal["cudnn"] = False,
         global_num_heads: int | None = None,
         **extra_impl_args,
     ) -> None:
@@ -1557,6 +1577,15 @@ class USPAttention(nn.Module):
             sp_size > 1
             and not qkv_pre_all_to_all
             and get_ring_parallel_world_size() == 1
+        ):
+            out = self._forward_in_qkv_format(q, k, v)
+            if out is not None:
+                return out
+
+        if (
+            sp_size > 1
+            and not qkv_pre_all_to_all
+            and get_ring_parallel_world_size() == 1
             and not self.enable_packed_qkv_input_a2a
         ):
 
@@ -1583,6 +1612,9 @@ class USPAttention(nn.Module):
                     )
                 ),
             )
+            if out is not None:
+                return out
+            out = self._rocm_head_group_pipelined(q, k, v, attend)
             if out is not None:
                 return out
 
@@ -1629,6 +1661,42 @@ class USPAttention(nn.Module):
             out = _usp_output_all_to_all(out, head_dim=2)
 
         return out
+
+    def _forward_in_qkv_format(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Dense Ulysses attention exchanged in the backend's own Q/K/V format.
+
+        The same bytes as the BF16 exchange (UlyssesQKVFormat's contract) with
+        fewer of them on the wire. A request that opted into FP8 exchanges
+        (``ulysses_comm_quantization="fp8"``) gets them for a 16-bit backend.
+        None when neither applies.
+        """
+        if (
+            torch.compiler.is_compiling()
+            or get_request_skip_softmax_params() is not None
+        ):
+            return None
+        qkv_format = None
+        # duck-typed impls that are not AttentionImpl subclasses offer no format
+        offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
+        if envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT and offer is not None:
+            qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
+        world = get_ulysses_parallel_world_size()
+        if (
+            qkv_format is None
+            and ulysses_fp8_exchange.request_wants_fp8_exchange()
+            and ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, world)
+        ):
+            metadata = get_forward_context().attn_metadata
+            qkv_format = ulysses_fp8_exchange.Fp8ExchangeFormat(
+                lambda q, k, v: self.attn_impl.forward(q, k, v, metadata),
+                world,
+                q.shape[-1],
+            )
+        if qkv_format is None:
+            return None
+        return ulysses_attention_in_format(qkv_format, q, k, v)
 
     def _new_bcg_output(
         self,
@@ -1748,6 +1816,30 @@ class USPAttention(nn.Module):
             self._pipeline_declined.add(key)
         return out
 
+    def forward_into(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+    ) -> bool:
+        """Unmasked local attention written straight into ``out`` (any token stride).
+
+        Returns False, having written nothing, when the call is not the plain
+        single-rank dense case -- the caller then runs ``forward`` and copies.
+        Takes no mask or replicated-token arguments: every path that needs them
+        rewrites the sequence, so there is nothing to write through.
+        """
+        if (
+            not (self.skip_sequence_parallel or get_sequence_parallel_world_size() == 1)
+            or self.capture_dense_attention is True
+            or get_request_skip_softmax_params() is not None
+        ):
+            return False
+        return self.attn_impl.forward_into(
+            q, k, v, out, get_forward_context().attn_metadata
+        )
+
     def forward_qk_filled(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, fill_all
     ) -> torch.Tensor | None:
@@ -1786,6 +1878,41 @@ class USPAttention(nn.Module):
             ),
             fill_all=fill_all,
         )
+
+    def _rocm_head_group_pipelined(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attend
+    ) -> torch.Tensor | None:
+        """ROCm: overlap the Ulysses exchanges with attention over head groups.
+
+        Opt-in with SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS=<n> (n > 1; the
+        default auto value keeps the plain exchange on ROCm). The packed q/k/v
+        exchange of every head group is queued up front on the collective
+        stream, and group g's output exchange runs while group g + 1 attends.
+        Heads attend independently, so the result equals the sequential path's.
+        Returns None, so the caller runs the plain exchange, when it does not
+        apply (batch > 1, heads not divisible, compile or graph capture).
+        """
+        groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
+        if (
+            groups <= 1
+            or not current_platform.is_rocm()
+            or not q.is_cuda
+            or q.shape[0] != 1
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        world_size = get_ulysses_parallel_world_size()
+        if q.shape[2] % (world_size * groups) != 0:
+            return None
+        out = ulysses_head_group_pipelined_attention(
+            q[0],
+            k[0],
+            v[0],
+            lambda qg, kg, vg: attend(qg[None], kg[None], vg[None])[0].contiguous(),
+            groups,
+        )
+        return out.unsqueeze(0)
 
     def _forward_ring_tail_pad(
         self,
@@ -1866,16 +1993,23 @@ class USPAttention(nn.Module):
             )
 
         kv_prefix = num_replicated_prefix or num_replicated_kv_prefix
-        k = self._gather_sharded_sequence(
-            k,
-            num_replicated_prefix=kv_prefix,
-            num_replicated_suffix=num_replicated_suffix,
-        )
-        v = self._gather_sharded_sequence(
-            v,
-            num_replicated_prefix=kv_prefix,
-            num_replicated_suffix=num_replicated_suffix,
-        )
+        gathered = None
+        if _IPC_KV_GATHER_ENABLED and not kv_prefix and not num_replicated_suffix:
+            # Opt-in: one IPC exchange for K and V instead of two NCCL gathers.
+            gathered = _ipc_kv_gather(k, v, get_sp_world_size())
+        if gathered is not None:
+            k, v = gathered
+        else:
+            k = self._gather_sharded_sequence(
+                k,
+                num_replicated_prefix=kv_prefix,
+                num_replicated_suffix=num_replicated_suffix,
+            )
+            v = self._gather_sharded_sequence(
+                v,
+                num_replicated_prefix=kv_prefix,
+                num_replicated_suffix=num_replicated_suffix,
+            )
 
         if attn_mask is None and attn_mask_meta is None:
             return self.attn_impl.forward(q, k, v, ctx_attn_metadata)
@@ -2457,6 +2591,31 @@ def _new_attention_output(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return q.new_empty((*q.shape[:-1], v.shape[-1]))
 
 
+def _captures_cudnn_attention(
+    layer, q, k, v, attn_mask=None, num_replicated_prefix=0, *other_args, **options
+):
+    # FLUX.2 passes the text prefix length even on one rank. Additional USP
+    # layouts (including positional mask metadata) retain their eager break.
+    if (
+        attn_mask is not None
+        or other_args
+        or any(value is not None for value in options.values())
+        or q.dtype != torch.bfloat16
+        or get_request_skip_softmax_params() is not None
+    ):
+        return False
+    context = get_forward_context()
+    if context.quality != "lossless" or context.attn_metadata is not None:
+        return False
+    if layer.backend == AttentionBackendEnum.TORCH_CUDNN_SDPA:
+        return True
+    # Dynamic cuDNN can choose FA4 for sub-tile shapes during graph warmup.
+    return (
+        layer.backend == AttentionBackendEnum.DYNAMIC_CUDNN_SDPA
+        and layer.attn_impl._use_cudnn_sdpa(q, k, v)
+    )
+
+
 def _make_breakable_attention_forward(forward_method):
     """Wrap a DiT attention module's ``forward`` so it becomes a breakable
     CUDA graph (BCG) break point.
@@ -2482,8 +2641,9 @@ def _make_breakable_attention_forward(forward_method):
         if is_in_breakable_cuda_graph():
             # Opt-in for model paths with fixed-shape dense attention. SP,
             # varlen and other backends retain the normal eager break points.
+            mode = getattr(self, "capture_dense_attention", False)
             capture_dense = (
-                getattr(self, "capture_dense_attention", False)
+                mode
                 and get_sequence_parallel_world_size() == 1
                 and kwargs.get("seq_lens") is None
                 and kwargs.get("attn_mask_meta") is None
@@ -2493,7 +2653,18 @@ def _make_breakable_attention_forward(forward_method):
                     AttentionBackendEnum.TORCH_CUDNN_SDPA,
                     AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
                 )
+                and (mode is True or _captures_cudnn_attention(self, *args, **kwargs))
             )
+            # "local": a LocalAttention call with fixed shapes has no
+            # collectives, so it stays inside the captured segment on any
+            # backend and sequence-parallel size.
+            if (
+                not capture_dense
+                and getattr(self, "capture_dense_attention", False) == "local"
+                and kwargs.get("seq_lens") is None
+                and kwargs.get("attn_mask_meta") is None
+            ):
+                capture_dense = True
             if not capture_dense:
                 return bcg_forward(self, *args, **kwargs)
         return forward_method(self, *args, **kwargs)

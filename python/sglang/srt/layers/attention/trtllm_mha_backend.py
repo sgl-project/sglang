@@ -51,7 +51,7 @@ from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     KVCacheAttentionAccessKind,
 )
-from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
@@ -76,7 +76,6 @@ if is_flashinfer_available():
     import flashinfer
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
@@ -223,6 +222,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _decode_group_plans: Optional[DecodeGroupPlans] = None
     _draft_kv_ring: Optional[DFlashDraftKVRing] = None
     _ring_page_cols: Optional[torch.Tensor] = None
+    _encoder_only_reads_swa: bool = False
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -375,9 +375,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # CUDA graph state
         self.decode_cuda_graph_metadata = {}
 
-        # True iff the model declares ENCODER_ONLY (bidirectional) layers, which
-        # need the expanded TARGET_VERIFY metadata (TRTLLMMHAMetadata.encoder_*).
-        self.expand_encoder_only_verify = any(
+        # True iff ENCODER_ONLY (bidirectional) layers need the expanded
+        # TARGET_VERIFY metadata (TRTLLMMHAMetadata.encoder_*). GenMHA with
+        # FP8/BF16 output folds the verify window into the GQA group instead.
+        self.expand_encoder_only_verify = (
+            self.is_xqa_impl or self.uses_trtllm_gen_native_fp4
+        ) and any(
             getattr(module, "attn_type", None) == AttentionType.ENCODER_ONLY
             for module in model_runner.model.modules()
         )
@@ -396,6 +399,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             )
         else:
             self._swa_full_to_swa_mapping = None
+        self._encoder_only_reads_swa = self._encoder_only_reads_window_table(
+            model_runner.model
+        )
 
         # Static page-table width (upper bound). The CUDA-graph path builds the
         # page table on-device sized to this constant, so it never reads a runtime
@@ -649,6 +655,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             return model_output
         return output.to(self.q_data_type)
 
+    def _encoder_only_page_table(self, metadata: TRTLLMMHAMetadata) -> torch.Tensor:
+        if self._encoder_only_reads_swa:
+            return metadata.swa_page_table
+        return metadata.page_table
+
     def _alloc_swa_page_table(
         self, max_bs: int, max_num_pages: int
     ) -> Optional[torch.Tensor]:
@@ -715,6 +726,27 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         return self._swa_kv_pool.layer_router.plays(
             layer.layer_id, IdSpaceKind.SLIDING_WINDOW
         )
+
+    def _encoder_only_reads_window_table(self, model: torch.nn.Module) -> bool:
+        # ENCODER_ONLY verify rows read one page table for all their layers.
+        if not (
+            self.runner_ids.is_fused_draft
+            and self.expand_encoder_only_verify
+            and self._swa_kv_pool is not None
+        ):
+            return False
+        on_window = {
+            self._is_window_layer(module)
+            for module in model.modules()
+            if isinstance(module, RadixAttention)
+            and module.attn_type == AttentionType.ENCODER_ONLY
+        }
+        if on_window == {True, False}:
+            raise ValueError(
+                "trtllm_mha reads one page table for ENCODER_ONLY verify, but this "
+                "fused draft has ENCODER_ONLY layers on both the window and full bands."
+            )
+        return on_window == {True}
 
     def _get_layer_cache_loc(
         self,
@@ -1190,7 +1222,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 metadata.cache_seqlens_int32[metadata.encoder_row_map]
             )
             metadata.encoder_page_table.copy_(
-                metadata.page_table[metadata.encoder_row_map]
+                self._encoder_only_page_table(metadata)[metadata.encoder_row_map]
             )
 
         self.forward_metadata = metadata
@@ -1557,7 +1589,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             )
             metadata.encoder_row_map = row_map
             metadata.encoder_cache_seqlens = metadata.cache_seqlens_int32[row_map]
-            metadata.encoder_page_table = metadata.page_table[row_map]
+            metadata.encoder_page_table = self._encoder_only_page_table(metadata)[
+                row_map
+            ]
 
         # int64 scatter index (unlike the int32 read page table above).
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
@@ -1703,7 +1737,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
 
         num_requests = seq_lens.shape[0]
-        num_splits = min(self.decode_seq_len_splits, num_requests)
+        # A sliding-window layer reads at most window_left + 1 tokens per request, so
+        # its requests are already balanced and length groups only add launches.
+        num_splits = (
+            1 if window_left >= 0 else min(self.decode_seq_len_splits, num_requests)
+        )
         if num_splits == 1:
             return run_group(query, block_tables, seq_lens, out)
 
@@ -2010,26 +2048,52 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             ):
                 # ENCODER_ONLY layers need bidirectional attention over the
                 # verify window; the spec-decode kernel is causal in-window, so
-                # run bs*L single-token rows over the full window instead (the
+                # run single-token rows over the full window instead (the
                 # window's K/V are already in the pool).
                 assert not self.forward_metadata.is_ragged_verify, (
                     "ENCODER_ONLY target_verify does not support ragged verify layouts"
                 )
-                assert self.forward_metadata.encoder_cache_seqlens is not None, (
-                    "ENCODER_ONLY target_verify requires the expanded decode "
-                    "metadata (built only on the draft worker)"
-                )
+                if self.expand_encoder_only_verify:
+                    assert self.forward_metadata.encoder_cache_seqlens is not None, (
+                        "ENCODER_ONLY target_verify requires the expanded decode "
+                        "metadata (built only on the draft worker)"
+                    )
+                    encoder_q = q
+                    encoder_page_table = self.forward_metadata.encoder_page_table
+                    encoder_seq_lens = self.forward_metadata.encoder_cache_seqlens
+                    encoder_sinks = attention_sink
+                else:
+                    # One row per request: the window's tokens join the GQA
+                    # group, so each request's K/V is read once, not per token.
+                    bs = forward_batch.batch_size
+                    window = self.forward_metadata.max_seq_len_q
+                    kv_heads = layer.tp_k_head_num
+                    group = layer.tp_q_head_num // kv_heads
+                    encoder_q = (
+                        q.reshape(bs, window, kv_heads, group, layer.head_dim)
+                        .transpose(1, 2)
+                        .reshape(bs, -1, layer.head_dim)
+                    )
+                    encoder_page_table = page_table
+                    encoder_seq_lens = self.forward_metadata.cache_seqlens_int32
+                    encoder_sinks = (
+                        None
+                        if attention_sink is None
+                        else attention_sink.reshape(kv_heads, 1, group)
+                        .expand(-1, window, -1)
+                        .reshape(-1)
+                    )
                 o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
-                    query=q,
+                    query=encoder_q,
                     kv_cache=kv_cache,
                     workspace_buffer=self.workspace_buffer,
-                    block_tables=self.forward_metadata.encoder_page_table,
-                    seq_lens=self.forward_metadata.encoder_cache_seqlens,
+                    block_tables=encoder_page_table,
+                    seq_lens=encoder_seq_lens,
                     max_seq_len=self.max_kv_len,
                     bmm1_scale=bmm1_scale,
                     bmm2_scale=bmm2_scale,
                     window_left=layer.sliding_window_size,
-                    sinks=attention_sink,
+                    sinks=encoder_sinks,
                     skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
                     out=native_out,
                     out_dtype=(None if uses_native_fp4 else self.q_data_type),
@@ -2037,6 +2101,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     q_len_per_req=1,
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
                 )
+                if not self.expand_encoder_only_verify:
+                    o = (
+                        o.reshape(bs, kv_heads, window, group, layer.head_dim)
+                        .transpose(1, 2)
+                        .reshape(q.shape)
+                    )
             elif self.forward_metadata.is_ragged_verify:
                 o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
                     query=q,
@@ -2223,7 +2293,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         if uses_native_fp4:
             o = self._finalize_nvfp4_output(o, forward_batch)
-        return o.view(-1, layer.tp_q_head_num * layer.head_dim)
+        return o.reshape(-1, layer.tp_q_head_num * layer.head_dim)
 
 
 class TRTLLMHAAttnMultiStepDraftBackend(FlashInferMultiStepDraftBackend):

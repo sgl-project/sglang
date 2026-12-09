@@ -108,6 +108,10 @@ class BaseDiT(nn.Module, ABC):
         """Apply model-specific LoRA transforms after names are normalized."""
         return adapter
 
+    def lora_wrapping_changes_base_path(self) -> bool:
+        """Whether wrapping linears for LoRA changes the output without LoRA."""
+        return False
+
     def validate_weight_update_source(self, *, weights_path: str | None) -> None:
         """Reject a weight update this model cannot stay coherent under.
 

@@ -25,7 +25,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=149, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=229, stage="extra-a", runner_config="1-gpu-large")
 register_amd_ci(est_time=87, suite="extra-a-test-1-gpu-large-amd")
 
 
@@ -471,6 +471,8 @@ class TestSessionControlVision(CustomTestCase):
             cls.model,
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+            # Compare exact generations across different prefill/decode partitions.
+            other_args=["--enable-deterministic-inference"],
         )
 
     @classmethod

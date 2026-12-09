@@ -5,7 +5,6 @@ from unittest.mock import DEFAULT, MagicMock, Mock, patch
 
 import torch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     EndWeightUpdateReqInput,
@@ -41,9 +40,9 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class _ServingStub:
@@ -79,9 +78,9 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
             scheduler.init_kv_weight_version_tracker()
 
     def _scheduler(self) -> Scheduler:
+        enter_scope(self, published_topology())
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.deferred_responses = DeferredResponses(
-            disaggregation_mode=DisaggregationMode.NULL,
             output_streamer=None,
             request_retirer=None,
             send_abort=None,
@@ -106,7 +105,6 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         )
         scheduler.batch_result_processor = SchedulerBatchResultProcessor(
             is_generation=True,
-            disaggregation_mode=DisaggregationMode.NULL,
             model_config=SimpleNamespace(think_end_ids=None),
             token_to_kv_pool_allocator=MagicMock(),
             tree_cache=scheduler.tree_cache,
@@ -136,7 +134,6 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
             )
             patcher.start()
             self.addCleanup(patcher.stop)
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler._record_step_counters = MagicMock()
         scheduler.metrics_reporter = MagicMock()
         scheduler.enable_fpm = False
@@ -372,19 +369,20 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
     def test_rejects_all_runners_before_restoring_any_derived_weights(self):
+        """A rejection (the weight cache, a derived-weight cache) is an answer,
+        not an exception, and no runner restores its weights."""
         target, draft = _runner(), _runner()
-        draft.weight_updater.get_model.return_value._derived_weight_cache_error = (
+        draft.weight_updater.load_rejection.return_value = (
             "CP decode attention TP requires restart"
         )
         manager = self._manager(target, draft, session=False)
-        with patch(
-            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
-            return_value=False,
-        ):
-            result = manager.begin_weight_update(BeginWeightUpdateReqInput())
+        result = manager.begin_weight_update(BeginWeightUpdateReqInput())
         self.assertFalse(result.success)
         self.assertIn("CP decode attention TP", result.message)
         self.assertIsNone(manager._session)
+        target.weight_updater.load_rejection.assert_called_once_with(
+            "begin_weight_update"
+        )
         target.weight_updater.begin_weight_update.assert_not_called()
         draft.weight_updater.begin_weight_update.assert_not_called()
 
@@ -663,6 +661,30 @@ class TestReleaseMemoryRefusal(_WeightUpdaterManagerTestBase):
         manager.memory_saver_adapter.pause.assert_not_called()
 
 
+class TestResumeMemoryOccupation(_WeightUpdaterManagerTestBase):
+    def test_kv_resume_restores_padding(self):
+        with torch.inference_mode():
+            req_to_token = torch.tensor([[0, 0], [11, 11]], dtype=torch.int32)
+
+        def resume(tag):
+            # Simulate remapping without preserving the padding row.
+            with torch.inference_mode():
+                req_to_token[0].fill_(123)
+
+        target = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token)
+        )
+        manager = self._manager(target, session=False)
+        manager.scheduler = None
+        manager.memory_saver_adapter = SimpleNamespace(enabled=True, resume=resume)
+        manager.offload_tags.add("kv_cache")
+        manager.resume_memory_occupation(
+            ResumeMemoryOccupationReqInput(tags=["kv_cache"])
+        )
+
+        self.assertEqual(req_to_token.tolist(), [[0, 0], [11, 11]])
+
+
 class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
     def test_a_failed_release_retries_only_unreleased_tags(self):
         """A tag released before a later tag failed is not released again on retry."""
@@ -690,15 +712,22 @@ class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
 
     def test_a_failed_resume_retries_only_released_tags(self):
         """A tag resumed before a later tag failed is not resumed again on retry."""
-        manager = self._manager(Mock(), session=False)
+        with torch.inference_mode():
+            req_to_token = torch.tensor([[123, 123], [11, 11]], dtype=torch.int32)
+        target = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token)
+        )
+        manager = self._manager(target, session=False)
         manager.scheduler = None
-        manager.memory_saver_adapter = Mock()
+        manager.memory_saver_adapter = Mock(enabled=True)
         manager.memory_saver_adapter.resume.side_effect = [None, RuntimeError, None]
         manager.offload_tags.update({"kv_cache", "cuda_graph"})
         request = ResumeMemoryOccupationReqInput(tags=["kv_cache", "cuda_graph"])
 
         with self.assertRaises(RuntimeError):
             manager.resume_memory_occupation(request)
+        self.assertEqual(manager.offload_tags, {"kv_cache"})
+        self.assertEqual(req_to_token.tolist(), [[123, 123], [11, 11]])
         manager.resume_memory_occupation(request)
 
         self.assertEqual(
@@ -706,6 +735,7 @@ class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
             ["cuda_graph", "kv_cache", "kv_cache"],
         )
         self.assertEqual(manager.offload_tags, set())
+        self.assertEqual(req_to_token.tolist(), [[0, 0], [11, 11]])
 
 
 class _RecordingStream:
@@ -751,7 +781,6 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
             getattr(target.weight_updater, name).side_effect = record_write(name)
         manager = self._manager(target, session=session)
         scheduler = Scheduler.__new__(Scheduler)
-        scheduler.enable_overlap = True
         scheduler.schedule_stream = _RecordingStream("schedule", self.log)
         scheduler.forward_stream = _RecordingStream("forward", self.log)
         scheduler.record_weight_version_change = lambda new_version: None

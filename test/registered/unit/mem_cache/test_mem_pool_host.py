@@ -45,10 +45,11 @@ from sglang.srt.mem_cache.pool_host.mha import (
 )
 from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation, MLATokenToKVPoolHost
 from sglang.srt.runtime_context import get_context
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestHostKVCache(CustomTestCase):
@@ -1226,6 +1227,33 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
         self.assertEqual(packed._draft_host_layer(5), 2)
         self.assertEqual(packed.get_size_per_token(), 132 * 3)
 
+    def test_kv_sharing_consumers_relocate_without_latent_rows(self):
+        """Consumer layers hold 0-row latent placeholders: relocation must move the
+        providers' rows around them and still move the index keys."""
+        pool = DSATokenToKVPool.__new__(DSATokenToKVPool)
+        pool.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False)
+        pool.custom_mem_pool = None
+        pool.size, pool.page_size, pool.kv_cache_dim = 6, 2, 3
+        pool.store_dtype, pool.device = torch.float32, "cpu"
+        pool.skip_kv_layers = [False, True, False]
+        pool.index_key_cache = unittest.mock.Mock()
+
+        pool._create_buffers()
+        self.assertEqual([buf.shape[0] for buf in pool.kv_buffer], [8, 0, 8])
+        for layer, buf in enumerate(pool.kv_buffer):
+            buf.copy_(torch.arange(buf.numel()).view_as(buf) + 100 * layer)
+        before = [buf.clone() for buf in pool.kv_buffer]
+
+        tgt, src = torch.tensor([5, 6]), torch.tensor([1, 2])
+        pool.move_kv_cache(tgt, src)
+
+        for layer in (0, 2):
+            expected = before[layer].clone()
+            expected[tgt] = before[layer][src]
+            torch.testing.assert_close(pool.kv_buffer[layer], expected)
+        self.assertEqual(pool.kv_buffer[1].shape[0], 0)
+        pool.index_key_cache.move.assert_called_once_with(tgt, src)
+
 
 class TestHostPagePadding(CustomTestCase):
     """NIXL under O_DIRECT moves a page_first_direct page in place only if it
@@ -1430,26 +1458,30 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
 
     @staticmethod
     def _pool(
-        packed_fp8=False, indexer=True, index_page_size=16, layout="page_first_kv_split"
+        packed_fp8=False,
+        indexer=True,
+        index_page_size=16,
+        packed_int8=False,
+        layout="page_first_kv_split",
     ):
         layer_num = 3
+        kv_dtype = torch.int8 if packed_int8 else torch.bfloat16
+        index_dtype = torch.int8 if packed_int8 else torch.bfloat16
+        scale_dtype = torch.float16 if packed_int8 else torch.float32
+        k_width = 528 if packed_int8 else 640
         info = MLABufferInfo(
             buffers=MLASplitBuffers(
-                k=torch.empty((0, 1, 640), dtype=torch.bfloat16),
-                v=torch.empty((0, 1, 64), dtype=torch.bfloat16),
-                index_k=torch.empty(
-                    (2, 0, index_page_size, 1, 128), dtype=torch.bfloat16
-                )
+                k=torch.empty((0, 1, k_width), dtype=kv_dtype),
+                v=torch.empty((0, 1, 0 if packed_int8 else 64), dtype=kv_dtype),
+                index_k=torch.empty((2, 0, index_page_size, 1, 128), dtype=index_dtype)
                 if indexer
                 else None,
-                index_scales=torch.empty(
-                    (2, 0, index_page_size, 1), dtype=torch.float32
-                )
+                index_scales=torch.empty((2, 0, index_page_size, 1), dtype=scale_dtype)
                 if indexer
                 else None,
                 index_layer_indices=(0, 1) if indexer else (),
-                k_width=640,
-                v_width=64,
+                k_width=k_width,
+                v_width=0 if packed_int8 else 64,
                 index_width=128,
             ),
             data_ptrs=None,
@@ -1458,10 +1490,10 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
             page_size=16,
             kv_lora_rank=512,
             qk_rope_head_dim=64,
-            kv_cache_dim=576,
-            dtype=torch.bfloat16,
+            kv_cache_dim=k_width if packed_int8 else 576,
+            dtype=kv_dtype,
             device=torch.device("cpu"),
-            packed_fp8=packed_fp8,
+            packed_fp8=packed_fp8 or packed_int8,
         )
         return MLATokenToKVPoolHost(
             info,
@@ -1554,12 +1586,18 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
 
     def test_layer_first_storage_page_matches_page_first_bytes(self):
         pages = [4, 1]
-        for packed_fp8 in (False, True):
+        for packed_fp8, packed_int8 in ((False, False), (True, False), (False, True)):
             for indexer in (False, True):
-                with self.subTest(packed_fp8=packed_fp8, indexer=indexer):
+                with self.subTest(
+                    packed_fp8=packed_fp8, packed_int8=packed_int8, indexer=indexer
+                ):
                     page_pool, layer_pool = [
                         self._pool(
-                            packed_fp8, indexer, index_page_size=4, layout=layout
+                            packed_fp8,
+                            indexer,
+                            index_page_size=4,
+                            packed_int8=packed_int8,
+                            layout=layout,
                         )
                         for layout in ("page_first_kv_split", "layer_first_kv_split")
                     ]

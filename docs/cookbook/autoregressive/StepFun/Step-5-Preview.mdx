@@ -2,6 +2,7 @@
 title: Step 5 Preview
 description: "Deploy StepFun's Step 5 Preview with SGLang — a 600B-parameter (27B active) Mixture-of-Experts model for agentic work with region-sparse attention, three-layer MTP and 1M context, on NVIDIA Blackwell and Hopper."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

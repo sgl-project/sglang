@@ -29,6 +29,7 @@ from sglang.srt.runtime_context import (
     get_context,
     get_exec,
     get_parallel,
+    get_resources,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -129,6 +130,7 @@ class TestCaptureReplayLifecycle(_PublishedConfig):
         self.tuner.clear_cache()
         self.tuner._managed_cache = None
         self.tuner._managed_stores.clear()
+        get_resources().flashinfer_autotune_root = None
 
     def _choose(self, op):
         inputs = [torch.zeros(8, 16)]

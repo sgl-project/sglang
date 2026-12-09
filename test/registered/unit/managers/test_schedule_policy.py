@@ -3,19 +3,21 @@ from array import array
 from unittest.mock import patch
 
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_policy import (
     CacheAgnosticPolicy,
+    CacheAwarePolicy,
     SchedulePolicy,
 )
-from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _make_req(rid, origin_input_text, origin_input_ids, sampling_params=None, **kwargs):
@@ -28,6 +30,41 @@ def _make_req(rid, origin_input_text, origin_input_ids, sampling_params=None, **
         sampling_params,
         **kwargs,
     )
+
+
+class TestSchedulePolicyMediaIdentity(CustomTestCase):
+    def test_in_batch_prefix_uses_complete_media_identity_and_caller_salt(self):
+        policy = SchedulePolicy(
+            policy="lpm",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        waiting = []
+        for rid, digest, salt in (
+            ("first", b"a" * 32, "tenant"),
+            ("duplicate", b"a" * 32, "tenant"),
+            ("different-image", b"b" * 32, "tenant"),
+            ("other-tenant", b"a" * 32, "other"),
+        ):
+            item = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(4, 4)])
+            item.set_identity(digest)
+            # A deliberately shared one-token placeholder must not collapse two
+            # distinct media histories or the plain text that follows them.
+            req = _make_req(rid, "", [1, 2, 3, 4, 1000001] + [5] * 63, cache_salt=salt)
+            req.media_prefix_enabled = True
+            req.extend_image_inputs(
+                MultimodalInputs(mm_items=[item], causal_media_prefix=True)
+            )
+            waiting.append(req)
+        self.assertEqual(
+            policy._compute_prefix_matches(waiting, CacheAwarePolicy.LPM), {"duplicate"}
+        )
+        self.assertEqual(
+            [req.rid for req in policy.calc_priority(waiting)],
+            ["first", "different-image", "other-tenant", "duplicate"],
+        )
 
 
 class TestSchedulePolicyHRRN(CustomTestCase):
@@ -161,6 +198,42 @@ class TestShortestPrefillFirst(CustomTestCase):
         with patch.object(self.policy, "_compute_prefix_matches", return_value=set()):
             queue = self.policy.calc_priority(queue)
         self.assertEqual([req.rid for req in queue], ["cached", "short", "long"])
+
+    def _rank_three_times(self, req, matched_tokens, probes_external_store):
+        probes = []
+
+        def match(r, tree_cache, token_ids=None, *, probe_external=True, **kwargs):
+            probes.append(probe_external)
+            r.num_matched_prefix_tokens = matched_tokens[len(probes) - 1]
+
+        with (
+            patch(
+                "sglang.srt.managers.schedule_policy.match_kv_cache", side_effect=match
+            ),
+            patch.object(
+                self.policy.tree_cache,
+                "probes_external_store",
+                return_value=probes_external_store,
+            ),
+        ):
+            for _ in matched_tokens:
+                self.policy._compute_prefix_matches(
+                    [req], CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+                )
+        return probes
+
+    def test_ranking_looks_up_the_external_store_once(self):
+        req = self.make_req("a", 64)
+        probes = self._rank_three_times(req, [48, 16, 16], True)
+        self.assertEqual(probes, [True, False, False])
+        self.assertEqual(req.num_matched_prefix_tokens, 48)
+        req.reset_for_retract()
+        self.assertIsNone(req.external_hit_end)
+
+    def test_ranking_without_an_external_store_uses_the_latest_match(self):
+        req = self.make_req("a", 64)
+        self._rank_three_times(req, [48, 16, 16], False)
+        self.assertEqual(req.num_matched_prefix_tokens, 16)
 
     def test_equal_work_uses_arrival_time(self):
         older = self.make_req("z", 32, arrived=1)
@@ -352,178 +425,107 @@ class TestAdmissionMatchedPrefixTokens(CustomTestCase):
         self.assertEqual(req.num_matched_prefix_tokens, len(self.PREFIX))
 
 
-class TestShortestPrefillLoadScaling(CustomTestCase):
-    make_req = TestShortestPrefillFirst.make_req
-
+class TestLpmWithPriority(CustomTestCase):
     def setUp(self):
-        # The chunk reservation reads the encoder replay flag.
+        # Tail handling reads the disaggregation and memory config.
         override = get_context().override_server_args()
         override.install()
         self.addCleanup(override.restore)
 
-    def make_policy(self, **scaling):
+    def make_policy(self, *, low_values_first=False, tree_cache=None):
         return SchedulePolicy(
-            policy="shortest-prefill-first",
-            tree_cache=RadixCache.create_simulated(),
+            policy="lpm",
+            tree_cache=tree_cache or RadixCache.create_simulated(),
             enable_hierarchical_cache=True,
-            enable_priority_scheduling=False,
-            schedule_low_priority_values_first=False,
-            shortest_prefill_load_scaling=resolve(chunked_prefill_size=4096, **scaling),
+            enable_priority_scheduling=True,
+            schedule_low_priority_values_first=low_values_first,
         )
 
-    def sort(self, policy, queue, chunked_req=None):
+    def make_req(self, rid, *, priority, cached=0, arrived=0.0):
+        req = _make_req(rid, "", list(range(cached + 8)), priority=priority)
+        req.num_matched_prefix_tokens = cached
+        req.time_stats.wait_queue_entry_time = arrived
+        return req
+
+    def sort(self, policy, queue):
+        # Keep the num_matched_prefix_tokens set by make_req.
         with patch.object(policy, "_compute_prefix_matches", return_value=set()):
-            return policy.calc_priority(queue, chunked_req=chunked_req)
+            return [r.rid for r in policy.calc_priority(queue)]
 
-    def sorted_rids(self, policy, queue):
-        return [req.rid for req in self.sort(policy, queue)]
-
-    def test_unset_values_derive_and_explicit_zeros_stay(self):
-        self.assertIsNone(resolve(chunked_prefill_size=32768, halving_chunks=0))
-        derived = resolve(chunked_prefill_size=32768, halving_chunks=2.5)
-        self.assertEqual(
-            (
-                derived.halving_tokens,
-                derived.decay_start_tokens,
-                derived.budget_min_tokens,
-                derived.budget_doubling_tokens,
-                derived.budget_full_backlog,
-            ),
-            (81920, 163840, 4096, 81920, 245760),
-        )
-        zeros = resolve(
-            chunked_prefill_size=32768,
-            halving_chunks=2.5,
-            decay_start_chunks=0,
-            budget_min_ratio=0,
-        )
-        self.assertEqual(zeros.decay_start_tokens, 0)
-        self.assertIsNone(zeros.token_budget(0, page_size=1, align=None))
-
-    def test_needs_chunked_prefill(self):
-        with self.assertRaises(ValueError):
-            resolve(chunked_prefill_size=None, halving_chunks=1)
-
-    def test_mid_size_request_moves_to_arrival_class_as_backlog_grows(self):
-        policy = self.make_policy(halving_chunks=0.5, decay_start_chunks=3.5)
+    def test_priority_outranks_cache_hit(self):
+        policy = self.make_policy()
         queue = [
-            self.make_req("long-new", 4200, arrived=5),
-            self.make_req("mid", 2500, arrived=4),
-            self.make_req("short", 500, arrived=3),
-            self.make_req("long-old", 6000, arrived=1),
+            self.make_req("low_hot", priority=0, cached=100_000, arrived=1),
+            self.make_req("high_cold", priority=10, cached=0, arrived=2),
+            self.make_req("high_hot", priority=10, cached=50_000, arrived=3),
         ]
-        # Up to the decay start the boundary is the chunk size, so only
-        # chunk-sized requests go by arrival.
-        self.assertEqual(
-            self.sorted_rids(policy, queue), ["short", "mid", "long-old", "long-new"]
-        )
-        self.assertEqual(policy.shortest_prefill_backlog, 13200)
-        self.assertEqual(policy.shortest_prefill_class_boundary, 4096)
-        # Half a chunk past the decay start, the boundary halves.
-        queue.append(self.make_req("newcomer", 3184, arrived=6))
-        self.assertEqual(
-            self.sorted_rids(policy, queue),
-            ["short", "long-old", "mid", "long-new", "newcomer"],
-        )
-        self.assertEqual(policy.shortest_prefill_backlog, 16384)
-        self.assertEqual(policy.shortest_prefill_class_boundary, 2048)
+        self.assertEqual(self.sort(policy, queue), ["high_hot", "high_cold", "low_hot"])
 
-    def test_backlog_counts_what_the_continuing_chunk_has_left(self):
-        policy = self.make_policy(halving_chunks=0.5, decay_start_chunks=2)
-        continuation = self.make_req("continuation", 6000, cached=2000)
-        continuation.prefix_len = 4000
-        self.sort(
-            policy,
-            [self.make_req("a", 3000), self.make_req("b", 5288)],
-            chunked_req=continuation,
-        )
-        self.assertEqual(policy.shortest_prefill_backlog, 12288)
-        self.assertEqual(policy.shortest_prefill_class_boundary, 1024)
-
-    def test_backlog_skips_confirmed_storage_hit_until_the_prefetch_drops(self):
-        policy = self.make_policy(halving_chunks=0.5, decay_start_chunks=2)
-        stored = self.make_req("stored", 12000, cached=1000, arrived=1)
-        short = self.make_req("short", 500, arrived=2)
-        spans = {stored.cache_request_handle: (0, 12000)}
-        with patch.object(
-            policy.tree_cache,
-            "waiting_storage_span",
-            side_effect=lambda handle: spans.get(handle),
-        ):
-            # The hit beyond the device match is not backlog; the sort still
-            # ranks the request by its full work.
-            self.assertEqual(
-                self.sorted_rids(policy, [stored, short]), ["short", "stored"]
-            )
-            self.assertEqual(policy.shortest_prefill_backlog, 1500)
-            self.assertEqual(policy.shortest_prefill_class_boundary, 4096)
-            # A revoked or failed prefetch drops its span: full work next pass.
-            spans.clear()
-            self.assertEqual(
-                self.sorted_rids(policy, [stored, short]), ["short", "stored"]
-            )
-            self.assertEqual(policy.shortest_prefill_backlog, 12500)
-            self.assertAlmostEqual(
-                policy.shortest_prefill_class_boundary, 4096 * 2 ** (-4308 / 2048)
-            )
-
-    def test_reservation_stops_at_the_first_arrival_ordered_request(self):
-        # 14768 tokens left in the chunk and 1616 waiting: two halvings of 2 chunks.
-        policy = self.make_policy(halving_chunks=2, decay_start_chunks=0)
-        continuation = self.make_req("continuation", 14768)
+    def test_low_priority_values_first_is_respected(self):
+        policy = self.make_policy(low_values_first=True)
         queue = [
-            self.make_req("mid", 1104, arrived=1),
-            self.make_req("small", 512, arrived=2),
+            self.make_req("p5_hot", priority=5, cached=100_000, arrived=1),
+            self.make_req("p1_cold", priority=1, cached=0, arrived=2),
         ]
-        queue = self.sort(policy, queue, chunked_req=continuation)
-        self.assertEqual(policy.shortest_prefill_class_boundary, 1024)
-        self.assertEqual(
-            policy.shortest_prefill_chunk_limit(
-                continuation, queue, 4096, 256, processed_tokens=0
-            ),
-            3584,
-        )
-        # Without the boundary, the mid-size request fits beside the small one.
-        self.assertEqual(
-            self.make_policy(halving_chunks=0).shortest_prefill_chunk_limit(
-                continuation, queue, 4096, 256, processed_tokens=0
-            ),
-            2304,
-        )
+        self.assertEqual(self.sort(policy, queue), ["p1_cold", "p5_hot"])
 
-    def test_token_budget_scales_with_backlog_and_rounds_to_page_and_alignment(self):
-        for min_ratio, doubling_chunks, page_size, align, backlog, budget in (
-            # An empty queue gets the minimum, rounded down to a page.
-            (0.24, 1, 64, None, 0, 960),
-            (0.24, 1, 64, None, 4096, 1920),
-            # No cap once the budget reaches the chunk size.
-            (0.24, 0.001, 64, None, 2000, None),
-            # Never below one page, or one alignment unit.
-            (0.005, 1, 64, None, 0, 64),
-            (0.25, 1, 64, 1536, 0, 1536),
-        ):
-            with self.subTest(min_ratio=min_ratio, align=align, backlog=backlog):
-                scaling = resolve(
-                    chunked_prefill_size=4096,
-                    halving_chunks=1,
-                    budget_min_ratio=min_ratio,
-                    budget_doubling_chunks=doubling_chunks,
-                )
-                self.assertEqual(
-                    scaling.token_budget(backlog, page_size=page_size, align=align),
-                    budget,
-                )
+    def test_priority_holds_beyond_prefix_match_window(self):
+        """Plain lpm falls back to unsorted FCFS above 128 waiting requests;
+        with priority the late high-priority request must still lead."""
+        policy = self.make_policy()
+        queue = [
+            self.make_req(f"low{i}", priority=0, cached=i, arrived=float(i))
+            for i in range(200)
+        ]
+        queue.append(self.make_req("late_high", priority=10, arrived=1_000.0))
+        order = self.sort(policy, queue)
+        self.assertEqual(order[0], "late_high")
+        head = order[1:128]
+        self.assertEqual(head, sorted(head, key=lambda rid: -int(rid[3:])))
+        self.assertEqual(order[128:], [f"low{i}" for i in range(127, 200)])
 
+    def test_prefix_matching_is_bounded_to_head(self):
+        policy = self.make_policy()
+        queue = [
+            self.make_req(f"r{i}", priority=0, arrived=float(i)) for i in range(300)
+        ]
+        with patch.object(policy, "_compute_prefix_matches", return_value=set()) as m:
+            policy.calc_priority(queue)
+        (matched, _), _ = m.call_args
+        self.assertEqual(len(matched), 128)
 
-def resolve(**kwargs):
-    return ShortestPrefillLoadScaling.resolve(
-        **{
-            "decay_start_chunks": None,
-            "budget_min_ratio": None,
-            "budget_doubling_chunks": None,
-            **kwargs,
-        }
-    )
+    def test_new_high_priority_is_not_held_behind_a_bounded_batch(self):
+        """Bounded lpm commits the queue head to a fixed batch; with priority, a
+        later high-priority arrival must still go first."""
+        policy = self.make_policy()
+        queue = [
+            self.make_req(f"low{i}", priority=0, arrived=float(i)) for i in range(200)
+        ]
+        with patch.object(policy, "_should_start_bounded_batch", return_value=True):
+            self.sort(policy, queue)
+            queue.append(self.make_req("late_high", priority=10, arrived=1_000.0))
+            self.assertEqual(self.sort(policy, queue)[0], "late_high")
+
+    def test_decode_server_keeps_prealloc_prefix(self):
+        """A PD decode server sorts by priority only; matching would overwrite
+        the prefix_len and last_node set at prealloc or retraction."""
+        prompt = list(range(64))
+        tree_cache = RadixCache.create_simulated()
+        tree_cache.insert(InsertParams(key=RadixKey(token_ids=array("q", prompt))))
+        policy = self.make_policy(tree_cache=tree_cache)
+        low = _make_req("low", "", prompt + [1], priority=0)
+        high = _make_req("high", "", prompt + [2], priority=10)
+        for i, req in enumerate((low, high)):
+            req.prefix_len = 0
+            req.time_stats.wait_queue_entry_time = float(i)
+        retracted_last_node = high.last_node
+
+        with get_context().override_server_args(disaggregation_mode="decode"):
+            order = policy.calc_priority([low, high])
+
+        self.assertEqual([r.rid for r in order], ["high", "low"])
+        self.assertEqual([r.prefix_len for r in order], [0, 0])
+        self.assertIs(high.last_node, retracted_last_node)
 
 
 if __name__ == "__main__":

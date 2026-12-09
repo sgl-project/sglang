@@ -1,12 +1,12 @@
 ARG BASE_IMG=pytorch/manylinux2_28-builder
-ARG CUDA_VERSION=13.0
+ARG CUDA_VERSION=13.4
 
 # Dependency stage: install system deps, CMake, ccache, Python deps (including torch)
 FROM ${BASE_IMG}:cuda${CUDA_VERSION} AS deps
 
 # Overridable build arguments
 ARG ARCH=x86_64
-ARG CUDA_VERSION=13.0
+ARG CUDA_VERSION=13.4
 ARG PYTHON_VERSION=3.11
 # Manylinux python path tag, e.g. cp311-cp311 / cp312-cp312
 ARG PYTHON_TAG=cp311-cp311
@@ -97,7 +97,7 @@ RUN set -eux; \
 RUN --mount=type=cache,id=sgl-kernel-pip,target=/root/.cache/pip \
     set -eux; \
     case "${CUDA_VERSION}" in \
-      13.0) TORCH_VER=2.14.1; CU_TAG=cu130 ;; \
+      13.4) TORCH_VER=2.15.0; CU_TAG=cu134 ;; \
       *) echo "Unsupported CUDA version: ${CUDA_VERSION}" && exit 1 ;; \
     esac; \
     ${PYTHON_ROOT_PATH}/bin/pip install torch==${TORCH_VER} --index-url ${PYTORCH_INDEX_BASE}/${CU_TAG}; \
