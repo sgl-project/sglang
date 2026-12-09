@@ -394,6 +394,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # Weights stay MXFP4 (e2m1 + ue8m0 g32, zero requantization);
         # activations are quantized to fp8 per-token-group-128.
         self.use_deep_gemm = get_moe_runner_backend().is_deep_gemm()
+        self.use_hpc_ops = get_moe_runner_backend().is_hpc_ops()
         # MegaMoE calls DeepGEMM directly instead of going through the selected
         # MoE runner, so it needs the same unpadded checkpoint layout and
         # DeepGEMM scale preparation even when the runner is flashinfer_mxfp4.
@@ -466,8 +467,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 intermediate_size_per_partition_after_pad
                 - layer.intermediate_size_per_partition
             )
-        elif self.use_deep_gemm or self.use_mega_moe:
-            # DeepGEMM fp8_fp4 grouped GEMM consumes the checkpoint layout
+        elif self.use_deep_gemm or self.use_mega_moe or self.use_hpc_ops:
+            # DeepGEMM and HPC-Ops SM120 consume the checkpoint layout
             # directly (packed e2m1 K-major + ue8m0 g32 scales); no padding.
             pass
         elif get_platform().is_sm100:
@@ -627,11 +628,51 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer.register_parameter("w2_weight_bias", w2_weight_bias)
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
+    def _process_weights_for_hpc_ops_sm120(self, layer):
+        """Lay MXFP4 experts out for HPC-Ops ``fuse_moe_mxfp8`` on SM120 (W4A8)."""
+        from sglang.srt.layers.moe.moe_runner.hpc_ops import (
+            check_hpc_sm120_moe_shape,
+            has_hpc_ops_sm120_moe,
+            is_hpc_ops_sm120,
+            prepare_mx_moe_layer_for_hpc_sm120,
+        )
+
+        if not is_hpc_ops_sm120() or not has_hpc_ops_sm120_moe():
+            raise ValueError(
+                "--moe-runner-backend hpc_ops with MXFP4 experts requires "
+                "SM120 and HPC-Ops fuse_moe_mxfp8."
+            )
+        if self.with_bias:
+            raise ValueError(
+                "The hpc_ops SM120 MoE kernel does not support expert bias; "
+                "use another --moe-runner-backend for this MXFP4 model."
+            )
+        check_hpc_sm120_moe_shape(
+            int(layer.w2_weight.shape[1]),
+            int(layer.w13_weight.shape[1] // 2),
+            layer.num_local_experts,
+        )
+        w13, w2, s13, s2 = prepare_mx_moe_layer_for_hpc_sm120(
+            layer.w13_weight.data.view(torch.uint8),
+            layer.w2_weight.data.view(torch.uint8),
+            layer.w13_weight_scale.data.view(torch.uint8),
+            layer.w2_weight_scale.data.view(torch.uint8),
+        )
+        layer.w13_weight = Parameter(w13, requires_grad=False)
+        layer.w2_weight = Parameter(w2, requires_grad=False)
+        layer.w13_weight_scale = Parameter(s13, requires_grad=False)
+        layer.w2_weight_scale = Parameter(s2, requires_grad=False)
+        layer._mxfp4_backend = "hpc_ops_sm120"
+
     def process_weights_after_loading(self, layer):
         if get_moe_a2a_backend().is_mori() and hasattr(layer, "dispatcher"):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
             # sizing. No weight_dtype keeps bf16 dispatch, the validated default here.
             layer.dispatcher.set_quant_config({})
+
+        if self.use_hpc_ops:
+            self._process_weights_for_hpc_ops_sm120(layer)
+            return
 
         if self.use_marlin and not self.use_mega_moe:
             from sglang.srt.layers.quantization.marlin_utils import (
@@ -1424,6 +1465,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             else:
                 moe_runner_backend = MoeRunnerBackend.TRITON
 
+        if moe_runner_backend.is_hpc_ops():
+            self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
+            return
+
         if moe_runner_backend.is_aiter():
             # MXFP4 hard-codes Swiglu in the AITER kernel path, so the
             # checkpoint's "silu" has to be translated. K3's SiTU is the one
@@ -1584,6 +1629,20 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             StandardCombineInput,
         )
         from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+        if self.use_hpc_ops:
+            from sglang.srt.layers.moe.moe_runner.hpc_ops import HpcOpsMoeQuantInfo
+
+            quant_info = HpcOpsMoeQuantInfo(
+                w13_weight=layer.w13_weight,
+                w2_weight=layer.w2_weight,
+                block_quant=True,
+                global_num_experts=int(layer.num_experts),
+                w13_weight_scale_inv=layer.w13_weight_scale,
+                w2_weight_scale_inv=layer.w2_weight_scale,
+                sm120_mx=True,
+            )
+            return self.runner.run(dispatch_output, quant_info)
 
         if self.use_deep_gemm:
             # Handles standard AND deepep_ll/deepep_normal dispatch formats via
