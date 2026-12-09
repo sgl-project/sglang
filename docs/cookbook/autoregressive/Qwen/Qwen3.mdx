@@ -74,7 +74,7 @@ export const AscendTable = ({ headers, children, minWidth = 600 }) => (
 );
 
 Use the selector below for **single-node, PD co-located** deployment: the same
-SGLang service handles prefill and decode. Select **A3** for the measured 8B and
+SGLang service handles prefill and decode. Select **A3** for the 0.6B, 8B, and
 30B-A3B recipes, or **A2** for 32B recipes and the **v0.5.18** 235B-A22B recipe.
 Then select the model, quantization, and workload.
 
@@ -87,6 +87,9 @@ See the [Ascend hardware reference](/docs/hardware-platforms/ascend-npus/referen
   <tr><td>Qwen3-8B</td><td>W8A8</td><td>Low latency</td><td>A3 / 1</td><td>2</td><td>Measured</td></tr>
   <tr><td>Qwen3-8B</td><td>W8A8</td><td>High throughput</td><td>A3 / 1 allocated</td><td>1</td><td>Measured; GPQA retest 112/198 (56.57%)</td></tr>
   <tr><td>Qwen3-30B-A3B</td><td>W8A8</td><td>Low latency / high throughput</td><td>A3 / 1</td><td>2</td><td>Measured</td></tr>
+  <tr><td>Qwen3-0.6B</td><td>BF16</td><td>Balanced</td><td>A3 / 1 allocated</td><td>1</td><td>Verified</td></tr>
+  <tr><td>Qwen3-8B</td><td>BF16</td><td>Balanced</td><td>A3 / 1</td><td>2</td><td>Verified</td></tr>
+  <tr><td>Qwen3-30B-A3B (Instruct-2507)</td><td>BF16</td><td>Balanced</td><td>A3 / 1</td><td>2</td><td>Verified</td></tr>
   <tr><td>Qwen3-32B</td><td>BF16</td><td>Low latency</td><td>A2 / 4</td><td>4</td><td>Measured</td></tr>
   <tr><td>Qwen3-32B</td><td>W8A8</td><td>High throughput</td><td>A2 / 4</td><td>4</td><td>Measured</td></tr>
   <tr><td>Qwen3-235B-A22B</td><td>W8A8</td><td>High throughput</td><td>A2 / 8</td><td>8</td><td>Verified (b44e248); v0.5.18 target not re-run</td></tr>
@@ -164,7 +167,7 @@ The launch flags, `sglang serve`, `sglang.benchmark.serving`, and
 verification rests on the `b44e248` run; the historical results below were measured
 at `b44e248` and are not v0.5.18 numbers.
 
-The A3 measurements and A2 32B validation use the following environments:
+The recorded A3 W8A8 measurements and A2 32B validation use the following environments:
 
 <AscendTable headers={["Component", "A3, 2026-09-12", "A2 32B, 2026-09-22\u201323"]} minWidth={600}>
   <tr><td>SGLang</td><td><code style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>main</code> at <code style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>c389dd086340878934bf96bc209534f1fbb8440c</code></td><td><code style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>main</code> at <code style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>b44e2486824e2fbde9cbcb09adad10bce5593c16</code></td></tr>
@@ -252,9 +255,8 @@ These tables retain the measured revision for each recipe. In particular, the
 235B result is historical evidence from `b44e248`, not a v0.5.18 result.
 Throughput per NPU device divides total input and output throughput by the number
 of logical devices used by that recipe. Reference TPOT values in the table below
-come from the existing best practices. A measured performance result does not
-imply that accuracy or every other recipe has been verified. The selector's status
-applies to the target recipe; the tables and notes below describe the recorded runs.
+come from the existing best practices. The selector shows the verification
+status of each recipe. The A3 measurements below cover W8A8 workloads.
 </Note>
 
 <AscendTable headers={["Recipe", "Measured SGLang revision", "Mean TTFT (ms)", "Mean TPOT (ms)", "Total throughput per NPU device (tok/s)"]} minWidth={780}>
