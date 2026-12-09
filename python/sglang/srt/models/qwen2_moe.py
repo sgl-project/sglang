@@ -32,6 +32,7 @@ from sglang.kernels.ops.elementwise.elementwise import (
     fused_gate_sigmoid_mul,
     fused_gate_sigmoid_mul_add,
 )
+from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.distributed import (
@@ -481,13 +482,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self._tiny_router_max_tokens = 0
         self._tiny_router_align = 32
         if _is_cuda and not _is_hip and torch.cuda.is_available():
-            arch = current_arch()
-            if arch.cuda is not None and arch.cuda.is_sm_at_least(9):
-                from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm
-
-                if can_use_tiny_gemm(config.num_experts, config.hidden_size):
-                    self._tiny_router_max_tokens = 16
-                    self._tiny_router_align = arch.cuda.max_vec_bytes
+            self._tiny_router_max_tokens = tiny_router_gemm_max_tokens(
+                num_experts=config.num_experts,
+                hidden_size=config.hidden_size,
+                weight_dtype=self.gate.weight.dtype,
+            )
+            if self._tiny_router_max_tokens > 0:
+                self._tiny_router_align = current_arch().cuda.max_vec_bytes
         self._use_mega_moe = get_moe_a2a_backend().is_megamoe()
         self._mega_top_k = config.num_experts_per_tok + self.num_fused_shared_experts
         self._mega_intermediate_size = config.moe_intermediate_size
