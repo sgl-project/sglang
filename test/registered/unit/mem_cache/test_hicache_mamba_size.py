@@ -128,6 +128,11 @@ class TestHicacheMambaSize(CustomTestCase):
         cfg.pp_size = 1
         cfg.attn_dp_size = attn_dp_size
         cfg.spec_algorithm = SpeculativeAlgorithm.NONE
+        cfg.extra_mamba_cache_bytes_per_req = 0
+        cfg.extra_mamba_cache_bytes_per_request_row = 0
+        cfg.allocate_intermediate_ssm = False
+        cfg.hybrid_gdn_config = None
+        cfg.hybrid_kda_config = None
         cfg.mambaish_config = SimpleNamespace(
             mamba2_cache_params=SimpleNamespace(
                 layers=[0, 1],
