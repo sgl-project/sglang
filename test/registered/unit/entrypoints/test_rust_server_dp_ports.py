@@ -76,8 +76,8 @@ def _reported_deployment_info() -> api_types.DeploymentInfo:
     ids=["configured", "unset"],
 )
 def test_kv_event_sources_report_the_configured_format(kv_events_config, expected):
-    """Clients pick their event decoder from this field; the publisher leaves
-    it off rank-local sources, so the Rust server's config must add it."""
+    """Clients pick their event decoder from this field; the publisher sets it
+    only on sources it advertises to other hosts."""
     with (
         get_context().override_server_args(kv_events_config=kv_events_config),
         get_parallel().override(attn_dp_rank=0, dp_rank=None),

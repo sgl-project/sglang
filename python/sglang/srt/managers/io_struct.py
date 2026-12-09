@@ -1354,9 +1354,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Cache namespace used to isolate otherwise-identical prefixes.
     cache_salt: Optional[str] = None
 
-    # See GenerateReqInput.kv_hints. A defaulted tail field: the Rust server
-    # stops emitting at disagg_prefill_dp_rank, so this slot decodes as None
-    # from its shorter arrays.
+    # See GenerateReqInput.kv_hints.
     kv_hints: Optional[KvHintsEnvelope] = None
 
     # Internal PP control bit, set by PP0 before forwarding the request.

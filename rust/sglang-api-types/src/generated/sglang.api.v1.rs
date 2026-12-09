@@ -1229,7 +1229,8 @@ pub struct GenerateRequest {
     pub mm_hashes: ::core::option::Option<StringListOrList>,
     /// One label per image, video and audio input, in that modality order; "" leaves
     /// an input unlabeled. Echoed as `mm_routing_spans` on "dynamo"-format KV events,
-    /// never part of cache identity. For a batch, one list or one label per request.
+    /// never part of cache identity. A batch takes one list per request (\[\] for none)
+    /// or one label per request.
     #[prost(message, optional, tag = "42")]
     pub mm_routing_labels: ::core::option::Option<StringListOrList>,
     #[prost(message, optional, tag = "21")]

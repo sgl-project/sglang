@@ -1997,6 +1997,13 @@ mod tests {
         .unwrap();
         assert_eq!(labels_by_modality(&ps[0]), [("image", vec!["x", "y"])]);
         assert_eq!(labels_by_modality(&ps[1]), [("video", vec!["z"])]);
+        // `[]` stands for Python's `null` entry, which the wire type cannot hold.
+        let (ps, _) = requests(
+            r#"{"text": ["a", "b"], "image_data": [[], ["u"]], "mm_routing_labels": [[], ["x"]]}"#,
+        )
+        .unwrap();
+        assert_eq!(ps[0].mm_routing_labels, None);
+        assert_eq!(labels_by_modality(&ps[1]), [("image", vec!["x"])]);
     }
 
     /// Rejections match Python's `GenerateReqInput` messages; the byte cap

@@ -1048,7 +1048,10 @@ class RustServer:
             # text-only request on a multimodal model carries no `mm.*` buffers.
             obj.mm_inputs = self._wrap_mm_result(buffers)
             # As TokenizerManager does after processing, on either MM path.
-            attach_mm_routing_labels(obj.mm_inputs.mm_items, obj.mm_routing_labels)
+            attach_mm_routing_labels(
+                mm_items=obj.mm_inputs.mm_items,
+                labels_by_modality=obj.mm_routing_labels,
+            )
             if self._mm_cache_namespace is None:
                 raise RuntimeError("Rust multimodal cache namespace is not initialized")
             for item in obj.mm_inputs.mm_items:
