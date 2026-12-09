@@ -33,7 +33,7 @@ from sglang.srt.utils.process_group import point_to_point_pyobj
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=40, suite="base-a-test-cpu")
+register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 
 POLL_TAG = P2PTag.DISAGG_BOOTSTRAP_PP_SYNC
 
