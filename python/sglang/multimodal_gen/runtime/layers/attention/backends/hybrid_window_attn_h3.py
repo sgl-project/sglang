@@ -305,6 +305,7 @@ def _fa_varlen(
             max_seqlen_k=max_k,
             softmax_scale=scale,
             causal=False,
+            out=out,
         )
         attn_out = attn_out[0] if isinstance(attn_out, tuple) else attn_out
     else:
