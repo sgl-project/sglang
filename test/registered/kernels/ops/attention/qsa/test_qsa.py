@@ -744,6 +744,8 @@ def test_qsa_paged_extend_trims_padding_rows_and_restores_output(monkeypatch):
             forward_mode=mode,
             token_to_kv_pool=routed(pool),
             out_cache_loc=torch.arange(num_rows, dtype=torch.int32),
+            attn_cp_metadata=None,
+            spec_info=None,
         )
         return backend.forward_extend(
             values, values.clone(), values.clone(), layer, batch, topk_indices=topk
