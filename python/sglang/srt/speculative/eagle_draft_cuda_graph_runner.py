@@ -20,7 +20,6 @@ from sglang.srt.layers.dp_attention import (
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
-from sglang.srt.layers.mtp_head_tp import draft_head_tp_of
 from sglang.srt.managers.overlap_utils import spec_relay_bypass_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
@@ -117,15 +116,20 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     the parent's capture() / backend contract is satisfied.
     """
 
+    # Set in __init__; the default keeps a runner built without it on the stock head.
+    mtp_draft_head_tp: bool = False
+
     def __init__(
         self,
         eagle_worker: EagleDraftWorker,
         *,
         draft_attn_backend=None,
         speculative_num_steps: Optional[int] = None,
+        draft_head_tp: bool = False,
     ):
         # Parse args
         self.eagle_worker = eagle_worker
+        self.mtp_draft_head_tp = draft_head_tp
         if not hasattr(eagle_worker, "model_runner"):
             # V2: EagleDraftWorker
             self.model_runner = model_runner = eagle_worker.draft_runner
@@ -539,7 +543,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
 
         forward_batch = ForwardBatch(
             forward_mode=ForwardMode.DECODE,
-            mtp_draft_head_tp=draft_head_tp_of(self.model_runner.model) is not None,
+            mtp_draft_head_tp=self.mtp_draft_head_tp,
             batch_size=num_seqs,
             input_ids=None,
             req_pool_indices=req_pool_indices,

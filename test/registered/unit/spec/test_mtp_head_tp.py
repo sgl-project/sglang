@@ -1,10 +1,13 @@
+import contextlib
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from torch import nn
 
 from sglang.kernels.ops.speculative.topk1 import draft_topk1_postprocess
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.mtp_head_tp import (
     _ineligible_reason,
     configure_draft_head_tp,
@@ -13,10 +16,23 @@ from sglang.srt.layers.mtp_head_tp import (
     local_argmax_pair,
     merge_argmax_pairs,
 )
+from sglang.srt.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
+
+
+def bare_module(cls, **fields):
+    """An instance of ``cls`` that skips its distributed __init__."""
+    module = cls.__new__(cls)
+    nn.Module.__init__(module)
+    for name, value in fields.items():
+        setattr(module, name, value)
+    return module
 
 
 class TestMTPHeadTopology(unittest.TestCase):
@@ -31,7 +47,9 @@ class TestMTPHeadTopology(unittest.TestCase):
 
     def test_megakernel_draft_skips_head_tp(self):
         for entries, step_fold in ((True, False), (False, True)):
-            model = SimpleNamespace()
+            model = SimpleNamespace(
+                logits_processor=SimpleNamespace(draft_head_tp=None)
+            )
             with (
                 mock.patch(
                     "sglang.srt.runtime_context.get_parallel",
@@ -55,8 +73,8 @@ class TestMTPHeadTopology(unittest.TestCase):
                 mock.patch("torch.distributed.all_reduce"),
                 self.assertLogs("sglang.srt.layers.mtp_head_tp", "INFO") as logs,
             ):
-                configure_draft_head_tp(model, None)
-            self.assertFalse(hasattr(model, "draft_head_tp"))
+                self.assertFalse(configure_draft_head_tp(model, None))
+            self.assertIsNone(model.logits_processor.draft_head_tp)
             self.assertIn("megakernel", logs.output[0])
             self.assertEqual(logs.records[0].levelname, "INFO")
 
@@ -77,7 +95,7 @@ class TestMTPHeadTopology(unittest.TestCase):
             mock.patch("torch.distributed.all_reduce"),
             self.assertLogs("sglang.srt.layers.mtp_head_tp", "INFO") as logs,
         ):
-            configure_draft_head_tp(SimpleNamespace(), None)
+            self.assertFalse(configure_draft_head_tp(SimpleNamespace(), None))
         self.assertEqual(logs.records[0].levelname, "WARNING")
 
 
@@ -98,6 +116,7 @@ class TestMTPHeadLayouts(unittest.TestCase):
         rows=62080,
         hip=False,
         tied=False,
+        mlp_tp_gather=True,
     ):
         parallel = SimpleNamespace(
             pp_size=1,
@@ -112,7 +131,7 @@ class TestMTPHeadLayouts(unittest.TestCase):
             speculative_use_rejection_sampling=False,
             speculative_adaptive=False,
         )
-        lm_head = SimpleNamespace(
+        head_fields = dict(
             weight=SimpleNamespace(
                 is_cuda=True,
                 dtype=dtype,
@@ -123,17 +142,28 @@ class TestMTPHeadLayouts(unittest.TestCase):
             num_added_embeddings=0,
             num_embeddings_per_partition=62080,
             org_vocab_size=org_vocab_size,
-            bias=bias,
         )
-        if tied:
-            # A tied head is the embedding module, which has no bias attribute.
-            del lm_head.bias
-        lp = SimpleNamespace(
+        # A tied head is the embedding module, which has no bias.
+        lm_head = (
+            bare_module(VocabParallelEmbedding, **head_fields)
+            if tied
+            else bare_module(ParallelLMHead, bias=bias, **head_fields)
+        )
+        lp = bare_module(
+            LogitsProcessor,
             use_fp32_lm_head=False,
             logit_scale=None,
             final_logit_softcapping=None,
             return_full_logits=False,
         )
+        in_draft_scope = []
+
+        @contextlib.contextmanager
+        def draft_scope():
+            in_draft_scope.append(True)
+            yield
+            in_draft_scope.pop()
+
         model = type(
             name,
             (),
@@ -161,6 +191,14 @@ class TestMTPHeadLayouts(unittest.TestCase):
                 return_value=SimpleNamespace(enable_lora=lora),
             ),
             mock.patch("sglang.srt.layers.mtp_head_tp.is_hip", return_value=hip),
+            mock.patch(
+                "sglang.srt.configs.model_execution.draft_model_scope", draft_scope
+            ),
+            # Only the draft scope sees the draft a2a backend the graph runners use.
+            mock.patch(
+                "sglang.srt.layers.dp_attention.require_mlp_tp_gather",
+                side_effect=lambda: mlp_tp_gather and bool(in_draft_scope),
+            ),
         ):
             return _ineligible_reason(model, hot_token_id, parallel, spec)
 
@@ -177,6 +215,7 @@ class TestMTPHeadLayouts(unittest.TestCase):
             ("not sharded", dict(head_tp_size=1)),
             ("not sharded", dict(rows=62079)),
             ("pure attention DP", dict(attn_tp_size=2)),
+            ("not synchronized", dict(mlp_tp_gather=False)),
             ("not a decode worker", dict(disagg="null")),
             ("token map", dict(hot_token_id=object())),
             ("LoRA", dict(lora=True)),
@@ -205,18 +244,14 @@ class TestMTPHeadLayouts(unittest.TestCase):
         self.assertIsNone(self.reason(mode="on", name="Qwen4ExpForCausalLMMTP"))
 
     def test_presharded_range_follows_shard_indices(self):
-        for start, end, expected in (
-            (0, 62080, (0, 62080)),
-            (186240, 248320, (186240, 62080)),
-            (186240, 200000, (186240, 13760)),  # short last shard
-            (248320, 248320, (248320, 0)),  # rank past the vocabulary
+        # A vocabulary of 70 is padded to 128 rows, 32 per rank over 4 ranks.
+        for rank, expected in (
+            (0, (0, 32)),
+            (2, (64, 6)),  # short last shard
+            (3, (70, 0)),  # rank past the vocabulary
         ):
-            lm_head = SimpleNamespace(
-                shard_indices=SimpleNamespace(
-                    org_vocab_start_index=start,
-                    num_org_elements=end - start,
-                )
-            )
+            indices = VocabParallelEmbedding._get_indices(128, 128, 70, 70, rank, 4)
+            lm_head = SimpleNamespace(shard_indices=indices)
             self.assertEqual(lm_head_shard_range(lm_head), expected)
 
 

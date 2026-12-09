@@ -189,6 +189,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
         eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
     )
+    # Set by init_lm_head and passed to the built-in draft graph runners; workers
+    # that skip init_lm_head (or __init__) keep the stock draft head.
+    draft_head_tp_enabled: bool = False
 
     def __init__(
         self,
@@ -451,7 +454,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if get_spec().draft_head_tp != "off":
             from sglang.srt.layers.mtp_head_tp import configure_draft_head_tp
 
-            configure_draft_head_tp(self.draft_runner.model, self.hot_token_id)
+            self.draft_head_tp_enabled = configure_draft_head_tp(
+                self.draft_runner.model, self.hot_token_id
+            )
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
@@ -563,6 +568,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if get_model().model_impl == "mindspore":
             return
 
+        # Out-of-tree runners are built with the worker alone.
+        runner_kwargs = (
+            {}
+            if current_platform.is_out_of_tree()
+            else {"draft_head_tp": self.draft_head_tp_enabled}
+        )
         Device2DraftCudaGraphRunner = {
             "xpu": EAGLEDraftCudaGraphRunner,
             "npu": EAGLEDraftCudaGraphRunner,
@@ -595,7 +606,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"num_tokens_per_req={self.topk}, bs={capture_bs}, "
                 f"avail mem={before_mem:.2f} GB",
             )
-            self.cuda_graph_runner = draft_runner_cls(self)
+            self.cuda_graph_runner = draft_runner_cls(self, **runner_kwargs)
             after_mem = get_available_gpu_memory(self.device, self.gpu_id)
             capture_time = time.perf_counter() - tic
             self._specialized_graph_memory_usage["draft_decode"] = (
@@ -732,7 +743,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"num_tokens_per_req={self.speculative_num_draft_tokens}, "
                 f"bs={capture_bs}, avail mem={before_mem:.2f} GB",
             )
-            self.cuda_graph_runner_for_draft_extend = extend_runner_cls(self)
+            self.cuda_graph_runner_for_draft_extend = extend_runner_cls(
+                self, **runner_kwargs
+            )
             # draft_extend is the step's last shared-buffer-reading phase; its
             # read-done event is what the scheduler's WAR barrier waits on.
             after_mem = get_available_gpu_memory(self.device, self.gpu_id)

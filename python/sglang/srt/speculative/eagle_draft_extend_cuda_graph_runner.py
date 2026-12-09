@@ -20,7 +20,6 @@ from sglang.srt.layers.dp_attention import (
     set_is_extend_in_batch,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.layers.mtp_head_tp import draft_head_tp_of
 from sglang.srt.managers.overlap_utils import spec_relay_bypass_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
@@ -100,6 +99,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
     # Set in __init__; the defaults keep a runner built without it on the stock path.
     keep_hidden_in_place: bool = False
+    mtp_draft_head_tp: bool = False
     in_graph_metadata_prep_done: Optional[torch.cuda.Event] = None
     _runtime_optimization: bool = False
     kv_reuse_guard = None
@@ -111,9 +111,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         *,
         draft_extend_attn_backend=None,
         speculative_num_steps: Optional[int] = None,
+        draft_head_tp: bool = False,
     ):
         # Parse args
         self.eagle_worker = eagle_worker
+        self.mtp_draft_head_tp = draft_head_tp
         self.model_runner = model_runner = eagle_worker.draft_runner
         # An unchanged top-k-1 batch reads these rows before this runner's next
         # replay, so the generic relay lease need not copy them out.
@@ -256,7 +258,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
             next_token_logits_buffer = (
                 None
-                if draft_head_tp_of(self.model_runner.model) is not None
+                if self.mtp_draft_head_tp
                 else (
                     self.model_runner.graph_shared_output.get_logits_buffer(
                         vocab_size, rows=self.max_bs
@@ -508,7 +510,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
         forward_batch = ForwardBatch(
             forward_mode=self.forward_mode,
-            mtp_draft_head_tp=draft_head_tp_of(self.model_runner.model) is not None,
+            mtp_draft_head_tp=self.mtp_draft_head_tp,
             batch_size=bs,
             input_ids=input_ids,
             req_pool_indices=req_pool_indices,

@@ -169,10 +169,6 @@ def lm_head_shard_range(lm_head):
     return indices.org_vocab_start_index, indices.num_org_elements
 
 
-def draft_head_tp_of(model):
-    return getattr(getattr(model, "logits_processor", None), "draft_head_tp", None)
-
-
 def head_tp4_rank_groups(rank_hosts):
     if len(rank_hosts) not in (4, 8, 16):
         return None
@@ -193,7 +189,14 @@ VALIDATED_DRAFT_MODELS = frozenset({"Qwen3_5ForCausalLMMTP"})
 
 
 def _ineligible_reason(model, hot_token_id, parallel, spec):
+    from sglang.srt.configs.model_execution import draft_model_scope
     from sglang.srt.kernel_plugins.nvidia.binding import megakernel_entry
+    from sglang.srt.layers.dp_attention import require_mlp_tp_gather
+    from sglang.srt.layers.logits_processor import LogitsProcessor
+    from sglang.srt.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
     from sglang.srt.runtime_context import get_disagg, get_lora
     from sglang.srt.speculative.eagle_megakernel import _offers_eagle_entries
 
@@ -209,6 +212,11 @@ def _ineligible_reason(model, hot_token_id, parallel, spec):
         return "not a decode worker of a disaggregated deployment"
     if not (parallel.attn_dp_size == parallel.tp_size and parallel.attn_tp_size == 1):
         return "needs pure attention DP (attn_dp_size == tp_size)"
+    # Without the MLP TP gather each rank pads to its own bucket and the all-gather
+    # sees unequal rows; the draft graph runners decide this in the draft's scope.
+    with draft_model_scope():
+        if not require_mlp_tp_gather():
+            return "the DP draft graph buckets are not synchronized across ranks"
     if (
         spec.speculative_eagle_topk != 1
         or spec.speculative_use_rejection_sampling
@@ -218,18 +226,22 @@ def _ineligible_reason(model, hot_token_id, parallel, spec):
         return "needs greedy top-1 drafting without adaptive spec or a token map"
     if get_lora().enable_lora:
         return "LoRA is enabled"
-    lm_head = getattr(model, "lm_head", None)
-    lp = getattr(model, "logits_processor", None)
-    weight = getattr(lm_head, "weight", None)
-    if lp is None or not (
-        weight is not None
-        and weight.is_cuda
+    lm_head = model.lm_head
+    lp = model.logits_processor
+    if not (
+        isinstance(lm_head, VocabParallelEmbedding) and isinstance(lp, LogitsProcessor)
+    ):
+        return "the lm_head is not a plain bf16 CUDA matrix"
+    weight = lm_head.weight
+    # A tied head is the embedding module, which has no bias.
+    bias = lm_head.bias if isinstance(lm_head, ParallelLMHead) else None
+    if not (
+        weight.is_cuda
         and weight.dtype == torch.bfloat16
         and weight.ndim == 2
         and model.config.vocab_size < 2**24 - 1
         and lm_head.num_added_embeddings == 0
-        # A tied head is the embedding module, which has no bias attribute.
-        and getattr(lm_head, "bias", None) is None
+        and bias is None
         and lm_head.org_vocab_size == model.config.vocab_size
     ):
         return "the lm_head is not a plain bf16 CUDA matrix"
@@ -261,7 +273,7 @@ def _ineligible_reason(model, hot_token_id, parallel, spec):
     return None
 
 
-def configure_draft_head_tp(model, hot_token_id):
+def configure_draft_head_tp(model, hot_token_id) -> bool:
     from sglang.srt.runtime_context import get_parallel, get_spec
 
     log = logging.getLogger(__name__)
@@ -282,7 +294,7 @@ def configure_draft_head_tp(model, hot_token_id):
                 "Draft head TP not enabled: %s",
                 reason or "another TP rank is ineligible",
             )
-        return
+        return False
     presharded = not parallel.enable_dp_lm_head
     if (
         not presharded
@@ -291,7 +303,7 @@ def configure_draft_head_tp(model, hot_token_id):
     ):
         if group.rank == 0:
             declined("Draft head TP not enabled: the TP group is not the world")
-        return
+        return False
     # Startup-only topology agreement; replay never inspects device values.
     hosts = [None] * parallel.tp_size
     torch.distributed.all_gather_object(
@@ -311,7 +323,7 @@ def configure_draft_head_tp(model, hot_token_id):
     if groups is None:
         if group.rank == 0:
             declined("Draft head TP not enabled: a head group spans several nodes")
-        return
+        return False
     if not presharded and parallel.tp_size > 4:
         from sglang.srt.distributed.parallel_state import init_mtp_head_tp_group
 
@@ -329,3 +341,4 @@ def configure_draft_head_tp(model, hot_token_id):
         presharded,
         tuple(weight.shape),
     )
+    return True
