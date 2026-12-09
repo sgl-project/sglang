@@ -14,6 +14,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
     UnifiedKvMetadata,
     _match_num_queries,
 )
+from sglang.srt.layers.attention.dsv4.low_ratio_backend_hip import _extend_k_slots
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
@@ -990,6 +991,41 @@ class TestEncoderReplayRequestWindowHip(CustomTestCase):
             ),
             start,
         )
+
+
+@unittest.skipUnless(is_hip(), "HIP DeepSeek-V4 backend")
+class TestExtendKSlotsNoSyncHip(CustomTestCase):
+    def test_extend_k_slots_does_not_sync_the_host(self):
+        """The extend slot gather copies its per-request bounds to the device
+        without a host sync while earlier work is still queued."""
+        ratio = 4
+        req_to_token_cpu = torch.randperm(
+            NUM_REQ_SLOTS * MAX_CONTEXT, generator=torch.Generator().manual_seed(0)
+        ).view(NUM_REQ_SLOTS, MAX_CONTEXT)
+        req_to_token = req_to_token_cpu.to(device="cuda", dtype=torch.int32)
+        rows, lc_per_req = [3, 1, 5], [7, 0, 12]
+        req_pool_indices = torch.tensor(rows, device="cuda")
+        busy = torch.randn(4096, 4096, device="cuda")
+        for _ in range(8):
+            busy = busy @ busy
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            slots, starts = _extend_k_slots(
+                req_to_token,
+                ratio=ratio,
+                lc_per_req=lc_per_req,
+                req_pool_indices=req_pool_indices,
+                device=req_to_token.device,
+            )
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        expected = [
+            int(req_to_token_cpu[row, j * ratio]) // ratio
+            for row, lc in zip(rows, lc_per_req)
+            for j in range(lc)
+        ]
+        self.assertEqual(starts, [0, 7, 7])
+        self.assertEqual(slots.tolist(), expected)
 
 
 if __name__ == "__main__":
