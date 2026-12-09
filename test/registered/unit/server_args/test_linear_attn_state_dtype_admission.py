@@ -141,7 +141,7 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
         """FlashInfer KDA cannot address a large unified-memory state view, so
         KDA keeps Triton decode by default; GDN keeps the FlashInfer default."""
         for name, hf_config, expected in (
-            ("kda", BailingHybridConfig(short_conv_kernel_size=4), None),
+            ("kda", KimiLinearConfig(), None),
             ("gdn", Qwen3NextConfig(), "flashinfer"),
         ):
             with self.subTest(model=name):
