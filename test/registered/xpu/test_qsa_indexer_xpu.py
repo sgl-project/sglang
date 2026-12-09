@@ -40,8 +40,8 @@ class _DispatchIndexer:
         self.selected = None
         self.logical_positions = None
 
-    @staticmethod
-    def project_qk(hidden_states, positions, **kwargs):
+    def project_qk(self, hidden_states, positions, **kwargs):
+        self.q_heads_padded = kwargs["q_heads_padded"]
         rows = hidden_states.shape[0]
         return torch.zeros(rows, 4, 128), torch.zeros(rows, 1, 128), False
 
@@ -140,6 +140,18 @@ class TestQSAIndexerForwardXpuDispatch(unittest.TestCase):
         self.assertEqual(indexer.logical_positions.tolist(), [6])
         # It should be _DispatchIndexer.select_decode_tokens(...)
         self.assertEqual(decode_result.item(), 2)
+
+    @unittest.skipUnless(torch.xpu.is_available(), "requires XPU")
+    def test_xpu_decode_does_not_pad_query_heads(self):
+        indexer = _DispatchIndexer()
+        QSAIndexer.forward_xpu(
+            indexer,
+            torch.zeros(1, 16, device="xpu"),
+            torch.zeros(1, dtype=torch.int32),
+            SimpleNamespace(forward_mode=_ForwardMode(True)),
+            _DispatchMetadata(),
+        )
+        self.assertIsNone(indexer.q_heads_padded)
 
 
 @unittest.skipUnless(
