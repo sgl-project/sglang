@@ -1,22 +1,35 @@
 """Unit tests for the encode-disaggregation receiver."""
 
+import copy
+import gc
+import threading
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import msgspec
 import torch
 
 from sglang.srt.disaggregation.encoder.receiver import (
     EmbeddingData,
+    EmbeddingPool,
     MMReceiverHTTP,
     MultiModalEmbeddingData,
     WaitingMMRequestStatus,
     WaitingRDMARequest,
+    WaitingZmqRequest,
 )
 from sglang.srt.managers.io_struct import AbortReq, TokenizedGenerateReqInput
+from sglang.srt.managers.mm_utils import prepare_mm_inputs
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalInputs,
+    MultimodalProcessorOutput,
+)
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -218,6 +231,463 @@ class TestRDMAViewDtype(CustomTestCase):
         request.recv_embedding_data = MultiModalEmbeddingData.from_embedding_data(part)
 
         self.assertEqual(request._view_dtype(), torch.bfloat16)
+
+
+class _DummyMMProcessor:
+    """Minimal processor returning a MultimodalProcessorOutput with views into embeddings."""
+
+    prefer_tokenized_input = False
+
+    def __init__(self, num_items: int = 1):
+        self.num_items = num_items
+
+    def get_validated_mm_data(self, prompt, embeddings, **kwargs):
+        img_emb = embeddings[Modality.IMAGE]
+        tokens_per_item = img_emb.shape[0] // self.num_items
+        items = []
+        for idx in range(self.num_items):
+            start = idx * tokens_per_item
+            end = start + tokens_per_item
+            items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    precomputed_embeddings=img_emb[start:end],
+                    offsets=[(start, end - 1)],
+                )
+            )
+        return MultimodalProcessorOutput(
+            input_ids=list(range(img_emb.shape[0])),
+            mm_items=items,
+        )
+
+
+def _make_rdma_waiting_req(
+    pool: EmbeddingPool,
+    *,
+    fill_val: int,
+    num_tokens: int = 64,
+    hidden_size: int = 128,
+    num_items: int = 1,
+) -> tuple[WaitingRDMARequest, int, int]:
+    nbytes = num_tokens * hidden_size * 2  # bfloat16
+    view, addr, slot_id = pool.alloc(nbytes)
+    view.fill_(fill_val)
+    part = EmbeddingData(
+        req_id=f"rid_{fill_val}",
+        num_parts=1,
+        part_idx=0,
+        grid_dim=torch.tensor([[1, 2, 2]]),
+        modality=Modality.IMAGE,
+        embedding_shape=[num_tokens, hidden_size],
+        dtype=torch.bfloat16,
+    )
+    req = WaitingRDMARequest.__new__(WaitingRDMARequest)
+    req.rid = f"rid_{fill_val}"
+    req.recv_req = SimpleNamespace(
+        rid=req.rid,
+        input_text="",
+        input_ids=[],
+        mm_inputs=None,
+        mm_routing_labels=None,
+    )
+    req.mm_processor = _DummyMMProcessor(num_items=num_items)
+    req.dtype = torch.bfloat16
+    req.embedding_pool = pool
+    req.embeddings_buffer = view
+    req._pool_slot_id = slot_id
+    req._mm_finalizer = None
+    req.registration_future = None
+    req.recv_socket = None
+    req._buffer_lock = threading.Lock()
+    req._terminal = False
+    req._receive_running = False
+    req.status = WaitingMMRequestStatus.PENDING
+    req.recv_embedding_data = MultiModalEmbeddingData.from_embedding_data(part)
+    return req, addr, slot_id
+
+
+class TestEmbeddingPoolSlotLifetime(CustomTestCase):
+    def test_rdma_slot_survives_from_processor_output_until_release_features(self):
+        pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
+        req1, addr1, slot1 = _make_rdma_waiting_req(pool, fill_val=7)
+
+        self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
+        self.assertEqual(req1.status, WaitingMMRequestStatus.SUCCESS)
+        self.assertIn(slot1, pool._inflight)
+
+        # Standard scheduler path converts MultimodalProcessorOutput -> MultimodalInputs
+        # and drops the original wrapper before Prefill runs.
+        mm_inputs1 = MultimodalInputs.from_processor_output(
+            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
+        )
+        req1.recv_req.mm_inputs = None
+        del req1
+        gc.collect()
+
+        self.assertIn(slot1, pool._inflight)
+        self.assertNotIn(
+            "_embedding_pool_lease", mm_inputs1.mm_items[0].model_specific_data
+        )
+
+        # Concurrent allocation must get a disjoint segment and never overwrite req1.
+        view2, addr2, slot2 = pool.alloc(64 * 128 * 2)
+        view2.fill_(15)
+        self.assertNotEqual(addr1, addr2)
+        self.assertEqual(
+            mm_inputs1.mm_items[0]
+            .precomputed_embeddings.view(torch.uint8)
+            .unique()
+            .tolist(),
+            [7],
+        )
+
+        # Explicit request completion releases slot1 and clears the dangling view.
+        mm_inputs1.release_features()
+        gc.collect()
+        self.assertNotIn(slot1, pool._inflight)
+        self.assertIsNone(mm_inputs1.mm_items[0].precomputed_embeddings)
+
+        # Freed segment can now be reused by a later allocation.
+        _, addr3, slot3 = pool.alloc(64 * 128 * 2)
+        self.assertEqual(addr3, addr1)
+        pool.release(slot2)
+        pool.release(slot3)
+
+    def test_rdma_slot_survives_receive_budget_materialize(self):
+        pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
+        req1, addr1, slot1 = _make_rdma_waiting_req(pool, fill_val=9)
+        self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
+
+        budget = ReceiveFeatureBudget(gpu_budget_bytes=1024 * 1024, device_index=0)
+        mm_inputs1 = budget.materialize(
+            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
+        )
+        req1.recv_req.mm_inputs = mm_inputs1
+        del req1
+        gc.collect()
+
+        self.assertIn(slot1, pool._inflight)
+        view2, addr2, slot2 = pool.alloc(64 * 128 * 2)
+        view2.fill_(22)
+        self.assertNotEqual(addr1, addr2)
+        self.assertEqual(
+            mm_inputs1.mm_items[0]
+            .precomputed_embeddings.view(torch.uint8)
+            .unique()
+            .tolist(),
+            [9],
+        )
+
+        mm_inputs1.release_features()
+        gc.collect()
+        self.assertNotIn(slot1, pool._inflight)
+        pool.release(slot2)
+
+    def test_zmq_staged_slot_survives_from_processor_output(self):
+        slot_bytes = 64 * 128 * 2
+        pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=slot_bytes * 2)
+        # Occupy the entire pool first so ZMQ staging hits full-pool PENDING once, then succeeds.
+        _, _, blocker = pool.alloc(slot_bytes * 2)
+
+        raw1 = torch.full((slot_bytes,), 3, dtype=torch.uint8)
+        part = EmbeddingData(
+            req_id="zmq_1",
+            num_parts=1,
+            part_idx=0,
+            grid_dim=torch.tensor([[1, 2, 2]]),
+            modality=Modality.IMAGE,
+            embedding_shape=[64, 128],
+            dtype=torch.bfloat16,
+            embedding=raw1.view(torch.bfloat16).reshape(64, 128),
+        )
+        req = WaitingZmqRequest.__new__(WaitingZmqRequest)
+        req.rid = "zmq_1"
+        req.recv_req = SimpleNamespace(
+            rid="zmq_1",
+            input_text="",
+            input_ids=[],
+            mm_inputs=None,
+            mm_routing_labels=None,
+        )
+        req.mm_processor = _DummyMMProcessor(num_items=1)
+        req.embedding_pool = pool
+        req.embeddings_buffer = None
+        req._pool_slot_id = None
+        req._mm_finalizer = None
+        req.registration_future = None
+        req.recv_socket = None
+        req._pool_full_warned = False
+        req.status = WaitingMMRequestStatus.PENDING
+        req.recv_embedding_data = MultiModalEmbeddingData.from_embedding_data(part)
+
+        # Full pool keeps the request PENDING and sets _pool_full_warned once.
+        self.assertFalse(req._assemble_mm_inputs_from_embeddings())
+        self.assertEqual(req.status, WaitingMMRequestStatus.PENDING)
+        self.assertTrue(req._pool_full_warned)
+
+        # Freeing capacity allows the retry tick to stage and assemble.
+        pool.release(blocker)
+        self.assertTrue(req._assemble_mm_inputs_from_embeddings())
+        self.assertEqual(len(pool._inflight), 1)
+        slot1 = next(iter(pool._inflight))
+
+        mm_inputs1 = MultimodalInputs.from_processor_output(
+            req.recv_req.mm_inputs, requires_mm_token_modalities=False
+        )
+        req.recv_req.mm_inputs = None
+        del req
+        gc.collect()
+
+        self.assertIn(slot1, pool._inflight)
+        raw2 = torch.full((slot_bytes,), 19, dtype=torch.uint8)
+        staged2 = pool.try_stage([raw2])
+        self.assertIsNotNone(staged2)
+        _, slot2 = staged2
+        self.assertEqual(
+            mm_inputs1.mm_items[0]
+            .precomputed_embeddings.view(torch.uint8)
+            .unique()
+            .tolist(),
+            [3],
+        )
+
+        mm_inputs1.release_features()
+        gc.collect()
+        self.assertNotIn(slot1, pool._inflight)
+        pool.release(slot2)
+
+    def test_multi_item_copy_and_merge_keep_slot_until_last_consumer_releases(self):
+        pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
+        req1, _, slot1 = _make_rdma_waiting_req(pool, fill_val=5, num_items=2)
+        self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
+
+        mm_inputs1 = MultimodalInputs.from_processor_output(
+            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
+        )
+        req1.recv_req.mm_inputs = None
+        del req1
+        gc.collect()
+
+        # Simulate mm_utils bundled-item copy and Req.extend_image_inputs() merge.
+        copied_item = copy.copy(mm_inputs1.mm_items[0])
+        merged = MultimodalInputs(mm_items=[])
+        merged.merge(mm_inputs1)
+        del mm_inputs1
+        gc.collect()
+        self.assertIn(slot1, pool._inflight)
+
+        # Releasing merged items still keeps the slot alive while copied_item holds a view.
+        merged.release_features()
+        gc.collect()
+        self.assertIn(slot1, pool._inflight)
+
+        # Dropping the last holder releases the shared slot.
+        copied_item.release_transport_proxies()
+        gc.collect()
+        self.assertNotIn(slot1, pool._inflight)
+
+    def test_abort_before_scheduler_releases_slot_immediately(self):
+        pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
+        req1, _, slot1 = _make_rdma_waiting_req(pool, fill_val=11)
+        self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
+        self.assertIn(slot1, pool._inflight)
+
+        req1.release_resources()
+        self.assertNotIn(slot1, pool._inflight)
+        # Idempotent on repeated release / GC.
+        req1.release_resources()
+        del req1
+        gc.collect()
+        self.assertNotIn(slot1, pool._inflight)
+
+    def test_pending_cuda_event_defers_segment_reuse_until_stream_completes(self):
+        class _FakeEvent:
+            def __init__(self):
+                self.done = False
+
+            def query(self) -> bool:
+                return self.done
+
+        slot_bytes = 16 * 1024
+        pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=slot_bytes)
+        req1, addr1, slot1 = _make_rdma_waiting_req(
+            pool, fill_val=4, num_tokens=64, hidden_size=128
+        )
+        self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
+        mm_inputs1 = MultimodalInputs.from_processor_output(
+            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
+        )
+        req1.recv_req.mm_inputs = None
+        del req1
+
+        fake_ev = _FakeEvent()
+        lease = mm_inputs1.mm_items[0].get_embedding_pool_lease()
+        self.assertIsNotNone(lease)
+        lease.record_use(SimpleNamespace(cuda_stream=1), event=fake_ev)
+        del lease
+
+        # Release on CPU before GPU kernel finishes: slot leaves inflight but stays pending.
+        mm_inputs1.release_features()
+        gc.collect()
+        self.assertNotIn(slot1, pool._inflight)
+        self.assertIsNone(pool.try_alloc(slot_bytes))
+
+        # Completing the GPU event unblocks waiting alloc() and reuses the segment.
+        def _complete_later():
+            time.sleep(0.02)
+            fake_ev.done = True
+
+        t = threading.Thread(target=_complete_later)
+        t.start()
+        alloc2 = pool.alloc(slot_bytes, timeout=2.0)
+        t.join()
+
+        self.assertIsNotNone(alloc2)
+        _, addr2, slot2 = alloc2
+        self.assertEqual(addr2, addr1)
+        pool.release(slot2)
+
+    def test_event_query_exception_preserves_segment_until_next_reclaim(self):
+        class _FlakyEvent:
+            def __init__(self):
+                self.calls = 0
+
+            def query(self) -> bool:
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("transient query error")
+                return True
+
+        slot_bytes = 256
+        pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=slot_bytes)
+        _, addr1, slot1 = pool.alloc(slot_bytes)
+        ev = _FlakyEvent()
+        with self.assertRaises(RuntimeError):
+            pool.release(slot1, use_events=[(1, ev)])
+
+        # Segment must remain preserved in _pending_free (never lost!) and reclaim on next alloc.
+        self.assertNotIn(slot1, pool._inflight)
+        self.assertEqual(len(pool._pending_free), 1)
+        alloc2 = pool.try_alloc(slot_bytes)
+        self.assertIsNotNone(alloc2)
+        _, addr2, slot2 = alloc2
+        self.assertEqual(addr2, addr1)
+        self.assertEqual(pool._pending_free, [])
+        pool.release(slot2)
+
+    def test_lease_invisible_to_identity_wire_encode_and_preserved_by_map_object_fields(
+        self,
+    ):
+        pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
+        req1, _, slot1 = _make_rdma_waiting_req(pool, fill_val=6)
+        self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
+        out1 = req1.recv_req.mm_inputs
+        item_with_lease = out1.mm_items[0]
+
+        # Compare cache_key against an identical item without a pool lease.
+        item_plain = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            precomputed_embeddings=item_with_lease.precomputed_embeddings.clone(),
+            offsets=list(item_with_lease.offsets),
+        )
+        self.assertEqual(item_with_lease.cache_key, item_plain.cache_key)
+        self.assertNotIn("_embedding_pool_lease", item_with_lease.model_specific_data)
+
+        # msgspec wire encoding ignores __dict__["_embedding_pool_lease"].
+        wire_item = MultimodalDataItem(
+            modality=Modality.IMAGE, offsets=list(item_with_lease.offsets)
+        )
+        wire_item.set_embedding_pool_lease(item_with_lease.get_embedding_pool_lease())
+        encoded = msgspec.msgpack.encode(wire_item)
+        decoded = msgspec.msgpack.decode(encoded, type=MultimodalDataItem)
+        self.assertIsNone(decoded.get_embedding_pool_lease())
+
+        # map_object_fields rebuild preserves lease on both items and wrapper.
+        rebuilt = out1.map_object_fields(lambda vals: list(vals))
+        self.assertIsNot(rebuilt, out1)
+        self.assertIs(
+            rebuilt.mm_items[0].get_embedding_pool_lease(),
+            item_with_lease.get_embedding_pool_lease(),
+        )
+        del req1, out1, item_with_lease, wire_item
+        gc.collect()
+        self.assertIn(slot1, pool._inflight)
+        # Releasing the item still keeps the slot pinned via rebuilt wrapper's lease.
+        rebuilt.mm_items[0].release_transport_proxies()
+        gc.collect()
+        self.assertIn(slot1, pool._inflight)
+        del rebuilt
+        gc.collect()
+        self.assertNotIn(slot1, pool._inflight)
+
+    def test_prepare_mm_inputs_records_lease_even_when_embed_raises(self):
+        pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
+        req1, _, slot1 = _make_rdma_waiting_req(pool, fill_val=8)
+        self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
+        mm_inputs1 = MultimodalInputs.from_processor_output(
+            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
+        )
+        req1.recv_req.mm_inputs = None
+        del req1
+
+        # Simulate a non-CPU device tensor while running 0-GPU CPU test.
+        call_order = []
+        fake_stream = SimpleNamespace(cuda_stream=42, synchronize=Mock())
+
+        def _record(s):
+            call_order.append(("record", s))
+
+        def _boom(**kw):
+            call_order.append(("embed", None))
+            raise RuntimeError("mid-batch boom")
+
+        fake_event = SimpleNamespace(
+            record=Mock(side_effect=_record), query=Mock(return_value=False)
+        )
+        fake_dev_mod = SimpleNamespace(
+            current_stream=Mock(return_value=fake_stream),
+            Event=Mock(return_value=fake_event),
+        )
+        fake_tensor = Mock(spec=torch.Tensor)
+        fake_tensor.device = SimpleNamespace(type="cuda", index=0)
+        mm_inputs1.mm_items[0].precomputed_embeddings = fake_tensor
+
+        forward_batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(
+                is_decode=lambda: False, is_target_verify=lambda: False
+            ),
+            contains_mm_inputs=lambda: True,
+            mm_inputs=[mm_inputs1],
+            extend_prefix_lens_cpu=[0],
+            extend_seq_lens_cpu=[64],
+        )
+        lang_model = SimpleNamespace(get_input_embeddings=lambda: Mock())
+
+        with (
+            patch("sglang.srt.managers.mm_utils.get_server_args", return_value=None),
+            patch(
+                "sglang.srt.managers.mm_utils.embed_mm_inputs",
+                side_effect=_boom,
+            ),
+            patch("torch.get_device_module", return_value=fake_dev_mod),
+        ):
+            with self.assertRaises(RuntimeError):
+                prepare_mm_inputs(
+                    forward_batch=forward_batch,
+                    language_model=lang_model,
+                    input_ids=torch.zeros(64, dtype=torch.long),
+                    kwargs={},
+                )
+
+        # Even though embed_mm_inputs raised, finally recorded the consuming stream event AFTER embed!
+        fake_event.record.assert_called_once_with(fake_stream)
+        self.assertEqual(call_order, [("embed", None), ("record", fake_stream)])
+        mm_inputs1.release_features()
+        gc.collect()
+        self.assertNotIn(slot1, pool._inflight)
+        self.assertEqual(len(pool._pending_free), 1)
+        fake_event.query.return_value = True
+        self.assertIsNotNone(pool.try_alloc(64 * 128 * 2))
 
 
 if __name__ == "__main__":
