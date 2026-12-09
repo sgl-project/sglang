@@ -553,13 +553,12 @@ class Step5AttnBackend(AttentionBackend):
             dtype=torch.int32,
             device=self.req_to_token_pool.req_to_token.device,
         )
-        history_bound = self.context_len
+        score_width = triton.cdiv(self.context_len, self.region_size)
         if fb.seq_lens_cpu is not None:
-            history_bound = min(int(fb.seq_lens_cpu.max()), history_bound)
+            max_seq_len = min(int(fb.seq_lens_cpu.max()), self.context_len)
+            score_width = max(1, (max_seq_len - 1) // self.region_size)
         return self._build_decode_metadata(
-            fb,
-            valid_rows=valid_rows,
-            score_width=max(1, triton.cdiv(history_bound, self.region_size)),
+            fb, valid_rows=valid_rows, score_width=score_width
         )
 
     def _build_decode_metadata(
