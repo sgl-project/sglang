@@ -320,15 +320,20 @@ def _resolve_dflash_lm_head_dtype(server_args: ServerArgs) -> None:
     if dtype is None:
         return
     platform = get_platform()
-    if dtype == "nvfp4" and (not cfg.device.startswith("cuda") or platform.is_hip):
-        raise ValueError(
-            "--speculative-dflash-lm-head-dtype nvfp4 requires an NVIDIA CUDA device."
-        )
-    if dtype == "fp8" and not (
-        (cfg.device.startswith("cuda") and not platform.is_hip) or platform.is_gfx95
+    if dtype == "nvfp4" and (
+        not cfg.device.startswith("cuda") or not platform.is_blackwell
     ):
         raise ValueError(
-            "--speculative-dflash-lm-head-dtype fp8 requires CUDA or ROCm gfx95x."
+            "--speculative-dflash-lm-head-dtype nvfp4 requires an NVIDIA "
+            "Blackwell (SM100+) CUDA device."
+        )
+    if dtype == "fp8" and not (
+        cfg.device.startswith("cuda")
+        and ((not platform.is_hip and platform.device_sm >= 89) or platform.is_gfx95)
+    ):
+        raise ValueError(
+            "--speculative-dflash-lm-head-dtype fp8 requires NVIDIA CUDA "
+            "SM89+ or ROCm gfx95x."
         )
 
 

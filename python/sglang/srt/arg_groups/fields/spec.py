@@ -187,9 +187,11 @@ class Spec(msgspec.Struct):
             help="DFLASH only. Online quantized dtype for the draft's projection through "
             "the shared target lm_head; quantized once before CUDA graph capture while "
             "leaving the target lm_head weight untouched in exact precision for "
-            "verification. 'nvfp4' repacks to Marlin W4A16 (~0.56 bytes/param, CUDA) "
-            "and 'fp8' uses per-row torch._scaled_mm (~1 byte/param, CUDA/gfx95x). "
-            "Default keeps the lm_head's own dtype.",
+            "verification. 'nvfp4' repacks to Marlin W4A16 (~0.56 bytes/param, "
+            "NVIDIA Blackwell SM100+) and 'fp8' uses per-row torch._scaled_mm "
+            "(~1 byte/param, NVIDIA CUDA SM89+ or ROCm gfx95x). Online target "
+            "weight updates are unsupported while enabled. Default keeps the "
+            "lm_head's own dtype.",
             choices=["fp8", "nvfp4"],
             resolvable=True,
         ),

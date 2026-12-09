@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 from functools import partial
-from typing import Iterable, Optional, Tuple
+from typing import TYPE_CHECKING, Iterable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -73,6 +73,9 @@ from sglang.srt.utils import (
     is_npu,
 )
 from sglang.srt.utils.device import get_compiler_backend
+
+if TYPE_CHECKING:
+    from sglang.srt.speculative.dflash_lm_head_quant import DFlashDraftLmHeadCache
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -1772,6 +1775,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         # The draft has no head of its own; the worker points this at the target's
         # before capture.
         self.lm_head: Optional[nn.Module] = None
+        self.draft_lm_head_cache: Optional[DFlashDraftLmHeadCache] = None
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES): under TP the ranks' candidates
         # travel in one all-gather and one kernel merges them and applies the transform.
         # The head's shard count is checked per call: the head is attached later.
@@ -1808,10 +1812,14 @@ class DFlash2DraftModel(DFlashDraftModel):
                     self.draft_config.output_multiplier,
                     self.draft_config.final_logit_softcapping,
                 ),
+                quant_cache=self.draft_lm_head_cache,
             )
             return ids, vals
         ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+            hidden,
+            self.lm_head,
+            self.candidate_selector.top_k,
+            quant_cache=self.draft_lm_head_cache,
         )
         return ids, self._transform_unary_logits(vals)
 

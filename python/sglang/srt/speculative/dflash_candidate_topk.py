@@ -20,7 +20,10 @@ from sglang.srt.layers.quantization.unquant import (
     get_bf16_gemm_backend,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.speculative.dflash_lm_head_quant import project_dflash_draft_lm_head
+from sglang.srt.speculative.dflash_lm_head_quant import (
+    DFlashDraftLmHeadCache,
+    project_dflash_draft_lm_head,
+)
 from sglang.srt.speculative.dflash_utils import is_dense_head_weight
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
@@ -51,13 +54,18 @@ logger = logging.getLogger(__name__)
 
 
 def _project_candidate_logits(
-    hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    *,
+    num_org: int,
+    use_quant_head: bool,
+    quant_cache: Optional[DFlashDraftLmHeadCache] = None,
 ) -> torch.Tensor:
     """Project draft hiddens through the target head, restricted to the org vocab."""
     if not use_quant_head:
         weight = lm_head.weight
         h = hidden.to(weight.dtype)
-        quant_logits = project_dflash_draft_lm_head(h, lm_head, num_org=num_org)
+        quant_logits = project_dflash_draft_lm_head(h, quant_cache, num_org=num_org)
         if quant_logits is not None:
             return quant_logits
         if muse_gfx95_like and not _is_gfx95 and h.dim() == 2:
@@ -159,6 +167,7 @@ def candidate_topk(
     *,
     with_partition: bool = False,
     merged_unary_transform: Optional[Tuple[float, Optional[float]]] = None,
+    quant_cache: Optional[DFlashDraftLmHeadCache] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Global top-k candidates from the target head: hidden [N, H] -> ids, vals [N, K],
     plus the full-vocabulary lse [N] fp32 under with_partition.
@@ -198,7 +207,11 @@ def candidate_topk(
     else:
         num_org = int(lm_head.shard_indices.num_org_elements)
     logits = _project_candidate_logits(
-        hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
+        hidden,
+        lm_head,
+        num_org=num_org,
+        use_quant_head=use_quant_head,
+        quant_cache=quant_cache,
     )
     if merged_unary_transform is not None and not tp and not with_partition:
         multiplier, softcap = merged_unary_transform

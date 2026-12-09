@@ -8,8 +8,9 @@ leaving ``lm_head.weight`` untouched in exact precision for target verification.
 from __future__ import annotations
 
 import logging
-from typing import Optional, Tuple
+from typing import Callable, Literal, Optional, Tuple
 
+import msgspec
 import torch
 from torch import nn
 
@@ -19,15 +20,56 @@ _FP8_DTYPE = torch.float8_e4m3fn
 _FP8_MAX = 448.0
 _NVFP4_MAX = float(torch.finfo(torch.float8_e4m3fn).max) * 6.0
 
+_ONLINE_WEIGHT_UPDATE_ERROR = (
+    "Online weight updates are not supported with "
+    "--speculative-dflash-lm-head-dtype: the draft model uses a quantized copy "
+    "of the target lm_head captured in CUDA graphs."
+)
 
-def _num_org_vocab(lm_head: nn.Module) -> int:
-    if getattr(lm_head, "tp_size", 1) == 1:
-        org = getattr(lm_head, "org_vocab_size", None)
-        return int(org) if org is not None else int(lm_head.weight.shape[0])
-    return int(lm_head.shard_indices.num_org_elements)
+
+class DFlashDraftLmHeadCache(msgspec.Struct, frozen=True):
+    """Prebuilt online-quantized copy of the target lm_head's original-vocab rows."""
+
+    mode: Literal["fp8", "nvfp4"]
+    num_org: int
+    hidden_size: int
+    # FP8 tensors (populated when mode == "fp8").
+    w_fp8: Optional[torch.Tensor] = None
+    w_scale_t: Optional[torch.Tensor] = None
+    # NVFP4 Marlin tensors + kernel (populated when mode == "nvfp4").
+    marlin_weight: Optional[torch.Tensor] = None
+    marlin_weight_scale: Optional[torch.Tensor] = None
+    marlin_weight_global_scale: Optional[torch.Tensor] = None
+    marlin_workspace: Optional[torch.Tensor] = None
+    marlin_apply: Optional[Callable[..., torch.Tensor]] = None
 
 
-def _fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+class _MarlinNVFP4Layer(nn.Module):
+    """Temporary container matching the fields ``prepare_nvfp4_layer_for_marlin`` mutates."""
+
+    def __init__(
+        self,
+        *,
+        output_size_per_partition: int,
+        input_size_per_partition: int,
+        params_dtype: torch.dtype,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        weight_global_scale: torch.Tensor,
+    ) -> None:
+        super().__init__()
+        self.output_size_per_partition = output_size_per_partition
+        self.input_size_per_partition = input_size_per_partition
+        self.params_dtype = params_dtype
+        self.weight = nn.Parameter(weight, requires_grad=False)
+        self.weight_scale = nn.Parameter(weight_scale, requires_grad=False)
+        self.weight_global_scale = nn.Parameter(
+            weight_global_scale, requires_grad=False
+        )
+        self.workspace: Optional[torch.Tensor] = None
+
+
+def fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Per-row (dim=-1) symmetric FP8 E4M3 quantization. Returns (fp8, fp32 scale [rows, 1])."""
     amax = x.abs().amax(dim=-1, keepdim=True).to(torch.float32).clamp_(min=1e-6)
     scale = amax / _FP8_MAX
@@ -35,26 +77,43 @@ def _fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return x_fp8, scale
 
 
-def _is_already_quantized(lm_head: nn.Module) -> bool:
-    quant_method = getattr(lm_head, "quant_method", None)
-    if quant_method is None:
-        return False
-    from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+def fp8_per_row_scaled_mm(
+    hidden: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scale_t: torch.Tensor,
+) -> torch.Tensor:
+    """Compute ``hidden @ w.T`` in per-row FP8 via ``torch._scaled_mm``."""
+    h_fp8, h_scale = fp8_quant_per_row(hidden)
+    return torch._scaled_mm(
+        h_fp8,
+        w_fp8.t(),
+        scale_a=h_scale,
+        scale_b=w_scale_t,
+        out_dtype=hidden.dtype,
+    )
 
-    return bool(should_apply_lm_head_quant_method(lm_head, quant_method))
+
+def _direct_weight_param(lm_head: nn.Module) -> Optional[torch.Tensor]:
+    for name, param in lm_head.named_parameters(recurse=False):
+        if name == "weight":
+            return param
+    return None
 
 
 def prepare_dflash_draft_lm_head(
-    lm_head: nn.Module, dtype: Optional[str]
-) -> Optional[dict]:
+    lm_head: nn.Module,
+    dtype: Optional[str],
+    *,
+    num_org: int,
+    is_quantized: bool = False,
+    has_org_vocab: Optional[bool] = None,
+) -> Optional[DFlashDraftLmHeadCache]:
     """Prebuild an online-quantized (nvfp4 Marlin W4A16 or fp8) copy of a dense target
     lm_head for DFLASH draft candidate projection, leaving lm_head.weight untouched for
     target verification. Must be called before CUDA graph capture."""
-    if dtype not in ("nvfp4", "fp8"):
+    if dtype not in ("nvfp4", "fp8") or is_quantized:
         return None
-    if _is_already_quantized(lm_head):
-        return None
-    weight = getattr(lm_head, "weight", None)
+    weight = _direct_weight_param(lm_head)
     if (
         weight is None
         or not weight.is_cuda
@@ -62,32 +121,36 @@ def prepare_dflash_draft_lm_head(
         or weight.ndim != 2
     ):
         return None
-    num_org = _num_org_vocab(lm_head)
-    w = weight[:num_org].contiguous()
-    n, k = int(w.shape[0]), int(w.shape[1])
-    if n <= 0 or k % 16 != 0:
+    k = int(weight.shape[1])
+    if k % 16 != 0:
         return None
-    version = (weight.data_ptr(), getattr(weight, "_version", None))
-    existing = getattr(lm_head, "_dflash_draft_lm_head_cache", None)
-    if (
-        existing is not None
-        and existing.get("mode") == dtype
-        and existing.get("shape") == (n, k)
-        and existing.get("version") == version
-    ):
-        return existing
+    global_has_org = (num_org > 0) if has_org_vocab is None else has_org_vocab
+    if not global_has_org:
+        return None
+
+    # Publish SGLang's derived-weight-cache marker on the target lm_head submodule so
+    # WeightUpdater rejects online weight updates uniformly across all TP ranks before
+    # mutating target weights (captured draft graphs hold pointers to the copy below).
+    lm_head._derived_weight_cache_error = _ONLINE_WEIGHT_UPDATE_ERROR
+
+    if num_org <= 0:
+        return None
+    w = weight[:num_org].contiguous()
+    n = int(w.shape[0])
+    if n <= 0:
+        return None
+
     if dtype == "fp8":
-        w_fp8, w_scale = _fp8_quant_per_row(w)
-        entry = {
-            "mode": "fp8",
-            "shape": (n, k),
-            "version": version,
-            "w_fp8": w_fp8,
-            "w_scale_t": w_scale.t().contiguous(),
-        }
-        lm_head._dflash_draft_lm_head_cache = entry
+        w_fp8, w_scale = fp8_quant_per_row(w)
+        cache = DFlashDraftLmHeadCache(
+            mode="fp8",
+            num_org=n,
+            hidden_size=k,
+            w_fp8=w_fp8,
+            w_scale_t=w_scale.t().contiguous(),
+        )
         logger.info("DFLASH draft lm_head online quantized to FP8 (%dx%d).", n, k)
-        return entry
+        return cache
 
     from flashinfer import SfLayout, nvfp4_quantize
 
@@ -102,22 +165,25 @@ def prepare_dflash_draft_lm_head(
     w_q, w_sf = nvfp4_quantize(w, w_global_scale_inv, sfLayout=SfLayout.layout_linear)
     w_sf_fp8 = w_sf.view(torch.float8_e4m3fn).reshape(n, k // 16).contiguous()
 
-    layer = nn.Module()
-    layer.output_size_per_partition = n
-    layer.input_size_per_partition = k
-    layer.params_dtype = w.dtype
-    layer.weight = nn.Parameter(w_q.contiguous(), requires_grad=False)
-    layer.weight_scale = nn.Parameter(w_sf_fp8, requires_grad=False)
-    layer.weight_global_scale = nn.Parameter(w_global_scale, requires_grad=False)
+    layer = _MarlinNVFP4Layer(
+        output_size_per_partition=n,
+        input_size_per_partition=k,
+        params_dtype=w.dtype,
+        weight=w_q.contiguous(),
+        weight_scale=w_sf_fp8,
+        weight_global_scale=w_global_scale,
+    )
     prepare_nvfp4_layer_for_marlin(layer)
-    entry = {
-        "mode": "nvfp4",
-        "shape": (n, k),
-        "version": version,
-        "layer": layer,
-        "apply": apply_fp4_marlin_linear,
-    }
-    lm_head._dflash_draft_lm_head_cache = entry
+    cache = DFlashDraftLmHeadCache(
+        mode="nvfp4",
+        num_org=n,
+        hidden_size=k,
+        marlin_weight=layer.weight,
+        marlin_weight_scale=layer.weight_scale,
+        marlin_weight_global_scale=layer.weight_global_scale,
+        marlin_workspace=layer.workspace,
+        marlin_apply=apply_fp4_marlin_linear,
+    )
     logger.info(
         "DFLASH draft lm_head online quantized to NVFP4 Marlin (%dx%d, %.1f MB).",
         n,
@@ -128,43 +194,40 @@ def prepare_dflash_draft_lm_head(
         )
         / 1e6,
     )
-    return entry
+    return cache
 
 
 def project_dflash_draft_lm_head(
-    hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int
+    hidden: torch.Tensor,
+    cache: Optional[DFlashDraftLmHeadCache],
+    *,
+    num_org: int,
 ) -> Optional[torch.Tensor]:
-    """Run the cached online-quantized DFLASH draft lm_head if prepared, else None."""
-    entry = getattr(lm_head, "_dflash_draft_lm_head_cache", None)
-    if entry is None or not hidden.is_cuda:
-        return None
-    weight = getattr(lm_head, "weight", None)
+    """Run the prepared online-quantized DFLASH draft lm_head if compatible, else None."""
     if (
-        weight is None
-        or entry["shape"] != (num_org, int(weight.shape[-1]))
-        or entry.get("version")
-        != (weight.data_ptr(), getattr(weight, "_version", None))
+        cache is None
+        or not hidden.is_cuda
+        or num_org != cache.num_org
+        or int(hidden.shape[-1]) != cache.hidden_size
     ):
         return None
-    if entry["mode"] == "nvfp4":
-        layer = entry["layer"]
-        return entry["apply"](
+    if cache.mode == "nvfp4":
+        assert (
+            cache.marlin_apply is not None
+            and cache.marlin_weight is not None
+            and cache.marlin_weight_scale is not None
+            and cache.marlin_weight_global_scale is not None
+            and cache.marlin_workspace is not None
+        )
+        return cache.marlin_apply(
             input=hidden.contiguous(),
-            weight=layer.weight,
-            weight_scale=layer.weight_scale,
-            weight_global_scale=layer.weight_global_scale,
-            workspace=layer.workspace,
-            size_n=num_org,
-            size_k=int(weight.shape[-1]),
+            weight=cache.marlin_weight,
+            weight_scale=cache.marlin_weight_scale,
+            weight_global_scale=cache.marlin_weight_global_scale,
+            workspace=cache.marlin_workspace,
+            size_n=cache.num_org,
+            size_k=cache.hidden_size,
             bias=None,
         )
-    if entry["mode"] == "fp8":
-        h_fp8, h_scale = _fp8_quant_per_row(hidden)
-        return torch._scaled_mm(
-            h_fp8,
-            entry["w_fp8"].t(),
-            scale_a=h_scale,
-            scale_b=entry["w_scale_t"],
-            out_dtype=hidden.dtype,
-        )
-    return None
+    assert cache.w_fp8 is not None and cache.w_scale_t is not None
+    return fp8_per_row_scaled_mm(hidden, cache.w_fp8, cache.w_scale_t)

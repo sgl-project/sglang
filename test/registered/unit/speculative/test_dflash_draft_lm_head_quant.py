@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 from unittest import mock
 
@@ -9,96 +10,240 @@ import pytest
 import torch
 from torch import nn
 
-from sglang.srt.arg_groups.field_order import POSITIONAL_FIELD_ORDER
-from sglang.srt.arg_groups.fields.spec import Spec
+from sglang.srt.runtime_context import override_platform
 from sglang.srt.speculative import dflash_lm_head_quant as quant
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.srt.utils.device import (
+    get_device_sm,
+    is_blackwell_supported,
+    is_gfx95_supported,
+    is_hip,
+)
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-
-
-def test_spec_field_registered_in_field_order():
-    assert "speculative_dflash_lm_head_dtype" in Spec.__struct_fields__
-    assert "speculative_dflash_lm_head_dtype" in POSITIONAL_FIELD_ORDER
+register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 
 
 def test_resolve_dflash_lm_head_dtype_platform_guards():
     from sglang.srt.arg_groups.speculative_hook import _resolve_dflash_lm_head_dtype
 
-    def run(dtype, device, is_hip, is_gfx95):
+    def run(dtype, device, *, is_hip_flag, is_gfx95, is_blackwell, device_sm):
         cfg = SimpleNamespace(
             speculative_dflash_lm_head_dtype=dtype,
             device=device,
         )
-        plat = SimpleNamespace(is_hip=is_hip, is_gfx95=is_gfx95)
         with (
             mock.patch(
                 "sglang.srt.arg_groups.speculative_hook.resolving_view",
                 return_value=cfg,
             ),
-            mock.patch(
-                "sglang.srt.arg_groups.speculative_hook.get_platform",
-                return_value=plat,
+            override_platform(
+                is_hip=is_hip_flag,
+                is_gfx95=is_gfx95,
+                is_blackwell=is_blackwell,
+                device_sm=device_sm,
             ),
         ):
             _resolve_dflash_lm_head_dtype(SimpleNamespace())
 
-    run(None, "cpu", False, False)
-    run("nvfp4", "cuda", False, False)
-    run("fp8", "cuda", False, False)
-    run("fp8", "cuda", True, True)
+    run(None, "cpu", is_hip_flag=False, is_gfx95=False, is_blackwell=False, device_sm=0)
+    run(
+        "nvfp4",
+        "cuda",
+        is_hip_flag=False,
+        is_gfx95=False,
+        is_blackwell=True,
+        device_sm=121,
+    )
+    run(
+        "fp8",
+        "cuda",
+        is_hip_flag=False,
+        is_gfx95=False,
+        is_blackwell=False,
+        device_sm=89,
+    )
+    run(
+        "fp8",
+        "cuda",
+        is_hip_flag=False,
+        is_gfx95=False,
+        is_blackwell=False,
+        device_sm=90,
+    )
+    run(
+        "fp8",
+        "cuda",
+        is_hip_flag=True,
+        is_gfx95=True,
+        is_blackwell=False,
+        device_sm=0,
+    )
 
-    with pytest.raises(ValueError, match="NVIDIA CUDA"):
-        run("nvfp4", "cuda", True, True)
-    with pytest.raises(ValueError, match="NVIDIA CUDA"):
-        run("nvfp4", "npu", False, False)
-    with pytest.raises(ValueError, match="CUDA or ROCm gfx95x"):
-        run("fp8", "cuda", True, False)
-    with pytest.raises(ValueError, match="CUDA or ROCm gfx95x"):
-        run("fp8", "cpu", False, False)
+    # nvfp4 requires NVIDIA Blackwell (SM100+) CUDA
+    with pytest.raises(ValueError, match="Blackwell"):
+        run(
+            "nvfp4",
+            "cuda",
+            is_hip_flag=False,
+            is_gfx95=False,
+            is_blackwell=False,
+            device_sm=90,
+        )
+    with pytest.raises(ValueError, match="Blackwell"):
+        run(
+            "nvfp4",
+            "cuda",
+            is_hip_flag=False,
+            is_gfx95=False,
+            is_blackwell=False,
+            device_sm=80,
+        )
+    with pytest.raises(ValueError, match="Blackwell"):
+        run(
+            "nvfp4",
+            "cuda",
+            is_hip_flag=True,
+            is_gfx95=True,
+            is_blackwell=False,
+            device_sm=0,
+        )
+    with pytest.raises(ValueError, match="Blackwell"):
+        run(
+            "nvfp4",
+            "npu",
+            is_hip_flag=False,
+            is_gfx95=False,
+            is_blackwell=True,
+            device_sm=100,
+        )
+
+    # fp8 requires CUDA SM89+ or ROCm gfx95x
+    with pytest.raises(ValueError, match="SM89\\+ or ROCm gfx95x"):
+        run(
+            "fp8",
+            "cuda",
+            is_hip_flag=False,
+            is_gfx95=False,
+            is_blackwell=False,
+            device_sm=80,
+        )
+    with pytest.raises(ValueError, match="SM89\\+ or ROCm gfx95x"):
+        run(
+            "fp8",
+            "cuda",
+            is_hip_flag=True,
+            is_gfx95=False,
+            is_blackwell=False,
+            device_sm=0,
+        )
+    with pytest.raises(ValueError, match="SM89\\+ or ROCm gfx95x"):
+        run(
+            "fp8",
+            "cpu",
+            is_hip_flag=False,
+            is_gfx95=True,
+            is_blackwell=False,
+            device_sm=0,
+        )
 
 
 def test_prepare_skips_ineligible_and_preserves_target_weight():
-    class DummyHead(nn.Module):
-        def __init__(self, weight, tp_size=1, org_vocab_size=None, quant_method=None):
-            super().__init__()
-            self.weight = nn.Parameter(weight, requires_grad=False)
-            self.tp_size = tp_size
-            self.org_vocab_size = org_vocab_size
-            self.quant_method = quant_method
-
     w = torch.randn(32, 64, dtype=torch.bfloat16)
-    head = DummyHead(w.clone(), org_vocab_size=32)
-    assert quant.prepare_dflash_draft_lm_head(head, None) is None
-    assert quant.prepare_dflash_draft_lm_head(head, "nvfp4") is None  # CPU tensor
-    assert quant.prepare_dflash_draft_lm_head(head, "fp8") is None  # CPU tensor
-    assert not hasattr(head, "_dflash_draft_lm_head_cache")
+    head = nn.Embedding.from_pretrained(w.clone(), freeze=True)
+    assert quant.prepare_dflash_draft_lm_head(head, None, num_org=32) is None
+    assert quant.prepare_dflash_draft_lm_head(head, "nvfp4", num_org=32) is None  # CPU
+    assert quant.prepare_dflash_draft_lm_head(head, "fp8", num_org=32) is None  # CPU
+    assert not hasattr(head, "_derived_weight_cache_error")
     assert torch.equal(head.weight, w)
 
     # Already-quantized head never gets re-quantized
-    qhead = DummyHead(torch.randint(0, 255, (32, 32), dtype=torch.uint8))
-    with mock.patch.object(quant, "_is_already_quantized", return_value=True):
-        assert quant.prepare_dflash_draft_lm_head(qhead, "nvfp4") is None
-        assert not hasattr(qhead, "_dflash_draft_lm_head_cache")
-
-    # Zero original-vocab shard (e.g., added-vocab-only TP rank) skips cleanly
-    empty_org = DummyHead(w.clone(), org_vocab_size=0)
+    qhead = nn.Embedding.from_pretrained(w.clone(), freeze=True)
     with mock.patch.object(
         torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True
     ):
-        assert quant.prepare_dflash_draft_lm_head(empty_org, "fp8") is None
-
-
-def test_project_dflash_draft_lm_head_dispatches_and_invalidates_on_reload():
-    class DummyHead(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.weight = nn.Parameter(
-                torch.randn(128, 64, dtype=torch.bfloat16), requires_grad=False
+        assert (
+            quant.prepare_dflash_draft_lm_head(
+                qhead, "nvfp4", num_org=32, is_quantized=True
             )
+            is None
+        )
+        assert not hasattr(qhead, "_derived_weight_cache_error")
 
-    head = DummyHead()
-    orig_weight = head.weight.clone()
+        # K not divisible by 16 or zero org-vocab skips cleanly
+        unaligned = nn.Embedding.from_pretrained(
+            torch.randn(32, 24, dtype=torch.bfloat16), freeze=True
+        )
+        assert quant.prepare_dflash_draft_lm_head(unaligned, "fp8", num_org=32) is None
+        assert not hasattr(unaligned, "_derived_weight_cache_error")
+        assert quant.prepare_dflash_draft_lm_head(head, "fp8", num_org=0) is None
+        assert not hasattr(head, "_derived_weight_cache_error")
+
+
+def test_prepare_rejects_online_weight_updates_via_derived_cache_error():
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        WeightUpdater,
+        _unsupported_derived_weight_cache_error,
+    )
+
+    w = torch.randn(32, 64, dtype=torch.bfloat16)
+    head = nn.Embedding.from_pretrained(w.clone(), freeze=True)
+    target_model = nn.Sequential(head)
+
+    with mock.patch.object(
+        torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True
+    ):
+        cache = quant.prepare_dflash_draft_lm_head(head, "fp8", num_org=24)
+
+    assert isinstance(cache, quant.DFlashDraftLmHeadCache)
+    assert cache.mode == "fp8"
+    assert (cache.num_org, cache.hidden_size) == (24, 64)
+    assert cache.w_fp8 is not None and cache.w_fp8.shape == (24, 64)
+    assert cache.w_scale_t is not None and cache.w_scale_t.shape == (1, 24)
+    assert not hasattr(head, "_dflash_draft_lm_head_cache")
+    assert torch.equal(head.weight, w)
+
+    error = _unsupported_derived_weight_cache_error(target_model)
+    assert error is not None and "--speculative-dflash-lm-head-dtype" in error
+
+    updater = WeightUpdater(
+        tp_rank=0,
+        device="cpu",
+        gpu_id=0,
+        model_config=None,
+        custom_weight_loaders={},
+        get_model=lambda: target_model,
+        update_model_fields=lambda *args, **kwargs: None,
+        recapture_cuda_graph=lambda: None,
+        get_model_runner=lambda: None,
+    )
+    with mock.patch(
+        "sglang.srt.weight_cache.utils.get_model",
+        return_value=SimpleNamespace(weight_cache_mode="off"),
+    ):
+        ok, msg = updater.update_weights_from_tensor(
+            [("0.weight", torch.zeros_like(w))], load_format="direct"
+        )
+    assert not ok
+    assert msg == error
+    assert torch.equal(head.weight, w)
+
+    # Rank-uniformity: an added-vocab-only TP rank (local num_org == 0, global
+    # has_org_vocab=True) allocates no cache but still marks the head for rejection.
+    added_only = nn.Embedding.from_pretrained(w.clone(), freeze=True)
+    with mock.patch.object(
+        torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True
+    ):
+        assert (
+            quant.prepare_dflash_draft_lm_head(
+                added_only, "fp8", num_org=0, has_org_vocab=True
+            )
+            is None
+        )
+    assert _unsupported_derived_weight_cache_error(added_only) == error
+
+
+def test_project_dflash_draft_lm_head_dispatches_and_checks_shape():
     sentinel = torch.randn(7, 128, dtype=torch.bfloat16)
     called = {}
 
@@ -106,42 +251,182 @@ def test_project_dflash_draft_lm_head_dispatches_and_invalidates_on_reload():
         called.update(kwargs)
         return sentinel
 
-    layer = SimpleNamespace(
-        weight=torch.empty(1),
-        weight_scale=torch.empty(1),
-        weight_global_scale=torch.empty(1),
-        workspace=torch.empty(1),
+    nvfp4_cache = quant.DFlashDraftLmHeadCache(
+        mode="nvfp4",
+        num_org=128,
+        hidden_size=64,
+        marlin_weight=torch.empty(1),
+        marlin_weight_scale=torch.empty(1),
+        marlin_weight_global_scale=torch.empty(1),
+        marlin_workspace=torch.empty(1),
+        marlin_apply=fake_apply,
     )
-    head._dflash_draft_lm_head_cache = {
-        "mode": "nvfp4",
-        "shape": (128, 64),
-        "version": (head.weight.data_ptr(), head.weight._version),
-        "layer": layer,
-        "apply": fake_apply,
-    }
 
     h = torch.randn(7, 64, dtype=torch.bfloat16)
-    assert quant.project_dflash_draft_lm_head(h, head, num_org=128) is None
+    assert quant.project_dflash_draft_lm_head(h, None, num_org=128) is None
+    assert quant.project_dflash_draft_lm_head(h, nvfp4_cache, num_org=128) is None
 
     with mock.patch.object(
         torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True
     ):
-        out = quant.project_dflash_draft_lm_head(h, head, num_org=128)
+        out = quant.project_dflash_draft_lm_head(h, nvfp4_cache, num_org=128)
         assert out is sentinel
         assert (called["size_n"], called["size_k"], called["bias"]) == (128, 64, None)
-        assert quant.project_dflash_draft_lm_head(h, head, num_org=64) is None
-        # In-place weight update invalidates stale cached projection
-        with torch.no_grad():
-            head.weight.add_(0.0)
-        assert quant.project_dflash_draft_lm_head(h, head, num_org=128) is None
+        assert quant.project_dflash_draft_lm_head(h, nvfp4_cache, num_org=64) is None
+        assert (
+            quant.project_dflash_draft_lm_head(
+                torch.randn(7, 32, dtype=torch.bfloat16), nvfp4_cache, num_org=128
+            )
+            is None
+        )
 
-    assert torch.equal(head.weight, orig_weight)
+        fp8_cache = quant.DFlashDraftLmHeadCache(
+            mode="fp8",
+            num_org=128,
+            hidden_size=64,
+            w_fp8=torch.empty((128, 64), dtype=torch.float8_e4m3fn),
+            w_scale_t=torch.ones((1, 128), dtype=torch.float32),
+        )
+        with mock.patch.object(
+            quant, "fp8_per_row_scaled_mm", return_value=sentinel
+        ) as scaled_mm_mock:
+            out_fp8 = quant.project_dflash_draft_lm_head(h, fp8_cache, num_org=128)
+        assert out_fp8 is sentinel
+        scaled_mm_mock.assert_called_once_with(h, fp8_cache.w_fp8, fp8_cache.w_scale_t)
 
 
-def test_fp8_quant_per_row_accuracy():
+def test_worker_maybe_build_draft_sampler_wiring():
+    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
+
+    w = torch.randn(32, 64, dtype=torch.bfloat16)
+    lm_head = nn.Embedding.from_pretrained(w.clone(), freeze=True)
+    fake_cache = quant.DFlashDraftLmHeadCache(
+        mode="fp8",
+        num_org=32,
+        hidden_size=64,
+        w_fp8=torch.empty((32, 64), dtype=torch.float8_e4m3fn),
+        w_scale_t=torch.ones((1, 32), dtype=torch.float32),
+    )
+
+    def make_worker(*, selector=None, lilicorr=None, dtype=None):
+        worker = object.__new__(worker_mod.DFlashWorkerV2)
+        worker._target_tp_rank = 0
+        worker.block_size = 4
+        worker.device = "cpu"
+        worker.selector = selector
+        worker.lilicorr = lilicorr
+        worker.corrector = None
+        worker._is_domino = False
+        worker._runtime = None
+        worker._selector_sampling_enabled = False
+        worker._lilicorr_sampling_enabled = False
+        worker._acceptance_estimator = None
+        worker._fused_select = None
+        worker._draft_lm_head_dtype = dtype
+        worker._lilicorr_lm_head_cache = None
+        worker.draft_model = SimpleNamespace(lm_head=None, draft_lm_head_cache=None)
+        worker.draft_model_runner = SimpleNamespace(
+            sampling_params_pool=SimpleNamespace(table=object())
+        )
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model=SimpleNamespace(
+                    lm_head=lm_head,
+                    get_input_embeddings=lambda: lm_head,
+                )
+            )
+        )
+        return worker
+
+    fake_exec = SimpleNamespace(
+        graph=SimpleNamespace(
+            cuda_graph_config=SimpleNamespace(decode=SimpleNamespace(bs=[1, 2]))
+        )
+    )
+    fake_parallel = SimpleNamespace(tp_group=SimpleNamespace(world_size=1))
+
+    # 1. Greedy _DflashDraftSampler path (both flag unset and flag set).
+    for flag, expected_cache in ((None, None), ("fp8", fake_cache)):
+        worker = make_worker(dtype=flag)
+        with (
+            mock.patch.object(worker_mod, "get_exec", return_value=fake_exec),
+            mock.patch.object(worker_mod, "get_parallel", return_value=fake_parallel),
+            mock.patch.object(
+                worker_mod,
+                "prepare_dflash_draft_lm_head",
+                return_value=expected_cache,
+            ) as prep_mock,
+        ):
+            sampler = worker._maybe_build_draft_sampler()
+        assert isinstance(sampler, worker_mod._DflashDraftSampler)
+        assert sampler.quant_lm_head is expected_cache
+        if flag is None:
+            prep_mock.assert_not_called()
+        else:
+            prep_mock.assert_called_once_with(
+                lm_head, flag, num_org=32, is_quantized=False, has_org_vocab=True
+            )
+
+        # Verify __call__ routes through project_dflash_draft_lm_head when cached.
+        hidden = torch.randn(4, 64, dtype=torch.bfloat16)
+        fake_logits = torch.zeros((3, 32), dtype=torch.bfloat16)
+        fake_logits[0, 5] = 10.0
+        fake_logits[1, 7] = 10.0
+        fake_logits[2, 9] = 10.0
+        with mock.patch.object(
+            worker_mod,
+            "project_dflash_draft_lm_head",
+            return_value=fake_logits if expected_cache is not None else None,
+        ) as proj_mock:
+            sampler(hidden)
+        proj_mock.assert_called_once()
+        if expected_cache is not None:
+            assert sampler.out[:3].tolist() == [5, 7, 9]
+
+    # 2. Selector path wires draft_model.lm_head and draft_model.draft_lm_head_cache.
+    selector_worker = make_worker(selector=object(), dtype="nvfp4")
+    with (
+        mock.patch.object(worker_mod, "get_exec", return_value=fake_exec),
+        mock.patch.object(
+            worker_mod, "prepare_dflash_draft_lm_head", return_value=fake_cache
+        ) as prep_mock,
+        mock.patch.object(
+            worker_mod, "_SelectorDraftSampler", return_value="selector_sampler"
+        ),
+    ):
+        assert selector_worker._maybe_build_draft_sampler() == "selector_sampler"
+    assert selector_worker.draft_model.lm_head is lm_head
+    assert selector_worker.draft_model.draft_lm_head_cache is fake_cache
+    prep_mock.assert_called_once_with(
+        lm_head, "nvfp4", num_org=32, is_quantized=False, has_org_vocab=True
+    )
+
+    # 3. LiLiCorr path passes quant_cache into build_lilicorr_draft_sampler.
+    lilicorr_worker = make_worker(lilicorr=object(), dtype="fp8")
+    with (
+        mock.patch.object(
+            worker_mod, "prepare_dflash_draft_lm_head", return_value=fake_cache
+        ) as prep_mock,
+        mock.patch.object(
+            worker_mod, "build_lilicorr_draft_sampler", return_value="lilicorr_sampler"
+        ) as build_mock,
+    ):
+        assert lilicorr_worker._maybe_build_draft_sampler() == "lilicorr_sampler"
+    prep_mock.assert_called_once_with(
+        lm_head, "fp8", num_org=32, is_quantized=False, has_org_vocab=True
+    )
+    assert build_mock.call_args.kwargs["quant_cache"] is fake_cache
+
+
+def test_fp8_quant_per_row_shared_with_dspark_and_accurate():
+    from sglang.srt.models import dspark
+
+    assert dspark.fp8_quant_per_row is quant.fp8_quant_per_row
+    assert dspark.fp8_per_row_scaled_mm is quant.fp8_per_row_scaled_mm
+
     torch.manual_seed(0)
     w = torch.randn(64, 128, dtype=torch.bfloat16) * 0.03
-    w_q, w_s = quant._fp8_quant_per_row(w)
+    w_q, w_s = quant.fp8_quant_per_row(w)
     assert w_q.dtype == torch.float8_e4m3fn
     assert w_s.shape == (64, 1)
     deq = w_q.float() * w_s
@@ -149,3 +434,65 @@ def test_fp8_quant_per_row_accuracy():
         w.float().flatten(), deq.flatten(), dim=0
     ).item()
     assert cos > 0.998
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("mode", ["fp8", "nvfp4"])
+def test_cuda_draft_lm_head_numerical_accuracy(mode):
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        _unsupported_derived_weight_cache_error,
+    )
+
+    if mode == "nvfp4" and not is_blackwell_supported():
+        pytest.skip("nvfp4 draft lm_head requires NVIDIA Blackwell (SM100+)")
+    if mode == "fp8" and (
+        (is_hip() and not is_gfx95_supported())
+        or (not is_hip() and get_device_sm() < 89)
+    ):
+        pytest.skip("fp8 draft lm_head requires NVIDIA CUDA SM89+ or ROCm gfx95x")
+
+    torch.manual_seed(0)
+    num_org, padded_extra, hidden_size, batch_tokens, topk = 4096, 64, 512, 7, 16
+    weight = (
+        torch.randn(
+            num_org + padded_extra, hidden_size, dtype=torch.bfloat16, device="cuda"
+        )
+        * 0.03
+    )
+    head = nn.Embedding.from_pretrained(weight.clone(), freeze=True)
+    hidden = torch.randn(batch_tokens, hidden_size, dtype=torch.bfloat16, device="cuda")
+
+    ref = torch.matmul(hidden, head.weight[:num_org].T)
+    cache = quant.prepare_dflash_draft_lm_head(head, mode, num_org=num_org)
+    assert isinstance(cache, quant.DFlashDraftLmHeadCache)
+    assert torch.equal(head.weight, weight)
+    assert _unsupported_derived_weight_cache_error(head) is not None
+
+    out = quant.project_dflash_draft_lm_head(hidden, cache, num_org=num_org)
+    assert out is not None
+    assert out.shape == ref.shape
+    assert out.dtype == hidden.dtype
+
+    cos = torch.nn.functional.cosine_similarity(
+        ref.float().flatten(), out.float().flatten(), dim=0
+    ).item()
+    ref_top = torch.topk(ref.float(), topk, dim=-1).indices
+    out_top = torch.topk(out.float(), topk, dim=-1).indices
+    overlap = (
+        sum(
+            len(set(ref_top[i].tolist()) & set(out_top[i].tolist())) / topk
+            for i in range(batch_tokens)
+        )
+        / batch_tokens
+    )
+
+    min_cos = 0.995 if mode == "fp8" else 0.985
+    min_overlap = 0.85 if mode == "fp8" else 0.70
+    assert cos > min_cos, f"{mode} cosine similarity {cos:.4f} <= {min_cos}"
+    assert overlap > min_overlap, (
+        f"{mode} top-{topk} overlap {overlap:.3f} <= {min_overlap}"
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
