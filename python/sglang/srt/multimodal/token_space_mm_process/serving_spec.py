@@ -16,6 +16,10 @@ class TokenSpaceServingSpec:
     models: tuple[str, ...] = ()
     # Media IO threads when neither --mm-io-worker-num nor SGLANG_IO_WORKERS is set.
     auto_mm_io_worker_num: int = 4
+    # Whether appending media leaves earlier model inputs and positions unchanged.
+    supports_causal_image_positions: bool = True
+    # Modalities whose locally derived positions support causal media KV reuse.
+    causal_media_prefix_modalities: frozenset = frozenset()
     # Device every medium of a video request preprocesses and decodes on, unless
     # mm_process_config sets video_preprocessing_device; None keeps the defaults.
     video_preprocessing_device: Optional[str] = None

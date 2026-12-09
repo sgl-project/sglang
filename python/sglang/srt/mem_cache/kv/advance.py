@@ -26,6 +26,8 @@ class TrackingAdvance(msgspec.Struct, frozen=True, kw_only=True):
     last_position: Optional[int] = None
     next_position: Optional[int] = None
     preserve_previous: bool = False
+    # The other slot's checkpoint can no longer be named.
+    forget_previous: bool = False
     release_positions: Tuple[int, ...] = ()
 
 
@@ -42,6 +44,36 @@ def advance_tracking(storage, req, update: TrackingAdvance) -> None:
         kv.mamba_last_track_idx = update.last_position
     if update.next_position is not None:
         kv.mamba_next_track_idx = update.next_position
+    if update.forget_previous:
+        kv.mamba_prev_track_seqlen = None
+
+
+def tracking_up_to(table: ReqToTokenPool, kv, up_to: int) -> TrackingAdvance:
+    """The tracking of a record cut at ``up_to`` while a forward may still be in
+    flight: its latest checkpoint at or before ``up_to``, or none. That forward
+    may write the other slot, so only the kept checkpoint stays named."""
+    position = kv.mamba_last_track_idx
+    if kv.mamba_ping_pong_track_buffer is None or position is None:
+        return TrackingAdvance()
+    last_len = kv.mamba_last_track_seqlen
+    if last_len is None or last_len <= up_to:
+        return TrackingAdvance(forget_previous=True)
+    other = table.get_mamba_ping_pong_other_idx(position)
+    prev_len = kv.mamba_prev_track_seqlen
+    if (
+        other == position
+        or kv.mamba_ping_pong_empty[other]
+        or prev_len is None
+        or prev_len > up_to
+    ):
+        return TrackingAdvance(boundary=None, forget_previous=True)
+    # The next checkpoint overwrites the one dropped.
+    return TrackingAdvance(
+        boundary=prev_len,
+        last_position=other,
+        next_position=position,
+        forget_previous=True,
+    )
 
 
 def coalesce_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
