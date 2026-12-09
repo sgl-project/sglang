@@ -75,7 +75,7 @@ def _eagle_enabled(_: JitPrewarmInputs) -> bool:
 def _activation_enabled(inputs: JitPrewarmInputs) -> bool:
     model = inputs.model_config
     return getattr(
-        model.hf_text_config, "hidden_act", None
+        getattr(model, "hf_text_config", None), "hidden_act", None
     ) == "silu" and model.dtype in (torch.bfloat16, torch.float16)
 
 
