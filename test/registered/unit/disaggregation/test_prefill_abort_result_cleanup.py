@@ -384,7 +384,7 @@ class TestEarlySentLastChunkResult(CustomTestCase):
             self.assertIn(req, scheduler.disagg_prefill_deferred_frees)
         for scheduler, req, storage in stages:  # the consensus release
             scheduler._apply_deferred_frees(req)
-            storage.free_token_rows.assert_called_once_with(dup)
+            storage.free_token_rows.assert_called_once_with(dup, rotation_base=None)
             self.assertFalse(scheduler.disagg_prefill_deferred_frees)
 
     def test_inflight_release_applies_held_frees_first(self):
