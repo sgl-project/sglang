@@ -188,8 +188,6 @@ GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG = {
     "prefill_envs": GLM_5_3_FLASH_PD_SEP_PREFILL_ENVS,
     "decode_envs": GLM_5_3_FLASH_PD_SEP_DECODE_ENVS,
     "router_args": [
-        "--policy",
-        "round_robin",
         "--request-timeout-secs",
         7200,
         "--retry-max-attempts",
