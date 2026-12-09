@@ -6,9 +6,11 @@ decision must instead pick a choice that is valid for any size.
 """
 
 import unittest
+from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.attention.fla import fused_norm_gate
 from sglang.kernels.ops.attention.fla.chunk_delta_h import _chunk_count_bucket
 from sglang.kernels.ops.attention.fla.fused_norm_gate import (
     _is_statically_noncontiguous,
@@ -59,25 +61,46 @@ class TestFLALaunchDecisionsUnderCompile(CustomTestCase):
         torch.testing.assert_close(compiled(_unbacked(2)), torch.zeros(2))
 
     def test_norm_gate_tile_keeps_32_rows_for_an_unresolved_row_count(self):
-        """With or without PDL, a row count of six local heads times an
-        unbacked token count selects the 32-row tile."""
-        for use_pdl in (False, True):
-            for activation in ("sigmoid", "swish"):
-                with self.subTest(use_pdl=use_pdl, activation=activation):
-                    torch._dynamo.reset()
+        """A row count of six local heads times an unbacked token count
+        selects the 32-row tile."""
+        for activation in ("sigmoid", "swish"):
+            with self.subTest(activation=activation):
+                torch._dynamo.reset()
 
-                    def choose_tile(tokens, use_pdl=use_pdl, activation=activation):
-                        use_bt8 = _uses_eight_row_tile(
-                            tokens.shape[0] * 6,
-                            use_pdl=use_pdl,
-                            is_rms_norm=True,
-                            activation=activation,
-                        )
-                        return torch.full((1,), 8 if use_bt8 else 32)
+                def choose_tile(tokens, activation=activation):
+                    use_bt8 = _uses_eight_row_tile(
+                        tokens.shape[0] * 6, is_rms_norm=True, activation=activation
+                    )
+                    return torch.full((1,), 8 if use_bt8 else 32)
 
-                    self.assertEqual(_compile(choose_tile)(_unbacked(5)).item(), 32)
+                self.assertEqual(_compile(choose_tile)(_unbacked(5)).item(), 32)
 
-    def test_norm_gate_tile_boundaries_with_pdl(self):
+    def test_norm_gate_without_pdl_skips_the_eight_row_tile_checks(self):
+        """Without PDL the tile stays at 32 rows before any architecture or
+        row-count check runs."""
+        x = torch.zeros(64, 128, dtype=torch.bfloat16)
+        launches = []
+        kernel = mock.MagicMock()
+        kernel.__getitem__.side_effect = lambda grid: (
+            lambda **kwargs: launches.append((grid, kwargs["BT"]))
+        )
+        arch = mock.MagicMock()
+        with (
+            mock.patch.object(
+                fused_norm_gate, "is_arch_support_pdl", return_value=False
+            ),
+            mock.patch.object(fused_norm_gate, "current_arch", arch),
+            mock.patch.object(fused_norm_gate, "_uses_eight_row_tile") as tile,
+            mock.patch.object(fused_norm_gate, "layer_norm_gated_fwd_kernel", kernel),
+        ):
+            fused_norm_gate.layer_norm_gated_fwd(
+                x, x, None, None, activation="sigmoid", is_rms_norm=True
+            )
+        arch.assert_not_called()
+        tile.assert_not_called()
+        self.assertEqual(launches, [((2,), 32)])
+
+    def test_norm_gate_tile_boundaries(self):
         for rows, is_rms_norm, activation, expected in (
             (7, True, "sigmoid", False),
             (8, True, "sigmoid", True),
@@ -93,18 +116,10 @@ class TestFLALaunchDecisionsUnderCompile(CustomTestCase):
             ):
                 self.assertEqual(
                     _uses_eight_row_tile(
-                        rows,
-                        use_pdl=True,
-                        is_rms_norm=is_rms_norm,
-                        activation=activation,
+                        rows, is_rms_norm=is_rms_norm, activation=activation
                     ),
                     expected,
                 )
-        self.assertFalse(
-            _uses_eight_row_tile(
-                64, use_pdl=False, is_rms_norm=True, activation="swish"
-            )
-        )
 
     def test_norm_gate_copies_a_gate_whose_contiguity_is_symbolic(self):
         self.assertFalse(_is_statically_noncontiguous(torch.zeros(1, 3, 8)))
