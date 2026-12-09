@@ -3577,6 +3577,7 @@ class DeepseekSparseAttnBackend(
                     and not forward_batch.reuse_dsa_topk_indices
                     else None
                 ),
+                use_split_topk_lengths=True,
             )
         elif dsa_impl == "triton":
             # CUDA keeps upstream's dispatch: #43735 wires DCP to the trtllm
@@ -4538,6 +4539,8 @@ class DeepseekSparseAttnBackend(
         page_table_1: torch.Tensor,
         sm_scale: float,
         topk_lengths: Optional[torch.Tensor] = None,
+        *,
+        use_split_topk_lengths: bool = False,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
 
@@ -4567,6 +4570,7 @@ class DeepseekSparseAttnBackend(
                 if topk_lengths is not None and topk_lengths.shape[0] == q_all.shape[0]
                 else None
             ),
+            use_split_topk_lengths=use_split_topk_lengths,
         ).squeeze(0)
 
     def _forward_triton_decode(

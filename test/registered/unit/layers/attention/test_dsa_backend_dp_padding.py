@@ -260,8 +260,10 @@ class TestDSABackendDPPadding(CustomTestCase):
         launches = []
         kernel = ModuleType("sglang.kernels.ops.attention.dsa.tilelang_kernel")
 
-        def fake_sparse_fwd(*, q, indices, topk_lengths, **kwargs):
-            launches.append((indices, topk_lengths))
+        def fake_sparse_fwd(
+            *, q, indices, topk_lengths, use_split_topk_lengths, **kwargs
+        ):
+            launches.append((indices, topk_lengths, use_split_topk_lengths))
             return q.unsqueeze(0)
 
         kernel.tilelang_sparse_fwd = fake_sparse_fwd
@@ -279,9 +281,10 @@ class TestDSABackendDPPadding(CustomTestCase):
                         SimpleNamespace(reuse_dsa_topk_indices=reused),
                         topk_indices=indices,
                     )
-                    (page_table, launch_lengths) = launches.pop()
+                    page_table, launch_lengths, split_lengths_enabled = launches.pop()
                     torch.testing.assert_close(page_table[:, 0, :seed_len], indices)
                     self.assertIs(launch_lengths, expected_lengths)
+                    self.assertTrue(split_lengths_enabled)
 
     def test_rejects_metadata_larger_than_physical_batch(self):
         with (

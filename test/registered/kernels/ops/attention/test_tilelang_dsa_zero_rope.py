@@ -201,6 +201,72 @@ class TestTileLangDSAZeroRope(CustomTestCase):
                 torch.testing.assert_close(captured, actual, atol=0, rtol=0)
 
     @unittest.skipUnless(is_sm90_supported(), "TileLang bounded top-k path uses SM90")
+    def test_cuda_bf16_bounded_split_matches_fixed_on_graph_replay(self):
+        from sglang.kernels.ops.attention.dsa import tilelang_kernel
+
+        tokens, heads, d_v, topk, kv_len = 64, 8, 512, 2112, 4096
+        torch.manual_seed(42)
+        q = torch.randn(tokens, heads, d_v, device="cuda", dtype=torch.bfloat16)
+        kv = torch.randn(kv_len, 1, d_v, device="cuda", dtype=torch.bfloat16)
+        ids = torch.randint(kv_len, (tokens, 1, topk), device="cuda", dtype=torch.int32)
+        cols = torch.arange(topk, device="cuda")
+        indices = torch.empty_like(ids)
+        lengths = torch.empty(tokens, device="cuda", dtype=torch.int32)
+        scale = 0.0625
+        partial_inputs = (q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0))
+        fixed_partial = tilelang_kernel.sparse_mla_fwd_decode_partial(
+            heads, d_v, 0, topk, sm_scale=scale
+        )
+        bounded_partial = tilelang_kernel.sparse_mla_fwd_decode_partial(
+            heads, d_v, 0, topk, sm_scale=scale, use_topk_lengths=True
+        )
+
+        def write_indices(values):
+            values = torch.tensor(values, dtype=lengths.dtype, device=lengths.device)
+            lengths.copy_(values.repeat(tokens // values.numel()))
+            indices.copy_(ids.masked_fill(cols >= lengths[:, None, None], -1))
+
+        def bounded():
+            return tilelang_kernel.tilelang_sparse_fwd(
+                q, kv, indices, scale, d_v, lengths, use_split_topk_lengths=True
+            )
+
+        write_indices([0, 1, 63, 64, 65, 2048, 2049, 2051])
+        with mock.patch.object(
+            tilelang_kernel,
+            "sparse_mla_fwd_decode_partial",
+            wraps=tilelang_kernel.sparse_mla_fwd_decode_partial,
+        ) as partial_factory:
+            bounded()
+        self.assertTrue(partial_factory.call_args.kwargs["use_topk_lengths"])
+        bounded_partial(*partial_inputs, lengths)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            partial, lse = bounded_partial(*partial_inputs, lengths)
+            captured = bounded()
+
+        for values in (
+            [0, 1, 63, 64, 65, 2048, 2049, 2051],
+            [257, 256, 127, 131, 2048, 2051, 1, 0],
+        ):
+            write_indices(values)
+            expected_partial, expected_lse = fixed_partial(*partial_inputs)
+            expected = tilelang_kernel.tilelang_sparse_fwd(q, kv, indices, scale, d_v)
+            graph.replay()
+            self.assertTrue(
+                torch.equal(
+                    partial.view(torch.int16), expected_partial.view(torch.int16)
+                )
+            )
+            self.assertTrue(
+                torch.equal(lse.view(torch.int32), expected_lse.view(torch.int32))
+            )
+            self.assertTrue(
+                torch.equal(captured.view(torch.int16), expected.view(torch.int16))
+            )
+
+    @unittest.skipUnless(is_sm90_supported(), "TileLang bounded top-k path uses SM90")
     def test_cuda_bf16_topk_lengths_change_on_graph_replay(self):
         from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
 
