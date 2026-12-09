@@ -1548,6 +1548,7 @@ class HiCacheController:
                     batch_host_indices,
                     HiCacheStorageExtraInfo(prefix_keys=pk),
                     kv_derived_transfers,
+                    skip_sidecar_after_stop=True,
                 )
             except Exception:
                 logger.exception(
@@ -1654,6 +1655,8 @@ class HiCacheController:
         batch_host_indices: torch.Tensor,
         extra_info: HiCacheStorageExtraInfo,
         kv_derived_transfers: List[PoolTransfer],
+        *,
+        skip_sidecar_after_stop: bool = False,
     ) -> int:
         """Read a single batch from KV and KV-derived pools (e.g. indexer pool).
 
@@ -1661,6 +1664,10 @@ class HiCacheController:
         clamp to the minimal number of hits.
 
         Here, "batch" means a single unit of L3 read, not a "batch" in model forward.
+
+        With skip_sidecar_after_stop (msfp kvpool-l3-pario batches), a stop event
+        or termination seen after the KV read skips the KV-derived sidecar read
+        and the batch counts as incomplete (0 hits).
         """
         # Read from KV pool.
         kv_hits = self.page_get_func(
@@ -1678,6 +1685,10 @@ class HiCacheController:
                 )
                 for transfer in kv_derived_transfers
             ]
+            if skip_sidecar_after_stop and (
+                operation.is_terminated() or self.storage_stop_event.is_set()
+            ):
+                return 0
             sidecar_results = self.storage_backend.batch_get_v2(
                 current_kv_derived_transfers, extra_info=extra_info
             )
