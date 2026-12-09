@@ -9,7 +9,7 @@ minimizes the slowest stage's cost x speed factor, then the sum of squares of th
 stage costs. The split replaces the default one through SGLANG_PP_LAYER_PARTITION,
 which the model reads when it builds its layer range. A feasible default split is
 kept unless the predicted slowest-stage gain reaches min_gain (default 1%), to avoid
-moving layer ranges for burn noise. All ranks of one boot always agree.
+moving layer ranges for small predicted gains. All ranks of one boot always agree.
 
 Layer costs are uniform unless a cost model (SGLANG_PP_PARTITION_AUTO_COST_MODEL)
 gives a cost per layer kind. Kinds distinguish full, linear and sliding attention and layers without attention.
