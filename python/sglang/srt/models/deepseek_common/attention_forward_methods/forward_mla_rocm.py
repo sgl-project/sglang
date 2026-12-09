@@ -25,6 +25,7 @@ from sglang.srt.layers.dcp import (
     all_gather_q_for_mla_decode,
     cp_lse_ag_out_rs_mla,
     dcp_a2a_lse_reduce,
+    dcp_push_combine_reduce,
 )
 from sglang.srt.layers.dcp.layout import (
     dcp_projects_before_merge,
@@ -1280,13 +1281,25 @@ class DeepseekMLARocmForwardMixin:
                     # Project-before-merge: the LSE merge is linear in the
                     # partial output, so V-project every group head first and
                     # exchange v_head_dim instead of kv_lora_rank per head.
-                    attn_bmm_output = dcp_a2a_lse_reduce(
-                        self._dcp_project_partials(attn_output),
-                        lse.contiguous(),
+                    projected = self._dcp_project_partials(attn_output)
+                    lse = lse.contiguous()
+                    # One kernel pushes the peers' heads into their
+                    # CustomAllReduceV2 push slots and combines this rank's by
+                    # LSE; None when the push plane is off or too small.
+                    attn_bmm_output = dcp_push_combine_reduce(
+                        projected,
+                        lse,
                         get_parallel().dcp_group,
                         is_lse_base_on_e=is_lse_base_on_e,
-                        comm_backend=dcp_comm_backend,
-                    ).flatten(1, 2)
+                    )
+                    if attn_bmm_output is None:
+                        attn_bmm_output = dcp_a2a_lse_reduce(
+                            projected,
+                            lse,
+                            get_parallel().dcp_group,
+                            is_lse_base_on_e=is_lse_base_on_e,
+                            comm_backend=dcp_comm_backend,
+                        ).flatten(1, 2)
                     output, _ = self.o_proj(attn_bmm_output)
                     if self.next_skip_topk is None:
                         return output
