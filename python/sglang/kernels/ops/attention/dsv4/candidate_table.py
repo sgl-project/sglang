@@ -3,7 +3,7 @@ sorted, page-transformed block table and DeepGEMM's schedule for it."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 import torch
 
@@ -15,9 +15,6 @@ from sglang.kernels.jit.utils import (
 )
 
 from .utils import make_name
-
-if TYPE_CHECKING:
-    pass
 
 CANDIDATE_BLOCK_SIZE = 8  # positions per block; DeepGEMM accepts 8 or 16
 
