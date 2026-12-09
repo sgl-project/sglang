@@ -144,7 +144,7 @@ def is_layer_skipped(
                     "to have the same precision."
                 )
     else:
-        # Direct prefix match against ignored_layers already returned True above.
+        # Direct matches against ignored_layers were handled by the early return above.
         is_skipped = False
         if "gate_up_proj" in prefix:
             prefix_gate = prefix.replace("gate_up_proj", "gate_proj")
