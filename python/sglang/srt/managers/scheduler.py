@@ -338,6 +338,10 @@ from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
+from sglang.srt.managers.scheduler_components.prefill_busy_clock import (
+    PrefillBusyClock,
+    batch_has_pd_prefill_work,
+)
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
 )
@@ -2612,10 +2616,12 @@ class Scheduler(
         value, held requests included, exists for the pipeline stages that
         relay requests onward.
         """
+        uocr_released = False
         if self.uocr_runtime is not None:
             # Document windows released while their predecessor's KV was freed.
-            released = self.uocr_runtime.released
-            for req in list(released):
+            released = list(self.uocr_runtime.released)
+            uocr_released = bool(released)
+            for req in released:
                 self._add_request_to_queue(req)
         local_reqs = []
         # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
@@ -2636,6 +2642,11 @@ class Scheduler(
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
         self.process_input_requests(recv_reqs)
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            has_pending = getattr(self.request_receiver, "has_pending", None)
+            receiver_pending = callable(has_pending) and has_pending() is True
+            if recv_reqs or uocr_released or receiver_pending:
+                self._sync_pd_prefill_busy_clock(open_at_ns=recv_start_ns)
         return received_reqs
 
     def _process_input_request(self, recv_req) -> None:
@@ -3235,6 +3246,7 @@ class Scheduler(
     def init_load_inquirer(self) -> None:
         self.total_prefill_uncached_tokens = 0
         self.total_prefill_busy_us = 0
+        self.prefill_busy_clock = PrefillBusyClock()
         self.decode_moment_totals: list[float] = [0.0] * 6
         self._prev_step: Optional[Tuple[int, float, bool]] = None
         self._prev_prefill_end_ts: Optional[float] = None
@@ -3271,7 +3283,7 @@ class Scheduler(
             get_total_prefill_uncached_tokens=lambda: (
                 self.total_prefill_uncached_tokens
             ),
-            get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
+            get_total_prefill_busy_us=self._get_total_prefill_busy_us,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
             # The embedded Rust listener counts its generations as it drains
@@ -3285,6 +3297,19 @@ class Scheduler(
                 self.tree_cache.storage_metrics_collector
             ),
         )
+
+    def _get_total_prefill_busy_us(self) -> int:
+        """Prefill busy time: non-bootstrap busy wall time on PD prefill, else step time."""
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            return self._get_prefill_busy_clock().read_us()
+        return getattr(self, "total_prefill_busy_us", 0)
+
+    def _carry_prefill_busy_us(self, busy_us: int) -> None:
+        """Continue the published prefill busy time from busy_us across a role switch."""
+        self.total_prefill_busy_us = busy_us
+        self._prev_step = None
+        self._prev_prefill_end_ts = None
+        self._get_prefill_busy_clock().restart(busy_us)
 
     def init_kv_weight_version_tracker(self) -> None:
         self.kv_weight_version_tracker = KvWeightVersionTracker.maybe_create(
@@ -5809,7 +5834,13 @@ class Scheduler(
         """The bookkeeping of every step launch, before its forward is issued.
         Returns the unified pool's launch record, which the step's result
         carries to `_on_step_processed`."""
-        self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
+        now_ns = time.monotonic_ns()
+        self.metrics_reporter.record_scheduler_active(now_ns)
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            if batch_has_pd_prefill_work(batch):
+                self._get_prefill_busy_clock().mark_busy(now_ns)
+            else:
+                self._sync_pd_prefill_busy_clock()
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
         batch.launch_ts = time.monotonic()
@@ -6573,20 +6604,22 @@ class Scheduler(
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)
+        pd_prefill = self.disaggregation_mode == DisaggregationMode.PREFILL
         # Extend and idle results always publish; decode steps are throttled
         # to the publish interval. An idle batch exists only to join
         # attention-DP collectives while other ranks have work, and on_idle
         # never runs then, so a throttled idle rank's snapshot would lag its
         # queues by many group steps.
         force_publish = batch.forward_mode.is_extend() or batch.forward_mode.is_idle()
-        snapshot = self.publish_load_snapshot(force=force_publish)
-        # Router-facing gauge on the dedicated PUB socket, reusing the
-        # snapshot above rather than walking the queues again.
-        self.load_publisher.publish_load_stat(
-            self.load_inquirer.get_loads,
-            force=force_publish,
-            snapshot=snapshot,
-        )
+        if not pd_prefill:
+            snapshot = self.publish_load_snapshot(force=force_publish)
+            # Router-facing gauge on the dedicated PUB socket, reusing the
+            # snapshot above rather than walking the queues again.
+            self.load_publisher.publish_load_stat(
+                self.load_inquirer.get_loads,
+                force=force_publish,
+                snapshot=snapshot,
+            )
 
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
@@ -6613,6 +6646,21 @@ class Scheduler(
         self.tree_cache.flush_pending_backups()
 
         self._record_step_counters(batch, result)
+        if pd_prefill:
+            is_idle = getattr(batch.forward_mode, "is_idle", None)
+            if (callable(is_idle) and is_idle()) or not getattr(
+                self, "disagg_prefill_transfer_queue", None
+            ):
+                self._sync_pd_prefill_busy_clock()
+            # Publish after host GPU synchronization (copy_done.synchronize()),
+            # token crediting, PD_SENDING insertion, and empty-transfer/idle
+            # clock sync so token and busy-time deltas reflect the finished step.
+            snapshot = self.publish_load_snapshot(force=force_publish)
+            self.load_publisher.publish_load_stat(
+                self.load_inquirer.get_loads,
+                force=force_publish,
+                snapshot=snapshot,
+            )
 
         self.metrics_reporter.log_batch_result_stats(batch, result)
 
@@ -6632,6 +6680,10 @@ class Scheduler(
         if not (is_prefill or mode.is_decode() or mode.is_target_verify()):
             return
         if all(is_health_check_generate_req(req) for req in batch.reqs):
+            return
+        if is_prefill and self.disaggregation_mode == DisaggregationMode.PREFILL:
+            # PD prefill busy time comes from prefill_busy_clock.
+            self.total_prefill_uncached_tokens += batch.extend_num_tokens
             return
         start_iter, start_ts = batch.forward_iter, batch.launch_ts
         prev = self._prev_step
@@ -6807,6 +6859,7 @@ class Scheduler(
         # post-flush below.
         fully_idle = self.is_fully_idle()
         if not fully_idle:
+            self._sync_pd_prefill_busy_clock()
             self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
             now = time.monotonic()
             if now - self._last_stall_publish_ts >= LOAD_STALL_REFRESH_S:
@@ -6832,6 +6885,7 @@ class Scheduler(
                 time.sleep(0)
             self.request_receiver.wait_for_progress()
             return
+        self._close_pd_prefill_busy_clock()
         self.metrics_reporter.record_scheduler_idle()
 
         if self.enable_unified_memory:
@@ -6863,6 +6917,7 @@ class Scheduler(
         else:
             # sleep until next event
             self.maybe_sleep_on_idle()
+        self._close_pd_prefill_busy_clock()
         self.metrics_reporter.record_scheduler_idle()
 
     def process_paused_linker_io(self) -> None:
@@ -7404,11 +7459,13 @@ class Scheduler(
             # the standard code paths. This avoids duplicating batch
             # manipulation logic and the accounting bugs that come with it.
             self.pause_state.start_window()
+            self._pause_pd_prefill_busy_clock()
             return
 
         if get_parallel().pp_size > 1:
             # The PP loops hold this pause until no micro-batch is in flight.
             self.pause_state.start_window()
+            self._pause_pd_prefill_busy_clock()
             self._pp_retract_microbatches()
             self._publish_paused_state()
             return
@@ -7426,6 +7483,7 @@ class Scheduler(
             self._drain_mlx_pending_jobs()
         # The pause starts once the in-flight result has drained.
         self.pause_state.start_window()
+        self._pause_pd_prefill_busy_clock()
         self._retract_batches([(self.running_batch, self.last_batch)])
         self.last_batch = None
         self.cur_batch_for_debug = None
@@ -7551,6 +7609,7 @@ class Scheduler(
         ):
             self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
         self.pause_state.resume()
+        self._resume_pd_prefill_busy_clock()
 
     def handle_scale_elastic_ep(
         self, recv_req: ScaleElasticEPReqInput
