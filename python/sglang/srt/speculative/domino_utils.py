@@ -39,7 +39,7 @@ def _domino_pool_positions(
     """Each row's top ``pool_size`` positions, [batch, pool_size]."""
     if tp_size == 1:
         return torch.topk(scores, k=pool_size, dim=-1, sorted=False).indices
-    # not topk: its unsorted order and tie pick vary per device, and TP ranks must agree
+    # topk's unsorted order and tie pick are unspecified, and TP ranks must list one pool
     order = scores.sort(dim=-1, descending=True, stable=True).indices
     return order[:, :pool_size].contiguous()
 
