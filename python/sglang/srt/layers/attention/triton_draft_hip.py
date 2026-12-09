@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.attention.mla_window_indices import mla_window_sparse_indices
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_gfx95_supported
 from sglang.srt.utils.aiter import use_aiter
@@ -49,6 +50,11 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
         backend.verify_mla_draft_fwd = torch.compiler.disable(verify_mla_draft_fwd)
     if algorithm.is_dflash() and backend.use_mla and backend.dcp_size > 1:
         backend.mla_dcp_window_verify = MlaDcpWindowVerify(backend)
+        if backend.mla_dcp_window_verify.use_gfx950_kernel:
+            from sglang.kernels.ops.attention.dcp_window_mla_gfx950 import _jit_module
+
+            # build it now, not inside the first graph capture
+            _jit_module()
         # Each layer applies its own window there, so the backend builds no
         # window rail.
         backend.sliding_window_size = None
@@ -94,6 +100,12 @@ class MlaDcpWindowVerify:
         # Built at the first sliding layer of a forward and reused by the next ones:
         # (forward_batch, layer_id, window, indices, counts).
         self._index_cache = None
+        # gfx950 window kernel (dcp_window_mla_gfx950): its FP32 sums run in another
+        # order than the Triton kernel's, so it follows the K3.1 runtime master.
+        self.use_gfx950_kernel = (
+            is_gfx95_supported()
+            and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        )
 
     def window_sparse_indices(
         self, layer: RadixAttention, forward_batch: ForwardBatch
@@ -151,10 +163,24 @@ class MlaDcpWindowVerify:
             )
         indices, _ = self.window_sparse_indices(layer, forward_batch)
         q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+        q_nope, q_rope = q[..., : layer.v_head_dim], q[..., layer.v_head_dim :]
+        kv = self.backend.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        if self.use_gfx950_kernel:
+            from sglang.kernels.ops.attention.dcp_window_mla_gfx950 import (
+                dcp_window_mla_gfx950,
+                supports_dcp_window_mla_gfx950,
+            )
+
+            if supports_dcp_window_mla_gfx950(q_nope, q_rope, kv):
+                # base-2 LSE, -inf for a row with no owned key
+                out, lse = dcp_window_mla_gfx950(
+                    q_nope, q_rope, kv, indices, layer.scaling
+                )
+                return out.flatten(1), lse
         out, lse = triton_sparse_mla_fwd(
-            q_nope=q[..., : layer.v_head_dim],
-            q_rope=q[..., layer.v_head_dim :],
-            kv=self.backend.token_to_kv_pool.get_key_buffer(layer.layer_id),
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv=kv,
             indices=indices.unsqueeze(1),
             sm_scale=layer.scaling,
             d_v=layer.v_head_dim,
