@@ -64,7 +64,14 @@ def _fp32_sum_atol(lhs, rhs):
     return 2 * rhs.shape[0] * 2.0**-24 * terms.amax().item()
 
 
-def _assert_one_rounding(out, ref, lhs, rhs):
+def _assert_one_rounding(out, x, lhs, rhs):
+    """``out`` must be ``x + lhs @ rhs`` summed in FP32 and rounded to BF16 once.
+
+    The reference is the exact sum rounded once, not ``addmm_``: on CUDA a BF16
+    GEMM may round its split-K partials to BF16, so where the sum cancels,
+    ``addmm_`` is off by an ulp of a partial, far more than an ulp of the result.
+    """
+    ref = torch.addmm(x.double(), lhs.double(), rhs.double()).to(out.dtype)
     atol = _fp32_sum_atol(lhs, rhs)
     torch.testing.assert_close(out.float(), ref.float(), rtol=BF16_ULP, atol=atol)
 
@@ -100,7 +107,7 @@ def test_residual_norm_gemm_matches_the_unfused_ops(rows, width, act):
     out = corrector_norm_gemm(
         x, norm.weight, EPS, w_out, res_in=attended, w_res=w_res, x_out=x_out, act=act
     )
-    _assert_one_rounding(x_out, x.clone().addmm_(attended, w_res), attended, w_res)
+    _assert_one_rounding(x_out, x, attended, w_res)
     # From the fused streams, so the GEMM's bound does not stack on the residual's.
     normed = _rms_norm(x_out, norm)
     ref = torch.matmul(normed, w_out)
@@ -110,14 +117,14 @@ def test_residual_norm_gemm_matches_the_unfused_ops(rows, width, act):
 
 
 @pytest.mark.parametrize("rows,width", SHAPES)
-def test_down_projection_residual_matches_addmm(rows, width):
+def test_down_projection_residual_rounds_once(rows, width):
     gen = torch.Generator(device="cuda").manual_seed(rows * 1000 + width + 2)
     x = _streams(rows, width, gen)
     hidden_mlp = _randn((rows, 4 * width), gen)
     w_down = _randn((4 * width, width), gen, (4 * width) ** -0.5)
-    ref = x.clone().addmm_(hidden_mlp, w_down)
-    corrector_residual(x, hidden_mlp, w_down)
-    _assert_one_rounding(x, ref, hidden_mlp, w_down)
+    out = x.clone()
+    corrector_residual(out, hidden_mlp, w_down)
+    _assert_one_rounding(out, x, hidden_mlp, w_down)
 
 
 def test_gathered_streams_are_bitwise_for_strided_tokens_and_slots():
