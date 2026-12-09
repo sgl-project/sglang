@@ -29,7 +29,7 @@ def _amx_flash_attn(
     key: torch.Tensor,
     value: torch.Tensor,
     causal: bool,
-    softmax_scale: float,
+    softmax_scale: float | None,
 ) -> torch.Tensor:
     bsz, seqlen_q, nheads_q, head_size = query.shape
     _, seqlen_k, nheads_k, _ = key.shape
@@ -53,7 +53,7 @@ def _amx_flash_attn_fake(
     key: torch.Tensor,
     value: torch.Tensor,
     causal: bool,
-    softmax_scale: float,
+    softmax_scale: float | None,
 ) -> torch.Tensor:
     del key, causal, softmax_scale
     return query.new_empty(

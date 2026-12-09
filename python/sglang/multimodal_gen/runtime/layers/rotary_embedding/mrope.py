@@ -6,6 +6,7 @@ import torch
 
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_group
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.cpu_compile import in_cpu_compile_context
 
 
 def _to_tuple(x: int | tuple[int, ...], dim: int = 2) -> tuple[int, ...]:
@@ -238,8 +239,10 @@ class OneDRotaryEmbedding(torch.nn.Module):
     def forward_from_grid(
         self, seq_len: int, start_pos: int, device_str: str
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if torch.compiler.is_compiling() or getattr(
-            self, "_cpu_compile_safe_context", False
+        if (
+            torch.compiler.is_compiling()
+            or in_cpu_compile_context()
+            or getattr(self, "_cpu_compile_safe_context", False)
         ):
             return self._forward_from_grid_uncached(seq_len, start_pos, device_str)
         return self._forward_from_grid_cached(seq_len, start_pos, device_str)
@@ -435,7 +438,7 @@ class NDRotaryEmbedding(torch.nn.Module):
         # Caching wrapper: use grid parameters directly as the key.
         # grid_tuple = _to_tuple(grid_size, dim=self.ndim)
         device_str = str(device) if device is not None else "cpu"
-        if torch.compiler.is_compiling() or getattr(
+        if in_cpu_compile_context() or getattr(
             self, "_cpu_compile_safe_context", False
         ):
             return self._forward_from_grid_uncached(
@@ -470,7 +473,7 @@ class NDRotaryEmbedding(torch.nn.Module):
         This method is wrapped by an LRU cache.
         """
         device = torch.device(device_str)
-        if torch.compiler.is_compiling() or getattr(
+        if in_cpu_compile_context() or getattr(
             self, "_cpu_compile_safe_context", False
         ):
             sp_rank = 0
