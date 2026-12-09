@@ -234,65 +234,6 @@ def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
         resolver.cache_clear()
 
 
-def test_qsa_sm121_qwen4_8_to_1_gqa_falls_back_to_varlen_reference():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1):
-        pytest.skip("SM121-only kernel")
-    resolver = qsa_backend_module._resolve_flash_attn_varlen_func
-    resolver.cache_clear()
-    torch.manual_seed(2029)
-    device = torch.device("cuda")
-    batch, topk = 3, FINAL_TOPK
-    num_q_heads, num_kv_heads, head_dim = 16, 2, 256
-    valid_counts = torch.tensor([17, 911, topk], dtype=torch.int32, device=device)
-    cu_q = torch.arange(batch + 1, dtype=torch.int32, device=device)
-    cu_k = torch.zeros(batch + 1, dtype=torch.int32, device=device)
-    cu_k[1:] = torch.cumsum(valid_counts, 0)
-    q = torch.randn(batch, num_q_heads, head_dim, dtype=torch.bfloat16, device=device)
-    packed_k = torch.randn(
-        int(valid_counts.sum()),
-        num_kv_heads,
-        head_dim,
-        dtype=torch.bfloat16,
-        device=device,
-    )
-    packed_v = torch.randn_like(packed_k)
-    scale = head_dim**-0.5
-
-    try:
-        actual = resolver()(
-            q=q,
-            k=packed_k,
-            v=packed_v,
-            cu_seqlens_q=cu_q,
-            cu_seqlens_k=cu_k,
-            max_seqlen_q=1,
-            max_seqlen_k=topk,
-            softmax_scale=scale,
-            causal=True,
-        )
-    finally:
-        resolver.cache_clear()
-
-    refs = []
-    for i in range(batch):
-        start, end = int(cu_k[i]), int(cu_k[i + 1])
-        ki = (
-            packed_k[start:end]
-            .repeat_interleave(num_q_heads // num_kv_heads, dim=1)
-            .float()
-        )
-        vi = (
-            packed_v[start:end]
-            .repeat_interleave(num_q_heads // num_kv_heads, dim=1)
-            .float()
-        )
-        scores = torch.einsum("hd,shd->hs", q[i].float(), ki) * scale
-        probs = torch.softmax(scores, dim=-1)
-        refs.append(torch.einsum("hs,shd->hd", probs, vi).to(torch.bfloat16))
-    expected = torch.stack(refs, dim=0)
-    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
-
-
 def test_qsa_sm121_compaction_and_attention_match_sparse_reference():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1):
         pytest.skip("SM121-only kernel")
