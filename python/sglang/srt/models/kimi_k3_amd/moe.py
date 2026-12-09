@@ -7,6 +7,7 @@ disabled.
 
 from __future__ import annotations
 
+import functools
 from functools import cache, cached_property
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -731,20 +732,31 @@ def pad_o_proj_rows(
 def row_shard_bank_hooks_hip(layer) -> dict:
     """gfx950: a KimiK3DecoderLayer's row-sharded FFN read (ffn_row_shards_hip)
     as AttnBankState keywords, {} without one. Sets layer._row_shards, and runs
-    after the attention built o_proj's wrappers: under a row-sharded switch,
-    o_proj writes into rows padded for its reduce-scatter."""
+    after the attention built o_proj's wrappers: o_proj either parks its input
+    for the read's chunked reduce-scatter (row_shard_o_proj) or, under a
+    row-sharded switch, writes into rows padded for its reduce-scatter."""
     from sglang.srt.models.kimi_k3 import _o_proj_takes_output
+    from sglang.srt.models.kimi_k3_amd.row_shard_o_proj import (
+        is_row_shard_o_proj,
+        take_o_proj_row_shard,
+    )
 
     layer._row_shards = row_shards = ffn_row_shards_hip(layer)
     if row_shards is None:
         return {}
     o_proj = layer.self_attn.o_proj
-    if _row_sharded_switch_on() and _o_proj_takes_output(o_proj):
+    attn_rows = None
+    if is_row_shard_o_proj(o_proj):
+        o_proj.row_shards = row_shards
+        attn_rows = functools.partial(take_o_proj_row_shard, o_proj)
+    elif _row_sharded_switch_on() and _o_proj_takes_output(o_proj):
         pad_o_proj_rows(
             o_proj, tp_size=get_parallel().attn_tp_size, row_shards=row_shards
         )
     return dict(
-        ffn_row_shard=RowShardRead(row_shards, shard_front=layer.mlp._hip.shard_front)
+        ffn_row_shard=RowShardRead(
+            row_shards, shard_front=layer.mlp._hip.shard_front, attn_rows=attn_rows
+        )
     )
 
 
