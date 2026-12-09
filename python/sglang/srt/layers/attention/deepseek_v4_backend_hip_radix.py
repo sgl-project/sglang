@@ -874,6 +874,34 @@ class _GraphBucket(enum.Enum):
         raise NotImplementedError(f"unsupported {forward_mode=}")
 
 
+def _is_row_shareable(value: object) -> bool:
+    return (
+        torch.is_tensor(value)
+        and value.dim() > 0
+        and value.numel() > 0
+        and value.is_contiguous()
+    )
+
+
+def _shared_rows_view(
+    *, pools: Dict[tuple, List[torch.Tensor]], key: tuple, value: torch.Tensor
+) -> torch.Tensor:
+    """A leading-row view of the pooled buffer holding ``value``'s data.
+
+    The first (largest) captured tensor becomes the buffer; a larger later one gets a
+    new buffer, and the old one stays alive for the graphs captured on it.
+    """
+    retained = pools.setdefault(
+        key + (tuple(value.shape[1:]), value.dtype, value.device), []
+    )
+    if not retained or retained[0].shape[0] < value.shape[0]:
+        retained.insert(0, value)
+        return value
+    shared = retained[0][: value.shape[0]]
+    shared.copy_(value)
+    return shared
+
+
 class DeepseekV4HipRadixBackend(
     AttentionBackend,
     C4IndexerBackendMixin,
@@ -989,6 +1017,8 @@ class DeepseekV4HipRadixBackend(
                 )
         # the model switches onto it at the last kv_source layer (enter_late_layer_tail)
         self.tail_forward_metadata: Optional[DSV4Metadata] = None
+        # Breakable prefill capture: row buffers that every captured shape's metadata views.
+        self._bcg_shared_rows: Dict[tuple, List[torch.Tensor]] = {}
         # The source layer whose KV write_tail_source_kv wrote for every row; cleared in
         # exit_late_layer_tail.
         self.tail_source_kv_layer_id: Optional[int] = None
@@ -2391,6 +2421,54 @@ class DeepseekV4HipRadixBackend(
         """
         return forward_batch.max_seq_len_override or self._prefill_graph_seq_limit()
 
+    def _share_bcg_metadata_rows(self, metadata: DSV4Metadata) -> None:
+        # Buckets replay one at a time and the replay refresh copies every core tensor
+        # in place, so all buckets can read leading rows of one buffer per field.
+        core = metadata.core_attn_metadata
+        rebound: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        for f in fields(core):
+            value = getattr(core, f.name)
+            if (
+                f.name in core.BREAKABLE_CUDA_GRAPH_IN_GRAPH_FIELDS
+                or not _is_row_shareable(value)
+            ):
+                continue
+            shared = _shared_rows_view(
+                pools=self._bcg_shared_rows, key=("core", f.name), value=value
+            )
+            if shared is not value:
+                rebound.append((value, shared))
+                setattr(core, f.name, shared)
+        # Indexer fields taken from core (e.g. page_table) must follow the shared view.
+        indexer = metadata.indexer_metadata
+        if indexer is None:
+            return
+        for name, value in list(vars(indexer).items()):
+            for original, shared in rebound:
+                if value is original:
+                    setattr(indexer, name, shared)
+
+    def _share_bcg_fp4_prefill_workspace_rows(self, metadata: DSV4Metadata) -> None:
+        # The padded page table is rebuilt in place outside the graph before every replay.
+        from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
+            FP4PrefillWorkspace,
+        )
+
+        workspace = metadata.fp4_prefill_workspace
+        if not isinstance(workspace, FP4PrefillWorkspace) or not _is_row_shareable(
+            workspace.guarded_page_table
+        ):
+            return
+        shared = _shared_rows_view(
+            pools=self._bcg_shared_rows,
+            key=("fp4_prefill", "guarded_page_table"),
+            value=workspace.guarded_page_table,
+        )
+        if shared is not workspace.guarded_page_table:
+            metadata.fp4_prefill_workspace = workspace._replace(
+                guarded_page_table=shared
+            )
+
     def init_forward_metadata_for_breakable_cuda_graph_capture(
         self, forward_batch: ForwardBatch
     ) -> DSV4Metadata:
@@ -2401,9 +2479,11 @@ class DeepseekV4HipRadixBackend(
                 max_seq_len_override=self.MAX_SEQ_LEN_FOR_CAPTURE,
                 use_prefill_cuda_graph=True,
             )
+            assert isinstance(self.forward_metadata, DSV4Metadata)
+            self._share_bcg_metadata_rows(self.forward_metadata)
             self.init_forward_metadata_in_graph(forward_batch)
             self._refresh_fp4_prefill_workspace(forward_batch)
-            assert isinstance(self.forward_metadata, DSV4Metadata)
+            self._share_bcg_fp4_prefill_workspace_rows(self.forward_metadata)
             return self.forward_metadata
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_triton,

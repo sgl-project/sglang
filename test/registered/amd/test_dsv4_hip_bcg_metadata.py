@@ -5,6 +5,7 @@ from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import FP4PrefillWorkspace
 from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
     DeepseekV4HipRadixBackend,
     DeepseekV4MultiStepBackend,
@@ -112,9 +113,14 @@ def _expected_block_row(backend, *, req_slot, prefix, out_loc_block, width):
 @unittest.skipUnless(is_hip(), "DeepSeek V4 HIP radix backend requires ROCm")
 class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
     @staticmethod
-    def _make_core_metadata(base: int) -> DSV4AttnMetadata:
-        def tensor(offset: int) -> torch.Tensor:
-            return torch.tensor([base + offset], dtype=torch.int32)
+    def _make_core_metadata(
+        base: int, *, num_tokens: int = 1, page_table_width: int = 2
+    ) -> DSV4AttnMetadata:
+        def tensor(offset: int, width: int = 0) -> torch.Tensor:
+            if not width:
+                return torch.full((num_tokens,), base + offset, dtype=torch.int32)
+            row = torch.arange(width, dtype=torch.int32) + base + offset
+            return row.repeat(num_tokens, 1)
 
         def fill_optional_tensors(metadata, start: int) -> int:
             for metadata_field in dataclasses.fields(metadata):
@@ -127,15 +133,15 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
 
         metadata = DSV4AttnMetadata(
             page_size=256,
-            page_table=torch.tensor([[base + 1, base + 2]], dtype=torch.int32),
-            raw_out_loc=torch.tensor([base + 3], dtype=torch.int32),
+            page_table=tensor(1, width=page_table_width),
+            raw_out_loc=tensor(3),
             cuda_int32_kwargs={"dtype": torch.int32},
-            seq_lens_casual=torch.tensor([base + 4], dtype=torch.int32),
-            positions_casual=torch.tensor([base + 5], dtype=torch.int32),
-            swa_page_indices=torch.tensor([[base + 6, base + 7]], dtype=torch.int32),
-            swa_topk_lengths=torch.tensor([base + 8], dtype=torch.int32),
+            seq_lens_casual=tensor(4),
+            positions_casual=tensor(5),
+            swa_page_indices=tensor(6, width=2),
+            swa_topk_lengths=tensor(8),
             index_topk=512,
-            swa_out_cache_loc=torch.tensor([base + 9], dtype=torch.int32),
+            swa_out_cache_loc=tensor(9),
             unified=UnifiedKvMetadata(),
         )
         next_offset = fill_optional_tensors(metadata, 10)
@@ -494,6 +500,8 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
         backend._build_forward_metadata = mock.Mock(return_value=capture_metadata)
         backend.init_forward_metadata_in_graph = mock.Mock()
         backend._refresh_fp4_prefill_workspace = mock.Mock()
+        backend._share_bcg_metadata_rows = mock.Mock()
+        backend._share_bcg_fp4_prefill_workspace_rows = mock.Mock()
         forward_batch = SimpleNamespace(name="capture")
 
         result = backend.init_forward_metadata_for_breakable_cuda_graph_capture(
@@ -509,6 +517,75 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
         backend._refresh_fp4_prefill_workspace.assert_called_once_with(forward_batch)
         self.assertIs(result, capture_metadata)
         self.assertIs(backend.forward_metadata, capture_metadata)
+
+    def test_capture_buckets_retain_one_metadata_buffer_per_field(self):
+        """Captured prefill buckets must not each retain full-context metadata: every
+        bucket's core, indexer and FP4 workspace tables view one buffer per field."""
+        page_table_width = 64
+        backend = object.__new__(DeepseekV4HipRadixBackend)
+        backend.low_ratios = ()
+        backend.MAX_SEQ_LEN_FOR_CAPTURE = 4096
+        backend._bcg_shared_rows = {}
+        backend.init_forward_metadata_in_graph = mock.Mock()
+
+        def build_forward_metadata(forward_batch, **kwargs):
+            core = self._make_core_metadata(
+                forward_batch.base,
+                num_tokens=forward_batch.num_tokens,
+                page_table_width=page_table_width,
+            )
+            indexer = SimpleNamespace(
+                page_table=core.page_table,
+                compressed_seq_lens=core.c4_topk_lengths_raw,
+            )
+            return DSV4Metadata(core, indexer_metadata=indexer)
+
+        def refresh_fp4_prefill_workspace(forward_batch):
+            page_table = backend.forward_metadata.indexer_metadata.page_table
+            num_tokens = page_table.shape[0]
+            backend.forward_metadata.fp4_prefill_workspace = FP4PrefillWorkspace(
+                guarded_page_table=torch.nn.functional.pad(
+                    page_table, (0, 8), value=-1
+                ),
+                row_to_batch=torch.zeros(num_tokens, dtype=torch.int32),
+                local_starts=torch.zeros(num_tokens, dtype=torch.int32),
+                cta_info=torch.zeros(num_tokens, 2, dtype=torch.int32),
+                cta_count=num_tokens,
+                max_seq_len=4096,
+            )
+
+        backend._build_forward_metadata = build_forward_metadata
+        backend._refresh_fp4_prefill_workspace = refresh_fp4_prefill_workspace
+
+        def retained_storages(metadata) -> dict:
+            core = metadata.core_attn_metadata
+            tensors = [getattr(core, f.name) for f in dataclasses.fields(core)]
+            tensors += list(vars(metadata.indexer_metadata).values())
+            tensors += list(metadata.fp4_prefill_workspace)
+            return {
+                t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
+                for t in tensors
+                if torch.is_tensor(t)
+            }
+
+        # Capture runs the largest bucket first.
+        large = backend.init_forward_metadata_for_breakable_cuda_graph_capture(
+            SimpleNamespace(num_tokens=8, base=0)
+        )
+        large_bytes = sum(retained_storages(large).values())
+        small = backend.init_forward_metadata_for_breakable_cuda_graph_capture(
+            SimpleNamespace(num_tokens=4, base=1000)
+        )
+
+        retained = {**retained_storages(large), **retained_storages(small)}
+        small_page_table_bytes = 4 * page_table_width * 4
+        self.assertLess(sum(retained.values()) - large_bytes, small_page_table_bytes)
+        small_core = small.core_attn_metadata
+        self.assertEqual(small_core.page_table[:, 0].tolist(), [1001] * 4)
+        self.assertIs(small.indexer_metadata.page_table, small_core.page_table)
+        self.assertIs(
+            small.indexer_metadata.compressed_seq_lens, small_core.c4_topk_lengths_raw
+        )
 
     def test_refresh_preserves_captured_hip_tensor_storage(self):
         capture_workspace = object()
