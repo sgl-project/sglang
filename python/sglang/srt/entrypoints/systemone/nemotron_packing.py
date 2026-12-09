@@ -1,6 +1,6 @@
 # Copyright 2026 SGLang Team
 # Licensed under the Apache License, Version 2.0.
-"""Shared-state scoring selected by Nemotron Decision checkpoint settings."""
+"""Shared-state scoring for Nemotron Decision requests."""
 
 import math
 

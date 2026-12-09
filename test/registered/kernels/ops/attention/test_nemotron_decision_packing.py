@@ -6,7 +6,6 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.models.ministral3 import Ministral3Model
 from sglang.srt.models.nemotron_decision import (
@@ -236,57 +235,65 @@ class TestPackedDecisionAttention(CustomTestCase):
             self.assertEqual(attn.forward(q, k, v, unpacked_batch), "unpacked")
             base.assert_called_once()
 
-    def test_deterministic_mode_uses_fa2_and_fixed_split_size(self):
-        import flashinfer
-
-        packed = PackedDecisionAttention(deterministic=True)
-        batch = SimpleNamespace(decision_layouts=[[3, 2, 3]], extend_seq_lens_cpu=[8])
-        positions = torch.arange(8, device="cuda")
-        packed.prepare(batch, positions)
+    def test_deterministic_packing_fits_long_state_in_shared_workspace(self):
+        shared = 16_384
+        question_length = 8
+        layout = [shared] + [question_length] * 8
+        num_tokens = sum(layout)
+        batch = SimpleNamespace(
+            decision_layouts=[layout], extend_seq_lens_cpu=[num_tokens]
+        )
         layer = SimpleNamespace(
-            tp_q_head_num=4,
-            tp_k_head_num=2,
-            tp_v_head_num=2,
-            head_dim=64,
-            v_head_dim=64,
-            scaling=1 / math.sqrt(64),
+            tp_q_head_num=32,
+            tp_k_head_num=8,
+            tp_v_head_num=8,
+            head_dim=128,
+            v_head_dim=128,
+            scaling=1 / math.sqrt(128),
         )
+        packed = PackedDecisionAttention(deterministic=True)
         generator = torch.Generator(device="cuda").manual_seed(11)
-        q = torch.randn(
-            8, 4, 64, generator=generator, device="cuda", dtype=torch.bfloat16
-        )
-        k = torch.randn(
-            8, 2, 64, generator=generator, device="cuda", dtype=torch.bfloat16
-        )
-        v = torch.randn(
-            8, 2, 64, generator=generator, device="cuda", dtype=torch.bfloat16
-        )
-        seen = {}
-        real_cls = flashinfer.BatchPrefillWithPagedKVCacheWrapper
-
-        def wrap_cls(workspace, layout, **kwargs):
-            seen["backend"] = kwargs.get("backend")
-            wrapper = real_cls(workspace, layout, **kwargs)
-            real_plan = wrapper.plan
-
-            def wrap_plan(*args, **plan_kwargs):
-                seen["fixed_split_size"] = plan_kwargs.get("fixed_split_size")
-                return real_plan(*args, **plan_kwargs)
-
-            wrapper.plan = wrap_plan
-            return wrapper
-
-        with patch.object(
-            flashinfer, "BatchPrefillWithPagedKVCacheWrapper", side_effect=wrap_cls
+        inputs = [
+            torch.randn(
+                num_tokens,
+                heads,
+                128,
+                generator=generator,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            for heads in (32, 8, 8)
+        ]
+        q, k, v = inputs
+        workspace = torch.empty(384 * 1024**2, dtype=torch.uint8, device="cuda")
+        with patch(
+            "sglang.srt.models.nemotron_decision.get_buffer", return_value=workspace
         ):
-            out1 = packed.run(q, k, v, layer)
-            out2 = packed.run(q, k, v, layer)
-        self.assertEqual(seen["backend"], "fa2")
-        self.assertEqual(
-            seen["fixed_split_size"],
-            envs.SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE.get(),
+            packed.prepare(batch, torch.arange(num_tokens, device="cuda"))
+            first = packed.run(q, k, v, layer)
+            packed.prepare(batch, torch.arange(num_tokens, device="cuda"))
+            second = packed.run(q, k, v, layer)
+
+        torch.testing.assert_close(first, second, atol=0, rtol=0)
+        # The final question sees the shared state and itself.
+        rows = torch.cat(
+            (
+                torch.arange(shared, device="cuda"),
+                torch.arange(num_tokens - question_length, num_tokens, device="cuda"),
+            )
         )
-        torch.testing.assert_close(out1, out2, atol=0, rtol=0)
+        expected = F.scaled_dot_product_attention(
+            q[-question_length:].transpose(0, 1).unsqueeze(0),
+            k[rows].transpose(0, 1).unsqueeze(0),
+            v[rows].transpose(0, 1).unsqueeze(0),
+            enable_gqa=True,
+        )
+        torch.testing.assert_close(
+            first[-question_length:].reshape(question_length, 32, 128),
+            expected[0].transpose(0, 1),
+            atol=2e-2,
+            rtol=2e-2,
+        )
 
 
 if __name__ == "__main__":

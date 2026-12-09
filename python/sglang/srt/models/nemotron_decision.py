@@ -4,9 +4,7 @@
 
 import torch
 
-from sglang.srt.configs.nemotron_decision import (
-    nemotron_decision_attention_layout,
-)
+from sglang.srt.configs.nemotron_decision import nemotron_decision_state_end_token_id
 from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
@@ -101,11 +99,6 @@ class PackedDecisionAttention:
                 self.workspace, "NHD", backend="fa2" if self.deterministic else "auto"
             )
         if self.needs_plan:
-            plan_kwargs = {}
-            if self.deterministic:
-                plan_kwargs["fixed_split_size"] = (
-                    envs.SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE.get()
-                )
             self.wrapper.plan(
                 self.query_ptr_cpu,
                 self.key_ptr_cpu,
@@ -119,7 +112,8 @@ class PackedDecisionAttention:
                 sm_scale=layer.scaling,
                 q_data_type=q.dtype,
                 kv_data_type=k.dtype,
-                **plan_kwargs,
+                # KV splits can exhaust the workspace for long shared states.
+                disable_split_kv=self.deterministic,
             )
             self.needs_plan = False
         total_tokens = q.shape[0]
@@ -163,9 +157,8 @@ class NemotronForDecision(Ministral3ForCausalLM):
         if config.is_causal or config.sliding_window is not None:
             raise ValueError("Nemotron Decision requires full bidirectional attention")
         model_class = Ministral3Model
-        nemotron_decision_attention_layout(config)
         # Prepare packing independently of the default requested layout.
-        if vars(config).get("state_end_token_id") is not None:
+        if nemotron_decision_state_end_token_id(config) is not None:
             model_class = NemotronDecisionModel
         model = model_class(config=config, quant_config=quant_config, prefix=prefix)
         for layer in model.layers[model.start_layer : model.end_layer]:

@@ -12,6 +12,7 @@ from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     nemotron_decision_attention_layout,
     nemotron_decision_packing_error,
+    nemotron_decision_state_end_token_id,
 )
 from sglang.srt.entrypoints.openai.protocol import (
     DecisionChoiceQuestion,
@@ -52,7 +53,7 @@ class NemotronDecisionEncoder:
             key=lambda token: (-len(token), token),
         )
         self.control_tokens = re.compile("|".join(map(re.escape, controls)) or "(?!)")
-        self.state_end_token_id = vars(config).get("state_end_token_id")
+        self.state_end_token_id = nemotron_decision_state_end_token_id(config)
         self.state_end_token = ""
         self.can_reuse_state_prefix = False
         if self.state_end_token_id is not None:
@@ -61,8 +62,7 @@ class NemotronDecisionEncoder:
                 value: token for token, value in tokenizer.get_added_vocab().items()
             }
             if (
-                type(token_id) is not int
-                or token_id not in added
+                token_id not in added
                 or not added[token_id]
                 or token_id == self.mask_token_id
             ):
