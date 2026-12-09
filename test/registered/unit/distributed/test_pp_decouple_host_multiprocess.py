@@ -55,8 +55,9 @@ from sglang.test.test_utils import CustomTestCase, published_topology
 register_cpu_ci(est_time=110, suite="base-a-test-cpu")
 
 ITERATIONS = 112
-# The torch profiler runs over idle iterations: see `run_at_boundary` below.
-PROFILE_AT = 30
+# Each stage's torch profiler starts here and stops a few iterations later, all of
+# them with batches in flight: see `end_iteration` below.
+PROFILE_AT = 50
 GROUP_TIMEOUT = timedelta(seconds=60)
 # A run takes well under a minute; a blocked stage fails at the group timeout.
 RUN_DEADLINE = 240
@@ -257,7 +258,6 @@ def _make_stage(
     sched.pause_state = PauseState()
     sched.disagg_prefill_transfer_queue = []
     sched.dp_attn_adapter = SimpleNamespace(maybe_prepare_mlp_sync_batch=lambda b: b)
-    sched.invariant_checker = SimpleNamespace(run=lambda phase, batch: None)
     sched.on_idle = lambda: None
     sched._pp_pd_early_send_enabled = lambda: False
     sched._pp_pd_local_result_enabled = lambda: True
@@ -456,10 +456,10 @@ def _make_stage(
 
     sched._pp_process_batch_result = process_batch_result
 
-    # Each stage starts a torch profiler and stops it at its own iteration, with
-    # the window's sends un-waited and the threads' receives posted. The stop waits
-    # this stage's sends, so it needs iterations in which the next stage takes them
-    # all without this stage's next one: here, ones with no batch on the ring.
+    # Each stage starts a torch profiler and stops it at the end of its own
+    # iteration, with the iteration's and the windows' sends un-waited and the
+    # threads' receives posted. A gloo send in the trace would end its
+    # RecordFunction after the stop, in freed memory.
     profiler = _ProfilerTorch(
         with_stack=False,
         record_shapes=False,
@@ -472,17 +472,19 @@ def _make_stage(
         first_rank_in_node=True,
     )
 
-    def run_at_boundary():
+    def end_iteration(phase, batch):
         if sched.round == profile_at:
             profiler.start()
         if sched.round == profile_at + 2 + 2 * rank:
-            from sglang.srt.distributed import parallel_state
-
-            tracked = list(parallel_state._tracked_host_sends)
+            parked = sched._pp_host_send_window
+            if parked is not None and not pp_group.is_last_rank:
+                # Decoupled: every round the window holds has sends un-waited.
+                assert all(parked._outstanding), parked._outstanding
             profiler.stop()
-            record("profiler stopped", all(w.work.is_completed() for w in tracked))
+            events = profiler.torch_profiler.events()
+            record("profiler stopped", sum(e.name == "gloo:send" for e in events))
 
-    sched.profiler_manager = SimpleNamespace(run_at_boundary=run_at_boundary)
+    sched.invariant_checker = SimpleNamespace(run=end_iteration)
     return sched
 
 
@@ -708,10 +710,13 @@ class TestDecoupledHostLoopOnGlooRanks(CustomTestCase):
             for _, _, seq, _, _, seen in _events(log, "launch"):
                 # The proxy a stage ran with is its own batch's, through every stage.
                 self.assertEqual(seen, [seq, sum(range(rank))] if rank else None)
+            # The stop ran in an iteration that launched a batch, and the trace
+            # holds none of the stage's gloo sends.
+            stopped_at = PROFILE_AT + 2 + 2 * rank
             self.assertEqual(
-                _events(log, "profiler stopped"),
-                [(PROFILE_AT + 2 + 2 * rank, "profiler stopped", True)],
+                _events(log, "profiler stopped"), [(stopped_at, "profiler stopped", 0)]
             )
+            self.assertIn(stopped_at, [e[0] for e in _events(log, "launch")])
         results = {e[2]: e for e in _events(last, "result")}
         ring = [e for e in _events(first, "result") if e[3] is not None]
         # Ring-bound results reach the first stage with the last stage's tokens;

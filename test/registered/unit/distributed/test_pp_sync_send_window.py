@@ -346,15 +346,12 @@ def _posted_receive_worker(rank, store_path, case):
             # leaves its next receive posted.
             own += group.send_object("under", dst=peer, async_send=True)
             assert receiver.pop() == "under"
-            # This thread's sends are recorded: they end before the stop.
-            for work in own:
-                work.wait()
             time.sleep(0.2)
             profiler.stop()
             recvs = [e for e in profiler.events() if e.name == "gloo:recv"]
             # The size and the object of this thread's tag-1 message.
             assert len(recvs) == 2 and len({e.thread for e in recvs}) == 1, recvs
-            works += group.send_object("late", dst=peer, async_send=True)
+            works += own + group.send_object("late", dst=peer, async_send=True)
             assert receiver.pop() == "late"
             works += _retire(receiver, group, peer)
     elif case == "idle":
