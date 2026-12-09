@@ -88,6 +88,11 @@ class RocmNoPEPrologue:
                     [indexer.head_dim, indexer.n_heads], dim=-1
                 )
             query = indexer.wq_b(q_lora)[0]
+        if fuse_k_norm and not indexer.fp4_index_k:
+            # the index-K store and the q quantization / head gate, one launch
+            return dsa_indexer_hip.store_index_k_prenorm_and_q_gate(
+                indexer, forward_batch, layer_id, key, query, gate
+            )
         if fuse_k_norm:
             # key is k_norm's input; the fused store applies k_norm
             dsa_indexer_hip.store_index_k_prenorm(indexer, forward_batch, layer_id, key)

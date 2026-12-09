@@ -10,6 +10,7 @@ The BMM absorb steps stay module level to keep ROCm kernel selection localized.
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -55,7 +56,7 @@ from sglang.srt.lora.deepseek_mla_correction import (
     is_kv_b_lora_active,
 )
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, defer_dsa_kv_store
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_kv_layers,
@@ -519,6 +520,41 @@ def _fused_rope_cat_and_cache(
     )
 
 
+def _front_kv_store_ok(attn, forward_batch) -> bool:
+    """Whether core would store exactly (k_nope, latent's rope part) through the
+    absorb path's plain attn_mqa / attn_mqa_for_dcp_decode call -- no RoPE and no
+    fused rope-and-cache write -- so prepare may write it instead."""
+    mode = forward_batch.forward_mode
+    return (
+        # only the gfx950 indexer front takes the store
+        _use_aiter_gfx95
+        and attn.save_kv_cache
+        and (mode.is_decode_or_idle() or mode.is_target_verify())
+        and attn.rotary_emb is None
+        and attn.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+        and not attn.use_deep_gemm_bmm
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+    )
+
+
+@contextmanager
+def _kv_store_rides_indexer_front(attn, forward_batch, k_nope, latent_cache):
+    """Run the indexer inside: this layer's MLA KV write is deferred so the indexer
+    front's launch can take it (the indexer reads no MLA KV), and core skips it."""
+    if not _front_kv_store_ok(attn, forward_batch):
+        yield
+        return
+    with defer_dsa_kv_store():
+        get_kv_layers().layer(attn.attn_mqa.layer_id).store_mla(
+            attn.attn_mqa,
+            KVWriteLoc.for_layer(forward_batch, attn.attn_mqa),
+            k_nope,
+            latent_cache[..., attn.kv_lora_rank :].unsqueeze(1),
+        )
+        yield
+    attn.__dict__["_mla_kv_saved"] = True
+
+
 def _dcp_fused_kv_write_matches_pool() -> bool:
     """Whether the fused kernel's KV write is the pool's own: fp8 DSA rows."""
     pool = get_token_to_kv_pool()
@@ -702,6 +738,9 @@ class DeepseekMLARocmForwardMixin:
         )
         q_lora = None
         topk_indices = None
+        # a forward that stopped between prepare and core must not make this one
+        # skip its KV write
+        self.__dict__.pop("_mla_kv_saved", None)
         # A monokernel plugin that already ran the projection front (fused_qkv_a,
         # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
         pre = self.__dict__.get("_mono_pre")
@@ -711,13 +750,16 @@ class DeepseekMLARocmForwardMixin:
             k_nope = pre["k_nope"].unsqueeze(1)
             q_lora = pre["q_lora"]
             if self.should_run_indexer(prev_topk_indices):
-                topk_indices = self.indexer(
-                    x=hidden_states,
-                    q_lora=q_lora,
-                    positions=positions,
-                    forward_batch=forward_batch,
-                    layer_id=self.layer_id,
-                )
+                with _kv_store_rides_indexer_front(
+                    self, forward_batch, k_nope, latent_cache
+                ):
+                    topk_indices = self.indexer(
+                        x=hidden_states,
+                        q_lora=q_lora,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        layer_id=self.layer_id,
+                    )
             else:
                 topk_indices = maybe_capture_indexer_topk(
                     self.layer_id, prev_topk_indices
@@ -853,13 +895,16 @@ class DeepseekMLARocmForwardMixin:
 
                 if q_lora is not None:
                     if self.should_run_indexer(prev_topk_indices):
-                        topk_indices = self.indexer(
-                            x=hidden_states,
-                            q_lora=q_lora,
-                            positions=positions,
-                            forward_batch=forward_batch,
-                            layer_id=self.layer_id,
-                        )
+                        with _kv_store_rides_indexer_front(
+                            self, forward_batch, k_nope, latent_cache
+                        ):
+                            topk_indices = self.indexer(
+                                x=hidden_states,
+                                q_lora=q_lora,
+                                positions=positions,
+                                forward_batch=forward_batch,
+                                layer_id=self.layer_id,
+                            )
                     else:
                         topk_indices = maybe_capture_indexer_topk(
                             self.layer_id, prev_topk_indices
@@ -1078,7 +1123,9 @@ class DeepseekMLARocmForwardMixin:
         q_nope_unabsorbed=None,
         asm_q8: bool = False,
     ):
-        save_kv_cache = self.save_kv_cache
+        # prepare already wrote this layer's MLA KV (_kv_store_rides_indexer_front)
+        kv_saved = self.__dict__.pop("_mla_kv_saved", False)
+        save_kv_cache = self.save_kv_cache and not kv_saved
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
