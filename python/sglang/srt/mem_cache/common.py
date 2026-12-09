@@ -14,7 +14,10 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_cache_indices,
 )
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
-from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.page_interleave import (
+    PageInterleavePoolAllocator,
+    page_interleave_shard_size,
+)
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     EvictParams,
@@ -111,9 +114,12 @@ def free_kv_row_segments(
     *,
     window_evicted_seqlen: int,
     window_dead_lo: int = 0,
+    rotation_base: Optional[int] = None,
 ) -> None:
     """Free ascending disjoint ``(kv_indices, start_pos)`` segments of one
-    request's kv row; ``[window_dead_lo, window_evicted_seqlen)`` goes back full-side only."""
+    request's kv row; ``[window_dead_lo, window_evicted_seqlen)`` goes back full-side only.
+    ``rotation_base``: the row's rotation base under logical-page KV sharding
+    (see ``PageInterleavePoolAllocator.free_segment``)."""
     dead_lo, dead_hi = window_dead_lo, max(window_evicted_seqlen, window_dead_lo)
     swa_dead: list[tuple[torch.Tensor, int]] = []
     swa_alive: list[tuple[torch.Tensor, int]] = []
@@ -147,7 +153,12 @@ def free_kv_row_segments(
     if swa_alive:
         if is_cp_sharded_padded():
             swa_alive = get_cp_sharded_padded_kv_segments(swa_alive)
-        allocator.free_segments(swa_alive)
+        if rotation_base is not None and isinstance(
+            allocator, PageInterleavePoolAllocator
+        ):
+            allocator.free_segments(swa_alive, rotation_base=rotation_base)
+        else:
+            allocator.free_segments(swa_alive)
 
 
 def _req_radix_key(
@@ -246,6 +257,22 @@ def match_kv_cache(
         match_result = zero_match_result(
             tree_cache, match_result, extra_key=req.extra_key
         )
+    if req.bidir_prefix_len >= 0:
+        # The state block attends to itself in full, so a partial match is a miss.
+        state_hit = max(
+            match_result.full_kv_hit_length,
+            match_result.device_prefix_len + match_result.host_hit_length,
+        )
+        if 0 < state_hit < req.bidir_prefix_len:
+            match_result = zero_match_result(
+                tree_cache=tree_cache,
+                match_result=match_result,
+                extra_key=req.extra_key,
+            )._replace(mamba_branching_seqlen=None, cache_protected_len=None)
+            # A deferred CoW can be staged before the request holds a slot.
+            req.kv.mamba_cow_src_index = None
+            if req.kv.holds_mamba:
+                req.kv.mamba_needs_clear = True
     req.prefix_len = match_result.device_prefix_len
     (
         req.last_node,
@@ -452,7 +479,14 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
                 tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator
             ).release_state_slot(req)
         return
+    req_pool_idx = req.kv.req_pool_idx
     if tree_cache.claim_kv_row(req):
+        # A streaming session can keep its logical row between decode turns.
+        lifecycle = getattr(
+            tree_cache.req_to_token_pool, "resident_row_lifecycle", None
+        )
+        if lifecycle is not None:
+            lifecycle.release(req_pool_idx)
         # A streaming session detached the kv record to keep the row; the
         # request's network transfers end here as they would with the row.
         assert not req.kv.holds_kv
@@ -472,8 +506,20 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         # The fill-id array lags output_ids until the next prepare_for_decode.
         req.refresh_fill_ids()
         tree_cache.checkpoint(req, up_to=owned_kv_len)
+    if req.kv_rotation_base is not None and req.last_node is not None:
+        # The frees below type the row's pages by this base, so it must still
+        # be the base of the chain the row sits on (host-only check).
+        node_base = tree_cache.rotation_base_of(req.last_node)
+        assert node_base is None or node_base == req.kv_rotation_base, (
+            f"req.kv_rotation_base ({req.kv_rotation_base}) out of sync with "
+            f"req.last_node rotation base ({node_base})"
+        )
     # The protected prefix is not this req's to free.
-    tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
+    tree_cache.free_kv_row(
+        req.kv,
+        [(req.kv.cache_protected_len, owned_kv_len)],
+        rotation_base=req.kv_rotation_base,
+    )
     tree_cache.unlock(req.lock)
     req.lock = None
     _release_overallocated_kv_indices(
@@ -521,7 +567,9 @@ def _release_overallocated_kv_indices(
     if start_p < end_p:
         # start_p is aligned to the allocator's page above, so it never shares a
         # page with the tail free_kv_row in this group.
-        tree_cache.free_kv_row(req.kv, [(start_p, end_p)])
+        tree_cache.free_kv_row(
+            req.kv, [(start_p, end_p)], rotation_base=req.kv_rotation_base
+        )
 
 
 def available_and_evictable_str(tree_cache: BasePrefixCache) -> str:

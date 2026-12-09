@@ -498,6 +498,31 @@ curl -sS -L "http://localhost:30010/v1/videos/<VIDEO_ID>/content" \
   -o output.mp4
 ```
 
+**Preview while generating**
+
+With a light decoder loaded (see
+[Light decoders](/docs/sglang-diffusion/api/cli#light-decoders)), a video request
+can set `preview_interval`. Every that many denoising steps, the server decodes
+its current estimate of the final latents with the light decoder. While the job
+runs, `GET /v1/videos/&#123;video_id&#125;` reports the latest preview in `preview`
+(`step`, `total_steps`, `mime_type`, `outputs`), and
+`GET /v1/videos/&#123;video_id&#125;/content?variant=preview` returns it: an MP4 for
+a video, a JPEG for an image, and `variant=preview_<n>` for output `n` of a
+multi-output job. The previews are dropped when the job finishes.
+
+Previews do not change the output. The denoising loop does not wait for them: a
+preview that comes due while the previous one is still being decoded or
+encoded is skipped. They travel with `progress` updates, so the same deployment
+limits apply. To decode the final output with the light decoder as well, set
+`"vae_decoder": "light"`.
+
+```bash curl
+curl -sS http://localhost:30010/v1/videos -H "Content-Type: application/json" \
+  -d '{"prompt": "A red fox trotting through fresh snow", "preview_interval": 5}'
+curl -sS -L "http://localhost:30010/v1/videos/<VIDEO_ID>/content?variant=preview" \
+  -o preview.mp4
+```
+
 ---
 
 ### Action generation (SGLang extension)
@@ -519,12 +544,73 @@ transports depend on the policy; consult its metadata and recipe before use.
 
 ### LoRA Management
 
+A generation request can choose its own LoRA adapters with the `lora` field, without changing the adapters other requests get. The admin endpoints below set the server's own adapters, which every request without a `lora` field uses.
+
+#### Per-request LoRA
+
+Register the adapters clients may select when launching the server, then name them in each request:
+
+```bash Command
+sglang serve --model-path Tongyi-MAI/Z-Image-Turbo \
+  --lora-paths anime=reverentelusarca/elusarca-anime-style-lora-z-image-turbo \
+               pixel=tarn59/pixel_art_style_lora_z_image_turbo
+```
+
+```bash Command
+curl -sS http://localhost:30000/v1/images/generations \
+  -H "Content-Type: application/json" \
+  -d '{
+        "prompt": "A cozy wooden cabin by a lake at sunset",
+        "size": "1024x1024",
+        "lora": {"name": "anime", "scale": 0.8}
+      }'
+```
+
+With the OpenAI Python client, pass it in `extra_body`; a list combines adapters, each with its own scale:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+image = client.images.generate(
+    model="Tongyi-MAI/Z-Image-Turbo",
+    prompt="A cozy wooden cabin by a lake at sunset",
+    size="1024x1024",
+    response_format="b64_json",
+    extra_body={"lora": [{"name": "anime", "scale": 0.8}, {"name": "pixel", "scale": 0.5}]},
+)
+```
+
+`lora` takes one adapter object or a list of them, on `/v1/images/generations`, `/v1/images/edits` (as a JSON string form field), and `/v1/videos`. The object follows vLLM-Omni's request shape:
+
+- `name` (also `lora_name`, `adapter`): an adapter registered with `--lora-paths`, or one the server loaded itself (`--lora-path`, `/v1/set_lora`).
+- `path` (also `local_path`, `lora_path`): optional. A registered path selects that adapter; any other path is refused unless the server runs with `--allow-request-lora-paths`, since loading an adapter otherwise needs the admin key. URLs are always refused.
+- `scale` (also `lora_scale`, `strength`): multiplies the adapter's update, default 1.0. It is the same number as `--lora-scale` and the `/v1/set_lora` `strength`.
+- `target`: `all` (default), `transformer`, `transformer_2`, or `critic`, as in `/v1/set_lora`.
+
+A request's list replaces the server's adapters for that request only, so list every adapter it needs, including a distilled one the server applies. Requests without `lora` keep the server's adapters, and their output is unchanged.
+
+Request adapters are always applied unmerged: a request with `{"name": "anime", "scale": 0.8}` produces the same bytes as a server started with `--lora-path <anime> --lora-scale 0.8 --lora-merge-mode dynamic`. Requests with different adapter lists never share a dynamic batch. Each adapter loads the first time a request uses it; `--max-loaded-loras` (default 8) caps how many stay in device memory, evicting the least recently used request adapter. The server's own adapters are never evicted.
+
+Combinations the server rejects:
+
+- A server adapter merged into the base weights: per-request adapters would need the base weights restored for every request. Start the server with `--lora-merge-mode dynamic` to serve both.
+- Pipelines that switch adapters between their own stages (LTX-2 two-stage).
+- `--enable-torch-compile`: wrapping the layers for the first request adapter recompiles the DiT and changes the compiled output of requests without LoRA. Breakable CUDA graphs and eager serving keep it unchanged. `--lora-paths` with `--enable-torch-compile` fails at startup.
+- Packed quantized weights that LoRA cannot apply to (GGUF), as for `/v1/set_lora`.
+- Disaggregated serving: the stage transfer does not carry the adapter list, so the server answers HTTP 400.
+- A DiT whose fused quantized paths turn off once its layers are wrapped for LoRA (FLUX.2 ModelOpt FP8/NVFP4), unless the server enabled LoRA at startup with `--lora-path`: wrapping on the first request would change requests without LoRA.
+
+With breakable CUDA graphs, warmup captures the server's own adapters; requests with other adapters run eager instead of replaying those graphs, and switching adapters never drops or recaptures them.
+
+#### Server LoRA adapters
+
 The server supports dynamic loading, merging, and unmerging of LoRA adapters.
 
 `/v1/set_lora`, `/v1/merge_lora_weights`, and `/v1/unmerge_lora_weights` are admin endpoints. Launch the server with `--admin-api-key <key>` (or `SGLANG_ADMIN_API_KEY=<key>` set) and send `Authorization: Bearer <key>` with each call; without an admin key configured, the server answers HTTP 403 (`--api-key` does not unlock them). The examples below read the key from `$SGLANG_ADMIN_API_KEY`.
 
 **Important Notes:**
-- Mutual Exclusion: Only one LoRA configuration can be active per target at a time; that configuration can contain multiple adapters
+- Mutual Exclusion: Only one server LoRA configuration can be active per target at a time; that configuration can contain multiple adapters. To give requests different adapters, use [per-request LoRA](#per-request-lora)
 - Switching: To switch LoRAs, deactivate the current LoRA with `unmerge_lora_weights`, then `set` the new one
 - Caching: The server caches loaded LoRA weights in memory. Switching back to a previously loaded LoRA (same path) has little cost
 
@@ -675,6 +761,7 @@ curl -sS -X GET "http://localhost:30010/v1/list_loras"
 Notes:
 - If LoRA is not enabled for the current pipeline, the server will return an error.
 - `num_lora_layers_with_weights` counts only layers that have LoRA weights applied for the active adapter.
+- `request_adapters` lists the adapters loaded for per-request LoRA, least recently used first, and `max_loaded_loras` the cap on loaded adapters.
 
 ### Example: Switching LoRAs
 
