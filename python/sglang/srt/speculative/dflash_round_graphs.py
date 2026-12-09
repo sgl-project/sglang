@@ -238,7 +238,7 @@ class DFlashRoundGraphs:
     ):
         """Replay (capturing on first use) the round's accept; None: run it eagerly.
 
-        Returns `_accept_block_core`'s tuple. The simulated acceptance, which draws
+        Returns `_accept_block_core`'s `AcceptCore`. The simulated acceptance, which draws
         a host-side length, stays with the caller."""
         w = self.worker
         if not self.enabled or bs > self.max_bs or bs <= 0:
@@ -379,31 +379,25 @@ class DFlashRoundGraphs:
 
         def run():
             w._accept_bonus_buffer_slot = slot
-            # The accept reads the selector sample off the worker.
-            selector_sample, w._selector_sample = w._selector_sample, selector_static
-            try:
-                out = list(
-                    w._accept_block_core(
-                        candidates=candidates,
-                        next_token_logits=next_token_logits,
-                        sampling_info=info,
-                        draft_input=draft_input,
-                        prefix_lens=prefix_static,
-                        bs=bs,
-                        target_predict=predict_static,
-                    )
-                )
-            finally:
-                w._selector_sample = selector_sample
-            if out[2].data_ptr() != bonus_slot.data_ptr():
+            out = w._accept_block_core(
+                candidates=candidates,
+                next_token_logits=next_token_logits,
+                sampling_info=info,
+                draft_input=draft_input,
+                prefix_lens=prefix_static,
+                bs=bs,
+                target_predict=predict_static,
+                selector_sample=selector_static,
+            )
+            if out.bonus_tokens.data_ptr() != bonus_slot.data_ptr():
                 # The sampled accept returns a fresh bonus; the round hands the
                 # next draft its slot buffer, as the greedy accept does.
-                bonus_slot.copy_(out[2])
-                out[2] = bonus_slot
-            return tuple(out)
+                bonus_slot.copy_(out.bonus_tokens)
+                out = out._replace(bonus_tokens=bonus_slot)
+            return out
 
         graph, outputs = self._capture(run, self._accept_pool, warmup=True)
-        if outputs[3] is None or outputs[4] is None:
+        if outputs.accept_tokens is None or outputs.new_seq_lens is None:
             raise RuntimeError("DFLASH accept graph produced no commit outputs")
         entry = _Captured(graph, tuple(static_bufs), outputs)
         self._accept[key] = entry

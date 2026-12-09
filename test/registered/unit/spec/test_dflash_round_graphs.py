@@ -16,7 +16,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
 )
 from sglang.srt.speculative import dflash_round_graphs
 from sglang.srt.speculative.dflash_round_graphs import DFlashRoundGraphs
-from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+from sglang.srt.speculative.dflash_worker_v2 import AcceptCore, DFlashWorkerV2
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -86,6 +86,7 @@ class TestAcceptGraph(CustomTestCase):
             prefix_lens,
             bs,
             target_predict,
+            selector_sample,
         ):
             calls.append(bs)
             num_correct_drafts, accept_lens, _, accept_tokens, new_seq_lens = (
@@ -100,14 +101,14 @@ class TestAcceptGraph(CustomTestCase):
             bonus = bonus + (sampling_info.temperatures.view(-1) * 100).long()
             accept_tokens.copy_(candidates)
             new_seq_lens.copy_(prefix_lens + accept_lens)
-            return (
-                num_correct_drafts,
-                accept_lens,
-                bonus,
-                accept_tokens,
-                new_seq_lens,
-                None,
-                None,
+            return AcceptCore(
+                num_correct_drafts=num_correct_drafts,
+                accept_lens=accept_lens,
+                bonus_tokens=bonus,
+                accept_tokens=accept_tokens,
+                new_seq_lens=new_seq_lens,
+                cap_trim_lens=None,
+                target_predict=None,
             )
 
         return core
@@ -203,8 +204,9 @@ class TestAcceptGraph(CustomTestCase):
         worker = _worker()
         captures, samples = [], []
 
-        def core(*, candidates, prefix_lens, bs, **_):
-            candidate_ids, q_rows = worker._selector_sample
+        def core(*, candidates, prefix_lens, bs, selector_sample, **_):
+            # The graph hands the accept its static copy of the sample.
+            candidate_ids, q_rows = selector_sample
             num_correct, accept_lens, _, accept_tokens, new_seq_lens = (
                 worker._next_accept_bonus_buffers(bs)
             )
@@ -213,7 +215,15 @@ class TestAcceptGraph(CustomTestCase):
             bonus = (q_rows[:, 0, 0] * 100).long()
             accept_tokens.copy_(candidates)
             new_seq_lens.copy_(prefix_lens + accept_lens)
-            return (num_correct, accept_lens, bonus, accept_tokens, new_seq_lens)
+            return AcceptCore(
+                num_correct_drafts=num_correct,
+                accept_lens=accept_lens,
+                bonus_tokens=bonus,
+                accept_tokens=accept_tokens,
+                new_seq_lens=new_seq_lens,
+                cap_trim_lens=None,
+                target_predict=None,
+            )
 
         gen = torch.Generator().manual_seed(1)
         with (

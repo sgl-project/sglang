@@ -2,7 +2,7 @@ import functools
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -191,6 +191,21 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.dflash_mla_ctx import MlaContextKV
 
 logger = logging.getLogger(__name__)
+
+
+class AcceptCore(NamedTuple):
+    """The device side of a DFLASH block accept (`_accept_block_core`)."""
+
+    num_correct_drafts: torch.Tensor
+    accept_lens: torch.Tensor
+    bonus_tokens: torch.Tensor
+    accept_tokens: torch.Tensor
+    # None until the Triton commit writes it; `_finish_accept` derives it.
+    new_seq_lens: Optional[torch.Tensor]
+    cap_trim_lens: Optional[torch.Tensor]
+    # The greedy branch's [bs, block] argmax, for the simulated acceptance.
+    target_predict: Optional[torch.Tensor]
+
 
 _FusedKVMaterializeHelper = None
 
@@ -3127,6 +3142,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_predict=target_predict,
                 cutoff_verify_lens=cutoff_verify_lens,
                 sparse_support=sparse_support,
+                selector_sample=self._selector_sample,
             ),
             candidates=candidates,
             next_token_logits=next_token_logits,
@@ -3135,7 +3151,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _finish_accept(
         self,
-        accepted: tuple,
+        accepted: AcceptCore,
         *,
         candidates: torch.Tensor,
         next_token_logits: Optional[torch.Tensor],
@@ -3143,25 +3159,18 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> BlockAccept:
         """The host side of the accept: SGLANG_SIMULATE_ACC_LEN overwrites it with
         a length drawn on the host (so it stays out of the accept graph)."""
-        (
-            num_correct_drafts,
-            accept_lens,
-            bonus_tokens,
-            accept_tokens,
-            new_seq_lens,
-            cap_trim_lens,
-            target_predict,
-        ) = accepted
+        new_seq_lens = accepted.new_seq_lens
+        cap_trim_lens = accepted.cap_trim_lens
         if SIMULATE_ACC_LEN > 0:
             # new_seq_lens, if a Triton kernel wrote it, holds the real
             # accept; it comes back rewritten from the forced lengths, or None.
             new_seq_lens = apply_dflash_simulated_acceptance(
                 candidates=candidates,
-                target_predict=target_predict,
-                num_correct_drafts=num_correct_drafts,
-                accept_lens=accept_lens,
-                bonus_tokens=bonus_tokens,
-                accept_tokens=accept_tokens,
+                target_predict=accepted.target_predict,
+                num_correct_drafts=accepted.num_correct_drafts,
+                accept_lens=accepted.accept_lens,
+                bonus_tokens=accepted.bonus_tokens,
+                accept_tokens=accepted.accept_tokens,
                 simulate_acc_len=SIMULATE_ACC_LEN,
                 simulate_acc_method=SIMULATE_ACC_METHOD,
                 simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
@@ -3172,13 +3181,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             cap_trim_lens = None
         if new_seq_lens is None:
-            new_seq_lens = prefix_lens + accept_lens.to(prefix_lens.dtype)
+            new_seq_lens = prefix_lens + accepted.accept_lens.to(prefix_lens.dtype)
 
         return BlockAccept(
-            num_correct_drafts=num_correct_drafts,
-            bonus_tokens=bonus_tokens,
-            accept_lens=accept_lens,
-            tokens=accept_tokens,
+            num_correct_drafts=accepted.num_correct_drafts,
+            bonus_tokens=accepted.bonus_tokens,
+            accept_lens=accepted.accept_lens,
+            tokens=accepted.accept_tokens,
             cap_trim_lens=cap_trim_lens,
             new_seq_lens=new_seq_lens,
         )
@@ -3195,18 +3204,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         sparse_support: Optional[SparseSupport] = None,
-    ) -> tuple:
+        selector_sample: Optional[Tuple[torch.Tensor, torch.Tensor]],
+    ) -> AcceptCore:
         """The accept and commit block without the simulated acceptance: device
-        work only, which the round's accept graph captures. Returns
-        (num_correct_drafts, accept_lens, bonus_tokens, accept_tokens,
-        new_seq_lens, cap_trim_lens, target_predict); target_predict is the
-        greedy branch's [bs, block] argmax, for the simulated acceptance."""
+        work only, which the round's accept graph captures. `selector_sample` is
+        the staged (candidate_ids, q_rows), or the accept graph's static copy."""
         accept_tokens = None
         new_seq_lens = None
         cap_trim_lens = None
         if sparse_support is not None:
             assert cutoff_verify_lens is None
-            selector_candidate_ids, selector_q_rows = self._selector_sample
+            selector_candidate_ids, selector_q_rows = selector_sample
             num_correct_drafts, bonus_tokens = self._sparse_verify.accept(
                 candidates=candidates,
                 support=sparse_support,
@@ -3221,8 +3229,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             # still counts this step.
             cap_trim_lens = torch.zeros_like(num_correct_drafts)
         # Otherwise a resolved argmax (vocab-sharded verify) means the accept is greedy.
-        elif target_predict is None and self._selector_sample is not None:
-            selector_candidate_ids, selector_q_rows = self._selector_sample
+        elif target_predict is None and selector_sample is not None:
+            selector_candidate_ids, selector_q_rows = selector_sample
             num_correct_drafts, bonus_tokens, cap_trim_lens = (
                 self._selector_sampling_accept(
                     candidates=candidates,
@@ -3325,14 +3333,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                 accept_tokens, accept_lens = block_accept_tokens(
                     candidates, num_correct_drafts, bonus_tokens
                 )
-        return (
-            num_correct_drafts,
-            accept_lens,
-            bonus_tokens,
-            accept_tokens,
-            new_seq_lens,
-            cap_trim_lens,
-            target_predict,
+        return AcceptCore(
+            num_correct_drafts=num_correct_drafts,
+            accept_lens=accept_lens,
+            bonus_tokens=bonus_tokens,
+            accept_tokens=accept_tokens,
+            new_seq_lens=new_seq_lens,
+            cap_trim_lens=cap_trim_lens,
+            target_predict=target_predict,
         )
 
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
