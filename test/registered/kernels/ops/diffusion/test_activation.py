@@ -163,7 +163,6 @@ def test_situ_all_bf16_encodings(operand, other):
     assert torch.equal(actual[~nan].view(torch.int16), expected[~nan].view(torch.int16))
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
 def test_situ_cold_and_warm_tables_preserve_cuda_graph_replay(monkeypatch):
     from sglang.kernels.ops.diffusion.activation import (
         situ_softcap_mul_bitexact as impl,
@@ -196,7 +195,6 @@ def test_situ_cold_and_warm_tables_preserve_cuda_graph_replay(monkeypatch):
         assert tuple(t.data_ptr() for t in tables[hidden.device]) == pointers
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
 def test_situ_tables_are_ready_for_other_streams(monkeypatch):
     from sglang.kernels.ops.diffusion.activation import (
         situ_softcap_mul_bitexact as impl,

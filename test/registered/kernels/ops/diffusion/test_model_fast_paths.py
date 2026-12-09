@@ -57,7 +57,7 @@ from sglang.kernels.ops.diffusion import (
     try_flux2_token_cat_nvfp4,
     wan_rmsnorm_silu,
 )
-from sglang.kernels.ops.diffusion.common.platform import is_cuda
+from sglang.kernels.ops.diffusion.common.platform import is_cuda, is_hip
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.configs.models.vaes.qwenimage21 import (
     QwenImage21VAEArchConfig,
@@ -2409,7 +2409,9 @@ def test_anima_rope_dispatch_and_fallback():
         assert all(torch.equal(out, ref) for out, ref in zip(outputs, expected_fp32))
 
 
-@pytest.mark.skipif(not is_cuda(), reason="Requires CUDA PTX")
+@pytest.mark.skipif(
+    not (is_cuda() or is_hip()), reason="Requires CUDA PTX or ROCm GCN numerics"
+)
 @pytest.mark.parametrize("packed", [False, True])
 def test_moss_image_situ_fusion_is_bit_exact_and_verified(monkeypatch, packed):
     from sglang.kernels.ops.diffusion import BitExactFusionGate
