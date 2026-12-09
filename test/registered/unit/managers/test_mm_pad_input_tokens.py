@@ -66,9 +66,9 @@ class TestMultimodalTokensPadding(CustomTestCase):
         parent = MultimodalInputs(
             mm_items=items, image_offsets=[3, 10, 20], image_pad_len=[5, 5, 5]
         )
-        self.assertIsNone(Session._trim_llava_inputs(parent, 3))
-        self.assertIs(Session._trim_llava_inputs(parent, 25), parent)
-        branch = Session._trim_llava_inputs(parent, 9)
+        self.assertIsNone(Session._media_before(parent, 3))
+        self.assertIs(Session._media_before(parent, 25), parent)
+        branch = Session._media_before(parent, 9)
         self.assertEqual(branch.mm_items, items[:1])
         self.assertEqual(branch.image_offsets, [3])
         self.assertEqual(branch.image_pad_len, [5])

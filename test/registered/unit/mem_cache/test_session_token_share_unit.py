@@ -113,6 +113,10 @@ class TestSessionTokenShare(CustomTestCase):
         image = MultimodalInputs(
             mm_items=[MultimodalDataItem(modality=Modality.IMAGE, offsets=[(1, 2)])]
         )
+        # Dropped by a cut before it, so later text at its position is not media.
+        late = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE, offsets=[(3, 4)])]
+        )
         encoder = MultimodalInputs(
             mm_items=[MultimodalDataItem(modality=Modality.IMAGE)], num_image_tokens=2
         )
@@ -122,6 +126,7 @@ class TestSessionTokenShare(CustomTestCase):
                 (image, -5, False, None),
                 (image, -3, True, None),
                 (image, -2, False, image),
+                (late, -3, False, None),
                 (encoder, -4, True, None),
                 (encoder, -3, False, encoder),
             )

@@ -332,8 +332,8 @@ class Session:
                 ):
                     abort = True
                     abort_message = "A session branch cannot start inside media."
-                elif inherited.image_pad_len:
-                    inherited = self._trim_llava_inputs(inherited, kept)
+                else:
+                    inherited = self._media_before(inherited, kept)
             new_req.multimodal_inputs = inherited
             new_req.media_prefix_enabled = last_req.media_prefix_enabled
             new_req.bind_multimodal_cache_namespace()
@@ -359,24 +359,24 @@ class Session:
         return new_req
 
     @staticmethod
-    def _trim_llava_inputs(inputs, kept: int):
-        """The images before token ``kept``; the caller rejects a cut inside one."""
-        starts = inputs.image_offsets or []
-        count = sum(start < kept for start in starts)
-        if count == len(starts):
+    def _media_before(inputs, kept: int):
+        """The media before token ``kept``; the caller rejects a cut inside an item."""
+        items = [
+            item
+            for item in inputs.mm_items
+            if not item.offsets or item.offsets[0][0] < kept
+        ]
+        if len(items) == len(inputs.mm_items):
             return inputs
-        if not count:
+        if not items:
             return None
-        return replace(
-            inputs,
-            mm_items=[
-                item
-                for item in inputs.mm_items
-                if not item.offsets or item.offsets[0][0] < kept
-            ],
-            image_offsets=starts[:count],
-            image_pad_len=inputs.image_pad_len[:count],
-        )
+        branch = replace(inputs, mm_items=items)
+        if inputs.image_offsets:
+            # LLaVA keeps one slot per image; a kept item keeps all its slots.
+            count = sum(start < kept for start in inputs.image_offsets)
+            branch.image_offsets = inputs.image_offsets[:count]
+            branch.image_pad_len = inputs.image_pad_len[:count]
+        return branch
 
     def finish_req(self, req):
         """Update turns after a streaming request finishes successfully."""
