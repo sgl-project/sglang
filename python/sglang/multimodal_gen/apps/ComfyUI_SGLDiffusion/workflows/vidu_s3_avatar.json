@@ -1,0 +1,59 @@
+{
+  "1": {
+    "class_type": "SGLDiffusionServerModel",
+    "inputs": {
+      "base_url": "http://127.0.0.1:30000/v1",
+      "api_key": ""
+    }
+  },
+  "2": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "avatar_example_image.png"
+    }
+  },
+  "3": {
+    "class_type": "LoadAudio",
+    "inputs": {
+      "audio": "avatar_example_audio.wav"
+    }
+  },
+  "4": {
+    "class_type": "SGLDiffusionGenerateVideo",
+    "inputs": {
+      "sgld_client": [
+        "1",
+        0
+      ],
+      "positive_prompt": "The subject speaks and moves.",
+      "image": [
+        "2",
+        0
+      ],
+      "audio": [
+        "3",
+        0
+      ],
+      "steps": 3,
+      "cfg": 1.0,
+      "width": 768,
+      "height": 1376,
+      "num_frames": 49,
+      "fps": 24,
+      "seconds": 2,
+      "seed": 42
+    }
+  },
+  "5": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": [
+        "4",
+        0
+      ],
+      "filename_prefix": "video/Vidu_S3_Avatar",
+      "format": "auto",
+      "codec": "auto"
+    }
+  }
+}
