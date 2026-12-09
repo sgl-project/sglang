@@ -85,7 +85,7 @@ def distributed():
     torch.backends.cudnn.allow_tf32 = cudnn_tf32
 
 
-def _encoder_config(attention_bias=False, **kwargs):
+def _encoder_config(attention_bias=False, vocab_size=32, **kwargs):
     arch = HFQwen3VLConfig(
         text_config=dict(
             attention_bias=attention_bias,
@@ -95,7 +95,7 @@ def _encoder_config(attention_bias=False, **kwargs):
             num_attention_heads=4,
             num_key_value_heads=2,
             head_dim=16,
-            vocab_size=32,
+            vocab_size=vocab_size,
             pad_token_id=0,
             rope_scaling=dict(rope_type="default", mrope_section=[2, 3, 3]),
         ),
@@ -252,18 +252,22 @@ def _changed(case, live):
         f"{_TEXT}layers.0.self_attn.{qkv}.weight",
         f"{_TEXT}layers.1.mlp.{'gate_up_proj' if fused else 'gate_proj'}.weight",
     }
+    if case == "tied":
+        table = live.model.get_input_embeddings()
+        # srt's padded table may leave this rank only padding rows; the in-tree
+        # one is whole on every rank
+        shard = getattr(table, "shard_indices", None)
+        changed = {f"{_TEXT}embed_tokens.weight"}
+        if shard is not None and not shard.num_org_elements:
+            changed = set()
+        if live._lm_head_from_embedding:
+            changed.add("lm_head.weight")
+        return changed
     return {
         "split": split,
         "parked": split | {f"{_TEXT}norm.weight"},
         "packed": {f"{_TEXT}layers.0.self_attn.qkv_proj.weight"},
         "bias": {f"{_TEXT}layers.0.self_attn.{qkv}.bias"},
-        # this rank's slice of the padded table may hold only padding rows
-        "tied": (
-            {f"{_TEXT}embed_tokens.weight"}
-            if live.model.get_input_embeddings().shard_indices.num_org_elements
-            else set()
-        )
-        | ({"lm_head.weight"} if live._lm_head_from_embedding else set()),
     }[case]
 
 
@@ -378,6 +382,68 @@ def test_live_update_that_fails_writes_nothing(offloaded):
         name for name, value in before.items() if not torch.equal(after[name], value)
     }
     assert changed == {_Q.replace(".q_proj.", ".qkv_proj.") if fused else _Q}
+
+
+@requires_ranks
+@pytest.mark.usefixtures("distributed")
+@pytest.mark.parametrize("offloaded", [False, True])
+@torch.no_grad()
+def test_live_update_copies_each_ranks_own_tensors(offloaded):
+    # an update may send each rank its own values, named as its parameters
+    config = _encoder_config()
+    old = _checkpoint(_reference_encoder(config), config.arch_config.text_config)
+    torch.manual_seed(11)
+    new = {name: torch.randn_like(tensor) * 0.02 for name, tensor in old.items()}
+    live, source = _tp_encoder(config), _tp_encoder(config)
+    live.load_weights(old.items())
+    source.load_weights(new.items())
+    fused = isinstance(live.model.language_model, SrtQwen3VLTextModel)
+    names = {
+        f"{_TEXT}layers.0.self_attn.{'qkv_proj' if fused else 'q_proj'}.weight",
+        f"{_TEXT}layers.0.self_attn.o_proj.weight",
+        f"{_TEXT}layers.1.mlp.{'gate_up_proj' if fused else 'gate_proj'}.weight",
+        f"{_TEXT}norm.weight",
+        "lm_head.weight",
+    }
+    params = dict(source.named_parameters())
+    sent = {name: params[name].detach().clone() for name in sorted(names)}
+    before = _weights(live)
+    manager = _offload(live, config) if offloaded else None
+    try:
+        _load_weights_into_module(live, iter(sent.items()))
+        after = _weights(live, manager)
+    finally:
+        if manager is not None:
+            manager.release_all()
+            torch.cuda.synchronize()
+    for name, value in sent.items():
+        assert torch.equal(after[name], value.cpu()), name
+    changed = {
+        name for name, value in before.items() if not torch.equal(after[name], value)
+    }
+    assert changed == names
+
+
+@requires_ranks
+@pytest.mark.usefixtures("distributed")
+@torch.no_grad()
+def test_live_update_rejects_a_table_shard_whose_head_needs_the_whole_table():
+    # 96 rows pad to 128: a rank holds 64, unlike the checkpoint's table
+    config = _encoder_config(tie_word_embeddings=True, vocab_size=96)
+    old = _checkpoint(_reference_encoder(config), config.arch_config.text_config)
+    old.pop("lm_head.weight", None)
+    live = _tp_encoder(config)
+    if not live._lm_head_from_embedding:
+        pytest.skip("the in-tree stack shares one whole table with the head")
+    live.load_weights(old.items())
+    table = f"{_TEXT}embed_tokens.weight"
+    shard = dict(live.named_parameters())[table].detach() + 1
+    before = _weights(live)
+    with pytest.raises(Exception):
+        _load_weights_into_module(live, iter([(table, shard)]))
+    after = _weights(live)
+    for name, value in before.items():
+        assert torch.equal(after[name], value), name
 
 
 @requires_ranks

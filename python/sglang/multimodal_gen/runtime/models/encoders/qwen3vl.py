@@ -1166,6 +1166,14 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
             else:
                 self.lm_head.weight = table.weight
 
+    @property
+    def updates_need_full_tensor(self) -> frozenset[str]:
+        """Parameters a live update must send whole, not as a rank's shard: the
+        head copied from the table loads the table's whole checkpoint tensor."""
+        if self._lm_head_from_embedding:
+            return frozenset({"model.language_model.embed_tokens.weight"})
+        return frozenset()
+
     @torch.no_grad()
     def forward(
         self,
