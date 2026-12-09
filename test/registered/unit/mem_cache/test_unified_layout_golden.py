@@ -27,6 +27,7 @@ from sglang.srt.mem_cache.kv.decl import (
     MLAGeometry,
     MLARowFormat,
     StateGeometry,
+    WindowLayers,
     kv_layer_decls,
     with_state_ple,
 )
@@ -277,7 +278,17 @@ class _Target(msgspec.Struct, frozen=True, kw_only=True):
     state: Tuple[int, ...] = ()
     state_geometry: object = None
     full_parts: Tuple[object, ...] = ()
+    # Further window groups, one per length, each in a window sub-pool of
+    # its own beside the one above.
+    more_windows: Tuple[WindowLayers, ...] = ()
     page_size: int = 16
+
+    def windows(self) -> Tuple[int, ...]:
+        """Every window length the target's layers attend through."""
+        lengths = {w.window for w in self.more_windows}
+        if self.window:
+            lengths.add(self.window_len)
+        return tuple(sorted(lengths))
 
     def decls(self):
         return kv_layer_decls(
@@ -286,6 +297,7 @@ class _Target(msgspec.Struct, frozen=True, kw_only=True):
             window_layer_ids=self.window,
             window_geometry=self.window_geometry,
             window=self.window_len,
+            windows=self.more_windows,
             state_layer_ids=self.state,
             state_geometry=self.state_geometry,
             checkpoint_interval=64 if self.state else None,
@@ -348,6 +360,29 @@ _DSA = _Target(
     ),
     state=(0, 2),
     state_geometry=_state(conv=((3, 16), (3, 16), (3, 16)), temporal=(2, 8, 8)),
+)
+# Several window sub-pools: window 32 and window 128 layers beside full ones.
+_TWO_WINDOWS = msgspec.structs.replace(
+    _SWA,
+    full=(0,),
+    window=(1,),
+    more_windows=(WindowLayers(layer_ids=(2, 3), geometry=_mha(2, 8), window=128),),
+)
+# Full and sliding-window layers beside short-conv state: six conv streams
+# (full K/V, window K/V, attention and MLP outputs) and no temporal state.
+# Three state layers of 6 x 104 B conv rows end the host block off the 32 B
+# grid, where an empty temporal part must add no alignment of its own.
+_SCONV = _Target(
+    full=(0, 2),
+    full_geometry=_mha(2, 16),
+    window=(1,),
+    window_geometry=_mha(1, 16),
+    window_len=127,
+    state=(0, 1, 2),
+    state_geometry=_state(
+        conv=((3, 32), (3, 32), (3, 16), (3, 16), (3, 4), (3, 4)),
+        temporal=(0, 0, 0),
+    ),
 )
 
 
@@ -562,17 +597,68 @@ _FUSED = {
             window_len=128,
         ),
     ),
+    # Several target window sub-pools: a draft window equal to the longer one
+    # shares that sub-pool; one equal to neither gets a band of its own.
+    "two_windows_draft_in_longer": (
+        _TWO_WINDOWS,
+        _Draft(
+            num_layers=2,
+            full=(0,),
+            full_geometry=_kv(2, 8),
+            window=(1,),
+            window_geometry=_kv(1, 8),
+            window_len=128,
+        ),
+    ),
+    "two_windows_draft_unmatched": (
+        _TWO_WINDOWS,
+        _Draft(
+            num_layers=2,
+            full=(0,),
+            full_geometry=_kv(2, 8),
+            window=(1,),
+            window_geometry=_kv(1, 8),
+            window_len=64,
+        ),
+    ),
+    # A draft whose every layer attends through the target's window: it
+    # rides in the window sub-pool alone, the full sub-pool carries nothing.
+    "all_window_draft": (
+        _SWA,
+        _Draft(
+            num_layers=3,
+            window=(0, 1, 2),
+            window_geometry=_kv(1, 8),
+            window_len=32,
+        ),
+    ),
+    "all_window_draft_in_shorter": (
+        _TWO_WINDOWS,
+        _Draft(
+            num_layers=2,
+            window=(0, 1),
+            window_geometry=_kv(1, 8),
+            window_len=32,
+        ),
+    ),
+    # Full and window draft layers over a short-conv state trunk.
+    "full_and_window_over_sconv": (
+        _SCONV,
+        _Draft(
+            num_layers=2,
+            full=(0,),
+            full_geometry=_kv(2, 16),
+            window=(1,),
+            window_geometry=_kv(1, 16),
+            window_len=127,
+        ),
+    ),
 }
 
 
 def _place(target: _Target, draft: _Draft) -> FusedDraftPlacement:
     decls = target.decls()
-    windows = tuple(
-        sorted(
-            {target.window_len} if target.window else set(),
-            key=lambda w: w,
-        )
-    )
+    windows = target.windows()
     decision = place_fused_draft(
         profile=draft.profile(),
         num_runners=draft.num_runners,
@@ -596,7 +682,7 @@ def build_fused_case(name: str):
         target.decls(),
         page_size=target.page_size,
         full_tokens=8 * target.page_size,
-        window_tokens=8 * target.page_size if target.window else None,
+        window_tokens=8 * target.page_size if target.windows() else None,
         state_slots=4 if target.state else 0,
         state_cache_params=_state_params(target.state) if target.state else None,
         fused_draft=placement,
@@ -691,7 +777,59 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                 for band_name, band in placement.new_bands.items():
                     self.assertEqual(band.kind, LAYER_WINDOW, band_name)
                     self.assertTrue(band_name.startswith("window_"), band_name)
-                    self.assertNotIn(band.window, (target.window_len,))
+                    self.assertNotIn(band.window, target.windows())
+
+    def test_draft_ids_follow_the_sub_pool_storing_them(self):
+        """A fused draft runner writes each sub-pool's rows at the physical
+        ids of the target sub-pool storing them, not at another sub-pool's:
+        with each band's pages bound to different physical pages, every draft
+        id space that stores rows unreplicated matches the target's space of
+        its storing sub-pool."""
+        from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
+
+        def runner_ids(bundle, pool, is_draft_worker):
+            allocator = bundle.token_to_kv_pool_allocator
+            return RunnerIds(
+                req_to_token=bundle.req_to_token_pool.req_to_token,
+                token_to_kv_pool_allocator=allocator,
+                token_to_kv_pool=pool,
+                page_size=allocator.page_size,
+                device="cpu",
+                is_draft_worker=is_draft_worker,
+            )
+
+        for name, (target, draft) in _FUSED.items():
+            if draft is None:
+                continue
+            with self.subTest(case=name):
+                bundle, _, bindings = build_fused_case(name)
+                allocator = bundle.token_to_kv_pool_allocator
+                bands = [allocator.full_attn_allocator]
+                bands += [b for _, b in sorted(allocator.window_allocators.items())]
+                for i, band in enumerate(bands):
+                    band.ids.reset()
+                    band.ids.bind(
+                        torch.tensor([1, 2, 3], dtype=torch.int64),
+                        torch.tensor([5 + i, 3 + 2 * i, 7 + 3 * i], dtype=torch.int64),
+                    )
+                page = allocator.page_size
+                virtual = torch.arange(page - 2, 3 * page + 2, dtype=torch.int64)
+                spaces = runner_ids(bundle, bundle.token_to_kv_pool, False)._spaces
+                for binding in bindings:
+                    pool = binding.token_to_kv_pool
+                    router = pool.layer_router
+                    ids = runner_ids(bundle, pool, True)
+                    for sub_pool in router.sub_pools():
+                        if router.view(sub_pool.name).token_replicas > 1:
+                            continue
+                        stored = router.storage_name(sub_pool.name)
+                        self.assertEqual(
+                            ids._spaces[sub_pool.name].ids(virtual).tolist(),
+                            spaces[stored].ids(virtual).tolist(),
+                            f"{sub_pool.name} (stored in {stored})",
+                        )
+                for band in bands:
+                    band.ids.reset()
 
     def test_physical_ids_stay_within_int32(self):
         check_physical_id_bound(sub_pool="full", n_rows=2**31 - 1)
