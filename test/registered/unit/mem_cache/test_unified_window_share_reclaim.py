@@ -162,6 +162,7 @@ class TestWindowShareTrim(CustomTestCase):
                 cache.window_evictable_size(window) // page_size,
                 len(waits),
                 _on_device(cache, oldest),
+                _on_host_only(cache, oldest),
             )
         finally:
             cache.unlock(lock)
@@ -179,11 +180,11 @@ class TestWindowShareTrim(CustomTestCase):
                     page_size, occupancy, 32 * page_size, windows_first
                 )
                 unshared = self._reclaim(page_size, occupancy, None, windows_first)
-                self.assertEqual(unshared, (1, occupancy - 1, 1, False))
+                self.assertEqual(unshared, (1, occupancy - 1, 1, False, True))
                 if occupancy <= 34:
                     self.assertEqual(trimmed, unshared)
                 else:
-                    self.assertEqual(trimmed, (5, 30, 5, False))
+                    self.assertEqual(trimmed, (5, 30, 5, False, True))
 
     def test_a_locked_prefix_is_kept_out_of_the_trim(self):
         for windows_first, page_size in itertools.product((False, True), (1, 16, 64)):
@@ -193,7 +194,7 @@ class TestWindowShareTrim(CustomTestCase):
                 self.assertFalse(unlocked[3])
                 self.assertEqual(
                     self._reclaim(page_size, 36, share, windows_first, locked=True),
-                    (5, 30, 5, True),
+                    (5, 30, 5, True, False),
                 )
 
     def test_joint_lru_evicts_by_recency_alone(self):
@@ -242,6 +243,13 @@ def _cached(cache, key):
 def _on_device(cache, node_id):
     return all(
         cache.tree_core.get_component_device_value(node_id, ct) is not None
+        for ct in (ComponentType.FULL, *cache.window_slots())
+    )
+
+
+def _on_host_only(cache, node_id):
+    return all(
+        cache.tree_core.component_has_host_value_only(node_id, ct)
         for ct in (ComponentType.FULL, *cache.window_slots())
     )
 
@@ -329,9 +337,10 @@ def _write_back_cache(occupancy, *, window_host, page_size=PAGE, host_pages=64):
     window_pool = None
     if window_host:
         window_pool = SlotOnlyHostPool(64 * page_size, page_size)
+        (window,) = allocator.window_pool_names()
         entries.append(
             PoolEntry(
-                name=PoolName.SWA,
+                name=cache.components[cache.window_slot_of(window)].pool_name,
                 host_pool=window_pool,
                 device_pool=None,
                 layer_mapper=lambda layer_id: layer_id,
@@ -342,7 +351,6 @@ def _write_back_cache(occupancy, *, window_host, page_size=PAGE, host_pages=64):
     cache.cache_controller = InstantWriteBackController(host_group, allocator)
     cache.components[ComponentType.FULL]._full_kv_pool_host = host_pool
     if window_host:
-        (window,) = allocator.window_pool_names()
         cache.components[cache.window_slot_of(window)]._swa_kv_pool_host = window_pool
         cache.tree_core.has_swa_host_pool = True
     cache.tree_core.set_hicache_enabled()

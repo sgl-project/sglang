@@ -1061,7 +1061,7 @@ class UnifiedRadixCache(BasePrefixCache):
             if share is None:
                 return
             cached = self.window_evictable_size(name)
-            # Arbitrary 1/16 hysteresis avoids repeated per-victim write-back waits.
+            # Arbitrary 1/16 hysteresis; small demands trigger a trim less often.
             if cached > share + share // 16:
                 trims[name] = -(-(cached - share + share // 16) // page) * page
         if trims:
