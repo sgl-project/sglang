@@ -1,3 +1,6 @@
+"""Keep this module importable on Python 3.6 to run TestPPUHostPythonCompat alone."""
+
+import ast
 import fnmatch
 import hashlib
 import importlib.util
@@ -13,12 +16,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import yaml
-
 import prepare_runtime as prepare
 
 RUNNER = Path(__file__).resolve().parents[3] / "test/run_suite.py"
-registry = prepare.load_ci_register()
 SUITE = "extra-test-1-gpu-ppu"
 REQUIRED_CORE_SMOKE = {
     "core/test_basic_sanity.py",
@@ -60,14 +60,93 @@ class GitFixture:
         return self.head
 
 
+class TestPPUHostPythonCompat(unittest.TestCase):
+    def test_host_scripts_support_python36(self):
+        # The 810E host runs these scripts before the container's Python is available.
+        grammar = {"feature_version": (3, 6)} if sys.version_info >= (3, 8) else {}
+        builtin_generics = {"list", "dict", "set", "tuple"}
+        for script in ("prepare_runtime.py", "host_runtime.py"):
+            with self.subTest(script=script):
+                path = Path(__file__).with_name(script)
+                tree = ast.parse(path.read_text(), filename=str(path), **grammar)
+                for node in ast.walk(tree):
+                    where = f"{script}:{getattr(node, 'lineno', 1)}"
+                    if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                        names = [alias.name for alias in node.names]
+                        self.assertNotIn("annotations", names, where)
+                    elif isinstance(node, ast.Attribute):
+                        self.assertNotIn(
+                            node.attr, {"is_relative_to", "readlink"}, where
+                        )
+                    elif isinstance(node, ast.Call):
+                        self.assert_compatible_call(node, where)
+
+                    # A union or builtin generic parses but fails at annotation time.
+                    annotation = getattr(
+                        node, "annotation", getattr(node, "returns", None)
+                    )
+                    if annotation is None:
+                        continue
+                    for part in ast.walk(annotation):
+                        self.assertNotIsInstance(part, ast.BitOr, where)
+                        if isinstance(part, ast.Subscript):
+                            base = getattr(part.value, "id", None)
+                            self.assertNotIn(base, builtin_generics, where)
+
+    def assert_compatible_call(self, call, where):
+        if not isinstance(call.func, ast.Attribute):
+            return
+        module = getattr(call.func.value, "id", None)
+        if module == "subprocess":
+            for keyword in call.keywords:
+                self.assertNotIn(keyword.arg, {"capture_output", "text"}, where)
+        if module == "shutil" and call.func.attr == "rmtree":
+            index, keyword = 0, "path"
+        elif module == "tempfile" and call.func.attr in {"mkdtemp", "mkstemp"}:
+            index, keyword = 2, "dir"
+        else:
+            return
+        # Require explicit string conversion for non-literal paths at these boundaries.
+        paths = call.args[index : index + 1] + [
+            k.value for k in call.keywords if k.arg == keyword
+        ]
+        for path in paths:
+            if isinstance(path, ast.Call) and getattr(path.func, "id", None) == "str":
+                continue
+            try:
+                literal = ast.literal_eval(path)
+            except (ValueError, SyntaxError):
+                self.fail(f"{where}: pass {keyword} as a string, not a Path")
+            if literal is not None or keyword != "dir":
+                self.assertIsInstance(literal, (str, bytes), where)
+
+    def test_is_relative_to(self):
+        root = Path("a")
+        self.assertTrue(prepare.is_relative_to(root, root))
+        self.assertTrue(prepare.is_relative_to(root / "child", root))
+        self.assertTrue(prepare.is_relative_to(root / ".." / "ab", root))  # Lexical.
+        self.assertFalse(prepare.is_relative_to(root.parent, root))
+        self.assertFalse(prepare.is_relative_to(Path("ab"), root))
+
+    def test_read_link_preserves_relative_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            link = Path(tmp) / "link"
+            target = Path("..") / "target"
+            link.symlink_to(target)
+            self.assertEqual(prepare.read_link(link), target)
+
+
 class TestPPUCISuite(unittest.TestCase):
-    @staticmethod
-    def load_runner(path=RUNNER):
+    @classmethod
+    def setUpClass(cls):
+        cls.registry = prepare.load_ci_register()
+
+    def load_runner(self, path=RUNNER):
         spec = importlib.util.spec_from_file_location("runner", path)
         runner = importlib.util.module_from_spec(spec)
         modules = {
             "tabulate": SimpleNamespace(),
-            "sglang.test.ci.ci_register": registry,
+            "sglang.test.ci.ci_register": self.registry,
             "sglang.test.ci.ci_utils": SimpleNamespace(
                 run_unittest_files=Mock(return_value=0)
             ),
@@ -88,12 +167,13 @@ class TestPPUCISuite(unittest.TestCase):
         )
         for path in files:
             with self.subTest(path=path.name):
-                self.assertEqual(registry.ut_parse_one_file(str(path)), ([], True))
+                self.assertEqual(self.registry.ut_parse_one_file(str(path)), ([], True))
         self.assertEqual(
             list((RUNNER.parent / "registered").rglob("test_ppu_ci_*.py")), []
         )
 
     def assert_core_smoke(self, repo):
+        registry = self.registry
         files = registry.registered_test_files(str(repo))
         registrations = registry.collect_tests(files)
         runner = self.load_runner()
@@ -154,11 +234,9 @@ class TestPPUCISuite(unittest.TestCase):
                 )
                 expected.add(str(path))
                 args = [str(runner_file), "--hw", "ppu", "--suite", SUITE]
-                with (
-                    patch.object(runner, "pretty_print_tests"),
-                    patch.object(sys, "argv", args),
-                    self.assertRaises(SystemExit) as result,
-                ):
+                quiet = patch.object(runner, "pretty_print_tests")
+                argv = patch.object(sys, "argv", args)
+                with quiet, argv, self.assertRaises(SystemExit) as result:
                     runner.main()
                 self.assertEqual(result.exception.code, 0)
                 executed = runner.run_unittest_files.call_args.args[0]
@@ -279,11 +357,7 @@ class TestPPUCISuite(unittest.TestCase):
 
     def test_jit_cache_environment_redirects_sail_and_third_party_caches(self):
         python_bin = next(
-            (
-                path
-                for name in ("python3.12", "python3.11", "python3.10")
-                if (path := shutil.which(name))
-            ),
+            filter(None, map(shutil.which, ("python3.12", "python3.11", "python3.10"))),
             sys.executable if sys.version_info >= (3, 10) else None,
         )
         if not python_bin:
@@ -387,10 +461,14 @@ class TestPPUCISuite(unittest.TestCase):
 class TestPPUCIWorkflow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        import yaml
+
         path = RUNNER.parent.parent / ".github/workflows/pr-test-ppu.yml"
         cls.jobs = yaml.safe_load(path.read_text())["jobs"]
 
     def test_runtime_image_is_only_configured_by_runner_environment(self):
+        import yaml
+
         path = RUNNER.parent.parent / ".github/workflows/pr-test-ppu.yml"
         workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
         self.assertNotIn("push", workflow["on"])
@@ -407,6 +485,8 @@ class TestPPUCIWorkflow(unittest.TestCase):
 
     def test_shared_ci_changes_do_not_require_ppu_labels(self):
         """Shared CI edits must not opt unrelated PRs into the PPU label gate."""
+        import yaml
+
         step = next(
             step
             for step in self.jobs["check-changes"]["steps"]
@@ -968,13 +1048,11 @@ class TestPPURuntimeCache(unittest.TestCase):
                 HF_HUB_CACHE=str(hub),
                 PPU_CI_MODEL_MAP_JSON=json.dumps(models) if mode == "json" else "",
             )
-            with (
-                patch.dict(sys.modules, modules),
-                patch.object(prepare, "MMLU_SHA256", digest),
-                patch(
-                    "huggingface_hub.hf_hub_download", wraps=hf_hub_download
-                ) as download,
-            ):
+            checksum = patch.object(prepare, "MMLU_SHA256", digest)
+            hub_download = patch(
+                "huggingface_hub.hf_hub_download", wraps=hf_hub_download
+            )
+            with patch.dict(sys.modules, modules), checksum, hub_download as download:
                 prepare.main()
             self.assertEqual(
                 [call.args for call in download.call_args_list],
@@ -1076,12 +1154,10 @@ class TestPPURuntimeCache(unittest.TestCase):
             "a/b,",
             "a/b b",
         ):
-            with (
-                self.subTest(invalid=invalid),
-                patch.dict(os.environ, {"PPU_CI_EXTRA_HF_MODELS": invalid}),
-                self.assertRaisesRegex(ValueError, "PPU_CI_EXTRA_HF_MODELS"),
-            ):
-                prepare.requested_models()
+            env = patch.dict(os.environ, {"PPU_CI_EXTRA_HF_MODELS": invalid})
+            with self.subTest(invalid=invalid), env:
+                with self.assertRaisesRegex(ValueError, "PPU_CI_EXTRA_HF_MODELS"):
+                    prepare.requested_models()
 
     def test_hub_ref_resolves_offline_without_writing_checkpoint(self):
         """A newline in refs/main makes offline hub lookups miss the snapshot."""

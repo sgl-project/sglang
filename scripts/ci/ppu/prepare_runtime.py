@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import argparse
 import ast
 import hashlib
@@ -11,7 +9,9 @@ import subprocess
 import tempfile
 from collections import deque
 from contextlib import contextmanager
+from os import readlink as os_readlink
 from pathlib import Path
+from typing import List, Optional, Set
 
 MMLU_SHA256 = "2182319e74add5855b87c4abf4136310b900f8d2772460054681feadb7f2c52f"
 LEGACY_MODEL_PATH_ENVS = {
@@ -26,6 +26,19 @@ PUBLIC_HF_MODELS = tuple(LEGACY_MODEL_PATH_ENVS)
 
 class InvalidInput(ValueError):
     """A diagnostic safe to print on a public runner."""
+
+
+def is_relative_to(path, other):
+    """Lexical containment, including equality, without resolving symlinks."""
+    try:
+        Path(path).relative_to(other)
+    except ValueError:
+        return False
+    return True
+
+
+def read_link(path):
+    return Path(os_readlink(str(path)))
 
 
 @contextmanager
@@ -63,12 +76,12 @@ def validate_symlinks(root, label):
         raise error
 
     with private_paths(f"symlink in {label}"):
-        for directory, dirs, files in os.walk(root, onerror=walk_error):
+        for directory, dirs, files in os.walk(str(root), onerror=walk_error):
             for name in dirs + files:
                 link = Path(directory, name)
                 if link.is_symlink() and (
-                    link.readlink().is_absolute()
-                    or not link.resolve(strict=True).is_relative_to(root)
+                    read_link(link).is_absolute()
+                    or not is_relative_to(link.resolve(strict=True), root)
                 ):
                     raise InvalidInput(f"Absolute or escaping symlink in {label}")
 
@@ -157,11 +170,11 @@ def resolve_model(model, hub):
             ]
         else:
             repo = (hub / ("models--" + slug)).resolve(strict=True)
-            if not repo.is_dir() or not repo.is_relative_to(hub) or repo == hub:
+            if not repo.is_dir() or not is_relative_to(repo, hub) or repo == hub:
                 raise InvalidInput(f"Invalid repository for {model}")
             ref_path = repo / "refs/main"
             ref_file = ref_path.resolve(strict=True)
-            if not ref_file.is_relative_to(repo) or not ref_file.is_file():
+            if not is_relative_to(ref_file, repo) or not ref_file.is_file():
                 raise InvalidInput(f"Invalid refs/main for {model}")
             ref = ref_file.read_text().strip()
             if ref in ("", ".") or ".." in ref or re.search(r"[/\\\s\x00-\x1f]", ref):
@@ -169,7 +182,7 @@ def resolve_model(model, hub):
             entry = repo / "snapshots" / ref
             snapshot = entry.resolve(strict=True)
             target = "/models/" + slug
-            if snapshot.is_relative_to(repo):
+            if is_relative_to(snapshot, repo):
                 snapshots_root = (repo / "snapshots").resolve(strict=True)
                 if (
                     entry.is_symlink()
@@ -189,22 +202,24 @@ def resolve_model(model, hub):
                     raise error
 
                 with private_paths(f"symlink in {model}"):
-                    for directory, dirs, files in os.walk(snapshot, onerror=walk_error):
+                    for directory, dirs, files in os.walk(
+                        str(snapshot), onerror=walk_error
+                    ):
                         resolved_dir = Path(directory).resolve(strict=True)
                         for name in dirs + files:
                             link = Path(directory, name)
                             if not link.is_symlink():
                                 continue
-                            raw_target = link.readlink()
+                            raw_target = read_link(link)
                             if raw_target.is_absolute():
                                 raise InvalidInput(
                                     f"Absolute or escaping symlink in {model}"
                                 )
                             direct = Path(os.path.normpath(resolved_dir / raw_target))
                             resolved = link.resolve(strict=True)
-                            if direct.is_relative_to(
-                                snapshot
-                            ) and resolved.is_relative_to(snapshot):
+                            if is_relative_to(direct, snapshot) and is_relative_to(
+                                resolved, snapshot
+                            ):
                                 continue
                             if (
                                 blobs_dir is not None
@@ -237,10 +252,10 @@ def resolve_model(model, hub):
             else:
                 # Only the snapshot entry may point out of the HF repository.
                 if (
-                    not entry.parent.resolve(strict=True).is_relative_to(repo)
+                    not is_relative_to(entry.parent.resolve(strict=True), repo)
                     or not entry.is_symlink()
-                    or entry.readlink().is_absolute()
-                    or hub.is_relative_to(snapshot)
+                    or read_link(entry).is_absolute()
+                    or is_relative_to(hub, snapshot)
                 ):
                     raise InvalidInput(f"Invalid external snapshot symlink for {model}")
                 validate_symlinks(snapshot, model)
@@ -262,7 +277,7 @@ def resolve_host_mounts(repo):
     wheels = directory_env("PPU_CI_WHEEL_DIR")
     artifacts = directory_env("PPU_CI_ARTIFACT_DIR")
     cache = directory_env("PPU_CI_EVAL_CACHE")
-    if wheels.is_relative_to(repo) or artifacts.is_relative_to(repo):
+    if is_relative_to(wheels, repo) or is_relative_to(artifacts, repo):
         raise InvalidInput("Wheels and artifacts must be outside source")
     verify_wheels(wheels)
     validate_symlinks(cache, "PPU_CI_EVAL_CACHE")
@@ -281,7 +296,7 @@ def resolve_host_mounts(repo):
     roots = [wheels, cache, *(Path(m["source"]) for m in mounts)]
     if hub:
         roots.append(hub)
-    if any(artifacts.is_relative_to(root) for root in roots):
+    if any(is_relative_to(artifacts, root) for root in roots):
         raise InvalidInput("Artifacts must not be inside read-only inputs")
     return dict(
         wheel_dir=str(wheels),
@@ -295,7 +310,7 @@ def resolve_host_mounts(repo):
 
 def load_ci_register():
     path = Path(__file__).resolve().parents[3] / "python/sglang/test/ci/ci_register.py"
-    spec = importlib.util.spec_from_file_location("ci_register", path)
+    spec = importlib.util.spec_from_file_location("ci_register", str(path))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -327,7 +342,9 @@ def _blob_has_ppu_registration(content: bytes, registry, blob: Path) -> bool:
     return False
 
 
-def _imported_kernel_paths(content: bytes, current_rel: str | None = None) -> set[str]:
+def _imported_kernel_paths(
+    content: bytes, current_rel: Optional[str] = None
+) -> Set[str]:
     try:
         tree = ast.parse(content)
     except SyntaxError:
@@ -357,11 +374,11 @@ def _imported_kernel_paths(content: bytes, current_rel: str | None = None) -> se
     return paths
 
 
-def _read_rev_file(repo: Path, git: list[str], rev: str, rel: str) -> bytes | None:
+def _read_rev_file(repo: Path, git: List[str], rev: str, rel: str) -> Optional[bytes]:
     if rev == "WORKTREE":
         path = repo / rel
         if path.is_symlink():
-            return os.fsencode(path.readlink())  # Match the Git blob, not its target.
+            return os.fsencode(read_link(path))  # Match the Git blob, not its target.
         return path.read_bytes() if path.is_file() else None
     if not subprocess.check_output(
         [*git, "ls-tree", rev, "--", rel], stderr=subprocess.DEVNULL
@@ -372,7 +389,7 @@ def _read_rev_file(repo: Path, git: list[str], rev: str, rel: str) -> bytes | No
     )
 
 
-def _iter_ppu_candidate_test_files(repo: Path, git: list[str], rev: str):
+def _iter_ppu_candidate_test_files(repo: Path, git: List[str], rev: str):
     if rev == "WORKTREE":
         root = repo / "test/registered"
         if not root.is_dir():

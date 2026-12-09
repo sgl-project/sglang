@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from prepare_runtime import InvalidInput, mount_path, sha256
+from prepare_runtime import InvalidInput, is_relative_to, mount_path, sha256
 
 JIT_INPUTS = (
     "python/sglang/srt/platforms/sail.py",
@@ -56,7 +56,7 @@ def jit_root(repo, mounts):
         raise InvalidInput(f"{key} must be absolute")
     path = mount_path(path.resolve(), key)
     if any(
-        path.is_relative_to(p) or p.is_relative_to(path)
+        is_relative_to(path, p) or is_relative_to(p, path)
         for p in protected_paths(repo, mounts)
     ):
         raise InvalidInput(f"{key} overlaps a protected path")
@@ -111,14 +111,14 @@ def prune(current):
             if index < entries and mtime >= cutoff:
                 continue
             fd = os.open(
-                path / ".in_use", os.O_NOFOLLOW | os.O_RDWR | os.O_CREAT, 0o600
+                str(path / ".in_use"), os.O_NOFOLLOW | os.O_RDWR | os.O_CREAT, 0o600
             )
             try:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
-                shutil.rmtree(path)
+                shutil.rmtree(str(path))
             finally:
                 os.close(fd)
 
@@ -131,12 +131,12 @@ def pull_log(repo, mounts):
     excluded = protected_paths(repo, mounts)
     if os.environ.get("PPU_CI_JIT_CACHE_ROOT"):
         excluded.append(Path(os.environ["PPU_CI_JIT_CACHE_ROOT"]).resolve())
-    if any(home.is_relative_to(p) for p in excluded):
+    if any(is_relative_to(home, p) for p in excluded):
         raise InvalidInput(
             "Private image logs require HOME outside all inputs and outputs"
         )
-    directory = tempfile.mkdtemp(prefix=".sglang-ppu-ci-pull.", dir=home)
-    fd, log = tempfile.mkstemp(prefix="pull-", suffix=".log", dir=directory)
+    directory = tempfile.mkdtemp(prefix=".sglang-ppu-ci-pull.", dir=str(home))
+    fd, log = tempfile.mkstemp(prefix="pull-", suffix=".log", dir=str(directory))
     os.close(fd)
     return log
 
