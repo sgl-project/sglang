@@ -480,14 +480,14 @@ def validate_sampling_mask_request(
     """Check parameter admission; the producer enforces each row's exact size."""
     top_k = sampling_params.top_k
     finite_top_k = top_k != TOP_K_ALL and 1 <= top_k <= sampling_mask_max_tokens
-    top_p_only = (
-        top_k == TOP_K_ALL and sampling_params.top_p < 1 and sampling_params.min_p == 0
+    unbounded_filtered = top_k == TOP_K_ALL and (
+        sampling_params.top_p < 1 or sampling_params.min_p > 0
     )
-    if finite_top_k or top_p_only:
+    if finite_top_k or unbounded_filtered:
         return None
     return (
         f"return_sampling_mask requires 1 <= top_k <= {sampling_mask_max_tokens} "
-        "or top-p-only sampling (top_p < 1, min_p = 0, top_k unset or -1)."
+        "or top_p < 1 or min_p > 0 with top_k unset or -1."
     )
 
 
