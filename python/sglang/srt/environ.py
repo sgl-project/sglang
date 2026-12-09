@@ -2632,6 +2632,11 @@ class Envs:
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
+    # gfx950 DSA DCP decode top-k in one launch that exchanges each rank's top
+    # 448 (DCP8) keys over LL lines instead of all-gathering 2048 scores. It
+    # selects the same top-2048 scores, but tied positions and the slot order
+    # can differ, so sparse attention is not bitwise the default path's.
+    SGLANG_DSA_DCP_LL_TOPK = EnvBool(False)
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)
