@@ -186,7 +186,7 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
         draft = torch.nn.Sequential(torch.nn.Linear(8, 8))
         with envs.SGLANG_USE_QUACK_W4A16.override(True):
             for model in (target, draft):
-                mark_quack_w4a16_model(model=model, pp_group=None, quantization="awq")
+                mark_quack_w4a16_model(model=model, groups=(), quantization="awq")
         self.assertIn(
             "SGLANG_USE_QUACK_W4A16", _unsupported_derived_weight_cache_error(target)
         )
@@ -218,13 +218,13 @@ class TestAwqQuackW4A16Sm90(CustomTestCase):
 class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
     """The update guard follows the runner that repacked, shared across its PP stages."""
 
-    def _mark(self, model, pp_group=None):
+    def _mark(self, model, groups=()):
         from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
             mark_quack_w4a16_model,
         )
 
         with envs.SGLANG_USE_QUACK_W4A16.override(True):
-            mark_quack_w4a16_model(model=model, pp_group=pp_group, quantization="awq")
+            mark_quack_w4a16_model(model=model, groups=groups, quantization="awq")
         return model
 
     def _error(self, model):
@@ -255,7 +255,7 @@ class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
         layer = torch.nn.Linear(8, 8)
         layer.quack_w4 = True
         model = torch.nn.Sequential(layer)
-        mark_quack_w4a16_model(model=model, pp_group=None, quantization="auto-round")
+        mark_quack_w4a16_model(model=model, groups=(), quantization="auto-round")
         self.assertIn("SGLANG_USE_QUACK_W4A16", self._error(model))
 
     def test_pp_stage_without_awq_layers_rejects_with_its_peers(self):
@@ -265,7 +265,7 @@ class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
             flag.fill_(1)
 
         with patch("torch.distributed.all_reduce", side_effect=peer_repacked) as ar:
-            stage = self._mark(torch.nn.Sequential(torch.nn.Linear(8, 8)), pp_group)
+            stage = self._mark(torch.nn.Sequential(torch.nn.Linear(8, 8)), (pp_group,))
         ar.assert_called_once()
         self.assertIn("SGLANG_USE_QUACK_W4A16", self._error(stage))
 
@@ -288,6 +288,54 @@ class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
             )
         self.assertEqual(dict(results), {0: True, 1: True})
 
+    def test_pp2_tp2_one_repacked_rank_marks_every_rank(self):
+        """PP2 x TP2 where only stage 1 TP rank 0 repacked: every rank rejects,
+        so no stage 0 TP rank is left in begin_weight_update's TP barrier."""
+        import threading
+
+        from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
+            mark_quack_w4a16_model,
+        )
+
+        # A rank is (pp_rank, tp_rank); a group is named by its kind and fixed index.
+        ranks = [(pp, tp) for pp in range(2) for tp in range(2)]
+        pending = {}
+        lock = threading.Lock()
+        barriers = {
+            (kind, i): threading.Barrier(2) for kind in ("tp", "pp") for i in range(2)
+        }
+
+        def all_reduce(flag, op, group):
+            barrier = barriers[group]
+            with lock:
+                pending.setdefault(group, []).append(int(flag.item()))
+            barrier.wait()
+            flag.fill_(max(pending[group]))
+            if barrier.wait() == 0:
+                with lock:
+                    del pending[group]
+
+        marked = {}
+
+        def rank_main(pp, tp):
+            layer = torch.nn.Linear(8, 8)
+            layer.quack_w4 = (pp, tp) == (1, 0)
+            model = torch.nn.Sequential(layer)
+            tp_group = SimpleNamespace(world_size=2, cpu_group=("tp", pp))
+            pp_group = SimpleNamespace(world_size=2, cpu_group=("pp", tp))
+            mark_quack_w4a16_model(
+                model=model, groups=(tp_group, pp_group), quantization="awq"
+            )
+            marked[(pp, tp)] = self._error(model) is not None
+
+        with patch("torch.distributed.all_reduce", side_effect=all_reduce):
+            threads = [threading.Thread(target=rank_main, args=r) for r in ranks]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+        self.assertEqual(marked, {r: True for r in ranks})
+
     def test_non_awq_model_skips_the_reduce(self):
         from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
             mark_quack_w4a16_model,
@@ -300,7 +348,7 @@ class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
             envs.SGLANG_USE_QUACK_W4A16.override(True),
             patch("torch.distributed.all_reduce") as ar,
         ):
-            mark_quack_w4a16_model(model=model, pp_group=pp_group, quantization=None)
+            mark_quack_w4a16_model(model=model, groups=(pp_group,), quantization=None)
         ar.assert_not_called()
         self.assertIsNone(self._error(model))
 
@@ -335,7 +383,7 @@ def _pp_mark_worker(rank, world_size, init_file, results):
             "sglang.kernels.ops.gemm.quack_w4a16.quack_w4a16_enabled",
             return_value=rank == 0,
         ):
-            mark_quack_w4a16_model(model=model, pp_group=pp_group, quantization="awq")
+            mark_quack_w4a16_model(model=model, groups=(pp_group,), quantization="awq")
         results[rank] = getattr(model, "_derived_weight_cache_error", None) is not None
     finally:
         torch.distributed.destroy_process_group()

@@ -303,7 +303,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         self.addCleanup(override.__exit__, None, None, None)
         self.recorded = []
 
-    def _build_manager(self, target, draft):
+    def _build_manager(self, target, draft, has_speculative_draft=False):
         return SchedulerWeightUpdaterManager(
             tp_worker=SimpleNamespace(
                 model_runner=target,
@@ -324,6 +324,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
                 ),
                 wait_for_launched_forward=lambda: None,
             ),
+            has_speculative_draft=has_speculative_draft,
         )
 
     def _manager(self, target, draft=None, *, session=True):
@@ -384,6 +385,50 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         self.assertIsNone(manager._session)
         target.weight_updater.begin_weight_update.assert_not_called()
         draft.weight_updater.begin_weight_update.assert_not_called()
+
+    def test_pp_stage_without_draft_rejects_a_repacked_draft_session(self):
+        """PP2: a stage holding no draft must not accept a session the draft's stage rejects."""
+        updater_module = "sglang.srt.managers.scheduler_components.weight_updater"
+
+        def last_stage_draft_repacked(flag, op, group):
+            flag.fill_(1)
+
+        target = _runner()
+        with (
+            patch(
+                f"{updater_module}.get_device",
+                return_value=SimpleNamespace(device="cuda"),
+            ),
+            patch(
+                f"{updater_module}.get_exec",
+                return_value=SimpleNamespace(moe=SimpleNamespace(is_ep_joiner=False)),
+            ),
+            get_parallel().override(
+                tp_group=SimpleNamespace(world_size=1, cpu_group=None),
+                pp_group=SimpleNamespace(world_size=2, cpu_group="pp"),
+            ),
+            patch(
+                "torch.distributed.all_reduce", side_effect=last_stage_draft_repacked
+            ) as all_reduce,
+        ):
+            # stage 0: the draft worker holds no runner here
+            manager = self._build_manager(target, None, has_speculative_draft=True)
+        self.assertEqual(all_reduce.call_args.kwargs["group"], "pp")
+        with patch(
+            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
+            return_value=False,
+        ):
+            rejected = manager.begin_weight_update(
+                BeginWeightUpdateReqInput(selector="all")
+            )
+            self.assertFalse(rejected.success)
+            self.assertIn("SGLANG_USE_QUACK_W4A16", rejected.message)
+            target.weight_updater.begin_weight_update.assert_not_called()
+            # the bf16 target alone stays updatable on every stage
+            accepted = manager.begin_weight_update(
+                BeginWeightUpdateReqInput(selector="target")
+            )
+        self.assertTrue(accepted.success)
 
     def test_distributed_update_receives_once_on_target_loads_into_each(self):
         """A draft runner that received its own broadcast would deadlock the update group."""
