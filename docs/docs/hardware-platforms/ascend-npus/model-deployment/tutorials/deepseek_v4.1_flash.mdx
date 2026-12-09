@@ -483,8 +483,8 @@ DeepSeek-V4.1 accuracy scores on Ascend A3 Series and 950PR/DT Series (A5):
 </table>
 
 The A5 results were obtained with DSPark and decode graph enabled. The A3 scores are reported for A3, but the
-corresponding launch settings were not provided; they do not establish that the A3 tutorial or Cookbook launch recipe
-was smoke-tested.
+corresponding launch settings were not provided; they are accuracy results only. The Cookbook A3 cell is
+marked **Verified** on its cookbook page.
 
 
 ## Performance
