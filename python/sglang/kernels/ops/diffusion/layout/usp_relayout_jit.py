@@ -55,7 +55,7 @@ def can_use_usp_merge_heads(x: torch.Tensor) -> bool:
     return (
         torch.version.hip is None
         and x.is_cuda
-        and current_platform.is_cuda()
+        and not current_platform.is_musa()
         and x.dtype in _SUPPORTED_DTYPES
         and x.numel() > 0
         and x.is_contiguous()

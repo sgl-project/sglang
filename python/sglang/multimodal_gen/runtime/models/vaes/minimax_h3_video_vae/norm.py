@@ -37,7 +37,7 @@ class TemporalIsolatedGroupNorm(nn.GroupNorm):
             output = super().forward(input)
             if silu_pad:
                 temporal = output.view(batch, depth, channels, height, width)
-                if not current_platform.is_cuda():
+                if current_platform.is_musa():
                     activated = F.silu(temporal.permute(0, 2, 1, 3, 4).contiguous())
                     activated = F.pad(activated, (1, 1, 1, 1, 0, 0), mode="reflect")
                     return F.pad(activated, (0, 0, 0, 0, 2, 0)).contiguous()

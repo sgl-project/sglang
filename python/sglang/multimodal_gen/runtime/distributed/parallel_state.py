@@ -251,7 +251,7 @@ def init_parallel_group_coordinator(
             torch_distributed_backend=backend,
             use_device_communicator=parallel_mode != "tensor",
             use_srt_custom_allreduce=(
-                parallel_mode == "tensor" and current_platform.is_cuda()
+                parallel_mode == "tensor" and not current_platform.is_musa()
             ),
             group_name=group_name,
         )
