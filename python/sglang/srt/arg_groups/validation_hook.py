@@ -607,6 +607,8 @@ def _check_uniboost_decode_time_slicing(cfg: Any) -> None:
         raise ValueError(
             "--uniboost-preempt-wait-s is not supported with PD disaggregation"
         )
+    if cfg.attn_cp_size > 1:
+        raise ValueError("--uniboost-preempt-wait-s requires attention CP size 1")
     if cfg.uniboost_preempt_quantum_tokens < 1:
         raise ValueError("--uniboost-preempt-quantum-tokens must be >= 1")
     if cfg.uniboost_preempt_max_per_req < 1:

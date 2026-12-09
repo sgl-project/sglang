@@ -138,7 +138,7 @@ class Schedule(msgspec.Struct):
     ] = False
     uniboost_preempt_wait_s: A[
         float,
-        "Decode time-slicing for --schedule-policy uniboost, in wall seconds; 0 disables it. When a request still waiting for its first token has queued this long and the KV pool cannot fit it, the scheduler releases the longest-decoded running requests into the radix cache (each resumes from its cached KV) and admits the waiter first. Requires the radix cache with full attention only (no SWA or mamba), attention TP size 1, --pp-size 1 and no PD disaggregation.",
+        "Decode time-slicing for --schedule-policy uniboost, in wall seconds; 0 disables it. When a request still waiting for its first token has queued this long and the KV pool cannot fit it, the scheduler releases the longest-decoded running requests into the radix cache (each resumes from its cached KV) and admits the waiter first. Requires the radix cache with full attention only (no SWA or mamba), attention TP size 1, attention CP size 1, --pp-size 1 and no PD disaggregation.",
     ] = 0.0
     uniboost_preempt_quantum_tokens: A[
         int,

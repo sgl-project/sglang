@@ -3361,6 +3361,7 @@ class Scheduler(
             max_per_req=get_schedule().uniboost_preempt_max_per_req,
             dp_rank=get_parallel().dp_rank or 0,
             attn_tp_size=get_parallel().attn_tp_size,
+            attn_cp_size=get_parallel().attn_cp_size,
             pp_size=get_parallel().pp_size,
             tree_supports_mamba=self.tree_cache.supports_mamba(),
             tree_supports_swa=self.tree_cache.supports_swa(),
@@ -5905,7 +5906,7 @@ class Scheduler(
 
     def _preempt_for_starving_waiters(self, batch: ScheduleBatch) -> None:
         # Runs at the OOM-retraction point: the in-flight step's tokens of a
-        # released request are skipped by the result processor (is_retracted).
+        # released request are skipped by the result processor (not in running_reqs; see still_in_batch).
         now_s = time.perf_counter()
         plan = self.decode_preemptor.maybe_plan(
             now_s=now_s,
@@ -5914,11 +5915,16 @@ class Scheduler(
             have_tokens=available_and_evictable_tokens(
                 allocator=self.token_to_kv_pool_allocator, tree_cache=self.tree_cache
             ),
+            tree_cache=self.tree_cache,
             new_token_ratio=self.new_token_ratio_tracker.current,
             page_size=self.logical_page_size,
             chunked_req=self.chunked_req,
         )
         if plan is None:
+            return
+        if self.max_queued_requests is not None and (
+            len(self.waiting_queue) + len(plan.victim_indices) > self.max_queued_requests
+        ):
             return
         if self.decode_offload_manager is not None:
             # Pending offload copies may still read the device KV being released.

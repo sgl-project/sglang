@@ -551,7 +551,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--uniboost-preempt-wait-s`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Decode time-slicing for `--schedule-policy uniboost`, in wall seconds; 0 disables it. When a request still waiting for its first token has queued this long and the KV pool cannot fit it, the scheduler releases the longest-decoded running requests into the radix cache (each resumes from its cached KV) and admits the waiter first. Requires the radix cache with full attention only (no SWA or mamba), attention TP size 1, `--pp-size` 1 and no PD disaggregation.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Decode time-slicing for `--schedule-policy uniboost`, in wall seconds; 0 disables it. When a request still waiting for its first token has queued this long and the KV pool cannot fit it, the scheduler releases the longest-decoded running requests into the radix cache (each resumes from its cached KV) and admits the waiter first. Requires the radix cache with full attention only (no SWA or mamba), attention TP size 1, attention CP size 1, `--pp-size` 1 and no PD disaggregation.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0.0`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: float</td>
     </tr>

@@ -6197,6 +6197,15 @@ class TestUniboostDecodeTimeSlicingArgs(CustomTestCase):
             with self.subTest(**kwargs), self.assertRaises(ValueError):
                 self.check(**kwargs)
 
+    def test_context_parallelism_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "requires attention CP size 1"):
+            self.check(
+                schedule_policy="uniboost",
+                uniboost_preempt_wait_s=30.0,
+                tp_size=2,
+                attn_cp_size=2,
+            )
+
     def test_on_with_uniboost_is_accepted(self):
         self.check(schedule_policy="uniboost", uniboost_preempt_wait_s=30.0)
 

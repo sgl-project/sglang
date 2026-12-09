@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence
 
 import msgspec
@@ -24,6 +25,8 @@ from sglang.srt.managers.schedule_policy import (
     CLIP_MAX_NEW_TOKENS,
     running_request_token_reserve,
 )
+from sglang.srt.mem_cache.radix_cache import TreeNode
+from sglang.srt.mem_cache.unified_cache.component_type import BASE_COMPONENT_TYPE
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -104,35 +107,45 @@ def _starving_target(
     return (preferred or starving_reqs or [None])[0]
 
 
-def _token_prefix(req: Req, n: int):
-    ids = req.origin_input_ids
-    return ids[:n] if n <= len(ids) else [*ids, *req.output_ids][:n]
+def _radix_path(tree_cache: BasePrefixCache, handle: object) -> Iterator:
+    """Yield each device edge and its full-attention lock count."""
+    node = tree_cache.resolve_node_handle(handle)
+    while getattr(node, "parent", None) is not None:
+        refs = (
+            node.lock_ref
+            if isinstance(node, TreeNode)
+            else node.component_data[BASE_COMPONENT_TYPE].lock_ref
+        )
+        yield node, len(node.key), refs
+        node = node.parent
 
 
-def _common_prefix_len(a: Req, b: Req, limit: int) -> int:
-    pa, pb = _token_prefix(a, limit), _token_prefix(b, limit)
-    # Block compares first; only the mismatching block is scanned per token.
-    for lo in range(0, limit, 4096):
-        hi = min(lo + 4096, limit)
-        if list(pa[lo:hi]) != list(pb[lo:hi]):
-            return lo + next(
-                i for i, (x, y) in enumerate(zip(pa[lo:hi], pb[lo:hi])) if x != y
-            )
-    return limit
+class PrefixReleaseBudget:
+    """Track virtual unlocks without changing the live tree."""
 
+    def __init__(self, tree_cache: BasePrefixCache) -> None:
+        self.tree_cache = tree_cache
+        self.released_locks = {}
+        self.retained_nodes = set()
 
-def released_tokens(victim: Req, lockers: Iterable[Req], page_size: int) -> int:
-    """KV tokens that releasing victim makes free or evictable: its own KV plus
-    the part of its tree prefix [0, cache_protected_len) that no locker (a
-    request that stays) also locks. A locker locks its own protected prefix, so
-    it shares the victim's lock up to their common token prefix."""
-    protected = victim.kv.cache_protected_len
-    still_locked = 0
-    for other in lockers:
-        limit = min(protected, other.kv.cache_protected_len)
-        if other is not victim and limit > still_locked:
-            still_locked = max(still_locked, _common_prefix_len(victim, other, limit))
-    return victim.kv.kv_allocated_len - (still_locked - still_locked % page_size)
+    def retain_prefix(self, handle: object) -> int:
+        """Keep a new match pinned and return its previously evictable tokens."""
+        evictable = 0
+        for node, tokens, refs in _radix_path(self.tree_cache, handle):
+            if node not in self.retained_nodes and refs == 0:
+                evictable += tokens
+            self.retained_nodes.add(node)
+        return evictable
+
+    def release(self, victim: Req) -> int:
+        """Count the private tail and edges whose last lock this release drops."""
+        freed = victim.kv.kv_allocated_len - victim.kv.cache_protected_len
+        for node, tokens, refs in _radix_path(self.tree_cache, victim.last_node):
+            released = self.released_locks.get(node, 0) + 1
+            self.released_locks[node] = released
+            if released == refs and node not in self.retained_nodes:
+                freed += tokens
+        return freed
 
 
 def plan_decode_preemption(
@@ -141,6 +154,7 @@ def plan_decode_preemption(
     waiting_queue: Iterable[Req],
     running_reqs: Sequence[Req],
     have_tokens: int,
+    tree_cache: BasePrefixCache,
     new_token_ratio: float,
     page_size: int,
     wait_s: float,
@@ -152,16 +166,31 @@ def plan_decode_preemption(
     """The fewest longest-attained decodes whose release lets the first
     starving waiter fit, or None when it already fits (its wait has another
     cause) or no eligible set covers the deficit. have_tokens is the pool's
-    available plus evictable KV tokens; the in-flight chunked_req also locks a
-    tree prefix."""
+    available plus evictable KV tokens before pinning the waiter's prefix."""
     target = _starving_target(
         waiting_queue, now_s=now_s, wait_s=wait_s, preferred_rid=preferred_rid
     )
     if target is None:
         return None
     reserves = [running_request_token_reserve(r, new_token_ratio) for r in running_reqs]
+    # Admission re-matches against the live tree and pins the match before it
+    # prices the remaining input. The match may have changed since ranking.
+    target.init_next_round_input(tree_cache, cow_mamba=False)
+    budget = PrefixReleaseBudget(tree_cache)
+    have_tokens -= budget.retain_prefix(target.last_node)
     need = admission_need_tokens(target, page_size)
-    deficit = need - (have_tokens - sum(reserves))
+    chunked_charge = 0
+    if chunked_req is not None:
+        # The continuation gets the budget first. Allow for its entire
+        # unprefilled tail and final decode reserve across chunk boundaries.
+        remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.extend_end
+        paged_input = (max(remaining, 0) + page_size - 1) // page_size * page_size
+        chunked_charge = (
+            paged_input
+            + min(chunked_req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+            + page_size
+        )
+    deficit = need + chunked_charge - (have_tokens - sum(reserves))
     if deficit <= 0:
         return None
 
@@ -178,17 +207,17 @@ def plan_decode_preemption(
             -len(running_reqs[i].origin_input_ids),
         ),
     )
-    other_lockers = [] if chunked_req is None else [chunked_req]
+    if (
+        sum(reserves[i] + running_reqs[i].kv.kv_allocated_len for i in candidates)
+        < deficit
+    ):
+        return None
+
     chosen: List[int] = []
     freed = 0.0
     for i in candidates:
         chosen.append(i)
-        # Chosen victims no longer lock: a prefix only they share frees once,
-        # credited to the last of them.
-        stays = [r for j, r in enumerate(running_reqs) if j not in chosen]
-        freed += reserves[i] + released_tokens(
-            running_reqs[i], [*stays, *other_lockers], page_size
-        )
+        freed += reserves[i] + budget.release(running_reqs[i])
         if freed >= deficit:
             return DecodePreemptionPlan(
                 target_rid=target.rid,
@@ -226,6 +255,7 @@ class DecodePreemptor:
         max_per_req: int,
         dp_rank: int,
         attn_tp_size: int,
+        attn_cp_size: int,
         pp_size: int,
         tree_supports_mamba: bool,
         tree_supports_swa: bool,
@@ -233,10 +263,10 @@ class DecodePreemptor:
         if wait_s <= 0:
             return None
         # The trigger reads this rank's wall clock, so ranks that share one
-        # waiting queue (attention TP or PP > 1) could release different decodes.
-        if attn_tp_size > 1 or pp_size > 1:
+        # waiting queue (attention TP, CP or PP > 1) could release different decodes.
+        if attn_tp_size > 1 or attn_cp_size > 1 or pp_size > 1:
             raise ValueError(
-                "--uniboost-preempt-wait-s requires attention TP size 1 and "
+                "--uniboost-preempt-wait-s requires attention TP size 1, attention CP size 1 and "
                 "--pp-size 1 (use DP attention to run it with --tp-size > 1)"
             )
         # Releasing an unfinished request into the tree is a plain checkpoint
@@ -260,6 +290,7 @@ class DecodePreemptor:
         waiting_queue: Iterable[Req],
         running_reqs: Sequence[Req],
         have_tokens: int,
+        tree_cache: BasePrefixCache,
         new_token_ratio: float,
         page_size: int,
         chunked_req: Optional[Req],
@@ -271,6 +302,7 @@ class DecodePreemptor:
             waiting_queue=waiting_queue,
             running_reqs=running_reqs,
             have_tokens=have_tokens,
+            tree_cache=tree_cache,
             new_token_ratio=new_token_ratio,
             page_size=page_size,
             wait_s=self.wait_s,
