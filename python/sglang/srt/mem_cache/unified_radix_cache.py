@@ -123,6 +123,7 @@ from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     UnifiedCacheLinker,
     UnifiedCacheLinkerWrapper,
+    resolve_active_attn_groups,
 )
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     NodeId,
@@ -466,14 +467,14 @@ class UnifiedRadixCache(BasePrefixCache):
             f"Tree Core: {type(self.tree_core).__name__}"
         )
 
+    def _active_attn_groups(self) -> tuple[torch.distributed.ProcessGroup, ...]:
+        return resolve_active_attn_groups(
+            self.attn_cp_group, self.attn_tp_group, self.tp_group
+        )
+
     def _all_reduce_attn_groups(self, tensor: torch.Tensor, op):
-        reduced = False
-        for group in (self.attn_cp_group, self.attn_tp_group):
-            if group is not None and torch.distributed.get_world_size(group=group) > 1:
-                torch.distributed.all_reduce(tensor, op=op, group=group)
-                reduced = True
-        if not reduced and self.tp_world_size > 1:
-            torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
+        for group in self._active_attn_groups():
+            torch.distributed.all_reduce(tensor, op=op, group=group)
 
     def _bound_async_work(self) -> None:
         self.work_rounds.append([])

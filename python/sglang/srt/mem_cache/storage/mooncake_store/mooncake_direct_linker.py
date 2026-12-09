@@ -30,6 +30,7 @@ from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
     UnifiedCacheLinker,
+    resolve_active_attn_groups,
 )
 from sglang.srt.runtime_context import (
     get_model,
@@ -266,14 +267,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         }
         # PP0 probes every stage's keys, so it records each stage's suffixes.
         self.pp_stage_suffixes = self._gather_pp_stage_suffixes(params, local_suffixes)
-        if self.pp_stage_suffixes is not None:
-            self.uniform_attn_keys = self._attn_group_keys_are_uniform(
-                params, local_suffixes
-            )
-            logger.info(
-                "Mooncake direct linker attention-group keys uniform=%s",
-                self.uniform_attn_keys,
-            )
+        self.uniform_attn_keys = self._attn_group_keys_are_uniform(
+            params, local_suffixes, kv_sharded=kv_sharded
+        )
+        logger.info(
+            "Mooncake direct linker attention-group keys uniform=%s",
+            self.uniform_attn_keys,
+        )
 
         self.register_buffers()
         self.mla_broadcaster = None
@@ -369,17 +369,51 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return gathered
 
     def _attn_group_keys_are_uniform(
-        self, params: CacheInitParams, local_suffixes: dict
+        self, params: CacheInitParams, local_suffixes: dict, *, kv_sharded: bool
     ) -> bool:
-        local = (local_suffixes, self.pp_stage_suffixes)
+        # Restrict lookup deduplication to one replica group with shared keys.
+        if (
+            kv_sharded
+            or not self.pool_group.rank_replicated
+            or params.attn_cp_size > 1
+            or get_parallel().attn_dcp_size > 1
+        ):
+            return False
+        groups = resolve_active_attn_groups(
+            params.attn_cp_cache_group,
+            params.attn_tp_cache_group,
+            params.tp_cache_group,
+        )
+        if not groups or groups[0] is params.attn_cp_cache_group:
+            return False
+        local = (
+            tuple(sorted(self.pools)),
+            local_suffixes,
+            self.pp_stage_suffixes,
+            self._lookup_namespace(),
+        )
         uniform = True
-        for group in (params.attn_cp_cache_group, params.attn_tp_cache_group):
-            if group is None or torch.distributed.get_world_size(group) <= 1:
-                continue
+        for group in groups:
             gathered: list = [None] * torch.distributed.get_world_size(group)
             torch.distributed.all_gather_object(gathered, local, group=group)
             uniform = uniform and all(peer == local for peer in gathered)
+        if len(groups) > 1:
+            agreed = torch.tensor(int(uniform), dtype=torch.int)
+            for group in groups:
+                torch.distributed.all_reduce(
+                    agreed, group=group, op=torch.distributed.ReduceOp.MIN
+                )
+            uniform = bool(agreed.item())
         return uniform
+
+    def _lookup_namespace(self) -> tuple:
+        config = self.storage.config
+        return (
+            config.master_server_address,
+            config.client_server_address if config.standalone_storage else None,
+            config.tenant_id,
+            self.storage._tag_keys(["__uniform_probe__"]),
+        )
 
     def _record_lookup(self, rid: str, restorable: list[int]) -> None:
         self.stats["lookup"] += 1
