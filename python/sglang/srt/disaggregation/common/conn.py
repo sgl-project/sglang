@@ -3245,6 +3245,14 @@ class CommonKVReceiver(BaseKVReceiver):
                 "prefill_complete requires decode attention TP of at least the "
                 "prefill attention TP for MLA models"
             )
+        elif self.rebind and not self.can_rebind():
+            # Late decode-rank binding: the version this rank negotiated with
+            # the prefill (e.g. cached before a prefill upgrade) cannot carry
+            # the hand-over, so the moved request fails here.
+            reason = (
+                "Cannot take the bootstrap room over: the prefill's negotiated "
+                "transport version has no BOOTSTRAP_REBIND"
+            )
         if reason is not None:
             self.kv_mgr.record_failure(self.bootstrap_room, reason)
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)

@@ -2737,6 +2737,8 @@ class DecodeRankBindReq(BaseReq, kw_only=True):
     which rank decodes it? (SGLANG_DISAGG_DECODE_LATE_RANK_BIND)"""
 
     home_rank: int
+    # Tells this attempt from an earlier one that used the same rid.
+    bootstrap_room: Optional[int] = None
     prefill_dp_rank: Optional[int] = None
 
 
@@ -2748,6 +2750,8 @@ class DecodeRankBindOutput(BaseReq, kw_only=True):
     with ``moved_in`` set, right before the request itself."""
 
     target_rank: int
+    # The question's room: the answer is for that attempt only.
+    bootstrap_room: Optional[int] = None
     moved_in: bool = False
 
 

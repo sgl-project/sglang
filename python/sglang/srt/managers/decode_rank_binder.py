@@ -17,7 +17,8 @@ requests that rank will be decoding when this one starts. With
    request without telling prefill, and the controller re-sends its copy of the
    request to the target, whose receiver takes the room over
    (``BOOTSTRAP_REBIND``, which the prefill must have negotiated; a request
-   whose prefill has not is never asked about and stays home).
+   whose prefill has not is never asked about and stays home). Multimodal and
+   session requests are never parked or asked about either: they stay home.
 
 Every decode request occupies the same number of batch rows, so the fewest
 requests is also the fewest rows.
@@ -33,14 +34,18 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
+from sglang.srt.runtime_context import get_device, get_disagg, get_exec, get_parallel
+from sglang.srt.utils.log_utils import print_warning_once
 
 # A bind the target's load report has not confirmed after this long is
 # forgotten, so a lost request cannot weigh on a rank forever.
 INFLIGHT_TTL_S = 10.0
-# A parked copy whose home rank never asked (failed or aborted there) is
-# dropped after this long.
-PARKED_TTL_S = 900.0
+# Past the prefill waiting timeout, a parked copy whose home rank never asked
+# (failed, aborted or never able to move there) is dropped after this margin.
+# A question that comes later still gets an answer: stay home.
+PARKED_TTL_MARGIN_S = 60.0
+# How often the controller looks for expired parked copies.
+PARKED_SWEEP_INTERVAL_S = 10.0
 
 
 def late_rank_bind_enabled() -> bool:
@@ -59,7 +64,7 @@ def late_rank_bind_enabled() -> bool:
     if get_exec().moe.elastic_ep_backend is not None:
         # The set of DP ranks changes at runtime.
         return False
-    return (
+    if not (
         disagg.disaggregation_mode == "decode"
         and disagg.disaggregation_decode_allocation_policy == "prefill_complete"
         and parallel.num_dp_ranks > 1
@@ -68,6 +73,39 @@ def late_rank_bind_enabled() -> bool:
         and parallel.attn_tp_size == 1
         and parallel.attn_cp_size == 1
         and not parallel.dcp_enabled
+    ):
+        return False
+    if get_device().use_ray:
+        # The Ray launcher does not wire the controller's question socket.
+        print_warning_once(
+            "SGLANG_DISAGG_DECODE_LATE_RANK_BIND is not supported with Ray; ignored."
+        )
+        return False
+    if disagg.disaggregation_transfer_backend != "mooncake":
+        # Only Mooncake has the message that hands the room over.
+        print_warning_once(
+            "SGLANG_DISAGG_DECODE_LATE_RANK_BIND needs the mooncake transfer "
+            f"backend, not {disagg.disaggregation_transfer_backend}; ignored."
+        )
+        return False
+    return True
+
+
+def keeps_home_rank(req: Any) -> bool:
+    """Requests that never move: their state on the arrival rank cannot be
+    replayed on another one. Multimodal inputs are materialized (and shared
+    memory handles released) on arrival; a session continuation needs the
+    session's earlier turns, which live on the arrival rank. Takes either the
+    tokenized request (controller) or the scheduler's request (decode rank)."""
+    return any(
+        getattr(req, name, None) is not None
+        for name in (
+            "mm_inputs",
+            "multimodal_inputs",
+            "session_params",
+            "session_id",
+            "session",
+        )
     )
 
 
@@ -75,6 +113,7 @@ def late_rank_bind_enabled() -> bool:
 class _Parked:
     req: Any
     home: int
+    room: Optional[int]
     pinned: bool
     tokens: int
     parked_at: float
@@ -88,12 +127,16 @@ class DecodeRankBinder:
         stay_slack: int = 0,
         pin_cap: int = 16,
         inflight_ttl: float = INFLIGHT_TTL_S,
-        parked_ttl: float = PARKED_TTL_S,
+        parked_ttl: Optional[float] = None,
     ):
         self.num_ranks = num_ranks
         self.stay_slack = stay_slack
         self.pin_cap = max(1, pin_cap)
         self.inflight_ttl = inflight_ttl
+        if parked_ttl is None:
+            parked_ttl = (
+                envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get() + PARKED_TTL_MARGIN_S
+            )
         self.parked_ttl = parked_ttl
         # From the ranks' load reports.
         self.bound = [0] * num_ranks
@@ -120,25 +163,31 @@ class DecodeRankBinder:
         self.parked[req.rid] = _Parked(
             req=req,
             home=home,
+            room=getattr(req, "bootstrap_room", None),
             pinned=getattr(req, "routed_dp_rank", None) is not None,
             tokens=len(input_ids) if input_ids is not None else 0,
             parked_at=now,
         )
-        if now >= self._next_sweep:
-            self._next_sweep = now + 30.0
-            cutoff = now - self.parked_ttl
-            for rid in [r for r, p in self.parked.items() if p.parked_at < cutoff]:
-                del self.parked[rid]
+
+    def expire(self, *, now: Optional[float] = None) -> None:
+        """Drop parked copies past their TTL. Called from the controller's
+        event loop, so copies expire even when no request arrives."""
+        now = time.monotonic() if now is None else now
+        if now < self._next_sweep:
+            return
+        self._next_sweep = now + PARKED_SWEEP_INTERVAL_S
+        cutoff = now - self.parked_ttl
+        for rid in [r for r, p in self.parked.items() if p.parked_at < cutoff]:
+            del self.parked[rid]
 
     def drop(self, rid: Optional[str], *, abort_all: bool = False) -> None:
-        """An abort passed through the controller. Abort rids are prefixes."""
+        """An abort passed through the controller. Like the schedulers' abort,
+        the rid matches every parked rid it is a prefix of."""
         if abort_all:
             self.parked.clear()
         elif rid:
-            # An exact hit is the common case; batch aborts name a prefix.
-            if self.parked.pop(rid, None) is None:
-                for key in [k for k in self.parked if k.startswith(rid)]:
-                    del self.parked[key]
+            for key in [k for k in self.parked if k.startswith(rid)]:
+                del self.parked[key]
 
     # -- load state --------------------------------------------------------
 
@@ -207,14 +256,24 @@ class DecodeRankBinder:
         home: int,
         active: Iterable[int],
         *,
+        room: Optional[int] = None,
         now: Optional[float] = None,
     ) -> tuple[int, Any]:
         """Answer a home rank's question. Returns (target rank, the parked
-        request to re-send when the target is not home, else None)."""
+        request to re-send when the target is not home, else None).
+
+        The parked copy is taken only when its bootstrap room is the question's:
+        a retry that reuses the rid gets a new room, and a question left over
+        from the earlier attempt must not take the retry's copy."""
         now = time.monotonic() if now is None else now
-        parked = self.parked.pop(rid, None)
+        parked = self.parked.get(rid)
+        if parked is not None and parked.room == room:
+            del self.parked[rid]
+        else:
+            parked = None
         if parked is None:
-            # Aborted or expired here: home keeps whatever it still has.
+            # Aborted, expired or another attempt here: home keeps whatever it
+            # still has.
             self.num_unknown += 1
             target = home
         else:

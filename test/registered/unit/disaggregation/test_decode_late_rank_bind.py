@@ -2,6 +2,7 @@
 the room hand-over between two decode ranks, and both ends of the question a
 rank asks the DP controller when a prefill completes."""
 
+import os
 import threading
 import unittest
 from collections import defaultdict, deque
@@ -42,6 +43,7 @@ from sglang.srt.managers.data_parallel_controller import (
     WorkerPortHandshake,
 )
 from sglang.srt.managers.decode_rank_binder import (
+    PARKED_TTL_MARGIN_S,
     DecodeRankBinder,
     late_rank_bind_enabled,
 )
@@ -50,7 +52,7 @@ from sglang.srt.managers.io_struct import (
     DecodeRankBindOutput,
     DecodeRankBindReq,
 )
-from sglang.srt.managers.load_snapshot import LoadSnapshot
+from sglang.srt.managers.load_snapshot import LoadSnapshot, ZmqShmLoadSnapshotReader
 from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
@@ -205,7 +207,37 @@ class TestInFlightAccounting(CustomTestCase):
         binder = DecodeRankBinder(2, parked_ttl=100.0)
         binder.park(self.req("old"), 0, now=0.0)
         binder.park(self.req("new"), 0, now=200.0)
+        # Parking sweeps nothing; the controller's loop tick does.
+        self.assertEqual(list(binder.parked), ["old", "new"])
+        binder.expire(now=200.0)
         self.assertEqual(list(binder.parked), ["new"])
+        # Without arrivals the next tick still sweeps.
+        binder.expire(now=400.0)
+        self.assertEqual(binder.parked, {})
+
+    def test_parked_ttl_follows_the_prefill_waiting_timeout(self):
+        with patch.dict("os.environ", {"SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "120"}):
+            binder = DecodeRankBinder(2)
+        self.assertEqual(binder.parked_ttl, 120 + PARKED_TTL_MARGIN_S)
+
+    def test_abort_drops_every_parked_rid_it_prefixes(self):
+        binder = _binder([0, 0])
+        for rid in ("job", "job-1", "other"):
+            binder.park(self.req(rid), 0, now=0.0)
+        binder.drop("job")
+        self.assertEqual(list(binder.parked), ["other"])
+
+    def test_a_question_takes_only_the_copy_of_its_own_attempt(self):
+        binder = _binder([9, 0])
+        retry = SimpleNamespace(
+            rid="r", bootstrap_room=22, input_ids=[0], routed_dp_rank=None
+        )
+        binder.park(retry, 0, now=0.0)
+        # The earlier attempt's question (room 11) keeps home and leaves the
+        # retry's copy parked.
+        self.assertEqual(binder.decide("r", 0, range(2), room=11, now=0.0), (0, None))
+        self.assertIn("r", binder.parked)
+        self.assertEqual(binder.decide("r", 0, range(2), room=22, now=0.0), (1, retry))
 
 
 class TestSwitch(CustomTestCase):
@@ -245,6 +277,20 @@ class TestSwitch(CustomTestCase):
         ):
             with self.subTest(**args):
                 self.assertFalse(self.enabled(**args))
+
+    def test_off_with_a_warning_under_ray_and_off_mooncake(self):
+        for args in (
+            dict(use_ray=True),
+            dict(disaggregation_transfer_backend="nixl"),
+        ):
+            with (
+                self.subTest(**args),
+                patch(
+                    "sglang.srt.managers.decode_rank_binder.print_warning_once"
+                ) as warn,
+            ):
+                self.assertFalse(self.enabled(**args))
+                warn.assert_called_once()
 
 
 class TestWireVersion(CustomTestCase):
@@ -537,6 +583,17 @@ class TestRoomHandOver(CustomTestCase):
                 receiver.detach()
                 self.wire.clear()
 
+    def test_a_target_whose_version_cannot_rebind_fails_the_request(self):
+        # E.g. the target cached tv1 for this prefill before it was upgraded.
+        sender, home = self.ready_at_home()
+        home.detach()
+        target = self.receiver(
+            self.target, rebind=True, version=WireVersion(header_ver=1, transport_ver=1)
+        )
+        self.assertEqual(self.wire, deque())
+        self.assertEqual(target.poll(), KVPoll.Failed)
+        self.assertIn("BOOTSTRAP_REBIND", self.target.failure_records[1])
+
     def test_rebind_of_a_room_prefill_already_failed_fails_the_target(self):
         sender, home = self.ready_at_home()
         home.detach()
@@ -576,6 +633,9 @@ def _tokenized(rid, room=5, routed=None, tokens=3):
         disagg_prefill_dp_rank=None,
         input_ids=[1] * tokens,
         input_embeds=None,
+        mm_inputs=None,
+        session_id=None,
+        session_params=None,
         time_stats=None,
     )
 
@@ -601,6 +661,18 @@ class TestController(CustomTestCase):
         self.assertEqual(list(ctl.rank_binder.parked), ["a"])
         self.assertEqual(ctl.rank_binder.parked["a"].home, 0)
 
+    def test_multimodal_and_session_requests_are_not_parked(self):
+        ctl = _controller(2)
+        mm = _tokenized("mm")
+        mm.mm_inputs = {"mm_items": []}
+        session = _tokenized("session")
+        session.session_params = {"id": "s"}
+        session_id = _tokenized("session-id")
+        session_id.session_id = "s"
+        for req in (mm, session, session_id):
+            ctl.round_robin_scheduler(req)
+        self.assertEqual(ctl.rank_binder.parked, {})
+
     def test_switch_off_parks_nothing(self):
         ctl = _controller(2)
         ctl.rank_binder = None
@@ -612,9 +684,10 @@ class TestController(CustomTestCase):
         ctl.loads = [_load(0, bound=1), _load(1, bound=5), _load(2, bound=5)]
         req = _tokenized("a")
         ctl._send_to_rank(0, req)
-        ctl.handle_rank_bind(DecodeRankBindReq(rid="a", home_rank=0))
+        ctl.handle_rank_bind(DecodeRankBindReq(rid="a", home_rank=0, bootstrap_room=5))
         self.assertEqual(
-            self.sent(ctl, 0)[1:], [DecodeRankBindOutput(rid="a", target_rank=0)]
+            self.sent(ctl, 0)[1:],
+            [DecodeRankBindOutput(rid="a", target_rank=0, bootstrap_room=5)],
         )
         self.assertEqual(self.sent(ctl, 1), [])
         self.assertEqual(self.sent(ctl, 2), [])
@@ -624,13 +697,21 @@ class TestController(CustomTestCase):
         ctl.loads = [_load(0, bound=9), _load(1, bound=5), _load(2, bound=2)]
         req = _tokenized("a")
         ctl._send_to_rank(0, req)
-        ctl.handle_rank_bind(DecodeRankBindReq(rid="a", home_rank=0, prefill_dp_rank=3))
+        ctl.handle_rank_bind(
+            DecodeRankBindReq(rid="a", home_rank=0, bootstrap_room=5, prefill_dp_rank=3)
+        )
         self.assertEqual(
-            self.sent(ctl, 0)[1:], [DecodeRankBindOutput(rid="a", target_rank=2)]
+            self.sent(ctl, 0)[1:],
+            [DecodeRankBindOutput(rid="a", target_rank=2, bootstrap_room=5)],
         )
         self.assertEqual(
             self.sent(ctl, 2),
-            [DecodeRankBindOutput(rid="a", target_rank=2, moved_in=True), req],
+            [
+                DecodeRankBindOutput(
+                    rid="a", target_rank=2, bootstrap_room=5, moved_in=True
+                ),
+                req,
+            ],
         )
         self.assertEqual(req.disagg_prefill_dp_rank, 3)
         self.assertEqual(ctl.rank_binder.parked, {})
@@ -644,7 +725,7 @@ class TestController(CustomTestCase):
         ctl.loads = [_load(0, bound=16), _load(1, bound=2)]
         req = _tokenized("a", routed=0)
         ctl._send_to_rank(0, req)
-        ctl.handle_rank_bind(DecodeRankBindReq(rid="a", home_rank=0))
+        ctl.handle_rank_bind(DecodeRankBindReq(rid="a", home_rank=0, bootstrap_room=5))
         self.assertIs(self.sent(ctl, 1)[-1], req)
         self.assertIsNone(req.routed_dp_rank)
 
@@ -653,9 +734,10 @@ class TestController(CustomTestCase):
         ctl._draining_slots = {2}
         ctl.loads = [_load(0, bound=9), _load(1, bound=5), _load(2, bound=0)]
         ctl._send_to_rank(0, _tokenized("a"))
-        ctl.handle_rank_bind(DecodeRankBindReq(rid="a", home_rank=0))
+        ctl.handle_rank_bind(DecodeRankBindReq(rid="a", home_rank=0, bootstrap_room=5))
         self.assertEqual(
-            self.sent(ctl, 0)[-1], DecodeRankBindOutput(rid="a", target_rank=1)
+            self.sent(ctl, 0)[-1],
+            DecodeRankBindOutput(rid="a", target_rank=1, bootstrap_room=5),
         )
         self.assertEqual(self.sent(ctl, 2), [])
 
@@ -668,9 +750,10 @@ class TestController(CustomTestCase):
         self.assertEqual(ctl.rank_binder.parked, {})
         self.assertEqual(self.sent(ctl, 1), [abort])
         # A question that crossed the abort keeps the request where it died.
-        ctl.handle_rank_bind(DecodeRankBindReq(rid="a", home_rank=0))
+        ctl.handle_rank_bind(DecodeRankBindReq(rid="a", home_rank=0, bootstrap_room=5))
         self.assertEqual(
-            self.sent(ctl, 0)[-1], DecodeRankBindOutput(rid="a", target_rank=0)
+            self.sent(ctl, 0)[-1],
+            DecodeRankBindOutput(rid="a", target_rank=0, bootstrap_room=5),
         )
         self.assertEqual(self.sent(ctl, 1), [abort])
 
@@ -775,6 +858,77 @@ class TestWire(CustomTestCase):
         self.assertEqual(control, [7])
 
 
+class TestEventLoop(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        pickle_ipc = patch.object(io_struct, "_USE_PICKLE_IPC", True)
+        pickle_ipc.start()
+        self.addCleanup(pickle_ipc.stop)
+        import zmq
+
+        self.zmq = zmq
+        self.context = zmq.Context()
+        self.sockets = []
+        self.addCleanup(self.close)
+
+    def close(self):
+        for sock in self.sockets:
+            sock.close(0)
+        self.context.term()
+
+    def pipe(self):
+        name = f"inproc://pipe-{len(self.sockets)}"
+        pull = self.context.socket(self.zmq.PULL)
+        pull.bind(name)
+        push = self.context.socket(self.zmq.PUSH)
+        push.connect(name)
+        self.sockets += [pull, push]
+        return push, pull
+
+    def controller(self):
+        ctl = _controller(2)
+        ctl.soft_watchdog = Mock()
+        tokenizer, ctl.recv_from_tokenizer = self.pipe()
+        ranks, ctl.recv_rank_bind = self.pipe()
+        return ctl, tokenizer, ranks
+
+    def test_questions_are_answered_during_a_tokenizer_backlog(self):
+        ctl, tokenizer, ranks = self.controller()
+        order = []
+        ctl._dispatch_from_tokenizer = lambda req: order.append("tokenizer")
+        ctl.handle_rank_bind = lambda query: order.append("bind")
+        for i in range(200):
+            io_struct.sock_send(tokenizer, AbortReq(rid=str(i)))
+        for i in range(3):
+            io_struct.sock_send(ranks, DecodeRankBindReq(rid=str(i), home_rank=0))
+        ctl._serve_ready_sockets()
+        self.assertEqual(order.count("tokenizer"), 200)
+        self.assertEqual(order.count("bind"), 3)
+        # One bounded turn of the tokenizer, then the questions.
+        self.assertEqual(order.index("bind"), 64)
+        self.assertGreaterEqual(ctl.soft_watchdog.feed.call_count, 203)
+
+    def test_owned_load_reports_are_drained_as_they_arrive(self):
+        ctl, _, _ = self.controller()
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        reader = Mock(spec=ZmqShmLoadSnapshotReader)
+        reader.fileno.return_value = read_fd
+        ctl.load_snapshot_reader = reader
+        poller = ctl._make_poller()
+        self.assertIn(read_fd, [sock for sock, _ in poller.sockets])
+        ctl._serve_ready_sockets()
+        reader.poll.assert_called_once_with()
+        # Switch off: the reader is left as it was.
+        ctl.rank_binder = None
+        reader.reset_mock()
+        poller = ctl._make_poller()
+        self.assertNotIn(read_fd, [sock for sock, _ in poller.sockets])
+        ctl._serve_ready_sockets()
+        reader.poll.assert_not_called()
+
+
 class TestDecodeRank(CustomTestCase):
     """The decode rank's side, on a real prealloc queue list."""
 
@@ -791,6 +945,7 @@ class TestDecodeRank(CustomTestCase):
         queue.request_retirer = release_only_retirer()
         queue.scheduler = SimpleNamespace(
             dp_rank_for_bind=rank,
+            _rank_bind_socket=object(),
             send_rank_bind_query=self.questions.append,
             metrics_reporter=SimpleNamespace(enable_metrics=False),
         )
@@ -843,7 +998,11 @@ class TestDecodeRank(CustomTestCase):
         self.poll(queue)
         self.assertEqual(
             self.questions,
-            [DecodeRankBindReq(rid="a", home_rank=4, prefill_dp_rank=2)],
+            [
+                DecodeRankBindReq(
+                    rid="a", home_rank=4, bootstrap_room=1, prefill_dp_rank=2
+                )
+            ],
         )
         self.assertFalse(entry.waiting_for_input)
         self.assertTrue(entry.rank_bind_pending)
@@ -859,7 +1018,9 @@ class TestDecodeRank(CustomTestCase):
         entry = self.entry()
         queue = self.queue_with(entry, rank=4)
         self.poll(queue)
-        queue.on_rank_bind(DecodeRankBindOutput(rid="a", target_rank=4))
+        queue.on_rank_bind(
+            DecodeRankBindOutput(rid="a", bootstrap_room=1, target_rank=4)
+        )
         self.assertTrue(entry.waiting_for_input)
         self.assertTrue(entry.late_bound)
         self.assertFalse(entry.rank_bind_pending)
@@ -874,7 +1035,9 @@ class TestDecodeRank(CustomTestCase):
         queue = self.queue_with(entry, other, rank=4)
         receiver = entry.kv_receiver
         self.poll(queue)
-        queue.on_rank_bind(DecodeRankBindOutput(rid="a", target_rank=7))
+        queue.on_rank_bind(
+            DecodeRankBindOutput(rid="a", bootstrap_room=1, target_rank=7)
+        )
         receiver.detach.assert_called_once_with()
         receiver.abort.assert_not_called()
         receiver.clear.assert_not_called()
@@ -889,7 +1052,9 @@ class TestDecodeRank(CustomTestCase):
         queue = self.queue_with(entry, rank=4)
         self.poll(queue)
         queue.queue._leave([entry.req])
-        queue.on_rank_bind(DecodeRankBindOutput(rid="a", target_rank=7))
+        queue.on_rank_bind(
+            DecodeRankBindOutput(rid="a", bootstrap_room=1, target_rank=7)
+        )
         entry.kv_receiver.detach.assert_not_called()
         queue.on_rank_bind(DecodeRankBindOutput(rid="zz", target_rank=4))
         # A bind to this rank is confirmed even when the request is gone.
@@ -904,7 +1069,11 @@ class TestDecodeRank(CustomTestCase):
         queue.kv_manager = SimpleNamespace(
             prefill_info_table={"prefill:8998": SimpleNamespace(dp_size=4)}
         )
-        queue.on_rank_bind(DecodeRankBindOutput(rid="a", target_rank=7, moved_in=True))
+        queue.on_rank_bind(
+            DecodeRankBindOutput(
+                rid="a", bootstrap_room=1, target_rank=7, moved_in=True
+            )
+        )
         with (
             patch(
                 "sglang.srt.disaggregation.decode.is_unadmitted_reject",
@@ -951,6 +1120,67 @@ class TestDecodeRank(CustomTestCase):
             queue.add(entry.req)
         self.assertFalse(entry.kv_receiver.rebind)
         self.assertFalse(entry.late_bound)
+
+    def test_multimodal_and_session_requests_stay_home_without_asking(self):
+        for name in ("multimodal_inputs", "session_id", "session"):
+            with self.subTest(name=name):
+                entry = self.entry()
+                setattr(entry.req, name, object())
+                queue = self.queue_with(entry)
+                self.poll(queue)
+                self.assertEqual(self.questions, [])
+                self.assertTrue(entry.waiting_for_input)
+
+    def test_a_rank_without_the_controller_socket_does_not_ask(self):
+        entry = self.entry()
+        queue = self.queue_with(entry)
+        queue.scheduler._rank_bind_socket = None
+        self.poll(queue)
+        self.assertEqual(self.questions, [])
+        self.assertTrue(entry.waiting_for_input)
+
+    def poll_with_abort(self, queue):
+        with patch("sglang.srt.disaggregation.decode.prepare_abort") as abort:
+            self.poll(queue)
+        return abort
+
+    def test_failure_while_asking_aborts_only_after_an_answer_to_stay(self):
+        entry = self.entry()
+        queue = self.queue_with(entry, rank=4)
+        self.poll(queue)
+        entry.kv_receiver.poll.return_value = KVPoll.Failed
+        self.poll_with_abort(queue).assert_not_called()
+        queue.on_rank_bind(
+            DecodeRankBindOutput(rid="a", bootstrap_room=1, target_rank=4)
+        )
+        self.assertFalse(entry.waiting_for_input)
+        self.poll_with_abort(queue).assert_called_once()
+
+    def test_failure_while_asking_then_a_move_leaves_silently(self):
+        entry = self.entry()
+        queue = self.queue_with(entry, rank=4)
+        receiver = entry.kv_receiver
+        self.poll(queue)
+        receiver.poll.return_value = KVPoll.Failed
+        self.poll_with_abort(queue).assert_not_called()
+        queue.on_rank_bind(
+            DecodeRankBindOutput(rid="a", bootstrap_room=1, target_rank=7)
+        )
+        # The target rebinds the room and reports the failure; nothing here.
+        receiver.detach.assert_called_once_with()
+        self.assertEqual(list(queue.queue.items()), [])
+        self.poll_with_abort(queue).assert_not_called()
+
+    def test_an_answer_for_another_attempt_is_ignored(self):
+        entry = self.entry()
+        queue = self.queue_with(entry, rank=4)
+        self.poll(queue)
+        queue.on_rank_bind(
+            DecodeRankBindOutput(rid="a", bootstrap_room=99, target_rank=7)
+        )
+        entry.kv_receiver.detach.assert_not_called()
+        self.assertTrue(entry.rank_bind_pending)
+        self.assertIn(entry.req.owner_list, (queue.queue,))
 
     def test_switch_off_keeps_the_old_path(self):
         entry = self.entry()

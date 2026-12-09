@@ -40,6 +40,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
 from sglang.srt.managers.decode_rank_binder import (
     DecodeRankBinder,
+    keeps_home_rank,
     late_rank_bind_enabled,
 )
 from sglang.srt.managers.io_struct import (
@@ -61,7 +62,10 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
     wrap_as_pickle,
 )
-from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
+from sglang.srt.managers.load_snapshot import (
+    ZmqShmLoadSnapshotReader,
+    create_load_snapshot_reader,
+)
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
@@ -531,6 +535,7 @@ class DataParallelController:
             and not is_health_check_generate_req(req)
             # Warmup and health requests use a fake transfer and never ask.
             and getattr(req, "bootstrap_host", None) != FAKE_BOOTSTRAP_HOST
+            and not keeps_home_rank(req)
         ):
             self.rank_binder.park(req, rank)
         sock_send(self.workers[rank], req)
@@ -547,17 +552,26 @@ class DataParallelController:
         home = query.home_rank
         self._refresh_rank_binder()
         # Not a retiring slot: it takes no new requests.
-        target, req = binder.decide(query.rid, home, self._routable_workers())
+        target, req = binder.decide(
+            query.rid, home, self._routable_workers(), room=query.bootstrap_room
+        )
         sock_send(
             self.workers[home],
-            DecodeRankBindOutput(rid=query.rid, target_rank=target),
+            DecodeRankBindOutput(
+                rid=query.rid, target_rank=target, bootstrap_room=query.bootstrap_room
+            ),
         )
         if req is not None:
             if query.prefill_dp_rank is not None:
                 req.disagg_prefill_dp_rank = query.prefill_dp_rank
             sock_send(
                 self.workers[target],
-                DecodeRankBindOutput(rid=query.rid, target_rank=target, moved_in=True),
+                DecodeRankBindOutput(
+                    rid=query.rid,
+                    target_rank=target,
+                    bootstrap_room=query.bootstrap_room,
+                    moved_in=True,
+                ),
             )
             # The frontend counted this request as pushed to the rank it named,
             # which received it; the target must not count it as received too.
@@ -1143,12 +1157,55 @@ class DataParallelController:
         except Exception:
             logger.exception("[DPC] could not report rid=%s back to the tokenizer", rid)
 
-    def event_loop(self):
+    def _make_poller(self) -> zmq.Poller:
         poller = zmq.Poller()
         poller.register(self.recv_from_tokenizer, zmq.POLLIN)
         if self.recv_rank_bind is not None:
             # Late decode-rank binding: the ranks' questions wake the loop too.
             poller.register(self.recv_rank_bind, zmq.POLLIN)
+        if self._drains_load_reports():
+            # Late decode-rank binding makes this process own the load reports
+            # whatever the dispatch method: drain them into SHM as they arrive,
+            # so /v1/loads stays fresh without dispatches or questions.
+            poller.register(self.load_snapshot_reader.fileno(), zmq.POLLIN)
+        return poller
+
+    def _drains_load_reports(self) -> bool:
+        return self.rank_binder is not None and isinstance(
+            self.load_snapshot_reader, ZmqShmLoadSnapshotReader
+        )
+
+    def _dispatch_from_tokenizer(self, recv_req) -> None:
+        try:
+            self._request_dispatcher(recv_req)
+        except DPRoutingUnavailable as exc:
+            # Per-request, e.g. a retired-slot pin; other errors still raise.
+            logger.warning("[DPC] %s (%s)", exc, type(recv_req).__name__)
+            self._abort_undispatchable(recv_req, str(exc))
+
+    def _drain(self, sock, handle, limit: int = 64) -> bool:
+        """Handle up to ``limit`` queued messages; True when more may wait."""
+        for _ in range(limit):
+            self.soft_watchdog.feed()
+            try:
+                msg = sock_recv(sock, flags=zmq.NOBLOCK)
+            except zmq.ZMQError:
+                return False
+            handle(msg)
+        return True
+
+    def _serve_ready_sockets(self) -> None:
+        """Drain the sockets in bounded turns, so neither starves the other."""
+        if self._drains_load_reports():
+            self.load_snapshot_reader.poll()
+        more = True
+        while more:
+            more = self._drain(self.recv_from_tokenizer, self._dispatch_from_tokenizer)
+            if self.recv_rank_bind is not None:
+                more = self._drain(self.recv_rank_bind, self.handle_rank_bind) or more
+
+    def event_loop(self):
+        poller = self._make_poller()
         watchdog_timeout = get_device().soft_watchdog_timeout
         poll_timeout_ms = 100
         if watchdog_timeout is not None:
@@ -1157,27 +1214,11 @@ class DataParallelController:
 
         while True:
             self.soft_watchdog.feed()
+            if self.rank_binder is not None:
+                self.rank_binder.expire()
             if not poller.poll(poll_timeout_ms):
                 continue
-            while True:
-                self.soft_watchdog.feed()
-                try:
-                    recv_req = sock_recv(self.recv_from_tokenizer, flags=zmq.NOBLOCK)
-                except zmq.ZMQError:
-                    break
-                try:
-                    self._request_dispatcher(recv_req)
-                except DPRoutingUnavailable as exc:
-                    # Per-request, e.g. a retired-slot pin; other errors still raise.
-                    logger.warning("[DPC] %s (%s)", exc, type(recv_req).__name__)
-                    self._abort_undispatchable(recv_req, str(exc))
-            if self.recv_rank_bind is not None:
-                while True:
-                    try:
-                        query = sock_recv(self.recv_rank_bind, flags=zmq.NOBLOCK)
-                    except zmq.ZMQError:
-                        break
-                    self.handle_rank_bind(query)
+            self._serve_ready_sockets()
 
 
 def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):
