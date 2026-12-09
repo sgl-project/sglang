@@ -416,9 +416,9 @@ python -m sglang.launch_server \
 For a comprehensive overview of HiCache-related parameters, please refer to [this document](https://docs.sglang.io/advanced_features/hicache_design.html#related-parameters).
 
 
-Note that, for `--hicache-mem-layout {layer_first,page_first,page_first_direct}`,
-the regular Mooncake backend path still uses `page_first` or `page_first_direct`;
-the unified key scheme uses `page_unified` instead.
+Note that the regular Mooncake backend path needs `--hicache-mem-layout page_first`
+or `page_first_direct`; without DCP, startup fails if `layer_first` is set with
+the `kernel` or `direct` io backend. The unified key scheme uses `page_unified` instead.
 When HiSparse provides an MLA host KV pool or DeepSeek V4 C4 side pool with
 layer-first page metadata, Mooncake Store uses Mooncake's multi-buffer zero-copy
 APIs (`batch_put_from_multi_buffers` / `batch_get_into_multi_buffers`) to store
