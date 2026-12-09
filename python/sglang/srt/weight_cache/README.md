@@ -1,4 +1,4 @@
-# `weight_cache/`
+# Weight cache daemon developer guide
 
 A weight cache daemon loads a model once per GPU and shares its device tensors
 with the engines that start on that GPU. This file lists the rules that keep the
