@@ -481,7 +481,7 @@ localize_compact(const int32_t* slots, int rank, Smem& sm, int32_t* local_row, i
   if (threadIdx.x == 0) lens[row] = static_cast<int32_t>(n);
 }
 
-template <int kWorld, bool kLocalize = false>
+template <int kWorld, bool kLocalize>
 __global__ __launch_bounds__(kThreads) void dcp_global_slots_kernel(
     const float* __restrict__ gathered,
     const int32_t* __restrict__ positions,
@@ -492,8 +492,8 @@ __global__ __launch_bounds__(kThreads) void dcp_global_slots_kernel(
     int64_t page_table_stride,
     int span,
     int32_t* __restrict__ out,
-    int32_t* __restrict__ local_out = nullptr,
-    int32_t* __restrict__ local_lens = nullptr) {
+    int32_t* __restrict__ local_out,
+    int32_t* __restrict__ local_lens) {
   using Keys = CandidateKeys<kWorld>;
   __shared__ Smem sm;
   __shared__ int32_t slots[kLocalize ? kTopK : 1];
@@ -666,7 +666,7 @@ struct DcpGlobalSlotsHip {
     RuntimeCheck(out.size(1) == kTopK && out.is_contiguous(), "out must be a dense [rows, 2048]");
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>(rows), kThreads, out.device())(
-        dcp_global_slots_kernel<kWorld>,
+        dcp_global_slots_kernel<kWorld, false>,
         static_cast<const float*>(gathered.data_ptr()),
         static_cast<const int32_t*>(positions.data_ptr()),
         static_cast<int>(rows),
