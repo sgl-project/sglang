@@ -24,6 +24,7 @@ from sglang.srt.disaggregation.common.conn import (  # noqa: E402
 )
 from sglang.srt.disaggregation.common.messages import AckTarget  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
+from sglang.srt.managers import scheduler_pp_mixin  # noqa: E402
 from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
@@ -336,6 +337,53 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
 
                     all_gather.assert_called_once()
                     self.assertEqual(sched.disagg_prefill_early_send_on, all(votes))
+
+    def test_startup_starts_the_last_chunk_relay_only_with_the_early_send(self):
+        for early_send in (False, True):
+            for when_ready in (False, True):
+                with self.subTest(early_send=early_send, when_ready=when_ready):
+                    sched = Scheduler.__new__(Scheduler)
+                    sched.init_pp_loop_state = Mock()
+                    sched.pp_loop_size = 1
+                    sched.pp_group = SimpleNamespace(cpu_group=object())
+                    sched.increment_scheduler_iterations = Mock(
+                        side_effect=StopIteration
+                    )
+                    sched._pp_pd_early_send_enabled = lambda: early_send
+                    kv_manager = Mock()
+                    sched.disagg_prefill_bootstrap_queue = SimpleNamespace(
+                        kv_manager=kv_manager
+                    )
+                    switch = envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY
+                    with (
+                        switch.override(when_ready),
+                        patch(
+                            "torch.distributed.all_gather_object",
+                            side_effect=lambda votes, vote, **kw: votes.__setitem__(
+                                slice(None), [vote, vote]
+                            ),
+                        ),
+                        patch.object(scheduler_pp_mixin, "logger") as logger,
+                        self.assertRaises(StopIteration),
+                    ):
+                        sched.event_loop_pp_disagg_prefill()
+
+                    self.assertEqual(
+                        kv_manager.start_last_chunk_relay.call_count,
+                        early_send and when_ready,
+                    )
+                    # The startup log is the only sign that the switch took effect.
+                    logged = [
+                        call.args[0] % tuple(call.args[1:])
+                        for call in logger.info.call_args_list
+                    ]
+                    self.assertEqual(
+                        [switch.name in line for line in logged],
+                        [when_ready] * early_send,
+                    )
+                    self.assertEqual(
+                        logger.warning.call_count, when_ready and not early_send
+                    )
 
 
 class _SendBookkeeping(CommonKVManager):

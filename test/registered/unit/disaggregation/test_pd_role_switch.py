@@ -318,7 +318,14 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
             )
             t.start()
             m._worker_threads.append(t)
+        # The last-chunk relay parks in FastQueue.get() like a transfer worker.
+        with patch(
+            "sglang.srt.disaggregation.mooncake.conn.run_on_device",
+            lambda gpu_id, fn, *args: fn(*args),
+        ):
+            m.start_last_chunk_relay()
         started = list(m._worker_threads)
+        self.assertEqual(len(started), 4)
         time.sleep(0.05)  # let workers park in FastQueue.get()
         for t in started:
             self.assertTrue(t.is_alive())
@@ -329,6 +336,7 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
             self.assertFalse(t.is_alive(), "transfer worker survived teardown (leak)")
         self.assertEqual(m._worker_threads, [])
         self.assertEqual(m.transfer_queues, [])
+        self.assertIsNone(m.last_chunk_relay)
         self.assertEqual(m.executors, [])
         m.request_status.close.assert_called_once_with()
 

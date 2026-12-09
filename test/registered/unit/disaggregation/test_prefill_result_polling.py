@@ -10,14 +10,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-import test_mooncake_transfer_batching as mooncake_tests
 import torch
 import torch.distributed as dist
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.conn import CommonKVSender
-from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
@@ -1340,131 +1338,6 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertFalse(newer.ready)
         self.assertEqual([s[0] for s in last.sent], ["older"])
         self.assertEqual(len(last.disagg_prefill_early_send_pending), 1)
-
-    def test_stage_queues_the_last_chunk_once_its_forward_ended(self):
-        """SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY: a stage before the last
-        hands its last chunks to the transfer worker in launch order once their
-        forward ended, which leaves the worker nothing to wait for."""
-        self.enterContext(published_topology(pp_size=3))
-        self.enterContext(
-            envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY.override(True)
-        )
-        stage = _PPEarlySendScheduler(is_last_rank=False)
-        done, late = _early_req("done", 1), _early_req("late", 2)
-        # A decode that runs PP keeps the result path, as with a send at launch.
-        pp_decode = _early_req("pp_decode", 3, pulls_every_stage=False)
-        older, newer = _ForwardEvent(), _ForwardEvent()
-        stage._pp_pd_early_send_last_chunks(
-            _launched([done, pp_decode], 5), None, older
-        )
-        stage._pp_pd_early_send_last_chunks(_launched([late], 6), None, newer)
-        stage._pp_pd_flush_early_sends()
-        self.assertEqual(stage.sent, [])
-        self.assertEqual(stage.disagg_prefill_early_sent_rids, set())
-
-        # In launch order: the older forward, still running, holds the newer's chunk.
-        newer.ready = True
-        stage._pp_pd_flush_early_sends()
-        self.assertEqual(stage.sent, [])
-
-        # The forward ended before its chunk is queued, so no event rides on it. An
-        # abort that arrived since launch leaves the request to the result path.
-        older.ready = True
-        late.to_finish = FINISH_ABORT("abort")
-        stage._pp_pd_flush_early_sends()
-        no_aux = dict(first_output_id=None, send_aux=False)
-        self.assertEqual(
-            stage.sent, [("done", len(done.origin_input_ids), no_aux, None)]
-        )
-        self.assertEqual(stage.disagg_prefill_early_sent_rids, {"done"})
-        self.assertFalse(stage.disagg_prefill_early_send_pending)
-
-        # Before a micro-batch's result its sends are forced out; the forward
-        # launched after it stays queued on the GPU instead of being waited for.
-        forced, running = _ForwardEvent(), _ForwardEvent()
-        stage._pp_pd_early_send_last_chunks(
-            _launched([_early_req("forced", 4)], 7), None, forced
-        )
-        stage._pp_pd_early_send_last_chunks(
-            _launched([_early_req("queued", 5)], 8), None, running
-        )
-        stage._pp_pd_flush_early_sends(block_upto_forward_iter=7)
-        self.assertTrue(forced.ready)
-        self.assertFalse(running.ready)
-        self.assertEqual([s[0] for s in stage.sent], ["done", "forced"])
-        self.assertIsNone(stage.sent[-1][3])
-
-    def test_chunk_queued_at_launch_holds_the_ready_chunk_behind_it(self):
-        """A transfer worker is one FIFO thread that waits for a chunk's event
-        before it reads the KV. A last chunk queued at launch holds it, and another
-        request's ready chunk behind it, until that forward ends;
-        SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY queues it after that."""
-        self.enterContext(published_topology(pp_size=2))
-        for when_ready in (False, True):
-            with (
-                self.subTest(when_ready=when_ready),
-                envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY.override(
-                    when_ready
-                ),
-            ):
-                manager, queue = mooncake_tests.TestMooncakeEarlySend._worker(None)
-                queue.get_nowait(), queue.get_nowait()  # Only this test's chunks.
-                manager.request_status[2] = KVPoll.WaitingForInput
-                manager.transfer_infos[2] = manager.transfer_infos[1]
-                order = []
-
-                def transfer(session, indices, *args, **kwargs):
-                    order.append(indices[0])
-                    return 0
-
-                manager.send_kvcache.side_effect = transfer
-                forward = _ForwardEvent()
-                # Where the worker thread would sit until the forward ends.
-                forward.synchronize = lambda: order.append("wait")
-
-                stage = _PPEarlySendScheduler(is_last_rank=False)
-
-                def send(req, end_idx, **kwargs):
-                    sender = req.disagg_kv_sender
-                    room = req.bootstrap_room
-                    queue.put(
-                        TransferKVChunk(
-                            room,
-                            [room],
-                            slice(0, 1),
-                            False,
-                            None,
-                            None,
-                            wait_event=sender._next_send_wait_event,
-                        )
-                    )
-                    sender._next_send_wait_event = None
-
-                stage._send_kv = send
-
-                def run_worker():
-                    queue.put(None)
-                    MooncakeKVManager.transfer_worker(manager, queue, Mock())
-
-                # One loop iteration: launch the forward that finishes `early`,
-                # then send `ready` from the result of a forward that ended.
-                early, ready = _early_req("early", 1), _early_req("ready", 2)
-                stage._pp_pd_early_send_last_chunks(
-                    _launched([early], 6), None, forward
-                )
-                stage._pp_pd_flush_early_sends()
-                stage._send_kv(ready, len(ready.origin_input_ids))
-                run_worker()
-                if not when_ready:
-                    self.assertEqual(order, ["wait", 1, 2])
-                    continue
-                # `ready` left while the forward still runs; `early` follows once
-                # it ended, and the worker never waits.
-                self.assertEqual(order, [2])
-                forward.ready = True
-                stage._pp_pd_flush_early_sends()
-                run_worker()
-                self.assertEqual(order, [2, 1])
 
     def test_sender_without_host_indices_keeps_the_result_path(self):
         # CP all-rank transfer or KV sharding reads the indices on the scheduler,

@@ -932,6 +932,96 @@ class TestMooncakeEarlySend(CustomTestCase):
         manager._maybe_ack_drained_abort.assert_called_once_with(1)
         self.assertNotIn(1, manager._staging_outstanding)
 
+    def test_relay_takes_only_a_last_chunk_that_waits_for_a_forward(self):
+        """SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY: a transfer worker is
+        one FIFO thread, so a last chunk that waits there for its forward holds the
+        ready chunks behind it. The relay waits instead, and only for a room's last
+        chunk: no send of the room follows it, so the room keeps its order."""
+        for relay in (None, SimpleQueue()):
+            with self.subTest(relay=relay is not None):
+                queued = []
+                manager = SimpleNamespace(
+                    transfer_infos={1: {"peer:8001": None}, 2: {"peer:8001": None}},
+                    transfer_queues=[SimpleNamespace(put=queued.append)],
+                    last_chunk_relay=relay,
+                    request_status={1: KVPoll.WaitingForInput},
+                    check_status=lambda room: KVPoll.WaitingForInput,
+                )
+                forward = MagicMock()
+                # Room 1: a chunk of an earlier forward, then its last chunk, of the
+                # forward just launched. Room 2: a ready chunk behind them.
+                sends = [
+                    TransferKVChunk(
+                        1, [10], slice(0, 1), False, None, None, wait_event=MagicMock()
+                    ),
+                    TransferKVChunk(
+                        1, [11], slice(0, 1), True, None, None, wait_event=forward
+                    ),
+                    TransferKVChunk(2, [20], slice(0, 1), True, 0, None),
+                ]
+                for kv_chunk in sends:
+                    MooncakeKVManager._queue_transfer_chunk(manager, kv_chunk)
+                if relay is None:
+                    self.assertEqual(queued, sends)
+                    self.assertIs(sends[1].wait_event, forward)
+                    continue
+                self.assertEqual(queued, [sends[0], sends[2]])
+                forward.synchronize.assert_not_called()
+                relay.put(None)
+                MooncakeKVManager.last_chunk_relay_worker(manager, relay)
+                forward.synchronize.assert_called_once_with()
+                self.assertEqual(queued, [sends[0], sends[2], sends[1]])
+                # The worker waits for no forward; the chunk keeps any indices event.
+                self.assertIsNone(sends[1].wait_event)
+
+    def test_relay_neither_waits_for_nor_sends_a_failed_room(self):
+        for fails in ("before the wait", "during the wait"):
+            with self.subTest(fails=fails):
+                forward = MagicMock()
+                manager, queue = self._worker(None)
+                queue.get_nowait(), queue.get_nowait()  # Only this test's chunk.
+                chunk = TransferKVChunk(
+                    1, [0], slice(0, 1), True, None, None, wait_event=forward
+                )
+                if fails == "before the wait":
+                    manager.request_status[1] = KVPoll.Failed
+                else:
+                    forward.synchronize.side_effect = (
+                        lambda: manager.request_status.update({1: KVPoll.Failed})
+                    )
+                relay = SimpleQueue()
+                relay.put((chunk, queue))
+                relay.put(None)
+                MooncakeKVManager.last_chunk_relay_worker(manager, relay)
+                self.assertEqual(
+                    forward.synchronize.call_count, fails == "during the wait"
+                )
+                # The relay hands the chunk on; the worker's status check drops it.
+                queue.put(None)
+                MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
+                manager.send_kvcache.assert_not_called()
+                manager._maybe_ack_drained_abort.assert_called_once_with(1)
+                self.assertNotIn(1, manager._staging_outstanding)
+
+    def test_relay_leaves_a_wait_that_raised_to_the_transfer_worker(self):
+        forward = MagicMock()
+        forward.synchronize.side_effect = RuntimeError("device lost")
+        manager, queue = self._worker(None)
+        queue.get_nowait(), queue.get_nowait()  # Only this test's chunks.
+        chunk = TransferKVChunk(
+            1, [0], slice(0, 1), True, None, None, wait_event=forward
+        )
+        ready = TransferKVChunk(1, [1], slice(0, 1), True, None, None)
+        relay = SimpleQueue()
+        for item in ((chunk, queue), (ready, queue), None):
+            relay.put(item)
+        with self.assertLogs("sglang.srt.disaggregation.mooncake.conn", "ERROR"):
+            MooncakeKVManager.last_chunk_relay_worker(manager, relay)
+        # The relay goes on to the next chunk; the worker repeats the wait and
+        # fails the room the way it does without the relay.
+        self.assertEqual([queue.get_nowait(), queue.get_nowait()], [chunk, ready])
+        self.assertIs(chunk.wait_event, forward)
+
     def test_worker_waits_before_the_staging_gather(self):
         """The staged path gathers the pages into the staging buffer before the
         RDMA post, so a wait covering only the post ships partially written KV."""

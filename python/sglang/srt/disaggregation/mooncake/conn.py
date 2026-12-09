@@ -260,6 +260,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # Queue of the last-chunk relay thread, once start_last_chunk_relay() ran.
+    last_chunk_relay: Optional[FastQueue] = None
 
     def __init__(
         self,
@@ -469,6 +471,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         heartbeat_shutdown = getattr(self, "_heartbeat_shutdown", None)
         if heartbeat_shutdown is not None:
             heartbeat_shutdown.set()
+
+        # The last-chunk relay parks in FastQueue.get() like the workers below.
+        if self.last_chunk_relay is not None:
+            self.last_chunk_relay.put(None)
+            self.last_chunk_relay = None
 
         # Transfer workers (PREFILL role) park in FastQueue.get(), which has no
         # timeout; push a None sentinel per shard to wake and stop them so the
@@ -4109,8 +4116,57 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # queue, which enables early abort with failed sessions.
         dst_infos = self.transfer_infos[kv_chunk.room].keys()
         session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
-        shard_idx = session_port_sum % len(self.transfer_queues)
-        self.transfer_queues[shard_idx].put(kv_chunk)
+        queue = self.transfer_queues[session_port_sum % len(self.transfer_queues)]
+        if (
+            self.last_chunk_relay is not None
+            and kv_chunk.is_last_chunk
+            and kv_chunk.wait_event is not None
+        ):
+            # Waiting for this chunk's forward on the FIFO transfer worker holds
+            # every ready chunk behind it. No send of a room follows its last
+            # chunk, so the others can pass it without reordering a room.
+            self.last_chunk_relay.put((kv_chunk, queue))
+            return
+        queue.put(kv_chunk)
+
+    def start_last_chunk_relay(self) -> None:
+        """Wait for the forward of a last chunk on a thread of its own, which
+        queues the chunk for its transfer worker once the forward ended
+        (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY)."""
+        self.last_chunk_relay = FastQueue()
+        t = threading.Thread(
+            target=run_on_device,
+            args=(
+                self.kv_args.gpu_id,
+                self.last_chunk_relay_worker,
+                self.last_chunk_relay,
+            ),
+            daemon=True,
+        )
+        t.start()
+        self._worker_threads.append(t)
+
+    def last_chunk_relay_worker(self, relay: FastQueue) -> None:
+        while True:
+            item = relay.get()
+            # teardown() pushes a None sentinel, as it does for a transfer worker.
+            if item is None:
+                break
+            kv_chunk, queue = item
+            try:
+                # As in transfer_worker: a room that already failed skips the
+                # wait, and the worker's status check drops the chunk.
+                if (
+                    kv_chunk.room in self.request_status
+                    and self.check_status(kv_chunk.room) != KVPoll.Failed
+                ):
+                    kv_chunk.wait_event.synchronize()
+                kv_chunk.wait_event = None
+            except Exception:
+                # The chunk keeps its event: the worker repeats the wait and
+                # fails the room the way it does without the relay.
+                logger.exception("Last-chunk relay failed to wait for a forward")
+            queue.put(kv_chunk)
 
     def get_session_id(self):
         return self.transport.session_id

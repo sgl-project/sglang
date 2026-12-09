@@ -1552,7 +1552,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND_WHEN_READY</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With <code>SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND</code>: a PP prefill stage before the last queues a request's last KV chunk for its transfer worker once the stage's forward ended, instead of at launch. A transfer worker is a single FIFO thread, so a chunk queued at launch makes it wait for the forward and holds every ready chunk queued behind it.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With <code>SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND</code>: a relay thread waits for the forward of a request's last KV chunk and queues the chunk for its transfer worker once the forward ended. Without it the worker, a single FIFO thread, waits for the forward itself and holds every ready chunk queued behind it. No effect where the early send is off.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
