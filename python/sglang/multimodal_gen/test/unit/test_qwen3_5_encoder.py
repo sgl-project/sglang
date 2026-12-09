@@ -290,6 +290,9 @@ def test_native_layerwise_and_weight_updates(
         expected = [encoder(ids).last_hidden_state.cpu() for ids in tokens]
     name = "language_model.layers.0.mlp.down_proj.weight"
     changed_weight = small_text_encoder.state_dict()[name].cpu().clone() + 0.125
+    # and one half of the fused gate/up projection
+    gate = "language_model.layers.0.mlp.gate_proj.weight"
+    changed_gate = small_text_encoder.state_dict()[gate].cpu().clone() + 0.125
     encoder.configure_layerwise_offload(
         SimpleNamespace(
             performance_mode="manual",
@@ -324,7 +327,9 @@ def test_native_layerwise_and_weight_updates(
             torch.cuda.synchronize()
             for output, reference in zip(outputs, expected[start : start + 2]):
                 torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0)
-        _load_weights_into_module(encoder, [(name, changed_weight)])
+        _load_weights_into_module(
+            encoder, [(name, changed_weight), (gate, changed_gate)]
+        )
         with torch.inference_mode(), set_forward_context(0, None):
             encoder.prepare_for_next_req()
             updated = encoder(tokens[0]).last_hidden_state.cpu()
@@ -333,6 +338,12 @@ def test_native_layerwise_and_weight_updates(
             resident = encoder(tokens[0]).last_hidden_state.cpu()
         torch.testing.assert_close(updated, resident, rtol=0, atol=0)
         assert not torch.equal(updated, expected[0])
+        gate_up = dict(encoder.named_parameters())[
+            gate.replace("gate_proj", "gate_up_proj")
+        ]
+        torch.testing.assert_close(
+            gate_up[: changed_gate.shape[0]].cpu(), changed_gate, rtol=0, atol=0
+        )
     finally:
         encoder.disable_offload()
         manager.release_host_stores()
