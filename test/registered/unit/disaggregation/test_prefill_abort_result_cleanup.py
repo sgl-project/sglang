@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import MetadataBuffers, TransferBackend
@@ -24,7 +25,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
-from sglang.srt.mem_cache.unified_cache.cache_action import FreeDeviceKV
+from sglang.srt.mem_cache.unified_cache.cache_action import (
+    FreeComponentDeviceSlot,
+    FreeDeviceKV,
+)
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -232,6 +237,30 @@ def test_request_answered_by_prefill_writes_no_metadata_row(capacity, customized
     assert scheduler.disagg_metadata_buffers.get_customized_info(0) is None
 
 
+def test_send_without_aux_still_carries_the_requests_mamba_slot():
+    """A PP stage before the last sends the last chunk when its forward ends and
+    leaves the aux to the last stage; its own state still rides that send, read
+    from the slot the request's row names."""
+    scheduler = _send_scheduler(4096)
+    scheduler.disagg_prefill_bootstrap_queue.kv_manager.kv_args = SimpleNamespace(
+        state_types=[StateType.MAMBA], state_sub_pools=[None]
+    )
+    scheduler.token_to_kv_pool_allocator.state_ids = lambda sub_pool: SimpleNamespace(
+        ids=lambda slots: slots
+    )
+    scheduler.req_to_token_pool.state_sub_pool = "mamba"
+    scheduler.req_to_token_pool.req_index_to_mamba_index_mapping = torch.tensor([5])
+    req = _send_req("early", None, bootstrap_host="10.0.0.1")
+
+    with patch.object(scheduler.disagg_metadata_buffers, "set_buf") as set_buf:
+        scheduler._send_kv(req, 1, first_output_id=None, send_aux=False)
+
+    set_buf.assert_not_called()
+    (_, state_indices), kwargs = req.disagg_kv_sender.send.call_args
+    assert kwargs["send_aux"] is False
+    assert [[int(slot) for slot in entry] for entry in state_indices] == [[5]]
+
+
 class TestPrefillCompleteResult(CustomTestCase):
     def setUp(self):
         super().setUp()
@@ -366,25 +395,33 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         # PP-matched decode). Both checkpoint now, hold the dedup's frees, and free
         # them at the same release.
         dup = torch.arange(4)
+        state_free = FreeComponentDeviceSlot(
+            indices=[torch.tensor([7])], component_type=ComponentType.MAMBA
+        )
 
-        def checkpoint(req, tree_cache):  # the insert found the prefix: free the copy
-            tree_cache._apply_cache_actions([FreeDeviceKV(indices=[dup])])
+        # The insert found the prefix and its state: free both copies.
+        def checkpoint(req, tree_cache):
+            tree_cache._apply_cache_actions([FreeDeviceKV(indices=[dup]), state_free])
 
         stages = []
         with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache", checkpoint):
             for early_sent in (True, False):
                 storage = SimpleNamespace(free_token_rows=Mock())
+                mamba = Mock()
                 cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
                 cache.cache_controller = None
                 cache.kv_storage = lambda storage=storage: storage
+                cache.components = {ComponentType.MAMBA: mamba}
                 scheduler, req = self._process_result(early_sent, cache)
-                stages.append((scheduler, req, storage))
-        for scheduler, req, storage in stages:
+                stages.append((scheduler, req, storage, mamba))
+        for scheduler, req, storage, mamba in stages:
             storage.free_token_rows.assert_not_called()
+            mamba.apply_component_action.assert_not_called()
             self.assertIn(req, scheduler.disagg_prefill_deferred_frees)
-        for scheduler, req, storage in stages:  # the consensus release
+        for scheduler, req, storage, mamba in stages:  # the consensus release
             scheduler._apply_deferred_frees(req)
             storage.free_token_rows.assert_called_once_with(dup)
+            mamba.apply_component_action.assert_called_once_with(state_free)
             self.assertFalse(scheduler.disagg_prefill_deferred_frees)
 
     def test_inflight_release_applies_held_frees_first(self):
