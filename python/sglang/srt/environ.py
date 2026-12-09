@@ -1065,6 +1065,24 @@ class Envs:
     # ===================================================================
     SGLANG_HICACHE_MOONCAKE_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_MOONCAKE_REUSE_TE = EnvBool(True)
+    # External-linker load_mode "owned". Reads issued but not landed at once
+    # per rank; 0 lifts the cap, -1 is one more than the linker's read threads
+    # (one queued behind them).
+    SGLANG_LINKER_OWNED_MAX_LOADING = EnvInt(-1)
+    # Requests a pass may refuse (load gate, then prefill admission) before it
+    # stops looking further down the queue.
+    SGLANG_LINKER_OWNED_SCAN = EnvInt(16)
+    # Store lookups load admission starts per pass.
+    SGLANG_LINKER_OWNED_LOOKUPS_PER_PASS = EnvInt(32)
+    # A request the load gate has refused this long computes instead.
+    SGLANG_LINKER_OWNED_GATE_WAIT_S = EnvFloat(30.0)
+    # Seconds a gate-refused request waits before the pool drains towards it
+    # (later arrivals stop loading, its need is reserved). Negative disables.
+    SGLANG_LINKER_OWNED_DRAIN_AFTER_S = EnvFloat(3.0)
+    # A read not landed this long after it was issued is cancelled; its request
+    # computes, its slots are freed once the read has ended.
+    SGLANG_LINKER_OWNED_READ_TIMEOUT_S = EnvFloat(60.0)
+    SGLANG_LINKER_OWNED_LOG_INTERVAL_S = EnvFloat(10.0)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")

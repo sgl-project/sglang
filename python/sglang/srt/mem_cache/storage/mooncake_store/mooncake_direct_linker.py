@@ -141,6 +141,9 @@ def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> lis
 
 class MooncakeDirectLinker(UnifiedCacheLinker):
     supports_batched_lookup = True
+    # Without read workers `prefetch()` reads run on the load thread.
+    read_threads = 1
+    read_workers: tuple[threading.Thread, ...] | list[threading.Thread] = ()
 
     def __init__(
         self,
@@ -182,6 +185,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
         self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
+        # Whole-prefix reads (`prefetch()`) that run at once, one request per
+        # thread. 1 keeps them on the load thread, one after another.
+        self.read_threads = max(1, int(extra_config.get("linker_read_threads", 1)))
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -217,6 +223,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 raise ValueError(
                     "linker_load_staging_mb requires protocol 'nvlink', "
                     f"got {self.storage.config.protocol!r}."
+                )
+            if self.read_threads > 1:
+                # Staged reads share the one staging buffer.
+                raise ValueError(
+                    "linker_read_threads > 1 cannot be combined with "
+                    "linker_load_staging_mb."
                 )
             self.staging = torch.empty(
                 staging_mb << 20, dtype=torch.uint8, device=self.device
@@ -317,7 +329,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
         )
         self.lookup_thread: threading.Thread | None = None
-        if self.load_mode == "prefetch" and self.prefetch_async_lookup:
+        if self.load_mode in ("prefetch", "owned") and self.prefetch_async_lookup:
             self.lookup_thread = threading.Thread(
                 target=self.lookup_thread_func,
                 daemon=True,
@@ -330,6 +342,22 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-load-tp{tp_rank}",
         )
         self.load_thread.start()
+        # Each whole-prefix read writes only its own request's slots, so reads
+        # of different requests need no order between them.
+        self.read_queue: Queue[
+            tuple[Future[bool], list[PoolTransfer], object] | None
+        ] = Queue()
+        self.read_workers = [
+            threading.Thread(
+                target=self.load_thread_func,
+                args=(self.read_queue,),
+                daemon=True,
+                name=f"mooncake-read-tp{tp_rank}-{index}",
+            )
+            for index in range(self.read_threads if self.read_threads > 1 else 0)
+        ]
+        for worker in self.read_workers:
+            worker.start()
         self.offload_thread = threading.Thread(
             target=self.offload_thread_func,
             daemon=True,
@@ -470,7 +498,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return True
 
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
-        if self.load_mode != "prefetch" or not self.load_thread.is_alive():
+        # "owned" reads the same way, into slots its request keeps.
+        if self.load_mode not in ("prefetch", "owned"):
+            return None
+        readers = self.read_workers or [self.load_thread]
+        if not all(reader.is_alive() for reader in readers):
             return None
         expanded = self.pool_group.resolve_transfers(
             transfers, allow_partial=True, allow_missing_kv=True
@@ -480,7 +512,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.freeze_gc_once()
         ready = self.record_transfer_ready()
         future = Future()
-        self.load_queue.put((future, expanded, ready))
+        queue = self.read_queue if self.read_workers else self.load_queue
+        queue.put((future, expanded, ready))
         return future
 
     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
@@ -603,9 +636,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 ready,
             )
 
-    def load_thread_func(self) -> None:
+    def load_thread_func(self, queue: Queue | None = None) -> None:
+        queue = self.load_queue if queue is None else queue
         while True:
-            task = self.load_queue.get()
+            task = queue.get()
             try:
                 if task is None:
                     return
@@ -629,7 +663,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         "prefetch" if prefetch else "layer-wise",
                     )
             finally:
-                self.load_queue.task_done()
+                queue.task_done()
 
     def lookup_thread_func(self) -> None:
         while True:
@@ -982,6 +1016,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         # Both load modes must stop writing before any destination is recycled.
         self.lookup_queue.join()
         self.load_queue.join()
+        if self.read_workers:
+            self.read_queue.join()
         self.offload_queue.join()
         self.broadcast_loads.clear()
         while True:
@@ -996,10 +1032,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if self.lookup_thread is not None:
             self.lookup_queue.put(None)
         self.load_queue.put(None)
+        for _ in self.read_workers:
+            self.read_queue.put(None)
         self.offload_queue.put(None)
         if self.lookup_thread is not None:
             self.lookup_thread.join()
         self.load_thread.join()
+        for worker in self.read_workers:
+            worker.join()
         self.offload_thread.join()
         self.load_io_executor.shutdown()
         logger.info("Mooncake direct linker stats: %s", self.stats)
