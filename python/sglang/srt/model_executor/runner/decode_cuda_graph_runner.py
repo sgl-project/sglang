@@ -1669,6 +1669,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     ) -> bool:
         return (
             self.ragged_verify_mode
+            and self.model_runner.spec_algorithm.is_dspark()
             and is_cuda_alike()
             and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
             and not get_spec().speculative_dspark_sps_table_path

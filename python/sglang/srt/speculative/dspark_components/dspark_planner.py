@@ -195,6 +195,7 @@ class DSparkVerifyPlanner:
             if tp_rank == 0:
                 auto_profile_pending = (
                     self._ragged_verify_mode is RaggedVerifyMode.COMPACT
+                    and self._supports_auto_sps_profile()
                     and is_uninitialized_sps_table(sps_table)
                     and (self._dynamic_graph_tier or self._dp_tier_gather_enabled)
                     and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
@@ -253,10 +254,17 @@ class DSparkVerifyPlanner:
             or self._budget_planner.forced_budget_frac is None
         )
 
+    def _supports_auto_sps_profile(self) -> bool:
+        spec_algo = getattr(
+            getattr(self, "model_runner", None), "spec_algorithm", None
+        )
+        return spec_algo is None or spec_algo.is_dspark()
+
     @property
     def needs_auto_sps_profile(self) -> bool:
         return (
             self._ragged_verify_mode is RaggedVerifyMode.COMPACT
+            and self._supports_auto_sps_profile()
             and self._budget_planner is not None
             and (self._dynamic_graph_tier or self._dp_tier_gather_enabled)
             and is_uninitialized_sps_table(self._budget_planner.sps_table)

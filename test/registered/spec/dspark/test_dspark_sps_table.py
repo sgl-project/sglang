@@ -230,5 +230,58 @@ class TestBuildSpsTableFromGraphLatencies(CustomTestCase):
         )
 
 
+    def test_non_dspark_algorithm_disables_auto_sps_profile(self):
+        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+            DecodeCudaGraphRunner,
+        )
+
+        planner = object.__new__(DSparkVerifyPlanner)
+        planner._ragged_verify_mode = RaggedVerifyMode.COMPACT
+        planner._dynamic_graph_tier = True
+        planner._dp_tier_gather_enabled = False
+        planner._is_verify_all = True
+        planner._budget_planner = HostConfidenceBudgetPlanner(
+            sps_table=build_uninitialized_sps_table(max_batch_tokens=64),
+            cfg=DSparkScheduleConfig(gamma=7),
+            model_runner=SimpleNamespace(),
+            relay_lag_steps=0,
+        )
+        planner.model_runner = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(is_dspark=lambda: False)
+        )
+        self.assertFalse(planner.needs_auto_sps_profile)
+
+        planner.model_runner = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(is_dspark=lambda: True)
+        )
+        self.assertTrue(planner.needs_auto_sps_profile)
+
+        runner = object.__new__(DecodeCudaGraphRunner)
+        runner.ragged_verify_mode = True
+        runner._pending_ragged_profile_tiers = {}
+        runner.model_runner = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(is_dspark=lambda: False)
+        )
+        with (
+            patch(
+                "sglang.srt.model_executor.runner.decode_cuda_graph_runner.is_cuda_alike",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.model_executor.runner.decode_cuda_graph_runner.get_spec",
+                return_value=SimpleNamespace(speculative_dspark_sps_table_path=None),
+            ),
+        ):
+            self.assertFalse(
+                runner._should_profile_ragged_tier(num_tokens=32, variant_label=None)
+            )
+            runner.model_runner = SimpleNamespace(
+                spec_algorithm=SimpleNamespace(is_dspark=lambda: True)
+            )
+            self.assertTrue(
+                runner._should_profile_ragged_tier(num_tokens=32, variant_label=None)
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
