@@ -1171,6 +1171,7 @@ class PrefillAdder:
             self.memory_budget.reserve_running_windows(
                 running_batch.reqs, max_new_tokens=running_new_tokens
             )
+            self.memory_budget.reserve_running_decode(running_batch.reqs)
 
         self.is_hybrid_swa = self.token_to_kv_pool_allocator.has_window_pool
         self.is_hybrid_ssm_cache = self.tree_cache.supports_mamba()
@@ -2594,5 +2595,6 @@ class PrefillAdder:
             else:
                 keep_indices.append(i)
         self.running_batch.filter_batch(keep_indices=keep_indices)
+        self.memory_budget.reserve_running_decode(self.running_batch.reqs)
         self.preempt_list.extend(preemptible_reqs)
         return True
