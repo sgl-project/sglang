@@ -11,7 +11,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class TestDerivedWeightCache(unittest.TestCase):
@@ -34,7 +34,7 @@ class TestDerivedWeightCache(unittest.TestCase):
             get_model_runner=lambda: None,
         )
         with patch(
-            "sglang.srt.model_executor.model_runner_components.weight_updater.get_model",
+            "sglang.srt.weight_cache.utils.get_model",
             return_value=SimpleNamespace(weight_cache_mode="off"),
         ):
             self.assertEqual(
