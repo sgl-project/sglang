@@ -142,6 +142,35 @@ def _maxt_gather_ok(src_tp: int, dst_tp: int) -> bool:
     return _MAXT_GATHER and src_tp < dst_tp
 
 
+# DWDP-2 overlay: TP-up (prefill attn TP < decode attn TP, e.g. a TP1 DWDP prefill worker -> DEP16 attn-TP2/4 decode)
+# full-attention KV sent DIRECT: gather this rank's head slice for the target decode rank into a registered scratch
+# laid out as decode pages, then one transfer per run of consecutive decode pages straight into the decode KV pool.
+# No decode staging ring, no decode scatter, no per-token blocks. Q1 (byte movement only).
+_DW2_TPUP = os.environ.get("DW2_TPUP_DIRECT", "0") == "1"
+_DW2_BATCH_MB = int(os.environ.get("DW2_TPUP_BATCH_MB", "128"))
+
+
+_DW2_CTL = os.environ.get("DW2_CTL_DIR", "")  # A/B only: file <dir>/dw2_off routes TP-up back to the stock path
+
+# XRACK-1 overlay: per-thread RDMA gather scratches (_maxt_scratch / _xfer_scratch) grew by allocate-new + drop-old
+# without deregistering the old Mooncake region. Under RDMA (no custom mem pool) the scratch comes from the torch
+# caching allocator (expandable segments), so a later, larger scratch can start inside a freed-but-still-registered
+# region: Mooncake refuses the overlapping registration (ERR_ADDRESS_OVERLAPPED -7, which the engine wrapper only
+# logs), the new scratch keeps only the stale smaller MR, and every send that touches its tail fails with
+# AddressNotRegistered and kills the D session (MIDPD-1 fold arm 12-03 19:20). Fix: deregister the old region
+# before freeing it, verify the new registration's return code, and size the first DW2 scratch to the full DW2
+# batch so the common case never grows. Byte movement unchanged (Q1). XRACK1_SCRATCH_FIX=0 restores stock.
+_XR1_FIX = os.environ.get("XRACK1_SCRATCH_FIX", "1") == "1"
+_XR1_FLOOR_MB = int(os.environ.get("XRACK1_SCRATCH_FLOOR_MB", str(_DW2_BATCH_MB if _DW2_TPUP else 0)))
+_XR1_ERR_OVERLAP = -7
+
+
+def _dw2_tpup_ok(src_tp: int, dst_tp: int) -> bool:
+    if not (_DW2_TPUP and src_tp < dst_tp):
+        return False
+    return not (_DW2_CTL and os.path.exists(os.path.join(_DW2_CTL, "dw2_off")))
+
+
 def _maxt_total_heads(*, st, src_item, dst_item, tokens_per_item, src_tp, dst_tp, target_total):
     """Global KV heads of a state: the target's for SWA; for the DFLASH ring (its own head count), the
     unique T with T/src_tp whole heads per prefill item and max(1, T/dst_tp) heads per decode item."""
@@ -835,6 +864,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             and self.decode_kv_args_table.get(tinfo.mooncake_session_id) is not None
             and self.decode_kv_args_table[tinfo.mooncake_session_id].dst_attn_tp_size
             != self.attn_tp_size
+            # DWDP-2: TP-up targets go direct (no decode staging region).
+            and not (
+                not self.is_mla_backend
+                and _dw2_tpup_ok(
+                    self.attn_tp_size,
+                    self.decode_kv_args_table[tinfo.mooncake_session_id].dst_attn_tp_size,
+                )
+            )
             for tinfo in room_infos.values()
         )
         if not needs_staging and room_infos:
@@ -3458,6 +3495,128 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         return self._transfer_copies(req.mooncake_session_id, copies)
 
+    def _dw2_send_kv_tpup(self, mooncake_session_id, prefill_kv_indices, info, dst_kv_indices) -> int:
+        """DWDP-2: TP-up full-attention KV, direct into the decode KV pool (see _DW2_TPUP).
+
+        Per batch of <= DW2_TPUP_BATCH_MB of scratch: one GPU gather of this rank's head slice for the target
+        decode rank (8-byte lanes) into a registered scratch laid out [entry][page][token][heads][dim] = decode
+        pages, then one transfer per run of consecutive decode pages per entry.
+        """
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            _fused_gather_to_staging_kernel,
+            compute_head_slice_params,
+            resolve_total_kv_heads,
+        )
+
+        src_all = list(self.kv_args.kv_data_ptrs)
+        src_lens_all = list(self.kv_args.kv_item_lens)
+        dst_all = list(info.dst_kv_ptrs)
+        dst_lens_all = list(info.dst_kv_item_lens or [])
+        src_ids = self.kv_args.kv_layer_ids
+        dst_ids = info.dst_kv_layer_ids
+        if src_ids or dst_ids:
+            pairs = build_transfer_entry_pairs(
+                src_ids, dst_ids, len(src_all), len(dst_all),
+                allow_positional_fallback=self.pp_size == 1,
+            )
+        else:
+            nsrc, ndst = len(src_all) // 2, len(dst_all) // 2
+            if nsrc != ndst or self.pp_size > 1:
+                raise RuntimeError(f"DWDP-2 TP-up: unpaired KV entries {len(src_all)} vs {len(dst_all)}")
+            pairs = [(i, i) for i in range(nsrc)] + [(nsrc + i, ndst + i) for i in range(nsrc)]
+        src_ptrs = [src_all[i] for i, _ in pairs]
+        src_item = src_lens_all[pairs[0][0]]
+        dst_ptrs = [dst_all[j] for _, j in pairs]
+        dst_item = (
+            dst_lens_all[pairs[0][1]] if dst_lens_all else int(info.dst_kv_item_len or 0)
+        )
+        if any(src_lens_all[i] != src_item for i, _ in pairs) or (
+            dst_lens_all and any(dst_lens_all[j] != dst_item for _, j in pairs)
+        ):
+            raise RuntimeError("DWDP-2 TP-up: non-uniform KV item lens")
+        page = self.kv_args.page_size
+        total = resolve_total_kv_heads(self.kv_args, self.attn_tp_size)
+        src_heads = total // self.attn_tp_size
+        head_bytes = src_item // (page * src_heads)
+        src_head_start, nh, dst_head_start, _ = compute_head_slice_params(
+            src_attn_tp_size=self.attn_tp_size,
+            dst_attn_tp_size=info.dst_attn_tp_size,
+            src_tp_rank=self.kv_args.engine_rank,
+            dst_tp_rank=info.dst_tp_rank,
+            total_kv_heads=total,
+        )
+        tok_bytes = nh * head_bytes
+        if dst_head_start != 0 or page * tok_bytes != dst_item or head_bytes % 8 or src_head_start * head_bytes % 8:
+            raise RuntimeError(
+                f"DWDP-2 TP-up: layout src_item {src_item} dst_item {dst_item} heads {src_heads}->{nh} "
+                f"start {src_head_start}/{dst_head_start} head_bytes {head_bytes}"
+            )
+        src_idx = np.asarray(prefill_kv_indices, dtype=np.int64)
+        dst_arr = np.asarray(dst_kv_indices, dtype=np.int64)
+        n = min(len(src_idx), len(dst_arr))
+        if n == 0:
+            return 0
+        n_e = len(src_ptrs)
+        per_page_all = dst_item * n_e
+        bp = max(1, (_DW2_BATCH_MB << 20) // per_page_all)
+        scratch = self._maxt_scratch(min(n, bp) * per_page_all)
+        gpu = self.kv_args.gpu_id
+        dev = torch.device("cuda", gpu)
+        base = scratch.get_ptr()
+        L = 8  # gather in 8-byte lanes
+        nblk = 0
+        with torch.cuda.device(gpu):
+            ptr_tab = torch.tensor(src_ptrs, dtype=torch.int64, device=dev)
+            stream = scratch.get_gather_stream()
+            for a0 in range(0, n, bp):
+                b0 = min(n, a0 + bp)
+                m = b0 - a0
+                per_entry = m * dst_item
+                t0 = X2.now()
+                stream.wait_stream(torch.cuda.current_stream(dev))
+                with torch.cuda.stream(stream):
+                    idx = torch.from_numpy(src_idx[a0:b0]).to(dev, non_blocking=True)
+                    out = scratch.buffer[: per_entry * n_e].view(torch.int64)
+                    grid = (n_e, triton.cdiv(per_entry // L, 1024))
+                    _fused_gather_to_staging_kernel[grid](
+                        ptr_tab,
+                        idx,
+                        out,
+                        m * page,
+                        src_heads * head_bytes // L,
+                        src_head_start * head_bytes // L,
+                        per_entry // L,
+                        tok_bytes // L,
+                        page,
+                        1024,
+                        16 // L,  # p1207 port: ELEMS_PER_16B (int64 lanes)
+                        False,  # p1207 port: ALIGNED_16 off = 1119 behaviour
+                    )
+                stream.synchronize()
+                X2.add("p.dw2_gather", X2.now() - t0, per_entry * n_e)
+                d = dst_arr[a0:b0]
+                brk = np.flatnonzero(np.diff(d) != 1) + 1
+                starts = np.concatenate(([0], brk)).tolist()
+                ends = np.concatenate((brk, [m])).tolist()
+                blocks = []
+                for e in range(n_e):
+                    for a, b in zip(starts, ends):
+                        blocks.append(
+                            (base + e * per_entry + a * dst_item, dst_ptrs[e] + int(d[a]) * dst_item, (b - a) * dst_item)
+                        )
+                nblk += len(blocks)
+                t0 = X2.now()
+                ret = self._transfer_data(mooncake_session_id, blocks)
+                X2.add("p.dw2_bts", X2.now() - t0, per_entry * n_e)
+                if ret != 0:
+                    return ret
+        X2.add("p.dw2_blocks", 0.0, nblk)
+        logger.warning_once(
+            "DWDP-2 TP-up direct KV send: prefill tp=%d -> decode tp=%d, heads %d -> %d, %d entries, "
+            "batch %d pages, dst item %d B" % (self.attn_tp_size, info.dst_attn_tp_size, src_heads, nh, n_e, bp, dst_item)
+        )
+        return 0
+
     def _maxt_scratch(self, nbytes: int):
         """Per-thread registered scratch for state gathers (MAXT-1 overlay)."""
         tid = threading.get_ident()
@@ -3473,12 +3632,90 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             gpu = self.kv_args.gpu_id
             dev = f"cuda:{gpu}"
             pool, _ = _get_custom_mem_pool(dev)
+            if _XR1_FIX and pool is None:
+                # XRACK-1: RDMA path (cudaMalloc scratch): exact deregister/register (see _XR1_FIX).
+                size = max(size, _XR1_FLOOR_MB << 20)
+                with self.__dict__.setdefault("_maxt_scratch_lock", threading.Lock()):
+                    buf = self._xr1_regrow(bufs, tid, size, dev, gpu, "MAXT")
+                logger.info("MAXT gather scratch %.0f MB on %s (thread %s)", size / 2**20, dev, tid)
+                return buf
             with self.__dict__.setdefault("_maxt_scratch_lock", threading.Lock()):
                 buf = StagingBuffer(size, dev, gpu, custom_mem_pool=pool)
                 self._register_staging_memory(buf.get_ptr(), buf.get_size())
             bufs[tid] = buf
             logger.info("MAXT gather scratch %.0f MB on %s (thread %s)", size / 2**20, dev, tid)
         return buf
+
+    def _xr1_regrow(self, bufs, tid, size: int, dev: str, gpu: int, tag: str):
+        """XRACK-1: replace this thread's scratch in bufs[tid] by a fresh `size`-byte cudaMalloc scratch.
+
+        The old scratch's Mooncake region is deregistered BEFORE its memory is freed, so the caching allocator can
+        never hand a later scratch an address range that still overlaps a stale registration. The new region's
+        registration return code is checked: an overlap (-7) means some other stale region covers part of it, so
+        that allocation is held (never reused) and another is tried; any other failure raises. Caller holds the
+        scratch lock. The old scratch is idle: it belongs to this thread, whose gathers synchronize their stream and
+        whose sends are synchronous (batch_transfer_sync) before the next scratch request.
+        """
+        from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
+
+        held = self.__dict__.setdefault("_xr1_held", [])
+        st = self.__dict__.setdefault("_xr1_stats", {"grow": 0, "dereg_fail": 0, "overlap": 0})
+        old = bufs.pop(tid, None)
+        if old is not None:
+            st["grow"] += 1
+            ret = self._xr1_deregister(old.get_ptr())
+            if ret != 0:
+                # Keep the memory alive: freeing it would leave a stale region the allocator could hand out again.
+                st["dereg_fail"] += 1
+                held.append(old)
+            logger.warning(
+                "XRACK-1 %s scratch regrow %.0f -> %.0f MB on %s (thread %s): old region [%#x, +%d) deregistered "
+                "ret=%d (grow %d, dereg_fail %d, overlap %d)",
+                tag, old.get_size() / 2**20, size / 2**20, dev, tid, old.get_ptr(), old.get_size(), ret,
+                st["grow"], st["dereg_fail"], st["overlap"],
+            )
+            old = None
+        for attempt in range(4):
+            buf = StagingBuffer(size, dev, gpu, custom_mem_pool=None)
+            ret = self._xr1_register(buf.get_ptr(), buf.get_size())
+            if ret == 0:
+                bufs[tid] = buf
+                logger.warning_once(
+                    "XRACK-1 scratch registration guard on (RDMA scratch: exact deregister/register, floor %d MB)"
+                    % _XR1_FLOOR_MB
+                )
+                return buf
+            if ret != _XR1_ERR_OVERLAP:
+                raise RuntimeError(
+                    f"XRACK-1: {tag} scratch registration failed ret={ret} [{buf.get_ptr():#x}, +{buf.get_size()})"
+                )
+            st["overlap"] += 1
+            logger.error(
+                "XRACK-1 %s scratch [%#x, +%d) overlaps a stale Mooncake region (ret=-7, attempt %d): holding it "
+                "and reallocating",
+                tag, buf.get_ptr(), buf.get_size(), attempt,
+            )
+            held.append(buf)
+        raise RuntimeError(f"XRACK-1: {tag} scratch overlaps stale Mooncake regions after 4 allocations")
+
+    def _xr1_register(self, ptr: int, size: int) -> int:
+        """Register one region and return Mooncake's code (the engine wrapper logs -7 and swallows it)."""
+        raw = getattr(self.engine, "engine", None)
+        fn = getattr(raw, "batch_register_memory", None)
+        if fn is None:  # non-TE backends: stock call (raises on failure)
+            self._register_staging_memory(ptr, size)
+            return 0
+        return int(fn([ptr], [size]))
+
+    def _xr1_deregister(self, ptr: int) -> int:
+        fn = getattr(self.engine, "batch_deregister", None)
+        if fn is None:
+            return -1
+        try:
+            return int(fn([ptr]))
+        except Exception:
+            logger.exception("XRACK-1: scratch deregistration raised")
+            return -1
 
     def _maxt_send_state_gathered(
         self,
@@ -3702,6 +3939,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             gpu = self.kv_args.gpu_id
             dev = f"cuda:{gpu}"
             pool, _ = _get_custom_mem_pool(dev)
+            if _XR1_FIX and pool is None:
+                # XRACK-1: RDMA path (cudaMalloc scratch): exact deregister/register (see _XR1_FIX).
+                with self.__dict__.setdefault("_xfer_scratch_lock", threading.Lock()):
+                    buf = self._xr1_regrow(bufs, tid, size, dev, gpu, "XFER-1")
+                logger.info("XFER-1 state scratch %.0f MB on %s (thread %s)", size / 2**20, dev, tid)
+                return buf
             with self.__dict__.setdefault("_xfer_scratch_lock", threading.Lock()):
                 buf = StagingBuffer(size, dev, gpu, custom_mem_pool=pool)
                 self._register_staging_memory(buf.get_ptr(), buf.get_size())
@@ -4297,6 +4540,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     chunk_page_start=kv_chunk.index_slice.start,
                                     total_pages=len(req.dst_kv_indices),
                                 ),
+                            )
+                        elif (
+                            not self.is_mla_backend
+                            and not self.is_hybrid_mla_backend
+                            and _dw2_tpup_ok(
+                                self.attn_tp_size,
+                                target_rank_registration_info.dst_attn_tp_size,
+                            )
+                        ):
+                            ret = self._dw2_send_kv_tpup(
+                                req.mooncake_session_id,
+                                kv_chunk.prefill_kv_indices,
+                                target_rank_registration_info,
+                                chunked_dst_kv_indice,
                             )
                         elif (
                             self.enable_staging
