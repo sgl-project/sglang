@@ -39,7 +39,12 @@ from sglang.srt.mem_cache.layout.fused_draft import (
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_draft_pool import bind_fused_draft
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel, publish, reset_context
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_platform,
+    publish,
+    reset_context,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -673,14 +678,16 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         self.assertTrue(torch.equal(rows, expected[live].expand_as(rows)))
 
     @unittest.skipUnless(is_cuda(), "trtllm_mha runs on CUDA only")
-    def test_trtllm_encoder_only_verify_reads_the_window_table(self):
+    def test_trtllm_expanded_encoder_only_verify_reads_the_window_table(self):
         """An all-sliding non-causal DFLASH draft on a window band verifies
-        through the ENCODER_ONLY rows, which take one page table for every
+        through expanded ENCODER_ONLY rows, which take one page table for every
         layer. Those rows must hold the window ids in eager metadata and on
         every graph replay; the full table holds other ids for the same
         tokens, so a draft reading it attends the wrong KV without failing."""
         window, seq_len = 64, 300
         backend = self._encoder_only_verify_backend(window)
+        if not backend.expand_encoder_only_verify:
+            self.skipTest("expanded ENCODER_ONLY BF16 verify requires XQA")
         self.assertTrue(backend._encoder_only_reads_swa)
 
         backend.init_forward_metadata(self._verify_batch(seq_len))
@@ -710,11 +717,35 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
             )
 
     @unittest.skipUnless(is_cuda(), "trtllm_mha runs on CUDA only")
-    def test_trtllm_encoder_only_verify_across_both_bands_is_refused(self):
-        """The ENCODER_ONLY rows take one table for all their layers, so either
-        table reads the wrong KV for the layers on the other band."""
+    def test_trtllm_expanded_encoder_only_verify_across_both_bands_is_refused(self):
+        """Expanded ENCODER_ONLY rows take one table for all their layers, so
+        either table reads the wrong KV for the layers on the other band."""
+        if not (get_platform().is_sm90 or get_platform().is_sm120):
+            self.skipTest("expanded ENCODER_ONLY BF16 verify requires XQA")
         with self.assertRaisesRegex(ValueError, "both the window and full bands"):
             self._encoder_only_verify_backend(64, full_layer=True)
+
+    @unittest.skipUnless(is_sm100_supported(), "BF16 GenMHA runs on SM100 only")
+    def test_trtllm_nonexpanded_encoder_only_verify_uses_per_layer_tables(self):
+        """Ordinary SM100/BF16 GenMHA folds verify into the GQA group, so each
+        ENCODER_ONLY layer reads the table for its own band."""
+        window, seq_len = 64, 300
+        backend = self._encoder_only_verify_backend(window, full_layer=True)
+        self.assertFalse(backend.expand_encoder_only_verify)
+        self.assertFalse(backend._encoder_only_reads_swa)
+
+        batch = self._verify_batch(seq_len)
+        backend.init_forward_metadata(batch)
+        metadata = backend.forward_metadata
+        self.assertIsNone(metadata.encoder_page_table)
+        self.assertIs(
+            backend._get_layer_page_table(self.verify_layers[0], batch),
+            metadata.swa_page_table,
+        )
+        self.assertIs(
+            backend._get_layer_page_table(self.verify_layers[1], batch),
+            metadata.page_table,
+        )
 
     @unittest.skipUnless(is_cuda(), "trtllm_mha runs on CUDA only")
     def test_trtllm_causal_window_layer_keeps_the_full_table(self):
@@ -725,10 +756,18 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
             window, full_layer=True, window_attn_type=AttentionType.DECODER
         )
         self.assertFalse(backend._encoder_only_reads_swa)
-        backend.init_forward_metadata(self._verify_batch(seq_len))
-        self._assert_encoder_rows_read(
-            backend.forward_metadata, IdSpaceKind.FULL, seq_len, window
-        )
+        batch = self._verify_batch(seq_len)
+        backend.init_forward_metadata(batch)
+        if backend.expand_encoder_only_verify:
+            self._assert_encoder_rows_read(
+                backend.forward_metadata, IdSpaceKind.FULL, seq_len, window
+            )
+        else:
+            self.assertIsNone(backend.forward_metadata.encoder_page_table)
+            self.assertIs(
+                backend._get_layer_page_table(self.verify_layers[1], batch),
+                backend.forward_metadata.page_table,
+            )
 
     def _assert_fa4_verify_uses_window_ids(self, backend, batch, seq_len, window):
         layer = self.verify_layers[0]
