@@ -149,6 +149,37 @@ class TestDeepseekScalingRotaryEmbeddingHip(CustomTestCase):
                 with self.subTest(is_neox=is_neox, num_tokens=num_tokens):
                     self._run_case(is_neox=is_neox, num_tokens=num_tokens)
 
+    def test_lerope_after_forward(self) -> None:
+        device, dtype = "cuda", torch.bfloat16
+        rope = rope_variant.DeepseekScalingRotaryEmbedding(
+            head_size=64,
+            rotary_dim=64,
+            max_position_embeddings=4096,
+            base=10000,
+            is_neox_style=False,
+            scaling_factor=40.0,
+            dtype=dtype,
+            beta_fast=32,
+            beta_slow=1,
+            mscale=1.0,
+            mscale_all_dim=1.0,
+            device=device,
+        ).to(device)
+        pos_ids = torch.randint(0, 4096 * 40, (37,), device=device)
+        q = torch.randn(37, 16, 64, dtype=dtype, device=device)
+        k = torch.randn(37, 1, 64, dtype=dtype, device=device)
+        rope(positions=pos_ids, query=q.clone(), key=k.clone())
+
+        rope.set_lerope_alpha(torch.rand(32, device=device) - 0.5)
+        q_ref, k_ref = rope.forward_native(pos_ids, q.clone(), k.clone())
+        q_out, k_out = rope(positions=pos_ids, query=q.clone(), key=k.clone())
+        torch.testing.assert_close(
+            q_out, q_ref.reshape(q_out.shape), atol=4e-2, rtol=1e-2
+        )
+        torch.testing.assert_close(
+            k_out, k_ref.reshape(k_out.shape), atol=4e-2, rtol=1e-2
+        )
+
 
 @unittest.skipIf(not _use_aiter, reason="Requires AMD GPU plus SGLANG_USE_AITER=1")
 class TestRotaryEmbeddingAITer(CustomTestCase):

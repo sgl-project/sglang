@@ -411,6 +411,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             )
             self.cos_sin_cache.copy_(cache)
         self._aiter_cos_sin = None
+        self._cos_sin_cache_cast = None
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
         # The kernel indexes cos/sin as contiguous [max_pos, rotary_dim / 2]
