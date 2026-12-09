@@ -1151,11 +1151,30 @@ INLINE_SYSTEM_TEMPLATE = (
 )
 
 
+def _back_tokenizer_with_tml(tokenizer):
+    from sglang.srt.parser.inkling_renderer import load_tml_renderers
+    from sglang.srt.parser.inkling_tokenizer import INKLING_SPECIAL_TOKEN_IDS
+
+    tml_tokenizer = load_tml_renderers().tokenizer
+
+    def _encode(text, add_special_tokens=False):
+        if text in INKLING_SPECIAL_TOKEN_IDS:
+            return [tml_tokenizer.encode_special(text[2:-2])]
+        return list(tml_tokenizer.encode_ordinary(text))
+
+    tokenizer.encode = _encode
+
+
 @pytest.mark.parametrize(
     "encoding_spec, chat_template_name, jinja_template, preserve",
     [
         ("kimi_k3", None, None, True),
+        ("ernie5_5", None, None, True),
         ("dsv32", None, INLINE_SYSTEM_TEMPLATE, False),
+        ("dsv4", None, None, False),
+        ("dsv41", None, None, True),
+        ("dsv41", "chatml", INLINE_SYSTEM_TEMPLATE, False),
+        ("inkling", None, None, True),
         (None, None, INLINE_SYSTEM_TEMPLATE, True),
         (None, "llama-3", INLINE_SYSTEM_TEMPLATE, False),
         (None, None, "{{ messages[0]['content'] }}", False),
@@ -1169,6 +1188,8 @@ def test_inline_instruction_keeps_history_prefix(
     publish(ServerArgs(model_path="dummy"), role="tokenizer")
     tokenizer_manager = MockTokenizerManager()
     tokenizer_manager.tokenizer.chat_template = jinja_template
+    if encoding_spec == "inkling":
+        _back_tokenizer_with_tml(tokenizer_manager.tokenizer)
     template_manager = MockTemplateManager()
     template_manager.chat_template_name = chat_template_name
     with patch.object(
@@ -1200,6 +1221,44 @@ def test_inline_instruction_keeps_history_prefix(
     else:
         assert [m["role"] for m in after].count("system") == 1
         assert "New instruction" in after[0]["content"]
+
+
+def test_inline_instruction_preserves_inkling_rendered_prefix_ids():
+    """Rendered prompt token IDs from the real Inkling renderer keep the full prefix."""
+    from sglang.srt.parser.inkling_renderer import render_inkling_messages
+
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager()
+    _back_tokenizer_with_tml(tokenizer_manager.tokenizer)
+    template_manager = MockTemplateManager()
+    template_manager.chat_template_name = None
+    with patch.object(
+        OpenAIServingResponses,
+        "_resolve_chat_encoding_spec",
+        return_value="inkling",
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    history = [
+        {"role": "user", "content": "Existing conversation"},
+        {"role": "assistant", "content": "Previous answer"},
+    ]
+    appended = [
+        {"role": "developer", "content": "New instruction"},
+        {"role": "user", "content": "Next turn"},
+    ]
+    before = serving._construct_input_messages(
+        ResponsesRequest(model="x", instructions="Stable instructions", input=history)
+    )
+    after = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x", instructions="Stable instructions", input=history + appended
+        )
+    )
+    before_ids = render_inkling_messages(before)
+    after_ids = render_inkling_messages(after)
+    assert len(before_ids) > 1
+    assert after_ids[: len(before_ids) - 1] == before_ids[:-1]
 
 
 @pytest.mark.parametrize("stream", [False, True])

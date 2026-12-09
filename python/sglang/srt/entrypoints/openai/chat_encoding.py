@@ -73,7 +73,7 @@ def resolve_chat_encoding_spec(
 def spec_supports_inline_system(spec: Optional[str]) -> bool:
     """Native encoders verified to render mid-conversation system messages in place."""
     # K3's and ERNIE's tokenizers render in Python: no Jinja source to probe.
-    return spec in ("kimi_k3", "ernie5_5")
+    return spec in ("kimi_k3", "ernie5_5", "dsv41", "inkling")
 
 
 def spec_owns_reasoning_history(spec: Optional[str]) -> bool:
