@@ -18,6 +18,8 @@ import torch
 try:
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         _conv_multi_eligible,
+        _fused_conv_window_scatter_multi_kernel,
+        _fused_state_scatter_multi_kernel,
         _require_entry_contiguous_dst,
         _state_multi_eligible,
         _state_multi_word,
@@ -634,6 +636,25 @@ class TestFusedStateScatterMulti(CustomTestCase):
                 self.assertEqual(tensor.dtype, torch.int32)
                 self.assertTrue(tensor.is_contiguous())
                 self.assertEqual(tensor.tolist(), values)
+
+
+class TestMultiScatterRowsNotSpecialized(unittest.TestCase):
+    """The multi-type and multi-pair scatters take the verify batch's row tensors and
+    row count; specializing them compiles a variant per batch-size class (CPU)."""
+
+    def setUp(self):
+        if _FUSED_IMPORT_ERROR is not None:
+            self.skipTest(f"import failed: {_FUSED_IMPORT_ERROR}")
+
+    def test_row_args_not_specialized(self):
+        for kernel in (
+            _fused_conv_window_scatter_multi_kernel,
+            _fused_state_scatter_multi_kernel,
+        ):
+            params = {param.name: param for param in kernel.params}
+            for name in ("idx1_ptr", "step1_ptr", "idx2_ptr", "step2_ptr", "n1"):
+                with self.subTest(kernel=kernel.__name__, arg=name):
+                    self.assertTrue(params[name].do_not_specialize)
 
 
 @unittest.skipUnless(

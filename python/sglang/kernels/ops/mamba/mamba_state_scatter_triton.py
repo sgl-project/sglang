@@ -796,7 +796,7 @@ _STATE_MULTI_WORDS = {1: tl.int8, 2: tl.int16, 4: tl.int32, 8: tl.int64}
 _state_multi_meta_cache: dict = {}
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["idx1_ptr", "step1_ptr", "idx2_ptr", "step2_ptr", "n1"])
 def _fused_state_scatter_multi_kernel(
     meta_ptr,  # int64 [num_pairs, 14]: src_ptr, dst_ptr, words, s_l, s_r, s_s, d_l, d_r, src_reqs, src_steps, dst_reqs, blocks_per_layer, block_start, block_end
     idx1_ptr,
