@@ -6,7 +6,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -22,13 +23,6 @@ class LMHeadStub(nn.Module):
         self.weight = nn.Parameter(
             torch.randn(vocab, hidden, dtype=dtype, device=device)
         )
-
-
-class DummyMeta:
-    gathered_buffer = None
-    next_token_logits_buffer = None
-
-    def compute_dp_attention_metadata(self): ...
 
 
 class TestLMHeadFP32(CustomTestCase):
@@ -75,7 +69,7 @@ class TestLMHeadFP32(CustomTestCase):
             BATCH_SIZE, HIDDEN_SIZE, dtype=hidden_state_dtype, device=device
         )
         head = LMHeadStub(VOCAB_SIZE, HIDDEN_SIZE, dtype=weights_dtype, device=device)
-        meta = DummyMeta()
+        meta = LogitsMetadata(forward_mode=ForwardMode.DECODE)
         logprocessor = self._make_logprocessor(
             VOCAB_SIZE, enable_fp32, config_enable_fp32
         )
@@ -217,7 +211,7 @@ class TestLMHeadFP32(CustomTestCase):
                     hidden = torch.randn(2, 64, device=get_device(), dtype=dtype)
                     head = LMHeadStub(128, 64, dtype)
                     buffer = torch.empty(2, 128, device=get_device())
-                    meta = DummyMeta()
+                    meta = LogitsMetadata(forward_mode=ForwardMode.DECODE)
                     meta.next_token_logits_buffer = buffer
                     reference = processor._get_logits(
                         hidden, head, meta, use_logits_buffer=False
@@ -265,7 +259,7 @@ class TestLMHeadFP32(CustomTestCase):
                         buffer = torch.full(
                             (rows, vocab), float("nan"), device=get_device()
                         )
-                        meta = DummyMeta()
+                        meta = LogitsMetadata(forward_mode=ForwardMode.DECODE)
                         meta.next_token_logits_buffer = buffer
                         logits = processor._get_logits(
                             hidden, head, meta, use_logits_buffer=use_buffer
@@ -300,7 +294,7 @@ class TestLMHeadFP32(CustomTestCase):
                 processor = self._make_logprocessor(128, enable_fp32)
                 hidden = torch.randn(2, 64, dtype=torch.bfloat16, device="cuda")
                 head = LMHeadStub(128, 64, torch.bfloat16)
-                meta = DummyMeta()
+                meta = LogitsMetadata(forward_mode=ForwardMode.DECODE)
                 meta.next_token_logits_buffer = torch.empty(2, 128, device="cuda")
                 stream = torch.cuda.Stream()
                 stream.wait_stream(torch.cuda.current_stream())
