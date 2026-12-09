@@ -177,9 +177,6 @@ def test_offline_idle_host_work_is_counted_once(
         "REQ_DISPATCHER",
         SimpleNamespace(has_next=lambda: True, next_req_from_future_ts=lambda: 1.0),
     )
-    monkeypatch.setattr(
-        hook, "SIMULATION_BATCH", SimpleNamespace(request_info=lambda: [[8, 0]])
-    )
     hook.hook(Scheduler)
     scheduler = object.__new__(Scheduler)
     scheduler.running_batch = SimpleNamespace(reqs=[])
@@ -201,6 +198,7 @@ def test_offline_idle_host_work_is_counted_once(
         clock.now += 0.002
         StateManager.set_current_inference_dur(0.010)
         scheduler.process_batch_result(batch, None)
+        assert hook.ITERATION_STATS[-1]["requests"] == []
         if ignore_cpu_overhead:
             expected_latency = 0.010001
         else:
