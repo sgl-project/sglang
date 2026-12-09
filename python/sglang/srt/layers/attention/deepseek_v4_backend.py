@@ -2824,7 +2824,8 @@ class DeepseekV4AttnBackend(
         if (c1_dg is None) != (c2_dg is None):
             return False
         if c1_dg is not None and not (
-            c1_dg.dim() == 2
+            get_platform().is_sm100
+            and c1_dg.dim() == 2
             and c1_dg.shape[1] == 2
             and c1_dg.shape == c2_dg.shape
             and c1_idx.compressed_page_size in (32, 64, 128)
@@ -2874,14 +2875,6 @@ class DeepseekV4AttnBackend(
             c1_bpp=c1_bpp,
             c2_bpp=c2_bpp,
         )
-        if c1_idx.use_topk_v2 or c2_idx.use_topk_v2:
-            from sglang.kernels.ops.attention.dsv4 import plan_topk_v2
-
-            if c1_idx.use_topk_v2:
-                plan_topk_v2(core.c1_topk_lengths_clamp1, out=c1_idx.topk_metadata)
-            if c2_idx.use_topk_v2:
-                plan_topk_v2(core.c2_topk_lengths_clamp1, out=c2_idx.topk_metadata)
-
         c1_idx.nonpaged_plan = None
         c2_idx.nonpaged_plan = None
         captured.sparse_prefill_cache = None
@@ -2894,16 +2887,6 @@ class DeepseekV4AttnBackend(
     ) -> None:
         """Build what ``init_forward_metadata_in_graph`` records for target verify and
         copy it into the metadata the early variant's graph was captured with."""
-        if (
-            raw_metadata.verify_lens is None
-            and self._try_refresh_early_verify_metadata_inplace(
-                graph_key=graph_key,
-                req_pool_indices=raw_metadata.req_pool_indices,
-                seq_lens=raw_metadata.seq_lens,
-                out_cache_loc=out_cache_loc,
-            )
-        ):
-            return
         graph_key = (graph_key, "early")
         # Graph-backed, like the in-graph build it replaces: one indexer call per layer,
         # no free-memory row chunking (a chunked schedule would be rebound, not copied).

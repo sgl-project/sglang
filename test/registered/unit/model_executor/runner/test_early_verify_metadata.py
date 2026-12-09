@@ -191,19 +191,19 @@ def test_refresh_early_verify_metadata_inplace_bit_exact(
     }
     try:
         import deep_gemm
+    except ImportError:
+        deep_gemm = None
 
-        if torch.cuda.get_device_capability()[0] >= 10:
-            num_sms = deep_gemm.get_num_sms()
-            refs["c1_deep_gemm_metadata"] = deep_gemm.get_paged_mqa_logits_metadata(
-                low_ref.c1_seq_lens.view(-1, qo_len), page_size // c1_bpp, num_sms
-            )
-            refs["c2_deep_gemm_metadata"] = deep_gemm.get_paged_mqa_logits_metadata(
-                low_ref.c2_seq_lens.view(-1, qo_len),
-                (page_size // 2) // c2_bpp,
-                num_sms,
-            )
-    except Exception:
-        pass
+    if deep_gemm is not None and torch.cuda.get_device_capability()[0] == 10:
+        num_sms = deep_gemm.get_num_sms()
+        refs["c1_deep_gemm_metadata"] = deep_gemm.get_paged_mqa_logits_metadata(
+            low_ref.c1_seq_lens.view(-1, qo_len), page_size // c1_bpp, num_sms
+        )
+        refs["c2_deep_gemm_metadata"] = deep_gemm.get_paged_mqa_logits_metadata(
+            low_ref.c2_seq_lens.view(-1, qo_len),
+            (page_size // 2) // c2_bpp,
+            num_sms,
+        )
 
     got = {k: torch.full_like(v, 777) for k, v in refs.items()}
     if c1_bpp == 1:
