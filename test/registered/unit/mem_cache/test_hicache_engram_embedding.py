@@ -1,36 +1,36 @@
 """CPU coverage of byte-row embeddings, weight ownership and TP row layout."""
 
 import unittest
-from contextlib import nullcontext
-from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
-from sglang.srt.layers import vocab_parallel_embedding as vocab_module
-from sglang.srt.mem_cache.engram import embedding as embedding_module
-from sglang.srt.mem_cache.engram.embedding import HiCacheVocabParallelEmbedding
-from sglang.srt.mem_cache.hicache_storage import HiCacheEngramStorage
+from sglang.srt.mem_cache.engram.table import HiCacheEngramTable
+from sglang.srt.mem_cache.storage.mooncake_engram import (
+    MooncakeEngramStore,
+)
+from sglang.srt.runtime_context import get_resources
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-class _CpuRows(HiCacheEngramStorage):
+class _CpuRows(MooncakeEngramStore):
     """In-memory replacement for the external storage, not the embedding logic."""
 
     def __init__(self):
+        super().__init__({}, layout="bf16")
         self.rows = None
         self.initialize_count = 0
 
-    def initialize(self, rows):
+    def publish(self, key, rows=None, *, read_rows_into=None):
         if self.rows is not None:
             raise RuntimeError("table already published")
         self.rows = rows.clone()
         self.initialize_count += 1
 
-    def lookup(self, ids):
+    def lookup(self, key, ids):
         out = torch.zeros((*ids.shape, self.rows.shape[1]), dtype=torch.uint8)
         valid = ids >= 0
         out[valid] = self.rows[ids[valid].long()]
@@ -40,127 +40,175 @@ class _CpuRows(HiCacheEngramStorage):
         self.rows = None
 
 
-class TestHiCacheEngramEmbedding(CustomTestCase):
-    def setUp(self):
-        self.storage = _CpuRows()
-        self.addCleanup(self.storage.close)
-        self.enterContext(
-            mock.patch.object(
-                embedding_module, "create_storage", return_value=self.storage
-            )
-        )
-        self.enterContext(
-            mock.patch.object(
-                embedding_module,
-                "get_memory",
-                return_value=SimpleNamespace(hi_engram_config=None),
-            )
-        )
-        parallel = SimpleNamespace(
-            tp_group=None, tp_size=2, tp_rank=1, attn_tp_size=2, attn_tp_rank=1
-        )
-        self.enterContext(
-            mock.patch.object(embedding_module, "get_parallel", return_value=parallel)
-        )
-        self.enterContext(
-            mock.patch.object(vocab_module, "get_parallel", return_value=parallel)
-        )
-        self.enterContext(
-            mock.patch.object(vocab_module, "_resolve_linear_group", return_value=None)
-        )
-        # NCCL allocation and collectives are external to the byte-row adapter.
-        self.enterContext(
-            mock.patch.object(
-                embedding_module, "use_symmetric_memory", return_value=nullcontext()
-            )
-        )
-        self.enterContext(
-            mock.patch.object(
-                embedding_module, "is_allocation_symmetric", return_value=False
-            )
-        )
-        # Exercise the real mask arithmetic eagerly on CPU, without compiling it.
-        self.enterContext(torch._dynamo.config.patch(disable=True))
-
-    def _embedding(self, *, enable_tp=False, **kwargs):
-        return HiCacheVocabParallelEmbedding(
-            num_embeddings=10,
-            org_num_embeddings=6,
-            embedding_dim=3,
-            params_dtype=torch.bfloat16,
-            padding_size=4,
-            enable_tp=enable_tp,
-            **kwargs,
-        )
-
-    def test_weight_loader_publication_and_reuse_preserve_values(self):
-        embedding = self._embedding()
-        rows = torch.arange(18, dtype=torch.bfloat16).reshape(6, 3) / 2
-        embedding.weight.weight_loader(embedding.weight, rows)
-        self.assertEqual(embedding.weight.device.type, "cpu")
-        self.assertEqual(list(embedding.state_dict()), ["weight"])
-        self.assertIsNone(embedding.quant_method)
-        for ids in (torch.tensor([[5, 0], [2, 5]]), torch.tensor([1, 3])):
-            actual = embedding.gather(ids)
-            torch.testing.assert_close(actual, rows[ids], rtol=0, atol=0)
-        self.assertEqual(self.storage.initialize_count, 1)
-        self.assertEqual(embedding.weight.numel(), 0)
-        self.assertEqual(embedding.weight.dtype, torch.bfloat16)
-
-    def test_tp_masks_other_shard_and_accounts_for_padding_before_added_vocab(self):
-        embedding = self._embedding(enable_tp=True)
-        # Rank 1 owns original IDs [4, 6) and added IDs [8, 10).
-        # Original IDs occupy four local slots; added IDs start at slot 4.
-        local_rows = torch.tensor(
-            [
-                [10, 11, 12],
-                [20, 21, 22],
-                [90, 90, 90],
-                [91, 91, 91],
-                [30, 31, 32],
-                [40, 41, 42],
-            ],
-            dtype=torch.bfloat16,
-        )
-        embedding.weight.data.copy_(local_rows)
-        ids = torch.tensor([[-1, 3, 4, 5], [6, 7, 8, 9]], dtype=torch.int32)
-        expected = torch.tensor(
-            [
-                [[0, 0, 0], [0, 0, 0], [10, 11, 12], [20, 21, 22]],
-                [[0, 0, 0], [0, 0, 0], [30, 31, 32], [40, 41, 42]],
-            ],
-            dtype=torch.bfloat16,
-        )
-        torch.testing.assert_close(embedding.gather(ids), expected, rtol=0, atol=0)
-
-    def test_invalid_output_is_rejected_before_publishing_weights(self):
-        embedding = self._embedding()
-        ids = torch.tensor([1, 2])
-        for output in (
-            torch.empty((2, 4), dtype=torch.bfloat16),
-            torch.empty((2, 3), dtype=torch.float32),
-            torch.empty((2, 3), dtype=torch.bfloat16, device="meta"),
-        ):
-            with self.subTest(
-                shape=output.shape, dtype=output.dtype, device=output.device
-            ):
-                with self.assertRaisesRegex(ValueError, "shape, dtype or device"):
-                    embedding.gather(ids, out=output)
-        self.assertEqual(self.storage.initialize_count, 0)
-        self.assertGreater(embedding.weight.numel(), 0)
-
-    def test_failed_publication_retains_loaded_weights_for_retry(self):
-        embedding = self._embedding()
+class TestHiCacheEngramTable(CustomTestCase):
+    def test_publish_retry_and_lookup_of_padded_tp_shard(self):
         rows = torch.arange(18, dtype=torch.bfloat16).reshape(6, 3)
-        embedding.weight_loader(embedding.weight, rows)
+        backend = _CpuRows()
+        self.addCleanup(backend.close)
+        with get_resources().override(engram_store=backend):
+            # With six rows padded to eight, rank 1 owns global rows 4 and 5.
+            table = HiCacheEngramTable(
+                table_id="ple/rows",
+                layout="bf16",
+                num_rows=6,
+                columns={"weight": (3, torch.bfloat16)},
+                owned_range=(4, 6),
+            )
+        table.load_checkpoint_component("weight", rows)
         with mock.patch.object(
-            self.storage, "initialize", side_effect=OSError("publish failed")
+            backend, "publish", side_effect=OSError("publish failed")
         ):
             with self.assertRaisesRegex(OSError, "publish failed"):
-                embedding.gather(torch.tensor([4]))
-        torch.testing.assert_close(embedding.weight[:6], rows)
-        torch.testing.assert_close(embedding.gather(torch.tensor([4])), rows[4:5])
-        self.assertEqual(embedding.weight.numel(), 0)
+                table.initialize()
+        table.initialize()
+        torch.testing.assert_close(backend.rows.view(torch.bfloat16), rows[4:])
+        ids = torch.tensor([[-1, 3, 4], [5, 6, 7]])
+        expected = torch.zeros((*ids.shape, 3), dtype=torch.bfloat16)
+        expected[0, 2] = rows[4]
+        expected[1, 0] = rows[5]
+        for batch in (ids, ids.flip([0])):
+            out = torch.empty_like(expected)
+            table.lookup_into(
+                batch,
+                out,
+                convert_rows=lambda data, dst: dst.copy_(data.view(dst.dtype)),
+            )
+            torch.testing.assert_close(
+                out, expected if batch is ids else expected.flip([0])
+            )
+        self.assertEqual(backend.initialize_count, 1)
+
+    def test_checkpoint_rejects_missing_and_overlapping_shards(self):
+        from sglang.srt.mem_cache.engram.checkpoint import EngramCheckpoint
+
+        for ranges in (((0, 2), (3, 6)), ((0, 4), (3, 6)), ((0, 5),)):
+            with self.subTest(ranges=ranges):
+                checkpoint = EngramCheckpoint(6, {"weight": (3, torch.bfloat16)})
+                for start, stop in ranges:
+                    checkpoint.load("weight", torch.ones(stop - start, 3), start=start)
+                with self.assertRaises(ValueError):
+                    with checkpoint.open_rows():
+                        self.fail("Invalid shards must not be published")
+
+    def test_checkpoint_packing_orders_threads_and_source_lifetime(self):
+        import weakref
+        from concurrent.futures import ThreadPoolExecutor
+
+        from sglang.srt.mem_cache.engram.checkpoint import EngramCheckpoint
+
+        for mxfp4 in [False, True]:
+            width = 128 if mxfp4 else 256
+            for order in [("weight", "scale"), ("scale", "weight")]:
+                with self.subTest(mxfp4=mxfp4, order=order):
+                    packed = EngramCheckpoint(
+                        31,
+                        {
+                            "weight": (
+                                width,
+                                torch.uint8 if mxfp4 else torch.float8_e4m3fn,
+                            ),
+                            "scale": (8, torch.float8_e8m0fnu),
+                        },
+                    )
+                    sources = {
+                        "weight": torch.arange(31 * width, dtype=torch.uint8)
+                        .reshape(31, width)
+                        .view(torch.uint8 if mxfp4 else torch.float8_e4m3fn),
+                        "scale": torch.arange(31 * 8, dtype=torch.uint8)
+                        .reshape(31, 8)
+                        .view(torch.float8_e8m0fnu),
+                    }
+                    expected = torch.cat(
+                        [
+                            sources[name].view(torch.uint8)
+                            for name in ["weight", "scale"]
+                        ],
+                        dim=1,
+                    )
+                    refs = [weakref.ref(tensor) for tensor in sources.values()]
+                    with ThreadPoolExecutor(max_workers=2) as executor:
+                        list(
+                            executor.map(
+                                lambda name: packed.load(name, sources[name]), order
+                            )
+                        )
+                    sources.clear()
+                    self.assertTrue(all(ref() is None for ref in refs))
+                    with packed.open_rows() as (result, read_rows_into):
+                        self.assertIsNone(read_rows_into)
+                        self.assertTrue(result.is_contiguous())
+                        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+                    with self.assertRaisesRegex(RuntimeError, "Duplicate"):
+                        packed.load(
+                            "scale",
+                            torch.zeros((31, 8), dtype=torch.uint8).view(
+                                torch.float8_e8m0fnu
+                            ),
+                        )
+
+    def test_checkpoint_sharded_reads_and_mixed_sources(self):
+        import tempfile
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+
+        from sglang.srt.mem_cache.engram.checkpoint import (
+            EngramCheckpoint,
+            SafetensorRows,
+        )
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        weight = torch.arange(24, dtype=torch.float32).reshape(12, 2)
+        scale = torch.arange(12, dtype=torch.float32).reshape(12, 1) + 100
+        expected = torch.cat(
+            [weight.half().view(torch.uint8), scale.view(torch.uint8)], dim=1
+        )[2:11]
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed):
+                checkpoint = EngramCheckpoint(
+                    12,
+                    {"weight": (2, torch.float16), "scale": (1, torch.float32)},
+                    row_range=(2, 11),
+                )
+                for name, matrix, bounds in (
+                    ("weight", weight, (0, 4, 9, 12)),
+                    ("scale", scale, (0, 7, 12)),
+                ):
+                    for start, stop in reversed(list(zip(bounds, bounds[1:]))):
+                        shard = matrix[start:stop].clone()
+                        if mixed and (name == "scale" or start == 4):
+                            checkpoint.load(name, shard, start=start)
+                            shard.zero_()  # The loader may reuse a Tensor input.
+                        else:
+                            path = root / f"{name}-{start}.bin"
+                            path.write_bytes(shard.numpy().tobytes())
+                            source = SafetensorRows(
+                                str(path), shard.shape, shard.dtype, 0
+                            )
+                            checkpoint.load(name, source, start=start)
+
+                with checkpoint.open_rows() as (rows, fill):
+                    if mixed:
+                        self.assertIsNone(fill)
+                        torch.testing.assert_close(rows, expected)
+                        continue
+                    self.assertIsNone(rows)
+
+                    def read(span):
+                        start, count = span
+                        out = torch.empty(count, 8, dtype=torch.uint8)
+                        fill(start, out.numpy())
+                        torch.testing.assert_close(out, expected[start : start + count])
+
+                    with ThreadPoolExecutor(max_workers=4) as executor:
+                        list(
+                            executor.map(read, [(7, 2), (0, 3), (3, 4), (2, 5), (9, 0)])
+                        )
+                    for start, count in ((-1, 1), (8, 2), (10, 0)):
+                        with self.assertRaisesRegex(ValueError, "exceeds"):
+                            fill(
+                                start, torch.empty(count, 8, dtype=torch.uint8).numpy()
+                            )
+                    self.assertIsNone(checkpoint.rows)
 
 
 if __name__ == "__main__":

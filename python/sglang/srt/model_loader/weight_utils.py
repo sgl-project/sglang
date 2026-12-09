@@ -66,6 +66,10 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp8Config,
     ModelOptMixedPrecisionConfig,
 )
+from sglang.srt.mem_cache.engram.checkpoint import (
+    engram_row_sources,
+    has_engram_weights,
+)
 from sglang.srt.model_loader.checkpoint_quantization import (
     resolve_checkpoint_quant_spec,
 )
@@ -1349,12 +1353,36 @@ def _drop_file_cache_after_load(path: str) -> None:
             os.close(fd)
 
 
+def _safetensors_file_weights(path, disable_mmap, defer_engram, drop_cache):
+    if disable_mmap and not (defer_engram and has_engram_weights(path)):
+        with open(path, "rb") as file:
+            tensors = safetensors.torch.load(file.read())
+        for name in sorted(tensors):
+            yield name, tensors[name]
+        return
+
+    # On mixed shards pread ordinary tensors individually when mmap is disabled.
+    options = {"backend": "pread"} if disable_mmap else {}
+    with safetensors.safe_open(path, framework="pt", device="cpu", **options) as file:
+        sources = (
+            engram_row_sources(path, file, drop_cache=drop_cache)
+            if defer_engram
+            else {}
+        )
+        for name in file.keys():
+            if name in sources:
+                yield name, sources[name]
+            else:
+                yield name, file.get_tensor(name)
+
+
 def safetensors_weights_iterator(
     hf_weights_files: List[str],
     disable_mmap: bool = False,
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    defer_engram: bool = False,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
     enable_tqdm = (
@@ -1363,8 +1391,11 @@ def safetensors_weights_iterator(
 
     prefetch_handle = None
     if prefetch and not disable_mmap:
+        files = sorted(hf_weights_files)
+        if defer_engram:
+            files = [path for path in files if not has_engram_weights(path)]
         prefetch_handle = _prefetch_all_checkpoints(
-            sorted(hf_weights_files), num_threads=prefetch_num_threads
+            files, num_threads=prefetch_num_threads
         )
 
     for st_file in tqdm(
@@ -1374,15 +1405,9 @@ def safetensors_weights_iterator(
         bar_format=BAR_FORMAT,
         position=tqdm._get_free_pos(),
     ):
-        if disable_mmap:
-            with open(st_file, "rb") as f:
-                result = safetensors.torch.load(f.read())
-                for name in sorted(result.keys()):
-                    yield name, result[name]
-        else:
-            with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                for name in f.keys():
-                    yield name, f.get_tensor(name)
+        yield from _safetensors_file_weights(
+            st_file, disable_mmap, defer_engram, drop_cache_after_load
+        )
         if drop_cache_after_load:
             _drop_file_cache_after_load(st_file)
     if prefetch_handle is not None:
@@ -1586,6 +1611,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
     max_inflight_bytes: Optional[int] = None,
+    defer_engram: bool = False,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
@@ -1600,21 +1626,22 @@ def buffered_multi_thread_safetensors_weights_iterator(
     """
     prefetch_handle = None
     if prefetch and not disable_mmap:
+        files = sorted(hf_weights_files)
+        if defer_engram:
+            files = [path for path in files if not has_engram_weights(path)]
         prefetch_handle = _prefetch_all_checkpoints(
-            sorted(hf_weights_files), num_threads=prefetch_num_threads
+            files, num_threads=prefetch_num_threads
         )
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
 
     def _load_file(st_file: str):
-        if disable_mmap:
-            with open(st_file, "rb") as f:
-                result = safetensors.torch.load(f.read())
-        else:
-            with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                result = {k: f.get_tensor(k) for k in f.keys()}
-        return result
+        return dict(
+            _safetensors_file_weights(
+                st_file, disable_mmap, defer_engram, drop_cache_after_load
+            )
+        )
 
     # Sliding window: max_workers loading + 1 prefetched.
     buffer_size = max_workers + 1
