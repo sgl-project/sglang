@@ -9,13 +9,105 @@ localization; only the attention kernel differs.
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import logging
 import time
-from typing import Optional
+from typing import Iterator, Optional
 
 import torch
 
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
+
+# Bit-exact A1 schedule override for FlashInfer Prims-TS 16-head small-grid
+# swap fallback (19 <= rows <= 31, heads <= 16, native FP8 KV).
+_PRIMS_TS_A1_MATCH_FIELDS = {
+    "family": "swap",
+    "tile_size_q": 16,
+    "split_kv": 4,
+    "scheduler": "nonpersistent",
+    "reduction": "gmem_separate",
+    "head_dim_ctas": 1,
+    "gather_issue_warps": 4,
+    "balanced_registers": True,
+    "reuse_kv": False,
+    "reuse_kv_stages": 0,
+    "kv_tile_size": 128,
+}
+
+
+def _should_apply_prims_ts_a1(
+    *,
+    rows: int,
+    heads: int,
+    width: int,
+    packed: bool,
+    kv_cache_format: str = "native",
+) -> bool:
+    return (
+        envs.SGLANG_DSA_PRIMS_TS_A1.get()
+        and not packed
+        and heads <= 16
+        and 19 <= rows <= 31
+        and kv_cache_format == "native"
+        and width // 128 >= 12
+    )
+
+
+def _prims_ts_a1_override_profile(profile, *, capacity: int):
+    if capacity // 128 < 12:
+        return profile
+    try:
+        fields = dataclasses.asdict(profile)
+    except TypeError:
+        return profile
+    if not all(fields.get(k) == v for k, v in _PRIMS_TS_A1_MATCH_FIELDS.items()):
+        return profile
+    return dataclasses.replace(
+        profile, gather_issue_warps=8, reuse_kv=True, reuse_kv_stages=12
+    )
+
+
+@contextlib.contextmanager
+def _prims_ts_a1_schedule(
+    *,
+    rows: int,
+    heads: int,
+    width: int,
+    packed: bool,
+    kv_cache_format: str = "native",
+) -> Iterator[None]:
+    if not _should_apply_prims_ts_a1(
+        rows=rows,
+        heads=heads,
+        width=width,
+        packed=packed,
+        kv_cache_format=kv_cache_format,
+    ):
+        yield
+        return
+    try:
+        import flashinfer.attention.prims_ts.mla_decode as fi_md
+    except ImportError:
+        yield
+        return
+    orig = getattr(fi_md, "select_sparse_mla_profile", None)
+    if orig is None:
+        yield
+        return
+
+    def _select(*args, **kwargs):
+        profile = orig(*args, **kwargs)
+        cap = kwargs.get("capacity", width)
+        return _prims_ts_a1_override_profile(profile, capacity=int(cap))
+
+    fi_md.select_sparse_mla_profile = _select
+    try:
+        yield
+    finally:
+        fi_md.select_sparse_mla_profile = orig
 
 # Each row count up to this gets its own kept plan, for graph shapes and eager
 # batches alike; larger batches share power-of-two capacity plans.
@@ -112,7 +204,14 @@ class PrimsTSSparseMLA:
         while rows <= last_rows:
             _, args, kwargs = self._plan_args(rows=rows, heads=heads, width=width)
             # FlashInfer caches the compiled kernel; the plan itself is dropped.
-            BatchSparseMLADecodePagedTSWrapper().plan(*args, **kwargs)
+            with _prims_ts_a1_schedule(
+                rows=rows,
+                heads=heads,
+                width=width,
+                packed=kwargs["packed_query"],
+                kv_cache_format=kwargs["kv_cache_format"],
+            ):
+                BatchSparseMLADecodePagedTSWrapper().plan(*args, **kwargs)
             # Rows past the exact limit share one plan per power-of-two capacity.
             rows = rows + 1 if rows < _EXACT_PLAN_MAX_ROWS else 2 * rows
         logger.info(
@@ -135,7 +234,14 @@ class PrimsTSSparseMLA:
                 "graph capture must follow an eager run of the same shape."
             )
         wrapper = BatchSparseMLADecodePagedTSWrapper()
-        wrapper.plan(*args, **kwargs)
+        with _prims_ts_a1_schedule(
+            rows=rows,
+            heads=heads,
+            width=width,
+            packed=kwargs["packed_query"],
+            kv_cache_format=kwargs["kv_cache_format"],
+        ):
+            wrapper.plan(*args, **kwargs)
         self._plans[key] = wrapper
         if kwargs["packed_query"]:
             self._qo_indptr[key] = torch.zeros(2, dtype=torch.int32, device=self.device)

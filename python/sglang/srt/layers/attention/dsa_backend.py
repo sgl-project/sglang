@@ -460,6 +460,12 @@ class DSAMetadata:
     # 2D context_lens used to build the schedule above; the indexer reuses it
     # as DG's `context_lens` arg so the broadcast doesn't rebuild per layer.
     paged_mqa_ctx_lens_2d: Optional[torch.Tensor] = None
+    # Separate one-query schedule for cap8: DG's [B,8] schedule is not its ABI.
+    cap8_paged_mqa_context_lens: Optional[torch.Tensor] = None
+    cap8_paged_mqa_schedule_metadata: Optional[torch.Tensor] = None
+    # Capture stores one length per token row; this records its request grouping.
+    # Eager metadata keeps per-request lengths and leaves this unset.
+    cap8_graph_query_group_size: Optional[int] = None
     # Precomputed once per forward batch and reused across layers: the
     # DeepSeek-V4 top-k v2 plan (cluster-threshold metadata) for the folded
     # decode top-k transform. None unless the SGL top-k v2 path is enabled.
@@ -817,6 +823,51 @@ def _validate_unified_pool_backend(
             "remapping) and shared top-k state keep physical slots across "
             f"iterations. Got --speculative-algorithm={speculative_algorithm!r}."
         )
+
+
+def _clamp_prims_ts_lengths(
+    metadata,
+    src_lengths: torch.Tensor,
+    rows: int,
+    max_w: int,
+    is_prefill: bool,
+    layer_id: int,
+) -> torch.Tensor:
+    """Safe per-forward-pass clamp cache for Prims-TS lengths (SGLANG_DSA_SINGLE_CLAMP=1).
+
+    Layer 0 always recomputes ``torch.clamp(...)`` and updates the cache so
+    CUDA-graph-pool tensors never leak across eager/capture boundaries; cache
+    entries retain a strong reference to ``src_lengths`` and key on
+    ``(rows, max_w, bool(is_prefill), is_capturing)``.
+    """
+    lengths = src_lengths[:rows] if is_prefill else src_lengths
+    if not envs.SGLANG_DSA_SINGLE_CLAMP.get():
+        return torch.clamp(lengths, max=max_w)
+    is_capturing = bool(
+        torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    )
+    if layer_id > 0:
+        cached = getattr(metadata, "_prims_ts_clamped_lengths", None)
+        if (
+            cached is not None
+            and cached[0] is src_lengths
+            and cached[1] == rows
+            and cached[2] == max_w
+            and cached[3] == bool(is_prefill)
+            and cached[4] == is_capturing
+        ):
+            return cached[5]
+    clamped = torch.clamp(lengths, max=max_w)
+    if layer_id == 0:
+        metadata._prims_ts_clamped_lengths = (
+            src_lengths,
+            rows,
+            max_w,
+            bool(is_prefill),
+            is_capturing,
+            clamped,
+        )
+    return clamped
 
 
 class DeepseekSparseAttnBackend(
@@ -1205,6 +1256,13 @@ class DeepseekSparseAttnBackend(
             self.qk_rope_head_dim,
             self.dsa_prefill_impl,
         )
+        # Optional SM103a rolled-loop CuTe DSL FP8 sparse MLA decode kernel
+        # (gated by SGLANG_DSA_SM103_FP8_KMLA=1, default False).
+        from sglang.srt.layers.attention.dsa.sm103_fp8_sparse_mla_decode import (
+            prepare_for_backend as _sm103_fp8_kmla_prepare_for_backend,
+        )
+
+        _sm103_fp8_kmla_prepare_for_backend(self, model_runner)
         # Unsupported flashmla_sparse_q8 configs must fail at launch, not mid-forward.
         _validate_flashmla_sparse_q8_backend(
             prefill_impl=self.dsa_prefill_impl,
@@ -1513,6 +1571,24 @@ class DeepseekSparseAttnBackend(
             ctx_lens.dtype
         )
 
+    def _build_cap8_paged_mqa_metadata(self, context_lens):
+        if (
+            not envs.SGLANG_DSA_DECODE_CAP8_LOGITS.get()
+            or context_lens is None
+            or context_lens.dim() != 2
+            or context_lens.shape[1] != 8
+            or self.dsa_shards_index_k
+            or self.dsa_index_kpool != 1
+        ):
+            return None, None
+        # Build once per forward, shared by all indexer layers. Per-query
+        # causal masking stays in the unchanged downstream expanded lengths.
+        lengths = context_lens[:, -1].contiguous()
+        schedule = resolve_paged_mqa_logits_metadata_fn()(
+            lengths[:, None], 64, resolve_num_sms()
+        )
+        return lengths, schedule
+
     def _refresh_paged_mqa_schedule_metadata(
         self,
         metadata: DSAMetadata,
@@ -1525,6 +1601,18 @@ class DeepseekSparseAttnBackend(
             object.__setattr__(metadata, "paged_mqa_schedule_metadata", new_schedule)
         else:
             metadata.paged_mqa_schedule_metadata.copy_(new_schedule)
+        if envs.SGLANG_DSA_DECODE_CAP8_LOGITS.get():
+            lengths, schedule = self._build_cap8_paged_mqa_metadata(seqlens_32_2d)
+            for name, value in (
+                ("cap8_paged_mqa_context_lens", lengths),
+                ("cap8_paged_mqa_schedule_metadata", schedule),
+            ):
+                if value is not None:
+                    current = getattr(metadata, name)
+                    if current is None:
+                        object.__setattr__(metadata, name, value)
+                    else:
+                        current.copy_(value)
 
     def _dcp_topk_length_buffer(
         self, forward_mode: ForwardMode, seqlens_expanded: torch.Tensor
@@ -2040,6 +2128,9 @@ class DeepseekSparseAttnBackend(
             )
             dcp_gathered_prefill = forward_batch.attn_dcp_metadata is not None
 
+        cap8_lengths, cap8_schedule = self._build_cap8_paged_mqa_metadata(
+            paged_mqa_ctx_lens_2d
+        )
         metadata = DSAMetadata(
             page_size=self.physical_page_size,
             cache_seqlens_int32=cache_seqlens_int32,
@@ -2065,6 +2156,8 @@ class DeepseekSparseAttnBackend(
             ),
             paged_mqa_schedule_metadata=paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=paged_mqa_ctx_lens_2d,
+            cap8_paged_mqa_context_lens=cap8_lengths,
+            cap8_paged_mqa_schedule_metadata=cap8_schedule,
             dsa_cache_seqlens_int32=dsa_cache_seqlens_int32,
             dsa_cu_seqlens_q=dsa_cu_seqlens_q,
             dsa_cu_seqlens_k=dsa_cu_seqlens_k,
@@ -2532,6 +2625,9 @@ class DeepseekSparseAttnBackend(
                 self, forward_mode, cache_seqlens_int32, seqlens_expanded, bs
             )
 
+        cap8_lengths, cap8_schedule = self._build_cap8_paged_mqa_metadata(
+            paged_mqa_ctx_lens_2d
+        )
         metadata = DSAMetadata(
             page_size=self.physical_page_size,
             cache_seqlens_int32=cache_seqlens_int32,
@@ -2543,12 +2639,19 @@ class DeepseekSparseAttnBackend(
             flashmla_metadata=flashmla_metadata,
             paged_mqa_schedule_metadata=paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=paged_mqa_ctx_lens_2d,
+            cap8_paged_mqa_context_lens=cap8_lengths,
+            cap8_paged_mqa_schedule_metadata=cap8_schedule,
             dsa_cache_seqlens_int32=dsa_cache_seqlens_int32,
             dsa_cu_seqlens_q=dsa_cu_seqlens_q,
             dsa_cu_seqlens_k=dsa_cu_seqlens_k,
             dsa_seqlens_expanded=seqlens_expanded,
             real_page_table=real_page_table,
             dsa_extend_seq_lens_list=dsa_extend_seq_lens_list,
+            cap8_graph_query_group_size=(
+                self.speculative_num_draft_tokens
+                if forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
+                else None
+            ),
             topk_v2_plan=self._build_topk_v2_plan(seqlens_expanded),
             dcp_topk_length=self._dcp_topk_length_buffer(
                 forward_mode, seqlens_expanded
@@ -5215,6 +5318,30 @@ class DeepseekSparseAttnBackend(
 
         batch_size, num_heads, head_dim = q_all.shape
 
+        # Optional SM103a rolled-loop CuTe DSL FP8 sparse MLA decode kernel
+        # (gated by SGLANG_DSA_SM103_FP8_KMLA=1, default False). Supersedes
+        # prims_ts / trtllm-gen on supported decode / verify shapes; returns None to fall through.
+        if getattr(self, "_sm103_fp8_kmla_enabled", False):
+            from sglang.srt.layers.attention.dsa.sm103_fp8_sparse_mla_decode import (
+                try_sm103_fp8_kmla_forward,
+            )
+
+            kmla_out = try_sm103_fp8_kmla_forward(
+                backend=self,
+                q_all=q_all,
+                kv_cache=kv_cache,
+                page_table_1=page_table_1,
+                forward_batch=forward_batch,
+                layer=layer,
+                k_scale=k_scale,
+                is_prefill=is_prefill,
+                partial=replicated_dcp or dcp_partial,
+                row_plan=row_plan,
+                restore_live_rows=_restore_live_rows,
+            )
+            if kmla_out is not None:
+                return kmla_out
+
         if use_prims_ts:
             return self._forward_prims_ts(
                 q_all=q_all,
@@ -5327,13 +5454,20 @@ class DeepseekSparseAttnBackend(
             )
         rows = q_all.shape[0]
         assert q_all.shape[1] == layer.tp_q_head_num
-        lengths = metadata.cache_seqlens_int32 if seq_lens is None else seq_lens
-        if is_prefill:
-            lengths = lengths[:rows]
+        src_lengths = metadata.cache_seqlens_int32 if seq_lens is None else seq_lens
         if clamp_lengths:
             # Decode passes the full KV length; only the first top-k width
             # slots of a row hold its selected keys.
-            lengths = torch.clamp(lengths, max=page_table_1.shape[1])
+            lengths = _clamp_prims_ts_lengths(
+                metadata,
+                src_lengths,
+                rows,
+                page_table_1.shape[1],
+                is_prefill,
+                getattr(layer, "layer_id", 0),
+            )
+        else:
+            lengths = src_lengths[:rows] if is_prefill else src_lengths
         shard_q = shard_q and not partial and self._prims_ts_prefill_shard_q
         live = 0
         if shard_q:
