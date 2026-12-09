@@ -1,6 +1,8 @@
 """SM90: SGLANG_USE_QUACK_W4A16 keeps only quack int4awq weights for AWQ int4 linears and serves every M."""
 
 import contextlib
+import datetime
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -221,10 +223,7 @@ class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
             mark_quack_w4a16_model,
         )
 
-        with patch(
-            "sglang.kernels.ops.gemm.quack_w4a16.quack_w4a16_enabled",
-            return_value=True,
-        ):
+        with envs.SGLANG_USE_QUACK_W4A16.override(True):
             mark_quack_w4a16_model(model=model, pp_group=pp_group)
         return model
 
@@ -258,6 +257,25 @@ class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
         ar.assert_called_once()
         self.assertIn("SGLANG_USE_QUACK_W4A16", self._error(stage))
 
+    def test_pp_stages_with_mixed_support_all_reduce(self):
+        """Two real PP ranks: one repacked, one that cannot (not SM90, no AWQ layer).
+        Both must enter the all-reduce, finish, and reject updates."""
+        import tempfile
+
+        import torch.multiprocessing as mp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            init_file = os.path.join(tmp, "init")
+            results = mp.get_context("spawn").Manager().dict()
+            mp.start_processes(
+                _pp_mark_worker,
+                args=(2, init_file, results),
+                nprocs=2,
+                join=True,
+                start_method="spawn",
+            )
+        self.assertEqual(dict(results), {0: True, 1: True})
+
     def test_disabled_flag_marks_nothing(self):
         from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
             mark_quack_w4a16_model,
@@ -269,6 +287,38 @@ class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
         with envs.SGLANG_USE_QUACK_W4A16.override(False):
             mark_quack_w4a16_model(model=model, pp_group=None)
         self.assertIsNone(self._error(model))
+
+
+def _pp_mark_worker(rank, world_size, init_file, results):
+    """One PP rank: rank 0 holds a repacked layer, rank 1 runs on a non-SM90 GPU and
+    holds none. Both must enter the reduce (no timeout) and both get the marker."""
+    os.environ["SGLANG_USE_QUACK_W4A16"] = "1"
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=datetime.timedelta(seconds=60),
+    )
+    try:
+        from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
+            mark_quack_w4a16_model,
+        )
+
+        layer = torch.nn.Linear(8, 8)
+        layer.quack_w4 = rank == 0
+        model = torch.nn.Sequential(layer)
+        pp_group = SimpleNamespace(
+            world_size=world_size, cpu_group=torch.distributed.group.WORLD
+        )
+        with patch(
+            "sglang.kernels.ops.gemm.quack_w4a16.quack_w4a16_enabled",
+            return_value=rank == 0,
+        ):
+            mark_quack_w4a16_model(model=model, pp_group=pp_group)
+        results[rank] = getattr(model, "_derived_weight_cache_error", None) is not None
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":

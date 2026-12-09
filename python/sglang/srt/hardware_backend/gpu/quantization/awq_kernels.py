@@ -169,13 +169,17 @@ def mark_quack_w4a16_model(model: torch.nn.Module, pp_group) -> None:
     be updated. The result is shared across ``pp_group``, so a pipeline stage that
     holds no AWQ layer rejects together with the stages that do.
     """
-    from sglang.kernels.ops.gemm.quack_w4a16 import quack_w4a16_enabled
+    from sglang.srt.environ import envs
 
-    if not quack_w4a16_enabled():  # rank-uniform, so either every rank reduces or none
+    # Gate the collective on the launch flag only: it is the same on every rank of
+    # one launch. quack_w4a16_enabled() also checks this rank's GPU, so on a mixed
+    # pipeline one stage would enter the all-reduce while another returned early.
+    if not envs.SGLANG_USE_QUACK_W4A16.get():
         return
+    # Each rank contributes whether it actually repacked (False off SM90).
     used = any(getattr(m, "quack_w4", False) for m in model.modules())
     if pp_group is not None and pp_group.world_size > 1:
-        flag = torch.tensor([int(used)], dtype=torch.int32)
+        flag = torch.tensor([int(used)], dtype=torch.int32, device="cpu")
         torch.distributed.all_reduce(
             flag, op=torch.distributed.ReduceOp.MAX, group=pp_group.cpu_group
         )
