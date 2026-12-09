@@ -5726,6 +5726,11 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                 self.assertFalse(post_capture_kv_sizing_planned(args))
             args.disaggregation_mode = "null"
             self.assertTrue(post_capture_kv_sizing_planned(args))
+            args.cuda_graph_config.decode.max_bs = 8
+            args.max_running_requests = 9
+            self.assertFalse(post_capture_kv_sizing_planned(args))
+            args.max_running_requests = 8
+            self.assertTrue(post_capture_kv_sizing_planned(args))
 
     def test_chunk_rounding_expands_automatic_activation_headroom(self):
         args = self._rounding_args(raw_mem_fraction=None, resolved_mem_fraction=0.9)

@@ -2276,7 +2276,14 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
             or (cfg.speculative_algorithm == "UNO" and cfg.attn_dp_size > 1)
         ):
             return False
-        if cfg.cuda_graph_config.decode.backend == Backend.DISABLED:
+        decode_cfg = cfg.cuda_graph_config.decode
+        if decode_cfg.backend == Backend.DISABLED:
+            return False
+        # Decode batches above the captured sizes run eagerly, outside the measured
+        # headroom; an unset running limit is capped at the captured sizes instead.
+        if cfg.max_running_requests is not None and (
+            cfg.max_running_requests // max(cfg.attn_dp_size, 1) > decode_cfg.max_bs
+        ):
             return False
 
     if cfg.disaggregation_mode != "decode":
