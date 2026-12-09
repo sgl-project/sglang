@@ -279,6 +279,28 @@ class TestDraftAttentionTheFusedWriteSkips(CustomTestCase):
         self.assertIsNone(DSparkDraftMixin._build_fused_kv_write_bundle(draft, pool))
         self.assertIn("value multiplier", draft._fused_kv_write_refusal)
 
+    def test_unit_value_multiplier_is_none(self):
+        self.assertFalse(dspark._has_value_multiplier(SimpleNamespace(v_scale=1.0)))
+        self.assertFalse(dspark._has_value_multiplier(SimpleNamespace(v_scale=None)))
+        self.assertTrue(dspark._has_value_multiplier(SimpleNamespace(v_scale=0.5)))
+
+    def test_unit_value_multiplier_keeps_the_fused_paths(self):
+        draft, pool = _draft(torch.bfloat16, value_multiplier=1.0)
+        for layer in draft.layers:
+            layer.self_attn.qkv_proj = None
+        # Past the multiplier check, the fused bundle reaches the QKV slicing
+        # and the stacked projection reaches its weight concatenation.
+        with mock.patch.object(
+            dspark, "can_dflash_slice_qkv_weight", return_value=(False, None)
+        ) as can_slice:
+            self.assertIsNone(
+                DSparkDraftMixin._build_fused_kv_write_bundle(draft, pool)
+            )
+            self.assertIsNone(draft._fused_kv_write_refusal)
+            with envs.SGLANG_DSPARK_STACKED_CTX_KV.override(True):
+                DSparkDraftMixin._stacked_ctx_kv_params(draft)
+        self.assertEqual(can_slice.call_count, 2)
+
     def test_stacked_projection_is_refused(self):
         for kwargs in (dict(use_gemma_norm=True), dict(value_multiplier=0.5)):
             draft, _ = _draft(torch.bfloat16, **kwargs)
@@ -287,11 +309,12 @@ class TestDraftAttentionTheFusedWriteSkips(CustomTestCase):
             self.assertIsNone(draft._stacked_ctx_kv_cache)
 
 
-class TestFp8FusedWriteNeedsBf16Hidden(CustomTestCase):
-    """The kernel forms K and V in BF16 before quantizing; an FP8 bundle with a
-    projected hidden of another dtype takes the per-layer write."""
+class TestFp8FusedWriteDecision(CustomTestCase):
+    """An FP8 bundle is fused for commit writes of a BF16 projected hidden only:
+    the kernel forms K and V in BF16 before quantizing, and prompt injection
+    (no commit_lens) takes the per-layer plain store."""
 
-    def _write(self, *, fp8, dtype):
+    def _write(self, *, fp8, dtype, commit=True):
         bundle = SimpleNamespace(
             project=lambda x: x,
             meta=None,
@@ -324,6 +347,8 @@ class TestFp8FusedWriteNeedsBf16Hidden(CustomTestCase):
                 pool=SimpleNamespace(),
                 positions=torch.zeros(2, dtype=torch.int64),
                 cache_loc=torch.zeros(2, dtype=torch.int64),
+                cache_loc_2d=torch.zeros(1, 2, dtype=torch.int64) if commit else None,
+                commit_lens=torch.full((1,), 2, dtype=torch.int32) if commit else None,
                 target_hidden_is_projected=True,
             )
         return fused.call_count, stacked.call_count
@@ -337,6 +362,16 @@ class TestFp8FusedWriteNeedsBf16Hidden(CustomTestCase):
     def test_bf16_bundle_is_fused_for_any_hidden(self):
         # A BF16 pool takes the projected dtype as the per-layer store casts it.
         self.assertEqual(self._write(fp8=False, dtype=torch.float16), (1, 0))
+
+    def test_fp8_prompt_injection_takes_the_per_layer_write(self):
+        self.assertEqual(
+            self._write(fp8=True, dtype=torch.bfloat16, commit=False), (0, 1)
+        )
+
+    def test_bf16_prompt_injection_is_fused(self):
+        self.assertEqual(
+            self._write(fp8=False, dtype=torch.bfloat16, commit=False), (1, 0)
+        )
 
 
 class _Backbone:

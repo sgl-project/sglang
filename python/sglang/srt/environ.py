@@ -641,7 +641,8 @@ class Envs:
     # the per-layer write. V matches the per-layer prefix write bit for bit and the plain
     # per-layer store in range; where that store would overflow, the fused write
     # saturates to the FP8 maximum. K comes from the fused kernel's norm + RoPE, as it
-    # does for a BF16 pool. Not used for MXFP8 pools or a non-BF16 projected hidden.
+    # does for a BF16 pool. Commit writes only: prompt injection keeps the per-layer
+    # write. Not used for MXFP8 pools or a non-BF16 projected hidden.
     SGLANG_DSPARK_FUSED_KV_WRITE_FP8 = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)

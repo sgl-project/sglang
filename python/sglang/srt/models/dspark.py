@@ -196,8 +196,10 @@ def _uses_gemma_k_norm(attn) -> bool:
 def _has_value_multiplier(attn) -> bool:
     """The draft attention scales V after the projection (``kv_proj_only``).
     This is DFlash's attention value scale, not ``attn.attn.v_scale`` (the
-    RadixAttention KV cache quantization scale)."""
-    return getattr(attn, "v_scale", None) is not None
+    RadixAttention KV cache quantization scale). A multiplier of 1.0 leaves V
+    unchanged, so it counts as none."""
+    v_scale = getattr(attn, "v_scale", None)
+    return v_scale is not None and v_scale != 1.0
 
 
 @lru_cache(maxsize=None)
@@ -1157,16 +1159,19 @@ class DSparkDraftMixin:
         )
 
         bundle = self._fused_kv_write_bundle(pool)
-        if (
-            bundle is not None
-            and bundle.fp8_scales is not None
-            and ctx_hidden.dtype != torch.bfloat16
-        ):
-            # The kernel forms K and V in BF16 before it quantizes; another
-            # projected dtype (the stacked MXFP8 projection returns its input
-            # dtype) would round twice. The per-layer write quantizes it directly.
-            _log_fp8_fused_kv_write_dtype_decline(ctx_hidden.dtype)
-            bundle = None
+        if bundle is not None and bundle.fp8_scales is not None:
+            if cache_loc_2d is None or commit_lens is None:
+                # Prompt injection: the per-layer plain store, so prefill
+                # writes keep that store's cast (the fused kernel saturates
+                # out-of-range values instead).
+                bundle = None
+            elif ctx_hidden.dtype != torch.bfloat16:
+                # The kernel forms K and V in BF16 before it quantizes; another
+                # projected dtype (the stacked MXFP8 projection returns its input
+                # dtype) would round twice. The per-layer write quantizes it
+                # directly.
+                _log_fp8_fused_kv_write_dtype_decline(ctx_hidden.dtype)
+                bundle = None
         if bundle is not None:
             from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
                 fused_kv_norm_rope_write,
