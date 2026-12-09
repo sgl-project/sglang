@@ -3026,6 +3026,51 @@ class TestGlm4MoeDetector(unittest.TestCase):
                 },
             )
 
+    def test_streaming_invalid_typed_values_match_one_shot(self):
+        """Invalid object/array text and a quoted number follow the one-shot fallback (#42253)."""
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="record_payload",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "payload": {"type": "object"},
+                            "items": {"type": "array"},
+                            "count": {"type": "number"},
+                            "city": {"type": "string"},
+                        },
+                    },
+                ),
+            )
+        ]
+        text = (
+            "<tool_call>record_payload\n"
+            "<arg_key>payload</arg_key>\n<arg_value>oops</arg_value>\n"
+            "<arg_key>items</arg_key>\n<arg_value>[oops]</arg_value>\n"
+            '<arg_key>count</arg_key>\n<arg_value>"42"</arg_value>\n'
+            "<arg_key>city</arg_key>\n<arg_value>Beijing</arg_value>\n"
+            "</tool_call>"
+        )
+        expected = Glm4MoeDetector().detect_and_parse(text, tools).calls[0].parameters
+        self.assertEqual(
+            json.loads(expected),
+            {"payload": "oops", "items": "[oops]", "count": 42, "city": "Beijing"},
+        )
+
+        for chunk_size in (1, 3, len(text)):
+            detector = Glm4MoeDetector()
+            streamed = ""
+            for i in range(0, len(text), chunk_size):
+                result = detector.parse_streaming_increment(
+                    text[i : i + chunk_size], tools
+                )
+                for call in result.calls:
+                    if call.parameters:
+                        streamed += call.parameters
+            self.assertEqual(streamed, expected)
+
     def test_streaming_tool_call_without_arguments(self):
         chunks = [
             "<tool_call>get_weather\n",

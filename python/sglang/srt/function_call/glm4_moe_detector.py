@@ -305,25 +305,13 @@ class Glm4MoeDetector(BaseFormatDetector):
         if value_type == "string":
             # Ensure proper JSON string formatting with quotes
             return json.dumps(value, ensure_ascii=False)
-        elif value_type in ("number", "integer"):
-            # _convert_to_number never raises; it hands back text that did
-            # not parse as str, so check the result type instead of catching.
-            num = _convert_to_number(value.strip())
-            if isinstance(num, (int, float)):
-                return str(num)
-            # Fallback to string if not a valid number
-            logger.warning(
-                f"Failed to parse '{value}' as {value_type}, treating as string"
-            )
-            return json.dumps(value, ensure_ascii=False)
-        elif value_type == "boolean":
-            stripped = value.strip()
-            if stripped in ("true", "false"):
-                return stripped
-            return json.dumps(value, ensure_ascii=False)
-        else:
-            # For object/array types, return as-is (should already be valid JSON)
-            return value
+        # Completed non-string values go through the same parse-and-fallback
+        # path as the one-shot parser, then serialize the result, so an
+        # invalid object/array cannot leak raw text into the JSON stream.
+        parsed_value, is_good_json = parse_arguments(value, value_type)
+        if not is_good_json:
+            parsed_value = value
+        return json.dumps(parsed_value, ensure_ascii=False)
 
     def _process_xml_to_json_streaming(
         self, raw_increment: str, func_name: str, tools: List[Tool]
