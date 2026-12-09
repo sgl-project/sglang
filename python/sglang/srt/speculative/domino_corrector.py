@@ -515,7 +515,15 @@ class CorrectorContext:
         positions: torch.Tensor,
         commit_lens: torch.Tensor,
     ) -> torch.Tensor:
-        if self._one_launch_verify_locs(req_pool_indices, positions, commit_lens):
+        # the kernel's ring is DFlashDraftKVRing.locs' unpaged one, with a one-row
+        # sink; it reads commit_lens unit-stride and positions as one flat view
+        if (
+            _is_hip
+            and positions.is_cuda
+            and not self.ring.paged
+            and positions.is_contiguous()
+            and commit_lens.is_contiguous()
+        ):
             from sglang.kernels.ops.speculative.dflash_ring_locs import (
                 dflash_ring_block_locs,
             )
@@ -537,25 +545,6 @@ class CorrectorContext:
         keep = (steps < end) & (steps >= end - self.ring.span)
         locs = self.ring.locs(req_pool_indices[:, None], positions)
         return torch.where(keep, locs, 0).flatten()
-
-    def _one_launch_verify_locs(
-        self,
-        req_pool_indices: torch.Tensor,
-        positions: torch.Tensor,
-        commit_lens: torch.Tensor,
-    ) -> bool:
-        # the kernel's ring is DFlashDraftKVRing.locs' unpaged one, with a one-row sink
-        return (
-            _is_hip
-            and positions.is_cuda
-            and not self.ring.paged
-            and positions.dim() == 2
-            and positions.is_contiguous()
-            and req_pool_indices.dim() == 1
-            and commit_lens.dim() == 1
-            and commit_lens.is_contiguous()
-            and req_pool_indices.shape[0] == positions.shape[0] == commit_lens.shape[0]
-        )
 
     def warm_verify_locs(self, max_bs: int, block_size: int) -> None:
         """Compile the one-launch verify_locs for every batch size before serving."""
