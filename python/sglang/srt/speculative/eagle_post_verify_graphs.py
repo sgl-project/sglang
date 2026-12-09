@@ -183,7 +183,7 @@ class EaglePostVerifyGraphs:
         return pool_presize_bytes(
             max_requests=max([slot.num_requests, *graph_sizes]),
             tokens_per_request=slot.tokens_per_request,
-            vocab=slot.logits.shape[-1],
+            vocab=slot.sampled_vocab,
             free_bytes=torch.cuda.mem_get_info()[0],
         )
 
@@ -275,7 +275,7 @@ class EaglePostVerifyGraphs:
         post-verify graph."""
         from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
 
-        predict, accept_lens, accept_index = _sample(
+        predict, accept_lens, accept_index, slot.sampled_vocab = _sample(
             slot, self._speculative_runtime_hooks.local_keys
         )
         new_seq_lens, bonus_tokens, commit_steps, draft_extend_inputs = (
@@ -329,7 +329,8 @@ class EaglePostVerifyGraphs:
 
 
 def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
-    """eagle_sample over the slot's staged inputs with the hooks' local keys."""
+    """eagle_sample over the slot's staged inputs with the hooks' local keys, and the
+    vocabulary width it sampled over."""
     staged = slot.staged
     unused = slot.unused_sampling_tensor
     # Only the staged tensors change between replays; the rest stay empty or None
@@ -366,13 +367,14 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         req_pool_indices=staged["req_pool_indices"],
         return_logprob=slot.return_logprob,
     )
-    return eagle_sample(
+    logits_output = LogitsProcessorOutput(
+        next_token_logits=slot.logits,
+        next_token_logits_vocab_shard=slot.vocab_shard,
+    )
+    predict, accept_lens, accept_index = eagle_sample(
         verify_view,
         batch,
-        LogitsProcessorOutput(
-            next_token_logits=slot.logits,
-            next_token_logits_vocab_shard=slot.vocab_shard,
-        ),
+        logits_output,
         slot.logits,
         sampling_info,
         watermark=False,
@@ -381,6 +383,13 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         sparse_bonus_argmax=slot.max_top_k is not None,
         local_keys=local_keys,
     )
+    # a sharded body gathers the full vocabulary unless it sampled on the shards (0)
+    sampled_vocab = (
+        0
+        if logits_output.next_token_logits_vocab_shard is not None
+        else logits_output.next_token_logits.shape[-1]
+    )
+    return predict, accept_lens, accept_index, sampled_vocab
 
 
 class _PostVerifyGraphs:
@@ -543,9 +552,10 @@ class _PostVerifyGraphs:
             self.presize is not None
             and not slot.facts.all_greedy
             and slot.max_top_k is None
+            and slot.sampled_vocab > 0
         ):
-            # once, at the first dense sampled key: greedy and compact top-k bodies
-            # need no vocab-wide sampling scratch
+            # once, at the first dense sampled key: greedy, compact top-k and
+            # shard-local bodies need no vocab-wide sampling scratch
             presize, self.presize = self.presize(slot), None
         graph = torch.cuda.CUDAGraph()
         with graph_capture(stream=torch.cuda.current_stream()) as ctx:

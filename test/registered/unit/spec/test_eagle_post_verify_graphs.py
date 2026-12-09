@@ -241,9 +241,88 @@ class TestPostVerifyGraphs(CustomTestCase):
             with self.assertRaises(StopIteration):  # went on to size the presize
                 graphs._pool_presize_bytes(SimpleNamespace())
 
+    def test_a_sharded_key_presizes_for_the_vocabulary_its_body_samples(self):
+        """A sharded body that gathers samples over the full vocabulary, and the presize
+        is sized for it, not for the shard; one that samples on the shards reports 0."""
+        from sglang.srt.speculative.sharded_verify import VocabShard
+
+        vocab = 4 * VOCAB  # four ranks of VOCAB columns each
+        shard = VocabShard(start=0, valid=VOCAB, vocab_size=vocab)
+        staged = (
+            "draft_tokens",
+            "retrieve_index",
+            "retrieve_next_token",
+            "retrieve_next_sibling",
+            "seq_lens",
+            "req_pool_indices",
+            "temperatures",
+        )
+        slot = SimpleNamespace(
+            staged={name: torch.zeros(1) for name in staged},
+            unused_sampling_tensor=torch.empty(0),
+            facts=SamplingFacts(all_greedy=False),
+            num_requests=2,
+            tokens_per_request=TOKENS,
+            max_tree_depth=TOKENS,
+            device="cpu",
+            return_logprob=False,
+            max_top_k=None,
+        )
+
+        def sample(gather):
+            def fake(verify_view, batch, logits_output, *args, **kwargs):
+                if gather:
+                    logits_output.gather_vocab_shard()
+                return None, None, None
+
+            return fake
+
+        with (
+            patch(
+                "sglang.srt.speculative.sharded_verify.gather_full_logits",
+                lambda logits, shard, group: torch.zeros(logits.shape[0], vocab),
+            ),
+            patch(
+                "sglang.srt.layers.logits_processor.get_parallel",
+                return_value=SimpleNamespace(tp_group=None),
+            ),
+        ):
+            for vocab_shard, width, gather, want in (
+                (None, vocab, False, vocab),
+                (shard, VOCAB, False, 0),
+                (shard, VOCAB, True, vocab),
+            ):
+                slot.vocab_shard = vocab_shard
+                slot.logits = torch.zeros(2 * TOKENS, width)
+                with patch.object(
+                    eagle_post_verify_graphs, "eagle_sample", sample(gather)
+                ):
+                    sampled_vocab = eagle_post_verify_graphs._sample(slot, None)[3]
+                self.assertEqual(sampled_vocab, want)
+
+        graphs = _worker(switch=True)._post_verify_graphs
+        graphs._target_worker.model_runner.decode_cuda_graph_capture_bs = [1, 8]
+        slot.sampled_vocab = sampled_vocab  # the gathering sharded body's
+        with (
+            patch.dict(
+                os.environ, {"PYTORCH_CUDA_ALLOC_CONF": "", "PYTORCH_ALLOC_CONF": ""}
+            ),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(torch.cuda, "mem_get_info", return_value=(1 << 40, 1 << 40)),
+        ):
+            self.assertEqual(
+                graphs._pool_presize_bytes(slot),
+                eagle_post_verify_graphs.pool_presize_bytes(
+                    max_requests=8,
+                    tokens_per_request=TOKENS,
+                    vocab=vocab,
+                    free_bytes=1 << 40,
+                ),
+            )
+
     def test_pool_presize_runs_once_inside_the_first_dense_sampled_capture(self):
-        """Greedy and compact top-k keys need no vocab-wide scratch: the first dense
-        sampled key presizes, once, before its body."""
+        """Greedy, compact top-k and shard-local keys need no vocab-wide scratch: the
+        first dense sampled key presizes, once, before its body."""
         events = []
         graphs = eagle_post_verify_graphs._PostVerifyGraphs(
             body=lambda slot: (
@@ -278,17 +357,19 @@ class TestPostVerifyGraphs(CustomTestCase):
                 "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
             ),
         ):
-            for bs, greedy, max_top_k in (
-                (2, True, None),
-                (3, False, TOP_K),
-                (4, False, None),
-                (9, False, None),
+            for bs, greedy, max_top_k, sampled_vocab in (
+                (2, True, None, VOCAB),
+                (3, False, TOP_K, VOCAB),
+                (5, False, None, 0),
+                (4, False, None, VOCAB),
+                (9, False, None, VOCAB),
             ):
                 graphs._capture(
                     SimpleNamespace(
                         num_requests=bs,
                         facts=SamplingFacts(all_greedy=greedy),
                         max_top_k=max_top_k,
+                        sampled_vocab=sampled_vocab,
                         device="cpu",
                         outputs=(torch.zeros(1),),
                     )
@@ -301,6 +382,9 @@ class TestPostVerifyGraphs(CustomTestCase):
                 ("capture",),
                 ("capture",),
                 ("body", 3),
+                ("capture",),
+                ("capture",),
+                ("body", 5),
                 ("capture",),
                 ("size", 4),
                 ("capture",),
