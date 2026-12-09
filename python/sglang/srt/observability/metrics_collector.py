@@ -693,6 +693,20 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             documentation="Total deferred decode KV release resolution attempts.",
             labelnames=list(labels.keys()) + ["outcome"],
         )
+        self.prefill_release_drain_seconds = Histogram(
+            name="sglang:prefill_release_drain_seconds",
+            documentation=(
+                "Histogram of time the prefill scheduler waited for a failed or "
+                "aborted request's KV transfer to drain before freeing its rows."
+            ),
+            labelnames=labels.keys(),
+            buckets=(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10),
+        )
+        self.prefill_release_drain_total = Counter(
+            name="sglang:prefill_release_drain_total",
+            documentation="Total prefill KV release waits for a transfer drain.",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
         self.kv_transfer_speed_gb_s = Histogram(
             name="sglang:kv_transfer_speed_gb_s",
             documentation="Histogram of KV cache transfer speed in GB/s.",
@@ -1523,6 +1537,12 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.decode_deferred_kv_release_total.labels(
             **self.labels, outcome=outcome
         ).inc(1)
+
+    def observe_prefill_release_drain(
+        self, duration_seconds: float, outcome: str
+    ) -> None:
+        self._log_histogram(self.prefill_release_drain_seconds, duration_seconds)
+        self.prefill_release_drain_total.labels(**self.labels, outcome=outcome).inc(1)
 
     def increment_prefill_retries(self, count: int) -> None:
         if count > 0:

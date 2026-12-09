@@ -40,7 +40,11 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager, KVTransferError
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVManager,
+    CommonKVSender,
+    KVTransferError,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -151,6 +155,9 @@ logger = logging.getLogger(__name__)
 # threads reliably win the GIL even when the input socket is empty, and far
 # below the duration of any prefill forward, so it adds no visible latency.
 PREFILL_INPUT_POLL_INTERVAL_S = 0.0001
+# A failed or aborted request's release that waits this long for its KV
+# transfer to drain is logged.
+PREFILL_SEND_DRAIN_REPORT_S = 1.0
 
 _is_npu = is_npu()
 
@@ -854,6 +861,10 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
     disagg_prefill_deferred_frees: Mapping[Req, list] = MappingProxyType({})
+    # Seconds the release waits (_wait_sends_drained) took since the last poll of
+    # the transfer queue; they share one timeout, so transfers that never drain
+    # stall a pass once.
+    disagg_prefill_release_waited: float = 0.0
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -912,29 +923,44 @@ class SchedulerDisaggregationPrefillMixin:
         req.pending_bootstrap = False
 
     def _wait_sends_drained(self: Scheduler, sender) -> None:
-        """SGLANG_DISAGGREGATION_PREFILL_KV_RELEASE_AFTER_DRAIN: before a failed or
+        """SGLANG_ENABLE_DISAGG_PREFILL_RELEASE_AFTER_DRAIN: before a failed or
         aborted request's rows are freed, wait until this rank's transfer worker
-        holds no chunk of its room. The room is failed or cleared by now, so the
-        worker drops the chunks it dequeues from here on."""
-        if not envs.SGLANG_DISAGGREGATION_PREFILL_KV_RELEASE_AFTER_DRAIN.get():
+        holds no chunk of its room. Once the room is failed or cleared the worker
+        drops the chunks it dequeues, so none follows the one in flight. A send
+        the backend could not settle is not waited for."""
+        if not envs.SGLANG_ENABLE_DISAGG_PREFILL_RELEASE_AFTER_DRAIN.get():
+            return
+        # A fake sender queues nothing, also when it is paired with a real manager.
+        if not isinstance(sender, CommonKVSender):
             return
         manager, room = sender.kv_mgr, sender.bootstrap_room
-        if not isinstance(manager, CommonKVManager):
-            return  # an engine without a transfer worker
-        timeout = envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
+        if not manager.awaits_dequeued_chunk(room):
+            return
         start = time.monotonic()
-        while manager.holds_dequeued_chunk(room):
-            if time.monotonic() - start >= timeout:
-                # As the decode, which frees its side of the room on this timeout.
-                logger.warning(
-                    "Room %s still has a KV chunk in transfer after %.0f s; "
-                    "freeing its rows.",
-                    room,
-                    timeout,
-                )
-                return
+        deadline = start + (
+            envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.get()
+            - self.disagg_prefill_release_waited
+        )
+        drained = True
+        while manager.awaits_dequeued_chunk(room):
+            if time.monotonic() >= deadline:
+                drained = False
+                break
             self.feed_watchdog()
             time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
+        waited = time.monotonic() - start
+        self.disagg_prefill_release_waited += waited
+        if not drained or waited >= PREFILL_SEND_DRAIN_REPORT_S:
+            logger.warning(
+                "The KV release of room %s waited %.1f s for its transfer%s.",
+                room,
+                waited,
+                "" if drained else "; freeing its rows with a chunk still in flight",
+            )
+        if self.metrics_reporter.enable_metrics:
+            self.metrics_collector.observe_prefill_release_drain(
+                waited, "drained" if drained else "timeout"
+            )
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def resolve_waiting_queue_bootstrap(self: Scheduler) -> None:
@@ -1640,6 +1666,8 @@ class SchedulerDisaggregationPrefillMixin:
         """
         Poll the requests in the middle of transfer. If done, return the request.
         """
+        # A new pass for the release waits' shared timeout.
+        self.disagg_prefill_release_waited = 0.0
         if len(self.disagg_prefill_transfer_queue) == 0:
             return []
 
@@ -1758,6 +1786,8 @@ class SchedulerDisaggregationPrefillMixin:
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
+                if not envs.SGLANG_ENABLE_DISAGG_PREFILL_RELEASE_AFTER_DRAIN.get():
+                    self._apply_deferred_frees(req)
                 self.handle_inflight_transfer_failure(
                     req, requested_abort=i in requested_aborts
                 )
@@ -1816,8 +1846,8 @@ class SchedulerDisaggregationPrefillMixin:
         req.disagg_kv_sender.clear()
 
     def _release_failed_transfer_req(self: Scheduler, req: Req) -> None:
-        # Recording the failure cleared the room. The held frees are pages an
-        # early-sent last chunk may still read, so they follow the wait too.
+        # Recording the failure cleared the room. With the wait on, the held
+        # frees are still pending: an early-sent last chunk may read those pages.
         self._wait_sends_drained(req.disagg_kv_sender)
         self._apply_deferred_frees(req)
         self.request_retirer.release(req, checkpoint=False)
