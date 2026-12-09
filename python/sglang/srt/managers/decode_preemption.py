@@ -12,10 +12,15 @@ head of the next admission pass.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable
+from collections.abc import Iterator
+from typing import TYPE_CHECKING
+
+from sglang.srt.mem_cache.radix_cache import TreeNode
+from sglang.srt.mem_cache.unified_cache.component_type import BASE_COMPONENT_TYPE
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 
 def is_preemptible(req: Req, *, quantum_tokens: int, max_per_req: int) -> bool:
@@ -30,32 +35,42 @@ def is_preemptible(req: Req, *, quantum_tokens: int, max_per_req: int) -> bool:
     return decoded >= quantum_tokens << req.num_preemptions
 
 
-def _token_prefix(req: Req, n: int):
-    ids = req.origin_input_ids
-    return ids[:n] if n <= len(ids) else [*ids, *req.output_ids][:n]
+def _radix_path(tree_cache: BasePrefixCache, handle: object) -> Iterator:
+    """Yield each device edge and its full-attention lock count."""
+    node = tree_cache.resolve_node_handle(handle)
+    while getattr(node, "parent", None) is not None:
+        refs = (
+            node.lock_ref
+            if isinstance(node, TreeNode)
+            else node.component_data[BASE_COMPONENT_TYPE].lock_ref
+        )
+        yield node, len(node.key), refs
+        node = node.parent
 
 
-def _common_prefix_len(a: Req, b: Req, limit: int) -> int:
-    pa, pb = _token_prefix(a, limit), _token_prefix(b, limit)
-    # Block compares first; only the mismatching block is scanned per token.
-    for lo in range(0, limit, 4096):
-        hi = min(lo + 4096, limit)
-        if list(pa[lo:hi]) != list(pb[lo:hi]):
-            return lo + next(
-                i for i, (x, y) in enumerate(zip(pa[lo:hi], pb[lo:hi])) if x != y
-            )
-    return limit
+class PrefixReleaseBudget:
+    """Track virtual unlocks without changing the live tree."""
 
+    def __init__(self, tree_cache: BasePrefixCache) -> None:
+        self.tree_cache = tree_cache
+        self.released_locks = {}
+        self.retained_nodes = set()
 
-def released_tokens(victim: Req, lockers: Iterable[Req], page_size: int) -> int:
-    """KV tokens that releasing victim makes free or evictable: its own KV plus
-    the part of its tree prefix [0, cache_protected_len) that no locker (a
-    request that stays) also locks. A locker locks its own protected prefix, so
-    it shares the victim's lock up to their common token prefix."""
-    protected = victim.kv.cache_protected_len
-    still_locked = 0
-    for other in lockers:
-        limit = min(protected, other.kv.cache_protected_len)
-        if other is not victim and limit > still_locked:
-            still_locked = max(still_locked, _common_prefix_len(victim, other, limit))
-    return victim.kv.kv_allocated_len - (still_locked - still_locked % page_size)
+    def retain_prefix(self, handle: object) -> int:
+        """Keep a new match pinned and return its previously evictable tokens."""
+        evictable = 0
+        for node, tokens, refs in _radix_path(self.tree_cache, handle):
+            if node not in self.retained_nodes and refs == 0:
+                evictable += tokens
+            self.retained_nodes.add(node)
+        return evictable
+
+    def release(self, victim: Req) -> int:
+        """Count the private tail and edges whose last lock this release drops."""
+        freed = victim.kv.kv_allocated_len - victim.kv.cache_protected_len
+        for node, tokens, refs in _radix_path(self.tree_cache, victim.last_node):
+            released = self.released_locks.get(node, 0) + 1
+            self.released_locks[node] = released
+            if released == refs and node not in self.retained_nodes:
+                freed += tokens
+        return freed

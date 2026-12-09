@@ -4,11 +4,15 @@ import unittest
 from array import array
 from unittest.mock import Mock, patch
 
-from sglang.srt.managers.decode_preemption import is_preemptible, released_tokens
+import torch
+
+from sglang.srt.managers.decode_preemption import PrefixReleaseBudget, is_preemptible
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components import request_retirer
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -34,13 +38,19 @@ def _req(rid, *, input_len, output_len=0, device_prefix=0, queued_at=None, ids=N
     return req
 
 
-def _running(rid, *, input_len, output_len, shared_prefix=0):
-    """A decoding request whose prompt is in the tree and locked by it. Its
-    prompt is its own token ids, except the first shared_prefix tokens, which
-    every request built with shared_prefix shares."""
-    own = abs(hash(rid)) % 1_000_000 * 1_000_000
-    ids = [*range(shared_prefix), *range(own, own + input_len - shared_prefix)]
-    req = _req(rid, input_len=input_len, output_len=output_len, ids=ids)
+def _edge(parent, tokens, refs=1):
+    node = TreeNode()
+    node.parent = parent
+    node.key = range(tokens)
+    node.lock_ref = refs
+    return node
+
+
+def _running(rid, *, input_len, output_len, shared_node=None):
+    req = _req(rid, input_len=input_len, output_len=output_len)
+    shared = len(shared_node.key) if shared_node is not None else 0
+    parent = shared_node if shared_node is not None else TreeNode()
+    req.last_node = _edge(parent, input_len - shared)
     req.kv.cache_protected_len = input_len
     req.kv.kv_allocated_len = input_len + output_len
     return req
@@ -48,15 +58,33 @@ def _running(rid, *, input_len, output_len, shared_prefix=0):
 
 class TestReleasedTokens(CustomTestCase):
     def test_a_prefix_another_running_request_locks_is_not_freed(self):
-        # Releasing a decode frees only what nothing else locks: a prefix shared
-        # with a request that keeps running stays locked in the tree.
+        tree = RadixCache.create_simulated()
         shared = 1_000 * PAGE
-        victim = _running(
-            "v", input_len=100_000, output_len=4_000, shared_prefix=shared
-        )
-        stays = _running("s", input_len=80_000, output_len=10, shared_prefix=shared)
-        self.assertEqual(released_tokens(victim, [], PAGE), 104_000)
-        self.assertEqual(released_tokens(victim, [stays], PAGE), 104_000 - shared)
+        parent = _edge(tree.root_node, shared, refs=2)
+        victim = _running("v", input_len=100_000, output_len=4_000, shared_node=parent)
+        stays = _running("s", input_len=80_000, output_len=10, shared_node=parent)
+        budget = PrefixReleaseBudget(tree)
+        self.assertEqual(budget.release(victim), 104_000 - shared)
+        self.assertEqual(budget.release(stays), 80_010)
+        self.assertEqual(parent.lock_ref, 2)
+
+    def test_distinct_cache_namespaces_do_not_share_locks(self):
+        for extra_key, cache_salt in (("other-lora", None), (None, "other-salt")):
+            with self.subTest(extra_key=extra_key, cache_salt=cache_salt):
+                tree = RadixCache.create_simulated(page_size=PAGE)
+                ids = array("q", range(PAGE))
+                for key in (
+                    RadixKey(ids),
+                    RadixKey(ids, extra_key=extra_key, cache_salt=cache_salt),
+                ):
+                    tree.insert(InsertParams(key=key, value=torch.arange(PAGE)))
+                    node = tree.match_prefix(
+                        MatchPrefixParams(key=key)
+                    ).last_device_node
+                    tree.inc_lock_ref(node)
+                victim = _running("v", input_len=PAGE, output_len=4)
+                victim.last_node = node
+                self.assertEqual(PrefixReleaseBudget(tree).release(victim), PAGE + 4)
 
 
 class TestIsPreemptible(CustomTestCase):
