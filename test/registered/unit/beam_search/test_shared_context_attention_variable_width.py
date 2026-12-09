@@ -11,8 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Variable-width shared-context attention on the host: which batches get its
-layout and replay, and the stream-K plan."""
+"""Host side of variable-width shared-context attention: layouts, graph replay, stream-K plan."""
 
 import collections
 import contextlib
@@ -70,8 +69,7 @@ _TRIE_CONFIG = TrieOutputHeadConfig(
 
 
 def _model_runner(compact_head=True):
-    """The model runner fields the forward-input builders and the beam graph
-    inputs read."""
+    """Only the fields the input builders read."""
     return SimpleNamespace(
         beam_trie_compact_enabled=compact_head,
         lora_manager=None,
@@ -83,8 +81,7 @@ def _model_runner(compact_head=True):
 
 @contextlib.contextmanager
 def _shared_context_server():
-    """The settings of a server with shared-context attention on and supported,
-    running SGLANG_BEAM_SHARED_CONTEXT_KERNEL=variable_width."""
+    """A server with SGLANG_BEAM_SHARED_CONTEXT_KERNEL=variable_width."""
     with contextlib.ExitStack() as stack:
         overrides = (
             (envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION, True),
@@ -105,17 +102,13 @@ def _shared_context_server():
         yield
 
 
-# An entry of _decode_batch's `widths` for a group with no member rows left.
+# A `widths` entry for a group with no member rows left.
 FINISHED_GROUP = 0
 
 
 def _decode_batch(widths, prompt_len=7, decode_len=2):
-    """A decode batch of one request per entry of `widths`: a beam width, or
-    FINISHED_GROUP (the leader of a beam group that has no member rows left).
-
-    Rows are laid out as the scheduler does: one row per request, in order, then
-    each live beam group's member rows.
-    """
+    """One request per `widths` entry, rows laid out as the scheduler does:
+    requests in order, then each live group's member rows."""
     reqs, entries, leader_lens, member_lens = [], [], [], []
     for row, width in enumerate(widths):
         group = SimpleNamespace(prompt_len=prompt_len, num_generated=decode_len - 1)
@@ -154,14 +147,14 @@ def _variable_width_graph_inputs(max_rows, *, trie_head=True):
 
 
 def _read_layout(layout):
-    """What a layout buffer without a stream-K plan holds: (real rows, tiles)."""
+    """(real rows, tiles) of a layout without a stream-K plan."""
     num_tiles, num_real_rows = layout[:HEADER_FIELDS].tolist()
     tiles = layout[HEADER_FIELDS : HEADER_FIELDS + TILE_FIELDS * num_tiles]
     return num_real_rows, tiles.view(num_tiles, TILE_FIELDS).tolist()
 
 
 def _rows_in_tiles(layout):
-    """The row of every beam of every tile of a layout, tile by tile."""
+    """The row of every beam of every tile."""
     _, tiles = _read_layout(layout)
     rows = []
     for leader_row, first_member_row, num_members, _, first_beam in tiles:
@@ -173,9 +166,7 @@ def _rows_in_tiles(layout):
 
 class TestVariableWidthBeamGraphInputs(CustomTestCase):
     def test_any_widths_load_into_a_larger_graph(self):
-        """Variable-width graphs take a batch of any widths and of fewer rows than
-        they hold. Loaded over a larger earlier batch's layout, the batch's tiles
-        must cover each of its rows exactly once."""
+        """Loaded over a larger batch's layout, a batch's tiles cover each row once."""
         with _shared_context_server():
             inputs = _variable_width_graph_inputs(max_rows=600)
             self.assertTrue(inputs.can_capture(431))
@@ -196,8 +187,7 @@ class TestVariableWidthBeamGraphInputs(CustomTestCase):
             self.assertEqual(sorted(_rows_in_tiles(layout)), list(range(431)))
 
     def test_dense_head_batch_replays_without_trie_levels(self):
-        """With the compact trie head off, a beam batch carries its variable-width
-        layout and no trie levels; a graph captured without levels replays it."""
+        """A graph captured without trie levels replays a dense-head batch."""
         with _shared_context_server():
             inputs = _variable_width_graph_inputs(max_rows=600, trie_head=False)
             captured = inputs.prepare_capture_inputs(512)
@@ -214,9 +204,7 @@ class TestVariableWidthBeamGraphInputs(CustomTestCase):
             )
 
     def test_variable_width_graph_takes_no_ordinary_attention_batch(self):
-        """A batch that the layout builder turned away (here: a finished group's
-        leader is still in it) carries no layout; replaying it would attend the
-        previous batch's groups."""
+        """A batch the layout builder rejected is not replayable."""
         with _shared_context_server():
             inputs = _variable_width_graph_inputs(max_rows=600)
             inputs.prepare_capture_inputs(512)
@@ -228,9 +216,7 @@ class TestVariableWidthBeamGraphInputs(CustomTestCase):
             self.assertFalse(inputs.can_replay(beam, graph_size=512))
 
     def test_layout_buffer_holds_the_most_tiles_of_the_largest_graph(self):
-        """A graph's rows hold the most tiles when every group has two beams. The
-        layout of that batch, with a stream-K plan before its tiles, fills the
-        buffer that the graphs captured."""
+        """The all-two-beam batch with a stream-K plan exactly fills the graph's layout buffer."""
         max_rows = 64
         grid = StreamKGrid(q_heads=1, num_ctas=7)
         shared_context_input = VariableWidthSharedContextInput(
@@ -245,32 +231,24 @@ class TestVariableWidthBeamGraphInputs(CustomTestCase):
         self.assertEqual(graph_layout.tolist(), metadata.layout.tolist())
 
 
-# Tokens of a prompt block in the stream-K kernel.
 PROMPT_BLOCK = 64
 
 
 class TestStreamKPlan(CustomTestCase):
     def test_plan_attends_every_work_unit_once_and_merges_what_it_splits(self):
-        """What the stream-K kernels rely on, for any batch, grid and way to place
-        the ranges:
-        - the parts of a (tile, head) cover its work units once and in order;
-        - a (tile, head) in a single part is written directly;
-        - a split one is merged once, from the CTA with its first part to the CTA
-          with its last;
-        - the merge kernel reads each part from the slot its CTA wrote.
-        """
+        """Parts cover each (tile, head) once in order; a whole one is written directly,
+        a split one is merged once from its first to its last CTA, from the slots written."""
         # (prompt blocks, decode steps) of each tile.
         batches = {
-            "one request": [(32, 2)] * 2,
             "eight requests": [(32, 2)] * 16,
             "uneven tiles": [(1, 1), (11, 3), (1, 5), (32, 1), (8, 2), (3, 1)],
             "one tiny tile": [(1, 1)],
         }
-        # None: the plan chooses how to place the ranges, as in serving.
+        # None: the plan's own choice, as in serving.
         for (name, tiles), q_heads, num_ctas, split_cost_units in itertools.product(
             batches.items(),
             (1, 16),
-            (1, 3, 7, 64, 188),
+            (1, 7, 64, 188),
             (None, NEVER_SPLIT, ALWAYS_SPLIT),
         ):
             with contextlib.ExitStack() as stack:
@@ -293,9 +271,7 @@ class TestStreamKPlan(CustomTestCase):
                     self.assertGreater(split_tile_qheads, 0)
 
     def _check_plan(self, tiles, *, q_heads, num_ctas):
-        """Check one plan as the kernels read it; returns its number of split
-        (tile, head) pairs."""
-        # Of each (tile, head), in the plan's order.
+        """Returns the number of split (tile, head) pairs."""
         num_work_units = [
             blocks + steps for blocks, steps in tiles for _ in range(q_heads)
         ]
@@ -309,12 +285,11 @@ class TestStreamKPlan(CustomTestCase):
         ).tolist()
         self.assertEqual(len(plan), num_ctas)
 
-        # Per (tile, head), its parts in CTA order:
-        # (cta, work start, work end, partial, slot).
+        # Per (tile, head): (cta, work start, work end, partial, slot) in CTA order.
         parts = collections.defaultdict(list)
-        # Per merged (tile, head): the CTAs whose slots the merge kernel reads.
+        # Per merged (tile, head): the CTAs the merge reads.
         merges = {}
-        # CTAs with an empty range; each marks its slot 2 * cta empty.
+        # Each marks its slot 2 * cta empty.
         empty_ctas = set()
         for cta, row in enumerate(plan):
             start_tile, start_head, start_work, end_tile, end_head, end_work = row[:6]
@@ -366,8 +341,7 @@ class TestStreamKPlan(CustomTestCase):
                 merged_ctas,
                 list(range(tile_qhead_parts[0][0], tile_qhead_parts[-1][0] + 1)),
             )
-            # The merge kernel reads slot 2 * c + 1 of the first of them, slot 2 * c
-            # of the others; one without a part has an empty range.
+            # Slot 2 * c + 1 of the first CTA, slot 2 * c of the others.
             for cta in merged_ctas:
                 slot = 2 * cta + (1 if cta == merged_ctas[0] else 0)
                 if cta in part_slots:

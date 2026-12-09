@@ -13,12 +13,10 @@
 # ==============================================================================
 """Shared-context beam attention for beam requests of any widths, in one launch.
 
-Every beam attends to its request's prompt and to its own generated tokens. A tile
-is up to BEAMS_PER_TILE consecutive beams of one request: beam 0 is the leader row,
-beam i the member row `first member row + i - 1`. The host packs one int32 layout
-per batch (pack_layout): [tiles, real rows], the stream-K plan if any, then (leader
-row, first member row, members, prompt length, first beam) per tile. Rows past the
-real rows are a graph's padding and are written as zeros.
+A tile is up to BEAMS_PER_TILE consecutive beams of one request: beam 0 is the
+leader row, beam i the member row `first member row + i - 1`. The host packs one
+int32 layout per batch (pack_layout); rows past its real rows are graph padding,
+written as zeros.
 """
 
 from __future__ import annotations
@@ -37,30 +35,28 @@ from sglang.kernels.ops.attention.beam_shared_context import (
     empty_softmax_state,
 )
 
-# Tokens per prompt block, pipeline stages and warps. Chosen by measurement.
+# Chosen by measurement.
 _BLOCK_N = 64
 _NUM_STAGES = 3
 _NUM_WARPS = 8
-# Programs per SM; program p of a query head takes tiles p, p + programs_per_head,
-# and so on. The grid is fixed so that a graph can keep it. Chosen by measurement.
+# Programs per SM, fixed so that a graph can keep the grid. Chosen by measurement.
 _PROGRAMS_PER_SM = 8
 
-# Beams per tile, the kernels' BLOCK_M. Chosen by measurement.
+# The kernels' BLOCK_M. Chosen by measurement.
 BEAMS_PER_TILE = 128
-# int32 entries of the layout's header and of one tile.
 HEADER_FIELDS = 2
 TILE_FIELDS = 5
-# A work_end past any tile's last work unit: attend to the tile's end.
+# A work_end past any tile's last work unit.
 WHOLE_TILE = 1 << 30
 
 
 class LayoutParts(NamedTuple):
-    # One number each. They stay tensors because a CUDA graph keeps the addresses
-    # of a launch's inputs, not the numbers in them.
-    tile_count: torch.Tensor  # [1] int32, the batch's tiles
-    row_count: torch.Tensor  # [1] int32, the batch's real rows
-    plan: torch.Tensor  # the stream-K plan; empty in a layout without one
-    tiles: torch.Tensor  # TILE_FIELDS int32 per tile
+    # tile_count and row_count are [1] tensors because a CUDA graph keeps the
+    # addresses of a launch's inputs, not the numbers in them.
+    tile_count: torch.Tensor
+    row_count: torch.Tensor
+    plan: torch.Tensor  # empty in a layout without a stream-K plan
+    tiles: torch.Tensor
 
 
 def pack_layout(
@@ -73,8 +69,7 @@ def pack_layout(
     first_beams: Sequence[int],
     plan: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """A batch's layout of num_rows real rows; entry i of each sequence is a field
-    of tile i. `plan` is the stream-K plan, None for the default kernel."""
+    """Entry i of each sequence is a field of tile i; `plan` is None for the default kernel."""
     tiles = np.array(
         [leader_rows, first_member_rows, num_members, prompt_lens, first_beams],
         dtype=np.int32,
@@ -87,7 +82,7 @@ def pack_layout(
 
 
 def split_layout(layout: torch.Tensor, plan_len: int) -> LayoutParts:
-    """The parts of a layout whose plan has plan_len entries (0: no plan)."""
+    """plan_len is 0 for a layout without a plan."""
     tiles_start = HEADER_FIELDS + plan_len
     return LayoutParts(
         tile_count=layout[0:1],
@@ -99,13 +94,12 @@ def split_layout(layout: torch.Tensor, plan_len: int) -> LayoutParts:
 
 @triton.jit
 def read_tile(
-    tiles,  # the layout's tiles, TILE_FIELDS int32 each
+    tiles,
     tile_idx,
-    beam_offsets,  # [n] int32 positions in the tile; a caller masks those >= BLOCK_M
+    beam_offsets,
     TILE_FIELDS: tl.constexpr,
 ):
-    """Batch rows of a tile's beams: (rows, beam_mask, leader_row, prompt_len).
-    Positions past a short last tile are masked and point at the leader's row."""
+    """Returns (rows, beam_mask, leader_row, prompt_len); masked positions point at the leader's row."""
     tile_fields = tiles + TILE_FIELDS * tile_idx
     leader_row = tl.load(tile_fields)
     first_member_row = tl.load(tile_fields + 1)
@@ -122,13 +116,13 @@ def read_tile(
 
 @triton.jit
 def _load_q(
-    q,  # [rows, q_heads, HEAD_DIM]
-    rows,  # [n] int32 rows of q
+    q,
+    rows,
     q_head,
-    dim_offsets,  # [BLOCK_D] 0..BLOCK_D-1
-    mask,  # [n, BLOCK_D] bool
-    stride_q_row,  # q.stride(0); all strides are in elements
-    stride_q_head,  # q.stride(1)
+    dim_offsets,
+    mask,
+    stride_q_row,
+    stride_q_head,
 ):
     return tl.load(
         q
@@ -142,13 +136,13 @@ def _load_q(
 
 @triton.jit
 def _load_kv(
-    buffer,  # [kv_slots, kv_heads, HEAD_DIM], the layer's K or V cache
-    slots,  # [n] KV slots
+    buffer,
+    slots,
     kv_head,
-    dim_offsets,  # [BLOCK_D] 0..BLOCK_D-1
-    mask,  # [n, BLOCK_D] bool
-    stride_slot,  # buffer.stride(0)
-    stride_head,  # buffer.stride(1)
+    dim_offsets,
+    mask,
+    stride_slot,
+    stride_head,
 ):
     return tl.load(
         buffer
@@ -162,14 +156,14 @@ def _load_kv(
 
 @triton.jit
 def store_output(
-    output,  # [rows, q_heads, HEAD_DIM]
-    rows,  # [n] int32 rows of output
+    output,
+    rows,
     q_head,
-    dim_offsets,  # [BLOCK_D] 0..BLOCK_D-1
-    values,  # [n, BLOCK_D]
-    mask,  # [n, BLOCK_D] bool
-    stride_out_row,  # output.stride(0)
-    stride_out_head,  # output.stride(1)
+    dim_offsets,
+    values,
+    mask,
+    stride_out_row,
+    stride_out_head,
 ):
     tl.store(
         output
@@ -183,20 +177,19 @@ def store_output(
 
 @triton.jit
 def zero_padding_rows(
-    output,  # [rows, q_heads, HEAD_DIM]
-    num_real_rows,  # rows of the batch, from the layout's header
-    num_rows,  # rows of q and output, at least num_real_rows
-    program,  # this program's index among the num_programs that share the rows
+    output,
+    num_real_rows,
+    num_rows,
+    program,
     num_programs,
     q_head,
-    stride_out_row,  # output.stride(0)
-    stride_out_head,  # output.stride(1)
+    stride_out_row,
+    stride_out_head,
     HEAD_DIM: tl.constexpr,
-    BLOCK_M: tl.constexpr,  # rows zeroed per store
-    BLOCK_D: tl.constexpr,  # HEAD_DIM rounded up to a power of 2
+    BLOCK_M: tl.constexpr,
+    BLOCK_D: tl.constexpr,
 ):
-    """Zero one query head of the padding rows [num_real_rows, num_rows), which no
-    tile writes. Program p takes row blocks p, p + num_programs, and so on."""
+    """Zero one query head of the padding rows, which no tile writes."""
     row_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, BLOCK_D)
     first_row = num_real_rows + program * BLOCK_M
@@ -216,35 +209,33 @@ def zero_padding_rows(
 
 @triton.jit
 def _attend_prompt_blocks(
-    q_values,  # [BLOCK_M, BLOCK_D], the tile's queries of one query head
-    k_buffer,  # [kv_slots, kv_heads, HEAD_DIM], the layer's K cache
-    v_buffer,  # [kv_slots, kv_heads, HEAD_DIM], the layer's V cache
-    prompt_slots,  # pointer to the KV slots of the group's prompt tokens
+    q_values,
+    k_buffer,
+    v_buffer,
+    prompt_slots,
     prompt_len,
-    first_block,  # prompt blocks to attend: [first_block, end_block)
+    first_block,
     end_block,
     kv_head,
-    beam_mask,  # [BLOCK_M] bool, the tile's beams that exist
-    max_values,  # the softmax state so far, as attend_prompt_block documents it
+    beam_mask,
+    max_values,  # softmax state, as attend_prompt_block documents it
     normalizers,
     accumulator,
-    softmax_scale_log2,  # softmax_scale * log2(e), for exp2
-    stride_k_slot,  # k_buffer.stride(0); all strides are in elements
-    stride_k_head,  # k_buffer.stride(1)
-    stride_v_slot,  # v_buffer.stride(0)
-    stride_v_head,  # v_buffer.stride(1)
+    softmax_scale_log2,
+    stride_k_slot,
+    stride_k_head,
+    stride_v_slot,
+    stride_v_head,
     HEAD_DIM: tl.constexpr,
-    BLOCK_N: tl.constexpr,  # prompt tokens per block
-    BLOCK_D: tl.constexpr,  # HEAD_DIM rounded up to a power of 2
-    INT64_KV_OFFSETS: tl.constexpr,  # False needs every K/V element offset < 2^31
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    INT64_KV_OFFSETS: tl.constexpr,
 ):
-    """All beams of a tile attend blocks [first_block, end_block) of their group's
-    prompt, the same BLOCK_N tokens at a time. Returns the softmax state after."""
+    """Attend prompt blocks [first_block, end_block); returns the softmax state."""
     token_offsets = tl.arange(0, BLOCK_N)
     dim_offsets = tl.arange(0, BLOCK_D)
     dim_mask = dim_offsets < HEAD_DIM
     negative_infinity = -float("inf")
-    # The blocks' tokens; the prompt's last block may hold fewer than BLOCK_N.
     first_token = first_block * BLOCK_N
     end_token = tl.minimum(end_block * BLOCK_N, prompt_len)
     # Stepping by tokens, not by a block index: the two forms compile to code of
@@ -291,28 +282,27 @@ def _attend_prompt_blocks(
 
 @triton.jit
 def _attend_decode_steps(
-    q_values,  # [BLOCK_M, BLOCK_D], the tile's queries of one query head
-    k_buffer,  # [kv_slots, kv_heads, HEAD_DIM], the layer's K cache
-    v_buffer,  # [kv_slots, kv_heads, HEAD_DIM], the layer's V cache
-    decode_slots,  # [BLOCK_M] pointers to the KV slots of each beam's generated tokens
-    first_step,  # decode steps to attend: [first_step, end_step)
+    q_values,
+    k_buffer,
+    v_buffer,
+    decode_slots,
+    first_step,
     end_step,
     kv_head,
-    beam_mask,  # [BLOCK_M] bool, the tile's beams that exist
-    max_values,  # the softmax state so far, as attend_prompt_block documents it
+    beam_mask,
+    max_values,
     normalizers,
     accumulator,
-    softmax_scale_log2,  # softmax_scale * log2(e), for exp2
-    stride_k_slot,  # k_buffer.stride(0); all strides are in elements
-    stride_k_head,  # k_buffer.stride(1)
-    stride_v_slot,  # v_buffer.stride(0)
-    stride_v_head,  # v_buffer.stride(1)
+    softmax_scale_log2,
+    stride_k_slot,
+    stride_k_head,
+    stride_v_slot,
+    stride_v_head,
     HEAD_DIM: tl.constexpr,
-    BLOCK_D: tl.constexpr,  # HEAD_DIM rounded up to a power of 2
-    INT64_KV_OFFSETS: tl.constexpr,  # False needs every K/V element offset < 2^31
+    BLOCK_D: tl.constexpr,
+    INT64_KV_OFFSETS: tl.constexpr,
 ):
-    """Each beam of a tile attends the tokens it generated at decode steps
-    [first_step, end_step), one step at a time. Returns the softmax state after."""
+    """Attend decode steps [first_step, end_step); returns the softmax state."""
     dim_offsets = tl.arange(0, BLOCK_D)
     kv_mask = beam_mask[:, None] & (dim_offsets < HEAD_DIM)[None, :]
     negative_infinity = -float("inf")
@@ -353,35 +343,34 @@ def _attend_decode_steps(
 
 @triton.jit
 def attend_tile(
-    q,  # [rows, q_heads, HEAD_DIM]
-    k_buffer,  # [kv_slots, kv_heads, HEAD_DIM], the layer's K cache
-    v_buffer,  # [kv_slots, kv_heads, HEAD_DIM], the layer's V cache
-    req_to_token,  # [pool rows, max context] int32, the KV slot of each token
-    req_pool_indices,  # [rows] int32 or int64, each row's pool row
-    seq_lens,  # [rows] int32 or int64; only the leaders' are read
-    tiles,  # the layout's tiles
+    q,
+    k_buffer,
+    v_buffer,
+    req_to_token,
+    req_pool_indices,
+    seq_lens,
+    tiles,
     tile_idx,
     q_head,
-    work_start,  # work units to attend: [work_start, work_end), clipped to the tile's
+    work_start,
     work_end,
-    softmax_scale_log2,  # softmax_scale * log2(e), for exp2
-    stride_q_row,  # q.stride(0); all strides are in elements
-    stride_q_head,  # q.stride(1)
-    stride_k_slot,  # k_buffer.stride(0)
-    stride_k_head,  # k_buffer.stride(1)
-    stride_v_slot,  # v_buffer.stride(0)
-    stride_v_head,  # v_buffer.stride(1)
-    stride_req_to_token,  # req_to_token.stride(0)
-    Q_PER_KV: tl.constexpr,  # query heads per KV head
+    softmax_scale_log2,
+    stride_q_row,
+    stride_q_head,
+    stride_k_slot,
+    stride_k_head,
+    stride_v_slot,
+    stride_v_head,
+    stride_req_to_token,
+    Q_PER_KV: tl.constexpr,
     HEAD_DIM: tl.constexpr,
-    BLOCK_M: tl.constexpr,  # beams per tile
-    BLOCK_N: tl.constexpr,  # prompt tokens per block
-    BLOCK_D: tl.constexpr,  # HEAD_DIM rounded up to a power of 2
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
     TILE_FIELDS: tl.constexpr,
     INT64_KV_OFFSETS: tl.constexpr,  # False needs every K/V element offset < 2^31
 ):
-    """Attend one tile for one query head over its work units [work_start, work_end).
-    Returns (rows, beam_mask, max_values, normalizers, accumulator)."""
+    """Attend work units [work_start, work_end) of a tile: its prompt blocks, then its decode steps."""
     kv_head = q_head // Q_PER_KV
     beam_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, BLOCK_D)
@@ -405,8 +394,7 @@ def attend_tile(
         beam_mask=beam_mask, BLOCK_M=BLOCK_M, BLOCK_D=BLOCK_D
     )
 
-    # The first work units are the prompt's blocks; its KV slots are in the
-    # leader's pool row.
+    # The prompt's KV slots are in the leader's pool row.
     num_prompt_blocks = tl.cdiv(prompt_len, BLOCK_N)
     leader_pool_row = tl.load(req_pool_indices + leader_row).to(tl.int64)
     max_values, normalizers, accumulator = _attend_prompt_blocks(
@@ -433,8 +421,7 @@ def attend_tile(
         INT64_KV_OFFSETS=INT64_KV_OFFSETS,
     )
 
-    # The following work units are the decode steps; a beam's generated tokens
-    # follow the prompt in the beam's own pool row.
+    # A beam's generated tokens follow the prompt in the beam's own pool row.
     decode_len = tl.load(seq_lens + leader_row).to(tl.int32) - prompt_len
     beam_pool_rows = tl.load(req_pool_indices + rows, mask=beam_mask, other=0).to(
         tl.int64
@@ -466,41 +453,40 @@ def attend_tile(
 @triton.jit
 def _variable_width_shared_context_kernel(
     q,  # [rows, q_heads, HEAD_DIM]; only the real rows are read
-    k_buffer,  # [kv_slots, kv_heads, HEAD_DIM], the layer's K cache
-    v_buffer,  # [kv_slots, kv_heads, HEAD_DIM], the layer's V cache
-    req_to_token,  # [pool rows, max context] int32, the KV slot of each token
-    req_pool_indices,  # [rows] int32 or int64, each row's pool row
+    k_buffer,
+    v_buffer,
+    req_to_token,
+    req_pool_indices,
     seq_lens,  # [rows] int32 or int64; only the leaders' are read
-    tile_count,  # [1] int32, the batch's tiles
-    row_count,  # [1] int32, the batch's real rows
-    tiles,  # [tiles, TILE_FIELDS] int32, see the module docstring
+    tile_count,
+    row_count,
+    tiles,
     output,  # like q; every row is written: attention, or zeros in padding rows
-    softmax_scale,  # float, scales q.k before the softmax
-    num_rows,  # q.shape[0]
-    stride_q_row,  # q.stride(0); all strides are in elements
-    stride_q_head,  # q.stride(1)
-    stride_k_slot,  # k_buffer.stride(0)
-    stride_k_head,  # k_buffer.stride(1)
-    stride_v_slot,  # v_buffer.stride(0)
-    stride_v_head,  # v_buffer.stride(1)
-    stride_req_to_token,  # req_to_token.stride(0)
-    stride_out_row,  # output.stride(0)
-    stride_out_head,  # output.stride(1)
-    Q_PER_KV: tl.constexpr,  # query heads per KV head
-    HEAD_DIM: tl.constexpr,  # q.shape[2]
-    BLOCK_M: tl.constexpr,  # beams per tile, the value the layout was built with
-    BLOCK_N: tl.constexpr,  # prompt tokens per block
-    BLOCK_D: tl.constexpr,  # HEAD_DIM rounded up to a power of 2
+    softmax_scale,
+    num_rows,
+    stride_q_row,
+    stride_q_head,
+    stride_k_slot,
+    stride_k_head,
+    stride_v_slot,
+    stride_v_head,
+    stride_req_to_token,
+    stride_out_row,
+    stride_out_head,
+    Q_PER_KV: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
     TILE_FIELDS: tl.constexpr,
     WHOLE_TILE: tl.constexpr,
 ):
-    """Program (p, q_head) attends tiles p, p + programs_per_head, ... for one
-    query head, each from its first prompt token to its last generated token."""
+    """Program (p, q_head) attends tiles p, p + programs_per_head, ... for one query head."""
     program = tl.program_id(0)
     q_head = tl.program_id(1)
     programs_per_head = tl.num_programs(0)
     dim_offsets = tl.arange(0, BLOCK_D)
-    # exp2 is cheaper than exp: fold log2(e) into the scale.
+    # exp2 is cheaper than exp.
     softmax_scale_log2 = softmax_scale * 1.4426950408889634
 
     num_tiles = tl.load(tile_count)
@@ -531,7 +517,7 @@ def _variable_width_shared_context_kernel(
             BLOCK_N=BLOCK_N,
             BLOCK_D=BLOCK_D,
             TILE_FIELDS=TILE_FIELDS,
-            # 64-bit K/V offsets for any cache; the stream-K kernel picks per cache.
+            # 64-bit offsets for any cache; the stream-K kernel picks per cache.
             INT64_KV_OFFSETS=True,
         )
         store_output(
@@ -562,8 +548,7 @@ def _variable_width_shared_context_kernel(
 
 
 def _programs_per_head(q_heads: int) -> int:
-    """Programs per query head, the grid's first axis: about _PROGRAMS_PER_SM per
-    SM. It depends on the device and the model only, so a graph keeps it."""
+    """Depends on the device and the model only, so a graph keeps it."""
     return max(1, triton.cdiv(_PROGRAMS_PER_SM * current_arch().num_sms, q_heads))
 
 
@@ -609,20 +594,19 @@ def check_variable_width_inputs(
 
 
 def shared_context_attention_variable_width(
-    q: torch.Tensor,  # [rows, q_heads, head_dim], float16 or bfloat16
-    k_buffer: torch.Tensor,  # [kv_slots, kv_heads, head_dim], the dtype of q
+    q: torch.Tensor,
+    k_buffer: torch.Tensor,
     v_buffer: torch.Tensor,
-    req_to_token: torch.Tensor,  # [pool rows, max context] int32, each token's KV slot
-    req_pool_indices: torch.Tensor,  # [rows] int32 or int64, each row's pool row
-    seq_lens: torch.Tensor,  # [rows] int32 or int64
-    tile_count: torch.Tensor,  # with row_count and tiles: the layout's parts
+    req_to_token: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    tile_count: torch.Tensor,
     row_count: torch.Tensor,
     tiles: torch.Tensor,
     *,
     softmax_scale: float,
 ) -> torch.Tensor:
-    """Attention of every beam of every request in one launch, for any beam widths.
-    Returns the output, shaped like `q`; rows past the layout's real rows are zeros."""
+    """Rows past the layout's real rows of the output are zeros."""
     check_variable_width_inputs(
         q=q,
         k_buffer=k_buffer,

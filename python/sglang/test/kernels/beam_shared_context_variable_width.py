@@ -1,5 +1,4 @@
-"""A decode batch for the variable-width shared-context attention kernels, with its
-FP32 reference: per row, plain softmax attention over the row's own KV slots."""
+"""A decode batch for the variable-width kernels, with its FP32 reference."""
 
 import math
 from types import SimpleNamespace
@@ -15,14 +14,14 @@ from sglang.srt.beam_search.shared_context_attention_variable_width import (
     build_variable_width_metadata,
 )
 
-# Split costs that force how the stream-K plan places its ranges, whatever the
-# batch: between (tile, head) pairs, or as equal ranges, which splits pairs.
+# Split costs that force the stream-K plan's ranges between (tile, head) pairs, or
+# as equal ranges.
 NEVER_SPLIT = 1 << 20
 ALWAYS_SPLIT = -(1 << 20)
 
 
 def stream_k_split_cost(split_cost_units):
-    """Build stream-K plans with this split cost instead of the measured one."""
+    """Plan with this split cost instead of the measured one."""
     return patch.object(
         beam_shared_context_variable_width_stream_k,
         "_SPLIT_COST_UNITS",
@@ -31,13 +30,12 @@ def stream_k_split_cost(split_cost_units):
 
 
 def _kv_buffers(*, num_slots, first_slot, kv_heads, head_dim, device):
-    """Random K and V for the cache's slots [first_slot, first_slot + num_slots)."""
     used_slots = torch.randn(
         num_slots, kv_heads, head_dim, dtype=torch.bfloat16, device=device
     )
     if not first_slot:
         return used_slots, torch.randn_like(used_slots)
-    # One tensor serves as both K and V, to halve what the unused slots take.
+    # One tensor as both K and V halves the memory of a large offset.
     kv_buffer = torch.empty(
         (first_slot + num_slots, kv_heads, head_dim),
         dtype=torch.bfloat16,
@@ -48,8 +46,7 @@ def _kv_buffers(*, num_slots, first_slot, kv_heads, head_dim, device):
 
 
 def _fp32_reference(q, k_buffer, v_buffer, row_slots, softmax_scale):
-    """Per row, plain softmax attention in FP32 over the KV slots of the row's
-    tokens; row_slots[row] lists them."""
+    """Plain softmax attention in FP32 over the KV slots row_slots[row]."""
     q_per_kv = q.shape[1] // k_buffer.shape[1]
     reference = torch.empty(q.shape, dtype=torch.float32, device=q.device)
     for row, slots in enumerate(row_slots):
@@ -73,20 +70,14 @@ def variable_width_case(
     max_context=1024,
     seed=0,
 ):
-    """A decode batch of beam requests, one per entry of `widths`.
-
-    Rows are laid out as the scheduler does: one leader row per group, then each
-    group's member rows. A member's req_to_token row repeats the leader's prompt
-    slots and holds its own decode slots; every row of a group has the leader's
-    length. The KV slots are `num_slots` slots of the cache from `first_slot` on.
-    Returns the batch view the metadata builder reads, the kernel inputs and the
-    FP32 reference.
-    """
+    """One beam request per entry of `widths`, rows laid out as the scheduler does:
+    leaders first, then each group's members. Returns the batch view the metadata
+    builder reads, the kernel inputs and the FP32 reference."""
     torch.manual_seed(seed)
     device = torch.device("cuda")
     num_groups = len(widths)
     num_rows = sum(widths)
-    # Each row's pool row: scattered, and with spare pool rows left unused.
+    # Scattered pool rows, with spares unused.
     pool_rows = torch.randperm(num_rows + 16, device=device)[:num_rows]
     req_to_token = torch.zeros(
         (num_rows + 16, max_context), dtype=torch.int32, device=device
@@ -108,7 +99,6 @@ def variable_width_case(
             )
             next_slot += decode_len
             seq_lens[row] = prompt_len + decode_len
-        # Member rows are counted from the first row after the leaders.
         entries.append(
             BeamTailEntry(
                 group=SimpleNamespace(prompt_len=prompt_len),
@@ -159,9 +149,7 @@ def variable_width_case(
 
 
 def build_case_metadata(case, *, stream_k, num_ctas=None):
-    """A case's layout from the host's builder, as serving builds it. With
-    `stream_k` the layout carries the stream-K plan, for a grid of `num_ctas` CTAs
-    (default: the device's)."""
+    """The layout as serving builds it; `num_ctas` defaults to the device's."""
     grid = None
     if stream_k:
         grid = StreamKGrid(
@@ -173,10 +161,8 @@ def build_case_metadata(case, *, stream_k, num_ctas=None):
 
 
 def forward_variable_width_attention(tensors, metadata):
-    """One layer's shared-context attention through serving's entry point, on a
-    case's tensors (or on a graph's own, which carry the same fields). The kernel
-    is the one the layout was built for: stream-K if it holds a plan. Returns
-    [rows, q_heads, head_dim]."""
+    """Serving's entry point on a case's or a graph's tensors; stream-K if the
+    layout holds a plan. Returns [rows, q_heads, head_dim]."""
     num_rows, q_heads, head_dim = tensors.q.shape
     plan_entries = metadata.parts.plan.numel()
     stream_k_grid = None
@@ -215,14 +201,9 @@ def forward_variable_width_attention(tensors, metadata):
 
 
 def assert_rows_match_reference(output, reference, max_row_error=0.01):
-    """Every row's error against the FP32 reference stays below max_row_error of
-    the row, both taken as the RMS over the row's heads and dims.
-
-    Measured on the batches of these tests (prompts of 1 to 5,000 tokens, both
-    kernels): 0.16% to 0.27% of a row, from the kernels' bf16 arithmetic. A
-    row's magnitude falls with its prompt's length, which an absolute tolerance
-    cannot follow.
-    """
+    """Each row's RMS error stays below max_row_error of the row's RMS. Measured on
+    these tests' batches: 0.16% to 0.27%. Relative, since a row's magnitude falls
+    with its prompt's length."""
     error = (output.float() - reference).flatten(1).square().mean(dim=1).sqrt()
     scale = reference.flatten(1).square().mean(dim=1).sqrt()
     worst = int((error / scale).argmax())
