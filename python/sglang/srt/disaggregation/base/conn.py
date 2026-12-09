@@ -78,6 +78,7 @@ class KVArgs:
     host_kv_item_lens: Optional[List[int]] = None
     # Decode-owned host KV pool exported for same-node NIXL transfers.
     local_shm_pool: Optional[MLATokenToKVPoolHost] = None
+    requires_host_drain: bool = False
     host_state_data_ptrs: Optional[List[List[int]]] = None
     host_state_data_lens: Optional[List[List[int]]] = None
     host_state_item_lens: Optional[List[List[int]]] = None

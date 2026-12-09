@@ -901,6 +901,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
+        kv_args.requires_host_drain = self.scheduler.enable_hisparse
 
         attn_tp_size = get_parallel().attn_tp_size
         kv_args.engine_rank = self.tp_rank % (attn_tp_size)

@@ -173,6 +173,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr.system_dp_rank = 0
         mgr.local_ip = "127.0.0.1"
         mgr.rank_port = 12345
+        mgr.enable_deferred_decode_kv_release = True
         # Target-only prefill: knows it injects no draft KV.
         mgr.spec_kv_layout = {}
         mgr.transfer_backend = "mooncake"

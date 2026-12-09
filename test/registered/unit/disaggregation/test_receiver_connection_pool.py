@@ -90,6 +90,7 @@ def _fetching_receiver(connection_pool):
         connection_pool=connection_pool,
         connection_lock=threading.Lock(),
         is_mla_backend=False,
+        kv_args=SimpleNamespace(requires_host_drain=False),
     )
     receiver.bootstrap_addr = "prefill:8998"
     receiver.bootstrap_room = 1
@@ -122,6 +123,39 @@ class TestReceiverConnectionPool(CustomTestCase):
             connection_pool["prefill:8998_0_0_0"],
             receiver._connection_pool_entries["prefill:8998_0_0_0"],
         )
+
+    def test_host_receive_requires_active_drain_on_every_prefill_rank(self):
+        """Missing or disabled remote ACK support must fail before host publish."""
+        for required, active in (
+            (True, True),
+            (True, False),
+            (True, None),
+            (False, None),
+        ):
+            with self.subTest(required=required, active=active):
+                rows = [
+                    {
+                        "rank_ip": "10.0.0.1",
+                        "rank_port": 2001,
+                        "drain_ack_enabled": True,
+                    },
+                    {"rank_ip": "10.0.0.2", "rank_port": 2002},
+                ]
+                if active is not None:
+                    rows[1]["drain_ack_enabled"] = active
+                receiver = _fetching_receiver({"prefill:8998_0_0_0": rows})
+                receiver.conclude_state = None
+                receiver.kv_mgr.kv_args = SimpleNamespace(requires_host_drain=required)
+                receiver.kv_mgr.record_failure = Mock()
+                receiver.kv_mgr.update_status = Mock()
+                receiver._setup_bootstrap_infos()
+                if required and active is not True:
+                    self.assertEqual(receiver.conclude_state, KVPoll.Failed)
+                    self.assertIsNone(receiver.bootstrap_infos)
+                    self.assertFalse(receiver.kv_mgr.connection_pool)
+                else:
+                    self.assertEqual(receiver.bootstrap_infos, rows)
+                    receiver.kv_mgr.record_failure.assert_not_called()
 
     @patch("sglang.srt.disaggregation.common.conn.time.time", return_value=3.0)
     def test_waiting_timeout_invalidates_cached_generation(self, _mock_time):

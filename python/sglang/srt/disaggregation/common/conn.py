@@ -233,6 +233,7 @@ class PrefillServerInfo:
 class PrefillRankInfo:
     rank_ip: str
     rank_port: int
+    drain_ack_enabled: Optional[bool] = None
 
     def __post_init__(self):
         self.rank_ip = str(self.rank_ip)
@@ -2193,6 +2194,7 @@ class CommonKVManager(BaseKVManager):
             "system_dp_rank": self.system_dp_rank,
             "rank_ip": self.local_ip,
             "rank_port": self.rank_port,
+            "drain_ack_enabled": self.enable_deferred_decode_kv_release is True,
             "page_size": self.kv_args.page_size,
             "kv_cache_dtype": self.kv_cache_dtype_str,
             "transfer_backend": self.transfer_backend,
@@ -3397,6 +3399,19 @@ class CommonKVReceiver(BaseKVReceiver):
             all_bootstrap_infos.extend(self.bootstrap_infos)
 
         self.bootstrap_infos = all_bootstrap_infos
+        if getattr(self.kv_mgr.kv_args, "requires_host_drain", False) is True and any(
+            info.get("drain_ack_enabled") is not True for info in self.bootstrap_infos
+        ):
+            self.kv_mgr.record_failure(
+                self.bootstrap_room,
+                "HiSparse host receive requires active drain acknowledgments from "
+                "every prefill rank. Enable deferred decode KV release on prefill "
+                "and use a peer version that advertises this capability.",
+            )
+            self.conclude_state = KVPoll.Failed
+            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+            self.invalidate_cached_bootstrap_infos()
+            self.bootstrap_infos = None
 
     def invalidate_cached_bootstrap_infos(self) -> None:
         with self.kv_mgr.connection_lock:
@@ -3853,6 +3868,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         system_dp_rank = data["system_dp_rank"]
         rank_ip = data["rank_ip"]
         rank_port = int(data["rank_port"])
+        drain_ack_enabled = data.get("drain_ack_enabled")
+        if drain_ack_enabled is not None and type(drain_ack_enabled) is not bool:
+            return web.Response(text="drain_ack_enabled must be a boolean", status=400)
         page_size = int(data["page_size"])
         kv_cache_dtype = data["kv_cache_dtype"]
         kv_layout = data.get("kv_layout")
@@ -3967,6 +3985,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             tp_group_table[pp_rank] = PrefillRankInfo(
                 rank_ip=rank_ip,
                 rank_port=rank_port,
+                drain_ack_enabled=drain_ack_enabled,
             )
 
         expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
@@ -4072,7 +4091,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 status=404,
             )
 
-        return web.json_response(dataclasses.asdict(bootstrap_info), status=200)
+        payload = dataclasses.asdict(bootstrap_info)
+        if bootstrap_info.drain_ack_enabled is None:
+            payload.pop("drain_ack_enabled")
+        return web.json_response(payload, status=200)
 
     async def _handle_register_dp_rank(self, request: web.Request):
         data = await request.json()

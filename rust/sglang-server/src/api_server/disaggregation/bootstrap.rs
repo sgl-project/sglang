@@ -29,6 +29,8 @@ const ROOM_SHARD_COUNT: usize = 64;
 struct PrefillRankInfo {
     rank_ip: String,
     rank_port: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drain_ack_enabled: Option<bool>,
 }
 
 /// Python's (`PrefillServerInfo`).
@@ -226,6 +228,8 @@ struct Route {
     rank_ip: String,
     #[serde(deserialize_with = "parse_int")]
     rank_port: i64,
+    #[serde(default)]
+    drain_ack_enabled: Option<bool>,
     #[serde(deserialize_with = "parse_int")]
     page_size: i64,
     #[serde(default)]
@@ -331,6 +335,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             PrefillRankInfo {
                 rank_ip: body.rank_ip.clone(),
                 rank_port: body.rank_port,
+                drain_ack_enabled: body.drain_ack_enabled,
             },
         );
         topo.registered_count += 1;
@@ -692,6 +697,28 @@ mod tests {
             rank,
             serde_json::json!({"rank_ip": "10.0.0.1", "rank_port": 17000})
         );
+
+        for enabled in [
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::Value::Null,
+        ] {
+            let body = put_route(serde_json::json!({"drain_ack_enabled": enabled}));
+            assert_eq!(request(addr, "PUT", "/route", Some(&body)).0, 200);
+            let (status, body) = request(
+                addr,
+                "GET",
+                "/route?prefill_dp_rank=0&prefill_cp_rank=0&target_tp_rank=0&target_pp_rank=0",
+                None,
+            );
+            assert_eq!(status, 200);
+            let rank: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if enabled.is_null() {
+                assert!(rank.get("drain_ack_enabled").is_none());
+            } else {
+                assert_eq!(rank["drain_ack_enabled"], enabled);
+            }
+        }
 
         // Unknown rank → 404 (ready, but no such entry).
         let (status, _) = request(
