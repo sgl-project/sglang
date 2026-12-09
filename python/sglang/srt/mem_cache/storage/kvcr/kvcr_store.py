@@ -235,10 +235,6 @@ class KVCRStore(HiCacheStorage):
         if unknown:
             logger.warning("KVCR ignores unknown extra-config keys: %s", unknown)
         self._remote_hint = _bool_option(self._extra, "enable_remote_hint")
-        # Count a router-hinted peer page as present for trailing pools too, as
-        # for full pages. A wrong guess costs one discarded prefetch: hybrid
-        # prefetches are all-or-nothing, as they already are for a hinted full
-        # page that misses. An off switch until router hints carry trailing state.
         self._fetch_hinted_trailing = _bool_option(
             self._extra, "fetch_hinted_trailing", default=True
         )
@@ -1091,11 +1087,9 @@ class KVCRStore(HiCacheStorage):
         for transfer in required:
             status = statuses.get(id(transfer))
             trailing = None
-            # FETCHABLE only means a router hint named the logical page; it
-            # does not prove the peer holds this pool's checkpoint, which the
-            # inventory does not advertise. fetch_hinted_trailing (on by
-            # default) trusts the hint anyway; off, trailing pools count only
-            # local hits.
+            # FETCHABLE: a hint named the page, so a peer may hold it. Trailing
+            # pools trust that unless fetch_hinted_trailing is off; a wrong
+            # guess discards the hybrid prefetch, as for a full page.
             accepted = (QueryStatus.HIT, QueryStatus.FETCHABLE)
             if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                 trailing = max(1, len(transfer.keys or []))

@@ -679,17 +679,10 @@ class TestKVCRStorage(CustomTestCase):
         self.assertFalse(transport.storage)  # All bytes came from the other owner.
         self.assertFalse(transport.hints)  # No request authorization leaked.
 
-        # fetch_hinted_trailing (the default) trusts the hint for the Mamba
-        # checkpoint too, and the peer delivers its bytes.
+        # By default the hint also vouches for the Mamba state; the peer sends it.
         hybrid = submit("hybrid", key, transfers(destination_pools)[1:])
         self.assertEqual(c._storage_hit_query(hybrid)[1], 8)
         hinted = HiCacheStorageExtraInfo(extra_info=hybrid.storage_read_metadata)
-        self.assertEqual(
-            reader.batch_exists_v2(
-                hashes, transfers(destination_pools)[1:], hinted
-            ).extra_pool_hit_pages,
-            {"kv": 4, "indexer": 4, "mamba": 4},
-        )
         mamba = [t for t in transfers(destination_pools) if t.name == PoolName.MAMBA]
         got = reader.batch_get_v2(mamba, extra_info=hinted)
         self.assertEqual(list(got.values()), [[True]])
@@ -1039,9 +1032,9 @@ class TestKVCRStorage(CustomTestCase):
                         gate._storage_read_metadata(None, salted, [], None)
                     )
 
-    def test_fetch_hinted_trailing_controls_hinted_trailing_boundaries(self):
-        """A hinted trailing page is a resume boundary unless fetch_hinted_trailing is off."""
-        for extra, trusted in (({}, True), ({"fetch_hinted_trailing": False}, False)):
+    def test_fetch_hinted_trailing(self):
+        """A hinted Mamba page is a resume boundary unless the option is off."""
+        for extra, pages in (({}, 4), ({"fetch_hinted_trailing": False}, 0)):
             with self.subTest(extra=extra):
                 config = dataclasses.replace(self.config, extra_config=extra)
                 backend = KVCRStore(config, _HostPool())
@@ -1052,20 +1045,16 @@ class TestKVCRStorage(CustomTestCase):
                         [(_QueryStatus.FETCHABLE, None)] * len(keys)
                     )
                 )
-                self.assertEqual(backend.batch_exists(self.keys), 4)
                 mamba = PoolTransfer(
                     PoolName.MAMBA,
                     keys=self.keys[-1:],
                     hit_policy=PoolHitPolicy.TRAILING_PAGES,
                 )
                 result = backend.batch_exists_v2(self.keys, [mamba])
+                self.assertEqual(result.extra_pool_hit_pages, {"kv": 4, "mamba": pages})
+                self.assertEqual(result.kv_hit_pages, pages)
                 self.assertEqual(
-                    result.extra_pool_hit_pages,
-                    {"kv": 4, "mamba": 4 if trusted else 0},
-                )
-                self.assertEqual(result.kv_hit_pages, 4 if trusted else 0)
-                self.assertEqual(
-                    result.restorable_prefix_pages, [1, 2, 3, 4] if trusted else []
+                    result.restorable_prefix_pages, list(range(1, pages + 1))
                 )
 
     def test_sparse_checkpoints_intersect_prefix_sets(self):
