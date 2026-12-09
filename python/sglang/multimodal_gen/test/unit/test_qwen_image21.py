@@ -94,6 +94,26 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 
 
+@pytest.mark.parametrize(
+    "image_size,world_size,sharded",
+    [
+        ((2048, 2048), 8, True),
+        ((2048, 2048), 4, True),
+        ((1024, 1024), 8, False),
+        ((2048, 2048), 1, False),
+    ],
+)
+def test_vae_auto_decode_shards_large_images(image_size, world_size, sharded):
+    from sglang.multimodal_gen.configs.models.vaes.base import (
+        should_use_spatial_shard_parallel_decode,
+    )
+
+    config = QwenImage21VAEConfig()
+    ratio = config.arch_config.spatial_compression_ratio
+    z = torch.empty(1, 4, 1, image_size[0] // ratio, image_size[1] // ratio)
+    assert should_use_spatial_shard_parallel_decode(config, z, world_size) is sharded
+
+
 @pytest.fixture
 def qwen21_server_args():
     return SimpleNamespace(

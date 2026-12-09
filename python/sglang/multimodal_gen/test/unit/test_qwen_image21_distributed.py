@@ -159,7 +159,9 @@ def test_vae_spatial_shard_matches_full_decode(height, residual, dtype):
     torch.manual_seed(42)
     reference = (
         AutoencoderKLQwenImage21(
-            QwenImage21VAEConfig(arch_config=arch, load_encoder=False)
+            QwenImage21VAEConfig(
+                arch_config=arch, load_encoder=False, use_parallel_decode=False
+            )
         )
         .cuda()
         .eval()
