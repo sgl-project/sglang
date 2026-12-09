@@ -896,17 +896,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         manager.set_cuda_graph_variant(variant)
         return variant
 
-    @staticmethod
     def _get_attention_variant_manager(
-        attn_backend, forward_mode
+        self, attn_backend, forward_mode
     ) -> Optional[CudaGraphVariantManager]:
+        # Draft graphs are not keyed by backend variants, and the multi-step
+        # draft backends are not AttentionBackend subclasses with this hook.
+        if self.model_runner.is_draft_worker:
+            return None
         return attn_backend.get_cuda_graph_variant_manager(forward_mode)
 
-    @staticmethod
-    def _set_backend_attention_variant(attn_backend, forward_mode, variant) -> None:
-        manager = DecodeCudaGraphRunner._get_attention_variant_manager(
-            attn_backend, forward_mode
-        )
+    def _set_backend_attention_variant(
+        self, attn_backend, forward_mode, variant
+    ) -> None:
+        manager = self._get_attention_variant_manager(attn_backend, forward_mode)
         if manager is not None:
             manager.set_cuda_graph_variant(variant)
 
@@ -1595,9 +1597,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward_batch, attn_backend, pp_proxy_tensors = self.capture_prepare(
             bs, num_tokens=num_tokens
         )
-        self._set_backend_attention_variant(
-            attn_backend, self.capture_forward_mode, backend_attention_variant
-        )
+        if backend_attention_variant is not None:
+            self._set_backend_attention_variant(
+                attn_backend, self.capture_forward_mode, backend_attention_variant
+            )
 
         # All setup hooks below read get_attn_backend() (TboForwardBatchPreparer,
         # DeepEP adapter, …) so they must run inside the same ForwardContext

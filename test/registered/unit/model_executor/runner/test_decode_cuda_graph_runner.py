@@ -68,8 +68,8 @@ def _make_fake_self(capture_bs):
 
 
 def test_attention_graph_variant_hook_is_optional():
-    backend = AttentionBackend()
-    assert DecodeCudaGraphRunner._get_attention_variant_manager(backend, None) is None
+    runner = _make_runner(DecodeCudaGraphRunner, is_draft_worker=False)
+    assert runner._get_attention_variant_manager(AttentionBackend(), None) is None
 
 
 def test_backend_attention_variant_keeps_model_and_logits_variants_independent():
@@ -92,16 +92,25 @@ def test_backend_attention_variant_keeps_model_and_logits_variants_independent()
 
 
 def test_backend_attention_variant_selects_and_installs_before_metadata_prep():
-    runner = object.__new__(DecodeCudaGraphRunner)
     variant = ("split", 2)
     manager = mock.Mock()
     manager.select_cuda_graph_variant.return_value = variant
     backend = SimpleNamespace(get_cuda_graph_variant_manager=lambda mode: manager)
-    runner.attn_backend = backend
     batch = SimpleNamespace(forward_mode="decode")
+
+    runner = _make_runner(DecodeCudaGraphRunner, is_draft_worker=False)
+    runner.attn_backend = backend
     assert runner._resolve_backend_attention_variant(batch, 32) == variant
     manager.select_cuda_graph_variant.assert_called_once_with(batch, 32)
     manager.set_cuda_graph_variant.assert_called_once_with(variant)
+
+    # A draft runner never keys its graphs by a backend variant.
+    manager.reset_mock()
+    draft = _make_runner(DecodeCudaGraphRunner, is_draft_worker=True)
+    draft.attn_backend = backend
+    assert draft._resolve_backend_attention_variant(batch, 32) is None
+    manager.select_cuda_graph_variant.assert_not_called()
+    manager.set_cuda_graph_variant.assert_not_called()
 
 
 def test_metadata_glue_key_separates_backend_attention_variants():
@@ -236,7 +245,7 @@ class TestAttentionVariantSizes(CustomTestCase):
                 runner.capture_bs, runner.compile_bs = [1, 2, 4], []
                 runner.captured_req_width, runner.record_nolora_graph = 7, False
                 runner.model_runner = SimpleNamespace(
-                    model=None, device="cpu", gpu_id=0
+                    model=None, device="cpu", gpu_id=0, is_draft_worker=False
                 )
                 runner.attn_backend = AttentionBackend()
                 runner.capture_forward_mode = None
@@ -269,6 +278,60 @@ class TestAttentionVariantSizes(CustomTestCase):
                 for bs, label in replays.items():
                     replayed = runner._resolve_attention_variant(long_batch, bs)
                     self.assertEqual(replayed, label, bs)
+
+
+class TestDraftCaptureWithMultiStepBackend(CustomTestCase):
+    """EAGLE and Frozen-KV MTP draft runners capture through the shared loop with
+    a multi-step draft backend, which has no graph-variant hook."""
+
+    def test_draft_capture_runs_without_backend_variants(self):
+        import contextlib
+
+        from sglang.srt.layers.attention.flashinfer_backend import (
+            FlashInferMultiStepDraftBackend,
+        )
+        from sglang.srt.layers.attention.triton_backend import (
+            TritonMultiStepDraftBackend,
+        )
+        from sglang.srt.layers.attention.trtllm_mha_backend import (
+            TRTLLMHAAttnMultiStepDraftBackend,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        for backend_cls in (
+            TritonMultiStepDraftBackend,
+            FlashInferMultiStepDraftBackend,
+            TRTLLMHAAttnMultiStepDraftBackend,
+        ):
+            with self.subTest(backend=backend_cls.__name__):
+                runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+                runner.capture_bs, runner.compile_bs = [1, 2], []
+                runner.captured_req_width, runner.record_nolora_graph = 1, False
+                runner.model_runner = SimpleNamespace(
+                    model=None, device="cpu", gpu_id=0, is_draft_worker=True
+                )
+                runner.attn_backend = backend_cls.__new__(backend_cls)
+                runner.capture_forward_mode = ForwardMode.DECODE
+                runner.ragged_verify_mode = False
+                runner.attention_graph_variants = None
+                runner.attention_variant_sizes = None
+                captured = []
+                runner.capture_one_shape = lambda bs, forward, *variants: (
+                    captured.append((bs, variants))
+                )
+                runner.backend = SimpleNamespace(
+                    prepare_capture_forward=lambda *a, **k: contextlib.nullcontext()
+                )
+                with (
+                    mock.patch.object(
+                        mod,
+                        "get_parallel",
+                        return_value=SimpleNamespace(tp_rank=1, tp_group=None),
+                    ),
+                    mock.patch.object(mod, "get_available_gpu_memory", return_value=0),
+                ):
+                    runner._capture_one_stream()
+                self.assertEqual(captured, [(2, (None, None)), (1, (None, None))])
 
 
 class TestRaggedVerifyLayoutPerTier(CustomTestCase):
