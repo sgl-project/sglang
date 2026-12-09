@@ -718,6 +718,18 @@ class TestDecoupledHostLoopOnGlooRanks(CustomTestCase):
         # the others stay on each stage.
         self.assertGreater(len(ring), 5)
         self.assertLess(len(ring), len(results))
+        # The split is the script's: tokens come back for the ring-bound requests'
+        # batches and for no other.
+        ring_rids = {
+            req[1]
+            for reqs in _requests()[0].values()
+            for req in reqs
+            if isinstance(req, tuple) and req[3] == "ring"
+        }
+        self.assertEqual(
+            {e[2] for e in ring},
+            {e[2] for e in launches if ring_rids & set(e[3])},
+        )
         for event in ring:
             self.assertEqual(event[3], results[event[2]][3])
             self.assertEqual(event[3][0], event[2] * 100)
@@ -792,10 +804,11 @@ class TestDecoupledHostLoopOnGlooRanks(CustomTestCase):
         self.assertIn("PP batch layout mismatch", str(ctx.exception))
 
     def test_an_idle_pipeline_outlasts_the_group_timeout(self):
-        """No batch runs for three times the group's timeout while the first stage
-        is slow. A pop is called only where a message is due, so no stage raises
-        and each logs what it logs in lockstep."""
-        # Iterations 26 to 49 carry probes and verdict requests, and no batch.
+        """No batch is launched for more than twice the group's timeout while the
+        first stage is slow. A pop is called only where a message is due, so no
+        stage raises and each logs what it logs in lockstep."""
+        # The first stage launches a batch at iteration 28 and the next at 50: 21
+        # iterations of probes and verdict requests in between, 10.5 s with the naps.
         self._check_run(
             3, 0, False, timeout=timedelta(seconds=4), idle_nap=(26, 49, 0.5)
         )
