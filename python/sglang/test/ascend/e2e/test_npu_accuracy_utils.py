@@ -454,7 +454,16 @@ def _resolve_share_volume(core_api, namespace):
 
 
 def _build_deepswe_eval_env(
-    host, port, model, datasets, dataset_args, limit, timeout, api_key, metrics_dir
+    host,
+    port,
+    model,
+    datasets,
+    dataset_args,
+    limit,
+    timeout,
+    eval_batch_size,
+    api_key,
+    metrics_dir,
 ):
     env = {
         "DOCKER_HOST": "tcp://127.0.0.1:2375",
@@ -463,6 +472,8 @@ def _build_deepswe_eval_env(
         "DEEPSWE_MODEL": model,
         "DEEPSWE_DATASETS": ",".join(datasets),
         "DEEPSWE_LIMIT": str(limit),
+        # Concurrent DeepSWE tasks; each one runs its own Docker environment.
+        "DEEPSWE_EVAL_BATCH_SIZE": str(eval_batch_size),
         "DEEPSWE_TIMEOUT": str(timeout),
         "DEEPSWE_API_KEY": api_key,
         "HF_ENDPOINT": os.environ.get("HF_ENDPOINT") or "https://hf-mirror.com",
@@ -490,12 +501,21 @@ def _build_deepswe_eval_env(
     return env
 
 
-def _build_deepswe_eval_pod(pod_name, namespace, env_vars, share_volume, share_sub_path):
+def _build_deepswe_eval_pod(
+    pod_name, namespace, env_vars, share_volume, share_sub_path, eval_batch_size
+):
     from kubernetes import client as k8s
 
     dind_args = ["--storage-driver=overlay2"]
     for mirror in DEEPSWE_DIND_REGISTRY_MIRRORS:
         dind_args.extend(["--registry-mirror", mirror])
+
+    # Each concurrent task runs its own ``docker compose build`` plus agent
+    # container inside this cgroup, so the CPU/IO budget has to grow with the
+    # eval batch size (2 CPU made a single Dockerfile step take ~10 minutes).
+    # Keep the request modest so the pod still schedules, but let it burst.
+    dind_cpu = max(8, 4 * eval_batch_size)
+    dind_memory = f"{max(8, 4 * eval_batch_size)}Gi"
 
     dind_container = k8s.V1Container(
         name="dind",
@@ -519,12 +539,9 @@ def _build_deepswe_eval_pod(pod_name, namespace, env_vars, share_volume, share_s
             # agent trajectory, reward.txt or model.patch.
             k8s.V1VolumeMount(name="share", mount_path="/root/.cache"),
         ],
-        # Nested build containers inherit this cgroup, and the per-task
-        # ``docker compose build`` (apt + ~80 uv packages) is CPU/IO bound:
-        # 2 CPU made each Dockerfile step take ~10 minutes. Keep the request
-        # modest so the pod still schedules, but let it burst.
         resources=k8s.V1ResourceRequirements(
-            requests={"cpu": "2", "memory": "4Gi"}, limits={"cpu": "8", "memory": "8Gi"}
+            requests={"cpu": "2", "memory": "4Gi"},
+            limits={"cpu": str(dind_cpu), "memory": dind_memory},
         ),
     )
     eval_container = k8s.V1Container(
@@ -672,6 +689,7 @@ def run_evalscope_on_x86_pod(
     datasets,
     dataset_args=None,
     limit=100000,
+    eval_batch_size=1,
     timeout=7200,
     api_key="EMPTY",
     metrics_dir=None,
@@ -693,6 +711,8 @@ def run_evalscope_on_x86_pod(
         dataset_args (dict): evalscope ``dataset_args`` (carries
             ``pier_agent_kwargs`` for ``deep_swe``).
         limit (int): Max number of tasks to evaluate.
+        eval_batch_size (int): Number of DeepSWE tasks evaluated concurrently
+            (each one runs its own Docker environment).
         timeout (int): Dataset-level timeout forwarded to evalscope (seconds).
         api_key (str): API key sent to the router (``EMPTY`` for SGLang).
         metrics_dir (str): Shared-PVC directory for the eval report.
@@ -720,10 +740,24 @@ def run_evalscope_on_x86_pod(
     pod_name = _deepswe_eval_pod_name()
     share_volume, share_sub_path = _resolve_share_volume(core_api, namespace)
     env_vars = _build_deepswe_eval_env(
-        host, port, model, datasets, dataset_args, limit, timeout, api_key, metrics_dir
+        host,
+        port,
+        model,
+        datasets,
+        dataset_args,
+        limit,
+        timeout,
+        eval_batch_size,
+        api_key,
+        metrics_dir,
     )
     pod = _build_deepswe_eval_pod(
-        pod_name, namespace, env_vars, share_volume, share_sub_path
+        pod_name,
+        namespace,
+        env_vars,
+        share_volume,
+        share_sub_path,
+        eval_batch_size,
     )
 
     logger.info(
@@ -731,7 +765,8 @@ def run_evalscope_on_x86_pod(
         f"kubernetes.io/arch={DEEPSWE_EVAL_NODE_ARCH}, "
         f"image={DEEPSWE_EVAL_IMAGE}, dind={DEEPSWE_DIND_IMAGE}, "
         f"dind_mirrors={list(DEEPSWE_DIND_REGISTRY_MIRRORS)}, "
-        f"datasets={datasets}, limit={limit}, timeout={timeout}s, "
+        f"datasets={datasets}, limit={limit}, "
+        f"eval_batch_size={eval_batch_size}, timeout={timeout}s, "
         f"api_url={env_vars['DEEPSWE_API_URL']}, metrics_dir={metrics_dir}"
     )
     try:
@@ -920,6 +955,7 @@ def run_evalscope_with_retry(
                 datasets=self.datasets,
                 dataset_args=self.dataset_args,
                 limit=self.limit,
+                eval_batch_size=self.eval_batch_size,
                 timeout=self.timeout,
                 metrics_dir=os.environ.get("METRICS_DATA_FILE"),
             )

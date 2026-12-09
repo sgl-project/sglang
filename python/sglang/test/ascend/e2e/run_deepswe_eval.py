@@ -13,6 +13,7 @@ Config is passed in through environment variables by
 * ``DEEPSWE_DATASETS``  comma separated dataset list (default ``deep_swe``)
 * ``DEEPSWE_DATASET_ARGS``  JSON blob forwarded as evalscope ``dataset_args``
 * ``DEEPSWE_LIMIT``     number of tasks to evaluate
+* ``DEEPSWE_EVAL_BATCH_SIZE``  number of DeepSWE tasks evaluated concurrently
 * ``DEEPSWE_TIMEOUT``   dataset-level timeout forwarded to evalscope
 * ``DEEPSWE_API_KEY``   API key sent to the router (``EMPTY``)
 * ``METRICS_DATA_FILE`` shared-PVC directory for the evalscope report
@@ -184,8 +185,11 @@ def build_config():
             name for name in os.environ.get("DEEPSWE_DATASETS", "deep_swe").split(",")
             if name
         ],
-        # One Docker environment per task.
-        "eval_batch_size": 1,
+        # Evalscope drives samples through a thread pool sized by this value;
+        # every DeepSWE sample runs its own Docker environment, so it is also
+        # the number of concurrent compose builds + agent containers inside
+        # the dind sidecar.
+        "eval_batch_size": int(os.environ.get("DEEPSWE_EVAL_BATCH_SIZE", "1")),
         "limit": int(os.environ.get("DEEPSWE_LIMIT", "10")),
         "timeout": int(os.environ.get("DEEPSWE_TIMEOUT", "7200")),
         "work_dir": os.path.join(metrics_dir, "deepswe_evalscope"),

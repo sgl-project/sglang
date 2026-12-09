@@ -235,11 +235,15 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_DeepSWE(
     model_config = None
     datasets = ["deep_swe"]
     dataset_args = DEEPSWE_DATASET_ARGS
-    # One Docker environment per task.
-    eval_batch_size = 1
-    # Smoke budget: raise to 113 for the full DeepSWE suite once the baseline
-    # is calibrated and the workflow timeout is sized for it.
-    limit = 1
+    # Evaluate this many DeepSWE tasks concurrently; each one runs its own
+    # Docker environment inside the eval pod's dind sidecar (the dind CPU and
+    # memory limits scale with this value).
+    eval_batch_size = 4
+    # One parallel wave of 4 tasks: ~2h wall clock (the agent budget alone is
+    # 5400s), which fits the multi-node "Run test" step (timeout-minutes: 300).
+    # Raise together with eval_batch_size only after measuring the per-task
+    # build + agent time.
+    limit = 4
     # dataset-level timeout forwarded to evalscope (task verifier 1800s + agent
     # 5400s, plus image pulls).
     timeout = 7200
