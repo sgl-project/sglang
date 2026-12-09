@@ -21,6 +21,9 @@ register_amd_ci(
     nightly=True,
 )
 
+# Published MI355X sweep: SemiAnalysisAI/InferenceX actions run 43344632854.
+INFERENCEX_COMMIT = "7630bdc555256a9968edc0a30f631125fbc64a0a"
+
 
 # Not CustomTestCase: its CI retry would rerun a failed two-hour point and report
 # the second attempt's numbers as a pass.
@@ -31,6 +34,7 @@ class TestDeepSeekV41FlashAgentXMI35x(unittest.TestCase):
             self,
             config_key="dsv41flash-fp4-mi355x-sglang-agentic-dspark",
             title="DeepSeek-V4.1-Flash",
+            inferencex_commit=INFERENCEX_COMMIT,
         )
 
 

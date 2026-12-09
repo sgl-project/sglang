@@ -44,8 +44,6 @@ from sglang.utils import wait_for_http_ready
 
 INFERENCEX_REPO = "https://github.com/SemiAnalysisAI/InferenceX.git"
 INFERENCEX_COMMIT = "4538f1bc9784426ae92da31b7e8daae4ba637b84"
-# What InferenceX's benchmark workflow sets for every AgentX point.
-THINKING_MODE = "thinking_on"
 
 POINT = os.environ.get("AGENTX_POINT", "")
 SERVER_LAUNCH_TIMEOUT = 5400
@@ -57,8 +55,9 @@ KV_EVENTS_CONFIG = '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5
 
 SUMMARY_HEADER = (
     "| point | requests | total tok/s/GPU | output tok/s/GPU | p50 interactivity "
-    "(tok/s/user) | p50 TTFT (s) | p50 ITL (ms) | GPU cache hit |\n"
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+    "(tok/s/user) | p90 interactivity (tok/s/user) | p50 TTFT (s) | p50 ITL (ms) "
+    "| GPU cache hit |\n"
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n"
 )
 
 
@@ -74,9 +73,8 @@ def _checkout_inferencex(commit: str) -> Path:
     return root / "inferencex-e2e"
 
 
-def _matrix_entry(master: dict, point: str, label: str) -> tuple:
-    """``(scenario, entry, tp, dp_attention, dcp, conc)`` for ``point``
-    (``tp<N>[-dpa][-dcp<M>]-c<CONC>``)."""
+def _matrix_entry(entries: list[dict], point: str, label: str) -> dict:
+    """Select one published single-node AgentX point from the expanded sweep."""
     match = re.fullmatch(r"tp(\d+)(-dpa)?(?:-dcp(\d+))?-c(\d+)", point)
     if not match:
         raise ValueError(
@@ -84,78 +82,49 @@ def _matrix_entry(master: dict, point: str, label: str) -> tuple:
         )
     tp, dp_attention = int(match[1]), bool(match[2])
     dcp, conc = int(match[3] or 1), int(match[4])
-    entries = [
-        (scenario, entry)
-        for scenario in master["scenarios"]["agentic-coding"]
-        for entry in scenario["search-space"]
-        if entry["tp"] == tp
+    matches = [
+        entry
+        for entry in entries
+        if entry.get("tp") == tp
         and bool(entry.get("dp-attn")) == dp_attention
-        and entry.get("dcp-size", 1) == dcp
-        and conc in entry["conc-list"]
+        and (entry.get("dcp-size") or 1) == dcp
+        and entry["conc"] == conc
     ]
-    if len(entries) != 1:
+    if len(matches) != 1:
         raise ValueError(f"{point} is not one point of {label}")
-    return *entries[0], tp, dp_attention, dcp, conc
+    return matches[0]
 
 
 def _bind_point(e2e: Path, config_key: str, commit: str, point: str) -> tuple:
-    """``(variant, recipe, environment)`` for ``point``, bound by InferenceX's planner."""
+    """Bind the same matrix row and recipe variant as the published sweep."""
     sys.path.insert(0, str(e2e))
-    from infx.matrix.generate import agentic_dram_offload_gb
-    from infx.matrix.validation import DEFAULT_AGENTIC_DURATION_SECONDS, srt_recipe_path
+    from infx.matrix.generate import generate_config_matrix
+    from infx.matrix.validation import DEFAULT_AGENTIC_DURATION_SECONDS
+    from infx.srt_slurm.generate import point_environment
     from infx.srt_slurm.single_node import select_recipe
     from infx.srt_slurm.synthetic_acceptance import build_overrides
     from infx.srt_slurm.variants import expand_variants
 
-    master = yaml.safe_load((e2e / "configs" / "amd-master.yaml").read_text())
-    master = master[config_key]
-    scenario, entry, tp, dp_attention, dcp, conc = _matrix_entry(
-        master=master, point=point, label=f"{config_key} at InferenceX {commit}"
-    )
-    # The host-DRAM budget InferenceX's matrix gives a KV-offload point; 0 otherwise.
-    total_cpu_dram_gb, _ = agentic_dram_offload_gb(
-        scenario,
-        entry,
-        master["runner"],
+    entries = generate_config_matrix(
+        [config_key],
+        yaml.safe_load((e2e / "configs" / "amd-master.yaml").read_text()),
         yaml.safe_load((e2e / "configs" / "runners.yaml").read_text()),
+        scenario_types=["agentic-coding"],
+        eval_mode="none",
+        root=e2e,
     )
-    offload_backend = entry.get("kv-offload-backend")
-    # The inputs InferenceX's benchmark template gives a single-node AgentX point.
-    environment = {
-        "IMAGE": master["image"],
-        "MODEL": master["model"],
-        "MODEL_PREFIX": master["model-prefix"],
-        "FRAMEWORK": master["framework"],
-        "PRECISION": master["precision"],
-        "TP": str(tp),
-        # A row without ep, or with ep: null, runs EP 1 as InferenceX's matrix does.
-        "EP_SIZE": str(entry.get("ep") or 1),
-        "PP_SIZE": "1",
-        "DCP_SIZE": str(dcp),
-        "PCP_SIZE": "1",
-        "DP_ATTENTION": "true" if dp_attention else "false",
-        "GPU_COUNT": str(tp),
-        "CONC": str(conc),
-        "SPEC_DECODING": entry["spec-decoding"],
-        "KV_OFFLOADING": entry["kv-offloading"],
-        "KV_OFFLOAD_BACKEND": offload_backend["name"] if offload_backend else "",
-        "KV_OFFLOAD_BACKEND_METADATA": (
-            json.dumps(offload_backend) if offload_backend else ""
-        ),
-        "TOTAL_CPU_DRAM_GB": str(total_cpu_dram_gb),
-        "IS_AGENTIC": "1",
-        "SCENARIO_TYPE": "agentic-coding",
-        "IS_MULTINODE": "false",
-        "DISAGG": "false",
-        "RUN_EVAL": "false",
-        "EVAL_ONLY": "false",
-        "THINKING_MODE": THINKING_MODE,
-        "DURATION": str(DEFAULT_AGENTIC_DURATION_SECONDS),
-        "AIPERF_EXPERIMENTAL_FAST": "0",
-    }
-    path = e2e / srt_recipe_path(False, master["srt-recipe-dir"], entry["srt-recipe"])
+    entry = _matrix_entry(entries, point, f"{config_key} at InferenceX {commit}")
+    environment = point_environment(entry)
+    environment.update(
+        SCENARIO_TYPE=entry["scenario-type"],
+        IS_MULTINODE="false",
+        DISAGG="false",
+        KV_OFFLOAD_BACKEND=(entry.get("kv-offload-backend") or {}).get("name", ""),
+        DURATION=str(DEFAULT_AGENTIC_DURATION_SECONDS),
+        AIPERF_EXPERIMENTAL_FAST="0",
+    )
     variant, recipe = select_recipe(
-        str(path), environment, root=e2e, expand=expand_variants
+        str(e2e / entry["srt-recipe"]), environment, root=e2e, expand=expand_variants
     )
     _apply_srtctl_overrides(
         recipe=recipe,
@@ -259,6 +228,15 @@ def _server_launch(recipe: dict) -> tuple:
     """``(model, served_model_name, other_args, env)`` of the recipe's sglang worker."""
     role = recipe["roles"]["agg"]
     args = dict(role["args"])
+    # Older InferenceX images selected the AMD monokernel with the backend flag.
+    if args.get("monokernel-backend") == "amd":
+        del args["monokernel-backend"]
+        args["enable-amd-monokernel"] = True
+    # In these recipes the old DP size shards attention within TP. Leaving it
+    # on the command line would also launch that many independent replicas.
+    if args.pop("enable-dp-attention", False):
+        dp_size = args.pop("data-parallel-size", 1)
+        args["attn-dp-size"] = args.pop("dp-size", dp_size)
     model = recipe["model"]["path"].removeprefix("hf:")
     served_model_name = args.pop("served-model-name", model)
     other_args = ["--served-model-name", served_model_name]
@@ -380,6 +358,11 @@ def _summary_row(point: str, aggregate: dict) -> str:
     latency = metrics.get("latency", {})
     per_gpu = metrics.get("throughput", {}).get("per_gpu", {})
     cache = aggregate.get("server_metrics", {}).get("cache", {})
+    # The published AgentX dashboard uses the reciprocal of p90 full-response ITL.
+    p90_itl = latency.get("full_response_itl", {}).get("p90")
+    p90_interactivity = (
+        1 / p90_itl if isinstance(p90_itl, (int, float)) and p90_itl > 0 else None
+    )
 
     def cell(value, fmt, scale=1):
         return format(value * scale, fmt) if isinstance(value, (int, float)) else "n/a"
@@ -389,6 +372,7 @@ def _summary_row(point: str, aggregate: dict) -> str:
         f"| {cell(per_gpu.get('total_tput_tps'), ',.0f')} "
         f"| {cell(per_gpu.get('output_tput_tps'), ',.1f')} "
         f"| {cell(latency.get('intvty', {}).get('p50'), '.1f')} "
+        f"| {cell(p90_interactivity, '.1f')} "
         f"| {cell(latency.get('ttft', {}).get('p50'), '.2f')} "
         f"| {cell(latency.get('itl', {}).get('p50'), '.2f', scale=1000)} "
         f"| {cell(cache.get('gpu_cache_hit_rate'), '.1%')} |\n"
