@@ -17,6 +17,40 @@ if TYPE_CHECKING:
 
 
 _GATHER_BLOCK_SIZE = 64
+_SPEC_COPY_MAX_BUCKETS = 256
+_SPEC_COPY_WORKSPACE: dict[torch.device, torch.Tensor] = {}
+
+
+def _spec_copy_workspace_bytes(batch: int, capacity: int) -> int:
+    """Byte size of the bucketed-copy scratch. Keep this in lockstep with spec_copy_layout."""
+
+    def place(cursor: int, nbytes: int) -> int:
+        return (cursor + nbytes + 15) & ~15
+
+    rows = batch * capacity
+    cursor = 0
+    cursor = place(cursor, rows * 8)  # raw host rows
+    cursor = place(cursor, rows * 4)  # raw device rows
+    cursor = place(cursor, rows * 8)  # address-sorted host rows
+    cursor = place(cursor, rows * 4)  # address-sorted device rows
+    cursor = place(cursor, batch * (_SPEC_COPY_MAX_BUCKETS + 1) * 4)
+    cursor = place(cursor, batch * 8)
+    cursor = place(cursor, batch * 8)
+    cursor = place(cursor, batch * 4)
+    cursor = place(cursor, 16)
+    return cursor
+
+
+def _take_spec_copy_workspace(
+    device: torch.device, batch: int, capacity: int
+) -> torch.Tensor:
+    """Reuse one device buffer across layers. The pointer stays stable for CUDA graph replay."""
+    need = _spec_copy_workspace_bytes(batch, capacity)
+    buf = _SPEC_COPY_WORKSPACE.get(device)
+    if buf is None or buf.device != device or buf.numel() < need:
+        buf = torch.empty(need, dtype=torch.uint8, device=device)
+        _SPEC_COPY_WORKSPACE[device] = buf
+    return buf
 
 
 class HiSparseSpecState(NamedTuple):
@@ -98,7 +132,10 @@ def load_cache_to_device_buffer_spec_mla(
     device_locs: torch.Tensor | None = None,
     host_binding: torch.Tensor | None = None,
 ) -> None:
-    """Resolve all speculative steps and swap unique misses in one launch pair.
+    """Resolve all speculative steps and swap unique misses.
+
+    Gather claims each unique miss. A 6-CTA kernel then copies those rows in
+    host-address order, and commit installs them into the hot buffer.
 
     Optional miss-plan outputs use the same protocol as the single-step HiSparse
     kernel, so shared-index layers can replay only the Host-to-GPU copies with
@@ -184,6 +221,9 @@ def load_cache_to_device_buffer_spec_mla(
         empty = torch.empty(0)
         miss_src = miss_dst = miss_count = empty
 
+    workspace_capacity = min(
+        SPEC_SWAP_MAX_OCCURRENCES, state.scratch_state.size(1) // 5
+    )
     module = _jit_spec_module(
         item_size_bytes,
         _GATHER_BLOCK_SIZE,
@@ -194,9 +234,12 @@ def load_cache_to_device_buffer_spec_mla(
         device_locs is not None,
         host_binding is not None,
         # Draft and verification reuse metadata without changing its hash layout.
-        min(SPEC_SWAP_MAX_OCCURRENCES, state.scratch_state.size(1) // 5),
+        workspace_capacity,
     )
     empty_device = torch.empty(0, device=device_buffer.device)
+    copy_workspace = _take_spec_copy_workspace(
+        device_buffer.device, top_k_tokens.size(0), workspace_capacity
+    )
 
     module.load_cache_to_device_buffer_spec(
         top_k_tokens,
@@ -219,6 +262,7 @@ def load_cache_to_device_buffer_spec_mla(
         miss_count,
         device_locs if device_locs is not None else empty_device,
         host_binding if host_binding is not None else empty_device,
+        copy_workspace,
     )
 
 
