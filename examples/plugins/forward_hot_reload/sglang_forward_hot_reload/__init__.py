@@ -140,18 +140,27 @@ def restore_forward(engine) -> dict:
     return _call(engine, "plugin_restore_forward")
 
 
-def set_recapture_shapes(engine, decode_bs: list[int] | None = None) -> dict:
-    """Capture decode graphs only at ``decode_bs`` from now on.
+def set_recapture_shapes(
+    engine,
+    decode_bs: list[int] | None = None,
+    prefill_tokens: list[int] | None = None,
+) -> dict:
+    """Capture decode graphs only at ``decode_bs``, and prefill graphs only at
+    ``prefill_tokens``, from now on.
 
-    ``decode_bs`` must be some of the batch sizes the engine launched with; the
-    original forward is recaptured at them at once, and every later swap and
-    restore uses them, which makes each faster. A batch replays the next larger
+    Each must be some of the sizes the engine launched with; the original
+    forward is recaptured at them at once, and every later swap and restore
+    uses them, which makes each faster. A batch replays the next larger
     captured size (or runs eager above the largest), so the sizes should cover
     the batches being measured. ``None`` goes back to the launch configuration.
-    The result's ``decode_bs`` is what the decode runner captured.
+    The result's ``decode_bs`` and ``prefill_tokens`` are what the runners
+    captured.
     """
     return _call(
         engine,
         "plugin_set_recapture_shapes",
         decode_bs=None if decode_bs is None else [int(size) for size in decode_bs],
+        prefill_tokens=(
+            None if prefill_tokens is None else [int(n) for n in prefill_tokens]
+        ),
     )

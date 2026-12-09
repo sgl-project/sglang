@@ -192,12 +192,17 @@ class TestPublicHelpers(unittest.TestCase):
     def test_recapture_shapes_use_namespaced_method(self):
         engine = FakeEngine()
         plugin.set_recapture_shapes(engine, decode_bs=(8, 1))
+        plugin.set_recapture_shapes(engine, prefill_tokens=(256,))
         plugin.set_recapture_shapes(engine)
         self.assertEqual(
-            [(method, kwargs["decode_bs"]) for method, kwargs in engine.calls],
             [
-                ("plugin_set_recapture_shapes", [8, 1]),
-                ("plugin_set_recapture_shapes", None),
+                (method, kwargs["decode_bs"], kwargs["prefill_tokens"])
+                for method, kwargs in engine.calls
+            ],
+            [
+                ("plugin_set_recapture_shapes", [8, 1], None),
+                ("plugin_set_recapture_shapes", None, [256]),
+                ("plugin_set_recapture_shapes", None, None),
             ],
         )
 
