@@ -605,11 +605,19 @@ def test_cutedsl_gdn_single_batch_parity(state_dtype: torch.dtype):
         A_log, dt_bias, q, k, v, a, b, state_triton, indices, scale
     )
 
-    atol = 1e-2 if state_dtype == torch.float32 else 2e-2
-    rtol = 1e-2 if state_dtype == torch.float32 else 2e-2
-    torch.testing.assert_close(out_cutedsl, out_triton, atol=atol, rtol=rtol)
+    state_atol, state_rtol = {
+        torch.float32: (1e-4, 1e-4),
+        torch.bfloat16: (2e-2, 2e-2),
+        torch.float16: (5e-3, 1e-2),
+    }[state_dtype]
     torch.testing.assert_close(
-        state_cutedsl[0].float(), state_triton[0].float(), atol=atol, rtol=rtol
+        out_cutedsl.float(),
+        out_triton.float(),
+        atol=max(1e-3, state_atol),
+        rtol=max(1e-2, state_rtol),
+    )
+    torch.testing.assert_close(
+        state_cutedsl[0], state_triton[0], atol=state_atol, rtol=state_rtol
     )
     torch.testing.assert_close(state_cutedsl[1:], untouched_ref, atol=0, rtol=0)
 
