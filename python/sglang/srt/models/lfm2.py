@@ -393,17 +393,23 @@ class Lfm2BidirectionalShortConv(Lfm2ShortConv):
         if seq_lens is None:
             seq_lens = forward_batch.extend_seq_lens.detach().cpu().tolist()
         max_len = max(seq_lens)
-        padded = Bx.new_zeros((len(seq_lens), max_len, Bx.shape[-1]))
-
-        offset = 0
-        for batch_idx, seq_len in enumerate(seq_lens):
-            seq_len = int(seq_len)
-            end = offset + seq_len
-            padded[batch_idx, :seq_len] = Bx[offset:end]
-            offset = end
+        batch_shape = (len(seq_lens), max_len, Bx.shape[-1])
+        uniform_batch = Bx.shape[0] == len(seq_lens) * max_len and all(
+            seq_len == max_len for seq_len in seq_lens
+        )
+        if uniform_batch:
+            conv_input = Bx.reshape(batch_shape)
+        else:
+            conv_input = Bx.new_zeros(batch_shape)
+            offset = 0
+            for batch_idx, seq_len in enumerate(seq_lens):
+                seq_len = int(seq_len)
+                end = offset + seq_len
+                conv_input[batch_idx, :seq_len] = Bx[offset:end]
+                offset = end
 
         conv_out = F.conv1d(
-            padded.transpose(1, 2),
+            conv_input.transpose(1, 2),
             weight=self.conv_weight.unsqueeze(1),
             bias=self.conv_bias,
             padding=self.conv_kernel // 2,
@@ -415,15 +421,19 @@ class Lfm2BidirectionalShortConv(Lfm2ShortConv):
             conv_out = F.pad(conv_out, (0, max_len - conv_out.shape[-1]))
         conv_out = conv_out.transpose(1, 2)
 
-        unpadded = Bx.new_empty(Bx.shape)
-        offset = 0
-        for batch_idx, seq_len in enumerate(seq_lens):
-            seq_len = int(seq_len)
-            end = offset + seq_len
-            unpadded[offset:end] = conv_out[batch_idx, :seq_len]
-            offset = end
+        if uniform_batch:
+            gated = (C_gate.reshape(batch_shape) * conv_out).reshape_as(Bx)
+        else:
+            unpadded = Bx.new_empty(Bx.shape)
+            offset = 0
+            for batch_idx, seq_len in enumerate(seq_lens):
+                seq_len = int(seq_len)
+                end = offset + seq_len
+                unpadded[offset:end] = conv_out[batch_idx, :seq_len]
+                offset = end
+            gated = C_gate * unpadded
 
-        output, _ = self.out_proj(C_gate * unpadded)
+        output, _ = self.out_proj(gated)
         return output
 
 
