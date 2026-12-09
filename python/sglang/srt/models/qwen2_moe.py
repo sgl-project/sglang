@@ -38,7 +38,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.distributed import (
     get_pp_indices,
 )
-from sglang.srt.environ import envs
+from sglang.srt.environ import QwenMoeFinalizeGateMode, envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_rope_config
@@ -494,6 +494,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self._mega_intermediate_size = config.moe_intermediate_size
         self._mega_hidden_size = config.hidden_size
         self._router_quant_overlap_spec = None
+        self._finalize_gate_mode = envs.SGLANG_OPT_QWEN_MOE_FINALIZE_GATE_MODE.get()
 
     def get_moe_weights(self):
         return [
@@ -993,7 +994,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     ) -> bool:
         num_tokens, hidden_dim = hidden_states.shape
         return (
-            use_fused_gate
+            self._finalize_gate_mode != QwenMoeFinalizeGateMode.OFF
+            and use_fused_gate
             and _is_cuda
             and hidden_states.dtype == torch.bfloat16
             and (
@@ -1173,7 +1175,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             defer_finalize=defer_finalize,
         )
         finalize_gated_shared = (
-            fused_finalize_gate and envs.SGLANG_OPT_MOE_FINALIZE_GATE_CUDA.get()
+            fused_finalize_gate
+            and self._finalize_gate_mode == QwenMoeFinalizeGateMode.CUDA
         )
         fold_shared_gate = finalize_gated_shared and self._gated_shared_expert_ready()
         gate_shared_output = defer_finalize or (

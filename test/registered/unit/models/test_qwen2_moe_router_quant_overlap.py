@@ -488,10 +488,12 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         self.assertIs(out, hs)
         self.assertEqual(len(calls), 1)
 
-    def test_can_fuse_finalize_gate_guards_a2a_and_torch_compile(self):
+    def test_can_fuse_finalize_gate_guards_opt_in_a2a_and_torch_compile(self):
+        from sglang.srt.environ import QwenMoeFinalizeGateMode
         from sglang.srt.layers.moe.topk import TopKOutputFormat
 
         moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)
+        moe._finalize_gate_mode = QwenMoeFinalizeGateMode.TRITON
         moe.num_experts = 256
         moe.topk = SimpleNamespace(
             topk_config=SimpleNamespace(
@@ -519,6 +521,14 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                     hs, use_fused_gate=True, defer_finalize=False
                 )
             )
+            # Without the opt-in the layer keeps inline finalize.
+            moe._finalize_gate_mode = QwenMoeFinalizeGateMode.OFF
+            self.assertFalse(
+                moe._can_fuse_finalize_gate(
+                    hs, use_fused_gate=True, defer_finalize=False
+                )
+            )
+            moe._finalize_gate_mode = QwenMoeFinalizeGateMode.TRITON
             moe.moe_a2a_backend = SimpleNamespace(is_none=lambda: False)
             self.assertFalse(
                 moe._can_fuse_finalize_gate(
