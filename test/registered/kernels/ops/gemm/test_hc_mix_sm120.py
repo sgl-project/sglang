@@ -17,8 +17,11 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
 
-if not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)):
-    pytest.skip("SM120 required", allow_module_level=True)
+# A marker, not pytest.skip(): the suite runs this file as a script.
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)),
+    reason="SM120 required",
+)
 
 
 def _reference_mix(
@@ -96,6 +99,7 @@ def test_hc_mix_sm120_cuda_graph(rows: int):
 _SM120_HC_KERNELS = [
     ("sglang.kernels.ops.gemm.hc_mix_sm120", "hc_norm_mix_sm120"),
     ("sglang.kernels.ops.gemm.hc_mix_sm120", "hc_mix_sm120"),
+    ("sglang.kernels.ops.gemm.hc_boundary_sm120", "hc_boundary_sm120"),
 ]
 
 
