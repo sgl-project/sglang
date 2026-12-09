@@ -7,7 +7,6 @@ import torch
 from compressed_tensors.quantization import QuantizationStrategy
 
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz, scaled_fp8_quant
-from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
     FlashInferTrtllmFp8MoeQuantInfo,
@@ -26,13 +25,18 @@ from sglang.srt.layers.quantization.fp8_utils import (
     can_use_xpu_fp8_moe,
     normalize_e4m3fn_to_e4m3fnuz,
 )
+from sglang.srt.layers.quantization.marlin_utils_fp8 import (
+    check_lora_marlin_fp8_moe_layer,
+    prepare_moe_fp8_layer_for_marlin,
+)
 from sglang.srt.layers.quantization.utils import (
     all_close_1d,
     per_tensor_dequantize,
     swap_w13_to_w31,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_hip, is_xpu
+from sglang.srt.utils import is_sail, is_xpu
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -43,9 +47,9 @@ if TYPE_CHECKING:
 
 __all__ = ["CompressedTensorsW8A8Fp8MoE"]
 
-_is_hip = is_hip()
 _is_xpu = is_xpu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_is_sail = is_sail()
+_use_aiter = use_aiter()
 
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
@@ -58,7 +62,11 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
     def __init__(self, weight_quant, input_quant):
         self.weight_quant = weight_quant
         self.input_quant = input_quant
-        self.use_flashinfer_trtllm = get_moe_runner_backend().is_flashinfer_trtllm()
+        # The runner configured for the model this method is built for.
+        self._configured_runner_backend = get_moe_runner_backend()
+        self.use_flashinfer_trtllm = (
+            self._configured_runner_backend.is_flashinfer_trtllm()
+        )
 
         per_tensor = (
             self.weight_quant.strategy == QuantizationStrategy.TENSOR
@@ -82,6 +90,8 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 "For FP8 Fused MoE layer, we require either per tensor or "
                 "channelwise, dynamic per token quantization."
             )
+        # lora_marlin: the LoRA MoE runner serves the experts W8A16 from Marlin tiles.
+        self.use_marlin = get_moe_runner_backend().is_lora_marlin()
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -98,6 +108,11 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         **extra_weight_attrs,
     ):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
+
+        if self.use_marlin:
+            check_lora_marlin_fp8_moe_layer(
+                params_dtype, with_bias=extra_weight_attrs.get("with_bias", False)
+            )
 
         params_dtype = torch.float8_e4m3fn
 
@@ -248,6 +263,19 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             layer.w2_input_scale = None
 
     def process_weights_after_loading(self, layer: torch.nn.Module | FusedMoE) -> None:
+        if self.use_marlin:
+            # No activation scales or gate/up requant in W8A16: repack before any fold.
+            block_size = [1, 128]
+            if self.weight_quant.strategy == QuantizationStrategy.TENSOR:
+                # Per-expert or per-gate/up-half scale.
+                block_size = [layer.intermediate_size_per_partition, 128]
+            elif self.block_quant:
+                block_size = self.weight_block_size
+            prepare_moe_fp8_layer_for_marlin(
+                layer, block_size, torch.bfloat16, scales="weight_scale"
+            )
+            return
+
         # Fp8 moe kernels require a single activation scale.
         # We take the max of all the scales in case they differ.
         if self.static_input_scales:
@@ -360,7 +388,22 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
     ):
         self.moe_runner_config = moe_runner_config
         moe_runner_backend = get_moe_runner_backend()
-        if moe_runner_backend.is_auto() or (
+        # The SAIL engines' selection rules (DeepEP-family, opt-in) live with
+        # them in the SAIL package; this chain only places the result.
+        use_sail_deepgemm_for_a2a = False
+        use_sail_deepgemm_for_auto = False
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.moe.deepgemm_moe import (
+                deepgemm_moe_selected_for_a2a,
+                deepgemm_moe_selected_for_auto,
+            )
+
+            use_sail_deepgemm_for_a2a = deepgemm_moe_selected_for_a2a()
+            use_sail_deepgemm_for_auto = deepgemm_moe_selected_for_auto()
+
+        if use_sail_deepgemm_for_a2a:
+            moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
+        elif moe_runner_backend.is_auto() or (
             _is_xpu and moe_runner_backend.is_intel_xpu()
         ):
             if (
@@ -369,6 +412,11 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 and get_moe_a2a_backend().supports_aiter()
             ):
                 moe_runner_backend = MoeRunnerBackend.AITER
+            elif (
+                use_sail_deepgemm_for_auto
+                and self.weight_quant.strategy == QuantizationStrategy.CHANNEL
+            ):
+                moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
             else:
                 moe_runner_backend = MoeRunnerBackend.TRITON
 
@@ -377,9 +425,13 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             or moe_runner_backend.is_triton()
             or moe_runner_backend.is_flashinfer_trtllm()
             or moe_runner_backend.is_flashinfer_trtllm_routed()
+            # Only SAIL ships a DeepGEMM path for this scheme; elsewhere deep_gemm
+            # keeps falling through to the unhandled branch below.
+            or (_is_sail and moe_runner_backend.is_deep_gemm())
         ):
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
-        else:
+        elif not moe_runner_backend.is_lora():
+            # Under a lora_* runner the LoRA MoE runner owns the expert forward.
             raise ValueError(
                 "compressed-tensors FP8 MoE supports --moe-runner-backend auto, "
                 "aiter, triton, intel_xpu, flashinfer_trtllm and "
@@ -393,13 +445,12 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
     ) -> CombineInput:
 
         x = dispatch_output.hidden_states
-        topk_output = dispatch_output.topk_output
 
         moe_runner_config = self.moe_runner_config
 
         if (
             _is_xpu
-            and not get_moe_runner_backend().is_triton()
+            and not self._configured_runner_backend.is_triton()
             and self.weight_quant.strategy != QuantizationStrategy.CHANNEL
             and can_use_xpu_fp8_moe(moe_runner_config, self.weight_block_size)
         ):
@@ -407,7 +458,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
 
             from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
-            topk_weights, topk_ids, _ = topk_output
+            topk_weights, topk_ids, _ = dispatch_output.topk_output
             topk_weights, topk_ids = route_dropped_experts_to_local(
                 topk_weights=topk_weights, topk_ids=topk_ids
             )
@@ -481,7 +532,24 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 quant_info = self.get_triton_quant_info(layer)
             return self.runner.run(dispatch_output, quant_info)
         else:
-            return self.runner.run(dispatch_output, self.get_triton_quant_info(layer))
+            if self.runner.runner_backend.is_deep_gemm():
+                from sglang.srt.layers.moe.moe_runner.deep_gemm import (
+                    DeepGemmMoeQuantInfo,
+                )
+
+                quant_info = DeepGemmMoeQuantInfo(
+                    w13_weight=layer.w13_weight,
+                    w2_weight=layer.w2_weight,
+                    use_fp8=True,
+                    per_channel_quant=self.weight_quant.strategy
+                    == QuantizationStrategy.CHANNEL,
+                    w13_scale=layer.w13_weight_scale,
+                    w2_scale=layer.w2_weight_scale,
+                    block_shape=None,
+                )
+            else:
+                quant_info = self.get_triton_quant_info(layer)
+            return self.runner.run(dispatch_output, quant_info)
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:
         # Shared with FusedMoEWithLoRA so both runners use the same base quantization.
