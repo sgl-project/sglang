@@ -506,9 +506,8 @@ def test_sparse_mla_prefill_gfx950():
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 only")
 @pytest.mark.parametrize("splits", [None, 8])
 def test_sparse_mla_gfx950_reads_rows_past_2gib(splits):
-    """A KV pool over 2 GiB (Kimi-K3.1 serving pools are far larger) runs the gfx950
-    kernels, and a row past byte 2**31 reads the same as in a small pool: the same
-    rows at the top of the big pool give bitwise the same output and LSE."""
+    """A row past byte 2**31 of the KV pool reads what it reads in a small pool, so
+    the same rows at the top of a >2 GiB pool give bitwise the same output and LSE."""
     T, H, topk = 24, 12, 1000
     small, _ = _scaled_fp8_ds_mla_kv(_PREFILL_POOL, seed=7)
     big_rows = (1 << 31) // 656 + 2 * _PREFILL_POOL
