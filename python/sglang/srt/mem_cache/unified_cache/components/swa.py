@@ -725,6 +725,17 @@ class SWAComponent(TreeComponent):
             and not self.tree_core.enable_session_radix_cache
         )
 
+    def _spares_tail_window(self, node: UnifiedTreeNode, where: str) -> bool:
+        """Whether --enable-swa-tail-window-protection keeps ``node``'s window.
+        A failing check counts as no, so the walk goes on as without the policy."""
+        if not self._protects_tail_windows():
+            return False
+        try:
+            return holds_tail_window(node, self)
+        except Exception as e:
+            self.cache.warn_swa_tail_window_failure(where, e)
+            return False
+
     def _evict_device_next_node(
         self,
         tracker: dict[ComponentType, int],
@@ -732,46 +743,15 @@ class SWAComponent(TreeComponent):
         host_frees: dict[ComponentType, list[torch.Tensor]],
         cache_actions: list[CacheAction | ComponentAction],
     ) -> NodeId | InternalStateBackup | None:
-        if self._protects_tail_windows():
-            try:
-                return self._evict_device_step(
-                    tracker,
-                    device_frees,
-                    host_frees,
-                    cache_actions,
-                    back_up_tail_windows=True,
-                )
-            except AssertionError:
-                raise
-            except Exception as e:
-                # The step is retried without the policy.
-                self.cache.warn_swa_tail_window_failure("device eviction", e)
-        return self._evict_device_step(
-            tracker,
-            device_frees,
-            host_frees,
-            cache_actions,
-            back_up_tail_windows=False,
-        )
-
-    def _evict_device_step(
-        self,
-        tracker: dict[ComponentType, int],
-        device_frees: dict[ComponentType, list[torch.Tensor]],
-        host_frees: dict[ComponentType, list[torch.Tensor]],
-        cache_actions: list[CacheAction | ComponentAction],
-        *,
-        back_up_tail_windows: bool,
-    ) -> NodeId | InternalStateBackup | None:
         """Advance one device-eviction step and return a leaf, if selected.
 
         An internal tombstone is one complete step so the caller can apply its
         pending frees and recheck allocator capacity before the next mutation.
         If the previous node's eviction removed the cursor, the walk resumes
         from the partition sentinel with session refs on, else it restarts at
-        the LRU tail. With ``back_up_tail_windows`` a protected window (see
-        swa_tail_window.py) is backed up to host before its tombstone even
-        when the node's Full KV is already there.
+        the LRU tail. A protected window (see swa_tail_window.py) is backed up
+        to host before its tombstone even when the node's Full KV is already
+        there.
         """
         ct = self.component_type
         lru = self.tree_core.lru_lists[ct]
@@ -809,10 +789,7 @@ class SWAComponent(TreeComponent):
             and self.tree_core.has_swa_host_pool
             and cd.host_value is None
             and x.component_data[BASE_COMPONENT_TYPE].value is not None
-            and (
-                not x.backuped
-                or (back_up_tail_windows and holds_tail_window(x, self))
-            )
+            and (not x.backuped or self._spares_tail_window(x, "device eviction"))
         ):
             # Reserve the whole unbacked window, not just this victim, before
             # its best-effort host backup and resumed internal tombstone.
@@ -1594,7 +1571,9 @@ class SWAComponent(TreeComponent):
                 if x.id in skipped_ids:
                     x = x_next
                     continue
-                if skipped < skip_budget and holds_tail_window(x, self):
+                if skipped < skip_budget and self._spares_tail_window(
+                    x, "host eviction"
+                ):
                     skipped += len(cd.host_value)
                     skipped_ids.add(x.id)
                     x = x_next
