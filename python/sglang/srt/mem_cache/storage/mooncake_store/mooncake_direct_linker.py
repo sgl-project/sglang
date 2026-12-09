@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from sglang.kernels.ops.memory.scatter_ranges import scatter_ranges
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
@@ -29,6 +30,7 @@ from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
+    TransferReady,
     UnifiedCacheLinker,
 )
 from sglang.srt.runtime_context import (
@@ -141,6 +143,7 @@ def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> lis
 
 class MooncakeDirectLinker(UnifiedCacheLinker):
     supports_batched_lookup = True
+    mla_broadcaster: LinkerMLADedupBroadcaster | None = None
 
     def __init__(
         self,
@@ -276,11 +279,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             )
 
         self.register_buffers()
-        self.mla_broadcaster = None
         self.tp_group = tp_group
         self.broadcast_loads = {}
+        self.prefetch_broadcasts: dict[
+            CacheRequestHandle, tuple[dict[PoolName, torch.Tensor], TransferReady]
+        ] = {}
         if (
-            self.load_mode == "layer_wise"
+            self.load_mode in ("layer_wise", "prefetch")
+            and (self.load_mode != "prefetch" or params.attn_cp_size == 1)
             and server_args.enable_linker_mla_dedup
             and rank_replicated
             and tp_size > 1
@@ -294,9 +300,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             logger.info(
                 "MLA linker rank-0 loading enabled: tp_rank=%d/%d", tp_rank, tp_size
             )
+            if self.load_mode == "prefetch" and self.staging is None:
+                self.load_stream = device_module.Stream(device=self.device)
         self.layer_done_counter = LayerWiseLoadCounter(
             self.num_layers,
-            self._broadcast_loaded_layers if self.mla_broadcaster else None,
+            (
+                self._broadcast_loaded_layers
+                if self.load_mode == "layer_wise" and self.mla_broadcaster
+                else None
+            ),
         )
         self.pending_loads: dict[str, list[PoolTransfer]] = {}
         self.gc_frozen = False
@@ -470,6 +482,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return True
 
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
+        return self._submit_prefetch(transfers)
+
+    def prefetch_request(
+        self, request: CacheRequestHandle, transfers: list[PoolTransfer]
+    ) -> Future[bool] | None:
+        if self.mla_broadcaster is None or self.load_mode != "prefetch":
+            return self.prefetch(transfers)
+        return self._submit_prefetch(transfers, request)
+
+    def _submit_prefetch(
+        self, transfers: list[PoolTransfer], request: CacheRequestHandle | None = None
+    ) -> Future[bool] | None:
         if self.load_mode != "prefetch" or not self.load_thread.is_alive():
             return None
         expanded = self.pool_group.resolve_transfers(
@@ -479,9 +503,40 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return None
         self.freeze_gc_once()
         ready = self.record_transfer_ready()
-        future = Future()
+        future: Future[bool] = Future()
+        if request is not None:
+            self.prefetch_broadcasts[request] = (
+                {transfer.name: transfer.host_indices for transfer in expanded},
+                ready,
+            )
+            if not self.mla_broadcaster.is_src:
+                future.set_result(True)
+                return future
         self.load_queue.put((future, expanded, ready))
         return future
+
+    def finish_prefetch(self, request: CacheRequestHandle, *, publish: bool) -> None:
+        pending = self.prefetch_broadcasts.pop(request, None)
+        if not publish or pending is None:
+            return
+        indices, ready = pending
+        broadcaster = self.mla_broadcaster
+        stream = self.load_stream
+        try:
+            with device_module.stream(stream):
+                ready.wait(stream)
+                prepared = broadcaster.prepare_broadcast(indices, stream)
+                for layer in range(self.num_layers):
+                    broadcaster.broadcast_loaded_layer(layer, prepared)
+                done = device_module.Event()
+                done.record(stream)
+            # Scheduling may recycle these slots, while forward may read them.
+            device_module.current_stream().wait_event(done)
+            if self.forward_stream is not None:
+                self.forward_stream.wait_event(done)
+        except BaseException:
+            stream.synchronize()
+            raise
 
     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
         if self.staging is not None:
@@ -506,23 +561,38 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             finally:
                 self.storage.store.batch_get_session_end(keys)
             return True
-        for transfer in transfers:
-            keys, multiplier = self.storage._get_hybrid_page_component_keys(
-                list(transfer.keys), transfer
-            )
-            keys = self.storage._tag_keys(keys)
-            ptrs, sizes = self.storage._build_pool_buffer_meta(
-                self.pools[transfer.name],
-                transfer.host_indices,
-                keys,
-                multiplier,
-                None,
-            )
-            received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
-            # Require every byte of every layer, including short reads.
-            if list(received) != [sum(s) if isinstance(s, list) else s for s in sizes]:
-                return False
-        return True
+        futures = []
+        try:
+            if len(transfers) == 1:
+                return self._load_prefetch_pool(transfers[0])
+            for transfer in transfers:
+                futures.append(
+                    self.load_io_executor.submit(self._load_prefetch_pool, transfer)
+                )
+            # Observe every result even when another pool short-reads.
+            return all([future.result() for future in futures])
+        except Exception:
+            logger.exception("Mooncake prefetch pool read failed")
+            return False
+        finally:
+            wait(futures)
+
+    def _load_prefetch_pool(self, transfer: PoolTransfer) -> bool:
+        keys, multiplier = self.storage._get_hybrid_page_component_keys(
+            list(transfer.keys), transfer
+        )
+        keys = self.storage._tag_keys(keys)
+        ptrs, sizes = self.storage._build_pool_buffer_meta(
+            self.pools[transfer.name],
+            transfer.host_indices,
+            keys,
+            multiplier,
+            None,
+        )
+        received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
+        # Require every byte of every layer, including short reads.
+        expected = [sum(size) if isinstance(size, list) else size for size in sizes]
+        return list(received) == expected
 
     def cancel_queued_load(self, rid: str) -> bool:
         return self.pending_loads.pop(rid, None) is not None
@@ -984,6 +1054,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.load_queue.join()
         self.offload_queue.join()
         self.broadcast_loads.clear()
+        if self.load_mode == "prefetch" and self.mla_broadcaster is not None:
+            self.load_stream.synchronize()
+            self.prefetch_broadcasts.clear()
         while True:
             try:
                 self.offload_results.get_nowait()
