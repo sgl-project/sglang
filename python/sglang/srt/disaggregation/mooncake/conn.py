@@ -26,6 +26,7 @@ from sglang.srt.disaggregation.common.conn import (
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
 )
+from sglang.srt.disaggregation.common.header import has_wire_header
 from sglang.srt.disaggregation.common.legacy import (
     ABORT_ACK_TAG,
     ABORT_TAG,
@@ -34,12 +35,21 @@ from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
     ChunkReady,
+    Inbound,
     KvStatus,
     StagingReq,
     StagingRsp,
     Watermark,
+    WireAuxData,
+    WireChunkReady,
     WireError,
+    WireRegister,
+    WireStagingReq,
+    WireStagingRsp,
+    WireTransfer,
+    WireWatermark,
 )
+from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_COPY_BUFFERS_ALIGNED_16_KEY,
     STAGING_WATERMARK_WAIT_S,
@@ -84,6 +94,7 @@ from sglang.srt.disaggregation.mooncake.utils import (
     check_mooncake_custom_mem_pool_enabled,
 )
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
+from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
 from sglang.srt.disaggregation.mooncake.wire.legacy import (
     AuxData,
     DecodeInbound,
@@ -242,6 +253,8 @@ def _uses_flat_entry_layout(
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
+    supported_versions = {0: (0, 0), 1: (1, 1)}
+    wire_bodies = mooncake_v1.BODIES
 
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
@@ -274,6 +287,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         # Prefill only: decode peers by mooncake session id.
         self._peers: Dict[str, PeerBuffers] = {}
+        # Prefill only: the session id each decode rank (host, port) registered
+        # in hv1, whose messages name the rank by that address.
+        self._peer_sessions: Dict[Tuple[str, int], str] = {}
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         self.draft_kv_tensors = None
@@ -674,6 +690,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._staging_ctx.prefetch_sockets,
             requester_pp_rank=self.pp_rank,
             upto_tokens=upto_tokens,
+            encode_request=self.encode_to_decode,
         )
 
     def send_kvcache_staged(
@@ -2468,7 +2485,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         aux = AuxData(
             room=room, buffer_index=buffer_index, aux_index=aux_index, data=data
         )
-        frames = mooncake_legacy.encode_aux_data(aux)
+        version = self.peer_wire_version(remote, dst_port)
+        if version.header_ver == 0:
+            frames = mooncake_legacy.encode_aux_data(aux)
+        else:
+            body, blobs = mooncake_v1.encode_aux_data(aux)
+            frames = self.wire_codec.encode(body, version=version, blobs=blobs)
         self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
 
     def _on_aux_data(self, aux: AuxData) -> None:
@@ -3539,9 +3561,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     )
                                     break
 
-                            # Only the last chunk we need to send the aux data,
-                            # and from one rank per decode slot: the others
-                            # send KV pages (and their state) only.
+                            # Only the last chunk sends aux, from one rank per
+                            # decode slot. An earlier PP stage can leave it to
+                            # the last stage by omitting the aux index.
                             ret = (
                                 self.send_aux(
                                     req,
@@ -3549,7 +3571,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     target_rank_registration_info.dst_aux_ptrs,
                                     target_rank_registration_info.dst_aux_item_lens,
                                 )
-                                if self._is_aux_writer(
+                                if kv_chunk.prefill_aux_index is not None
+                                and self._is_aux_writer(
                                     dst_tp_rank=target_rank_registration_info.dst_tp_rank,
                                     dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                                 )
@@ -3708,12 +3731,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return
         try:
             na = NetworkAddress(notification.decode_ip, notification.decode_port)
-            # Deferred ACKs carry a rank; the feature-off wire format does not.
-            self._send_multipart_locked(
-                na.to_tcp(),
-                [ABORT_ACK_TAG, str(room).encode("ascii")],
-                is_ipv6=na.is_ipv6,
+            version = self.peer_wire_version(
+                notification.decode_ip, notification.decode_port
             )
+            if version.header_ver == 0:
+                # Deferred ACKs carry a rank; the feature-off legacy format does not.
+                frames = [ABORT_ACK_TAG, str(room).encode("ascii")]
+            else:
+                frames = self.wire_codec.encode(
+                    AbortAck(room=room, prefill_rank=self._prefill_unique_rank()),
+                    version=version,
+                )
+            self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
             logger.debug(
                 "Sent ABORT_ACK for room %s to %s:%s",
                 room,
@@ -3724,13 +3753,98 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             logger.debug("Failed to send ABORT_ACK for room %s: %s", room, exc)
 
     def _parse_prefill_inbound(self, msg: List[bytes]) -> Optional[PrefillInbound]:
-        """A message to this prefill rank; None or WireError when it is to be
-        dropped."""
-        return mooncake_legacy.parse_to_prefill(msg)
+        """A message to this prefill rank, as the handlers take it; None or
+        ValueError when it is to be dropped. Notes the
+        version the sending decode rank speaks, which replies to it use."""
+        if not has_wire_header(msg[0]):
+            body = mooncake_legacy.parse_to_prefill(msg)
+            self._note_sender_wire_version(body, LEGACY_WIRE)
+            return body
+        inbound = self.wire_codec.decode(msg)
+        self._note_sender_wire_version(inbound.body, inbound.version)
+        return self._from_versioned_to_prefill(inbound)
+
+    def _note_sender_wire_version(self, body, version: WireVersion) -> None:
+        if isinstance(body, (WireRegister, WireTransfer)):
+            self.note_peer_wire_version(body.host, body.port, version)
+        elif isinstance(body, (KVArgsRegisterInfo, TransferInfo)):
+            self.note_peer_wire_version(body.endpoint, body.dst_port, version)
+        elif isinstance(body, AbortNotification):
+            # An ABORT can precede the decode rank's REGISTER.
+            if body.decode_ip is not None and body.decode_port is not None:
+                self.note_peer_wire_version(body.decode_ip, body.decode_port, version)
+
+    def _from_versioned_to_prefill(self, inbound: Inbound) -> Optional[PrefillInbound]:
+        """An hv1 message to this prefill rank as its legacy parse would give
+        it; a decode rank's address stands in for its legacy session key."""
+        body = inbound.body
+        if isinstance(body, WireRegister):
+            info = mooncake_v1.parse_register(inbound)
+            self._peer_sessions[(body.host, body.port)] = info.mooncake_session_id
+            return info
+        if isinstance(body, (WireTransfer, WireWatermark, WireStagingRsp)):
+            session_id = self._peer_sessions.get((body.host, body.port))
+            if session_id is None:
+                if isinstance(body, WireTransfer):
+                    self._fail_transfer_from_unregistered(body)
+                else:
+                    logger.warning(
+                        "Dropping %s from unregistered decode rank %s:%s",
+                        type(body).__name__,
+                        body.host,
+                        body.port,
+                    )
+                return None
+            if isinstance(body, WireTransfer):
+                return mooncake_v1.parse_transfer(inbound, session_id=session_id)
+            if isinstance(body, WireWatermark):
+                return Watermark(
+                    round=body.round, tail=body.tail, session_id=session_id
+                )
+            return StagingRsp(
+                room=body.room,
+                chunk_idx=body.chunk_idx,
+                offset=body.offset,
+                round=body.round,
+                end=body.end,
+                session_id=session_id,
+            )
+        return body
+
+    def _fail_transfer_from_unregistered(self, transfer: WireTransfer) -> None:
+        """A WireTransfer names its sender by address only, so without the
+        sender's REGISTER there is no session to transfer to."""
+        room = transfer.room
+        reason = (
+            f"Prefill has no registration from decode rank "
+            f"{transfer.host}:{transfer.port}"
+        )
+        logger.error("Failing room %s: %s", room, reason)
+        target = (transfer.host, transfer.port)
+        targets = self._room_notify_targets(room)
+        if target not in targets:
+            targets.append(target)
+        if (
+            self.conclude_failure(
+                bootstrap_room=room,
+                failure_reason=reason,
+                targets=targets,
+            )
+            is None
+        ):
+            self.transfer_infos.pop(room, None)
+            self.send_kv_status_message(
+                targets=targets,
+                bootstrap_room=room,
+                status=KVPoll.Failed,
+                failure_reason=reason,
+            )
 
     def _parse_decode_inbound(self, msg: List[bytes]) -> Optional[DecodeInbound]:
-        """A message to this decode rank; None or WireError when it is to be
-        dropped."""
+        """A message to this decode rank, as the handlers take it; None or
+        ValueError when it is to be dropped."""
+        if has_wire_header(msg[0]):
+            return self._from_versioned_to_decode(self.wire_codec.decode(msg))
         return mooncake_legacy.parse_to_decode(
             msg,
             accept_abort_ack=self.enable_deferred_decode_kv_release,
@@ -3745,8 +3859,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 continue
             try:
                 parsed = parse(msg)
-                if parsed is not None:
-                    handle(parsed)
+            except ValueError as e:
+                # WireError, msgspec.DecodeError, and the UnicodeDecodeError
+                # msgspec before 0.23 raises for a str field that is not
+                # UTF-8. Only the parse is guarded, so a handler's own
+                # ValueError still surfaces.
+                logger.error("Dropping a PD control message: %s", e)
+                continue
+            if parsed is None:
+                continue
+            try:
+                handle(parsed)
             except WireError as e:
                 logger.error("Dropping a PD control message: %s", e)
 
@@ -3816,6 +3939,33 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "Dropping unexpected %s on a prefill rank", type(body).__name__
             )
 
+    def _from_versioned_to_decode(self, inbound: Inbound) -> Optional[DecodeInbound]:
+        """An hv1 message to this decode rank as its legacy parse would give it."""
+        body = inbound.body
+        if isinstance(body, WireAuxData):
+            return mooncake_v1.parse_aux_data(inbound)
+        if isinstance(body, WireChunkReady):
+            # The fan-in only counts writers, so the legacy writer key is unused.
+            return ChunkReady(
+                room=body.room,
+                chunk_idx=body.chunk_idx,
+                page_start=body.page_start,
+                num_pages=body.num_pages,
+                writer_id="",
+                prefill_rank=body.prefill_rank,
+            )
+        if isinstance(body, WireStagingReq):
+            # Decode only echoes the legacy key; its versioned replies carry
+            # its own address instead.
+            return StagingReq(
+                room=body.room,
+                chunk_idx=body.chunk_idx,
+                num_pages=body.num_pages,
+                session_id="",
+                pp_rank=body.pp_rank,
+            )
+        return body
+
     def _on_decode_inbound(self, body: DecodeInbound) -> None:
         if isinstance(body, AuxData):
             self._on_aux_data(body)
@@ -3862,6 +4012,38 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         t = self._start_heartbeat_checker_thread()
         self._worker_threads.append(t)
 
+    def decode_pulls_last_pp_stage(
+        self, bootstrap_room: int, last_stage_layers: range
+    ) -> bool:
+        """Whether every decode peer of this room also pulls the last prefill PP
+        stage, which writes the aux when this stage leaves it out. A decode rank
+        that runs PP may hold only earlier stages' layers and needs aux from here."""
+        infos = self.transfer_infos.get(bootstrap_room)
+        if not infos:
+            return False
+        for info in list(infos.values()):
+            if info.is_dummy:
+                continue
+            peer = self.decode_kv_args_table.get(info.mooncake_session_id)
+            if peer is None:
+                return False
+            if peer.dst_kv_layer_ids:
+                pulls_last = any(
+                    layer_id in last_stage_layers for layer_id in peer.dst_kv_layer_ids
+                )
+            else:
+                # Positional pairing: decode PP is 1 or matches prefill's, so a
+                # peer with exactly every layer's pointers runs no PP and pulls
+                # every stage. Any other count (extra per-layer or draft pointers)
+                # keeps the aux here.
+                ptrs_per_layer = 1 if self.is_mla_backend else 2
+                pulls_last = (
+                    len(peer.dst_kv_ptrs) == ptrs_per_layer * last_stage_layers.stop
+                )
+            if not pulls_last:
+                return False
+        return True
+
     def add_transfer_request(
         self,
         bootstrap_room: int,
@@ -3877,7 +4059,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
-        assert not is_last_chunk or (is_last_chunk and aux_index is not None)
+        # Only a non-last PP stage can leave the last chunk's aux to another stage.
+        assert (
+            not is_last_chunk
+            or aux_index is not None
+            or self.pp_rank < self.pp_size - 1
+        )
 
         if (
             bootstrap_room not in self.request_status
@@ -4055,6 +4242,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def build_receiver_registration_message(self) -> List[bytes]:
         return mooncake_legacy.encode_register(self._registration())
 
+    def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
+        if version.header_ver == 0:
+            return self.build_receiver_registration_message()
+        body, blobs = mooncake_v1.encode_register(self._registration())
+        return self.wire_codec.encode(body, version=version, blobs=blobs)
+
+    def build_transfer_frames(
+        self, *, version: WireVersion, bootstrap_room: int, **fields
+    ) -> List[bytes]:
+        if version.header_ver == 0:
+            return self.build_receiver_metadata_message(
+                bootstrap_room=bootstrap_room, **fields
+            )
+        body, blobs = mooncake_v1.encode_transfer(
+            room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
+        )
+        return self.wire_codec.encode(body, version=version, blobs=blobs)
+
     def build_receiver_metadata_message(
         self,
         *,
@@ -4092,12 +4297,14 @@ class MooncakeKVSender(CommonKVSender):
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
         indices_event: Optional[object] = None,
+        send_aux: bool = True,
     ):
         super().send(
             kv_indices=kv_indices,
             state_indices=state_indices,
             num_kv_tokens=num_kv_tokens,
             indices_event=indices_event,
+            send_aux=send_aux,
         )
 
 
