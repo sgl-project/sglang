@@ -31,6 +31,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
 )
@@ -39,6 +40,7 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_key_lens,
     dsa_token_shard_redistribute_heads,
     dsa_token_shard_restore_tokens,
+    npu_dsa_extend_query_lens,
 )
 from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
     plan_dsa_token_shard,
@@ -226,6 +228,53 @@ def _expected_redistribute_send(x, plan, tp, head, dim):
 
 
 class TestTokenShardAllToAll(CustomTestCase):
+    def test_exchange_before_absorbed_k_projection(self):
+        tp, rows, heads = 2, 4, 2
+        query = torch.arange(tp * rows * heads * 3).reshape(tp, rows, heads, 3).float()
+        weight = torch.arange(tp * heads * 3 * 5).reshape(tp, heads, 3, 5).float()
+        rope = query[..., :1] + 7
+        projected = torch.einsum("trhd,thdk->trhk", query, weight)
+        compact = torch.cat((query, rope), dim=-1)
+        plans = [plan_dsa_token_shard([rows], [rows], tp, rank) for rank in range(tp)]
+        state = {"rank": 1}
+
+        def exchange(shards):
+            sends = [
+                _expected_redistribute_send(
+                    shard, plans[rank], tp, heads, shard.shape[-1]
+                )
+                for rank, shard in enumerate(shards)
+            ]
+            parallel = types.SimpleNamespace(
+                attn_tp_size=tp,
+                attn_tp_group=_ScriptedAllToAllGroup(sends, state),
+            )
+            with mock.patch(
+                "sglang.srt.layers.attention.dsa.dsa_token_shard.get_parallel",
+                return_value=parallel,
+            ):
+                return dsa_token_shard_redistribute_heads(shards[1], plans[1])
+
+        local_query, local_rope = exchange(compact).split((3, 1), dim=-1)
+        actual = torch.einsum("rhd,hdk->rhk", local_query, weight.flatten(0, 1))
+        torch.testing.assert_close(actual, exchange(projected), rtol=0, atol=0)
+        torch.testing.assert_close(local_rope, exchange(rope), rtol=0, atol=0)
+
+    def test_query_lengths_are_reused_only_for_the_current_eager_tensor(self):
+        batch = types.SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, extend_seq_lens=torch.tensor([3, 7])
+        )
+        with mock.patch.object(
+            envs.SGLANG_NPU_DSA_CACHE_EXTEND_QUERY_LENS, "get", return_value=True
+        ):
+            first = npu_dsa_extend_query_lens(batch)
+            self.assertIs(npu_dsa_extend_query_lens(batch), first)
+            batch.extend_seq_lens = torch.tensor([4, 0])
+            second = npu_dsa_extend_query_lens(batch)
+            torch.testing.assert_close(second, torch.tensor([4, 4]))
+            batch.forward_mode = ForwardMode.DECODE
+            self.assertIsNot(npu_dsa_extend_query_lens(batch), second)
+
     """Round-trip of the collective pair, with the exchange scripted.
 
     A reshape or permute slip in either function yields tensors of the right

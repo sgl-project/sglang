@@ -162,6 +162,10 @@ class ExpertDistributionRecorder(ABC):
     def with_forward_pass(self, forward_pass_id: int, forward_batch: ForwardBatch):
         yield {}
 
+    def needs_selection_ids(self) -> bool:
+        """Whether the current selection hook will consume its input."""
+        return True
+
     def on_select_experts(self, topk_ids: torch.Tensor):
         pass
 
@@ -210,7 +214,8 @@ class ExpertDistributionRecorder(ABC):
 
 
 class _ExpertDistributionRecorderNoop(ExpertDistributionRecorder):
-    pass
+    def needs_selection_ids(self) -> bool:
+        return False
 
 
 class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
@@ -300,6 +305,9 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             self._accumulator.append(
                 forward_pass_id, gatherer_key, single_pass_data, outputs
             )
+
+    def needs_selection_ids(self) -> bool:
+        return self._hook_enabled()
 
     def on_select_experts(self, topk_ids: torch.Tensor):
         self._on_hook("on_select_experts", topk_ids=topk_ids)

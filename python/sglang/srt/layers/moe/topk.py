@@ -1908,11 +1908,15 @@ def _fused_gate_emits_packed_ids(
 
 
 def _padded_row_mask(
-    x: torch.Tensor, num_token_non_padded: torch.Tensor
+    x: torch.Tensor, num_token_non_padded: torch.Tensor | int
 ) -> torch.Tensor:
     rows = torch.arange(
         x.shape[0],
-        dtype=num_token_non_padded.dtype,
+        dtype=(
+            torch.int32
+            if isinstance(num_token_non_padded, int)
+            else num_token_non_padded.dtype
+        ),
         device=x.device,
     )
     return rows >= num_token_non_padded

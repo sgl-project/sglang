@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
 )
@@ -38,6 +39,9 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu, print_info_once
 
@@ -52,6 +56,31 @@ def dsa_token_shard_enabled() -> bool:
     answer builds an extra full-head ``RadixAttention`` only NPU ever uses.
     """
     return is_npu() and get_parallel().attn_tp_size > 1
+
+
+def attach_narrow_a2a_weights(attention) -> None:
+    """Replicate the two absorbed MLA projections in global head order."""
+    attention.w_kc_full = attention.w_vc_full = None
+    if not dsa_token_shard_enabled() or not getattr(attention, "use_dsa", False):
+        return
+    if any(
+        w is None or w.dtype != torch.bfloat16 for w in (attention.w_kc, attention.w_vc)
+    ):
+        print_info_once("NPU DSA narrow exchange requires BF16 absorbed weights")
+        return
+
+    group = get_parallel().attn_tp_group
+    for name in ("w_kc", "w_vc"):
+        weight = getattr(attention, name)
+        # Keep the loader's transposed K layout for the batched matmul.
+        transposed = not weight.is_contiguous()
+        send = (weight.transpose(1, 2) if transposed else weight).contiguous()
+        full = send.new_empty((send.shape[0] * group.world_size, *send.shape[1:]))
+        group.all_gather_into_tensor(full, send)
+        setattr(attention, name + "_full", full.transpose(1, 2) if transposed else full)
+    print_info_once(
+        "NPU DSA: replicated the absorbed K/V projections for narrow exchange"
+    )
 
 
 # Distinguishes "no plan cached yet" from "cached, and it is None".
@@ -168,6 +197,27 @@ def _build_dsa_token_shard_plan(forward_batch) -> Optional[DsaTokenShardPlan]:
         f"{parallel.attn_tp_size} ranks at extend"
     )
     return plan
+
+
+def npu_dsa_extend_query_lens(forward_batch: "ForwardBatch") -> torch.Tensor:
+    """Full-row TND query ends for a plain eager extend."""
+    lengths = forward_batch.extend_seq_lens
+    if (
+        not envs.SGLANG_NPU_DSA_CACHE_EXTEND_QUERY_LENS.get()
+        or forward_batch.forward_mode is not ForwardMode.EXTEND
+        or is_in_prefill_graph_scope()
+    ):
+        return lengths.cumsum(dim=0)
+
+    cached = getattr(forward_batch, "npu_dsa_extend_query_lens_cache", None)
+    if cached is not None and cached[0] is lengths:
+        return cached[1]
+
+    # Scheduler padding rebinds both the host list and the device tensor.
+    ends = lengths.cumsum(dim=0)
+    forward_batch.npu_dsa_extend_query_lens_cache = (lengths, ends)
+    print_info_once("NPU DSA: caching full-row extend query lengths per forward")
+    return ends
 
 
 def dsa_token_shard_cumulative_query_lens(

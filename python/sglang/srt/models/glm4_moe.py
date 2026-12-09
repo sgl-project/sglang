@@ -1278,6 +1278,14 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
         return hf_config.n_shared_experts or 0
 
     def precompile_kernels_after_loading(self) -> None:
+        if _is_npu and envs.SGLANG_NPU_A3_MEGAMOE_RESIDENT_O_LAYERS.get():
+            from sglang.srt.hardware_backend.npu.modules.deepseek_v2_attention_mla_npu import (
+                prepare_a3_resident_o,
+            )
+
+            prepare_a3_resident_o(
+                self.model, envs.SGLANG_NPU_A3_MEGAMOE_RESIDENT_O_LAYERS.get()
+            )
         if precompile_sm107_splitk_tactics():
             logger.info("Precompiled SM107 BF16 split-K GEMM tactics for GLM-5")
 

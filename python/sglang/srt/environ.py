@@ -1456,6 +1456,12 @@ class Envs:
     # default group priority). Fail-soft: a torch_npu build without the option
     # logs once and continues.
     SGLANG_NPU_ENABLE_PG_PRIORITY = EnvBool(True)
+    SGLANG_NPU_A3_MEGAMOE_LOCAL_ROWS = EnvBool(False)
+    SGLANG_NPU_A3_MEGAMOE_STREAM_LOCAL_PROJECTION = EnvBool(False)
+    SGLANG_NPU_A3_MEGAMOE_ROUTING_PADDING_FAST_PATH = EnvBool(False)
+    SGLANG_NPU_DSA_CACHE_EXTEND_QUERY_LENS = EnvBool(False)
+    SGLANG_NPU_ENABLE_DSA_TOKEN_SHARD_NARROW_A2A = EnvBool(False)
+    SGLANG_NPU_A3_MEGAMOE_RESIDENT_O_LAYERS = EnvInt(0)
     # Enable int4x2 weights loading
     SGLANG_NPU_W4A4_NEW_PACKING = EnvBool(False)
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa

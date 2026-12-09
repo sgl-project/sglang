@@ -55,6 +55,7 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_cumulative_query_lens,
     dsa_token_shard_key_lens,
     get_dsa_token_shard_plan,
+    npu_dsa_extend_query_lens,
 )
 from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import DsaTokenShardPlan
 from sglang.srt.layers.attention.dsa.utils import (
@@ -1548,6 +1549,13 @@ class AscendAttnBackend(AttentionBackend):
                 "parallelism is not supported: the gathered extend path is "
                 "bf16/fp16 only."
             )
+        if (
+            dsa_token_shard_plan is not None
+            and dsa_token_shard_plan.local_end <= dsa_token_shard_plan.local_start
+        ):
+            # This rank has already joined the KV gather and written its KV.
+            # There are no queries to submit to SFA on its padded rows.
+            return torch.zeros_like(q_nope)
         key_nope, key_rope = dcp_metadata.extend_kv
         if topk_indices is not None:
             topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
@@ -2297,7 +2305,7 @@ class AscendAttnBackend(AttentionBackend):
             elif self.forward_metadata.actual_seq_lengths_q is not None:
                 actual_seq_qlen = self.forward_metadata.actual_seq_lengths_q
             else:
-                actual_seq_qlen = torch.cumsum(forward_batch.extend_seq_lens, dim=0)
+                actual_seq_qlen = npu_dsa_extend_query_lens(forward_batch)
         else:
             if self.forward_metadata.actual_seq_lengths_q is None:
                 if (
