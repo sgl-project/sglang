@@ -250,7 +250,7 @@ BINDINGS: dict[str, str] = {
     "qsa.token_to_kv_pool": "token_to_kv_pool",
     "qsa.trtllm_workspace": "_trtllm_workspace",
     "qsa.uses_block_indices": "_uses_block_indices",
-    "qsa_metadata.fa2_valid_counts": "fa2_valid_counts",
+    "qsa_metadata.fa2_valid_counts": "topk_valid_counts",
     "qsa_metadata.indexer_metadata": "indexer_metadata",
     "qsa_metadata.is_cuda_graph": "is_cuda_graph",
     "qsa_metadata.row_req_pool_indices": "row_req_pool_indices",
