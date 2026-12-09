@@ -1751,19 +1751,27 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
 
 
 class TestPPResultSend(CustomTestCase):
-    def _check_shared_prefix_sends(self, pp_size, read_done_fastpath, parked=False):
+    # (pp_size, pp_async_batch_depth): the loop is their sum deep, and a result
+    # is processed that many iterations less one after its launch.
+    LOOPS = ((2, 0), (3, 0), (4, 0), (2, 1))
+
+    def _check_shared_prefix_sends(
+        self, pp_size, async_batch_depth, read_done_fastpath, parked=False
+    ):
         """Run `whole` and `chunked`, which compute the same uncached prefix in
         different microbatches. ``parked``: whole's result is processed before
         its bootstrap completes and in an iteration that launches nothing, so
         whole is sent an iteration later, off the result path."""
+        loop_size = pp_size + async_batch_depth
         shared = list(range(1, 9))
         arrivals = {
             0: ("whole", shared + list(range(100, 104))),
             # Its first chunk is checkpointed right before whole's result.
-            max(1, pp_size - 2): ("chunked", shared + list(range(200, 216))),
+            max(1, loop_size - 2): ("chunked", shared + list(range(200, 216))),
         }
         topology = dict(
             pp_size=pp_size,
+            pp_async_batch_depth=async_batch_depth,
             page_size=1,
             disaggregation_mode="prefill",
             disaggregation_transfer_backend="mooncake",
@@ -1772,7 +1780,7 @@ class TestPPResultSend(CustomTestCase):
         if parked:
             topology.update(disaggregation_decode_allocation_policy="prefill_complete")
             stage_kwargs.update(
-                paused={pp_size - 1}, bootstrapped_at={"whole": pp_size}
+                paused={loop_size - 1}, bootstrapped_at={"whole": loop_size}
             )
         with published_topology(**topology):
             stage = _PPPrefillStage(arrivals, **stage_kwargs)
@@ -1801,21 +1809,34 @@ class TestPPResultSend(CustomTestCase):
         )
 
     def test_sends_follow_the_forwards_that_wrote_their_kv(self):
-        """From PP3 up the chunked request's first chunk enters the tree before the
-        other's result is processed, so that result's checkpoint rebinds its row
-        to slots that a forward launched after its own writes."""
-        for pp_size, read_done_fastpath in itertools.product((2, 3, 4), (True, False)):
-            with self.subTest(pp_size=pp_size, read_done_fastpath=read_done_fastpath):
-                self._check_shared_prefix_sends(pp_size, read_done_fastpath)
+        """From a loop three iterations deep up, the chunked request's first chunk
+        enters the tree before the other's result is processed, so that result's
+        checkpoint rebinds its row to slots that a forward launched after its own
+        writes."""
+        for (pp_size, depth), read_done_fastpath in itertools.product(
+            self.LOOPS, (True, False)
+        ):
+            with self.subTest(
+                pp_size=pp_size,
+                async_batch_depth=depth,
+                read_done_fastpath=read_done_fastpath,
+            ):
+                self._check_shared_prefix_sends(pp_size, depth, read_done_fastpath)
 
     def test_parked_send_follows_the_forwards_that_wrote_its_kv(self):
         """A parked request is sent when its bootstrap completes, at the start of
         an iteration: after one that launched nothing, the WAR barrier has not
         ordered the scheduler behind the newest forward."""
-        for pp_size, read_done_fastpath in itertools.product((2, 3, 4), (True, False)):
-            with self.subTest(pp_size=pp_size, read_done_fastpath=read_done_fastpath):
+        for (pp_size, depth), read_done_fastpath in itertools.product(
+            self.LOOPS, (True, False)
+        ):
+            with self.subTest(
+                pp_size=pp_size,
+                async_batch_depth=depth,
+                read_done_fastpath=read_done_fastpath,
+            ):
                 self._check_shared_prefix_sends(
-                    pp_size, read_done_fastpath, parked=True
+                    pp_size, depth, read_done_fastpath, parked=True
                 )
 
 
