@@ -315,6 +315,34 @@ def test_offload_and_load_split_into_slot_rounds(groups):
     assert rounds == [range(0, 1)]
 
 
+def test_gather_waits_for_the_producer_event():
+    """The relayout runs on the slot's stream, so a write still queued on
+    another stream lands first only through ``ready``."""
+    staging = _staging(_entry(), 2)
+    buffers = staging.layout.k_buffers + staging.layout.v_buffers
+    pages = [5, 1]
+    with staging.offload_slot() as slot:
+        staging.gather(slot, torch.tensor(pages))
+    # Load every kernel first: a lazy module load would sync the device and
+    # order the streams by accident.
+    buffers[0][:1].clone().fill_(1)
+    torch.cuda._sleep(1)
+    torch.cuda.synchronize()
+    producer = torch.cuda.Stream()
+    with torch.cuda.stream(producer):
+        # Hold the write back long enough that an unordered read sees old bytes.
+        torch.cuda._sleep(200_000_000)
+        for buffer in buffers:
+            for page in pages:
+                buffer[page * PAGE_SIZE : (page + 1) * PAGE_SIZE].fill_(1)
+        written = torch.cuda.Event()
+        written.record()
+    with staging.offload_slot() as slot:
+        staging.gather(slot, torch.tensor(pages), ready=written)
+        staged = slot.view[: len(pages)].clone()
+    assert torch.all(staged == 1)
+
+
 def test_slots_share_one_allocation():
     staging = _staging(_entry(), 2, slots=3)
     page_bytes = staging.layout.bytes_per_page

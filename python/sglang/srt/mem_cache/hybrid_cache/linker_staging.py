@@ -412,19 +412,22 @@ class LinkerPageStaging:
         self,
         pages: torch.Tensor,
         put: Callable[[torch.Tensor, range], bool],
+        ready=None,
     ) -> bool:
         """Gather device ``pages`` a slot at a time and hand each round to the store.
 
         ``put(tokens, chunk)`` stores the pages ``chunk`` indexes in ``pages``
         from ``offload_entry`` token slots ``tokens``; their keys are objects
         ``chunk.start * objects_per_page`` up to ``chunk.stop * objects_per_page``.
-        The slot is held until ``put`` returns. Stops at the first failed round.
+        The slot is reused once ``put`` returns, so ``put`` must block until the
+        store has read it. Stops at the first failed round. ``ready`` is as for
+        ``gather``.
         """
         step = self.offload_pages
         for start in range(0, len(pages), step):
             chunk = range(start, min(start + step, len(pages)))
             with self.offload_slot() as slot:
-                self.gather(slot, pages[chunk.start : chunk.stop])
+                self.gather(slot, pages[chunk.start : chunk.stop], ready)
                 if not put(self.token_slots(slot, len(chunk)), chunk):
                     return False
         return True
@@ -441,7 +444,8 @@ class LinkerPageStaging:
         ``read(ptrs, sizes, offsets, chunk)`` fills the slot from the store for
         the pages ``chunk`` indexes in ``starts``, one range per object as
         ``read_ranges`` gives it (whole objects when ``layers`` covers every
-        layer). Stops at the first failed round.
+        layer), and must block until those bytes have landed. Stops at the
+        first failed round.
         """
         step = self.slot_pages(len(layers))
         for start in range(0, len(starts), step):
@@ -453,13 +457,18 @@ class LinkerPageStaging:
                 self.scatter(slot, starts[chunk.start : chunk.stop], layers)
         return True
 
-    def gather(self, slot: StagingSlot, pages: torch.Tensor) -> None:
+    def gather(self, slot: StagingSlot, pages: torch.Tensor, ready=None) -> None:
         """Repack device ``pages`` into the slot's first page blocks, then wait.
 
-        Reads on the slot's stream: the caller orders it after the pool writes.
+        The relayout reads the pool and ``pages`` on the slot's own stream.
+        ``ready`` orders it after the writes that produced them: anything whose
+        ``wait(stream)`` makes a stream wait, such as a CUDA event recorded on
+        the producing stream. Without it, those writes must already be complete.
         """
         self._check(slot, len(pages), self.num_layers)
         with device_module.stream(slot.stream):
+            if ready is not None:
+                ready.wait(slot.stream)
             self.layout.gather(slot.view, pages.to(self.device))
         slot.stream.synchronize()
 
