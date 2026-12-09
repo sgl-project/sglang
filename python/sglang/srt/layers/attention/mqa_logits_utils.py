@@ -8,7 +8,9 @@ helpers bound that matrix and slice it by query rows.
 
 from __future__ import annotations
 
-from typing import Callable, Optional, Tuple
+import re
+import time
+from typing import Callable, Dict, Optional, Tuple
 
 import torch
 
@@ -24,6 +26,16 @@ MQA_LOGITS_TOTAL_MEM_FRACTION = 0.3
 MQA_LOGITS_MAX_BYTES_ROCM = 2**31 - 1
 # DeepGEMM pads the logits row stride to 1024 bytes, i.e. 256 fp32 columns.
 MQA_LOGITS_ROW_ALIGN_ELEMS = 256
+# A walk of the allocator's segments costs far more than mem_get_info, and the
+# indexers ask for the budget once per layer, so one walk serves a forward.
+MQA_LOGITS_CACHE_WALK_TTL_S = 0.1
+# Expandable small segments map and unmap memory in 2 MiB pages; large ones in
+# pages of the allocator's large_segment_size_mb, 20 MiB by default.
+_EXPANDABLE_SMALL_PAGE_BYTES = 2 * 2**20
+_EXPANDABLE_LARGE_PAGE_MB_DEFAULT = 20
+_DEFAULT_MEMPOOL_ID = (0, 0)
+# device -> (walk time, driver free bytes at the walk, reclaimable bytes)
+_reclaimable_cache_by_device: Dict[int, Tuple[float, int, int]] = {}
 
 
 def mqa_logits_free_mem_fraction() -> float:
@@ -56,9 +68,73 @@ def mqa_logits_static_budget_bytes(*, device_index: int) -> int:
     return max(1, budget)
 
 
+def _expandable_large_page_bytes() -> int:
+    # The allocator's last settings string, parsed the way the allocator does:
+    # spaces ignored, the last value of a key wins. Segments keep the page size
+    # they were created with if the setting changes later.
+    settings = re.sub(r"\s", "", torch._C._accelerator_getAllocatorSettings())
+    values = re.findall(r"(?:^|,)large_segment_size_mb:(\d+)", settings)
+    page_mb = int(values[-1]) if values else _EXPANDABLE_LARGE_PAGE_MB_DEFAULT
+    return page_mb * 2**20
+
+
+def _walk_reclaimable_cached_bytes(device_index: int) -> int:
+    reclaimable = 0
+    large_page = None
+    for segment in torch.cuda.memory_snapshot(include_traces=False):
+        if (
+            segment["device"] != device_index
+            or tuple(segment["segment_pool_id"]) != _DEFAULT_MEMPOOL_ID
+        ):
+            continue
+        if not segment["is_expandable"]:
+            if segment["active_size"] == 0:
+                reclaimable += segment["total_size"]
+            continue
+        if segment["segment_type"] == "small":
+            page = _EXPANDABLE_SMALL_PAGE_BYTES
+        else:
+            if large_page is None:
+                large_page = _expandable_large_page_bytes()
+            page = large_page
+        for block in segment["blocks"]:
+            if block["state"] == "inactive":
+                # Pages start at the segment's own address.
+                start = block["address"] - segment["address"]
+                first_page = ceil_div(start, page) * page
+                end_page = (start + block["size"]) // page * page
+                reclaimable += max(0, end_page - first_page)
+    return reclaimable
+
+
+def mqa_logits_reclaimable_cached_bytes(*, device_index: int, free_bytes: int) -> int:
+    """Bytes empty_cache() would return to the driver from the default pool:
+    whole free segments, and the whole pages of free blocks in expandable
+    segments. mem_get_info leaves out this cache although a new allocation
+    can take it. Private pools (CUDA graphs, MemPool) do not count: eager
+    allocations cannot use them and empty_cache keeps them. cudaMallocAsync
+    keeps no segment table, so it counts nothing.
+
+    One walk of the allocator is reused for MQA_LOGITS_CACHE_WALK_TTL_S. If
+    the driver's free memory (`free_bytes` now) grew since that walk, the
+    growth is taken to have left the cache, so it is not counted twice."""
+    if torch.cuda.get_allocator_backend() != "native":
+        return 0
+    now = time.monotonic()
+    cached = _reclaimable_cache_by_device.get(device_index)
+    if cached is not None and now - cached[0] < MQA_LOGITS_CACHE_WALK_TTL_S:
+        _, free_at_walk, reclaimable = cached
+        return max(0, reclaimable - max(0, free_bytes - free_at_walk))
+    reclaimable = _walk_reclaimable_cached_bytes(device_index)
+    _reclaimable_cache_by_device[device_index] = (now, free_bytes, reclaimable)
+    return reclaimable
+
+
 def mqa_logits_budget_bytes(*, device_index: int, allow_sync: bool) -> int:
-    """Static budget capped by current free memory; mem_get_info syncs, so
-    callers pass allow_sync=False under CUDA graph capture.
+    """Static budget capped by current free memory, which counts the
+    allocator's reclaimable cache whenever the driver's figure alone would cap
+    the budget; mem_get_info syncs, so callers pass allow_sync=False under CUDA
+    graph capture.
 
     Deterministic inference uses the static budget alone: free memory changes
     from run to run, so a budget capped by it would change how the indexers
@@ -70,7 +146,12 @@ def mqa_logits_budget_bytes(*, device_index: int, allow_sync: bool) -> int:
         and not get_exec().deterministic.enable_deterministic_inference
     ):
         free_mem, _ = torch.cuda.mem_get_info(device_index)
-        budget = min(int(free_mem * mqa_logits_free_mem_fraction()), budget)
+        free_fraction = mqa_logits_free_mem_fraction()
+        if free_mem * free_fraction < budget:
+            free_mem += mqa_logits_reclaimable_cached_bytes(
+                device_index=device_index, free_bytes=free_mem
+            )
+        budget = min(int(free_mem * free_fraction), budget)
     if is_hip():
         budget = min(budget, MQA_LOGITS_MAX_BYTES_ROCM)
     return max(1, budget)
