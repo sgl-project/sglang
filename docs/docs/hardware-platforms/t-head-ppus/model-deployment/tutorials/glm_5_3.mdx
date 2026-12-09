@@ -35,7 +35,7 @@ PD disaggregation), it is recommended to use v0.5.23 or a later version.
 <Note>
 The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
 mode, and workload. For parameter details, see
-[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#parameter-reference); for
 recommended configurations for each deployment scenario, see [Best practices](#best-practices).
 </Note>
 
@@ -80,6 +80,12 @@ Ensure sufficient disk space before pulling images. The Docker image requires at
 The dependencies required for the PPU runtime environment have been integrated into the SGLang-for-SAIL Docker image:
 
 ```bash Command
+# Before running, update the following variables or use default values:
+#   NAME: container name
+
+NAME=sglang-ppu
+
+# pull image
 docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
 
 docker run -itd --shm-size=8g --name ${NAME} \

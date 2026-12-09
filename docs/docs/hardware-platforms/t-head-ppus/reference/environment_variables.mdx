@@ -83,16 +83,6 @@ These variables activate PPU-specific optimizations. The table is maintained in 
   </thead>
   <tbody>
     <tr>
-      <td><code>SGLANG_PPU_USE_MLAPO</code></td>
-      <td>Adopts the <code>MLAPO</code> fusion operator in the attention <br/> preprocessing stage of the MLA model.</td>
-      <td><code>false</code></td>
-    </tr>
-    <tr>
-      <td><code>SGLANG_USE_FIA_NZ</code></td>
-      <td>Reshapes KV Cache for FIA NZ format.<br/> <code>SGLANG_USE_FIA_NZ</code> must be enabled with <code>SGLANG_PPU_USE_MLAPO</code></td>
-      <td><code>false</code></td>
-    </tr>
-    <tr>
       <td><code>SGLANG_PPU_USE_MULTI_STREAM</code></td>
       <td>Enable dual-stream computation of shared experts <br/> and routing experts in DeepSeek models.<br/> Enable dual-stream computation in DeepSeek DSA Indexer.</td>
       <td><code>false</code></td>
@@ -106,6 +96,38 @@ These variables activate PPU-specific optimizations. The table is maintained in 
       <td><code>SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK</code></td>
       <td>The maximum number of dispatched tokens on each rank.</td>
       <td><code>128</code></td>
+    </tr>
+  </tbody>
+</table>
+
+## Profiling
+
+Used by the built-in PyTorch Profiler — see
+[Performance Profiling](/docs/hardware-platforms/t-head-ppus/optimization/profiling).
+
+<table>
+  <thead>
+    <tr>
+      <th>Environment Variable</th>
+      <th>Description</th>
+      <th>Default Value</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>SGLANG_TORCH_PROFILER_DIR</code></td>
+      <td>Output directory for profiler trace files.</td>
+      <td><code>/tmp</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_PROFILE_WITH_STACK</code></td>
+      <td>Record Python call stacks in profiler traces. An explicit <code>false</code> here or in the API parameter disables it.</td>
+      <td><code>true</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_PROFILE_RECORD_SHAPES</code></td>
+      <td>Record operator input shapes in profiler traces. An explicit <code>false</code> here or in the API parameter disables it.</td>
+      <td><code>true</code></td>
     </tr>
   </tbody>
 </table>

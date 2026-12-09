@@ -14,10 +14,9 @@ see [SGLang installation with PPU support](/docs/hardware-platforms/t-head-ppus/
 
 ### Supported Devices
 
-- T-Head ZhenWu 810E (真武 810E) — BF16 / INT8 / INT4 execution paths
-- T-Head ZhenWu M890 (真武 M890) — FP8 / native MXFP4, plus PPU MegaMoE and MegaAttention paths
+- **ZhenWu 810E** — run `ppu-smi`; the device name column reports `PPU-ZW810E`. BF16 / INT8 / INT4 execution paths.
+- **ZhenWu M890** — run `ppu-smi`; the device name column reports the M890 device name. FP8 / native MXFP4 execution paths, plus the PPU MegaMoE and MegaAttention paths.
 
-To identify your device, run `ppu-smi`: it reports `PPU-ZW810E` in the device name column, along with the driver version.
 For hardware details, see the [T-Head PPU Reference](/docs/hardware-platforms/t-head-ppus/reference/glossary).
 
 <Tip>
@@ -45,11 +44,19 @@ at least **30GB** of free space. If you need to download model weights, check th
 [ModelScope](https://www.modelscope.cn/models) to reserve enough space.
 </Warning>
 
-We publish validated image builds to the [SAIL Docker download center](https://www.flytiger-eco.com/download?businessType=DOCKER).
-Search for the framework, CUDA, and Python combination you need (e.g., `sglang`), then copy the full image name.
+<Tip>
+We publish **release images** for each validated SGLang-for-SAIL version. Release images carry a versioned tag
+(e.g., `sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`) and are the recommended choice. If you need
+a different SGLang version, SAIL SDK, PyTorch, or CUDA combination, browse all published images in the
+[SAIL Docker download center](https://www.flytiger-eco.com/download?businessType=DOCKER) and pick the matching tag.
+</Tip>
 
-If you have already downloaded model weights to a local path (e.g., `/path/to/model`), mount the path into the container by
-adding `--volume /path/to/model:/path/to/model` to the `docker run` command below.
+Downloading model weights in advance is optional — SGLang downloads them automatically when the server starts. If the
+weights are already available at a local path (e.g., `/path/to/model`), mount that path into the container by adding
+`--volume /path/to/model:/path/to/model` to the `docker run` command below.
+
+The container command passes the PPU device nodes (`/dev/alixpu`, `/dev/alixpu_ctl`) directly; select specific PPU cards
+inside the container with `CUDA_VISIBLE_DEVICES` (the `PPU_VISIBLE_DEVICES` variable is not effective on SGLang).
 
 <Tabs>
   <Tab title="ZhenWu 810E / M890">
@@ -75,7 +82,7 @@ sudo docker run -it \
   </Tab>
 </Tabs>
 
-{/* docker run 参数来自 SGLang-for-SAIL User Guide v0.5.23（SAIL SDK 2.2.1、PyTorch 2.13.0、Ubuntu 24.04、CUDA 13.0、Python 3.12）；挂载路径替换为实际模型/数据目录；RDMA 多机场景另见各模型最佳实践 */}
+{/* docker run flags follow the SGLang-for-SAIL v0.5.23 user guide (SAIL SDK 2.2.1, PyTorch 2.13.0, Ubuntu 24.04, CUDA 13.0, Python 3.12); replace the mount path with your actual model/data directory; for RDMA multi-node scenarios see the per-model best-practice pages */}
 
 ## Usage
 
@@ -83,8 +90,9 @@ The SGLang server is installed in the container by default. You can use `pip sho
 
 ### Start SGLang server
 
-SGLang will automatically download the model from Hugging Face. If the model is already downloaded to a local path
-(and has been mounted into the container), use that path directly like `--model-path /path/to/model`.
+SGLang will automatically download the model weights from Hugging Face. If the weights were pre-downloaded and mounted
+into the container as described above, pass the container-side mount path (the second field of
+`--volume <host-path>:<container-path>`) to `--model-path`, e.g., `--model-path /path/to/model`.
 
 ```shell Command
 # Set HF_ENDPOINT to a mirror site if network is not available
@@ -157,9 +165,9 @@ then exit the container by pressing `Ctrl+D`.
 
 - [SGLang installation with PPU support](/docs/hardware-platforms/t-head-ppus/getting-started/installation)
   — Complete installation guide covering source install, Docker build, version mapping, and system settings
-- [Model Tutorials](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials)
+- [Model Tutorials](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/deepseek_v4_1_flash)
   — Step-by-step deployment tutorials for mainstream models
-- [Best Practices](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices)
+- [Best Practices](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_1_flash)
   — Tuned, benchmark-proven launch configurations for mainstream models
 - [Parameter Tuning](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning)
   — Performance optimization parameters for SGLang on PPUs
