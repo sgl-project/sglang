@@ -617,6 +617,20 @@ class MoEGate(nn.Module):
                 self.weight,
                 out_dtype=torch.float32,
             )
+        elif (
+            envs.SGLANG_SM103_TINY_ROUTER_GEMM.get()
+            and self.tiny_router_gemm_max_tokens >= 16
+            and hidden_states.shape[0] <= 2 * self.tiny_router_gemm_max_tokens
+            and _is_cuda
+        ):
+            lim = self.tiny_router_gemm_max_tokens
+            l0 = tiny_gemm_bf16(
+                hidden_states[:lim], self.weight, out_dtype=torch.float32
+            )
+            l1 = tiny_gemm_bf16(
+                hidden_states[lim:], self.weight, out_dtype=torch.float32
+            )
+            logits = torch.cat((l0, l1), dim=0)
         elif _use_aiter:
             logits = aiter_dsv3_router_gemm(hidden_states, self.weight)
         elif not _is_cuda:

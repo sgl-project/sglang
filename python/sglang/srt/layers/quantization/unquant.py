@@ -720,16 +720,53 @@ def _bf16_low_m_autotune(
     return output.view(*x.shape[:-1], weight.shape[0]) if taken else None
 
 
+_BF16_SM103_PREFER_SGL_TGV_SHAPES = frozenset(
+    {
+        (6144, 16384),
+        (6144, 12288),
+        (16384, 2048),
+        (6144, 2048),
+    }
+)
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    from sglang.srt.layers.quantization.sm103_bf16_decode_gemm import (
+        is_sm103_device,
+        try_sm103_bf16_decode_gemm,
+    )
+
+    sm103_out = try_sm103_bf16_decode_gemm(x, weight, bias, addend)
+    if sm103_out is not None:
+        return sm103_out
+    m = x.numel() // x.shape[-1]
+    if (
+        envs.SGLANG_SM103_BF16_DECODE_GEMM.get()
+        and _cutedsl_bf16_gemm is not None
+        and bias is None
+        and 0 < m <= 32
+        and (weight.shape[0], weight.shape[1]) in _BF16_SM103_PREFER_SGL_TGV_SHAPES
+        and x.is_cuda
+        and is_sm103_device(x.device)
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+    ):
+        output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, None).view(
+            *x.shape[:-1], -1
+        )
+        if addend is not None:
+            output.add_(addend)
+        return output
     output = _bf16_low_m_autotune(x, weight, bias)
     if output is not None:
         return output if addend is None else output.add_(addend)
-    m = x.numel() // x.shape[-1]
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
