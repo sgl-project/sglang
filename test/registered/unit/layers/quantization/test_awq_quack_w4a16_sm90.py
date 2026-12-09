@@ -258,6 +258,55 @@ class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
         mark_quack_w4a16_model(model=model, groups=(), quantization="auto-round")
         self.assertIn("SGLANG_USE_QUACK_W4A16", self._error(model))
 
+    def test_every_runner_entry_point_rejects_a_repacked_model(self):
+        """Each runner-side write path refuses a marked model and leaves its weights untouched."""
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            WeightUpdater,
+        )
+
+        repacked = torch.nn.Linear(8, 8)
+        repacked.quack_w4 = True
+        model = self._mark(torch.nn.Sequential(repacked))
+        original = repacked.weight.detach().clone()
+        updater = WeightUpdater(
+            tp_rank=0,
+            device="cpu",
+            gpu_id=0,
+            model_config=None,
+            custom_weight_loaders={},
+            get_model=lambda: model,
+            update_model_fields=lambda *args, **kwargs: None,
+            recapture_cuda_graph=lambda: None,
+            get_model_runner=lambda: None,
+        )
+        new = [("0.weight", torch.zeros_like(original))]
+        with (
+            patch(
+                "sglang.srt.weight_cache.utils.get_model",
+                return_value=SimpleNamespace(weight_cache_mode="off"),
+            ),
+            patch(
+                "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
+                return_value=False,
+            ),
+        ):
+            # begin_weight_update and plugin_weight_update gate every runner on this
+            self.assertIn(
+                "SGLANG_USE_QUACK_W4A16", updater.load_rejection("begin_weight_update")
+            )
+            for name, call in (
+                ("disk", lambda: updater.update_weights_from_disk("m", "auto")),
+                ("distributed", lambda: updater.load_weights_from_distributed(new)),
+                ("tensor", lambda: updater.update_weights_from_tensor(new)),
+                ("direct", lambda: updater.update_weights_from_tensor(new, "direct")),
+                ("ipc", lambda: updater.update_weights_from_ipc(SimpleNamespace())),
+            ):
+                with self.subTest(name):
+                    success, message = call()
+                    self.assertFalse(success)
+                    self.assertIn("SGLANG_USE_QUACK_W4A16", message)
+        self.assertTrue(torch.equal(repacked.weight, original))
+
     def test_pp_stage_without_awq_layers_rejects_with_its_peers(self):
         pp_group = SimpleNamespace(world_size=2, cpu_group=None)
 
