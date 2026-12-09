@@ -2,6 +2,7 @@
 title: EmbeddingGemma
 description: Serve Google's EmbeddingGemma text embedding model with SGLang.
 tag: NEW
+modalities: [text]
 ---
 
 ## Overview
