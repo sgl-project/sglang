@@ -546,12 +546,9 @@ def dsa_topk_jit_prewarm_builders(inputs) -> list:
     backends = {get_exec().kernel.dsa_topk_backend}
     if get_spec().speculative_algorithm is not None:
         backends.add(get_spec().speculative_dsa_topk_backend)
-    if (
-        not is_deepseek_dsa(inputs.model_config.hf_config)
-        or not any(
-            select_dsa_topk_v2(backend, envs.SGLANG_OPT_USE_TOPK_V2.get())
-            for backend in backends
-        )
+    if not is_deepseek_dsa(inputs.model_config.hf_config) or not any(
+        select_dsa_topk_v2(backend, envs.SGLANG_OPT_USE_TOPK_V2.get())
+        for backend in backends
     ):
         return []
     from sglang.kernels.ops.attention.dsv4.topk import _jit_topk_v2_module
