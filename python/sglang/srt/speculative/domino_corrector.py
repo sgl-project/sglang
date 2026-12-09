@@ -274,7 +274,7 @@ class TransformerCorrector(nn.Module):
         context_kv: Optional[torch.Tensor],
         context_valid: Optional[torch.Tensor],
         *,
-        is_corrected: bool = True,
+        is_corrected: bool,
         context_ring: Optional["CorrectorContext"] = None,
         req_pool_indices: Optional[torch.Tensor] = None,
         anchor_positions: Optional[torch.Tensor] = None,
@@ -456,7 +456,6 @@ class TransformerCorrector(nn.Module):
         fused_head = fused and _fused_head(embed_proj, state_t)
         reads_ring_in_place = fused and context_ring is not None
         if not reads_ring_in_place and context_kv is None:
-            assert context_ring is not None
             context_kv, context_mask = context_ring.gather(
                 req_pool_indices, anchor_positions
             )
@@ -474,9 +473,9 @@ class TransformerCorrector(nn.Module):
                     context_kv,
                     context_valid,
                     is_corrected=is_corrected,
-                    context_ring=context_ring if reads_ring_in_place else None,
-                    req_pool_indices=req_pool_indices if reads_ring_in_place else None,
-                    anchor_positions=anchor_positions if reads_ring_in_place else None,
+                    context_ring=context_ring,
+                    req_pool_indices=req_pool_indices,
+                    anchor_positions=anchor_positions,
                 )
                 streams = flat.view(bs, -1, width)
             else:
