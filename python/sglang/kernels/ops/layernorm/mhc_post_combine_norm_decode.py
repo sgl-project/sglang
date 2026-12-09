@@ -9,7 +9,10 @@ from typing import Optional, Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.utils import get_device_core_count
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -129,10 +132,55 @@ def mhc_post_combine_norm_decode(
     *,
     quant: bool = False,
     moe_input: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = None,
+    residual_ready_before_pdl: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Return ``(updated_residual, normed_rows, q, sf)``; ``q``/``sf`` are None
     unless ``quant``. ``moe_input`` is ``MegaMoeInput.views()``: the normed rows
     are also quantized into the MegaMoE buffer, as mega_moe_pre_dispatch would."""
+    if (
+        current_arch().is_sm(10, 3)
+        and envs.SGLANG_ENABLE_SM103_MHC_POST.get()
+        and not is_batch_invariant_mode_enabled()
+        and x.is_cuda
+        and x.ndim == 2
+        and x.dtype == torch.bfloat16
+        and x.shape[1] == 5120
+        and x.is_contiguous()
+        and residual.is_contiguous()
+        and weight.is_contiguous()
+        and post.is_contiguous()
+        and comb.is_contiguous()
+        and pre.is_contiguous()
+        and (
+            (
+                x.data_ptr()
+                | residual.data_ptr()
+                | weight.data_ptr()
+                | post.data_ptr()
+                | comb.data_ptr()
+                | pre.data_ptr()
+            )
+            & 15
+        )
+        == 0
+    ):
+        from sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103 import (
+            mhc_post_combine_norm_decode_sm103,
+        )
+
+        return mhc_post_combine_norm_decode_sm103(
+            x,
+            residual,
+            post,
+            comb,
+            pre,
+            weight,
+            eps,
+            quant=quant,
+            moe_input=moe_input,
+            residual_ready_before_pdl=residual_ready_before_pdl,
+        )
+
     m = x.shape[0]
     updated, normalized = torch.empty_like(residual), torch.empty_like(x)
     if quant:

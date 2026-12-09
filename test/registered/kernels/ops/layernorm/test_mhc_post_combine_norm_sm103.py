@@ -1,0 +1,153 @@
+"""SM103a fast mHC post-combine-norm decode kernel tests."""
+
+import sys
+
+import pytest
+import torch
+
+from sglang.kernels.arch import current_arch
+from sglang.test.ci.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.cuda is None
+    or not current_arch().is_sm(10, 3),
+    reason="SM103a-specific mHC post-combine-norm kernel requires SM103a",
+)
+
+HIDDEN = 5120
+EPS = 1e-6
+
+
+def _post_inputs(m: int, seed: int = 0):
+    g = torch.Generator(device="cuda").manual_seed(seed + m)
+    x = torch.randn((m, HIDDEN), device="cuda", dtype=torch.bfloat16, generator=g)
+    residual = (
+        torch.randn((m, 4, HIDDEN), device="cuda", dtype=torch.bfloat16, generator=g)
+        * 4
+    )
+    post = torch.rand((m, 4), device="cuda", generator=g) * 2
+    comb = torch.softmax(
+        torch.randn((m, 4, 4), device="cuda", generator=g), -1
+    ).contiguous()
+    pre = torch.rand((m, 4), device="cuda", generator=g)
+    weight = (torch.rand((HIDDEN,), device="cuda", generator=g) + 0.5).to(
+        torch.bfloat16
+    )
+    return x, residual, post, comb, pre, weight
+
+
+@pytest.mark.parametrize("m", [0, 16, 32, 33, 128, 152, 153, 256, 640, 641])
+@pytest.mark.parametrize("quant", [False, True])
+def test_post_combine_sm103_matches_fallback_across_boundaries(
+    m: int, quant: bool, monkeypatch: pytest.MonkeyPatch
+):
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
+        mhc_post_combine_norm_decode,
+    )
+
+    x, residual, post, comb, pre, weight = _post_inputs(m)
+
+    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_POST", "0")
+    ref_upd, ref_y, ref_q, ref_sf = mhc_post_combine_norm_decode(
+        x, residual, post, comb, pre, weight, EPS, quant=quant
+    )
+
+    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_POST", "1")
+    for prefetch_residual in (False, True):
+        upd, y, q, sf = mhc_post_combine_norm_decode(
+            x,
+            residual,
+            post,
+            comb,
+            pre,
+            weight,
+            EPS,
+            quant=quant,
+            residual_ready_before_pdl=prefetch_residual,
+        )
+        assert torch.equal(upd, ref_upd)
+        torch.testing.assert_close(y.float(), ref_y.float(), rtol=1e-2, atol=1e-2)
+        if quant:
+            assert q is not None and ref_q is not None
+            assert sf is not None and ref_sf is not None
+            assert torch.equal(sf, ref_sf)
+            assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+
+
+def test_post_combine_sm103_back_to_back_pdl_no_race():
+    """Chaining two calls directly on the updated residual must be race-free by default."""
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
+        mhc_post_combine_norm_decode,
+    )
+
+    m = 48
+    x1, r0, post1, comb1, pre1, w1 = _post_inputs(m, seed=11)
+    x2, _, post2, comb2, pre2, w2 = _post_inputs(m, seed=29)
+
+    r1_ref, _, _, _ = mhc_post_combine_norm_decode(x1, r0, post1, comb1, pre1, w1, EPS)
+    torch.cuda.synchronize()
+    r2_ref, y2_ref, _, _ = mhc_post_combine_norm_decode(
+        x2, r1_ref, post2, comb2, pre2, w2, EPS
+    )
+
+    for _ in range(32):
+        r1, _, _, _ = mhc_post_combine_norm_decode(x1, r0, post1, comb1, pre1, w1, EPS)
+        r2, y2, _, _ = mhc_post_combine_norm_decode(x2, r1, post2, comb2, pre2, w2, EPS)
+        assert torch.equal(r2, r2_ref)
+        assert torch.equal(y2, y2_ref)
+
+
+def test_post_combine_sm103_unaligned_and_cuda_graph():
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
+        mhc_post_combine_norm_decode,
+    )
+
+    m = 32
+    x, residual, post, comb, pre, weight = _post_inputs(m, seed=7)
+
+    # Unaligned contiguous x falls back out of SM103 fast path (generic path also requires 16B BF16 alignment).
+    x_buf = torch.empty(m * HIDDEN + 1, device="cuda", dtype=torch.bfloat16)
+    x_unaligned = x_buf[1:].view(m, HIDDEN).copy_(x)
+    assert x_unaligned.is_contiguous() and (x_unaligned.data_ptr() & 15) != 0
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        mhc_post_combine_norm_decode(
+            x_unaligned, residual, post, comb, pre, weight, EPS
+        )
+
+    # CUDA Graph capture & replay (both quant=True and residual_ready_before_pdl=True).
+    ref_upd, ref_y, ref_q, ref_sf = mhc_post_combine_norm_decode(
+        x,
+        residual,
+        post,
+        comb,
+        pre,
+        weight,
+        EPS,
+        quant=True,
+        residual_ready_before_pdl=True,
+    )
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        g_upd, g_y, g_q, g_sf = mhc_post_combine_norm_decode(
+            x,
+            residual,
+            post,
+            comb,
+            pre,
+            weight,
+            EPS,
+            quant=True,
+            residual_ready_before_pdl=True,
+        )
+    g.replay()
+    assert torch.equal(g_upd, ref_upd)
+    assert torch.equal(g_y, ref_y)
+    assert torch.equal(g_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(g_sf, ref_sf)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, *sys.argv[1:]]))
