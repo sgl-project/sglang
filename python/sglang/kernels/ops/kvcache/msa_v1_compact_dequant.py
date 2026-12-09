@@ -1,4 +1,4 @@
-"""Native compact NVFP4-to-FP8 gather/dequant for MSA-v1 decode."""
+"""Native compact NVFP4-to-FP8 gather/dequant for MSA-v1 attention."""
 
 from __future__ import annotations
 
@@ -33,6 +33,10 @@ def _jit_dequant_module() -> Module:
             (
                 "gather_dequant_pair",
                 "msa_v1::attn::compact_q8k8::dequant::gather_dequant_pair",
+            ),
+            (
+                "gather_dequant_index_pages",
+                "msa_v1::attn::compact_q8k8::dequant::gather_dequant_index_pages",
             ),
             (
                 "full_page_dequant",
@@ -130,6 +134,33 @@ def gather_dequant_nvfp4_topk_pages_pair(
     return output_k, output_v
 
 
+def gather_dequant_nvfp4_index_pages(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    global_scale: torch.Tensor,
+    physical_pages: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Gather NVFP4 index pages into a caller-owned compact E4M3 workspace.
+
+    Packed pages and E4M3 scales use shapes [P, 128, 64] and [P, 128, 8].
+    Both may have a padded outer stride. Physical page IDs are int64 and the
+    output is contiguous [len(physical_pages), 128, 128].
+    """
+    if out.dtype != torch.float8_e4m3fn:
+        raise TypeError("out must have dtype torch.float8_e4m3fn")
+    if scales.dtype not in (torch.uint8, torch.float8_e4m3fn):
+        raise TypeError("scales must store E4M3 bytes")
+    _jit_dequant_module().gather_dequant_index_pages(
+        packed,
+        scales.view(torch.uint8),
+        global_scale,
+        physical_pages,
+        out.view(torch.uint8),
+    )
+    return out
+
+
 def dequant_nvfp4_page_table(
     packed_cache: torch.Tensor,
     scale_cache: torch.Tensor,
@@ -178,5 +209,6 @@ def dequant_nvfp4_page_table(
 
 __all__ = [
     "dequant_nvfp4_page_table",
+    "gather_dequant_nvfp4_index_pages",
     "gather_dequant_nvfp4_topk_pages_pair",
 ]

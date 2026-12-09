@@ -17,6 +17,7 @@ from sglang.kernels.ops.attention.msa_v1.decode_plan import update_msa_v1_decode
 from sglang.kernels.ops.attention.msa_v1.flashinfer_decode import FlashInferQ8K8Decode
 from sglang.kernels.ops.kvcache.msa_v1_compact_dequant import (
     dequant_nvfp4_page_table,
+    gather_dequant_nvfp4_index_pages,
     gather_dequant_nvfp4_topk_pages_pair,
 )
 
@@ -807,6 +808,11 @@ class MSAV1PrefillPlan:
         self.cu_seqlens_q = cu_seqlens_q.to(torch.int32).contiguous()
         self.source_page_table = page_table
         self.prefer_qmul4 = bool(prefer_qmul4)
+        self.use_fused_index_gather = (
+            self.prefer_qmul4
+            and MSA_V1_PREFILL_DEQUANT_AVAILABLE
+            and torch.cuda.get_device_capability(page_table.device) == (10, 3)
+        )
         self.seq_lens = seq_lens.to(torch.int32).contiguous()
         self.cu_seqlens_k = torch.cat(
             (
@@ -855,14 +861,25 @@ class MSAV1PrefillPlan:
             raise ValueError(
                 "MSA-v1 prefill index Q must match the planned token and head counts"
             )
-        packed_pages = packed_k_cache.index_select(0, self.physical_pages)
-        scale_pages = k_scale.index_select(0, self.physical_pages).view(
-            torch.float8_e4m3fn
-        )
-        dequantized_pages = self._dequantize_prefill_nvfp4(
-            packed_pages, scale_pages, global_scale
-        )
-        paged_k = dequantized_pages.unsqueeze(1).contiguous()
+        if self.use_fused_index_gather:
+            self._validate_global_scale_contract(global_scale)
+            index_k = torch.empty(
+                (self.physical_pages.numel(), _PAGE_SIZE, 128),
+                dtype=torch.float8_e4m3fn,
+                device=packed_k_cache.device,
+            )
+            gather_dequant_nvfp4_index_pages(
+                packed_k_cache, k_scale, global_scale, self.physical_pages, index_k
+            )
+        else:
+            packed_pages = packed_k_cache.index_select(0, self.physical_pages)
+            scale_pages = k_scale.index_select(0, self.physical_pages).view(
+                torch.float8_e4m3fn
+            )
+            index_k = self._dequantize_prefill_nvfp4(
+                packed_pages, scale_pages, global_scale
+            )
+        paged_k = index_k.unsqueeze(1).contiguous()
         # The indexer's default output is shared across layers; give each call its own.
         topk = torch.empty(
             (self.num_index_heads, self.total_q, _TOPK),
