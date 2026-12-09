@@ -180,6 +180,7 @@ class PrefillServerInfo:
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
     kv_layout: Optional[str] = None
+    watermark_policy: Optional[str] = None
     # The (state type, sub-pool, window tail) entries every prefill rank registers;
     # None when pipeline stages register different ones or ranks do not report them.
     state_wire: Optional[List[List[Optional[str]]]] = None
@@ -1846,6 +1847,9 @@ class CommonKVManager(BaseKVManager):
             return False
 
         # Sanity checks
+        if info.watermark_policy != self.kv_args.watermark_policy:
+            logger.error("Watermark policy mismatch with prefill %s", bootstrap_addr)
+            return False
         # A mismatched prefill fails only the requests routed to it: in a
         # router pool, raising here would take down this whole decode.
         if (
@@ -2191,6 +2195,8 @@ class CommonKVManager(BaseKVManager):
         )
         # Only a peer with state entries states them, so a payload without any
         # is the one a peer that predates them sends.
+        if self.kv_args.watermark_policy is not None:
+            payload["watermark_policy"] = self.kv_args.watermark_policy
         wire = state_wire(self.kv_args)
         if wire:
             payload["state_wire"] = wire
@@ -3741,6 +3747,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.kv_layout: Optional[str] = None
         self.dsv41_spec_layout: Optional[dict] = None
         self.spec_kv_layout: Optional[dict] = None
+        self.watermark_policy: Optional[str] = None
         self.state_wire_by_stage: Dict[int, Optional[list]] = {}
         self.follow_bootstrap_room: Optional[bool] = None
         self.enable_dsa_cache_layer_split: Optional[bool] = None
@@ -3868,6 +3875,11 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             return web.Response(
                 text="Inconsistent prefill allocation policies", status=400
             )
+        watermark_policy = data.get("watermark_policy")
+        if self._registered_count and self.watermark_policy != watermark_policy:
+            return web.Response(
+                text="Watermark policies differ across prefill ranks", status=400
+            )
         self.transfer_backend = transfer_backend
         self.header_vers = header_vers
         self.transport_vers = transport_vers
@@ -3884,6 +3896,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 text="PD state entries differ across the ranks of one pipeline stage",
                 status=400,
             )
+        self.watermark_policy = watermark_policy
         self.state_wire_by_stage[pp_rank] = rank_state_wire
 
         if self.attn_tp_size is None:
@@ -3993,6 +4006,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 kv_layout=self.kv_layout,
                 dsv41_spec_layout=self.dsv41_spec_layout,
                 spec_kv_layout=self.spec_kv_layout,
+                watermark_policy=self.watermark_policy,
                 state_wire=self._state_wire(),
                 state_wires=self._state_wires(),
                 follow_bootstrap_room=(
@@ -4024,6 +4038,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             payload.pop("transport_ver")
             # No state entries are stated as none, as a server that predates
             # them answers, so an older decode reads a dense prefill's answer.
+            if info.watermark_policy is None:
+                payload.pop("watermark_policy")
             if not info.state_wire:
                 payload.pop("state_wire")
             if not info.state_wires:

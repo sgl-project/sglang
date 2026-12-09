@@ -171,12 +171,16 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
+    get_exec,
     get_memory,
     get_parallel,
     get_schedule,
     get_spec,
 )
-from sglang.srt.sampling.watermarking.handoff import WatermarkHandoff
+from sglang.srt.sampling.watermarking.runtime import (
+    pd_watermark_policy,
+    seed_pd_watermark,
+)
 from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
 from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.network import NetworkAddress
@@ -890,6 +894,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
+        if get_exec().features.enable_watermark:
+            kv_args.watermark_policy = pd_watermark_policy(
+                self.scheduler.tp_worker.model_runner.watermark
+            )
 
         attn_tp_size = get_parallel().attn_tp_size
         kv_args.engine_rank = self.tp_rank % (attn_tp_size)
@@ -4196,8 +4204,6 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
 
 class SchedulerDisaggregationDecodeMixin:
-    pd_watermark: Optional[WatermarkHandoff] = None
-
     @torch.no_grad()
     def event_loop_normal_disagg_decode(self: Scheduler):
         """A normal scheduler loop for decode worker in disaggregation mode."""
@@ -4378,9 +4384,8 @@ class SchedulerDisaggregationDecodeMixin:
         if running_batch.is_empty():
             ret = None
         else:
-            ret = self.update_running_batch(running_batch)
-            if ret is not None and ret.is_empty():
-                ret = None
+            running_batch = self.update_running_batch(running_batch)
+            ret = running_batch if not running_batch.is_empty() else None
 
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if ret:
@@ -4405,18 +4410,17 @@ class SchedulerDisaggregationDecodeMixin:
         self.ngram_embedding_manager.prepare_for_forward(
             batch, chunked_req=self.chunked_req
         )
-        if self.pd_watermark is not None:
-            self.pd_watermark.restore(batch.reqs)
         if nonblocking:
             # Reused FutureMap rows are seeded after the previous forward and
             # before the next one, without parking the host behind that forward.
             self.forward_stream.wait_stream(self.schedule_stream)
-            with self.forward_stream_ctx:
-                batch.process_prebuilt(self.future_map)
+        with self.forward_stream_ctx if nonblocking else contextlib.nullcontext():
+            if get_exec().features.enable_watermark:
+                seed_pd_watermark(self.tp_worker.model_runner.watermark, batch.reqs)
+            batch.process_prebuilt(self.future_map)
+        if nonblocking:
             batch.req_pool_indices.record_stream(self.forward_stream)
             batch.seq_lens.record_stream(self.forward_stream)
-        else:
-            batch.process_prebuilt(self.future_map)
         if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
             # No extend ran here, so the decode corpus has none of the prompt yet.
             self.draft_worker.insert_prompt_tails(batch)
@@ -4437,7 +4441,6 @@ class SchedulerDisaggregationDecodeMixin:
             and get_disagg().disaggregation_decode_host_receive_threshold == 1
             and all(
                 req.grammar is None
-                and (self.pd_watermark is None or req.pd_watermark_history is None)
                 and req.output_dsa_topk_indices is None
                 and req.kv.retraction_backup is None
                 and req.hidden_states_tensor is not None

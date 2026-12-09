@@ -347,7 +347,7 @@ A detector written from scratch instead of reusing this package must implement t
 | Token-oracle sampling backend | Rejected | Startup validation fails closed because oracle-selected tokens bypass the watermark selector. |
 | Beam search | Rejected | Request validation rejects watermarked beam-search requests. |
 | Diffusion LLM | Rejected | Startup validation fails closed. |
-| PD disaggregation | Supported with PP1 | Configure both workers with the same watermark algorithm and settings. Decode validates the policy and restores the watermark state before sampling the next token. |
+| PD disaggregation | Supported with PP1 | Upgrade both workers before enabling watermarking and use the same algorithm and settings on both. Workers compare deployment settings at bootstrap. Decode rebuilds the same conservative context history used on retraction from the prompt tail and committed output tokens. |
 | Embedded Rust API server | Rejected | Startup validation fails closed. |
 | Non-CUDA devices | Rejected | Startup validation fails closed. |
 

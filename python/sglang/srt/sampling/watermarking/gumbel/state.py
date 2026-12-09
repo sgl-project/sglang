@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 
+from sglang.srt.utils.device import async_h2d
+
 from ..config import MAX_WATERMARKED_CONTEXTS_PER_REQUEST, parse_watermark_key
 from .algorithm import force_watermark_tokens, hash_contexts
 
@@ -102,15 +104,13 @@ class WatermarkState:
             return
 
         device = self.token_ids.device
-        batch_positions = torch.tensor(
-            valid_positions, dtype=torch.int64, device=device
-        )
+        batch_positions = async_h2d(valid_positions, dtype=torch.int64, device=device)
         pool_indices = req_pool_indices[batch_positions].to(torch.int64)
         tails = [list(prompt_tail_ids[index]) for index in valid_positions]
-        lengths = torch.tensor(
+        lengths = async_h2d(
             [len(token_ids) for token_ids in tails], dtype=torch.int32, device=device
         )
-        padded = torch.tensor(
+        padded = async_h2d(
             [
                 token_ids + [0] * (self.context_window - len(token_ids))
                 for token_ids in tails
@@ -127,18 +127,20 @@ class WatermarkState:
         if context_hash_history is None:
             return
         assert len(context_hash_history) == req_pool_indices.shape[0]
-        for batch_position, pool_index in zip(
-            valid_positions, pool_indices.tolist(), strict=True
-        ):
-            history = context_hash_history[batch_position]
-            if history is None:
-                continue
-            history = list(history)[: self.watermarked_context_hashes.shape[1]]
-            if history:
-                self.watermarked_context_hashes[pool_index, : len(history)] = (
-                    torch.tensor(history, dtype=torch.int32, device=device)
-                )
-            self.num_watermarked_contexts[pool_index] = len(history)
+        capacity = self.watermarked_context_hashes.shape[1]
+        histories = [
+            list(context_hash_history[i] or ())[:capacity] for i in valid_positions
+        ]
+        counts = [len(h) for h in histories]
+        width = max(counts)
+        if width:
+            padded = [h + [0] * (width - len(h)) for h in histories]
+            self.watermarked_context_hashes[pool_indices, :width] = async_h2d(
+                padded, dtype=torch.int32, device=device
+            )
+            self.num_watermarked_contexts[pool_indices] = async_h2d(
+                counts, dtype=torch.int32, device=device
+            )
 
     def contexts_tail(
         self,

@@ -188,8 +188,10 @@ def build_prefill(
     )
 
 
-def _retracted_context_hashes(req: Req, features: ExecFeatures) -> list[int]:
-    """The distinct contexts the retracted request watermarked, in order, at most
+def _retracted_context_hashes(
+    req: Req, features: ExecFeatures, *, skip_first: bool = False
+) -> list[int]:
+    """The distinct contexts seen before committed tokens, in order, at most
     ``MAX_WATERMARKED_CONTEXTS_PER_REQUEST``; ``init_from_prompt`` keeps as many
     as the state holds."""
     request_config = req.sampling_params.watermark
@@ -204,10 +206,11 @@ def _retracted_context_hashes(req: Req, features: ExecFeatures) -> list[int]:
     if not request_enabled or req.sampling_params.top_k <= 1:
         return []
 
-    token_ids = list(req.origin_input_ids) + list(req.output_ids)
+    prompt_tail = list(req.origin_input_ids[-context_window:])
+    token_ids = prompt_tail + list(req.output_ids)
     seen = set()
     history = []
-    for position in range(len(req.origin_input_ids), len(token_ids)):
+    for position in range(len(prompt_tail) + int(skip_first), len(token_ids)):
         context = token_ids[max(0, position - context_window) : position]
         if not context:
             continue
@@ -258,9 +261,7 @@ class GumbelEngine:
     def __init__(self, state: WatermarkState) -> None:
         self.state = state
 
-    def handoff_settings(
-        self, features: ExecFeatures, context_len: int
-    ) -> dict[str, object]:
+    def handoff_settings(self, features: ExecFeatures) -> dict[str, object]:
         key = features.watermark_key
         return {
             "key": parse_watermark_key(key) if key is not None else None,
@@ -268,29 +269,29 @@ class GumbelEngine:
             "context_window": self.state.context_window,
             "mixing_threshold": self.state.mixing_threshold,
             "max_probability": float(self.state.max_probability),
-            # A request cannot consume the allocator's extra speculative lookahead.
-            "context_budget": min(
-                context_len, self.state.watermarked_context_hashes.shape[1]
-            ),
         }
 
-    def snapshot_history(self, req: Req) -> list[int]:
-        slot = req.kv.req_pool_idx
-        n = int(self.state.num_watermarked_contexts[slot].item())
-        return self.state.watermarked_context_hashes[slot, :n].tolist()
+    def seed_disagg_decode(self, reqs: Sequence[Req], features: ExecFeatures) -> None:
+        from sglang.srt.disaggregation.utils import _is_fake_transfer
 
-    def restore_handoff(self, reqs: Sequence[Req]) -> None:
         width = self.state.context_window
-        slots = torch.tensor(
-            [req.kv.req_pool_idx for req in reqs], device=self.state.token_ids.device
+        slots = async_h2d(
+            [req.kv.req_pool_idx for req in reqs],
+            dtype=torch.int64,
+            device=self.state.token_ids.device,
         )
         tails = [
-            (req.origin_input_ids[-width:] + req.output_ids[-width:])[-width:]
+            (list(req.origin_input_ids[-width:]) + list(req.output_ids[-width:]))[
+                -width:
+            ]
             for req in reqs
         ]
-        self.state.init_from_prompt(
-            slots, tails, [req.pd_watermark_history for req in reqs]
-        )
+        # A synthetic prefill never marked its first context.
+        histories = [
+            _retracted_context_hashes(req, features, skip_first=_is_fake_transfer(req))
+            for req in reqs
+        ]
+        self.state.init_from_prompt(slots, tails, histories)
 
     def bind_sample(self, forward_batch: ForwardBatch) -> Optional[GumbelSample]:
         rows = forward_batch.sampling_info.watermark

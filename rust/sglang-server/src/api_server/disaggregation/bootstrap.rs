@@ -54,6 +54,8 @@ struct PrefillServerInfo {
     dsv41_spec_layout: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     spec_kv_layout: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watermark_policy: Option<String>,
     /// The PD state entries every pipeline stage registers alike; omitted
     /// when there are none, as a server that predates them answers.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,6 +138,7 @@ struct Topology {
     kv_layout: Option<String>,
     dsv41_spec_layout: Option<serde_json::Value>,
     spec_kv_layout: Option<serde_json::Value>,
+    watermark_policy: Option<String>,
     /// Each pipeline stage's PD state entries (`state_wire`), as its ranks
     /// registered them; every rank of a stage registers the same ones.
     state_wire_by_stage: BTreeMap<i64, Option<serde_json::Value>>,
@@ -250,6 +253,7 @@ struct Route {
     enable_dsa_cache_layer_split: Option<bool>,
     #[serde(default)]
     stores_to_linker: Option<bool>,
+    watermark_policy: Option<String>,
     /// The rank's PD state entries (Python `state_wire(kv_args)`); absent from
     /// a rank that registers none.
     #[serde(default)]
@@ -274,6 +278,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
     let mut wire_mismatch = false;
     let mut layout_mismatch = false;
     let mut spec_mismatch = false;
+    let mut watermark_mismatch = false;
     let mut state_wire_mismatch = false;
     state.topology.rcu(|current| {
         let mut topo = (**current).clone();
@@ -290,9 +295,17 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             .state_wire_by_stage
             .get(&body.pp_rank)
             .is_some_and(|wire| *wire != body.state_wire);
-        if wire_mismatch || layout_mismatch || spec_mismatch || state_wire_mismatch {
+        watermark_mismatch =
+            topo.registered_count > 0 && topo.watermark_policy != body.watermark_policy;
+        if wire_mismatch
+            || layout_mismatch
+            || spec_mismatch
+            || state_wire_mismatch
+            || watermark_mismatch
+        {
             return topo;
         }
+        topo.watermark_policy = body.watermark_policy.clone();
         topo.transfer_backend = body.transfer_backend.clone();
         topo.header_vers = body.header_vers.clone();
         topo.transport_vers = body.transport_vers.clone();
@@ -353,6 +366,12 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         return json_error(
             StatusCode::BAD_REQUEST,
             "Speculative KV layout differs across prefill ranks",
+        );
+    }
+    if watermark_mismatch {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Watermark policies differ across prefill ranks",
         );
     }
     if state_wire_mismatch {
@@ -422,6 +441,7 @@ async fn route_get(
             kv_layout: topo.kv_layout.clone(),
             dsv41_spec_layout: topo.dsv41_spec_layout.clone(),
             spec_kv_layout: topo.spec_kv_layout.clone(),
+            watermark_policy: topo.watermark_policy.clone(),
             // No state entries are stated as none, as a server that predates
             // them answers, so an older decode reads a dense prefill's answer.
             state_wire: topo.state_wire().filter(truthy),
@@ -719,6 +739,16 @@ mod tests {
         let (_, body) = request(addr, "GET", SENTINEL, None);
         let info: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(info["dsv41_spec_layout"], layout);
+    }
+
+    #[test]
+    fn watermark_policy_round_trip_and_rank_mismatch() {
+        let (_rt, addr) = start_on_free_port();
+        let row = put_route(serde_json::json!({"watermark_policy":"p"}));
+        assert_eq!(request(addr, "PUT", "/route", Some(&row)).0, 200);
+        let legacy = put_route(serde_json::json!({}));
+        assert_eq!(request(addr, "PUT", "/route", Some(&legacy)).0, 400);
+        assert_eq!(sentinel_info(addr)["watermark_policy"], "p");
     }
 
     #[test]

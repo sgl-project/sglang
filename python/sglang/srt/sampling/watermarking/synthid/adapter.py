@@ -190,21 +190,17 @@ class SynthIDEngine:
         self.watermark = watermark
         self.allow_fused_sample = allow_fused_sample
 
-    def handoff_settings(
-        self, features: ExecFeatures, context_len: int
-    ) -> dict[str, object]:
+    def handoff_settings(self, features: ExecFeatures) -> dict[str, object]:
         return {
             name: getattr(self.watermark.config, name) for name in SYNTHID_CONFIG_FIELDS
         }
 
-    def snapshot_history(self, req: Req) -> list[int]:
-        # SynthID's history and call count replay exactly from emitted tokens.
-        return []
-
-    def restore_handoff(self, reqs: Sequence[Req]) -> None:
+    def seed_disagg_decode(self, reqs: Sequence[Req], features: ExecFeatures) -> None:
         state = self.watermark.state
-        slots = torch.tensor(
-            [req.kv.req_pool_idx for req in reqs], device=state.context.device
+        slots = async_h2d(
+            [req.kv.req_pool_idx for req in reqs],
+            dtype=torch.int64,
+            device=state.context.device,
         )
         state.seed(slots, [req.output_ids for req in reqs])
 

@@ -41,10 +41,6 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_spec,
 )
-from sglang.srt.sampling.watermarking.handoff import (
-    WatermarkHandoff,
-    WatermarkHandoffError,
-)
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.msgpack_utils import enc_hook, ext_hook
 
@@ -473,45 +469,21 @@ def pre_alloc_fill_len(req: Req) -> int:
 
 
 def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
-    """Validate the landed metadata before the existing MIN vote across TP ranks."""
-    for i, (status, decode_req) in enumerate(zip(polls, decode_reqs)):
-        if status != KVPoll.Success:
-            continue
-        req = decode_req.req
-        handoff = metadata_buffers.watermark_handoff
-        if _is_fake_transfer(req):
-            # There is no prefill write. Never interpret a previous user's row.
-            if handoff is not None and not decode_req.is_rebootstrap:
-                try:
-                    handoff.seed_fake(req)
-                except ValueError as exc:
-                    logger.error(
-                        "Invalid fake handoff for request %s: %s", req.rid, exc
-                    )
-                    polls[i] = KVPoll.Failed
-            continue
-        idx = decode_req.metadata_buffer_index
-        if metadata_buffers.bootstrap_room[idx, 0].item() == 0:
-            polls[i] = KVPoll.Transferring
-            continue
-        if handoff is None:
-            if metadata_buffers.output_ids[idx, 1].item() == 0:
+    """Downgrade Success → Transferring for requests whose metadata hasn't landed.
+
+    Mutates `polls` in-place. Called before all-reduce so that MIN across TP
+    ranks naturally prevents any rank from committing before all ranks are ready.
+    """
+    for i, poll_val in enumerate(polls):
+        if poll_val == int(KVPoll.Success):
+            decode_req = decode_reqs[i]
+            if _is_fake_transfer(decode_req.req):
                 continue
-            reason = (
-                "active watermark handoff received with decode watermarking disabled"
-            )
-        else:
-            try:
-                handoff.receive(
-                    req,
-                    metadata_buffers.output_ids[idx, 1:6].tolist(),
-                    rebootstrap=decode_req.is_rebootstrap,
-                )
-                continue
-            except WatermarkHandoffError as exc:
-                reason = str(exc)
-        decode_req.kv_receiver.kv_mgr.record_failure(req.bootstrap_room, reason)
-        polls[i] = KVPoll.Failed
+            actual_room = metadata_buffers.bootstrap_room[
+                decode_req.metadata_buffer_index, 0
+            ].item()
+            if actual_room == 0:
+                polls[i] = int(KVPoll.Transferring)
 
 
 def kv_layout_signature(kv_args: KVArgs) -> int:
@@ -883,9 +855,7 @@ class MetadataBuffers:
         output_dsa_topk_indices_dim: int = 0,
         *,
         kv_checksum_enabled: bool = False,
-        watermark_handoff: Optional[WatermarkHandoff] = None,
     ):
-        self.watermark_handoff = watermark_handoff
         self.custom_mem_pool = custom_mem_pool
         self.output_dsa_topk_indices_dim = output_dsa_topk_indices_dim
         self.enable_sampling_mask = envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.get()
@@ -1136,14 +1106,9 @@ class MetadataBuffers:
         # first_output_id: the sampled first token, for a send made before the
         # request's result appends it to output_ids.
         self._set_customized_info(req)
-        token = req.output_ids[0] if first_output_id is None else first_output_id
-        row = self.output_ids[req.metadata_buffer_index]
-        if self.watermark_handoff is None:
-            row[0] = token
-        else:
-            # Use five of the spare words in the padded first-token RDMA row.
-            header = self.watermark_handoff.encode(req)
-            row[:6] = row.new_tensor((token, *header))
+        self.output_ids[req.metadata_buffer_index][0] = (
+            req.output_ids[0] if first_output_id is None else first_output_id
+        )
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
         # (slots 7-15 remain spare). This avoids adding new RDMA buffers.

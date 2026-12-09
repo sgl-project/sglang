@@ -119,12 +119,13 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
+    get_exec,
     get_memory,
     get_parallel,
     get_schedule,
     get_spec,
 )
-from sglang.srt.sampling.watermarking.handoff import WatermarkHandoffError
+from sglang.srt.sampling.watermarking.runtime import pd_watermark_policy
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import async_d2h
 from sglang.srt.utils.rank_consensus_checker import rank_consensus
@@ -422,6 +423,10 @@ class PrefillBootstrapQueue:
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
+        if get_exec().features.enable_watermark:
+            kv_args.watermark_policy = pd_watermark_policy(
+                self.scheduler.tp_worker.model_runner.watermark
+            )
         kv_args.engine_rank = self.tp_rank
         kv_args.pp_rank = self.pp_rank
         kv_args.system_dp_rank = get_parallel().dp_rank
@@ -2229,7 +2234,8 @@ class SchedulerDisaggregationPrefillMixin:
                         self.disagg_metadata_buffers.set_buf(req, first_output_id)
                     else:
                         self.disagg_metadata_buffers.set_buf(req)
-            except (CustomizedInfoError, WatermarkHandoffError) as exc:
+            except CustomizedInfoError as exc:
+                # customized_info may be unserializable or exceed the transfer buffer.
                 req.customized_info = None
                 prepare_abort(
                     req, str(exc), status_code=HTTPStatus.INTERNAL_SERVER_ERROR

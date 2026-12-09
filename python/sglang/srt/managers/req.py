@@ -595,10 +595,6 @@ class Req(ReqDllmMixin):
         self.is_retracted = False
         # Indicates if the req has ever been retracted.
         self.retracted_stain = False
-        # None for unmarked PD requests. Retraction preserves the committed
-        # context hashes separately from the KV slot released for reuse.
-        self.pd_watermark_history: Optional[list[int]] = None
-        self.pd_watermark_seeded = False
 
         self.weight_version_events: List[WeightVersionEvent] = []
         self.prefill_weight_versions: Optional[WeightVersionSpans] = None
