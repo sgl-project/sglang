@@ -682,7 +682,7 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
     def test_async_host_copy_reads_the_round_it_was_handed(self):
         from sglang.srt.managers.async_d2h_copy_worker import AsyncD2HCopyWorker
         from sglang.srt.managers.scheduler import Scheduler
-        from sglang.srt.managers.utils import GenerationBatchResult
+        from sglang.srt.managers.utils import GenerationBatchResult, PinnedSmallD2HRing
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         bs = self.BS
@@ -703,6 +703,8 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
             copy_stream_ctx=torch.cuda.stream(copy_stream),
             enable_async_d2h_copy=True,
             async_d2h_worker=worker,
+            _fwd_to_copy_event=torch.cuda.Event(),
+            _d2h_pinned_ring=PinnedSmallD2HRing(),
         )
         eagle_batch = SimpleNamespace(
             return_logprob=False,

@@ -167,13 +167,15 @@ def test_discard_early_verify_metadata_orders_side_stream_work():
     registry = _registry(device)
     sources = _sources(30, device=device)
     side_buf = torch.zeros(2, device=device, dtype=torch.int32)
+    side_src = torch.tensor([33, 44], device=device, dtype=torch.int32)
 
     class Glue:
         def replay(self, key):
             pass
 
     def extra_write():
-        side_buf.copy_(torch.tensor([33, 44], device=device, dtype=torch.int32))
+        torch.cuda._sleep(200_000_000)
+        side_buf.copy_(side_src)
 
     head = torch.cuda.Event()
     head.record()

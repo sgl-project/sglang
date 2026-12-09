@@ -6534,11 +6534,10 @@ class Scheduler(
         for. Under Confidential Computing the copy would block this thread until
         the forward is done, so the worker issues it from its own thread instead.
         """
-        is_scheduler = isinstance(self, Scheduler)
         _order_stream_after(
             self.copy_stream,
             self.forward_stream,
-            self._fwd_to_copy_event if is_scheduler else None,
+            self._fwd_to_copy_event,
         )
         if batch_result.side_stream_done is not None:
             self.copy_stream.wait_event(batch_result.side_stream_done)
@@ -6554,7 +6553,7 @@ class Scheduler(
                 batch_result.copy_to_cpu(
                     return_logprob=batch.return_logprob,
                     return_hidden_states=batch.return_hidden_states,
-                    pinned_ring=self._d2h_pinned_ring if is_scheduler else None,
+                    pinned_ring=self._d2h_pinned_ring,
                     copy_stream=self.copy_stream,
                 )
             else:
