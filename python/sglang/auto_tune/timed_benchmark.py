@@ -9,7 +9,8 @@ every iteration.
 ``--mode eager`` times each call as it is launched from Python. ``--mode graph`` captures ``--ingraph-calls`` calls
 into a CUDA graph inside the backend's capture context and times each replay.
 
-``bench_impl`` returns the ``iterations`` frame, ``it | rank | size | t0 | t1 | calls | rel_l2 | max_abs`` (see
+``bench_impl`` returns the ``iterations`` frame, ``it | rank | size | t0 | t1 | calls | rel_l2 | max_abs`` (the
+writer adds a ``timestamp`` column; see
 ``raw_results``), one row per timed iteration and rank. Nothing is averaged here. ``rel_l2`` and ``max_abs`` say how far
 the backend's output is from a float32 ``dist.all_reduce`` of the same input, so lossy codecs can be told apart. Rank 0 gathers the frames of all ranks and writes them to
 ``<raw results dir>/<backend>_<mode>/<backend>_<timestamp>.csv``; ``summarize_allreduce`` reads those files.
@@ -35,6 +36,7 @@ from sglang.auto_tune.allreduce_tuner import (
     _SYNC_EVERY,
     DEFAULT_NUM_WARMUP,
     MODES,
+    OPEN_ERRORS,
     _Backend,
     _agree,
     _capture_graph,
@@ -106,6 +108,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Rank 0 writes <dir>/<backend>_<mode>/<backend>_<timestamp>.csv here.",
     )
     parser.add_argument(
+        "--n-iter",
+        type=int,
+        default=1,
+        help="How many times the whole timing round (every size) is repeated in this process. Rank 0 adds the rows of "
+        "each round to one frame, with the time the round ended in the timestamp column, and writes the CSV once, "
+        "after the last round. Default 1.",
+    )
+    parser.add_argument(
         "--timeout",
         dest="stack_period_s",
         type=float,
@@ -128,6 +138,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         parser.error("--warmup must be 0 or more")
     if args.iters_small < 1 or args.iters_large < 1:
         parser.error("--iters-small and --iters-large must be at least 1")
+    if args.n_iter < 1:
+        parser.error("--n-iter must be at least 1")
     try:
         args.sizes = _normalize_sizes(args.sizes)
     except ValueError as error:
@@ -357,6 +369,62 @@ def gather_iterations(local: pd.DataFrame, cpu_group: Optional[dist.ProcessGroup
     return pd.concat(frames, ignore_index=True) if dist.get_rank() == 0 else None
 
 
+class TimedBenchmark:
+    """The rounds of one backend, accumulated in memory and written once."""
+
+    @staticmethod
+    def run_rounds(
+        args: argparse.Namespace,
+        backend: _Backend,
+        device: "torch.device",
+        cpu_group: dist.ProcessGroup,
+        world_size: int,
+    ) -> None:
+        """Time every size ``--n-iter`` times, back to back, then write one CSV with all the rounds.
+
+        Rank 0 adds the rows of each round to one frame, stamped with the time the round ended, and nothing touches
+        the disk until the rounds are done. The frame is written even when a round raises, with the rounds that
+        finished. A backend that declines every size ends the loop at once and writes nothing.
+        """
+        rank = dist.get_rank()
+        rounds: List[pd.DataFrame] = []
+        try:
+            for _ in range(args.n_iter):
+                iterations = bench_impl(
+                    name=args.reduce_backend,
+                    backend=backend,
+                    sizes=args.sizes,
+                    device=device,
+                    warmup=args.warmup,
+                    iters_small=args.iters_small,
+                    iters_large=args.iters_large,
+                    mode=args.mode,
+                    ingraph_calls=args.ingraph_calls,
+                    cpu_group=cpu_group,
+                )
+                merged = gather_iterations(iterations, cpu_group)
+                declined = [merged is None or merged.empty] if rank == 0 else [None]
+                dist.broadcast_object_list(declined, src=0, group=cpu_group)  # every rank stops together
+                if declined[0]:
+                    break
+                if rank == 0:
+                    rounds.append(merged.assign(timestamp=RawResults.timestamp()))
+        finally:
+            if rank == 0:
+                TimedBenchmark.write(args, rounds, world_size)
+
+    @staticmethod
+    def write(args: argparse.Namespace, rounds: List[pd.DataFrame], world_size: int) -> None:
+        """Rank 0: write the accumulated rounds as one CSV with its meta file, or say that there is nothing."""
+        if not rounds:
+            print(f"[{args.reduce_backend}] {args.mode}: skipped: it declined every size, nothing written", flush=True)
+            return
+        frame = pd.concat(rounds, ignore_index=True)
+        path = RawResults.write(frame, args.raw_results_dir, args.reduce_backend, args.mode)
+        RawResults.write_meta(path, RunMeta.collect(args, world_size))
+        print(f"[{args.reduce_backend}] {args.mode}: {len(rounds)} round(s) written to {path}", flush=True)
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     args = parse_args(argv)
     rank, world_size, local_rank = get_env_rank_world()
@@ -380,35 +448,16 @@ def main(argv: Optional[List[str]] = None) -> None:
         only=args.reduce_backend,
     )
     backend = backends.get(args.reduce_backend)
-    failed = backend is None
     try:
-        if failed:
+        if backend is None:
+            # A backend that cannot run in this setup is a skip, not a failed run.
             if rank == 0:
-                print(f"[{args.reduce_backend}] could not be opened here (--verbose says why)", file=sys.stderr)
+                why = OPEN_ERRORS.get(args.reduce_backend, "the scan here did not plan it")
+                print(f"[{args.reduce_backend}] skipped: could not be opened here, {why}", flush=True)
         else:
             if backend.prepare is not None:
                 backend.prepare(args.sizes)
-            iterations = bench_impl(
-                name=args.reduce_backend,
-                backend=backend,
-                sizes=args.sizes,
-                device=device,
-                warmup=args.warmup,
-                iters_small=args.iters_small,
-                iters_large=args.iters_large,
-                mode=args.mode,
-                ingraph_calls=args.ingraph_calls,
-                cpu_group=cpu_group,
-            )
-            merged = gather_iterations(iterations, cpu_group)
-            if rank == 0:
-                if merged is None or merged.empty:
-                    print(f"[{args.reduce_backend}] {args.mode}: no size ran, nothing written", file=sys.stderr)
-                    failed = True
-                else:
-                    path = RawResults.write(merged, args.raw_results_dir, args.reduce_backend, args.mode)
-                    RawResults.write_meta(path, RunMeta.collect(args, world_size))
-                    print(f"[{args.reduce_backend}] {args.mode}: wrote {path}", flush=True)
+            TimedBenchmark.run_rounds(args, backend, device, cpu_group, world_size)
     finally:
         # Close together: a rank that frees its IPC buffers early can leave a peer still using them.
         torch.cuda.synchronize()
@@ -419,8 +468,6 @@ def main(argv: Optional[List[str]] = None) -> None:
             except Exception as error:
                 print(f"[rank {rank}] closing {args.reduce_backend} raised {type(error).__name__}: {error}", file=sys.stderr)
         dist.destroy_process_group()
-    if failed:
-        sys.exit(2)
 
 
 if __name__ == "__main__":

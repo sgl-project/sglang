@@ -10,9 +10,11 @@ The server dispatches all-reduces in two stages, and so does the benchmark:
   reads its input in place, with no copy, which is what a decode replay runs.
 
 Which backends compete is whatever the SGLang and AITER source scans find
-that this module can construct. HIP QuickReduce and FlyDSL are included only
-when the requested quant is declared in AITER. Backends are named by their
-full class name.
+that this module can construct. A class that offers quantization regimes
+(HIP QuickReduce, FlyDSL) runs the requested quant if it is one of its own
+regimes. Otherwise it runs its lossless default FP when it has one; a class
+whose only regimes are lossy (FlyDSL's INT4) is left out. Backends are named
+by their full class name.
 
 ``timed_benchmark`` times one backend with these helpers and ``run_allreduce``
 launches it for every backend.
@@ -61,10 +63,6 @@ if TYPE_CHECKING:
     from torch.cuda import CUDAGraph
     from torch.distributed import ProcessGroup
 
-# Codecs the HIP QuickReduce opener can be asked to build. Whether one of
-# them competes is decided by the AITER scan, which names FP8 rather than INT8.
-QR_QUANT_REGIMES = ("FP", "INT8", "INT6", "INT4")
-
 logger = logging.getLogger(__name__)
 
 _QR_QUANT_ENVS = (
@@ -73,6 +71,11 @@ _QR_QUANT_ENVS = (
 )
 
 MODES = ("eager", "graph")
+
+# Why a backend could not be opened in this process, by full class name: the
+# exception it raised, or that it reported itself unavailable or disabled.
+# The worker reports it in its log as a skip, not as a failed run.
+OPEN_ERRORS: Dict[str, str] = {}
 
 
 DEFAULT_NUM_WARMUP = 20
@@ -499,7 +502,6 @@ def _open_scanned(
     ok = False
     previous: Optional[Dict[str, Optional[str]]] = None
     try:
-        cls = _import_class(qualname)
         if "quick_all_reduce" in method_names and not quant_suffix:
             os.environ["ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16"] = (
                 "1" if cast_bf16_to_fp16 else "0"
@@ -507,6 +509,10 @@ def _open_scanned(
             previous = {name: os.environ.get(name) for name in _QR_QUANT_ENVS}
             for name in _QR_QUANT_ENVS:
                 os.environ[name] = quant
+        # After the variables above: the AITER module reads
+        # AITER_QUICK_REDUCE_QUANTIZATION when it is first imported, and with
+        # it unset its QuickAllReduce disables itself.
+        cls = _import_class(qualname)
         comm = _construct(cls, cpu_group, device, algorithm=algorithm)
         if quant_suffix and hasattr(comm, "compile"):
             import torch
@@ -518,9 +524,14 @@ def _open_scanned(
             torch.cuda.synchronize(device)
         if "outplace_all_reduce" in method_names and "custom_all_reduce" not in method_names:
             ok = bool(getattr(comm, "available", False))
+            if not ok:
+                OPEN_ERRORS[qualname] = "it reports available=False here"
         else:
             ok = not getattr(comm, "disabled", False)
+            if not ok:
+                OPEN_ERRORS[qualname] = "it reports disabled=True here"
     except Exception as e:
+        OPEN_ERRORS[qualname] = f"{type(e).__name__}: {e}"
         logger.warning("%s failed: %s", qualname, e)
     finally:
         if previous is not None:
@@ -530,6 +541,7 @@ def _open_scanned(
                 else:
                     os.environ[name] = value
     if not _agree(ok, cpu_group) or comm is None:
+        OPEN_ERRORS.setdefault(qualname, "another rank could not open it")
         _close_comm(comm)
         return None
     return _backend_for(comm, method_names, quant_suffix, lift_cap, qualname)
@@ -817,7 +829,7 @@ def plan_scanned_backends(
     """
     scan = scan_aiter(aiter_dir, scandirs)
     sglang_scan = scan_sglang(sglang_dir, scandirs)
-    plan, skipped, quant_left_out = backend_plan(
+    plan, skipped, defaulted, left_out = backend_plan(
         scan,
         sglang_scan,
         qr_quant,
@@ -838,9 +850,13 @@ def plan_scanned_backends(
                 print(f"  {name}", flush=True)
         else:
             print("  (none)", flush=True)
-        if quant_left_out:
-            print("Left out by quant:", flush=True)
-            for name in quant_left_out:
+        if defaulted:
+            print(f"Run at their default regime, not {qr_quant}:", flush=True)
+            for name in defaulted:
+                print(f"  {name}", flush=True)
+        if left_out:
+            print("Left out by quant (no lossless default):", flush=True)
+            for name in left_out:
                 print(f"  {name}", flush=True)
         if skipped:
             print("Not opened:", flush=True)
@@ -891,11 +907,13 @@ def add_scan_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--qr-quant",
         default="FP",
-        choices=list(QR_QUANT_REGIMES),
         help=(
-            "HIP QuickReduce and FlyDSL codec. Default FP, which is lossless: the INT codecs "
-            "(the FlyDSL ones are INT4) are timed only when asked for. A row is "
-            "opened only when the scan declares this quant."
+            "Regime for the classes that offer one (HIP QuickReduce, FlyDSL), any name. Default FP, "
+            "which is lossless. A class that declares this regime runs it. A class that declares "
+            "regimes but not this one runs its lossless default FP, and is left out if it has no "
+            "lossless default (FlyDSL, whose only regime is INT4, so it runs only at INT4). The rest "
+            "run their plain all-reduce. A regime a class declares but cannot run in this setup (for "
+            "example INT3 above TP2) makes that backend's run fail, and the sweep goes on."
         ),
     )
     parser.add_argument(
