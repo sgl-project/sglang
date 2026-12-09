@@ -17,6 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -41,6 +42,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_fa3_page_table_triton,
     qwen_sparse_kv_extraction_compact_triton,
     qwen_sparse_valid_counts_triton,
+    sparse_gqa_decode_splitk_triton,
     sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
     sparse_gqa_packed_decode_triton,
@@ -2377,6 +2379,24 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
             )
 
+        row_req_pool_indices = (
+            metadata.row_req_pool_indices
+            if metadata.row_req_pool_indices is not None
+            else forward_batch.req_pool_indices
+        )
+        if is_hip() and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get():
+            output = sparse_gqa_decode_splitk_triton(
+                q.contiguous(),
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                row_req_pool_indices,
+                topk_indices,
+                metadata.sequence_lengths,
+                layer.scaling,
+            )
+            return output.reshape(q.shape[0], -1)
+
         fa3_decode = _resolve_fa3_sparse_decode()
         if (
             fa3_decode is not None
@@ -2436,11 +2456,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer,
             v_buffer,
             self.req_to_token_pool.req_to_token,
-            (
-                metadata.row_req_pool_indices
-                if metadata.row_req_pool_indices is not None
-                else forward_batch.req_pool_indices
-            ),
+            row_req_pool_indices,
             topk_indices,
             sequence_lens,
             cu_seqlens_k,
