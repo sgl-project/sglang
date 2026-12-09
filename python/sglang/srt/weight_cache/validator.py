@@ -12,6 +12,8 @@ from typing import Any
 import torch
 from torch import nn
 
+from sglang.srt.weight_cache.schema import LoadSpec
+
 
 def record_construction(model: nn.Module) -> Any:
     """What ``model`` holds right after construction, by the validator's own count."""
@@ -19,7 +21,11 @@ def record_construction(model: nn.Module) -> Any:
 
 
 def attest(
-    *, model: nn.Module, storages: dict[str, torch.Tensor], constructed: Any
+    *,
+    model: nn.Module,
+    storages: dict[str, torch.Tensor],
+    constructed: Any,
+    spec: LoadSpec,
 ) -> bytes:
     """Owner: describe the raw-loaded model and the storages it publishes."""
     raise NotImplementedError("the validator lands with sgl-project/sglang#50943 E1")
@@ -37,6 +43,7 @@ def validate(
     storages: dict[str, torch.Tensor],
     attestation: bytes,
     constructed: Any,
+    spec: LoadSpec,
 ) -> None:
     """Reader: raise unless the installed model matches the owner's attestation.
 

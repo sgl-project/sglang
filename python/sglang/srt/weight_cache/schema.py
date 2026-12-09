@@ -55,6 +55,7 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     moe_dp_size: int
     attn_dp_size: int
     attn_cp_size: int
+    attn_dcp_size: int = 1
     moe_cp_size: int
     moe_dense_tp_size: Optional[int]
     enable_dp_lm_head: bool
@@ -83,6 +84,11 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     bf16_gemm_backend: str
     flashinfer_cutedsl_swap_ab: Optional[bool]
     enable_fp32_lm_head: bool
+    # LoRA flags affect post-load weight fusions/packing (some models check
+    # enable_lora directly, others inspect lora_paths or lora_backend).
+    enable_lora: bool = False
+    has_lora_paths: bool = False
+    lora_backend: str = ""
 
     # Environment: the process that post-processes the weights.
     device_capability: str

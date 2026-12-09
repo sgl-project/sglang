@@ -20,7 +20,7 @@ from sglang.srt.utils import MultiprocessingSerializer, is_hip, is_npu
 from sglang.srt.utils.device import tensor_from_pointer
 
 from .protocol import UnsupportedQuantForIPCError, hash_quant_config, send_msg
-from .schema import SnapshotManifest
+from .schema import SnapshotManifest, StorageMeta
 from .vmm_driver import CudaVmmDriver, HipVmmDriver
 from .vmm_layout import pack_slot, plan_vmm_pack, validate_vmm_layout, view_from_entry
 
@@ -141,10 +141,18 @@ class WeightTransport(ABC):
     """
 
     @abstractmethod
-    def publish(self, *, storages: Dict[str, torch.Tensor]) -> Dict[str, Any]:
+    def publish(
+        self,
+        *,
+        storages: Dict[str, torch.Tensor],
+        storages_meta: Dict[str, StorageMeta],
+    ) -> Dict[str, Any]:
         """Owner: make ``storages`` readable; returns the manifest's ``source``.
 
-        It may consume ``storages`` (vmm_fd repacks them), so nothing reads them after.
+        ``storages_meta`` describes each storage (including ``sharing``:
+        ``"shared_ro"`` vs ``"private"``) so zero-copy transports can pack
+        read-only shared allocations separately from private ones. It may
+        consume ``storages`` (vmm_fd repacks them), so nothing reads them after.
         """
 
     @abstractmethod
@@ -159,6 +167,16 @@ class WeightTransport(ABC):
         then read-only; copies the rest.
         """
 
+    def drain(self) -> bool:
+        """Owner: wait for in-flight readers to finish after retraction and
+        before withdrawing or closing exported memory.
+
+        Returns True only when no reader can still touch exported or staged
+        memory. Defaults conservatively to False so every transport must
+        explicitly confirm drain before post-commit rollback withdraws data.
+        """
+        return False
+
     @abstractmethod
     def close(self) -> None:
         """Withdraw what publish or fetch set up. Idempotent."""
@@ -170,6 +188,13 @@ class WeightTransport(ABC):
 
         Such weights must not be written in place.
         """
+
+    @property
+    def owner_shares(self) -> bool:
+        """Owner, after publish: whether readers may map this owner's live
+        memory directly. Defaults conservatively to True; copy-out transports
+        (e.g. object stores) override this to False."""
+        return True
 
 
 class WeightCacheTransportBackend(ABC):

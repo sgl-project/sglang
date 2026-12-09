@@ -211,7 +211,13 @@ class TestLoadSpec(CustomTestCase):
                 "weight_files",
                 # Parallel config: the layout.
                 *("tp_size", "pp_size", "dp_size", "ep_size", "moe_dp_size"),
-                *("attn_dp_size", "attn_cp_size", "moe_cp_size", "moe_dense_tp_size"),
+                *(
+                    "attn_dp_size",
+                    "attn_cp_size",
+                    "attn_dcp_size",
+                    "moe_cp_size",
+                    "moe_dense_tp_size",
+                ),
                 *("enable_dp_lm_head", "pp_layer_partition"),
                 # Parallel config: this rank's shard.
                 *("tp_rank", "pp_rank", "moe_dp_rank", "moe_ep_rank"),
@@ -221,7 +227,13 @@ class TestLoadSpec(CustomTestCase):
                 # Kernel config.
                 *("moe_a2a_backend", "moe_runner_backend", "fp4_gemm_runner_backend"),
                 *("fp8_gemm_runner_backend", "bf16_gemm_backend"),
-                *("flashinfer_cutedsl_swap_ab", "enable_fp32_lm_head"),
+                *(
+                    "flashinfer_cutedsl_swap_ab",
+                    "enable_fp32_lm_head",
+                    "enable_lora",
+                    "has_lora_paths",
+                    "lora_backend",
+                ),
                 # Environment.
                 *("device_capability", "torch_version"),
             ),

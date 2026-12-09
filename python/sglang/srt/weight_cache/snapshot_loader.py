@@ -61,8 +61,10 @@ logger = logging.getLogger(__name__)
 
 # An installed tensor or view can outlive the model, including on an install or
 # validation failure. Keep the backing tensors and their mapping owners alive
-# until the process exits.
+# until the process exits. Also retain published transports whose post-commit
+# rollback could not revoke or drain active readers.
 _LOADED_SNAPSHOT_MAPPINGS: list[tuple[WeightTransport, tuple[torch.Tensor, ...]]] = []
+_RETAINED_PUBLISHED_TRANSPORTS: list[WeightTransport] = []
 
 
 class Found(NamedTuple):
@@ -93,6 +95,17 @@ def _shares_marker(group: Optional[GroupCoordinator]) -> bool:
     keeps a marker per shard, so that ranks publishing alone do not overwrite
     each other's, and a one-rank load finds its marker whichever way it votes."""
     return group is not None and group.world_size > 1
+
+
+def _format_identity(fmt: Any) -> tuple[str, str]:
+    """Canonical (kind, value) identity for a LoadFormat enum, string, or loader class."""
+    if isinstance(fmt, LoadFormat):
+        return ("format", fmt.value)
+    if isinstance(fmt, str):
+        return ("format", LoadFormat(fmt.lower()).value)
+    if isinstance(fmt, type):
+        return ("class", f"{fmt.__module__}.{fmt.__qualname__}")
+    raise ValueError(f"Unsupported load format {fmt!r}")
 
 
 def _group_tag(spec: LoadSpec, *, shared: bool) -> str:
@@ -158,18 +171,44 @@ def pre_load_check(
             if isinstance(loader, SnapshotLoader):
                 loader._check_raw_fallback(spec=spec, device_config=device_config)
         if manifest is not None:
-            if manifest.spec_digest != spec.digest():
+            if isinstance(loader, SnapshotLoader):
+                loader._check_manifest_spec(spec=spec, manifest=manifest)
+            elif manifest.spec_digest != spec.digest():
                 raise ValueError(
                     f"Snapshot was published for LoadSpec {manifest.spec_digest}, "
                     f"expected {spec.digest()}"
                 )
             if manifest.policy_digest != SNAPSHOT_POLICY_DIGEST:
                 raise ValueError("Snapshot was published under another snapshot policy")
+            # Validate the attestation format BEFORE the lookup vote so an
+            # unknown/corrupt format stops every rank together before any rank
+            # enters _build_skeleton() (which may run constructor collectives).
+            validator.preflight(attestation=manifest.attestation)
         version = manifest.version if manifest is not None else None
         # Ranks that differ in ballot revision, policy or decision (a refused
         # rank next to an eligible miss would publish where its peer does not)
         # all stop.
         decision = "eligible" if raw_only is None else "raw_only"
+        is_snapshot_loader = isinstance(loader, SnapshotLoader)
+        loader_role = (
+            (
+                "snapshot",
+                bool(loader._owner),
+                _format_identity(loader.load_config.fallback_load_format),
+            )
+            if is_snapshot_loader
+            else ("raw", False, _format_identity(loader.load_config.load_format))
+        )
+        agree_extra = (
+            loader._lookup_agree_extra(spec=spec, manifest=manifest)
+            if is_snapshot_loader
+            else b""
+        )
+        if type(agree_extra) is not bytes:
+            raise TypeError(
+                "_lookup_agree_extra must return canonical bytes, "
+                f"got {type(agree_extra).__name__}"
+            )
         agree = msgspec.msgpack.encode(
             (
                 spec.digest(include_rank=False),
@@ -177,6 +216,8 @@ def pre_load_check(
                 BALLOT_REVISION,
                 SNAPSHOT_POLICY_DIGEST,
                 decision,
+                loader_role,
+                agree_extra,
             )
         )
     except Exception as e:  # every rank must learn it before any rank moves on
@@ -187,7 +228,9 @@ def pre_load_check(
     _vote_or_close(loader=loader, group=group, ballot=Ballot(error=error, agree=agree))
     if manifest is not None and isinstance(loader, SnapshotLoader):
         try:
-            loader._preflight(model_config=model_config, manifest=manifest)
+            loader._preflight(
+                model_config=model_config, manifest=manifest, spec=spec
+            )
         except Exception as e:
             error = repr(e)
         _vote_or_close(loader=loader, group=group, ballot=Ballot(error=error))
@@ -283,6 +326,24 @@ class SnapshotLoader(BaseModelLoader):
         GPU's weights for the load, as an external daemon may; a second, raw copy
         may not fit. A source that cannot hold them has nothing to check."""
 
+    def _check_manifest_spec(
+        self, *, spec: LoadSpec, manifest: SnapshotManifest
+    ) -> None:
+        """Verify that ``manifest`` matches ``spec``; subclasses supporting
+        verified cross-replica reuse (e.g. pure-replica DP) may override."""
+        if manifest.spec_digest != spec.digest():
+            raise ValueError(
+                f"Snapshot was published for LoadSpec {manifest.spec_digest}, "
+                f"expected {spec.digest()}"
+            )
+
+    def _lookup_agree_extra(
+        self, *, spec: LoadSpec, manifest: Optional[SnapshotManifest]
+    ) -> bytes:
+        """Optional source-specific canonical bytes included in the lookup
+        vote's ``agree`` value (e.g. transfer mode or Tier 1 source versions)."""
+        return b""
+
     @abstractmethod
     def _stage(self, *, tag: str, manifest: SnapshotManifest) -> None:
         """Owner: store this rank's manifest privately under tag and version."""
@@ -376,10 +437,10 @@ class SnapshotLoader(BaseModelLoader):
         self._ready_for_load = False
         self._constructed = None
         self._publish_rejection = None
-        transport, self._transport = self._transport, None
         self._manifest = None
-        if transport is not None:
-            transport.close()
+        if self._transport is not None:
+            self._transport.close()
+            self._transport = None
 
     def export_snapshot(self, *, model: nn.Module) -> Exported:
         """Owner: export and attest ``model``, which this loader loaded raw.
@@ -404,7 +465,10 @@ class SnapshotLoader(BaseModelLoader):
                 model=model, constructed=diff_record, spec=self._prepared_spec
             )
             attestation = validator.attest(
-                model=model, storages=storages, constructed=check_record
+                model=model,
+                storages=storages,
+                constructed=check_record,
+                spec=self._prepared_spec,
             )
             params = {p.untyped_storage().data_ptr() for p in model.parameters()}
             return Exported(
@@ -455,16 +519,6 @@ class SnapshotLoader(BaseModelLoader):
                 agree = msgspec.msgpack.encode(
                     (group_tag, BALLOT_REVISION, SNAPSHOT_POLICY_DIGEST)
                 )
-                payload = msgspec.msgpack.encode(
-                    (
-                        BALLOT_REVISION,
-                        bool(exported.shared),  # whether this rank shares a storage
-                        # What mints the version; the leader's nonce isolates
-                        # concurrent publications of identical weights.
-                        hashlib.sha256(exported.attestation).digest(),
-                        uuid.uuid4().bytes if leader else b"",
-                    )
-                )
                 # A transport may consume these storages even if it fails partway.
                 storages_meta = {
                     name: StorageMeta(
@@ -479,7 +533,22 @@ class SnapshotLoader(BaseModelLoader):
                     )
                     for name, t in exported.storages.items()
                 }
-                source = transport.publish(storages=exported.storages)
+                source = transport.publish(
+                    storages=exported.storages, storages_meta=storages_meta
+                )
+                payload = msgspec.msgpack.encode(
+                    (
+                        BALLOT_REVISION,
+                        # Only mark the owner's live memory shared when the
+                        # transport actually shares owner memory (e.g. vmm_fd),
+                        # not when it copied bytes out (e.g. object store).
+                        bool(exported.shared) and bool(transport.owner_shares),
+                        # What mints the version; the leader's nonce isolates
+                        # concurrent publications of identical weights.
+                        hashlib.sha256(exported.attestation).digest(),
+                        uuid.uuid4().bytes if leader else b"",
+                    )
+                )
             except Exception as e:
                 error = repr(e)
         manifest = None
@@ -545,13 +614,40 @@ class SnapshotLoader(BaseModelLoader):
     ) -> None:
         if manifest is not None:
             if committed_tag is not None:
-                # All ranks hide the version before removing any of its data.
+                # All ranks hide the version before draining readers or removing data.
                 try:
-                    self._retract(tag=committed_tag, version=manifest.version)
-                except Exception:
+                    retracted = self._retract(tag=committed_tag, version=manifest.version)
+                except BaseException as exc:
+                    _RETAINED_PUBLISHED_TRANSPORTS.append(transport)
+                    if not isinstance(exc, Exception):
+                        raise
                     logger.exception(
                         "Could not revoke snapshot version %s", manifest.version
                     )
+                    return
+                if retracted is False:
+                    logger.warning(
+                        "Revocation of snapshot version %s returned False; retaining transport",
+                        manifest.version,
+                    )
+                    _RETAINED_PUBLISHED_TRANSPORTS.append(transport)
+                    return
+                try:
+                    drained = bool(transport.drain())
+                except BaseException as exc:
+                    _RETAINED_PUBLISHED_TRANSPORTS.append(transport)
+                    if not isinstance(exc, Exception):
+                        raise
+                    logger.exception(
+                        "Could not drain readers for snapshot %s", manifest.version
+                    )
+                    return
+                if not drained:
+                    logger.warning(
+                        "Readers remain active for snapshot %s; retaining transport",
+                        manifest.version,
+                    )
+                    _RETAINED_PUBLISHED_TRANSPORTS.append(transport)
                     return
             try:
                 self._withdraw(tag=tag, manifest=manifest)
@@ -567,38 +663,71 @@ class SnapshotLoader(BaseModelLoader):
             )
 
     def _preflight(
-        self, *, model_config: ModelConfig, manifest: SnapshotManifest
+        self,
+        *,
+        model_config: ModelConfig,
+        manifest: SnapshotManifest,
+        spec: LoadSpec,
     ) -> None:
-        # Formats first: on this rank an unknown attestation format stops before
-        # the skeleton is built, and load_diff.preflight refuses its own before
-        # fetch; the vote then stops every rank.
-        validator.preflight(attestation=manifest.attestation)
         with PreflightDeviceGuard():
             skeleton = self._build_skeleton(model_config)
-            load_diff.preflight(skeleton=skeleton, manifest=manifest)
+            load_diff.preflight(skeleton=skeleton, manifest=manifest, spec=spec)
             constructed = validator.record_construction(skeleton)
         self._prepared_snapshot = (skeleton, constructed)
 
     def _load_snapshot(self, *, device_config: DeviceConfig) -> tuple[nn.Module, bool]:
         """The installed model, and whether any storage maps an owner's memory."""
         manifest, transport = self._manifest, self._transport
+        spec = self._prepared_spec
         prepared, self._prepared_snapshot = self._prepared_snapshot, None
-        if manifest is None or transport is None or prepared is None:
+        if (
+            manifest is None
+            or transport is None
+            or prepared is None
+            or spec is None
+        ):
             raise RuntimeError("A snapshot load requires a fresh pre_load_check")
         skeleton, constructed = prepared
         storages = transport.fetch(manifest=manifest, device=device_config.device)
-        _LOADED_SNAPSHOT_MAPPINGS.append((transport, tuple(storages.values())))
-        self._transport = None  # pinned for the process lifetime from here on
-        model = load_diff.install(
-            skeleton=skeleton, manifest=manifest, storages=storages
-        ).eval()
-        validator.validate(
-            model=model,
-            storages=storages,
-            attestation=manifest.attestation,
-            constructed=constructed,
-        )
-        return model, transport.zero_copy
+        zero_copy = bool(transport.zero_copy)
+        if zero_copy:
+            _LOADED_SNAPSHOT_MAPPINGS.append((transport, tuple(storages.values())))
+            self._transport = None  # pinned for the process lifetime from here on
+        try:
+            model = load_diff.install(
+                skeleton=skeleton, manifest=manifest, storages=storages, spec=spec
+            ).eval()
+            validator.validate(
+                model=model,
+                storages=storages,
+                attestation=manifest.attestation,
+                constructed=constructed,
+                spec=spec,
+            )
+        finally:
+            if not zero_copy:
+                # Copy-only loads own their copied tensors on ``model``: do not
+                # pin backing storages globally. Synchronize the device stream
+                # (CUDA/XPU/NPU) so any async copy from a temporary mapping
+                # finishes reading before close() releases it. If the fence
+                # itself fails, retain the transport without closing so active
+                # readers cannot fault; otherwise clear self._transport only
+                # after close() succeeds so _vote_or_close() can retry on error.
+                if device_config.device.type != "cpu":
+                    try:
+                        if device_config.device.type == "mps":
+                            torch.mps.synchronize()
+                        else:
+                            torch.get_device_module(
+                                device_config.device
+                            ).current_stream(device_config.device).synchronize()
+                    except BaseException:
+                        _RETAINED_PUBLISHED_TRANSPORTS.append(transport)
+                        self._transport = None
+                        raise
+                transport.close()
+                self._transport = None
+        return model, zero_copy
 
     def _build_skeleton(self, model_config: ModelConfig) -> nn.Module:
         quant_config = self.model_quant_config(model_config)

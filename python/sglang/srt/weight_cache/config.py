@@ -28,7 +28,7 @@ from sglang.srt.model_loader.loader import (
     RunaiModelStreamerLoader,
 )
 from sglang.srt.model_loader.utils import get_model_architecture
-from sglang.srt.runtime_context import get_exec, get_model, get_parallel
+from sglang.srt.runtime_context import get_exec, get_lora, get_model, get_parallel
 
 from .protocol import compute_env_stamp, resolve_cache_quantization
 from .schema import LoadSpec
@@ -236,6 +236,7 @@ def build_load_spec(
         moe_dp_size=parallel.moe_dp_size,
         attn_dp_size=parallel.attn_dp_size,
         attn_cp_size=parallel.attn_cp_size,
+        attn_dcp_size=parallel.attn_dcp_size,
         moe_cp_size=dp_attention.get_moe_cp_size(),
         moe_dense_tp_size=parallel.moe_dense_tp_size,
         enable_dp_lm_head=parallel.enable_dp_lm_head,
@@ -262,6 +263,9 @@ def build_load_spec(
         bf16_gemm_backend=get_bf16_gemm_backend().value,
         flashinfer_cutedsl_swap_ab=swap_ab,
         enable_fp32_lm_head=execution.features.enable_fp32_lm_head,
+        enable_lora=bool(get_lora().enable_lora),
+        has_lora_paths=bool(get_lora().lora_paths),
+        lora_backend=str(get_lora().lora_backend) if get_lora().enable_lora else "",
         # Environment.
         **compute_env_stamp(),
     )

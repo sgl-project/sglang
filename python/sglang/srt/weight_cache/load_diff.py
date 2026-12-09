@@ -36,7 +36,9 @@ def export(
     raise NotImplementedError("load-diff lands with sgl-project/sglang#50943 D1")
 
 
-def preflight(*, skeleton: nn.Module, manifest: SnapshotManifest) -> None:
+def preflight(
+    *, skeleton: nn.Module, manifest: SnapshotManifest, spec: LoadSpec
+) -> None:
     """Check whether this manifest installs on the skeleton without moving bytes.
 
     The install refuses a ``load_diff`` whose format it does not read.
@@ -46,7 +48,13 @@ def preflight(*, skeleton: nn.Module, manifest: SnapshotManifest) -> None:
         for name, meta in manifest.storages.items()
     }
     with torch.device("meta"):
-        install(skeleton=skeleton, manifest=manifest, storages=storages, dry_run=True)
+        install(
+            skeleton=skeleton,
+            manifest=manifest,
+            storages=storages,
+            spec=spec,
+            dry_run=True,
+        )
 
 
 def install(
@@ -54,6 +62,7 @@ def install(
     skeleton: nn.Module,
     manifest: SnapshotManifest,
     storages: dict[str, torch.Tensor],
+    spec: LoadSpec,
     dry_run: bool = False,
 ) -> nn.Module:
     """Reader: attach ``storages`` to the meta-built ``skeleton`` and set the values
