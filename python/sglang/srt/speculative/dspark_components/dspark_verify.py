@@ -612,9 +612,6 @@ class DsparkVerifyEpilogue:
             (self.max_bs,), dtype=torch.float32, device=device
         )
         self.sim_seed_buf = torch.zeros((1,), dtype=torch.int32, device=device)
-        # The draft sampler whose static step logits and temperatures the simulated
-        # stop row's residual reads (set by the worker).
-        self.residual_draft_sampler = None
         self._sim_greedy_bs: Optional[int] = None
         self.stride = int(verify_num_draft_tokens)
         self.gamma = self.stride - 1
@@ -892,31 +889,15 @@ class DsparkVerifyEpilogue:
             seed=self.sim_seed_buf,
             bs=bs,
             rows_per_request=self.stride,
-            **self._residual_args(bs),
         )
 
-    def _residual_args(self, bs: int) -> dict:
-        sampler = self.residual_draft_sampler
-        if (
-            sampler is None
-            or sampler.greedy_draft
-            or sampler.step_logits is None
-            or sampler.sharded_accept
-        ):
-            print_warning_once(
-                "Simulated acceptance: no static draft step logits here; "
-                "the simulated bonus stays a plain target draw"
-            )
-            return {}
-        print_info_once("Simulated acceptance: residual stop token on (graph)")
-        return dict(
-            draft_logits=sampler.step_logits[:bs],
-            draft_temperatures=sampler.params.temperatures[:bs],
+    def sim_bonus(self, logits, bs: int, draft_sampler=None) -> torch.Tensor:
+        """The simulated row's bonus from the buffers begin_sim_bonus staged; graph-safe.
+        The greedy in-graph accepts (argmax draft) pass no ``draft_sampler``."""
+        return simulated_bonus_sample_graph(
+            **self._sim_bonus_args(logits, bs),
+            **_residual_sampler_args(draft_sampler, bs),
         )
-
-    def sim_bonus(self, logits, bs: int) -> torch.Tensor:
-        """The simulated row's bonus from the buffers begin_sim_bonus staged; graph-safe."""
-        return simulated_bonus_sample_graph(**self._sim_bonus_args(logits, bs))
 
     def _log_accept_tail(self, bs: int) -> None:
         """Once per captured batch size, from the branch that launches the kernel."""
@@ -1241,12 +1222,33 @@ def build_block_accept(
     return accept
 
 
+def _residual_sampler_args(draft_sampler, bs: int) -> dict:
+    if draft_sampler is None:
+        return {}
+    if (
+        draft_sampler.greedy_draft
+        or draft_sampler.step_logits is None
+        or draft_sampler.sharded_accept
+    ):
+        print_warning_once(
+            "Simulated acceptance: no static draft step logits here; "
+            "the simulated bonus stays a plain target draw"
+        )
+        return {}
+    print_info_once("Simulated acceptance: residual stop token on (graph)")
+    return dict(
+        draft_logits=draft_sampler.step_logits[:bs],
+        # 0 on argmax rows, which keeps their bonus a target draw.
+        draft_temperatures=draft_sampler.params.step_temperatures[:bs],
+    )
+
+
 def _residual_draft_args(draft_block: Optional[DraftBlockResult], bs: int) -> dict:
     if (
         draft_block is None
         or draft_block.greedy_draft
         or draft_block.corrected_logits is None
-        or getattr(draft_block, "vocab_shard", None) is not None
+        or draft_block.vocab_shard is not None
     ):
         print_warning_once(
             "Simulated acceptance: no draft step logits here; "
@@ -1256,7 +1258,12 @@ def _residual_draft_args(draft_block: Optional[DraftBlockResult], bs: int) -> di
     print_info_once("Simulated acceptance: residual stop token on (eager)")
     return dict(
         draft_logits=draft_block.corrected_logits[:bs],
-        draft_temperatures=draft_block.temperatures[:bs].reshape(-1).contiguous(),
+        # 0 on argmax rows (greedy_mask), which keeps their bonus a target draw.
+        draft_temperatures=torch.where(
+            draft_block.greedy_mask[:bs].reshape(-1),
+            0.0,
+            draft_block.temperatures[:bs].reshape(-1),
+        ),
     )
 
 

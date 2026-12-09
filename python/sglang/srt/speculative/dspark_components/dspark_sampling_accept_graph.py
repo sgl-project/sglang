@@ -104,7 +104,11 @@ def sampling_accept_commit_lens(
     )
     bonus_logits = io.logits
     if epilogue.simulated_correct_len is not None:
-        bonus = epilogue.sim_bonus(io.logits, bs).to(bonus.dtype).view_as(bonus)
+        bonus = (
+            epilogue.sim_bonus(io.logits, bs, draft_sampler=draft_sampler)
+            .to(bonus.dtype)
+            .view_as(bonus)
+        )
         bonus_logits = None
     commit_lens = build_block_accept(
         correct_len=correct_len,

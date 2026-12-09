@@ -7,6 +7,7 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_sample_graph,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     sample_simulated_bonus,
 )
@@ -118,6 +119,37 @@ class TestResidualSimulatedBonus(unittest.TestCase):
             correct_len = torch.full((n,), stop, dtype=torch.int64, device="cuda")
             out = _residual_draw(target, draft, correct_len, rows, 0.9, 0.9, seed=5)
             freq = torch.bincount(out, minlength=vocab).float() / n
+            self.assertLess((freq - want).abs().max().item(), 5e-3)
+
+    def test_argmax_drafted_rows_keep_the_target_draw(self):
+        """A row the draft picked by argmax (greedy_mask) did not sample from its step
+        logits, so its stop-row bonus stays a target draw; sampled rows draw the residual.
+        """
+        torch.manual_seed(4)
+        vocab, rows, n = 16, 4, 200_000
+        base_t = torch.randn(vocab, device="cuda")
+        base_d = base_t + 0.8 * torch.randn(vocab, device="cuda")
+        p = torch.softmax(base_t / 0.9, -1)
+        residual = (p - torch.softmax(base_d / 0.9, -1)).clamp(min=0)
+        draft_block = DraftBlockResult(
+            draft_tokens=torch.zeros(2 * n, rows - 1, dtype=torch.int64, device="cuda"),
+            corrected_logits=base_d.repeat(2 * n, rows - 1, 1),
+            greedy_mask=torch.arange(2 * n, device="cuda") < n,
+            temperatures=torch.full((2 * n,), 0.9, device="cuda"),
+            greedy_draft=False,
+        )
+        out = sample_simulated_bonus(
+            target_logits=base_t.repeat(2 * n * rows, 1),
+            correct_len=torch.ones(2 * n, dtype=torch.int64, device="cuda"),
+            greedy_bonus=torch.zeros(2 * n, dtype=torch.int64, device="cuda"),
+            sampling_info=_info([0.9] * (2 * n)),
+            bs=2 * n,
+            verify_num_draft_tokens=rows,
+            seed=7,
+            draft_block=draft_block,
+        )
+        for draws, want in ((out[:n], p), (out[n:], residual / residual.sum())):
+            freq = torch.bincount(draws, minlength=vocab).float() / n
             self.assertLess((freq - want).abs().max().item(), 5e-3)
 
     def test_argmax_rows_keep_argmax(self):
