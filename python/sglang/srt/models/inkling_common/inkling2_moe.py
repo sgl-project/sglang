@@ -450,7 +450,10 @@ class Inkling2Experts(nn.Module):
                 raise ValueError(
                     "Inkling2 replicas require moe-a2a-backend=none and rank-invariant dispatch; MoRI replicas are unsupported"
                 )
-            if is_batch_invariant_mode_enabled():
+            if (
+                get_exec().deterministic.enable_deterministic_inference
+                or is_batch_invariant_mode_enabled()
+            ):
                 raise ValueError(
                     "Inkling2 replicas do not support batch-invariant deterministic inference"
                 )

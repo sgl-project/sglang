@@ -58,6 +58,13 @@ def _dispatch_info(physical_to_logical):
 
 def _patch(monkeypatch, moe, parallel, physical_to_logical, ep_size=EP):
     monkeypatch.setattr(moe, "get_parallel", lambda: parallel)
+    monkeypatch.setattr(
+        moe,
+        "get_exec",
+        lambda: SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=False)
+        ),
+    )
     if physical_to_logical is None:
         monkeypatch.setattr(moe, "get_global_expert_location_metadata", lambda: None)
         return
@@ -275,7 +282,9 @@ def test_logical_gate_survives_placed_state_roundtrip_and_topk_ties(tokens):
     assert torch.equal(order[mapped.long()], ids.long())
 
 
-@pytest.mark.parametrize("invalid", ["mori", "rank-local", "deterministic"])
+@pytest.mark.parametrize(
+    "invalid", ["mori", "rank-local", "deterministic", "deterministic-startup"]
+)
 def test_replica_dispatch_constraints_before_weight_allocation(monkeypatch, invalid):
     from sglang.srt.models.inkling_common import inkling2_moe as moe
 
@@ -297,6 +306,15 @@ def test_replica_dispatch_constraints_before_weight_allocation(monkeypatch, inva
     )
     monkeypatch.setattr(
         moe, "is_batch_invariant_mode_enabled", lambda: invalid == "deterministic"
+    )
+    monkeypatch.setattr(
+        moe,
+        "get_exec",
+        lambda: SimpleNamespace(
+            deterministic=SimpleNamespace(
+                enable_deterministic_inference=invalid == "deterministic-startup"
+            )
+        ),
     )
     with pytest.raises(ValueError, match="replicas"):
         moe.Inkling2Experts(_config(), NUM_EXPERTS, "p.", None, layer_id=0)
