@@ -8,6 +8,7 @@ python3 -m unittest test_session_control.TestSessionControlVision.test_session_c
 import base64
 import io
 import json
+import time
 import unittest
 import uuid
 
@@ -25,7 +26,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=229, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=245, stage="extra-a", runner_config="1-gpu-large")
 register_amd_ci(est_time=87, suite="extra-a-test-1-gpu-large-amd")
 
 
@@ -471,6 +472,8 @@ class TestSessionControlVision(CustomTestCase):
             cls.model,
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+            # Compare exact generations across different prefill/decode partitions.
+            other_args=["--enable-deterministic-inference"],
         )
 
     @classmethod
@@ -690,25 +693,33 @@ class TestSessionControlMrope(CustomTestCase):
         response.raise_for_status()
         return response.json() if response.content else None
 
-    def test_image_append(self):
+    @staticmethod
+    def _images(size=112):
         images = []
         for color in ("red", "blue"):
             buffer = io.BytesIO()
-            Image.new("RGB", (112, 112), color).save(buffer, format="PNG")
+            Image.new("RGB", (size, size), color).save(buffer, format="PNG")
             images.append(
                 "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
             )
-        prompt = (
-            "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
-            "What color is this image?<|im_end|>\n<|im_start|>assistant\n"
-        )
-        sampling = dict(
-            temperature=0,
-            max_new_tokens=8,
-            ignore_eos=True,
-            skip_special_tokens=False,
-            no_stop_trim=True,
-        )
+        return images
+
+    PROMPT = (
+        "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+        "What color is this image?<|im_end|>\n<|im_start|>assistant\n"
+    )
+    SAMPLING = dict(
+        temperature=0,
+        max_new_tokens=8,
+        ignore_eos=True,
+        skip_special_tokens=False,
+        no_stop_trim=True,
+    )
+
+    def test_image_append(self):
+        images = self._images()
+        prompt = self.PROMPT
+        sampling = self.SAMPLING
         for streaming in (False, True):
             with self.subTest(streaming=streaming):
                 salt = uuid.uuid4().hex
@@ -770,6 +781,39 @@ class TestSessionControlMrope(CustomTestCase):
                 self.assertEqual(
                     requests.get(self.base_url + "/health", timeout=10).status_code, 200
                 )
+
+    def test_share_history_across_a_new_image(self):
+        """A new image moves a streaming session to another cache namespace; its
+        turns must not publish KV a second tree path would own again."""
+        # Turns span several pages even at a page size of 64.
+        images = self._images(size=448)
+        more = "Describe it in detail. " * 30 + "<|im_end|>\n<|im_start|>assistant\n"
+        salt = uuid.uuid4().hex
+        sid = self.post("/open_session", capacity_of_str_len=4096, streaming=True)
+        try:
+            rid = None
+            for text, turn_images in (
+                (self.PROMPT, images[:1]),
+                ("<|im_end|>\n<|im_start|>user\n" + more, []),
+                ("<|im_end|>\n" + self.PROMPT, images[1:]),
+                ("<|im_end|>\n<|im_start|>user\n" + more, []),
+            ):
+                turn = self.post(
+                    "/generate",
+                    text=text,
+                    image_data=turn_images or None,
+                    session_params={"id": sid, "rid": rid, "share_history": True},
+                    cache_salt=salt,
+                    sampling_params=self.SAMPLING,
+                )
+                rid = turn["meta_info"]["id"]
+        finally:
+            self.post("/close_session", session_id=sid)
+        # Strict memory checking runs when the scheduler goes idle.
+        time.sleep(2)
+        self.assertEqual(
+            requests.get(self.base_url + "/health", timeout=10).status_code, 200
+        )
 
 
 if __name__ == "__main__":
