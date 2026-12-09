@@ -28,7 +28,14 @@ single_rank = pytest.mark.skipif(_TWO_RANKS, reason="single-rank case")
 two_ranks = pytest.mark.skipif(not _TWO_RANKS, reason="launched by test_two_ranks")
 
 
-def _text_config(num_layers=3):
+def _text_config(num_layers=3, mrope_interleaved=True):
+    rope = {
+        "rope_type": "default",
+        "rope_theta": 5_000_000.0,
+        "mrope_section": [4, 6, 6],
+    }
+    if mrope_interleaved is not None:
+        rope["mrope_interleaved"] = mrope_interleaved
     return Qwen3VLTextConfig(
         vocab_size=512,
         hidden_size=128,
@@ -39,12 +46,7 @@ def _text_config(num_layers=3):
         head_dim=32,
         rms_norm_eps=1e-6,
         max_position_embeddings=4096,
-        rope_parameters={
-            "rope_type": "default",
-            "rope_theta": 5_000_000.0,
-            "mrope_section": [4, 6, 6],
-            "mrope_interleaved": True,
-        },
+        rope_parameters=rope,
     )
 
 
@@ -62,8 +64,7 @@ def _models(config, deepstack_layers):
         param.data.normal_(0, 0.05)
     model = Qwen3VLTextModel(config, deepstack_visual_indexes=range(deepstack_layers))
     model.cuda().to(torch.bfloat16)
-    for name, tensor in ref.state_dict().items():
-        model.load_weight(name, tensor)
+    model.load_weights(ref.state_dict().items())
     return ref, model
 
 
@@ -91,8 +92,8 @@ def _inputs(config, batch=2, seq_len=37, deepstack_layers=2):
     return embeds, position_ids, mask, deepstack
 
 
-def _check_against_reference(output_hidden_states):
-    config = _text_config()
+def _check_against_reference(output_hidden_states, config=None):
+    config = config or _text_config()
     ref, model = _models(config, deepstack_layers=2)
     embeds, position_ids, mask, deepstack = _inputs(config)
     kwargs = dict(
@@ -140,6 +141,56 @@ def test_srt_text_model_without_final_norm_returns_the_residual_stream():
 
 
 @single_rank
+@pytest.mark.usefixtures("srt_runtime")
+def test_mrope_stays_interleaved_without_the_config_key():
+    # Qwen-Image-2.1's text config names the M-RoPE sections only
+    config = _text_config(mrope_interleaved=None)
+    ref, model = _models(config, deepstack_layers=0)
+    # a 6x6 image grid after four text tokens: the three axes differ per token
+    h, w = torch.arange(6).repeat_interleave(6), torch.arange(6).repeat(6)
+    positions = (torch.stack([torch.zeros(36).long(), h, w]) + 4).cuda()
+    gen = torch.Generator(device="cuda").manual_seed(2)
+    q, k = (
+        torch.randn(36, heads * config.head_dim, generator=gen, device="cuda")
+        for heads in (config.num_attention_heads, config.num_key_value_heads)
+    )
+    q, k = q.to(torch.bfloat16), k.to(torch.bfloat16)
+    expected = ref.layers[0].self_attn.rotary_emb.forward_native(
+        positions, q.clone(), k.clone()
+    )
+    actual = model.layers[0].self_attn.rotary_emb(positions, q.clone(), k.clone())
+    for got, want in zip(actual, expected):
+        assert _relative_error(got, want) < 1e-2
+    _check_against_reference(output_hidden_states=False, config=config)
+
+
+@single_rank
+@pytest.mark.usefixtures("srt_runtime")
+def test_fused_weight_counts_as_loaded_only_with_all_its_shards():
+    config = _text_config(1)
+    ref, model = _models(config, deepstack_layers=0)
+    names = {name for name, _ in model.named_parameters()}
+    missing = ("layers.0.self_attn.k_proj.weight", "layers.0.mlp.up_proj.weight")
+    partial = Qwen3VLTextModel(config).cuda().to(torch.bfloat16)
+    loaded = partial.load_weights(
+        (name, tensor)
+        for name, tensor in ref.state_dict().items()
+        if name not in missing
+    )
+    assert names - loaded == {
+        "layers.0.self_attn.qkv_proj.weight",
+        "layers.0.mlp.gate_up_proj.weight",
+    }
+    # a checkpoint that already packs the fused projections
+    packed = Qwen3VLTextModel(config).cuda().to(torch.bfloat16)
+    assert packed.load_weights(model.named_parameters()) == names
+    for (name, got), (_, want) in zip(
+        packed.named_parameters(), model.named_parameters()
+    ):
+        assert torch.equal(got, want), name
+
+
+@single_rank
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
 def test_two_ranks():
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone"]
@@ -182,6 +233,35 @@ def test_whole_embedding_matches_the_sharded_table():
     assert (sharded.embed_tokens.tp_size, whole.embed_tokens.tp_size) == (2, 1)
     for model in (sharded, whole):
         model.cuda().to(torch.bfloat16)
-        model.load_weight("embed_tokens.weight", table)
+        model.load_weights([("embed_tokens.weight", table)])
         with torch.no_grad():
             assert torch.equal(model.embed_tokens(ids), table.cuda()[ids])
+
+
+@two_ranks
+@pytest.mark.usefixtures("tensor_parallel")
+@pytest.mark.parametrize("whole", [False, True])
+def test_mapped_h3_encoder_keeps_a_whole_table_in_checkpoint_storage(whole):
+    from sglang.multimodal_gen.runtime.models.encoders.minimax_h3_qwen3vl import (
+        MiniMaxH3Qwen3VLEncoder,
+    )
+
+    config = _text_config(1)
+    table = torch.randn(config.vocab_size, config.hidden_size).to(torch.bfloat16)
+    text = Qwen3VLTextModel(config).to(torch.bfloat16)
+    if whole:
+        text.keep_whole_embedding()
+    encoder = MiniMaxH3Qwen3VLEncoder.__new__(MiniMaxH3Qwen3VLEncoder)
+    torch.nn.Module.__init__(encoder)
+    encoder.selected_lm_layer = 1
+    encoder._keep_checkpoint_mapping = True
+    encoder.model = torch.nn.Module()
+    encoder.model.language_model = text
+    name = "model.language_model.embed_tokens.weight"
+    assert encoder.load_weights([(name, table)]) == {name}
+    # the sharded table is a copy of this rank's rows
+    weight = text.embed_tokens.weight
+    assert (weight.data_ptr() == table.data_ptr()) == whole
+    ids = torch.randint(config.vocab_size, (2, 37))
+    with torch.no_grad():
+        assert torch.equal(text.cuda().embed_tokens(ids.cuda()), table.cuda()[ids])

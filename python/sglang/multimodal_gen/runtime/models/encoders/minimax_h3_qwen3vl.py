@@ -27,7 +27,9 @@ from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
     Qwen3VLTextModel as SrtQwen3VLTextModel,
 )
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
-    load_srt_text_weight,
+    SrtTextWeightLoader,
+    fused_text_names_mapping,
+    fused_text_target,
 )
 from sglang.multimodal_gen.runtime.weights.source import (
     materialize_weight,
@@ -302,6 +304,10 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
         language_model = self.model.language_model
         if isinstance(language_model, SrtQwen3VLTextModel):
             language_model.drop_final_norm()
+            self.param_names_mapping = {
+                **_PARAM_NAMES_MAPPING,
+                **fused_text_names_mapping("model.language_model."),
+            }
         else:
             language_model.norm = nn.Identity()
         self.image_token_id = int(arch.image_token_id)
@@ -459,15 +465,24 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
     ) -> set[str]:
         params = dict(self.named_parameters(remove_duplicate=False))
         loaded: set[str] = set()
-        srt_text = isinstance(
-            getattr(self.model, "language_model", None), SrtQwen3VLTextModel
-        )
+        language_model = getattr(self.model, "language_model", None)
+        load_fused = None
+        whole_table = None
+        if isinstance(language_model, SrtQwen3VLTextModel):
+            load_fused = SrtTextWeightLoader(params)
+            if language_model.embed_tokens.tp_size == 1:
+                whole_table = language_model.embed_tokens.weight
         for name, loaded_weight in weights:
             name = _map_checkpoint_name(name)
             if not self.should_materialize_checkpoint_weight(name):
                 continue
-            if srt_text and name.startswith("model.language_model."):
-                loaded.add(load_srt_text_weight(params, name, loaded_weight))
+            if (
+                load_fused is not None
+                and name.startswith("model.language_model.")
+                and fused_text_target(name) is not None
+            ):
+                if (param_name := load_fused(name, loaded_weight)) is not None:
+                    loaded.add(param_name)
                 continue
             param_name = name
             param = params.get(param_name)
@@ -488,7 +503,7 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
                     loaded_weight = loaded_weight.reshape(param.shape)
                 can_keep_checkpoint_tensor = bool(
                     getattr(self, "_keep_checkpoint_mapping", False)
-                    and weight_loader is default_weight_loader
+                    and (weight_loader is default_weight_loader or param is whole_table)
                     and param.device.type == "cpu"
                     and loaded_weight.device.type == "cpu"
                     and loaded_weight.dtype == param.dtype

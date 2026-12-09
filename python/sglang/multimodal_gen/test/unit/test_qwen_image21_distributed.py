@@ -27,10 +27,16 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import (
     Qwen3VLForConditionalGeneration,
 )
+from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
+    Qwen3VLTextModel as SrtQwen3VLTextModel,
+)
 from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_qwenimage21 import (
     AutoencoderKLQwenImage21,
 )
 from sglang.multimodal_gen.runtime.pipelines_core import Req
+from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+    _load_weights_into_module,
+)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, set_global_server_args
 
 _BF16 = torch.bfloat16
@@ -79,11 +85,7 @@ def distributed():
     torch.backends.cudnn.allow_tf32 = cudnn_tf32
 
 
-@requires_ranks
-@pytest.mark.usefixtures("distributed")
-@pytest.mark.parametrize("edit", [False, True])
-@torch.no_grad()
-def test_encoder_tp_shards_weights_and_preserves_conditioning(edit):
+def _encoder_config(**kwargs):
     arch = HFQwen3VLConfig(
         text_config=dict(
             hidden_size=64,
@@ -113,10 +115,15 @@ def test_encoder_tp_shards_weights_and_preserves_conditioning(edit):
         video_token_id=9,
         vision_start_token_id=7,
         vision_end_token_id=6,
+        **kwargs,
     )
     arch._fsdp_shard_conditions = []
     arch.stacked_params_mapping = []
-    config = SimpleNamespace(arch_config=arch, quant_config=None)
+    return SimpleNamespace(arch_config=arch, quant_config=None)
+
+
+def _reference_encoder(config):
+    """A one-rank encoder with random weights, identical on both ranks."""
     torch.manual_seed(42)
     # BF16, the precision the text encoder serves at (srt's Qwen3 layers)
     with use_tensor_parallel_group(get_sp_group()), set_default_torch_dtype(_BF16):
@@ -124,27 +131,79 @@ def test_encoder_tp_shards_weights_and_preserves_conditioning(edit):
         for param in reference.parameters():
             torch.nn.init.normal_(param, std=0.02)
     reference.bind_encoder_tp_group(get_sp_group())
+    return reference
+
+
+def _tp_encoder(config, whole_table=False):
     with use_tensor_parallel_group(get_tp_group()), set_default_torch_dtype(_BF16):
-        model = Qwen3VLForConditionalGeneration(config).cuda().eval()
+        model = Qwen3VLForConditionalGeneration(config)
+        if whole_table:
+            # as the loader does for a layerwise-offloaded encoder
+            for module in model.modules():
+                if hasattr(module, "keep_whole_embedding"):
+                    module.keep_whole_embedding()
+        model = model.cuda().eval()
     model.bind_encoder_tp_group(get_tp_group())
-    vocab_size = arch.text_config.vocab_size
-    model.load_weights(
-        # srt's vocab-parallel table pads its rows; a checkpoint holds the vocabulary
-        (name, tensor[:vocab_size] if name.endswith("embed_tokens.weight") else tensor)
-        for name, tensor in reference.state_dict().items()
-    )
-    for layer in model.model.language_model.layers:
-        # this rank's q (2 heads), k and v (1 head each) of 16, and gate and up halves
-        assert layer.self_attn.qkv_proj.weight.shape == (64, 64)
-        assert layer.mlp.gate_up_proj.weight.shape == (128, 64)
-    tokens = [1, 7, 8, 8, 8, 8, 6, 3] if edit else [1, 2, 3, 4]
-    inputs = dict(
+    return model
+
+
+def _checkpoint(reference, text_config):
+    """The reference's weights in the Hugging Face layout: separate projections
+    and the unpadded vocabulary."""
+    q = text_config.num_attention_heads * text_config.head_dim
+    kv = text_config.num_key_value_heads * text_config.head_dim
+    checkpoint = {}
+    for name, tensor in reference.state_dict().items():
+        if name.endswith("embed_tokens.weight"):
+            tensor = tensor[: text_config.vocab_size]
+        if "language_model" in name and ".qkv_proj." in name:
+            for part, piece in zip("qkv", tensor.split([q, kv, kv])):
+                checkpoint[name.replace(".qkv_proj.", f".{part}_proj.")] = piece
+        elif "language_model" in name and ".gate_up_proj." in name:
+            for part, piece in zip(("gate", "up"), tensor.chunk(2)):
+                checkpoint[name.replace(".gate_up_proj.", f".{part}_proj.")] = piece
+        else:
+            checkpoint[name] = tensor
+    return checkpoint
+
+
+def _text_inputs(tokens):
+    return dict(
         input_ids=torch.tensor([tokens], device="cuda"),
         attention_mask=torch.ones(1, len(tokens), device="cuda", dtype=torch.long),
         output_hidden_states=True,
         use_cache=False,
         logits_to_keep=1,
     )
+
+
+@requires_ranks
+@pytest.mark.usefixtures("distributed")
+@pytest.mark.parametrize("edit", [False, True])
+@torch.no_grad()
+def test_encoder_tp_shards_weights_and_preserves_conditioning(edit):
+    config = _encoder_config()
+    reference = _reference_encoder(config)
+    model = _tp_encoder(config)
+    vocab_size = config.arch_config.text_config.vocab_size
+    model.load_weights(
+        # srt's vocab-parallel table pads its rows; a checkpoint holds the vocabulary
+        (name, tensor[:vocab_size] if name.endswith("embed_tokens.weight") else tensor)
+        for name, tensor in reference.state_dict().items()
+    )
+    language_model = model.model.language_model
+    for layer in language_model.layers:
+        # this rank's q (2 heads), k and v (1 head each) of 16, and gate and up halves
+        if isinstance(language_model, SrtQwen3VLTextModel):
+            assert layer.self_attn.qkv_proj.weight.shape == (64, 64)
+            assert layer.mlp.gate_up_proj.weight.shape == (128, 64)
+        else:
+            # off CUDA the in-tree stack keeps the checkpoint's projections
+            assert layer.self_attn.q_proj.weight.shape == (32, 64)
+            assert layer.self_attn.k_proj.weight.shape == (16, 64)
+            assert layer.mlp.gate_proj.weight.shape == (64, 64)
+    tokens = [1, 7, 8, 8, 8, 8, 6, 3] if edit else [1, 2, 3, 4]
+    inputs = _text_inputs(tokens)
     if edit:
         inputs.update(
             pixel_values=torch.randn(16, 12, device="cuda", dtype=_BF16),
@@ -157,6 +216,63 @@ def test_encoder_tp_shards_weights_and_preserves_conditioning(edit):
         actual = model(**inputs).hidden_states[-1].float()
     # TP 2 against TP 1: BF16 rounding of differently ordered reductions
     assert (actual - expected).norm() / expected.norm() < 1e-2
+
+
+@requires_ranks
+@pytest.mark.usefixtures("distributed")
+@torch.no_grad()
+def test_live_update_of_separate_projections_matches_a_fresh_load():
+    config = _encoder_config()
+    old = _checkpoint(_reference_encoder(config), config.arch_config.text_config)
+    new = dict(old)
+    for name in (
+        "model.language_model.layers.0.self_attn.q_proj.weight",
+        "model.language_model.layers.1.mlp.gate_proj.weight",
+    ):
+        new[name] = torch.randn_like(old[name]) * 0.02
+    live = _tp_encoder(config)
+    live.load_weights(old.items())
+    before = {name: param.clone() for name, param in live.named_parameters()}
+    fused = isinstance(live.model.language_model, SrtQwen3VLTextModel)
+
+    if fused:
+        # a layerwise-offloaded encoder rejects a fused update before writing
+        live.layerwise_offload_managers = [SimpleNamespace(enabled=True)]
+        with pytest.raises(NotImplementedError):
+            _load_weights_into_module(live, iter(new.items()))
+        for name, param in live.named_parameters():
+            assert torch.equal(param, before[name]), name
+        del live.layerwise_offload_managers
+
+    _load_weights_into_module(live, iter(new.items()))
+    fresh = _tp_encoder(config)
+    fresh.load_weights(new.items())
+    changed = set()
+    for (name, got), (_, want) in zip(
+        live.named_parameters(), fresh.named_parameters()
+    ):
+        assert torch.equal(got, want), name
+        if not torch.equal(got, before[name]):
+            changed.add(name.split(".")[-2])
+    assert changed == (
+        {"qkv_proj", "gate_up_proj"} if fused else {"q_proj", "gate_proj"}
+    )
+
+
+@requires_ranks
+@pytest.mark.usefixtures("distributed")
+@pytest.mark.parametrize("whole_table", [False, True])
+@torch.no_grad()
+def test_tied_head_loads_from_the_table_without_its_checkpoint_key(whole_table):
+    config = _encoder_config(tie_word_embeddings=True)
+    checkpoint = _checkpoint(_reference_encoder(config), config.arch_config.text_config)
+    checkpoint.pop("lm_head.weight", None)
+    model = _tp_encoder(config, whole_table=whole_table)
+    loaded = model.load_weights(checkpoint.items())
+    assert {name for name, _ in model.named_parameters()} <= loaded
+    # the whole vocabulary on every rank
+    table = checkpoint["model.language_model.embed_tokens.weight"]
+    assert torch.equal(model.lm_head.weight, table)
 
 
 @requires_ranks

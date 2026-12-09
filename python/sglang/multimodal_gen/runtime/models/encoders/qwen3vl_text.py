@@ -11,6 +11,7 @@ attention backends, and the outputs keep the Hugging Face text model's shape.
 from __future__ import annotations
 
 import copy
+import re
 from types import SimpleNamespace
 from typing import Iterable, Optional
 
@@ -41,6 +42,11 @@ _STACKED_PARAMS = (
     (".gate_proj.", ".gate_up_proj.", 0),
     (".up_proj.", ".gate_up_proj.", 1),
 )
+# fused srt parameter -> the shard ids that complete it
+_FUSED_SHARDS = {
+    fused: {shard for _, target, shard in _STACKED_PARAMS if target == fused}
+    for _, fused, _ in _STACKED_PARAMS
+}
 
 
 class _ResidualReadout(nn.Module):
@@ -68,6 +74,7 @@ class Qwen3VLTextModel(Qwen3LLMModel):
         deepstack_visual_indexes: Iterable[int] = (),
     ):
         srt_config = copy.copy(config)
+        _interleave_mrope(srt_config)
         srt_config.vision_config = SimpleNamespace(
             deepstack_visual_indexes=list(deepstack_visual_indexes)
         )
@@ -203,21 +210,68 @@ class Qwen3VLTextModel(Qwen3LLMModel):
             last_hidden_state=last_hidden_state, hidden_states=hidden_states
         )
 
-    def load_weight(self, name: str, loaded_weight: torch.Tensor) -> str:
-        """Load one checkpoint tensor, named relative to this module."""
-        return load_srt_text_weight(dict(self.named_parameters()), name, loaded_weight)
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Load checkpoint tensors named relative to this module."""
+        load = SrtTextWeightLoader(dict(self.named_parameters()))
+        return {name for name in (load(*weight) for weight in weights) if name}
 
 
-def load_srt_text_weight(params: dict, name: str, loaded_weight: torch.Tensor) -> str:
-    """Load a checkpoint tensor of the language model into srt's fused
-    projections; return the name of the parameter it filled."""
+def _interleave_mrope(config) -> None:
+    """Qwen3-VL interleaves its M-RoPE axes, as the in-tree stack always did;
+    srt reads the layout from the config and defaults it to off."""
+    for attr in ("rope_parameters", "rope_scaling"):
+        rope = getattr(config, attr, None)
+        if isinstance(rope, dict) and "mrope_section" in rope:
+            setattr(config, attr, {**rope, "mrope_interleaved": True})
+
+
+def fused_text_target(name: str) -> Optional[tuple[str, object, set]]:
+    """The fused srt parameter a split checkpoint projection loads into, its
+    shard id and the shard ids that complete it; None for a tensor that keeps
+    its name."""
     for checkpoint_part, fused_part, shard_id in _STACKED_PARAMS:
         if checkpoint_part in name:
-            name = name.replace(checkpoint_part, fused_part)
-            param = params[name]
-            param.weight_loader(param, loaded_weight.to(param.dtype), shard_id)
+            fused_name = name.replace(checkpoint_part, fused_part)
+            return fused_name, shard_id, _FUSED_SHARDS[fused_part]
+    return None
+
+
+def fused_text_names_mapping(prefix: str) -> dict:
+    """``param_names_mapping`` entries for the split checkpoint projections
+    under ``prefix``, so live weight updates resolve the fused srt parameters
+    and shard ids the startup loader uses."""
+    return {
+        rf"^({re.escape(prefix)}.*){re.escape(part)}": (
+            rf"\1{fused}",
+            shard_id,
+            len(_FUSED_SHARDS[fused]),
+        )
+        for part, fused, shard_id in _STACKED_PARAMS
+    }
+
+
+class SrtTextWeightLoader:
+    """Loads checkpoint tensors of the language model into srt's parameters.
+
+    Returns the name of a parameter once it is complete: a fused projection
+    only after every checkpoint projection it packs has arrived, so a missing
+    one stays visible to the loader's missing-weight check.
+    """
+
+    def __init__(self, params: dict):
+        self._params = params
+        self._shards: dict[str, set] = {}
+
+    def __call__(self, name: str, loaded_weight: torch.Tensor) -> Optional[str]:
+        target = fused_text_target(name)
+        if target is None:
+            param = self._params[name]
+            weight_loader = getattr(param, "weight_loader", default_weight_loader)
+            weight_loader(param, loaded_weight.to(param.dtype))
             return name
-    param = params[name]
-    weight_loader = getattr(param, "weight_loader", default_weight_loader)
-    weight_loader(param, loaded_weight.to(param.dtype))
-    return name
+        name, shard_id, required = target
+        param = self._params[name]
+        param.weight_loader(param, loaded_weight.to(param.dtype), shard_id)
+        shards = self._shards.setdefault(name, set())
+        shards.add(shard_id)
+        return name if shards >= required else None

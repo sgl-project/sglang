@@ -10,6 +10,11 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 FILTERS = ("multimodal_gen", "multimodal_gen_server")
+# srt files the Qwen3-VL text encoder runs through outside the model modules
+DIRECT_DEPENDENCIES = (
+    "python/sglang/srt/layers/aux_hidden_states.py",
+    "python/sglang/srt/model_executor/prefill_only.py",
+)
 
 
 def _srt_model_imports(path: Path) -> set[str]:
@@ -65,6 +70,7 @@ class TestDiffusionSrtPaths(unittest.TestCase):
         )
         files = _model_files()
         self.assertIn("python/sglang/srt/models/qwen3_vl.py", files)
+        files.update(DIRECT_DEPENDENCIES)
         for name in FILTERS:
             patterns = [p for raw in filters[name] for p in _expand_braces(raw)]
             for file in sorted(files):
