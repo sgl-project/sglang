@@ -223,6 +223,9 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     # The layer boundaries' attention-TP gathers, reduce-scatters and the
     # reduce-scatter + residual add + norm of a stage's entry.
     attn_tp_collectives: Optional[AttnTpCollectives] = None
+    # MoEGate.forward: the rows up to which the router GEMM runs on the tiny GEMM, in
+    # place of the gate's own cutoff.
+    router_tiny_gemm_max_rows: Optional[int] = None
 
 
 class Step(msgspec.Struct, frozen=True):
