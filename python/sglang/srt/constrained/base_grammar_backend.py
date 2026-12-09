@@ -371,6 +371,31 @@ def register_grammar_backend(name, init_func):
     GRAMMAR_BACKEND_REGISTRY[name] = init_func
 
 
+def _collect_grammar_stop_token_ids(
+    tokenizer, eos_token_ids: Optional[set]
+) -> Optional[List[int]]:
+    """Stop tokens the grammar must treat as end-of-sequence.
+
+    ``Req._check_token_based_finish`` ends a request on the model config EOS ids,
+    the tokenizer's ``eos_token_id`` and ``additional_stop_token_ids``. The
+    grammar has to accept exactly the same set. If it only knows the config ids,
+    a stop token the server honours (for example ``<|im_end|>`` when the config
+    EOS is ``<|endoftext|>``) is not masked inside a constrained span, so it
+    can be sampled mid-string and cut the output off as invalid JSON.
+
+    Returns None when there are no ids at all, so the backend falls back to the
+    tokenizer's own detection.
+    """
+    stop_ids = set(eos_token_ids) if eos_token_ids else set()
+    tokenizer_eos = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(tokenizer_eos, int):
+        stop_ids.add(tokenizer_eos)
+    additional = getattr(tokenizer, "additional_stop_token_ids", None)
+    if isinstance(additional, (set, list, tuple, frozenset)):
+        stop_ids.update(i for i in additional if isinstance(i, int))
+    return sorted(stop_ids) if stop_ids else None
+
+
 def create_grammar_backend(
     server_args: ServerArgs,
     tokenizer,
@@ -400,8 +425,9 @@ def create_grammar_backend(
             XGrammarGrammarBackend,
         )
 
-        # Convert Set[int] to List[int] if needed
-        eos_list = list(eos_token_ids) if eos_token_ids else None
+        # Match the stop set the scheduler uses to finish a request: model EOS ids
+        # plus the tokenizer's EOS and additional stop tokens.
+        eos_list = _collect_grammar_stop_token_ids(tokenizer, eos_token_ids)
 
         try:
             grammar_backend = XGrammarGrammarBackend(

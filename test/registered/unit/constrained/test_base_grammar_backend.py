@@ -23,6 +23,7 @@ from sglang.srt.constrained.base_grammar_backend import (
     BaseGrammarObject,
     GrammarStats,
     InvalidGrammarObject,
+    _collect_grammar_stop_token_ids,
     create_grammar_backend,
     register_grammar_backend,
 )
@@ -319,6 +320,90 @@ class TestCreateGrammarBackend(unittest.TestCase):
         create_grammar_backend(args, "tok", 32000, None)
         _, kwargs = mock_xgrammar_cls.call_args
         self.assertIsNone(kwargs["model_eos_token_ids"])
+
+    @patch("sglang.srt.constrained.xgrammar_backend.XGrammarGrammarBackend")
+    def test_xgrammar_stop_ids_include_tokenizer_eos(self, mock_xgrammar_cls):
+        """Regression for #56579: the config EOS (<|endoftext|>) differs from the
+        tokenizer EOS (<|im_end|>). The server stops on both, so xgrammar must be
+        told about both or it lets <|im_end|> through inside a JSON string."""
+        mock_xgrammar_cls.return_value = MagicMock(spec=BaseGrammarBackend)
+        args = self._make_server_args("xgrammar")
+        tokenizer = MagicMock()
+        tokenizer.eos_token_id = 248046
+        tokenizer.additional_stop_token_ids = None
+
+        create_grammar_backend(args, tokenizer, 248320, {248044})
+        _, kwargs = mock_xgrammar_cls.call_args
+        self.assertEqual(kwargs["model_eos_token_ids"], [248044, 248046])
+
+    @patch("sglang.srt.constrained.xgrammar_backend.XGrammarGrammarBackend")
+    def test_xgrammar_stop_ids_include_additional_stop_tokens(self, mock_xgrammar_cls):
+        mock_xgrammar_cls.return_value = MagicMock(spec=BaseGrammarBackend)
+        args = self._make_server_args("xgrammar")
+        tokenizer = MagicMock()
+        tokenizer.eos_token_id = 2
+        tokenizer.additional_stop_token_ids = {7, 9}
+
+        create_grammar_backend(args, tokenizer, 32000, {2})
+        _, kwargs = mock_xgrammar_cls.call_args
+        self.assertEqual(kwargs["model_eos_token_ids"], [2, 7, 9])
+
+    @patch("sglang.srt.constrained.xgrammar_backend.XGrammarGrammarBackend")
+    def test_xgrammar_stop_ids_tokenizer_eos_only(self, mock_xgrammar_cls):
+        """No config EOS at all: the tokenizer EOS alone is still passed."""
+        mock_xgrammar_cls.return_value = MagicMock(spec=BaseGrammarBackend)
+        args = self._make_server_args("xgrammar")
+        tokenizer = MagicMock()
+        tokenizer.eos_token_id = 5
+        tokenizer.additional_stop_token_ids = None
+
+        create_grammar_backend(args, tokenizer, 32000, None)
+        _, kwargs = mock_xgrammar_cls.call_args
+        self.assertEqual(kwargs["model_eos_token_ids"], [5])
+
+    def test_xgrammar_masks_tokenizer_eos_inside_json_string(self):
+        """End to end on CPU with a toy vocab: with the stop set built by the
+        factory, neither EOS token can be sampled inside an open JSON string.
+        With only the config EOS (the old behaviour) <|im_end|> stays allowed."""
+        try:
+            import xgrammar as xgr
+        except ImportError:
+            self.skipTest("xgrammar not installed")
+
+        vocab = [
+            "<unk>",
+            "{",
+            "}",
+            '"',
+            "a",
+            "b",
+            ":",
+            " ",
+            "<|endoftext|>",
+            "<|im_end|>",
+        ]
+        tokenizer = MagicMock()
+        tokenizer.eos_token_id = 9  # <|im_end|>
+        tokenizer.additional_stop_token_ids = None
+
+        def allowed_in_string(stop_ids):
+            info = xgr.TokenizerInfo(
+                vocab, vocab_size=len(vocab), stop_token_ids=stop_ids
+            )
+            grammar = xgr.GrammarCompiler(info).compile_builtin_json_grammar()
+            matcher = xgr.GrammarMatcher(grammar)
+            for token in (1, 3, 4):  # { " a  -> inside an object key string
+                self.assertTrue(matcher.accept_token(token))
+            bitmask = xgr.allocate_token_bitmask(1, len(vocab))
+            matcher.fill_next_token_bitmask(bitmask)
+            return [i for i in (8, 9) if (int(bitmask[0, i // 32]) >> (i % 32)) & 1]
+
+        # Old behaviour: only the config EOS reached xgrammar, so id 9 leaked.
+        self.assertEqual(allowed_in_string([8]), [9])
+        # Fixed: the factory hands xgrammar both ids and both are masked.
+        stop_ids = _collect_grammar_stop_token_ids(tokenizer, {8})
+        self.assertEqual(stop_ids, [8, 9])
+        self.assertEqual(allowed_in_string(stop_ids), [])
 
 
 class TestLlguidanceStructuralTagTriggerPairing(unittest.TestCase):
