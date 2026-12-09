@@ -45,7 +45,7 @@ _PAYLOADS = [
 
 
 def _identity(obj):
-    return type(obj), obj, vars(obj) if hasattr(obj, "__dict__") else None
+    return type(obj), obj, vars(obj) if isinstance(obj, _TaggedDict) else None
 
 
 def _transport_worker(rank, store_path):
