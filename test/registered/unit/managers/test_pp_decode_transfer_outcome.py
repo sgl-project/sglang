@@ -78,7 +78,8 @@ class TestPPDecodeTransferOutcomeConsensus(CustomTestCase):
 
 class _GlooStage(SchedulerPPMixin):
     """A PD decode PP stage with only what the transfer consensus, its release
-    and their transport read; it keeps what the transport last delivered."""
+    and their transport read; it keeps what the transport last delivered and
+    in how many messages."""
 
     def __init__(self, stage, failed):
         self.pp_group = SimpleNamespace(
@@ -94,7 +95,13 @@ class _GlooStage(SchedulerPPMixin):
         return [], list(self.failed)
 
     def _pp_recv_pyobj_from_prev_stage(self, tag=0):
-        self.received = super()._pp_recv_pyobj_from_prev_stage(tag)
+        with (
+            patch.object(dist, "irecv", wraps=dist.irecv) as irecv,
+            patch.object(dist, "broadcast", wraps=dist.broadcast) as broadcast,
+        ):
+            self.received = super()._pp_recv_pyobj_from_prev_stage(tag)
+        # Taken from the previous stage, and passed on in the attention TP group.
+        self.messages = (irecv.call_count, broadcast.call_count)
         return self.received
 
 
@@ -130,22 +137,25 @@ def _pp2_attn_tp2_worker(rank, store_path):
         for failed in ([], ["r"], []):
             node = _GlooStage(stage, failed)
             expected = dict.fromkeys(failed, True)
+            # An empty consensus is a lone size; one with rids, a size and a
+            # payload. Only the attention TP 0 rank talks to the other stage.
+            sizes = 2 if expected else 1
             consensus = SchedulerPPMixin._pp_pd_get_decode_transferred_ids(node)
             assert consensus == expected, (rank, consensus)
             if stage == 0:
                 works = node._pp_send_pyobj_to_next_stage(consensus, async_send=True)
-                release = node._pp_recv_pyobj_from_prev_stage()
-                assert type(release) is dict and release == expected, (rank, release)
+                node._pp_recv_pyobj_from_prev_stage()
             else:
-                received = node.received
-                assert type(received) is dict and received == expected, (rank, received)
                 works, _ = SchedulerPPMixin._pp_pd_send_consensus_release_ids(
                     node, [object()], 0, None, consensus
                 )
+            received, messages = node.received, node.messages
+            assert type(received) is dict and received == expected, (rank, received)
+            assert messages == (sizes * (1 - attn_tp_rank), sizes), (rank, messages)
+            assert len(works) == sizes * (1 - attn_tp_rank), (rank, works)
             for work in works:
                 work.wait()
-            # A plain empty list still travels as a lone size 0 (one send, from
-            # the attention TP 0 rank) and arrives as [].
+            # A plain empty list is a lone size too and arrives as [].
             if stage == 0:
                 works = node._pp_send_pyobj_to_next_stage([], async_send=True)
                 assert len(works) == 1 - attn_tp_rank, (rank, works)
@@ -153,6 +163,7 @@ def _pp2_attn_tp2_worker(rank, store_path):
                     work.wait()
             else:
                 assert node._pp_recv_pyobj_from_prev_stage() == [], (rank,)
+                assert node.messages == (1 - attn_tp_rank, 1), (rank, node.messages)
     dist.barrier()
     dist.destroy_process_group()
 
@@ -160,8 +171,8 @@ def _pp2_attn_tp2_worker(rank, store_path):
 class TestPPDecodeTransferConsensusOnGloo(CustomTestCase):
     def test_consensus_reaches_every_stage_and_attention_rank_as_sent(self):
         """The consensus is a dict, empty when no transfer concluded; both
-        attention TP ranks of the receiving stage get it as a dict, not as the
-        [] the transport's size-0 shortcut stands for."""
+        attention TP ranks of the receiving stage get it as a dict, not as [],
+        and the empty one still in a single message per transport."""
         with tempfile.TemporaryDirectory() as tmp:
             mp.spawn(
                 _pp2_attn_tp2_worker,

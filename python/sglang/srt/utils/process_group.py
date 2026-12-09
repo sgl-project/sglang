@@ -51,6 +51,17 @@ def monkey_patch_p2p_access_check():
     setattr(CustomAllreduce, "__del__", lambda *args, **kwargs: None)
 
 
+# A lone size that stands for an empty list or dict: no payload follows and the
+# receiver builds the object. Every other object is pickled and arrives as sent.
+_EMPTY_BY_SIZE = {0: list, -1: dict}
+_SIZE_OF_EMPTY = {kind: size for size, kind in _EMPTY_BY_SIZE.items()}
+
+
+def _lone_size(data) -> Optional[int]:
+    kind = type(data)
+    return _SIZE_OF_EMPTY[kind] if kind in _SIZE_OF_EMPTY and not data else None
+
+
 def broadcast_pyobj(
     data: List[Any],
     rank: int,
@@ -71,10 +82,9 @@ def broadcast_pyobj(
     )
 
     if rank == src:
-        # Size 0 stands for the receivers' []: only a plain empty list. Any other
-        # empty object (a dict, a subclass carrying attributes) is pickled.
-        if type(data) is list and not data:
-            tensor_size = torch.tensor([0], dtype=torch.long, device=device)
+        lone_size = _lone_size(data)
+        if lone_size is not None:
+            tensor_size = torch.tensor([lone_size], dtype=torch.long, device=device)
             dist.broadcast(tensor_size, src=src, group=dist_group)
         else:
             serialized_data = pickle.dumps(data)
@@ -93,8 +103,8 @@ def broadcast_pyobj(
         dist.broadcast(tensor_size, src=src, group=dist_group)
         size = tensor_size.item()
 
-        if size == 0:
-            return []
+        if size in _EMPTY_BY_SIZE:
+            return _EMPTY_BY_SIZE[size]()
 
         tensor_data = torch.empty(size, dtype=torch.uint8, device=device)
         dist.broadcast(tensor_data, src=src, group=dist_group)
@@ -122,10 +132,10 @@ def point_to_point_pyobj(
         send_func = dist.send
     if rank == src:
         p2p_works = []
-        # As in broadcast_pyobj: size 0 only for a plain empty list.
-        if type(data) is list and not data:
+        lone_size = _lone_size(data)
+        if lone_size is not None:
             tensor_size = torch.tensor(
-                [0],
+                [lone_size],
                 dtype=torch.long,
             )
             work = send_func(tensor_size, dst, group=group, tag=tag)
@@ -156,8 +166,8 @@ def point_to_point_pyobj(
         work.wait()
         size = tensor_size.item()
 
-        if size == 0:
-            return []
+        if size in _EMPTY_BY_SIZE:
+            return _EMPTY_BY_SIZE[size]()
 
         tensor_data = torch.empty(
             size,
