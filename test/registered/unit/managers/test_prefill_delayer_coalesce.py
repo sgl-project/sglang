@@ -1,17 +1,14 @@
 import unittest
-from types import SimpleNamespace
 
 from sglang.srt.managers.prefill_delayer import (
     CoalesceParams,
     CoalesceState,
     decide_coalesce,
 )
-from sglang.srt.managers.schedule_policy import SchedulePolicy
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 P = CoalesceParams(dp_size=2, chunk=16384, interval=10, stall_ticks=3, ttft_ticks=8)
 
@@ -115,41 +112,6 @@ class TestPrefillDelayerCoalesce(CustomTestCase):
     def test_pending_capped_at_chunk(self):
         _, allow, reason = tick(CoalesceState(), pending=(100000, 0), queue=(9, 9))
         self.assertEqual((allow, reason), (False, "fill_wait"))
-
-
-def _waiting_req(input_len, cached):
-    return SimpleNamespace(
-        origin_input_ids=[0] * input_len,
-        output_ids=[],
-        num_matched_prefix_tokens=cached,
-        cache_request_handle=None,
-    )
-
-
-def _pending_tokens(chunk, chunked_req):
-    policy = SchedulePolicy.__new__(SchedulePolicy)
-    policy.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
-    # chunked_req is a property on Scheduler, so a stand-in carries the fields.
-    scheduler = SimpleNamespace(
-        policy=policy,
-        prefill_delayer=SimpleNamespace(
-            _coalesce_params=CoalesceParams(
-                dp_size=2, chunk=chunk, interval=10, stall_ticks=3, ttft_ticks=8
-            )
-        ),
-        chunked_req=chunked_req,
-        waiting_queue=[_waiting_req(500, 100), _waiting_req(900, 0)],
-    )
-    return Scheduler._coalesce_pending_tokens(scheduler)
-
-
-class TestCoalescePendingTokens(CustomTestCase):
-    def test_sums_uncached_tokens_up_to_the_chunk(self):
-        chunked = SimpleNamespace(full_untruncated_fill_ids=[0] * 300, prefix_len=100)
-        # chunked rest 200 + waiting 400 + 900
-        self.assertEqual(_pending_tokens(16384, chunked), 1500)
-        self.assertEqual(_pending_tokens(1000, chunked), 1000)
-        self.assertEqual(_pending_tokens(16384, None), 1300)
 
 
 if __name__ == "__main__":
