@@ -214,6 +214,84 @@ class TestDisaggregationNixlBasic(NixlPDDisaggregationServerBase):
         super().setUpClass()
         cls.model = try_cached_model(DEFAULT_MODEL_NAME_FOR_TEST)
         configure_nixl_pd_backend(cls)
+        cls.launch_all()
+
+    def test_completion_returns_text_and_workers_stay_alive(self):
+        response = requests.post(
+            self.lb_url + "/generate",
+            json={
+                "text": "The capital of France is",
+                "sampling_params": {"temperature": 0, "max_new_tokens": 16},
+            },
+            timeout=60,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+
+        data = response.json()
+        self.assertIn("text", data, f"Unexpected response shape: {data}")
+        self.assertGreater(len(data["text"]), 0, "Generated text should not be empty")
+
+        assert_process_healthy(self, "load balancer", self.process_lb, self.lb_url)
+        assert_process_healthy(self, "prefill", self.process_prefill, self.prefill_url)
+        assert_process_healthy(self, "decode", self.process_decode, self.decode_url)
+
+    def test_logprob(self):
+        response = requests.post(
+            self.lb_url + "/generate",
+            json={
+                "text": "The capital of france is ",
+                "sampling_params": {"temperature": 0},
+                "return_logprob": True,
+                "return_input_logprob": True,
+                "logprob_start_len": 0,
+            },
+            timeout=60,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+
+        meta_info = response.json()["meta_info"]
+        completion_tokens = meta_info["completion_tokens"]
+        input_logprobs = meta_info["input_token_logprobs"]
+        output_logprobs = meta_info["output_token_logprobs"]
+
+        self.assertEqual(len(output_logprobs), completion_tokens)
+        self.assertGreater(len(input_logprobs), 0)
+
+    def test_gsm8k_accuracy(self):
+        args = SimpleNamespace(
+            base_url=f"http://{self.base_host}:{self.lb_port}",
+            eval_name="gsm8k",
+            max_tokens=512,
+            num_examples=200,
+            num_threads=128,
+            temperature=0.0,
+        )
+
+        metrics = run_sgl_eval(args)
+        print(f"Evaluation metrics: {metrics}")
+        self.assertGreater(
+            metrics["score"],
+            NIXL_GSM8K_SCORE_THRESHOLD,
+            f"Expected NIXL PD transfer to preserve GSM8K accuracy, got {metrics}",
+        )
+
+        assert_process_healthy(self, "load balancer", self.process_lb, self.lb_url)
+        assert_process_healthy(self, "prefill", self.process_prefill, self.prefill_url)
+        assert_process_healthy(self, "decode", self.process_decode, self.decode_url)
+
+
+@unittest.skipUnless(
+    _HAS_CONFIGURED_NIXL_BACKEND,
+    "NIXL with the configured backend is required for this test.",
+)
+class TestDisaggregationNixlSamplingMask(NixlPDDisaggregationServerBase):
+    @classmethod
+    def setUpClass(cls):
+        _require_configured_nixl_backend()
+        _clear_disagg_failure_env()
+        super().setUpClass()
+        cls.model = try_cached_model(DEFAULT_MODEL_NAME_FOR_TEST)
+        configure_nixl_pd_backend(cls)
         cls.extra_prefill_env = cls.extra_decode_env = {
             "SGLANG_ENABLE_DISAGG_SAMPLING_MASK": "1"
         }
@@ -285,69 +363,6 @@ class TestDisaggregationNixlBasic(NixlPDDisaggregationServerBase):
                         self.assertEqual(len(values), 2 if mode == "support" else 1)
                         for value in values:
                             self.assertAlmostEqual(value, -math.log(2), places=5)
-
-    def test_completion_returns_text_and_workers_stay_alive(self):
-        response = requests.post(
-            self.lb_url + "/generate",
-            json={
-                "text": "The capital of France is",
-                "sampling_params": {"temperature": 0, "max_new_tokens": 16},
-            },
-            timeout=60,
-        )
-        self.assertEqual(response.status_code, 200, response.text)
-
-        data = response.json()
-        self.assertIn("text", data, f"Unexpected response shape: {data}")
-        self.assertGreater(len(data["text"]), 0, "Generated text should not be empty")
-
-        assert_process_healthy(self, "load balancer", self.process_lb, self.lb_url)
-        assert_process_healthy(self, "prefill", self.process_prefill, self.prefill_url)
-        assert_process_healthy(self, "decode", self.process_decode, self.decode_url)
-
-    def test_logprob(self):
-        response = requests.post(
-            self.lb_url + "/generate",
-            json={
-                "text": "The capital of france is ",
-                "sampling_params": {"temperature": 0},
-                "return_logprob": True,
-                "return_input_logprob": True,
-                "logprob_start_len": 0,
-            },
-            timeout=60,
-        )
-        self.assertEqual(response.status_code, 200, response.text)
-
-        meta_info = response.json()["meta_info"]
-        completion_tokens = meta_info["completion_tokens"]
-        input_logprobs = meta_info["input_token_logprobs"]
-        output_logprobs = meta_info["output_token_logprobs"]
-
-        self.assertEqual(len(output_logprobs), completion_tokens)
-        self.assertGreater(len(input_logprobs), 0)
-
-    def test_gsm8k_accuracy(self):
-        args = SimpleNamespace(
-            base_url=f"http://{self.base_host}:{self.lb_port}",
-            eval_name="gsm8k",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-            temperature=0.0,
-        )
-
-        metrics = run_sgl_eval(args)
-        print(f"Evaluation metrics: {metrics}")
-        self.assertGreater(
-            metrics["score"],
-            NIXL_GSM8K_SCORE_THRESHOLD,
-            f"Expected NIXL PD transfer to preserve GSM8K accuracy, got {metrics}",
-        )
-
-        assert_process_healthy(self, "load balancer", self.process_lb, self.lb_url)
-        assert_process_healthy(self, "prefill", self.process_prefill, self.prefill_url)
-        assert_process_healthy(self, "decode", self.process_decode, self.decode_url)
 
 
 @unittest.skipUnless(
