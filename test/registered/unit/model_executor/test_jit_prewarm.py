@@ -64,6 +64,14 @@ class TestJitPrewarm(unittest.TestCase):
                 prewarm.wait()
         build.assert_not_called()
 
+    def test_skips_provider_collection_when_runtime_compile_is_forbidden(self):
+        with (
+            mock.patch.dict(os.environ, {"SGLANG_CRASH_ON_JIT_COMPILE": "1"}),
+            mock.patch.object(jit_prewarm, "collect_builders") as collect,
+        ):
+            self._start().wait()
+        collect.assert_not_called()
+
     def test_builders_set_device_in_each_worker(self):
         device = threading.local()
         ready = threading.Barrier(2)

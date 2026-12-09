@@ -68,7 +68,8 @@ class JitPrewarm:
         providers: Sequence[str] = PROVIDERS,
     ) -> JitPrewarm:
         if (
-            not envs.SGLANG_JIT_PREWARM.get()
+            envs.SGLANG_CRASH_ON_JIT_COMPILE.get()
+            or not envs.SGLANG_JIT_PREWARM.get()
             or not torch.cuda.is_available()
             or torch.version.hip
         ):
