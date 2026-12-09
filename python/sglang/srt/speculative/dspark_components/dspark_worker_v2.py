@@ -186,6 +186,9 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_draft_slot_steps = 0
     num_eager_step_input_gathers = 0
     _runtime = None
+    _runtime_gathers_step_inputs = False
+    _runtime_waits_for_readback = False
+    _runtime_flush = None
     _result_readback = None
 
     def note_result_readback(self, copy_done) -> None:
@@ -633,6 +636,15 @@ class DSparkWorkerV2(BaseSpecWorker):
         SGLang's, and its target runner records its own epilogue."""
         self._runtime = bind_dspark_runtime(self, self.model_runner.model)
         if self._runtime is not None:
+            runtime_cls = type(self._runtime)
+            self._runtime_gathers_step_inputs = (
+                "gather_step_inputs" in runtime_cls.bindings
+            )
+            self._runtime_waits_for_readback = (
+                "wait_result_readback" in runtime_cls.bindings
+            )
+            # an optional runtime phase (DSparkRuntime)
+            self._runtime_flush = getattr(runtime_cls, "flush_before_slot_reuse", None)
             self.model_runner.decode_graph_runner_cls = (
                 self._runtime.target_graph_runner
             )
@@ -837,6 +849,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             base_logits_layout=self._proposer.base_logits_layout,
         )
 
+    def flush_deferred_draft_kv_before_slot_reuse(self) -> None:
+        """PD decode, before the prealloc queue hands KV slots to an incoming transfer
+        or a retracted request's restore: a bound runtime that deferred a draft KV
+        store past its last verify writes it now, on the current stream."""
+        if self._runtime_flush is not None:
+            self._runtime_flush(self._runtime)
+
     def clear_cache_pool(self):
         if not self._hosts_draft:
             return
@@ -953,11 +972,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
         if self._runtime is not None:
-            # The runtime's round reads batch.seq_lens and the bonus as given.
-            self._gather_step_inputs_now(batch)
-            # The runtime's round rewrites the buffers the previous step's result
-            # readback reads.
-            self._wait_result_readback()
+            # A runtime that does not consume the deferred step inputs reads
+            # batch.seq_lens and the bonus as given.
+            if not self._runtime_gathers_step_inputs:
+                self._gather_step_inputs_now(batch)
+            # A runtime that does not wait for the previous step's result readback
+            # itself, right before it rewrites the buffers that readback reads, waits
+            # for it here.
+            if not self._runtime_waits_for_readback:
+                self._wait_result_readback()
             # The bound runtime runs the whole round, or returns None for the stock one.
             result = self._runtime.decode_round(batch, on_publish=on_publish)
             if result is not None:

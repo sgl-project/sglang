@@ -3120,6 +3120,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if window is not None:
                 window.reset_floor(int(req.kv.req_pool_idx), pre_alloc_fill_len(req))
 
+    def _flush_deferred_draft_kv_before_slot_reuse(self) -> None:
+        """The slots allocated next go to a KV transfer (or a retracted request's
+        restore), which is not ordered with the forward stream. A request that
+        finished in the last verify may have freed them while a DSpark runtime's
+        deferred draft KV store still points at them, so that store is written now,
+        on the forward stream. A no-op without a DSpark worker or a pending store."""
+        worker = self.scheduler.draft_worker
+        flush = getattr(type(worker), "flush_deferred_draft_kv_before_slot_reuse", None)
+        if flush is None:
+            return
+        if get_schedule().launches_before_result:
+            with self.scheduler.forward_stream_ctx:
+                flush(worker)
+        else:
+            flush(worker)
+
     def _pre_alloc(
         self,
         req: Req,
@@ -3140,6 +3156,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if total_prefix_len is None:
             total_prefix_len = prefix_len
 
+        self._flush_deferred_draft_kv_before_slot_reuse()
         req_pool_indices = kv_storage_of(
             self.req_to_token_pool, self.token_to_kv_pool_allocator
         ).acquire([req])

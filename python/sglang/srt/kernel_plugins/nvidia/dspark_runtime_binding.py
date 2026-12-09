@@ -64,6 +64,12 @@ class DSparkRuntime(Protocol):
     def reset_cache(self) -> None:
         """The worker's ``clear_cache_pool``: the KV slots were just freed."""
 
+    # Optional, read from the class: ``flush_before_slot_reuse(self) -> None``. PD
+    # decode only, on the forward stream, before the prealloc queue hands KV slots to
+    # an incoming transfer or a retracted request's restore: write any draft KV store
+    # the runtime deferred past its last verify. A runtime that defers none across a
+    # slot reuse does not define it.
+
 
 # ---- Binding: the worker state a runtime may read.
 
@@ -100,6 +106,21 @@ BINDINGS: dict[str, WorkerMember] = {
     "commit_target_mamba_states": WorkerMember(
         "_commit_target_mamba_states_after_verify", Callable
     ),
+    # Per-step phases a runtime's round runs itself. Declaring one is a promise:
+    # - wait_result_readback() -> bool: the round calls it, in every round it serves,
+    #   before its first launch that rewrites the buffers the previous step's result
+    #   readback reads; the worker then no longer waits before decode_round.
+    # - gather_step_inputs(batch): the round consumes the step inputs the FutureMap
+    #   deferred (draft_input.seq_lens_relay / bonus_relay), by passing them to its
+    #   step-input launch (then note_relay_step_inputs) or by calling this before
+    #   anything reads batch.seq_lens or the bonus, and leaves them in place in a
+    #   round it declines; the worker then no longer gathers them before decode_round.
+    "wait_result_readback": WorkerMember("_wait_result_readback", Callable),
+    "gather_step_inputs": WorkerMember("_gather_step_inputs_now", Callable),
+    "note_relay_step_inputs": WorkerMember("_note_relay_step_inputs", Callable),
+    # (*, bs, req_pool_indices, seq_lens) -> DraftSlots | None: the draft graph's input
+    # slots, for alloc_verify_window(draft_slots=) with anchor_ids.
+    "fused_input_slots": WorkerMember("_proposer.fused_input_slots", Callable),
 }
 
 
@@ -119,7 +140,10 @@ class DSparkBinding:
             raise KeyError(f"the DSPARK runtime pulls {name!r} without declaring it")
         member = BINDINGS[name]
         # Not through the worker's __getattr__, which falls back to the target worker.
-        value = object.__getattribute__(self._worker, member.attr)
+        head, *rest = member.attr.split(".")
+        value = object.__getattribute__(self._worker, head)
+        for attr in rest:
+            value = getattr(value, attr)
         if not isinstance(value, member.type):
             raise TypeError(
                 f"DSPARK binding {name!r} is {type(value).__name__}, not {member.type}"
