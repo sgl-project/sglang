@@ -529,10 +529,16 @@ def test_layernorm_scale_shift_gate_select01(dtype, shape, with_residual):
     x = torch.randn(batch_size, seq_len, hidden_size, device=DEVICE, dtype=dtype)
     weight = torch.randn(hidden_size, device=DEVICE, dtype=dtype)
     bias = torch.randn(hidden_size, device=DEVICE, dtype=dtype)
-    index = torch.randint(0, 2, (batch_size, seq_len), device=DEVICE, dtype=torch.int32)
+    # Strided index and adaLN chunk views; the kernels must use the caller's strides.
+    index = torch.randint(
+        0, 2, (batch_size, 2 * seq_len), device=DEVICE, dtype=torch.int32
+    )[:, ::2]
     mods = tuple(
-        torch.randn(batch_size, hidden_size, device=DEVICE, dtype=dtype)
-        for _ in range(6)
+        chunk
+        for _ in range(2)
+        for chunk in torch.randn(
+            batch_size, 3 * hidden_size, device=DEVICE, dtype=dtype
+        ).chunk(3, dim=-1)
     )
     scale0, shift0, gate0, scale1, shift1, gate1 = mods
 
@@ -586,49 +592,6 @@ def test_layernorm_scale_shift_gate_select01(dtype, shape, with_residual):
     torch.testing.assert_close(gate, gate_ref, atol=tol, rtol=tol)
     if with_residual:
         torch.testing.assert_close(residual_out, residual_ref, atol=tol, rtol=tol)
-
-
-@pytest.mark.parametrize("with_residual", [False, True])
-def test_layernorm_scale_shift_gate_select01_strided_inputs(with_residual):
-    """Non-contiguous modulation rows (adaLN chunk views) and a strided index
-    give the same result as contiguous inputs for every batch row."""
-    batch_size, seq_len, hidden_size = 3, 6, 64
-    x = torch.randn(batch_size, seq_len, hidden_size, device=DEVICE)
-    weight = torch.randn(hidden_size, device=DEVICE)
-    bias = torch.randn(hidden_size, device=DEVICE)
-    index = torch.randint(0, 2, (batch_size, 2 * seq_len), device=DEVICE)[:, ::2]
-    mod0 = torch.randn(batch_size, 3 * hidden_size, device=DEVICE)
-    mod1 = torch.randn(batch_size, 3 * hidden_size, device=DEVICE)
-    mods = (*mod0.chunk(3, dim=-1), *mod1.chunk(3, dim=-1))
-    assert not mods[0].is_contiguous() and not index.is_contiguous()
-    kwargs = dict(
-        weight=weight,
-        bias=bias,
-        **dict(zip(("scale0", "shift0", "gate0", "scale1", "shift1", "gate1"), mods)),
-        index=index,
-        eps=EPS,
-    )
-
-    if with_residual:
-        residual = torch.randn_like(x)
-        residual_gate = torch.randn_like(x)
-        x_ref = residual + residual_gate * x
-        out, residual_out, gate = (
-            fuse_residual_layernorm_scale_shift_gate_select01_kernel(
-                x, residual=residual, residual_gate=residual_gate, **kwargs
-            )
-        )
-        torch.testing.assert_close(residual_out, x_ref, atol=1e-5, rtol=1e-5)
-    else:
-        x_ref = x
-        out, gate = fuse_layernorm_scale_shift_gate_select01_kernel(x, **kwargs)
-
-    normalized = norm_infer(
-        x_ref.flatten(0, 1), weight, bias, eps=EPS, is_rms_norm=False
-    ).view_as(x_ref)
-    out_ref, gate_ref = _select01_reference(normalized, mods, index)
-    torch.testing.assert_close(out, out_ref, atol=1e-5, rtol=1e-5)
-    torch.testing.assert_close(gate, gate_ref, atol=1e-5, rtol=1e-5)
 
 
 # ---------------------------------------------------------------------------
