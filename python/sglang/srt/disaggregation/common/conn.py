@@ -150,6 +150,10 @@ def _pp_held_key(bootstrap_room: int) -> str:
     return f"held:{bootstrap_room}"
 
 
+def _pp_landed_key(bootstrap_room: int) -> str:
+    return f"landed:{bootstrap_room}"
+
+
 class KVTransferError(Exception):
     def __init__(
         self,
@@ -269,6 +273,9 @@ class CommonKVManager(BaseKVManager):
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
+    # SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE: stage 0's margin in release
+    # passes; None when off. The PP prefill loop sets it, on every stage or none.
+    pp_stage_release_margin: Optional[int] = None
 
     # Wire layout of the prefill->decode terminal status message. The legacy
     # layout (mooncake, and ascend which inherits it) is three untagged frames
@@ -816,6 +823,8 @@ class CommonKVManager(BaseKVManager):
         statuses = self.request_status.collect(bootstrap_room)
         if any(status is None for status in statuses):
             return KVPoll.Bootstrapping
+        if self._pp_stage_release_due(bootstrap_room, statuses):
+            return KVPoll.Success
         pending = [s for s in statuses if s not in (KVPoll.Success, KVPoll.Failed)]
         if pending:
             return min(pending)
@@ -826,6 +835,23 @@ class CommonKVManager(BaseKVManager):
         ) and any(self.request_status.collect(_pp_held_key(bootstrap_room))):
             return KVPoll.Transferring
         return min(statuses)
+
+    def _pp_stage_release_due(self, bootstrap_room: int, statuses: List) -> bool:
+        """Stage release, stage 0 only: its own transfer of the room landed
+        `pp_stage_release_margin` release passes ago, and no stage failed the room.
+        Stage 0 then releases it without the later stages' Success; each of them
+        frees it at the same loop iteration, once its own transfer ended."""
+        store = self.request_status
+        if (
+            self.pp_stage_release_margin is None
+            or statuses[0] != KVPoll.Success
+            or min(statuses) < KVPoll.WaitingForInput
+            or store.get(_pp_held_key(bootstrap_room))
+        ):
+            return False
+        passes = store.get(_pp_landed_key(bootstrap_room), 0)
+        store[_pp_landed_key(bootstrap_room)] = passes + 1
+        return passes >= self.pp_stage_release_margin
 
     def _room_awaits_release(self, bootstrap_room: int) -> bool:
         # Decode recomputes into a room only after every stage's Success, and
@@ -1066,6 +1092,7 @@ class CommonKVManager(BaseKVManager):
                     if isinstance(self.request_status, PPConsensusStore):
                         self.request_status.pop(_pp_abort_key(bootstrap_room), None)
                         self.request_status.pop(_pp_held_key(bootstrap_room), None)
+                        self.request_status.pop(_pp_landed_key(bootstrap_room), None)
                     self.request_status[bootstrap_room] = status
                 return
             if status != KVPoll.Failed:
@@ -3067,6 +3094,9 @@ class CommonKVSender(BaseKVSender):
                     )
                     self.kv_mgr.request_status.pop(
                         _pp_held_key(self.bootstrap_room), None
+                    )
+                    self.kv_mgr.request_status.pop(
+                        _pp_landed_key(self.bootstrap_room), None
                     )
             else:
                 self.kv_mgr.request_status.pop(self.bootstrap_room, None)

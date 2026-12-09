@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from collections import deque
+from contextlib import contextmanager
 from functools import partial
 from http import HTTPStatus
 from types import SimpleNamespace
@@ -24,7 +25,9 @@ from sglang.srt.disaggregation import utils  # noqa: E402
 from sglang.srt.disaggregation.base import KVPoll  # noqa: E402
 from sglang.srt.disaggregation.common.conn import (  # noqa: E402
     CommonKVManager,
+    CommonKVSender,
     _pp_held_key,
+    _pp_landed_key,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.disaggregation.pp_consensus_store import (  # noqa: E402
@@ -41,6 +44,7 @@ from sglang.srt.disaggregation.utils import (  # noqa: E402
     poll_and_all_reduce_transfer_release,
 )
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow  # noqa: E402
+from sglang.srt.managers.req_types import FINISH_LENGTH  # noqa: E402
 from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
     IndexedReqList,
     ListKind,
@@ -120,9 +124,17 @@ class _Stage(SchedulerDisaggregationPrefillMixin):
             failure_lock=threading.Lock(),
             _status_lock=threading.Lock(),
             deferred_bootstrap=None,
+            pp_stage_release_margin=None,
         )
-        self.kv_mgr._room_awaits_release = partial(
-            CommonKVManager._room_awaits_release, self.kv_mgr
+        for name in ("_room_awaits_release", "_pp_stage_release_due"):
+            setattr(
+                self.kv_mgr, name, partial(getattr(CommonKVManager, name), self.kv_mgr)
+            )
+        # A timed-out release fails the room the way a backend does.
+        self.kv_mgr.conclude_failure = Mock(
+            side_effect=lambda bootstrap_room, failure_reason: self.fail(
+                bootstrap_room, failure_reason
+            )
         )
         self.pp_group = SimpleNamespace(
             recv_object=pp_group.recv_object, send_object=pp_group.send_object
@@ -176,6 +188,35 @@ class _Stage(SchedulerDisaggregationPrefillMixin):
         """Fail a room the way a backend does: record the reason, then mark Failed."""
         CommonKVManager.record_failure(self.kv_mgr, room, reason)
         self.store[room] = KVPoll.Failed
+
+
+class _StoreManager(CommonKVManager):
+    """A stage's real manager on its real store, without sockets."""
+
+    def __init__(self, store):
+        self.request_status = store
+        self.deferred_bootstrap = None
+        self._deferred_ack_targets = {}
+        self._deferred_ack_poisoned_rooms = set()
+        self._staging_outstanding = {}
+        self._staging_lock = threading.Lock()
+        self.failure_lock = threading.Lock()
+        self.failure_records = {}
+        self.req_to_decode_prefix_len = {}
+        self.transfer_infos = {}
+
+    def open(self, room):
+        """The room's real sender, once its transfer started."""
+        self.update_status(room, KVPoll.Bootstrapping)
+        self.update_status(room, KVPoll.Transferring)
+        sender = CommonKVSender.__new__(CommonKVSender)
+        sender.kv_mgr = self
+        sender.bootstrap_room = room
+        sender.conclude_state = None
+        sender._owns_bootstrap_room = True
+        sender._transfer_start_time = None
+        sender.trace_ctx = Mock()
+        return sender
 
 
 def _classify(req, message, status_code=None):
@@ -391,6 +432,205 @@ class TestPPPrefillReleaseConsensus(CustomTestCase):
         mgr._pop_staging_outstanding(41)
         self.assertEqual(mgr._add_staging_outstanding(41, -1, if_counted=True), 0)
         self.assertNotIn(41, mgr._staging_outstanding)
+
+    def _stage_release(self, margin=0, wait_s=5.0):
+        """Switch SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE on, as the PP prefill
+        loop does on every stage."""
+        for stage in (self.pp0, self.pp1):
+            stage.kv_mgr.pp_stage_release_margin = margin
+            stage.disagg_prefill_stage_release_wait_s = wait_s
+
+    @contextmanager
+    def _release_clock(self, on_wait=lambda: None):
+        """Run a release on a clock that only a stage's wait advances; every
+        step of that wait also runs on_wait."""
+        clock = SimpleNamespace(now=0.0)
+
+        def sleep(seconds):
+            clock.now += seconds
+            on_wait()
+
+        fake_time = SimpleNamespace(perf_counter=lambda: clock.now, sleep=sleep)
+        with patch.object(prefill_module, "time", fake_time):
+            yield clock
+
+    def _assert_freed_alike(self, reqs, done):
+        """Both stages freed the request in this iteration, on the success path."""
+        self.assertEqual([[req.rid for req in stage] for stage in done], [["x"]] * 2)
+        for stage, req in zip((self.pp0, self.pp1), reqs):
+            self.assertEqual(list(stage.disagg_prefill_transfer_queue), [])
+            self.assertIsInstance(req.finished_reason, FINISH_LENGTH)
+            self.assertEqual(stage.streamed, [("x", req.finished_reason)])
+            stage.request_retirer.release.assert_called_once_with(req, checkpoint=True)
+
+    def test_stage_release_frees_each_stage_after_its_own_transfer(self):
+        self._stage_release()
+        reqs = self._both("x", 50)
+        self.pp0.store[50] = KVPoll.Success
+        self._replicated(50, [KVPoll.Success, KVPoll.Transferring])
+        events = []
+        self.pp1.disagg_prefill_deferred_frees = {reqs[1]: ["page"]}
+        self.pp1.tree_cache = SimpleNamespace(
+            apply_deferred_frees=lambda frees: events.append("held frees")
+        )
+        leave = self.pp1.request_retirer.release.side_effect
+
+        def free(req, **kwargs):
+            events.append("freed")
+            leave(req)
+
+        self.pp1.request_retirer.release.side_effect = free
+
+        def land():
+            events.append("landed")
+            self.pp1.store[50] = KVPoll.Success
+
+        # PP1's transfer ends only once PP1 waits for it at the release.
+        with self._release_clock(land):
+            done = self._iterate()
+
+        # Stage 0 did not wait for PP1; PP1 freed nothing its transfer still read.
+        self.assertEqual(events, ["landed", "held frees", "freed"])
+        self._assert_freed_alike(reqs, done)
+        self.pp1.kv_mgr.conclude_failure.assert_not_called()
+
+    def test_stage_release_margin_counts_passes_after_stage0_landed(self):
+        self._stage_release(margin=2)
+        self._both("x", 51)
+        self._replicated(51, [KVPoll.Transferring] * 2)
+        # Passes before stage 0's own transfer landed do not count.
+        self._iterate()
+        self.pp0.store[51] = KVPoll.Success
+        for _ in range(2):
+            self._iterate()
+            for stage in (self.pp0, self.pp1):
+                self.assertEqual(len(stage.disagg_prefill_transfer_queue), 1)
+
+        with self._release_clock(
+            lambda: self.pp1.store.__setitem__(51, KVPoll.Success)
+        ):
+            self._iterate()
+        for stage in (self.pp0, self.pp1):
+            self.assertEqual([rid for rid, _ in stage.streamed], ["x"])
+
+    def test_stage_release_send_failing_after_stage0_released(self):
+        """A stage whose send fails after stage 0 decided the release still frees
+        the request the way every other stage does, and reports the failure."""
+        self._stage_release()
+        reqs = self._both("x", 52)
+        self.pp0.store[52] = KVPoll.Success
+        self._replicated(52, [KVPoll.Success, KVPoll.Transferring])
+
+        with (
+            self._release_clock(lambda: self.pp1.fail(52, "Failed to send kv chunk")),
+            self.assertLogs(prefill_module.logger, "WARNING") as logs,
+            patch.object(prefill_module, "prepare_abort") as prepare_abort,
+        ):
+            done = self._iterate()
+
+        self._assert_freed_alike(reqs, done)
+        prepare_abort.assert_not_called()
+        self.assertIn("after stage 0 released the request", logs.output[0])
+        self.pp0.metrics_collector.increment_transfer_failed_reqs.assert_not_called()
+        self.pp1.metrics_collector.increment_transfer_failed_reqs.assert_called_once()
+
+    def test_stage_release_keeps_the_consensus_on_a_failure_stage0_sees(self):
+        # A failed or aborted stage, or stage 0's own staging hold, keeps the
+        # release with every stage: stage 0 decides nothing early.
+        self._stage_release()
+        for stage in (self.pp0, self.pp1):
+            self._count_staging(stage.kv_mgr)
+        for room, reason, expected in (
+            (53, "Failed to send kv chunk", "error"),
+            (54, ABORT_REASON_REQUEST, "abort"),
+        ):
+            with self.subTest(reason=reason):
+                self.pp0.streamed.clear()
+                self.pp1.streamed.clear()
+                self._both("x", room)
+                self.pp0.store[room] = KVPoll.Success
+                self.pp1.fail(room, reason)
+                self._replicated(room, [KVPoll.Success, KVPoll.Failed])
+                self._iterate()
+                for stage in (self.pp0, self.pp1):
+                    self.assertEqual(stage.streamed, [("x", expected)])
+
+        self._both("y", 55)
+        self.pp0.kv_mgr._add_staging_outstanding(55, 1)
+        self.pp0.store[55] = KVPoll.Success
+        self._replicated(55, [KVPoll.Success, KVPoll.Transferring])
+        self._iterate()
+        for stage in (self.pp0, self.pp1):
+            self.assertEqual(len(stage.disagg_prefill_transfer_queue), 1)
+
+    def test_stage_release_abort_landing_after_stage0_released(self):
+        # PP1 aborts its transfer before stage 0 can see it: freed like stage 0
+        # frees it, and a requested abort is no transfer failure.
+        self._stage_release()
+        reqs = self._both("x", 56)
+        self.pp0.store[56] = KVPoll.Success
+        self._replicated(56, [KVPoll.Success, KVPoll.Transferring])
+
+        with (
+            self._release_clock(lambda: self.pp1.fail(56, ABORT_REASON_REQUEST)),
+            patch.object(prefill_module, "prepare_abort") as prepare_abort,
+        ):
+            done = self._iterate()
+
+        self._assert_freed_alike(reqs, done)
+        prepare_abort.assert_not_called()
+        self.pp1.metrics_collector.increment_transfer_failed_reqs.assert_not_called()
+
+    def test_stage_release_wait_is_bounded_and_shared_by_a_pass(self):
+        # PP1's transfers never end: one wait for the whole pass, then each room
+        # fails there (decode is told) and is freed like on stage 0.
+        self._stage_release(wait_s=0.2)
+        for rid, room in (("x", 57), ("y", 58)):
+            self._both(rid, room)
+            self.pp0.store[room] = KVPoll.Success
+            self._replicated(room, [KVPoll.Success, KVPoll.Transferring])
+
+        with self._release_clock() as clock:
+            done = self._iterate()
+
+        self.assertAlmostEqual(clock.now, 0.2, places=3)
+        self.assertEqual([[r.rid for r in stage] for stage in done], [["x", "y"]] * 2)
+        failed = self.pp1.kv_mgr.conclude_failure.call_args_list
+        self.assertEqual([call.kwargs["bootstrap_room"] for call in failed], [57, 58])
+        self.assertIn("STAGE_RELEASE_WAIT_S", failed[0].kwargs["failure_reason"])
+        self.assertEqual(
+            self.pp1.metrics_collector.increment_transfer_failed_reqs.call_count, 2
+        )
+        self.pp0.kv_mgr.conclude_failure.assert_not_called()
+
+    def test_stage_release_through_the_real_senders(self):
+        mgr0, mgr1 = _StoreManager(self.pp0.store), _StoreManager(self.pp1.store)
+        sender0, sender1 = mgr0.open(59), mgr1.open(59)
+        # Both transfers landed, but PP1 still holds a staging chunk.
+        mgr1._add_staging_outstanding(59, 1)
+        mgr0.update_status(59, KVPoll.Success)
+        mgr1.update_status(59, KVPoll.Success)
+        self._replicated(59, [KVPoll.Success, KVPoll.Success])
+        self._replicated(_pp_held_key(59), [None, 1])
+        self.assertEqual(sender0.poll_pp_release(), KVPoll.Transferring)
+
+        # Stage 0 no longer waits for PP1's hold, after one pass of margin.
+        mgr0.pp_stage_release_margin = 1
+        self.assertEqual(sender0.poll_pp_release(), KVPoll.Transferring)
+        self.assertEqual(sender0.poll_pp_release(), KVPoll.Success)
+        # PP1's own poll, which its release waits on, reads the hold.
+        self.assertEqual(sender1.poll(), KVPoll.Transferring)
+        mgr1._add_staging_outstanding(59, -1)
+        self.assertEqual(sender1.poll(), KVPoll.Success)
+
+        # The pass count goes with the room, so a reopened one starts afresh.
+        sender0.clear()
+        self.assertIsNone(self.pp0.store.get(_pp_landed_key(59)))
+        mgr0.open(59)
+        mgr0.request_status[_pp_landed_key(59)] = 1
+        mgr0.request_status.pop(59)
+        mgr0.open(59)
+        self.assertIsNone(self.pp0.store.get(_pp_landed_key(59)))
 
 
 class _LocalSender:

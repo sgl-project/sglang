@@ -854,6 +854,10 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
     disagg_prefill_deferred_frees: Mapping[Req, list] = MappingProxyType({})
+    # SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE: seconds a stage waits at one
+    # release pass for its own transfers; None when off. The PP prefill loop sets
+    # it, on every stage or none.
+    disagg_prefill_stage_release_wait_s: Optional[float] = None
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1646,11 +1650,15 @@ class SchedulerDisaggregationPrefillMixin:
                 P2PTag.DISAGG_TRANSFER_PP_SYNC,
             )
             if parallel.pp_rank > 0:
-                for sender, poll in zip(senders, polls):
-                    if poll in (KVPoll.Success, KVPoll.Failed):
+                wait_s = self.disagg_prefill_stage_release_wait_s
+                deadline = None if wait_s is None else time.perf_counter() + wait_s
+                for req, poll in zip(transfer_queue, polls):
+                    if poll == KVPoll.Success and deadline is not None:
+                        self._wait_own_transfer(req, deadline)
+                    elif poll in (KVPoll.Success, KVPoll.Failed):
                         # Only for the sender's conclusion side effects (trace
                         # end, transfer latency); PP0 made the decision.
-                        sender.poll()
+                        req.disagg_kv_sender.poll()
         else:
             polls, requested_aborts = poll_and_all_reduce_transfer_release(
                 senders,
@@ -1783,6 +1791,48 @@ class SchedulerDisaggregationPrefillMixin:
             self._release_mm_inputs(req)
 
         return done_reqs
+
+    def _wait_own_transfer(self: Scheduler, req: Req, deadline: float) -> None:
+        """Stage release: stage 0 released req on its own transfer, so this stage
+        frees it only once its own transfer of it ended. Past the release pass's
+        deadline the room fails here and decode is told. A room that failed on this
+        stage is still freed as the other stages free it, with a checkpoint: its
+        KV is valid here, and decode fails the request."""
+        sender = req.disagg_kv_sender
+        start = None
+        while (poll := sender.poll()) not in (KVPoll.Success, KVPoll.Failed):
+            now = time.perf_counter()
+            if start is None:
+                start = now
+            if now >= deadline:
+                sender.kv_mgr.conclude_failure(
+                    bootstrap_room=sender.bootstrap_room,
+                    failure_reason=(
+                        "KV transfer still running at the stage release, past "
+                        "SGLANG_PP_PD_PREFILL_STAGE_RELEASE_WAIT_S"
+                    ),
+                )
+                continue
+            time.sleep(0.0002)
+        if start is not None:
+            logger.debug(
+                "PP PD stage release: %s waited %.1f ms for this stage's transfer.",
+                req.rid,
+                (time.perf_counter() - start) * 1e3,
+            )
+        if poll == KVPoll.Success:
+            return
+        with sender.kv_mgr.failure_lock:
+            reason = sender.kv_mgr.failure_records.get(sender.bootstrap_room)
+        if is_abort_failure_reason(reason):
+            return
+        logger.warning(
+            f"Prefill transfer failed on PP stage {get_parallel().pp_rank} after "
+            f"stage 0 released the request: {req.rid=} {req.bootstrap_room=} "
+            f"{reason=}. Freed as on the other stages; decode fails the request."
+        )
+        if self.metrics_reporter.enable_metrics:
+            self.metrics_collector.increment_transfer_failed_reqs()
 
     def _release_transferred_req(self: Scheduler, req: Req) -> None:
         self._apply_deferred_frees(req)
