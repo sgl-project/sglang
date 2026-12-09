@@ -25,6 +25,7 @@ import time
 from array import array
 from collections import deque
 from contextlib import contextmanager
+from functools import partial
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Iterator, List, Mapping, Optional
@@ -93,6 +94,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     ReqList,
     move,
+)
+from sglang.srt.managers.scheduler_components.request_retirer import (
+    stream_then_release,
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -1808,6 +1812,7 @@ class SchedulerDisaggregationPrefillMixin:
             return []
 
         done_reqs = []
+        release_ops: List[Callable[[], None]] = []
 
         parallel = get_parallel()
         # The polls are reduced across ranks in this order.
@@ -1919,10 +1924,7 @@ class SchedulerDisaggregationPrefillMixin:
                         assert req.finished(), f"{req.rid=} sampled no final token"
                     else:
                         req.finish_outside_step(FINISH_LENGTH(length=0))
-                self._apply_deferred_frees(req)
-                self.request_retirer.release(req, checkpoint=True)
-                # FIXME: clean up req's data in transfer engine
-                req.disagg_kv_sender.clear()
+                release_ops.append(partial(self._release_transferred_req, req))
                 done_reqs.append(req)
                 if not streamed:
                     req.time_stats.set_prefill_kv_transfer_finish_time()
@@ -1930,6 +1932,9 @@ class SchedulerDisaggregationPrefillMixin:
                 self._apply_deferred_frees(req)
                 self.handle_inflight_transfer_failure(
                     req, requested_abort=i in requested_aborts
+                )
+                release_ops.append(
+                    partial(self.request_retirer.release, req, checkpoint=False)
                 )
                 done_reqs.append(req)
             else:
@@ -1948,10 +1953,14 @@ class SchedulerDisaggregationPrefillMixin:
 
         # Stream requests which have finished transfer, unless a launch-time poll did
         to_stream = [req for req in done_reqs if not req.disagg_output_streamed]
-        self.output_streamer.stream_output(
-            to_stream,
-            any(req.return_logprob for req in to_stream),
-            None,
+        stream_then_release(
+            stream=lambda: self.output_streamer.stream_output(
+                to_stream,
+                any(req.return_logprob for req in to_stream),
+                None,
+            ),
+            reqs=to_stream,
+            release_ops=release_ops,
         )
         for req in done_reqs:
             req: Req
@@ -1982,6 +1991,12 @@ class SchedulerDisaggregationPrefillMixin:
                     self.metrics_reporter.kv_transfer_latency_ms = metrics["latency_ms"]
                 if "speed_gb_s" in metrics:
                     self.metrics_reporter.kv_transfer_speed_gb_s = metrics["speed_gb_s"]
+
+    def _release_transferred_req(self: Scheduler, req: Req) -> None:
+        self._apply_deferred_frees(req)
+        self.request_retirer.release(req, checkpoint=True)
+        # FIXME: clean up req's data in transfer engine
+        req.disagg_kv_sender.clear()
 
     def handle_inflight_transfer_failure(
         self: Scheduler, req: Req, requested_abort: bool = False
@@ -2019,7 +2034,6 @@ class SchedulerDisaggregationPrefillMixin:
             prepare_abort(
                 req, reason if is_abort_failure_reason(reason) else ABORT_REASON_PEER
             )
-        self.request_retirer.release(req, checkpoint=False)
         if self.metrics_reporter.enable_metrics and not aborted:
             self.metrics_collector.increment_transfer_failed_reqs()
 

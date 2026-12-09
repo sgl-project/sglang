@@ -38,6 +38,7 @@ class FakeReq(SimpleNamespace):
     # Req's PD prefill transfer-queue field.
     disagg_output_streamed = False
     kv_sent_on_transfer_info = False
+    finished_len = None
 
 
 def idle_penalty_state_pool() -> PenaltyStatePool:
