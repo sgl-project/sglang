@@ -22,6 +22,7 @@ PR #25090 vs #14194):
 
 import itertools
 import logging
+import math
 from typing import Optional
 
 import torch
@@ -68,14 +69,21 @@ def cp_lse_ag_out_rs_mha(
     cp_attn_lse: torch.Tensor,
     cp_group: GroupCoordinator,
     return_lse: bool = False,
+    is_lse_base_on_e: bool = True,
 ):
     if cp_group.world_size == 1:
         return (cp_attn_out, cp_attn_lse) if return_lse else cp_attn_out
 
     cp_attn_lse = cp_attn_lse.contiguous()
     lses = _ag_lse(cp_attn_lse, cp_group)
-    global_lse = torch.logsumexp(lses, dim=0)
-    scale = torch.exp(cp_attn_lse - global_lse).unsqueeze(-1)
+    if is_lse_base_on_e:
+        global_lse = torch.logsumexp(lses, dim=0)
+        scale = torch.exp(cp_attn_lse - global_lse).unsqueeze(-1)
+    else:
+        ln2 = math.log(2.0)
+        global_lse_e = torch.logsumexp(lses * ln2, dim=0)
+        scale = torch.exp(cp_attn_lse * ln2 - global_lse_e).unsqueeze(-1)
+        global_lse = global_lse_e / ln2
     scale = torch.nan_to_num(scale, nan=0.0, posinf=0.0, neginf=0.0)
 
     out = cp_attn_out.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
@@ -631,18 +639,23 @@ def dcp_a2a_lse_reduce(
     is_lse_base_on_e: bool = True,
     cuda_graph_buffers: Optional[dict] = None,
     comm_backend: str = "a2a",
-) -> torch.Tensor:
+    return_lse: bool = False,
+):
     """A2A DCP reduce: all-to-all exchange of head partials, then local Triton
     combine. Output + fp32 LSE are packed into ONE all_to_all (LSE reinterpreted
     as output-dtype columns along D) -> 1 NCCL call/layer instead of 2.
     is_lse_base_on_e: True=base-e (FlashAttention), False=base-2 (FlashInfer-MLA).
     """
     if cp_group.world_size == 1:
-        return cp_attn_out
+        return (cp_attn_out, cp_attn_lse) if return_lse else cp_attn_out
 
     if comm_backend == "fi_a2a":
         return _dcp_fi_a2a_lse_reduce(
-            cp_attn_out, cp_attn_lse, cp_group, is_lse_base_on_e
+            cp_attn_out,
+            cp_attn_lse,
+            cp_group,
+            is_lse_base_on_e,
+            return_lse=return_lse,
         )
 
     N = cp_group.world_size
@@ -684,9 +697,14 @@ def dcp_a2a_lse_reduce(
     recv_output = recv_combined[:, :B, :, :D]
     recv_lse = recv_combined.view(torch.float32)[:, :B, :, D // lpd]
 
-    combined, _ = dcp_lse_combine_triton(
-        recv_output, recv_lse, is_lse_base_on_e=is_lse_base_on_e
+    combined, combined_lse = dcp_lse_combine_triton(
+        recv_output,
+        recv_lse,
+        is_lse_base_on_e=is_lse_base_on_e,
+        return_lse=return_lse,
     )
+    if return_lse:
+        return combined, combined_lse
     return combined
 
 
@@ -695,7 +713,8 @@ def _dcp_fi_a2a_lse_reduce(
     cp_attn_lse: torch.Tensor,
     cp_group: "GroupCoordinator",
     is_lse_base_on_e: bool = True,
-) -> torch.Tensor:
+    return_lse: bool = False,
+):
     """fi_a2a: delegate only the cross-rank exchange to FlashInfer's MNNVL kernel,
     then reuse the local Triton LSE combine. FlashInfer takes output + LSE as
     separate tensors: partial_o [B, H_per_rank, cp_size, D] (peer axis 2nd-to-last),
@@ -711,7 +730,10 @@ def _dcp_fi_a2a_lse_reduce(
 
     direct = state["direct"](cp_attn_out, cp_attn_lse)
     if direct is not None:
-        return dcp_lse_combine_triton(*direct, is_lse_base_on_e=is_lse_base_on_e)[0]
+        combined, combined_lse = dcp_lse_combine_triton(
+            *direct, is_lse_base_on_e=is_lse_base_on_e, return_lse=return_lse
+        )
+        return (combined, combined_lse) if return_lse else combined
 
     N = cp_group.world_size
     B, H, D = cp_attn_out.shape
@@ -745,7 +767,12 @@ def _dcp_fi_a2a_lse_reduce(
     recv_output = o_out.permute(2, 0, 1, 3)
     recv_lse = stats_out[..., 0].permute(2, 0, 1)
 
-    combined, _ = dcp_lse_combine_triton(
-        recv_output, recv_lse, is_lse_base_on_e=is_lse_base_on_e
+    combined, combined_lse = dcp_lse_combine_triton(
+        recv_output,
+        recv_lse,
+        is_lse_base_on_e=is_lse_base_on_e,
+        return_lse=return_lse,
     )
+    if return_lse:
+        return combined, combined_lse
     return combined
