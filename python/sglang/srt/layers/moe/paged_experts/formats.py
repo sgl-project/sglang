@@ -442,6 +442,45 @@ class CompressedTensorsNvfp4Format(ExpertFormat):
         return type(scheme) is CompressedTensorsW4A16Nvfp4MoE
 
 
+class NpuMoEFormat(ExpertFormat):
+    """Layer methods and per-projection schemes that run through the Ascend MoE runner."""
+
+    label = "Ascend NPU MoE"
+
+    @classmethod
+    def supports(cls, base_method, scheme) -> bool:
+        from sglang.srt.utils import is_npu
+
+        if not is_npu():
+            return False
+
+        from sglang.srt.layers.quantization.modelslim.modelslim import (
+            ModelSlimFusedMoEMethod,
+        )
+        from sglang.srt.layers.quantization.modelslim.schemes import (
+            ModelSlimMXFP8MoEScheme,
+            ModelSlimW4A4Int4MoE,
+            ModelSlimW4A4MXFP4MoE,
+            ModelSlimW4A8Int8MoE,
+            ModelSlimW4A8MXFP4MoE,
+            ModelSlimW8A8Int8MoE,
+        )
+
+        if isinstance(base_method, ModelSlimFusedMoEMethod):
+            supported = (
+                ModelSlimW4A4Int4MoE,
+                ModelSlimW4A8Int8MoE,
+                ModelSlimW8A8Int8MoE,
+                ModelSlimW4A4MXFP4MoE,
+                ModelSlimW4A8MXFP4MoE,
+                ModelSlimMXFP8MoEScheme,
+            )
+            schemes = scheme if isinstance(scheme, tuple) else (scheme,)
+            return bool(schemes) and all(isinstance(s, supported) for s in schemes)
+
+        return False
+
+
 class _ThroughMarlinRunner:
     """Applies a method through its scheme's Marlin runner, which honors ``runner_config``; the
     scheme's own ``apply`` calls the kernel directly and sums the top-k outputs."""
@@ -468,11 +507,16 @@ FORMATS = (
     ModelOptNvfp4Format,
     CompressedTensorsWNA16Format,
     CompressedTensorsNvfp4Format,
+    NpuMoEFormat,
 )
 
 
 def format_for(layer, base_method) -> Optional[ExpertFormat]:
     scheme = getattr(layer, "scheme", None)
+    if scheme is None and (
+        hasattr(layer, "w13_scheme") or hasattr(layer, "w2_scheme")
+    ):
+        scheme = (getattr(layer, "w13_scheme", None), getattr(layer, "w2_scheme", None))
     for fmt in FORMATS:
         if fmt.supports(base_method, scheme):
             return fmt()

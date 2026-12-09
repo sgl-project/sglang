@@ -326,12 +326,23 @@ class ExpertCache:
         # there reaches every expert, and the checked groups catch it.
         key = _digest(f"v{_VERSION}", model.identity, _versions())
         scheme = getattr(layer, "scheme", None)
+        if scheme is None and (
+            hasattr(layer, "w13_scheme") or hasattr(layer, "w2_scheme")
+        ):
+            scheme_types = (
+                type(getattr(layer, "w13_scheme", None)),
+                type(getattr(layer, "w2_scheme", None)),
+            )
+        else:
+            scheme_types = (type(scheme),)
         backend = getattr(getattr(runner, "runner_backend", None), "value", "")
         layer_key = _digest(
             f"{type(expert_format).__name__}:{backend}",
-            f"{type(base_method).__qualname__}:{type(scheme).__qualname__}",
+            ":".join(
+                t.__qualname__ for t in (type(base_method), *scheme_types)
+            ),
             _sources(
-                (type(base_method), type(scheme)), _REPACK_SOURCES if repacks else ()
+                (type(base_method), *scheme_types), _REPACK_SOURCES if repacks else ()
             ),
             *(f"{n}:{shape}:{dtype}" for n, (shape, dtype) in rows.items()),
             str(num_experts),
