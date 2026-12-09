@@ -311,6 +311,97 @@ def test_qsa_sm121_compaction_and_attention_match_sparse_reference(
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize(
+    "num_q_heads,num_kv_heads",
+    [(12, 1), (6, 1), (3, 1)],
+    ids=["tp2", "tp4", "tp8"],
+)
+def test_qsa_sm121_large_batch_decode_falls_back_to_generic_triton(
+    num_q_heads, num_kv_heads
+):
+    """Past the KDA kernel's 128-row envelope the packed decode must take the
+    generic Triton GQA kernel and still match the sparse reference."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("SM121-only dispatch")
+    torch.manual_seed(2029)
+    device = torch.device("cuda")
+    batch, topk, head_dim = 160, FINAL_TOPK, 256
+    sequence_lengths = torch.randint(1, 3 * topk, (batch,), dtype=torch.int32)
+    valid_counts_cpu = [min(int(n), topk) for n in sequence_lengths]
+    max_sequence_length = int(sequence_lengths.max())
+
+    req_to_token = torch.arange(
+        batch * max_sequence_length, dtype=torch.int32, device=device
+    ).reshape(batch, max_sequence_length)
+    indices = torch.full((batch, topk), -1, dtype=torch.int32, device=device)
+    slots = torch.full_like(indices, -1)
+    for row, valid_count in enumerate(valid_counts_cpu):
+        picked = torch.randperm(
+            int(sequence_lengths[row]), device=device, dtype=torch.int64
+        )[:valid_count]
+        indices[row, :valid_count] = picked.to(torch.int32)
+        slots[row, :valid_count] = req_to_token[row, picked]
+
+    q = torch.randn(batch, num_q_heads, head_dim, dtype=torch.bfloat16, device=device)
+    k_cache = torch.randn(
+        batch * max_sequence_length,
+        num_kv_heads,
+        head_dim,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    v_cache = torch.randn_like(k_cache)
+    valid_counts = torch.empty(batch, dtype=torch.int32, device=device)
+    cu_k = torch.empty(batch + 1, dtype=torch.int32, device=device)
+    cu_q = torch.arange(batch + 1, dtype=torch.int32, device=device)
+    qwen_sparse_fa2_cu_seqlens_triton(
+        sequence_lengths.to(device), indices, valid_counts, cu_k, batch, topk
+    )
+    packed_k = torch.empty(
+        batch * topk, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device
+    )
+    packed_v = torch.empty_like(packed_k)
+    qwen_sparse_kv_extraction_compact_triton(
+        k_cache,
+        v_cache,
+        req_to_token,
+        torch.arange(batch, dtype=torch.int32, device=device),
+        indices,
+        sequence_lengths.to(device),
+        cu_k,
+        packed_k,
+        packed_v,
+        batch,
+        topk,
+    )
+    assert qsa_backend_module._packed_decode_uses_generic_triton(
+        q, packed_k, packed_v, cu_q, cu_k, topk
+    )
+
+    relative_indices = torch.arange(topk, dtype=torch.int32, device=device).expand(
+        batch, -1
+    )
+    relative_indices = relative_indices.masked_fill(
+        relative_indices >= valid_counts[:, None], -1
+    ).contiguous()
+    scale = head_dim**-0.5
+    actual = qsa_backend_module.sparse_gqa_packed_decode_triton(
+        q.contiguous(),
+        packed_k,
+        packed_v,
+        relative_indices,
+        cu_q,
+        cu_k,
+        valid_counts,
+        scale,
+    )
+    expected = qsa_sparse_attention(q, k_cache, v_cache, slots, scale)
+    assert valid_counts.tolist() == valid_counts_cpu
+    torch.testing.assert_close(
+        actual.reshape(expected.shape), expected, rtol=2e-2, atol=2e-2
+    )
+
+
 def _compressed_config_namespace(**overrides):
     fields = dict(
         model_type="qwen4_exp",
