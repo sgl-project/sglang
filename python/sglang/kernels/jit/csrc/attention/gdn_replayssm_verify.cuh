@@ -121,7 +121,7 @@ SGL_DEVICE float pick(const float x0, const float x1, const float x2, const floa
 template <uint32_t M>
 SGL_DEVICE void issue_product(
     const uint32_t t_cols, const tcgen05::SmemDesc adesc, const uint32_t a_plane, const tcgen05::SmemDesc bdesc) {
-  const auto idesc = tcgen05::make_instr_desc_f16<M, kCols, true>();
+  const auto idesc = tcgen05::make_instr_desc_bf16<M, kCols>();
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     tcgen05::mma_f16_ss(
