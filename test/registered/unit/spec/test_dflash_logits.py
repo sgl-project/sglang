@@ -485,8 +485,7 @@ def test_corrector_candidate_pool_agrees_across_tp_ranks():
 def test_corrector_candidate_pool_does_not_follow_the_device_topk_order(
     monkeypatch, in_cuda_graph
 ):
-    """TP ranks whose torch.topk orders its results or breaks ties differently must
-    still list one candidate pool, or their summed base logits mix different tokens."""
+    """Per-rank topk order must not change the pool, or summed logits mix tokens."""
     hidden = torch.arange(1.0, 17.0).view(2, 4, 2)
     # Tokens 2 and 5, on different shards, tie for the last place of a pool of 3.
     weight = torch.tensor([[0.0, 0], [3, 3], [2, 2], [1, 1], [4, 4], [2, 2], [0, 1]])
