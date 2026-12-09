@@ -1,3 +1,4 @@
+import threading
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -9,6 +10,11 @@ import sglang.srt.managers.schedule_policy as schedule_policy
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     max_bootstrap_input_len,
+)
+from sglang.srt.managers.prefill_delayer import (
+    PrefillDelayer,
+    PrefillDelayerSinglePassExecutor,
+    _State,
 )
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_LENGTH
@@ -39,12 +45,12 @@ from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 from sglang.test.tree_slots import storage_tree_slots
 from sglang.test.unified_allocator_fixtures import (
     build_test_unified_pools,
@@ -70,15 +76,16 @@ def setUpModule():
 
 class _RecordingDelayer:
     """Duck-typed stand-in for PrefillDelayerSinglePassExecutor that records
-    the local_prefillable value of every negotiate call and returns a fixed
-    verdict."""
+    the local_prefillable value and kwargs of every negotiate call."""
 
     def __init__(self, allow: bool):
         self.allow = allow
         self.calls = []
+        self.call_kwargs = []
 
     def negotiate_should_allow_prefill(self, local_prefillable, **kwargs):
         self.calls.append(local_prefillable)
+        self.call_kwargs.append(kwargs)
         return self.allow
 
 
@@ -2352,14 +2359,14 @@ class TestPrefillAdder(CustomTestCase):
 
         self.assertEqual(result, AddReqResult.OTHER)
         self.assertEqual(delayer.calls, [True])
+        self.assertFalse(delayer.call_kwargs[0].get("is_chunked_continuation", False))
         self.assertEqual(adder.can_run_list, [])
 
     def test_chunked_req_negotiates_prefillable_and_proceeds(self):
         """A rank resuming a chunked prefill runs it this pass regardless of
-        the verdict, so add_chunked_req must report prefillable=True (else a
-        rank with an empty waiting queue reports False via finalize() and
-        peers delay while it prefills alone) and must not drop the chunk on
-        a delay verdict (that would leak memory)."""
+        the verdict, so add_chunked_req must report prefillable=True with
+        is_chunked_continuation=True and must not drop the chunk on a delay
+        verdict (that would leak memory)."""
         delayer = _RecordingDelayer(allow=False)
         adder = self._create_delayer_adder(
             available_tokens=100_000, delayer=delayer, rem_chunk_tokens=500
@@ -2370,7 +2377,37 @@ class TestPrefillAdder(CustomTestCase):
 
         self.assertIsNone(result)  # chunk fully admitted, not truncated
         self.assertEqual(delayer.calls, [True])
+        self.assertTrue(delayer.call_kwargs[0]["is_chunked_continuation"])
         self.assertIn(req, adder.can_run_list)
+
+    def test_chunked_req_not_negotiated_when_parked(self):
+        """A continuing chunk that fails fit_chunk, strict-grid rounding, or
+        request_slot_reserve checks will not run this pass, so add_chunked_req
+        must not negotiate local_prefillable=True before those gates."""
+        for reason in ("fit_chunk_none", "strict_grid_zero", "slot_reserve_reject"):
+            with self.subTest(reason=reason):
+                delayer = _RecordingDelayer(allow=True)
+                adder = self._create_delayer_adder(
+                    available_tokens=100_000, delayer=delayer, rem_chunk_tokens=128
+                )
+                req = self._create_delayer_req(512)
+                if reason == "fit_chunk_none":
+                    adder.memory_budget.fit_chunk = MagicMock(return_value=None)
+                elif reason == "strict_grid_zero":
+                    adder.mamba_chunk_grid = 256
+                    adder.strict_chunk_grid = True
+                else:
+                    self.mock_token_allocator.request_slot_reserve.return_value = 64
+                    adder.memory_budget.can_allocate_prefill = MagicMock(
+                        return_value=False
+                    )
+
+                result = adder.add_chunked_req(req)
+
+                self.assertIs(result, req)
+                self.assertTrue(adder.chunked_req_waits)
+                self.assertEqual(adder.can_run_list, [])
+                self.assertEqual(delayer.calls, [])
 
     def _create_delayer_adder(self, *, available_tokens, delayer, **kwargs):
         self.mock_token_allocator.available_size.return_value = available_tokens
@@ -2465,6 +2502,216 @@ class TestPrefillAdder(CustomTestCase):
                 size_swa=4096, sliding_window=128
             ).memory_budget.swa_never_fits(**req)
         )
+
+    def _make_dp_delayer_rank(
+        self,
+        *,
+        delayer: PrefillDelayer,
+        rem_chunk_tokens: int = 500,
+        waiting_queue_len: int = 1,
+    ):
+        tree_cache = self.create_tree_cache()
+        tree_cache.supports_swa.return_value = False
+        tree_cache.supports_mamba.return_value = False
+        tree_cache.supports_prefix_sharing.return_value = True
+        tree_cache.window_sub_pools.return_value = ()
+        tree_cache.load_back_is_cache_owned.return_value = False
+        allocator = self.create_token_allocator(
+            available_size=100_000, full_available_size=100_000
+        )
+        allocator.state_slots = None
+        running_batch = self.create_running_batch()
+        running_batch.batch_size.return_value = 0
+        executor = PrefillDelayerSinglePassExecutor(
+            prefill_delayer=delayer, token_usage=0.8
+        )
+        adder = self.create_adder(
+            running_batch,
+            tree_cache=tree_cache,
+            token_to_kv_pool_allocator=allocator,
+            rem_chunk_tokens=rem_chunk_tokens,
+            max_running_requests=64,
+            prefill_delayer_single_pass=executor,
+            waiting_queue_len=waiting_queue_len,
+        )
+        return adder, executor
+
+    def test_midchunk_mixed_piggyback_and_parked_chunk_dp_e2e(self):
+        """Under mixed DP prefillability, a truncated continuing chunk must let
+        both peer ranks and its own reserved tail budget piggyback and reset
+        prior wait state; if parked, finalize() reports non-prefillable so
+        peers still delay without deadlocking."""
+        with self.subTest(case="truncated_midchunk_piggyback"):
+            group = _DpAllGatherGroup(world_size=3)
+            with (
+                published_topology(tp_size=3, attn_dp_size=3),
+                get_parallel().override(
+                    tp_group=SimpleNamespace(cpu_group=None, device_group=None)
+                ),
+                patch(
+                    "sglang.srt.managers.prefill_delayer.all_gather_single",
+                    side_effect=group.all_gather,
+                ),
+                patch("sglang.srt.managers.prefill_delayer._DEBUG_LOG", True),
+            ):
+                collectors = [MagicMock() for _ in range(3)]
+                delayers = [
+                    PrefillDelayer(
+                        max_delay_passes=6,
+                        token_usage_low_watermark=None,
+                        metrics_collector=collectors[r],
+                        debug_log_enabled=True,
+                    )
+                    for r in range(3)
+                ]
+                for d in delayers:
+                    d._curr_state = _State(delayed_count=2)
+
+                adder0, exec0 = self._make_dp_delayer_rank(
+                    delayer=delayers[0], rem_chunk_tokens=500, waiting_queue_len=1
+                )
+                # Cap the continuation below rem_chunk_tokens to mirror
+                # shortest_prefill_chunk_limit reserving room for a short req.
+                adder0.chunked_req_limit = 400
+                adder1, exec1 = self._make_dp_delayer_rank(
+                    delayer=delayers[1], rem_chunk_tokens=500, waiting_queue_len=1
+                )
+                _, exec2 = self._make_dp_delayer_rank(
+                    delayer=delayers[2], rem_chunk_tokens=500, waiting_queue_len=0
+                )
+                chunked_req = self._create_delayer_req(600, rid="r0_chunk")
+                local_short = self._create_delayer_req(50, rid="r0_short")
+                peer_short = self._create_delayer_req(50, rid="r1_short")
+                results = {}
+
+                def rank0():
+                    results["r0_chunk"] = adder0.add_chunked_req(chunked_req)
+                    results["r0_local"] = adder0.add_one_req(
+                        local_short, has_chunked_req=True, truncation_align_size=None
+                    )
+                    exec0.finalize(actual_prefill_bs=len(adder0.can_run_list))
+
+                def rank1():
+                    results["r1_peer"] = adder1.add_one_req(
+                        peer_short, has_chunked_req=False, truncation_align_size=None
+                    )
+                    exec1.finalize(actual_prefill_bs=len(adder1.can_run_list))
+
+                def rank2():
+                    exec2.finalize(actual_prefill_bs=0)
+
+                self.assertEqual(group.run([rank0, rank1, rank2]), [None, None, None])
+                self.assertIs(results["r0_chunk"], chunked_req)
+                self.assertEqual(chunked_req.extend_len, 400)
+                self.assertEqual(results["r0_local"], AddReqResult.CONTINUE)
+                self.assertEqual(results["r1_peer"], AddReqResult.CONTINUE)
+                self.assertEqual(adder0.can_run_list, [chunked_req, local_short])
+                self.assertEqual(adder1.can_run_list, [peer_short])
+                for d in delayers:
+                    self.assertIsNone(d._curr_state)
+                for r, ex, expected_exec in (
+                    (0, exec0, True),
+                    (1, exec1, True),
+                    (2, exec2, False),
+                ):
+                    self.assertTrue(ex._result.output_allow)
+                    self.assertEqual(ex._result.output_reason, "chunked_continuation")
+                    self.assertEqual(ex._result.input_estimation, "mixed")
+                    kwargs = collectors[
+                        r
+                    ].observe_prefill_delayer_outcome.call_args.kwargs
+                    self.assertEqual(kwargs["forward_passes"], 2)
+                    self.assertTrue(kwargs["output_allow"])
+                    self.assertEqual(kwargs["output_reason"], "chunked_continuation")
+                    self.assertEqual(kwargs["actual_execution"], expected_exec)
+
+        with self.subTest(case="parked_chunk_delays_peer"):
+            group = _DpAllGatherGroup(world_size=2)
+            with (
+                published_topology(tp_size=2, attn_dp_size=2),
+                get_parallel().override(
+                    tp_group=SimpleNamespace(cpu_group=None, device_group=None)
+                ),
+                patch(
+                    "sglang.srt.managers.prefill_delayer.all_gather_single",
+                    side_effect=group.all_gather,
+                ),
+            ):
+                delayers = [
+                    PrefillDelayer(max_delay_passes=6, token_usage_low_watermark=None)
+                    for _ in range(2)
+                ]
+                adder0, exec0 = self._make_dp_delayer_rank(
+                    delayer=delayers[0], rem_chunk_tokens=500, waiting_queue_len=0
+                )
+                adder0.memory_budget.fit_chunk = MagicMock(return_value=None)
+                adder1, exec1 = self._make_dp_delayer_rank(
+                    delayer=delayers[1], rem_chunk_tokens=500, waiting_queue_len=1
+                )
+                chunked_req = self._create_delayer_req(200, rid="r0_parked")
+                peer_waiting = self._create_delayer_req(50, rid="r1_waiting")
+                results = {}
+
+                def rank0():
+                    results["r0"] = adder0.add_chunked_req(chunked_req)
+                    exec0.finalize(actual_prefill_bs=len(adder0.can_run_list))
+
+                def rank1():
+                    results["r1"] = adder1.add_one_req(
+                        peer_waiting, has_chunked_req=False, truncation_align_size=None
+                    )
+                    exec1.finalize(actual_prefill_bs=len(adder1.can_run_list))
+
+                self.assertEqual(group.run([rank0, rank1]), [None, None])
+                self.assertIs(results["r0"], chunked_req)
+                self.assertTrue(adder0.chunked_req_waits)
+                self.assertEqual(adder0.can_run_list, [])
+                self.assertEqual(results["r1"], AddReqResult.OTHER)
+                self.assertEqual(adder1.can_run_list, [])
+                self.assertEqual(exec1._result.output_reason, "delay")
+                self.assertEqual(
+                    [d._curr_state.delayed_count for d in delayers], [1, 1]
+                )
+
+
+class _DpAllGatherGroup:
+    """In-process barrier simulating DP-attention all_gather_single across ranks."""
+
+    def __init__(self, world_size: int):
+        self._barrier = threading.Barrier(world_size, timeout=10)
+        self._rows = [None] * world_size
+        self._thread = threading.local()
+
+    def run(self, steps):
+        errors = [None] * len(steps)
+
+        def target(rank):
+            self._thread.rank = rank
+            try:
+                steps[rank]()
+            except Exception as exc:
+                errors[rank] = exc
+                self._barrier.abort()
+
+        threads = [
+            threading.Thread(target=target, args=(r,)) for r in range(len(steps))
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return errors
+
+    def all_gather(self, output, local, group=None):
+        rank = self._thread.rank
+        self._rows[rank] = local.clone()
+        self._barrier.wait()
+        rows = list(self._rows)
+        self._barrier.wait()
+        shapes = {r.shape for r in rows}
+        if len(shapes) != 1:
+            raise RuntimeError(f"all_gather shape mismatch across ranks: {shapes}")
+        output.view(len(rows), -1).copy_(torch.stack(rows))
 
 
 if __name__ == "__main__":
