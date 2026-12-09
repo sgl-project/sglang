@@ -1159,7 +1159,7 @@ class TestPrefillAdder(CustomTestCase):
 
         adder.release_chunked_req_hold()
         self.assertIs(adder.add_chunked_req(cont), cont)
-        self.assertEqual(adder.can_run_list, [waiter, cont])
+        self.assertEqual(adder.can_run_list, [cont, waiter])
         self.assertEqual(cont.extend_end, 64 + 64)
 
     def create_sharded_adder(
