@@ -39,7 +39,11 @@ from sglang.srt.managers.scheduler_components.pause_state import (  # noqa: E402
     PauseState,
 )
 from sglang.srt.managers.scheduler_components.request_list import move  # noqa: E402
-from sglang.srt.runtime_context import get_context, get_memory  # noqa: E402
+from sglang.srt.runtime_context import (  # noqa: E402
+    get_context,
+    get_disagg,
+    get_memory,
+)
 from sglang.test.scheduler_test_utils import (  # noqa: E402
     FakeReq,
     empty_request_lists,
@@ -378,6 +382,17 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
         }
         with envs.SGLANG_ENABLE_PP_DECOUPLE_HOST.override(True):
             self.assertTrue(make()._pp_decouple_host_enabled())
+            with (
+                get_disagg().override(
+                    disaggregation_decode_allocation_policy="prefill_complete"
+                ),
+                self.assertLogs(pp_mixin.logger, "WARNING") as logs,
+            ):
+                self.assertFalse(make()._pp_decouple_host_enabled())
+            self.assertIn(
+                "not supported with the prefill_complete decode allocation policy.",
+                logs.output[0],
+            )
             for what, feature in unsupported.items():
                 with self.subTest(what=what):
                     with self.assertLogs(pp_mixin.logger, "WARNING") as logs:

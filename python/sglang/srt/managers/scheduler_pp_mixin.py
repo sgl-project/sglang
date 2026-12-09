@@ -543,6 +543,13 @@ class SchedulerPPMixin:
                     "no SGLANG_ENABLE_PP_PD_LOCAL_RESULT on this stage",
                     not self._pp_pd_local_result_enabled(),
                 ),
+                # Under PP only this policy keeps optimistic prefill; its yield and
+                # parked sends have not been run with the stages decoupled.
+                (
+                    "the prefill_complete decode allocation policy",
+                    get_disagg().disaggregation_decode_allocation_policy
+                    == "prefill_complete",
+                ),
                 # Its load verdict rides the proxy and the output ring.
                 ("the external linker", self.enable_unified_cache_external_linker),
                 # The layer load-back ring holds three loads, and these share its
