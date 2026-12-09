@@ -2,6 +2,7 @@
 title: MiniCPM-V 4.7
 description: "Deploy OpenBMB MiniCPM-V 4.7 with SGLang — 1B dense and 35B-A3B Mixture-of-Experts vision-language models on a hybrid Gated DeltaNet backbone, in BF16, FP8, or INT4, with DSpark speculative decoding on a single GB300 or H200."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment
