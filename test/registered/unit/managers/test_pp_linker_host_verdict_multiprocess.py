@@ -33,7 +33,8 @@ def _stage_worker(rank, path, case):
     one chunk an iteration, alone unless a ``_JOINS_A_CHUNK`` row is next.
     ``case["fail"]`` lists the ``(stage, rid)`` loads that fail, and
     ``case["disagrees"]`` the rows a stage alone takes for a verdict batch, or
-    alone does not."""
+    alone does not. ``case["mla"]`` gives the stage a KV layout that early send
+    does not admit."""
     from collections import deque
     from contextlib import ExitStack, nullcontext
     from datetime import timedelta
@@ -128,7 +129,10 @@ def _stage_worker(rank, path, case):
             self.kv_checksum_computer = None
             self.tree_cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
             self.disagg_prefill_bootstrap_queue = NS(
-                kv_manager=NS(is_mla_backend=False, kv_args=NS(state_types=[]))
+                kv_manager=NS(
+                    is_mla_backend=case.get("mla", False),
+                    kv_args=NS(state_types=[]),
+                )
             )
             self.model_config = NS(num_hidden_layers=2 * pp_size)
             self.pp_group = NS(
@@ -428,10 +432,10 @@ def _run(case):
 
 
 @functools.lru_cache(maxsize=None)
-def _run_script(pp_size, host_verdict, depth=0):
+def _run_script(pp_size, host_verdict, depth, mla):
     """What every stage logged for ``_SCRIPT``; the tests that read a shape share
-    one run of it."""
-    return _run(_case(pp_size, host_verdict, depth))
+    one run of it. No defaults: the cache keys on the arguments as passed."""
+    return _run(_case(pp_size, host_verdict, depth, mla=mla))
 
 
 def _entries(stage, kind):
@@ -481,7 +485,7 @@ class TestLinkerHostVerdictInThePipelineLoop(CustomTestCase):
         for pp_size, depth in ((2, 0), (3, 0), (4, 0), (3, 1)):
             with self.subTest(pp_size=pp_size, depth=depth):
                 case = _case(pp_size, host_verdict=True, depth=depth)
-                stages = _run_script(pp_size, True, depth)
+                stages = _run_script(pp_size, True, depth, False)
                 self.assertTrue(all(stage["host_verdict"] for stage in stages))
                 self.assertTrue(all(stage["early_send"] for stage in stages))
                 self._check_outcomes(case, stages)
@@ -526,7 +530,7 @@ class TestLinkerHostVerdictInThePipelineLoop(CustomTestCase):
         """A chunk that only carries a verdict skips the output trip once the
         verdict is a host message; with the switch off the trip stays, and both
         settings abort and insert the same requests in the same iterations."""
-        on, off = (_run_script(3, host) for host in (True, False))
+        on, off = (_run_script(3, host, 0, False) for host in (True, False))
         self.assertFalse(any(stage["host_verdict"] for stage in off))
         # The external linker keeps early send off without host verdicts.
         self.assertFalse(any(stage["early_send"] for stage in off))
@@ -551,6 +555,32 @@ class TestLinkerHostVerdictInThePipelineLoop(CustomTestCase):
         # Same outcome either way. The switch moves a verdict within its
         # iteration (from the output's receipt to right before the result).
         self.assertEqual(sorted(on[0]["log"]), sorted(off[0]["log"]))
+
+    def test_kv_layout_without_early_send_takes_host_verdicts(self):
+        """The KV layouts the in-tree linker backends serve keep early send off.
+        The verdict is still a host message applied before the result; every
+        last chunk leaves at its result as with the switch off, and a failed
+        row's never does."""
+        case = _case(3, host_verdict=True, mla=True)
+        on, off = _run_script(3, True, 0, True), _run_script(3, False, 0, False)
+        self.assertTrue(all(stage["host_verdict"] for stage in on))
+        self.assertFalse(any(stage["early_send"] for stage in on))
+        self._check_outcomes(case, on)
+        self.assertEqual(sorted(on[0]["log"]), sorted(off[0]["log"]))
+        self.assertLess(on[-1]["output_messages"], off[-1]["output_messages"])
+        failed = {rid for _, rid in case["fail"]}
+        for stage, stage_off in zip(on, off):
+            self.assertEqual(stage["unsent_verdicts"], 0)
+            self.assertEqual(stage["failures_left"], [])
+            self.assertFalse(
+                {how for _, how in stage["sends"]} & {"kv only", "first token"}
+            )
+            sent = sorted(rid for rid, how in stage["sends"] if how == "at result")
+            self.assertEqual(
+                sent,
+                sorted(rid for rid, how in stage_off["sends"] if how == "at result"),
+            )
+            self.assertFalse(set(sent) & failed)
 
     def test_scheduling_held_for_a_verdict_resumes_when_it_arrives(self):
         """Where the next chunk may not run ahead, nothing is scheduled between
