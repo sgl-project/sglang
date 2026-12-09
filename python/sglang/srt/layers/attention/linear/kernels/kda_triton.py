@@ -29,6 +29,16 @@ if not is_cpu():
     from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
         fused_sigmoid_gating_delta_rule_update,
     )
+else:
+    from sglang.srt.layers.attention.linear.kernels.kda_cpu import (
+        chunk_kda_cpu,
+        fused_sigmoid_gating_delta_rule_update_kda_cpu,
+    )
+
+    chunk_kda = chunk_kda_cpu
+    fused_sigmoid_gating_delta_rule_update = (
+        fused_sigmoid_gating_delta_rule_update_kda_cpu
+    )
 
 
 class TritonKDAKernel(LinearAttnKernelBase):
@@ -40,7 +50,9 @@ class TritonKDAKernel(LinearAttnKernelBase):
     supports_packed_decode: bool = not is_cpu() and not is_npu() and not is_xpu()
     supports_packed_decode_safe_gate: bool = is_cuda() or is_gfx95_supported()
     supports_fused_chain_verify: bool = not is_cpu() and not is_npu()
-    supports_track_state_snapshot: bool = True
+    # The CPU recurrence keeps no per-chunk states, so a tracked batch must be
+    # rejected where the backend can still name the flag to turn off.
+    supports_track_state_snapshot: bool = not is_cpu()
 
     def packed_decode(
         self,

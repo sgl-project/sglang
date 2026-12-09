@@ -9,6 +9,7 @@ import triton.language as tl
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.attention.fla.layernorm_gated import rms_norm_ref
 from sglang.srt.utils import (
     cdiv,
     cpu_has_amx_support,
@@ -440,11 +441,22 @@ class FusedRMSNormGated(nn.Module):
         residual_in_fp32: bool = False,
     ) -> torch.Tensor:
         if _use_cpu:
-            assert self.activation == "silu", (
-                "CPU rmsnorm_gated currently only supports activation silu"
+            if self.activation == "silu":
+                return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
+                    x, self.weight, g, self.eps
+                )
+            # The fused CPU kernel gates with silu alone, and KDA gates with sigmoid.
+            assert residual is None and not prenorm, (
+                f"CPU rmsnorm_gated with activation {self.activation} takes no residual"
             )
-            return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
-                x, self.weight, g, self.eps
+            return rms_norm_ref(
+                x,
+                self.weight,
+                self.bias,
+                z=g,
+                eps=self.eps,
+                norm_before_gate=True,
+                activation=self.activation,
             )
         else:
             return rms_norm_gated(
