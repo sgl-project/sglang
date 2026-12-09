@@ -353,8 +353,11 @@ Chat splits reasoning with `think/`, and serves only the parser names
 Without a tool-call parser, a `required` or named `tool_choice` is constrained
 by the JSON-schema array `get_json_schema_constraint` builds
 (`openai/chat/tools.rs`), and the model's array comes back as `content`,
-as SGLang returns it without a parser. A forced call or strict tools under a
-tool-call parser or a chat encoding spec, and tool schemas with definitions
+as SGLang returns it without a parser. DeepSeek-V4 and V4.1, under their own
+encoding spec, reasoning parser and tool-call parser, constrain a forced call
+or strict tools by xgrammar's `deepseek_v4` / `deepseek_v4_1` model tag
+(`openai/chat/deepseek_tag.rs`). A forced call or strict tools under any other
+tool-call parser or chat encoding spec, and tool schemas with definitions
 nested below their root, are `Unsupported`.
 
 ```rust
