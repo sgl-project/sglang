@@ -17,6 +17,7 @@ import time
 import uuid
 from array import array
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Optional
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -42,8 +43,10 @@ class Session:
         session_id: Optional[str] = None,
         streaming: bool = False,
         timeout: Optional[float] = None,
+        share_history_supported: bool = False,
     ):
         self.session_id = session_id if session_id is not None else uuid.uuid4().hex
+        self.share_history_supported = share_history_supported
         self.capacity_of_str_len = capacity_of_str_len
         self.streaming = streaming
         self.timeout = timeout
@@ -75,6 +78,16 @@ class Session:
             return
         req.input_ids = req.input_ids[1:]
         if req.mm_inputs:
+            padded = req.mm_inputs.padded_input_ids
+            if padded is not None:
+                # A pre-padded turn is another representation of the same tokens.
+                # Drop stale or inconsistent buffers and let the model pad locally.
+                req.mm_inputs.padded_input_ids = (
+                    padded[1:]
+                    if len(padded) == len(req.input_ids) + 1
+                    and padded[0] == tokenizer.bos_token_id
+                    else None
+                )
             for item in req.mm_inputs.mm_items:
                 if item.offsets:
                     if any(s == 0 for s, _ in item.offsets):
@@ -202,6 +215,16 @@ class Session:
                 "Prompt readouts (token_indices_to_pool, multi_item_delimiter_indices) "
                 "are not supported with sessions."
             )
+        elif session_params.share_history and not self.streaming:
+            abort = True
+            abort_message = "Only a streaming session shares its history."
+        elif session_params.share_history and not self.share_history_supported:
+            abort = True
+            abort_message = (
+                "This model cannot share a streaming session's history "
+                "(SessionParams.share_history): its recurrent state cannot be saved "
+                "on the page boundaries a streaming turn crosses."
+            )
         elif self.streaming:
             # Streaming sessions: only simple appends allowed; reject otherwise.
             if self._inflight:
@@ -306,7 +329,24 @@ class Session:
                 abort_message = dllm_error
 
         if last_req is not None:
-            new_req.multimodal_inputs = last_req.multimodal_inputs
+            inherited = last_req.multimodal_inputs
+            if session_params.offset and inherited is not None:
+                kept = len(input_ids) - len(req.input_ids)
+                if kept == 0:
+                    inherited = None
+                elif not abort and (
+                    kept < (inherited.num_image_tokens or 0)
+                    or any(
+                        item.offsets
+                        and item.offsets[0][0] < kept <= item.offsets[-1][1]
+                        for item in inherited.mm_items
+                    )
+                ):
+                    abort = True
+                    abort_message = "A session branch cannot start inside media."
+                else:
+                    inherited = self._media_before(inherited, kept)
+            new_req.multimodal_inputs = inherited
             new_req.media_prefix_enabled = last_req.media_prefix_enabled
             new_req.bind_multimodal_cache_namespace()
             # An offset can truncate inherited media.
@@ -324,11 +364,32 @@ class Session:
             self.last_active_time = time.monotonic()
             # turns is NOT updated here; finish_req() handles it.
             self._inflight = True
+            new_req.shares_history = bool(session_params.share_history)
         else:
             self.last_active_time = time.monotonic()
             self.turns[req.rid] = new_req
 
         return new_req
+
+    @staticmethod
+    def _media_before(inputs, kept: int):
+        """The media before token ``kept``; the caller rejects a cut inside an item."""
+        items = [
+            item
+            for item in inputs.mm_items
+            if not item.offsets or item.offsets[0][0] < kept
+        ]
+        if len(items) == len(inputs.mm_items):
+            return inputs
+        if not items:
+            return None
+        branch = replace(inputs, mm_items=items)
+        if inputs.image_offsets:
+            # LLaVA keeps one slot per image; a kept item keeps all its slots.
+            count = sum(start < kept for start in inputs.image_offsets)
+            branch.image_offsets = inputs.image_offsets[:count]
+            branch.image_pad_len = inputs.image_pad_len[:count]
+        return branch
 
     def finish_req(self, req):
         """Update turns after a streaming request finishes successfully."""
@@ -349,8 +410,11 @@ class Session:
 
 
 class SessionController:
-    def __init__(self, tree_cache: BasePrefixCache):
+    def __init__(
+        self, tree_cache: BasePrefixCache, share_history_supported: bool = False
+    ):
         self.sessions: Dict[str, Session] = {}
+        self.share_history_supported = share_history_supported
         self._last_reap_time: float = 0.0
         self.tree_cache = tree_cache
 
@@ -374,6 +438,7 @@ class SessionController:
                 session_id,
                 streaming=bool(recv_req.streaming),
                 timeout=recv_req.timeout,
+                share_history_supported=self.share_history_supported,
             )
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"
@@ -466,14 +531,19 @@ class SessionController:
         )
 
     @staticmethod
-    def adjust_mm_offsets(recv_req: TokenizedGenerateReqInput, req: Req, image_inputs):
-        # For session requests, adjust mm_inputs offsets by the prefix length.
-        # Session.create_req prepends previous context to origin_input_ids,
-        # so offsets from the new prompt need to be shifted.
-        if len(recv_req.input_ids) >= len(req.origin_input_ids):
-            return
-        prefix_len = len(req.origin_input_ids) - len(recv_req.input_ids)
+    def adjust_mm_offsets(prefix_len: int, image_inputs, padded_prompt: array):
+        # Padding runs in turn-local coordinates; shift to absolute positions after it.
+        if image_inputs.image_offsets:
+            image_inputs.image_offsets = [
+                x + prefix_len for x in image_inputs.image_offsets
+            ]
         for mm_item in image_inputs.mm_items:
+            if (
+                mm_item.is_video()
+                and "pre_chunked_input_ids" in mm_item.model_specific_data
+            ):
+                # EVS indexes this snapshot with the absolute frame offsets below.
+                mm_item.set("pre_chunked_input_ids", padded_prompt[:])
             if mm_item.offsets:
                 mm_item.offsets = [
                     (start + prefix_len, end + prefix_len)
