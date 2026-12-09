@@ -295,6 +295,27 @@ class TestPrefillAdder(CustomTestCase):
                 if cap is not None and admitted == ["long"]:
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
 
+    def test_committed_chunk_probe_on_a_shared_pool_takes_no_smaller_chunk(self):
+        """On a shared pool a request that never fits an empty pool may still be
+        admitted at a smaller chunk; the probe must not count that as room for a
+        joiner, or the chunk is capped and admission then refuses the joiner."""
+        adder = self.create_shared_adder(total_bytes=16384)
+        self.assertIsNotNone(adder.token_to_kv_pool_allocator.alloc(120))
+        long_req = self.create_shared_req("long")
+        long_req.full_untruncated_fill_ids = list(range(300))
+        long_req.prefix_len = 16
+        joiner = self.create_shared_req("joiner")
+        joiner.origin_input_ids = list(range(248))
+        joiner.prefix_len = 240
+        budget = adder.memory_budget
+        fits = adder.admits_beside_committed_chunk(long_req, [joiner])
+        self.assertFalse(budget.unschedulable)
+        adder.chunked_req_limit = 8
+        self.assertIs(adder.add_chunked_req(long_req), long_req)
+        joiner.full_untruncated_fill_ids = list(range(248))
+        adder.add_one_req(joiner, has_chunked_req=True, truncation_align_size=None)
+        self.assertEqual(joiner in adder.can_run_list, fits)
+
     def test_shortest_prefill_reserves_space_for_complete_waiting_requests(self):
         adder = self.create_shortest_prefill_adder()
         policy = SchedulePolicy(

@@ -2656,17 +2656,18 @@ class PrefillAdder:
         # A refusal records its verdict on the budget; a probe must not.
         unschedulable = self.memory_budget.unschedulable
         # At the pass's chunk limit, as the commit prices the rest's window rows;
-        # a smaller limit would cut a joiner, so it is a refusal.
-        admitted, limit = self.memory_budget.check_prefill(
+        # admitting at a smaller limit would cut a joiner, so it is a refusal.
+        admitted, _ = self.memory_budget.check_prefill(
             extend_input_len=extend,
             total_tokens=total,
             max_new_tokens=new_tokens,
             input_tokens=input_tokens,
             chunk_limit=self.rem_chunk_tokens,
             state_slots=state_slots,
+            allow_smaller_chunk=False,
         )
         self.memory_budget.unschedulable = unschedulable
-        return admitted and limit == self.rem_chunk_tokens
+        return admitted
 
     def _select_prefill_admission(
         self,
