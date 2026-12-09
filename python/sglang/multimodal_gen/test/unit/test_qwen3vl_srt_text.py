@@ -7,11 +7,15 @@ import json
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import save_file
-from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
+from transformers.models.qwen3_vl.configuration_qwen3_vl import (
+    Qwen3VLConfig,
+    Qwen3VLTextConfig,
+)
 from transformers.models.qwen3_vl.modeling_qwen3_vl import (
     Qwen3VLTextModel as HFQwen3VLTextModel,
 )
@@ -469,6 +473,64 @@ def test_fused_weight_counts_as_loaded_only_with_all_its_shards():
         packed.named_parameters(), model.named_parameters()
     ):
         assert torch.equal(got, want), name
+
+
+def _encoder(config):
+    """A Qwen3-VL encoder whose language model is built from ``config``."""
+    from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import (
+        Qwen3VLForConditionalGeneration,
+    )
+
+    arch = Qwen3VLConfig(
+        text_config=config.to_dict(),
+        vision_config=dict(
+            hidden_size=32,
+            intermediate_size=64,
+            depth=1,
+            num_heads=4,
+            patch_size=2,
+            temporal_patch_size=1,
+            in_channels=3,
+            num_position_embeddings=16,
+            spatial_merge_size=2,
+            out_hidden_size=config.hidden_size,
+            deepstack_visual_indexes=[],
+        ),
+    )
+    arch._fsdp_shard_conditions = []
+    arch.stacked_params_mapping = []
+    torch.manual_seed(0)
+    with set_default_torch_dtype(torch.bfloat16):
+        model = Qwen3VLForConditionalGeneration(
+            SimpleNamespace(arch_config=arch, quant_config=None)
+        )
+    model = model.cuda().eval()
+    for param in model.parameters():
+        param.data.normal_(0, 0.02)
+    model.bind_encoder_tp_group(get_tp_group())
+    return model
+
+
+@single_rank
+@pytest.mark.usefixtures("srt_runtime")
+@torch.no_grad()
+def test_live_update_converts_an_fp8_tensor_as_a_fresh_load_does():
+    # at TP 1 a checkpoint tensor has the parameter's local shape and is
+    # written directly; an FP8 one is converted as the loader converts it
+    config = _text_config(1)
+    live, loaded = _encoder(config), _encoder(config)
+    name = "model.language_model.layers.0.self_attn.o_proj.weight"
+    before = dict(live.named_parameters())[name].clone()
+    torch.manual_seed(1)
+    fp8 = (torch.randn(before.shape, device="cuda") * 0.05).to(torch.float8_e4m3fn)
+    _load_weights_into_module(live, iter([(name, fp8)]))
+    with torch.inference_mode():
+        loaded.load_weights([(name, fp8)])
+    assert not torch.equal(dict(live.named_parameters())[name], before)
+    for (got_name, got), (_, want) in zip(
+        live.named_parameters(), loaded.named_parameters()
+    ):
+        assert torch.equal(got, want), got_name
 
 
 @single_rank
