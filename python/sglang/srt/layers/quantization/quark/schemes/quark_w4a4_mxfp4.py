@@ -391,10 +391,7 @@ if _is_hip:
         S1: int,
         S2: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return _aiter_mxfp4_op(
-            "aiter.ops.triton.gemm.fused.fused_gemm_afp4wfp4_split_cat",
-            "fused_gemm_afp4wfp4_split_cat",
-        )(
+        return _bound_fused_gemm_afp4wfp4_split_cat(
             x=x,
             w=w,
             y=y,
