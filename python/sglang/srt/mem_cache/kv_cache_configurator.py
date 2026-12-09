@@ -14,6 +14,7 @@ from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_wid
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.attention_execution import attention_dcp_size
+from sglang.srt.configs.deepseek_v4 import COMPRESS_RATIO_NEXTN_LAYER
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.hybrid_arch import (
     hybrid_gdn_config,
@@ -1607,6 +1608,22 @@ class KVCacheConfigurator:
             ),
         )
 
+    def _replayssm_spec_model(self) -> bool:
+        if not get_exec().mamba.enable_linear_replayssm_spec:
+            return False
+        return (
+            self.hybrid_gdn_config is not None
+            or self.hybrid_kda_config is not None
+            or self._mamba2_replayssm_spec()
+        )
+
+    def _mamba2_replayssm_spec(self) -> bool:
+        return (
+            get_exec().mamba.enable_linear_replayssm_spec
+            and self.mambaish_config is not None
+            and self.mambaish_config.mamba2_cache_params.is_mamba2_ssd
+        )
+
     def fused_entry_bytes(self, sub_pool_name: str) -> Optional[int]:
         """Per-token bytes of ``sub_pool_name``'s fused entry (host + draft +
         pad), from the same plan the pool is built from, so the priced and
@@ -1818,17 +1835,9 @@ class KVCacheConfigurator:
             **self._get_ple_req_pool_kwargs(),
             linear_replayssm_cache_len=get_exec().mamba.linear_replayssm_cache_len,
             mamba_envelope_layout=get_memory().enable_page_major_kv_layout,
-            # ReplaySSM spec-verify is for linear-attn models (GDN fold or KDA
-            # fold); activate the pool machinery only for those, so any other
-            # mamba-ish model (Mamba2/Nemotron, lightning, ...) run with the
-            # flag set stays byte-identical to flag-off.
-            enable_linear_replayssm_spec=(
-                get_exec().mamba.enable_linear_replayssm_spec
-                and (
-                    self.hybrid_gdn_config is not None
-                    or self.hybrid_kda_config is not None
-                )
-            ),
+            # Other mamba-ish models (lightning, ...) run with the flag set
+            # stay byte-identical to flag-off.
+            enable_linear_replayssm_spec=self._replayssm_spec_model(),
             enable_linear_lossless_verify=self._linear_lossless_verify_enabled(),
             replayssm_request_ring=(
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
@@ -1890,17 +1899,9 @@ class KVCacheConfigurator:
             enable_linear_replayssm=get_exec().mamba.enable_linear_replayssm,
             linear_replayssm_cache_len=get_exec().mamba.linear_replayssm_cache_len,
             mamba_envelope_layout=get_memory().enable_page_major_kv_layout,
-            # ReplaySSM spec-verify is for linear-attn models (GDN fold or KDA
-            # fold); activate the pool machinery only for those, so any other
-            # mamba-ish model (Mamba2/Nemotron, lightning, ...) run with the
-            # flag set stays byte-identical to flag-off.
-            enable_linear_replayssm_spec=(
-                get_exec().mamba.enable_linear_replayssm_spec
-                and (
-                    self.hybrid_gdn_config is not None
-                    or self.hybrid_kda_config is not None
-                )
-            ),
+            # Other mamba-ish models (lightning, ...) run with the flag set
+            # stay byte-identical to flag-off.
+            enable_linear_replayssm_spec=self._replayssm_spec_model(),
             enable_linear_lossless_verify=self._linear_lossless_verify_enabled(),
             replayssm_request_ring=(
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
@@ -2262,10 +2263,6 @@ class KVCacheConfigurator:
             assert swa_page_size == 256, "In paged swa mode, page_size must be 256."
 
         if self.is_draft_worker:
-            from sglang.srt.models.deepseek_v4_nextn import (
-                COMPRESS_RATIO_NEXTN_LAYER,
-            )
-
             compression_ratios = [
                 COMPRESS_RATIO_NEXTN_LAYER
             ] * self.layer_info.num_effective_layers
@@ -4019,11 +4016,19 @@ class KVCacheConfigurator:
         # The ring is not part of mamba_cache_per_req. GDN replay is fixed-size
         # request scratch. KDA replay stays on each mamba slot unless host-only
         # checkpoints are on, in which case it follows live requests too.
-        replayssm_active = get_exec().mamba.enable_linear_replayssm_spec and (
-            self.hybrid_gdn_config is not None or self.hybrid_kda_config is not None
-        )
+        replayssm_active = self._replayssm_spec_model()
+        mamba2_replay = self._mamba2_replayssm_spec()
         if replayssm_active:
-            record_len = get_exec().mamba.linear_replayssm_cache_len
+            if mamba2_replay:
+                from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+                    mamba2_replayssm_ring_len,
+                )
+
+                record_len = mamba2_replayssm_ring_len(
+                    max_speculative_num_draft_tokens()
+                )
+            else:
+                record_len = get_exec().mamba.linear_replayssm_cache_len
             replayssm_ring_per_req = (
                 config.mamba2_cache_params.replayssm_ring_bytes_per_req(
                     record_len=record_len
@@ -4032,8 +4037,10 @@ class KVCacheConfigurator:
         else:
             replayssm_ring_per_req = 0
         replayssm_ring_per_req = int(replayssm_ring_per_req * pp_layer_scale)
-        request_scoped = replayssm_active and (
-            self.hybrid_kda_config is None or host_only_mamba_checkpoint()
+        request_scoped = (
+            replayssm_active
+            and not mamba2_replay
+            and (self.hybrid_kda_config is None or host_only_mamba_checkpoint())
         )
         disagg = get_disagg()
         is_pd_decode = (

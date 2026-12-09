@@ -61,6 +61,7 @@ from openai.types.shared.response_format_json_object import ResponseFormatJSONOb
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     PrivateAttr,
@@ -918,19 +919,30 @@ ReasoningEffortTier = Literal[
 # The typed /v1/responses stream events validate against OpenAI's narrower
 # ``Reasoning.effort``; echoing a tier outside this set kills the stream.
 ECHOABLE_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high"})
+
+
+def _alias_off_effort(effort: Any) -> Any:
+    """Map "off", Qwen4's documented name for the "none" tier, onto it."""
+    return "none" if effort == "off" else effort
+
+
 # Chat Completions and /v1/tokenize additionally accept a fine-grained float in
 # [0.0, 0.99] as an sglang extension (not part of the OpenAI schema, so the
 # /v1/responses surface deliberately keeps the string tiers only). Single-sourced
 # so these surfaces cannot drift apart.
-ReasoningEffortType = Optional[
-    Union[
-        ReasoningEffortTier,
-        Annotated[float, Field(ge=0.0, le=0.99, allow_inf_nan=False)],
-    ]
+ReasoningEffortType = Annotated[
+    Optional[
+        Union[
+            ReasoningEffortTier,
+            Annotated[float, Field(ge=0.0, le=0.99, allow_inf_nan=False)],
+        ]
+    ],
+    BeforeValidator(_alias_off_effort),
 ]
 
 
 def _parse_effort(effort: Any, field: str) -> Union[str, float]:
+    effort = _alias_off_effort(effort)
     if isinstance(effort, str) and effort in get_args(ReasoningEffortTier):
         return effort
     if isinstance(effort, (int, float)) and not isinstance(effort, bool):
@@ -967,6 +979,7 @@ class DocSplitOptions(BaseModel):
 
 
 class ChatCompletionRequest(PDRoutingFields):
+    _is_anthropic_messages: bool = PrivateAttr(default=False)
     _response_parser_prefix: str = PrivateAttr(default="")
     # Set by an encoder that closed the final assistant turn's reasoning before
     # the continued text, so the continuation parses as answer text.
@@ -1225,7 +1238,7 @@ class ChatCompletionRequest(PDRoutingFields):
                 )
             thinking_type = thinking_config.get("type")
 
-        effort = values.get("reasoning_effort")
+        effort = _alias_off_effort(values.get("reasoning_effort"))
         if effort is not None:
             thinking = effort != "none"
         if thinking_type is not None:
