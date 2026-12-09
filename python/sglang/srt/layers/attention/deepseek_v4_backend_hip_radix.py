@@ -19,7 +19,6 @@ from typing import (
 
 import torch
 import torch.nn.functional as F
-
 from sglang.kernels.ops.attention.dsv4.attn_glue_hip import (
     expand_index_page_table,
     low_ratio_compression_metadata,
@@ -114,6 +113,9 @@ from sglang.srt.mem_cache.dsv41_request_window import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
+    rebind_eager_tail_moe_counts,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -124,7 +126,6 @@ from sglang.srt.utils import ceil_align, is_gfx95_supported
 
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
-
     from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
         FP4DecodeWorkspace,
         FP4KWriteMetadata,
@@ -2506,6 +2507,8 @@ class DeepseekV4HipRadixBackend(
                 )
                 forward_batch.global_num_token_non_padded = bound
                 forward_batch.num_token_non_padded = bound
+        elif tail.cp_metadata is None:
+            rebind_eager_tail_moe_counts(forward_batch, tail.extend_seq_lens_cpu)
         self.forward_metadata = tail_metadata
         window = self.token_to_kv_pool.request_window
         if window is not None:

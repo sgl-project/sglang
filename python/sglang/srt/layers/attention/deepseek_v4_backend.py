@@ -20,7 +20,6 @@ from typing import (
 import msgspec
 import torch
 import torch.nn.functional as F
-
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     BuildCausalSwaPageIndices,
@@ -122,7 +121,6 @@ from sglang.srt.layers.dp_attention import (
     get_local_dp_buffer_len,
     set_local_dp_buffer_len,
 )
-from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.encoder_swa_replay import folded_replay_lens
@@ -146,6 +144,9 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.model_executor.runner_utils.forked_metadata_prep import (
     join_in_graph_metadata_prep,
 )
+from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
+    rebind_eager_tail_moe_counts,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -164,7 +165,6 @@ from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
-
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -2279,28 +2279,7 @@ class DeepseekV4AttnBackend(
                 forward_batch.global_num_token_non_padded = bound
                 forward_batch.num_token_non_padded = bound
         elif tail.cp_metadata is None:
-            parallel = get_parallel()
-            non_padded = forward_batch.global_num_token_non_padded
-            if (
-                non_padded is not None
-                and parallel.attn_tp_size > 1
-                and not get_moe_a2a_backend().is_none()
-            ):
-                # The eager tail has a new row layout. Match MoE transport's
-                # tensor_split, which assigns the extra rows to the first ranks.
-                rows = sum(tail.extend_seq_lens_cpu)
-                rank = parallel.attn_tp_rank
-                width, extra = divmod(rows, parallel.attn_tp_size)
-                offset = rank * width + min(rank, extra)
-                shard_rows = width + int(rank < extra)
-                bound = non_padded.clamp(max=rows)
-                forward_batch.global_num_token_non_padded_cpu = min(
-                    forward_batch.global_num_token_non_padded_cpu, rows
-                )
-                forward_batch.global_num_token_non_padded = bound
-                forward_batch.num_token_non_padded = (bound - offset).clamp(
-                    min=0, max=shard_rows
-                )
+            rebind_eager_tail_moe_counts(forward_batch, tail.extend_seq_lens_cpu)
         tail_core = tail_metadata.core_attn_metadata
         self.forward_metadata = tail_metadata
         if self.token_to_kv_pool.request_window is not None:

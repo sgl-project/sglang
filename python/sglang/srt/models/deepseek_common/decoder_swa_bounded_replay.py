@@ -3,14 +3,41 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
-
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.layers.dp_attention import DpPaddingMode, set_dp_buffer_len_from_batch
+from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+
+def rebind_eager_tail_moe_counts(
+    forward_batch: ForwardBatch, extend_seq_lens_cpu: list[int]
+) -> None:
+    parallel = get_parallel()
+    non_padded = forward_batch.global_num_token_non_padded
+    if (
+        non_padded is None
+        or parallel.attn_tp_size <= 1
+        or get_moe_a2a_backend().is_none()
+    ):
+        return
+
+    # The eager tail has a new row layout. Match MoE transport's
+    # tensor_split, which assigns the extra rows to the first ranks.
+    rows = sum(extend_seq_lens_cpu)
+    rank = parallel.attn_tp_rank
+    width, extra = divmod(rows, parallel.attn_tp_size)
+    offset = rank * width + min(rank, extra)
+    shard_rows = width + int(rank < extra)
+    bound = non_padded.clamp(max=rows)
+    forward_batch.global_num_token_non_padded_cpu = min(
+        forward_batch.global_num_token_non_padded_cpu, rows
+    )
+    forward_batch.global_num_token_non_padded = bound
+    forward_batch.num_token_non_padded = (bound - offset).clamp(min=0, max=shard_rows)
 
 
 def late_layer_dp_counts(
