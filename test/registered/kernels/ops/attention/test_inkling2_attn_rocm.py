@@ -585,7 +585,7 @@ def test_ua_local_extend_matches_reference(prefix, ext):
     """The UA-Gluon local fork, its prefix reached through
     the window rail: o and LSE no farther from float64 than the extend kernel, the gated
     output gate_sink's of its own o and LSE, run-to-run identical; the sheared producer
-    bitwise equal to the einsum."""
+    bitwise equal to the einsum, and the fork over its bias within rounding of the fork's own."""
     from sglang.kernels.ops.attention import inkling2_attn_hip as attention_hip
     from sglang.kernels.ops.attention import inkling2_ua_hip as ua
     from sglang.kernels.ops.attention.inkling2_attn import gate_sink
@@ -614,28 +614,25 @@ def test_ua_local_extend_matches_reference(prefix, ext):
     ]
     assert torch.equal(sheared.gather(2, col[:, None, :].expand(tokens, H, EXT)), bias)
 
-    def fork(o=None, lse=None):
+    def fork(o=None, lse=None, y=None):
         return ua.ua_local_extend(q=q, k=k_ext, v=v_ext, k_pool=kc, v_pool=vc, qo_indptr=qo,
-                                  kv_indptr=kvp, kv_indices=kvi, seq_lens=seq_lens,
-                                  rel_bias=sheared, gate=gate, sinks=sinks, scale=D**-0.5,
-                                  window=window, o=o, lse=lse)  # fmt: skip
+                                  kv_indptr=kvp, kv_indices=kvi, seq_lens=seq_lens, r=r,
+                                  proj_t=proj.t().contiguous(), gate=gate, sinks=sinks,
+                                  scale=D**-0.5, window=window, o=o, lse=lse, y=y)  # fmt: skip
 
     o = torch.empty(q.shape, device="cuda", dtype=torch.float32)
     lse = torch.empty(q.shape[:2], device="cuda", dtype=torch.float32)
     y = fork(o, lse)
     assert torch.equal(fork(), y) and torch.equal(fork(), y)
-    # the bias computed in the kernel (FOLD) is bitwise the producer's
-    y_fold = ua.ua_local_extend(q=q, k=k_ext, v=v_ext, k_pool=kc, v_pool=vc, qo_indptr=qo,
-                                kv_indptr=kvp, kv_indices=kvi, seq_lens=seq_lens, r=r,
-                                proj_t=proj.t().contiguous(), gate=gate, sinks=sinks, scale=D**-0.5,
-                                window=window)  # fmt: skip
-    assert torch.equal(y_fold, y)
+    # the producer's bias read from memory: the same attention, accumulated in another order
+    y_sheared = ua.ua_local_extend(q=q, k=k_ext, v=v_ext, k_pool=kc, v_pool=vc, qo_indptr=qo,
+                                   kv_indptr=kvp, kv_indices=kvi, seq_lens=seq_lens,
+                                   rel_bias=sheared, gate=gate, sinks=sinks, scale=D**-0.5,
+                                   window=window)  # fmt: skip
+    assert _rel(y_sheared, y) < 4e-3
     # written into the caller's buffer (a prefill graph's attention output): same bits
     y_buf = torch.empty_like(y)
-    y_into = ua.ua_local_extend(q=q, k=k_ext, v=v_ext, k_pool=kc, v_pool=vc, qo_indptr=qo,
-                                kv_indptr=kvp, kv_indices=kvi, seq_lens=seq_lens, r=r,
-                                proj_t=proj.t().contiguous(), gate=gate, sinks=sinks,
-                                scale=D**-0.5, window=window, y=y_buf)  # fmt: skip
+    y_into = fork(y=y_buf)
     assert y_into.data_ptr() == y_buf.data_ptr() and torch.equal(y_buf, y)
     o_cur = torch.empty_like(o)
     lse_cur = torch.empty_like(lse)
@@ -1047,8 +1044,8 @@ def test_forward_ua_builds_inputs_from_the_backend(local):
 def test_ua_local_extend_ignores_rail_keys_beyond_the_window():
     """The backend's window rail for an extend holds window + 1 keys, the oldest of which no
     query attends to and the window sub-pool may already have released (its id then reads back
-    as the -1 tombstone). The local fork must not stage it: same output as the window-long rail,
-    and staged lengths without it."""
+    as the -1 tombstone). The local fork must not read it: same output as the window-long rail,
+    and the staging path's staged lengths without it."""
     from sglang.kernels.ops.attention import inkling2_ua_hip as ua
 
     window = 1023
@@ -1068,10 +1065,12 @@ def test_ua_local_extend_ignores_rail_keys_beyond_the_window():
     want = ua.ua_local_extend(kv_indptr=kvp, kv_indices=kvi, **common)
     got = ua.ua_local_extend(kv_indptr=long_kvp, kv_indices=long_kvi, **common)
     assert torch.equal(got, want)
+    # the staging launch also zeroes the output's padded rows, so it takes the output
+    y = torch.empty(q.shape[0], H * D, device="cuda", dtype=q.dtype)
     _, _, _, staged = ua._stage_window_kv(k_ext, v_ext, kc, vc, qo, long_kvp, long_kvi,
-                                         seq_lens, window)  # fmt: skip
+                                         seq_lens, window, y, None, None)  # fmt: skip
     _, _, _, want_staged = ua._stage_window_kv(k_ext, v_ext, kc, vc, qo, kvp, kvi, seq_lens,
-                                               window)  # fmt: skip
+                                               window, y, None, None)  # fmt: skip
     assert torch.equal(staged, want_staged)
 
 
