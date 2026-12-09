@@ -179,6 +179,7 @@ from ..attention_methods.mla_attention import (
     run_mla_forward,
 )
 from .speculative_cuda_graph_runner import (
+    PadStyle,
     SpeculativeCudaGraphAdapter,
     run_speculative_cuda_graph_case,
 )
@@ -380,11 +381,25 @@ def _make_eagle_verify_input(
     )
 
 
-def _prepare_target_verify_batch(batch, case, device: str) -> None:
+def _prepare_target_verify_batch(
+    batch,
+    case,
+    device: str,
+    *,
+    spec_kind: SpecVerifyKind = "eagle",
+) -> None:
     prefix_lens = torch.tensor(case.prefix_lens, dtype=torch.int32, device=device)
     batch.seq_lens = prefix_lens
-    batch.seq_lens_cpu = torch.tensor(case.prefix_lens, dtype=torch.int32, device="cpu")
-    batch.seq_lens_sum = sum(case.prefix_lens)
+    if spec_kind == "dflash":
+        # Production DFLASH_VERIFY callers (dflash_worker_v2, dspark_draft,
+        # dspark_verify) pass host seq_lens_cpu = prefix + draft_token_num
+        # while device seq_lens carries the committed prefix alone.
+        draft_token_num = _check_target_verify_case(case)
+        host_lens = [p + draft_token_num for p in case.prefix_lens]
+    else:
+        host_lens = list(case.prefix_lens)
+    batch.seq_lens_cpu = torch.tensor(host_lens, dtype=torch.int32, device="cpu")
+    batch.seq_lens_sum = sum(host_lens)
 
 
 def _target_verify_expected_output(
@@ -420,7 +435,7 @@ def _prepare_spec_verify_batch(
     spec_kind: SpecVerifyKind,
     device: str,
 ) -> None:
-    _prepare_target_verify_batch(batch, case, device)
+    _prepare_target_verify_batch(batch, case, device, spec_kind=spec_kind)
     batch.spec_info = _make_spec_verify_input(
         case,
         batch,
@@ -452,6 +467,7 @@ def _run_spec_verify_cuda_graph_case(
     capture_batch_size: int,
     atol: float,
     rtol: float,
+    pad_style: PadStyle = "small_real",
 ):
     draft_token_num = _check_target_verify_case(case)
     adapter = SpeculativeCudaGraphAdapter(
@@ -489,6 +505,8 @@ def _run_spec_verify_cuda_graph_case(
         max_num_tokens=lambda _case, bs: bs * draft_token_num,
         atol=atol,
         rtol=rtol,
+        pad_style=pad_style,
+        pad_num_tokens_per_req=draft_token_num,
     )
     run_speculative_cuda_graph_case(
         testcase,
@@ -523,7 +541,9 @@ def run_dense_spec_verify_case(
         dtype=dtype,
         device=device,
     )
-    _prepare_target_verify_batch(fixture.forward_batch, case, device)
+    _prepare_target_verify_batch(
+        fixture.forward_batch, case, device, spec_kind=spec_kind
+    )
     reference_case, masks_by_req = _expected_case_and_masks_for_spec_verify(
         case,
         topk=topk,
@@ -589,6 +609,7 @@ def run_dense_spec_verify_cuda_graph_case(
     dtype: torch.dtype = DENSE_DEFAULT_DTYPE,
     device: str = DENSE_DEFAULT_DEVICE,
     cuda_graph_capture_batch_size: int = 4,
+    pad_style: PadStyle = "small_real",
 ):
     _run_spec_verify_cuda_graph_case(
         testcase,
@@ -617,6 +638,7 @@ def run_dense_spec_verify_cuda_graph_case(
         capture_batch_size=cuda_graph_capture_batch_size,
         atol=DENSE_ATOL,
         rtol=DENSE_RTOL,
+        pad_style=pad_style,
     )
 
 
@@ -641,7 +663,9 @@ def run_gdn_eagle_verify_case(
         dtype=dtype,
         device=device,
     )
-    _prepare_target_verify_batch(fixture.forward_batch, case, device)
+    _prepare_target_verify_batch(
+        fixture.forward_batch, case, device, spec_kind=spec_kind
+    )
     fixture.forward_batch.spec_info = _make_spec_verify_input(
         case,
         fixture.forward_batch,
@@ -670,7 +694,7 @@ def run_gdn_eagle_verify_case(
 def _prepare_gdn_verify_batch(
     case, batch, *, topk: int, device: str, spec_kind: SpecVerifyKind = "eagle"
 ) -> None:
-    _prepare_target_verify_batch(batch, case, device)
+    _prepare_target_verify_batch(batch, case, device, spec_kind=spec_kind)
     batch.spec_info = _make_spec_verify_input(
         case,
         batch,
@@ -776,7 +800,9 @@ def run_mla_eagle_verify_case(
         dtype=dtype,
         device=device,
     )
-    _prepare_target_verify_batch(fixture.forward_batch, case, device)
+    _prepare_target_verify_batch(
+        fixture.forward_batch, case, device, spec_kind=spec_kind
+    )
     masks_by_req, _ = _make_custom_masks(case, topk=topk, device=device)
     fixture.forward_batch.spec_info = _make_spec_verify_input(
         case,
@@ -984,7 +1010,9 @@ def run_kda_eagle_verify_case(
         dtype=dtype,
         device=device,
     )
-    _prepare_target_verify_batch(fixture.forward_batch, case, device)
+    _prepare_target_verify_batch(
+        fixture.forward_batch, case, device, spec_kind=spec_kind
+    )
     fixture.forward_batch.spec_info = _make_spec_verify_input(
         case,
         fixture.forward_batch,
@@ -1116,7 +1144,9 @@ def run_lightning_eagle_verify_case(
         dtype=dtype,
         device=device,
     )
-    _prepare_target_verify_batch(fixture.forward_batch, case, device)
+    _prepare_target_verify_batch(
+        fixture.forward_batch, case, device, spec_kind=spec_kind
+    )
     fixture.forward_batch.spec_info = _make_spec_verify_input(
         case,
         fixture.forward_batch,
@@ -1253,7 +1283,9 @@ def run_mamba2_eagle_verify_case(
         dtype=dtype,
         device=device,
     )
-    _prepare_target_verify_batch(fixture.forward_batch, case, device)
+    _prepare_target_verify_batch(
+        fixture.forward_batch, case, device, spec_kind=spec_kind
+    )
     fixture.forward_batch.spec_info = _make_spec_verify_input(
         case,
         fixture.forward_batch,

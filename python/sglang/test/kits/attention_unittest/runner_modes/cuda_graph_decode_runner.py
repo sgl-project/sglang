@@ -300,6 +300,7 @@ def _init_cuda_graph_replay_metadata(backend, capture_batch_size: int, batch):
         iteration_ids=batch.iteration_ids,
         iteration_cols=batch.iteration_cols,
         spec_info=batch.spec_info,
+        num_padding=getattr(batch, "num_padding", 0),
     )
     backend.init_forward_metadata_out_graph(fb_view)
     # No real cuda graph here, so run the in-graph step explicitly to produce
