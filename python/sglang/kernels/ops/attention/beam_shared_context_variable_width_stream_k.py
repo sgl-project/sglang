@@ -13,14 +13,14 @@
 # ==============================================================================
 """Stream-K shared-context attention for beam requests of any widths.
 
-Opt-in with SGLANG_USE_BEAM_SHARED_CONTEXT_STREAM_K=1 under the beam decode graphs
-that take any beam width; same layout and results contract as the default kernel
-(beam_shared_context_variable_width.py). One CTA per SM takes an equal range of
-the batch's work units (a tile's prompt blocks, then its decode steps, per query
-head), so one long prompt still fills the GPU. A (tile, head) cut by a range's
-boundary is attended in parts: CTA c stores a part in slot 2 * c, or 2 * c + 1 if
-it starts at work unit 0, and a merge kernel combines them. The host plans the
-ranges once per decode step (build_stream_k_plan); a zeroed plan attends nothing.
+Opt-in with SGLANG_BEAM_SHARED_CONTEXT_KERNEL=variable_width_stream_k; same layout
+and results contract as the default kernel (beam_shared_context_variable_width.py).
+One CTA per SM takes an equal range of the batch's work units (a tile's prompt
+blocks, then its decode steps, per query head), so one long prompt still fills the
+GPU. A (tile, head) cut by a range's boundary is attended in parts: CTA c stores a
+part in slot 2 * c, or 2 * c + 1 if it starts at work unit 0, and a merge kernel
+combines them. The host plans the ranges once per decode step
+(build_stream_k_plan); a zeroed plan attends nothing.
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ import triton.language as tl
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.beam_shared_context import max_element_offset
 from sglang.kernels.ops.attention.beam_shared_context_variable_width import (
+    BEAMS_PER_TILE,
     TILE_FIELDS,
     WHOLE_TILE,
     attend_tile,
@@ -79,7 +80,7 @@ def work_units(prompt_len: int, decode_len: int) -> int:
 
 
 def plan_len(num_ctas: int) -> int:
-    """int32 entries of the plan of a grid of num_ctas CTAs."""
+    """int32 entries of the plan for num_ctas CTAs."""
     return _PLAN_FIELDS * num_ctas
 
 
@@ -376,16 +377,6 @@ def _variable_width_merge_kernel(
             )
 
 
-def _partial_slots(
-    *, num_ctas: int, block_m: int, head_dim: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The parts' outputs and log2 softmax sums: two slots per CTA."""
-    shape = (2 * num_ctas, block_m)
-    partial_output = torch.empty((*shape, head_dim), dtype=torch.float32, device=device)
-    partial_lse = torch.empty(shape, dtype=torch.float32, device=device)
-    return partial_output, partial_lse
-
-
 def shared_context_attention_variable_width_stream_k(
     q: torch.Tensor,
     k_buffer: torch.Tensor,
@@ -398,7 +389,6 @@ def shared_context_attention_variable_width_stream_k(
     tiles: torch.Tensor,
     plan: torch.Tensor,  # the layout's plan of its tiles (build_stream_k_plan)
     *,
-    block_m: int,
     num_ctas: int,  # the grid size the plan was built for
     softmax_scale: float,
 ) -> torch.Tensor:
@@ -421,9 +411,11 @@ def shared_context_attention_variable_width_stream_k(
     num_rows, q_heads, head_dim = q.shape
     kv_heads = k_buffer.shape[1]
 
-    partial_output, partial_lse = _partial_slots(
-        num_ctas=num_ctas, block_m=block_m, head_dim=head_dim, device=q.device
+    partial_shape = (2 * num_ctas, BEAMS_PER_TILE)
+    partial_output = torch.empty(
+        (*partial_shape, head_dim), dtype=torch.float32, device=q.device
     )
+    partial_lse = torch.empty(partial_shape, dtype=torch.float32, device=q.device)
     block_d = triton.next_power_of_2(head_dim)
     _variable_width_stream_k_kernel[(num_ctas,)](
         q,
@@ -453,7 +445,7 @@ def shared_context_attention_variable_width_stream_k(
         Q_HEADS=q_heads,
         Q_PER_KV=q_heads // kv_heads,
         HEAD_DIM=head_dim,
-        BLOCK_M=block_m,
+        BLOCK_M=BEAMS_PER_TILE,
         BLOCK_N=_BLOCK_N,
         BLOCK_D=block_d,
         TILE_FIELDS=TILE_FIELDS,
@@ -464,7 +456,7 @@ def shared_context_attention_variable_width_stream_k(
         num_warps=_NUM_WARPS,
         num_stages=_NUM_STAGES,
     )
-    _variable_width_merge_kernel[(num_ctas, triton.cdiv(block_m, _MERGE_BEAMS))](
+    _variable_width_merge_kernel[(num_ctas, triton.cdiv(BEAMS_PER_TILE, _MERGE_BEAMS))](
         partial_output,
         partial_lse,
         tiles,
@@ -473,7 +465,7 @@ def shared_context_attention_variable_width_stream_k(
         output.stride(0),
         output.stride(1),
         HEAD_DIM=head_dim,
-        BLOCK_M=block_m,
+        BLOCK_M=BEAMS_PER_TILE,
         BLOCK_D=block_d,
         MERGE_BEAMS=_MERGE_BEAMS,
         TILE_FIELDS=TILE_FIELDS,

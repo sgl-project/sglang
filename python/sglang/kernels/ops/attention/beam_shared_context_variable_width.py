@@ -14,18 +14,18 @@
 """Shared-context beam attention for beam requests of any widths, in one launch.
 
 Every beam attends to its request's prompt and to its own generated tokens. A tile
-is up to BLOCK_M consecutive beams of one request: beam 0 is the leader row, beam i
-the member row `first member row + i - 1`. The host writes one int32 layout per
-batch (srt/beam_search/shared_context_attention_variable_width.py): [tiles, real
-rows], the stream-K plan if any, then (leader row, first member row, members,
-prompt length, first beam) per tile. Rows past the real rows are a graph's padding
-and are written as zeros.
+is up to BEAMS_PER_TILE consecutive beams of one request: beam 0 is the leader row,
+beam i the member row `first member row + i - 1`. The host packs one int32 layout
+per batch (pack_layout): [tiles, real rows], the stream-K plan if any, then (leader
+row, first member row, members, prompt length, first beam) per tile. Rows past the
+real rows are a graph's padding and are written as zeros.
 """
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import NamedTuple, Optional, Sequence
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -45,6 +45,8 @@ _NUM_WARPS = 8
 # and so on. The grid is fixed so that a graph can keep it. Chosen by measurement.
 _PROGRAMS_PER_SM = 8
 
+# Beams per tile, the kernels' BLOCK_M. Chosen by measurement.
+BEAMS_PER_TILE = 128
 # int32 entries of the layout's header and of one tile.
 HEADER_FIELDS = 2
 TILE_FIELDS = 5
@@ -52,14 +54,7 @@ TILE_FIELDS = 5
 WHOLE_TILE = 1 << 30
 
 
-def header_and_tiles_len(num_tiles: int) -> int:
-    """int32 entries of a layout's header and tiles, without a stream-K plan."""
-    return HEADER_FIELDS + TILE_FIELDS * num_tiles
-
-
 class LayoutParts(NamedTuple):
-    """A layout's parts as the kernels take them: views of the one tensor."""
-
     # One number each. They stay tensors because a CUDA graph keeps the addresses
     # of a launch's inputs, not the numbers in them.
     tile_count: torch.Tensor  # [1] int32, the batch's tiles
@@ -68,7 +63,30 @@ class LayoutParts(NamedTuple):
     tiles: torch.Tensor  # TILE_FIELDS int32 per tile
 
 
-def split_layout(layout: torch.Tensor, plan_len: int = 0) -> LayoutParts:
+def pack_layout(
+    *,
+    num_rows: int,
+    leader_rows: Sequence[int],
+    first_member_rows: Sequence[int],
+    num_members: Sequence[int],
+    prompt_lens: Sequence[int],
+    first_beams: Sequence[int],
+    plan: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """A batch's layout of num_rows real rows; entry i of each sequence is a field
+    of tile i. `plan` is the stream-K plan, None for the default kernel."""
+    tiles = np.array(
+        [leader_rows, first_member_rows, num_members, prompt_lens, first_beams],
+        dtype=np.int32,
+    ).T
+    parts = [np.array([len(leader_rows), num_rows], dtype=np.int32)]
+    if plan is not None:
+        parts.append(plan.reshape(-1))
+    parts.append(tiles.reshape(-1))
+    return np.concatenate(parts)
+
+
+def split_layout(layout: torch.Tensor, plan_len: int) -> LayoutParts:
     """The parts of a layout whose plan has plan_len entries (0: no plan)."""
     tiles_start = HEADER_FIELDS + plan_len
     return LayoutParts(
@@ -95,7 +113,6 @@ def read_tile(
     prompt_len = tl.load(tile_fields + 3)
     first_beam = tl.load(tile_fields + 4)
 
-    # Beam 0 of a group is its leader, beam i >= 1 its member i - 1.
     beam_indices = first_beam + beam_offsets
     beam_mask = beam_indices <= num_members
     rows = tl.where(beam_indices == 0, leader_row, first_member_row + beam_indices - 1)
@@ -113,7 +130,6 @@ def _load_q(
     stride_q_row,  # q.stride(0); all strides are in elements
     stride_q_head,  # q.stride(1)
 ):
-    """One query head of the given rows, 0 where masked."""
     return tl.load(
         q
         + rows[:, None] * stride_q_row
@@ -134,7 +150,6 @@ def _load_kv(
     stride_slot,  # buffer.stride(0)
     stride_head,  # buffer.stride(1)
 ):
-    """K or V of the given cache slots for one KV head, 0 where masked."""
     return tl.load(
         buffer
         + slots[:, None] * stride_slot
@@ -156,7 +171,6 @@ def store_output(
     stride_out_row,  # output.stride(0)
     stride_out_head,  # output.stride(1)
 ):
-    """Write one query head of the given rows where the mask is set."""
     tl.store(
         output
         + rows[:, None] * stride_out_row
@@ -391,8 +405,8 @@ def attend_tile(
         beam_mask=beam_mask, BLOCK_M=BLOCK_M, BLOCK_D=BLOCK_D
     )
 
-    # The first work units: the prompt's blocks. Its KV slots are in the leader's
-    # pool row.
+    # The first work units are the prompt's blocks; its KV slots are in the
+    # leader's pool row.
     num_prompt_blocks = tl.cdiv(prompt_len, BLOCK_N)
     leader_pool_row = tl.load(req_pool_indices + leader_row).to(tl.int64)
     max_values, normalizers, accumulator = _attend_prompt_blocks(
@@ -419,7 +433,7 @@ def attend_tile(
         INT64_KV_OFFSETS=INT64_KV_OFFSETS,
     )
 
-    # The following work units: the decode steps. Each beam's generated tokens
+    # The following work units are the decode steps; a beam's generated tokens
     # follow the prompt in the beam's own pool row.
     decode_len = tl.load(seq_lens + leader_row).to(tl.int32) - prompt_len
     beam_pool_rows = tl.load(req_pool_indices + rows, mask=beam_mask, other=0).to(
@@ -564,7 +578,6 @@ def check_variable_width_inputs(
     row_count: torch.Tensor,
     tiles: torch.Tensor,
 ) -> None:
-    """Check the inputs that both entry points of this layout take."""
     if q.ndim != 3 or q.stride(2) != 1:
         raise ValueError(
             f"Expected Q [rows, heads, dim] with unit dim stride, got {q.shape}"
@@ -606,7 +619,6 @@ def shared_context_attention_variable_width(
     row_count: torch.Tensor,
     tiles: torch.Tensor,
     *,
-    block_m: int,  # beams per tile, as the layout was built
     softmax_scale: float,
 ) -> torch.Tensor:
     """Attention of every beam of every request in one launch, for any beam widths.
@@ -651,7 +663,7 @@ def shared_context_attention_variable_width(
         output.stride(1),
         Q_PER_KV=q_heads // kv_heads,
         HEAD_DIM=head_dim,
-        BLOCK_M=block_m,
+        BLOCK_M=BEAMS_PER_TILE,
         BLOCK_N=_BLOCK_N,
         BLOCK_D=triton.next_power_of_2(head_dim),
         TILE_FIELDS=TILE_FIELDS,

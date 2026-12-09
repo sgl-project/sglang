@@ -18,27 +18,40 @@ goes through the real builder: if the two sides read a layout differently, the
 output fails against the FP32 reference.
 """
 
+import contextlib
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from sglang.kernels.ops.attention import beam_shared_context_variable_width_stream_k
-from sglang.kernels.ops.attention.beam_shared_context_variable_width_stream_k import (
-    shared_context_attention_variable_width_stream_k,
+from sglang.kernels.ops.attention import (
+    beam_shared_context,
+    beam_shared_context_split_kv,
 )
-from sglang.srt.beam_search import shared_context_attention
+from sglang.kernels.ops.attention.beam_shared_context_variable_width_stream_k import (
+    default_num_ctas,
+    plan_len,
+)
+from sglang.srt.beam_search import (
+    shared_context_attention,
+    shared_context_attention_variable_width,
+)
 from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
     BeamGraphInputs,
     TrieLevelsInput,
-    VariableWidthSharedContextInput,
 )
 from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
 from sglang.srt.beam_search.shared_context_attention_variable_width import (
+    StreamKGrid,
     VariableWidthBeamAttentionMetadata,
+    VariableWidthSharedContextInput,
+)
+from sglang.srt.beam_search.shared_context_backend import (
+    BeamSharedContextFlashInferAttnBackend,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.beam_shared_context_variable_width import (
@@ -73,6 +86,22 @@ class _ModelRunner:
             )
         )
         self.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
+
+
+@contextlib.contextmanager
+def _shared_context_server(kernel):
+    """A server with shared-context attention on and supported, running the given
+    SGLANG_BEAM_SHARED_CONTEXT_KERNEL; the FlashInfer backend's own setup is
+    skipped."""
+    with (
+        envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(True),
+        envs.SGLANG_BEAM_SHARED_CONTEXT_KERNEL.override(kernel),
+        patch.object(
+            shared_context_attention, "supports_shared_context", return_value=True
+        ),
+        patch.object(FlashInferAttnBackend, "__init__", return_value=None),
+    ):
+        yield
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
@@ -153,11 +182,10 @@ class TestVariableWidthSharedContextAttention(CustomTestCase):
                 )
 
     def test_server_runs_the_selected_kernel(self):
-        """SGLANG_USE_BEAM_SHARED_CONTEXT_STREAM_K picks the kernel of a server
-        whose beam decode graphs take any width. Stream-K's plan is built for the
-        model's query heads and one CTA per SM of the GPU. A batch's layout is
-        uploaded by the first layer that runs it and kept for the step's other
-        layers."""
+        """SGLANG_BEAM_SHARED_CONTEXT_KERNEL picks, at the attention backend's
+        startup, the forward that a beam decode batch runs, and the layout the
+        batch gets. Stream-K's plan is built for the model's query heads and one
+        CTA per SM of the GPU."""
         case = variable_width_case(
             widths=(2, 129, 16),
             prompt_lens=(700, 64, 2048),
@@ -172,40 +200,47 @@ class TestVariableWidthSharedContextAttention(CustomTestCase):
             req_to_token=case.req_to_token,
         )
         case.batch.forward_mode = SimpleNamespace(is_decode=lambda: True)
-        for use_stream_k in (False, True):
-            with (
-                self.subTest(stream_k=use_stream_k),
-                envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.override(True),
-                envs.SGLANG_ENABLE_BEAM_DECODE_GRAPH.override(True),
-                envs.SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH.override(None),
-                envs.SGLANG_USE_BEAM_SHARED_CONTEXT_STREAM_K.override(use_stream_k),
-                patch.object(
-                    shared_context_attention,
-                    "supports_shared_context",
-                    return_value=True,
-                ),
-                patch.object(
-                    beam_shared_context_variable_width_stream_k,
-                    "shared_context_attention_variable_width_stream_k",
-                    wraps=shared_context_attention_variable_width_stream_k,
-                ) as stream_k,
-            ):
+        # The value -> the per-width buckets' kernel, or the variable-width forward's
+        # stream-K grid.
+        cases = (
+            ("default", beam_shared_context.shared_context_attention, None),
+            (
+                "split_kv",
+                beam_shared_context_split_kv.shared_context_attention_split_kv,
+                None,
+            ),
+            ("variable_width", None, None),
+            (
+                "variable_width_stream_k",
+                None,
+                StreamKGrid(q_heads=q_heads, num_ctas=default_num_ctas()),
+            ),
+        )
+        for kernel, bucket_kernel, stream_k_grid in cases:
+            with self.subTest(kernel=kernel), _shared_context_server(kernel):
+                backend = BeamSharedContextFlashInferAttnBackend(model_runner)
+                forward = backend.shared_context_forward
+                if bucket_kernel is not None:
+                    self.assertIs(forward.func, shared_context_attention.forward)
+                    self.assertIs(
+                        forward.keywords["shared_context_kernel"], bucket_kernel
+                    )
+                    continue
+                self.assertIs(
+                    forward.func, shared_context_attention_variable_width.forward
+                )
+                self.assertIs(forward.keywords["req_to_token"], case.req_to_token)
+                self.assertEqual(forward.keywords["stream_k_grid"], stream_k_grid)
                 metadata = shared_context_attention.build_metadata(
                     case.batch, model_runner
                 )
                 self.assertIsInstance(metadata, VariableWidthBeamAttentionMetadata)
-                self.assertIsNone(metadata.layout)
-                self._assert_matches_reference(case, metadata)
                 self.assertEqual(metadata.layout.device, case.q.device)
-                self.assertEqual(stream_k.call_count, use_stream_k)
-                if use_stream_k:
-                    self.assertEqual(
-                        stream_k.call_args.kwargs["num_ctas"],
-                        torch.cuda.get_device_properties(
-                            case.q.device
-                        ).multi_processor_count,
-                    )
-                    self.assertEqual(metadata.stream_k_grid.q_heads, q_heads)
+                self.assertEqual(
+                    metadata.parts.plan.numel(),
+                    0 if stream_k_grid is None else plan_len(stream_k_grid.num_ctas),
+                )
+                self._assert_matches_reference(case, metadata)
 
     def test_graph_captured_once_replays_any_widths(self):
         """Capture records no beam width, group count or length: one beam graph
@@ -245,22 +280,22 @@ class TestVariableWidthSharedContextAttention(CustomTestCase):
                 v_buffer=torch.zeros_like(first.v_buffer),
                 req_pool_indices=torch.zeros(graph_size, dtype=torch.int64),
                 seq_lens=torch.ones(graph_size, dtype=torch.int64),
+                req_to_token=torch.zeros(
+                    (len(first.req_to_token) * 2, first.req_to_token.shape[1]),
+                    dtype=torch.int32,
+                ),
                 softmax_scale=first.softmax_scale,
             )
-            req_to_token = torch.zeros(
-                (len(first.req_to_token) * 2, first.req_to_token.shape[1]),
-                dtype=torch.int32,
+        stream_k_grid = None
+        if stream_k:
+            # The grid every batch's stream-K plan is built for.
+            stream_k_grid = StreamKGrid(
+                q_heads=first.q.shape[1], num_ctas=default_num_ctas()
             )
         beam_graph_inputs = BeamGraphInputs(
             trie_levels_input=TrieLevelsInput(max_rows=graph_size, device="cuda"),
             shared_context_input=VariableWidthSharedContextInput(
-                max_rows=graph_size,
-                device=req_to_token.device,
-                req_to_token=req_to_token,
-                # The grid every batch's stream-K plan is built for.
-                stream_k_grid=build_case_metadata(
-                    first, stream_k=stream_k
-                ).stream_k_grid,
+                max_rows=graph_size, device="cuda", stream_k_grid=stream_k_grid
             ),
             logits_in_lm_head_dtype=False,
         )
@@ -281,7 +316,9 @@ class TestVariableWidthSharedContextAttention(CustomTestCase):
                 graph_tensors.v_buffer.copy_(case.v_buffer)
                 graph_tensors.req_pool_indices[:num_rows].copy_(case.req_pool_indices)
                 graph_tensors.seq_lens[:num_rows].copy_(case.seq_lens)
-                req_to_token[: len(case.req_to_token)].copy_(case.req_to_token)
+                graph_tensors.req_to_token[: len(case.req_to_token)].copy_(
+                    case.req_to_token
+                )
                 batch_inputs = BeamForwardInputs(
                     trie_levels=torch.zeros(num_rows, dtype=torch.int64, device="cuda"),
                     attention_metadata=build_case_metadata(case, stream_k=stream_k),

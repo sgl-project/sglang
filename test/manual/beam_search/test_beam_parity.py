@@ -7,8 +7,8 @@
 - TestBeamParityDecodeGraph: the same acceptance on a server that replays
   all-beam decode batches as CUDA graphs.
 - TestBeamParityVariableWidthDecodeGraph: the same on graphs that take any beam
-  width (no SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH); TestBeamParityVariableWidthStreamK
-  with their stream-K kernel.
+  width (SGLANG_BEAM_SHARED_CONTEXT_KERNEL=variable_width);
+  TestBeamParityVariableWidthStreamK with variable_width_stream_k.
 
 Manual test (GPU host): python3 test_beam_parity.py
 """
@@ -196,6 +196,7 @@ class TestBeamParityVariableWidthDecodeGraph(TestBeamParity):
     server_env = {
         "SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION": "1",
         "SGLANG_ENABLE_BEAM_DECODE_GRAPH": "1",
+        "SGLANG_BEAM_SHARED_CONTEXT_KERNEL": "variable_width",
     }
     # Shared-context attention needs FlashInfer decode attention.
     server_args = ("--decode-attention-backend", "flashinfer", "--enable-metrics")
@@ -216,11 +217,11 @@ class TestBeamParityVariableWidthDecodeGraph(TestBeamParity):
 
 
 class TestBeamParityVariableWidthStreamK(TestBeamParityVariableWidthDecodeGraph):
-    """The same with the variable-width graphs' stream-K kernel."""
+    """The same with the variable-width stream-K kernel."""
 
     server_env = {
         **TestBeamParityVariableWidthDecodeGraph.server_env,
-        "SGLANG_USE_BEAM_SHARED_CONTEXT_STREAM_K": "1",
+        "SGLANG_BEAM_SHARED_CONTEXT_KERNEL": "variable_width_stream_k",
     }
 
 

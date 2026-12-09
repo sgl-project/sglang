@@ -11,39 +11,54 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Variable-width shared-context attention: the host side.
+"""Variable-width shared-context attention: the host side, for
+SGLANG_BEAM_SHARED_CONTEXT_KERNEL=variable_width or variable_width_stream_k.
 
-The beam decode graphs that take any beam width cannot record a width at capture.
-So a decode batch describes its beams in one small int32 layout (format:
+A beam decode batch describes its beams in one small int32 layout (format:
 kernels/ops/attention/beam_shared_context_variable_width.py), built on the host
-once per decode step and uploaded once: into the graphs' buffer when a graph
-replays the batch, into a tensor of its own otherwise. One launch per layer then
-serves every beam width in the batch.
+and uploaded once per decode step. One launch per layer then serves every beam
+width in the batch, so the beam decode graphs record no width at capture.
 """
 
 from __future__ import annotations
 
+import logging
 import weakref
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
-import numpy as np
 import torch
 
-from sglang.srt.environ import envs
+from sglang.kernels.ops.attention.beam_shared_context_variable_width import (
+    BEAMS_PER_TILE,
+    HEADER_FIELDS,
+    TILE_FIELDS,
+    LayoutParts,
+    pack_layout,
+    shared_context_attention_variable_width,
+    split_layout,
+)
+from sglang.kernels.ops.attention.beam_shared_context_variable_width_stream_k import (
+    build_stream_k_plan,
+    default_num_ctas,
+    plan_len,
+    shared_context_attention_variable_width_stream_k,
+    work_units,
+)
+from sglang.srt.beam_search.shared_context_attention import (
+    SharedContextKernel,
+    selected_kernel,
+)
 from sglang.srt.utils.device import is_pin_memory_available
 
 if TYPE_CHECKING:
-    from sglang.kernels.ops.attention.beam_shared_context_variable_width import (
-        LayoutParts,
-    )
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.mem_cache.kv.router import KVLayerRouter
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
 
-# Beams per tile, passed to the kernels as block_m. Chosen by measurement.
-BEAMS_PER_TILE = 128
+logger = logging.getLogger(__name__)
 
 
 class StreamKGrid(msgspec.Struct, frozen=True):
@@ -51,42 +66,16 @@ class StreamKGrid(msgspec.Struct, frozen=True):
 
     # Query heads of an attention layer on this tensor-parallel rank.
     q_heads: int
-    # CTAs of the kernel's grid: one per SM of the GPU.
     num_ctas: int
 
 
 class VariableWidthBeamAttentionMetadata(msgspec.Struct):
-    """What the variable-width kernels read. It is one of two things:
-
-    - A batch's metadata: its layout is on the host (host_layout) until the one
-      upload of the decode step, into a graph's buffer or into `layout`.
-    - The graphs' metadata: `layout` is the buffer that every beam graph captured;
-      it has no host_layout.
-    """
-
-    # A batch's layout on the host. None for the graphs' metadata.
-    host_layout: Optional[torch.Tensor]
-    # The layout on the GPU, which the kernels read. None for a batch until a
-    # forward outside a graph uploads it.
-    layout: Optional[torch.Tensor]
-    # The request pool's KV slot table; the kernels look slots up in it on the GPU.
-    req_to_token: torch.Tensor
-    # Set to run the stream-K kernel; its plan is in the layout, before the tiles.
-    stream_k_grid: Optional[StreamKGrid]
-    # The parts of `layout` as the kernels take them, views of it. Split once: by
-    # the first forward on it.
-    layout_parts: Optional[LayoutParts] = None
-
-
-class _Tile(msgspec.Struct, frozen=True):
-    """One tile's entry in the layout; the field order is the kernels'."""
-
-    leader_row: int
-    first_member_row: int
-    num_members: int
-    prompt_len: int
-    # The beam of its group that the tile starts at; beam 0 is the leader.
-    first_beam: int
+    # The layout on the device: a batch's own upload, or the buffer that every
+    # beam graph captured.
+    layout: torch.Tensor
+    # The parts of `layout` as the kernels take them, views of it; the plan is
+    # empty without stream-K.
+    parts: LayoutParts
 
 
 _stream_k_grids: weakref.WeakKeyDictionary[ModelRunner, StreamKGrid] = (
@@ -95,45 +84,59 @@ _stream_k_grids: weakref.WeakKeyDictionary[ModelRunner, StreamKGrid] = (
 
 
 def get_stream_k_grid(model_runner: ModelRunner) -> Optional[StreamKGrid]:
-    """The stream-K kernel's grid on this server; None when the default kernel
-    runs. The grid is computed once per runner."""
-    if not envs.SGLANG_USE_BEAM_SHARED_CONTEXT_STREAM_K.get():
+    """The stream-K kernel's grid on this server; None when the default
+    variable-width kernel runs. The grid is computed once per runner."""
+    if selected_kernel() is not SharedContextKernel.VARIABLE_WIDTH_STREAM_K:
         return None
     grid = _stream_k_grids.get(model_runner)
     if grid is None:
-        from sglang.kernels.ops.attention.beam_shared_context_variable_width_stream_k import (
-            default_num_ctas,
-        )
         from sglang.srt.layers.radix_attention import RadixAttention
 
-        # Every attention layer of a model has the same number of query heads.
-        q_heads = next(
+        # The plan splits work per query head, so every layer must have the same.
+        q_heads = {
             module.tp_q_head_num
             for module in model_runner.model.modules()
             if isinstance(module, RadixAttention)
-        )
-        grid = StreamKGrid(q_heads=q_heads, num_ctas=default_num_ctas())
+        }
+        if len(q_heads) != 1:
+            raise ValueError(
+                "SGLANG_BEAM_SHARED_CONTEXT_KERNEL=variable_width_stream_k needs one "
+                f"query head count across attention layers; got {sorted(q_heads)}."
+            )
+        grid = StreamKGrid(q_heads=q_heads.pop(), num_ctas=default_num_ctas())
         _stream_k_grids[model_runner] = grid
     return grid
 
 
-def build_variable_width_metadata(
-    batch: ScheduleBatch,
-    req_to_token: torch.Tensor,
-    *,
-    stream_k_grid: Optional[StreamKGrid],
+def _plan_len(stream_k_grid: Optional[StreamKGrid]) -> int:
+    return 0 if stream_k_grid is None else plan_len(num_ctas=stream_k_grid.num_ctas)
+
+
+def build_metadata(
+    batch: ScheduleBatch, model_runner: ModelRunner
 ) -> Optional[VariableWidthBeamAttentionMetadata]:
-    """The layout of a beam decode batch, built on the host. Returns None for a
-    batch the kernels do not take; it then runs ordinary attention."""
+    return build_variable_width_metadata(
+        batch, stream_k_grid=get_stream_k_grid(model_runner)
+    )
+
+
+def build_variable_width_metadata(
+    batch: ScheduleBatch, *, stream_k_grid: Optional[StreamKGrid]
+) -> Optional[VariableWidthBeamAttentionMetadata]:
+    """The layout of a beam decode batch, built on the host and uploaded. Returns
+    None for a batch the kernels do not take; it then runs ordinary attention."""
     num_rows = len(batch.seq_lens)
     # Batch rows: one row per request first (a group's leader), then every group's
     # member rows.
     num_leader_rows = batch.beam_tail.num_base_rows
     leader_seq_lens = batch.seq_lens_cpu[:num_leader_rows].tolist()
 
-    tiles: list[_Tile] = []
-    # Per tile: the generated tokens each of its beams attends.
-    decode_lens: list[int] = []
+    leader_rows = []
+    first_member_rows = []
+    member_counts = []
+    prompt_lens = []
+    first_beams = []
+    decode_lens = []
     rows_in_groups = 0
     for entry in batch.beam_tail.entries:
         num_members = entry.end - entry.start
@@ -145,167 +148,134 @@ def build_variable_width_metadata(
         beam_width = num_members + 1
         rows_in_groups += beam_width
         for first_beam in range(0, beam_width, BEAMS_PER_TILE):
-            tiles.append(
-                _Tile(
-                    leader_row=entry.leader_idx,
-                    first_member_row=num_leader_rows + entry.start,
-                    num_members=num_members,
-                    prompt_len=prompt_len,
-                    first_beam=first_beam,
-                )
-            )
+            leader_rows.append(entry.leader_idx)
+            first_member_rows.append(num_leader_rows + entry.start)
+            member_counts.append(num_members)
+            prompt_lens.append(prompt_len)
+            first_beams.append(first_beam)
             decode_lens.append(decode_len)
     # A row outside every group: a regular request, or a finished group's leader.
     if rows_in_groups != num_rows:
         return None
 
-    # Header [tile count, real rows], the stream-K plan, then each tile's fields, in
-    # split_layout's order. The plan's length does not depend on the batch.
-    parts = [np.array([len(tiles), num_rows], dtype=np.int32)]
+    plan = None
     if stream_k_grid is not None:
-        parts.append(
-            _stream_k_plan(tiles=tiles, decode_lens=decode_lens, grid=stream_k_grid)
+        plan = build_stream_k_plan(
+            work_units_per_tile=[
+                work_units(prompt_len=prompt_len, decode_len=decode_len)
+                for prompt_len, decode_len in zip(prompt_lens, decode_lens, strict=True)
+            ],
+            q_heads=stream_k_grid.q_heads,
+            num_ctas=stream_k_grid.num_ctas,
         )
-    parts.append(
-        np.array([msgspec.structs.astuple(tile) for tile in tiles], dtype=np.int32)
+    layout = torch.from_numpy(
+        pack_layout(
+            num_rows=num_rows,
+            leader_rows=leader_rows,
+            first_member_rows=first_member_rows,
+            num_members=member_counts,
+            prompt_lens=prompt_lens,
+            first_beams=first_beams,
+            plan=plan,
+        )
     )
-    layout = torch.from_numpy(np.concatenate([part.reshape(-1) for part in parts]))
-    # Pinned, so that the upload does not wait for the copy.
     if is_pin_memory_available(batch.device):
         layout = layout.pin_memory()
+    layout = layout.to(batch.device, non_blocking=True)
     return VariableWidthBeamAttentionMetadata(
-        host_layout=layout,
-        layout=None,
-        req_to_token=req_to_token,
-        stream_k_grid=stream_k_grid,
+        layout=layout, parts=split_layout(layout, plan_len=_plan_len(stream_k_grid))
     )
-
-
-def _stream_k_plan(
-    tiles: list[_Tile], decode_lens: list[int], grid: StreamKGrid
-) -> np.ndarray:
-    """The stream-K kernel's plan: how the batch's work is shared over the kernel's
-    CTAs, from each tile's prompt length and generated tokens."""
-    # The kernel modules import Triton, so this module imports them where it calls
-    # them.
-    from sglang.kernels.ops.attention.beam_shared_context_variable_width_stream_k import (
-        build_stream_k_plan,
-        work_units,
-    )
-
-    return build_stream_k_plan(
-        work_units_per_tile=[
-            work_units(prompt_len=tile.prompt_len, decode_len=decode_len)
-            for tile, decode_len in zip(tiles, decode_lens, strict=True)
-        ],
-        q_heads=grid.q_heads,
-        num_ctas=grid.num_ctas,
-    )
-
-
-def allocate_graph_metadata(
-    max_rows: int,
-    device,
-    req_to_token: torch.Tensor,
-    *,
-    stream_k_grid: Optional[StreamKGrid],
-) -> VariableWidthBeamAttentionMetadata:
-    """The metadata every beam graph captures: one zeroed layout buffer, long enough
-    for any batch of up to max_rows rows. A zeroed layout attends nothing."""
-    from sglang.kernels.ops.attention.beam_shared_context_variable_width import (
-        header_and_tiles_len,
-    )
-    from sglang.kernels.ops.attention.beam_shared_context_variable_width_stream_k import (
-        plan_len,
-    )
-
-    # The most tiles: every group has two beams, the fewest, and so one tile.
-    max_tiles = max_rows // 2
-    layout_len = header_and_tiles_len(num_tiles=max_tiles)
-    if stream_k_grid is not None:
-        layout_len += plan_len(num_ctas=stream_k_grid.num_ctas)
-    return VariableWidthBeamAttentionMetadata(
-        host_layout=None,
-        layout=torch.zeros(layout_len, dtype=torch.int32, device=device),
-        req_to_token=req_to_token,
-        stream_k_grid=stream_k_grid,
-    )
-
-
-def device_layout(metadata: VariableWidthBeamAttentionMetadata, device) -> torch.Tensor:
-    """The layout on the GPU: the graphs' buffer, or a batch's own upload, made by
-    the first layer that runs outside a graph and kept for the step's other layers."""
-    if metadata.layout is None:
-        metadata.layout = metadata.host_layout.to(device, non_blocking=True)
-    return metadata.layout
-
-
-def device_layout_parts(
-    metadata: VariableWidthBeamAttentionMetadata, device
-) -> LayoutParts:
-    """The layout on the GPU as the parts the kernels take, split once per decode
-    step (the graphs' buffer once in all), so a layer's launch makes no views."""
-    if metadata.layout_parts is None:
-        from sglang.kernels.ops.attention.beam_shared_context_variable_width import (
-            split_layout,
-        )
-        from sglang.kernels.ops.attention.beam_shared_context_variable_width_stream_k import (
-            plan_len,
-        )
-
-        grid = metadata.stream_k_grid
-        metadata.layout_parts = split_layout(
-            device_layout(metadata, device=device),
-            plan_len=0 if grid is None else plan_len(num_ctas=grid.num_ctas),
-        )
-    return metadata.layout_parts
-
-
-def _attention_kernel(stream_k: bool):
-    """The kernel a layout runs, chosen by SGLANG_USE_BEAM_SHARED_CONTEXT_STREAM_K;
-    the stream-K kernel also takes its plan and grid size."""
-    if stream_k:
-        from sglang.kernels.ops.attention.beam_shared_context_variable_width_stream_k import (
-            shared_context_attention_variable_width_stream_k,
-        )
-
-        return shared_context_attention_variable_width_stream_k
-    from sglang.kernels.ops.attention.beam_shared_context_variable_width import (
-        shared_context_attention_variable_width,
-    )
-
-    return shared_context_attention_variable_width
 
 
 def forward(
     q: torch.Tensor,
     layer: RadixAttention,
     forward_batch: ForwardBatch,
-    metadata: VariableWidthBeamAttentionMetadata,
-    k_buffer: torch.Tensor,
-    v_buffer: torch.Tensor,
+    kv_layers: KVLayerRouter,
+    *,
+    req_to_token: torch.Tensor,
+    stream_k_grid: Optional[StreamKGrid],
 ) -> torch.Tensor:
+    """One layer's shared-context attention for a batch with this module's
+    layout; the attention backend binds req_to_token and stream_k_grid."""
     q_heads = layer.tp_q_head_num
     head_dim = layer.head_dim
-    grid = metadata.stream_k_grid
-    attention = _attention_kernel(stream_k=grid is not None)
-    layout = device_layout_parts(metadata, device=q.device)
-    # The stream-K kernel also takes its plan and the grid the plan was built for.
-    stream_k_inputs = (
-        {} if grid is None else {"plan": layout.plan, "num_ctas": grid.num_ctas}
-    )
-    output = attention(
+    k_buffer, v_buffer = kv_layers.read(layer.layer_id).kv()
+    parts = forward_batch.beam.attention_metadata.parts
+    inputs = dict(
         q=q.reshape(-1, q_heads, head_dim),
         k_buffer=k_buffer,
         v_buffer=v_buffer,
-        req_to_token=metadata.req_to_token,
+        req_to_token=req_to_token,
         req_pool_indices=forward_batch.req_pool_indices,
         seq_lens=forward_batch.seq_lens,
-        tile_count=layout.tile_count,
-        row_count=layout.row_count,
-        tiles=layout.tiles,
-        block_m=BEAMS_PER_TILE,
+        tile_count=parts.tile_count,
+        row_count=parts.row_count,
+        tiles=parts.tiles,
         softmax_scale=layer.scaling,
-        **stream_k_inputs,
     )
+    if stream_k_grid is None:
+        output = shared_context_attention_variable_width(**inputs)
+    else:
+        output = shared_context_attention_variable_width_stream_k(
+            **inputs, plan=parts.plan, num_ctas=stream_k_grid.num_ctas
+        )
     return output.view(-1, q_heads * head_dim)
+
+
+class VariableWidthSharedContextInput:
+    """Graph buffer for variable-width shared-context attention.
+
+    No width is captured: every size gets a graph and a batch pads like any
+    decode batch. All sizes share one layout buffer, sized for the largest graph.
+    """
+
+    def __init__(self, *, max_rows: int, device, stream_k_grid: Optional[StreamKGrid]):
+        # The most tiles: every group has two beams, the fewest, and so one tile.
+        max_tiles = max_rows // 2
+        layout_plan_len = _plan_len(stream_k_grid)
+        # A zeroed layout attends nothing.
+        layout = torch.zeros(
+            HEADER_FIELDS + layout_plan_len + TILE_FIELDS * max_tiles,
+            dtype=torch.int32,
+            device=device,
+        )
+        self._graph_metadata = VariableWidthBeamAttentionMetadata(
+            layout=layout, parts=split_layout(layout, plan_len=layout_plan_len)
+        )
+
+    @classmethod
+    def create(
+        cls, model_runner: ModelRunner, *, max_rows: int
+    ) -> Optional[VariableWidthSharedContextInput]:
+        if model_runner.lora_manager is not None:
+            logger.warning(
+                "SGLANG_ENABLE_BEAM_DECODE_GRAPH is set, but shared-context beam "
+                "batches get no decode graph (LoRA is enabled); they run eagerly."
+            )
+            return None
+        return cls(
+            max_rows=max_rows,
+            device=model_runner.device,
+            stream_k_grid=get_stream_k_grid(model_runner),
+        )
+
+    def can_capture(self, graph_size: int) -> bool:
+        return True
+
+    def prepare_capture_inputs(
+        self, graph_size: int
+    ) -> VariableWidthBeamAttentionMetadata:
+        return self._graph_metadata
+
+    def can_replay(
+        self, metadata: Optional[VariableWidthBeamAttentionMetadata], *, graph_size: int
+    ) -> bool:
+        # Any layout fits: the buffer holds the largest graph's.
+        return metadata is not None
+
+    def load_replay_inputs(self, metadata: VariableWidthBeamAttentionMetadata) -> None:
+        # Entries past the batch's layout keep an earlier batch's values; the
+        # kernels read only the tiles that the layout's header counts.
+        batch_layout = metadata.layout
+        self._graph_metadata.layout[: len(batch_layout)].copy_(batch_layout)

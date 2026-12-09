@@ -8,7 +8,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.attention import beam_shared_context_variable_width_stream_k
-from sglang.srt.beam_search import shared_context_attention
+from sglang.srt.beam_search import shared_context_attention_variable_width
 from sglang.srt.beam_search.batch_tail import BeamTailEntry
 from sglang.srt.beam_search.shared_context_attention_variable_width import (
     StreamKGrid,
@@ -169,16 +169,23 @@ def build_case_metadata(case, *, stream_k, num_ctas=None):
             num_ctas=num_ctas
             or beam_shared_context_variable_width_stream_k.default_num_ctas(),
         )
-    return build_variable_width_metadata(
-        batch=case.batch, req_to_token=case.req_to_token, stream_k_grid=grid
-    )
+    return build_variable_width_metadata(case.batch, stream_k_grid=grid)
 
 
 def forward_variable_width_attention(tensors, metadata):
     """One layer's shared-context attention through serving's entry point, on a
-    case's tensors (or on a graph's own, which carry the same fields). Returns
+    case's tensors (or on a graph's own, which carry the same fields). The kernel
+    is the one the layout was built for: stream-K if it holds a plan. Returns
     [rows, q_heads, head_dim]."""
     num_rows, q_heads, head_dim = tensors.q.shape
+    plan_entries = metadata.parts.plan.numel()
+    stream_k_grid = None
+    if plan_entries:
+        stream_k_grid = StreamKGrid(
+            q_heads=q_heads,
+            num_ctas=plan_entries
+            // beam_shared_context_variable_width_stream_k.plan_len(num_ctas=1),
+        )
     layer = SimpleNamespace(
         layer_id=0,
         tp_q_head_num=q_heads,
@@ -196,13 +203,13 @@ def forward_variable_width_attention(tensors, metadata):
         req_pool_indices=tensors.req_pool_indices,
         seq_lens=tensors.seq_lens,
     )
-    output = shared_context_attention.forward(
+    output = shared_context_attention_variable_width.forward(
         q=tensors.q.view(num_rows, q_heads * head_dim),
         layer=layer,
         forward_batch=forward_batch,
         kv_layers=kv_layers,
-        # The per-width buckets' kernel; a variable-width layout runs its own.
-        shared_context_kernel=None,
+        req_to_token=tensors.req_to_token,
+        stream_k_grid=stream_k_grid,
     )
     return output.view(num_rows, q_heads, head_dim)
 
