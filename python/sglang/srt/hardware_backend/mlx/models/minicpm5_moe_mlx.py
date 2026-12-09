@@ -293,9 +293,7 @@ class MiniCPM5DecoderLayer(nn.Module):
         super().__init__()
         self.self_attn = MiniCPM5Attention(args)
         self.input_layernorm = nn.RMSNorm(args.hidden_size, args.rms_norm_eps)
-        self.post_attention_layernorm = nn.RMSNorm(
-            args.hidden_size, args.rms_norm_eps
-        )
+        self.post_attention_layernorm = nn.RMSNorm(args.hidden_size, args.rms_norm_eps)
         if layer_idx < args.first_k_dense_replace:
             self.mlp = MiniCPM5MLP(args.hidden_size, args.intermediate_size)
         else:
@@ -427,11 +425,7 @@ class Model(nn.Module):
         out = {name: w for name, w in weights.items() if "rotary_emb" not in name}
 
         quant_suffixes = (".scales", ".biases")
-        base_keys = {
-            name
-            for name in out
-            if not name.endswith(quant_suffixes)
-        }
+        base_keys = {name for name in out if not name.endswith(quant_suffixes)}
         expected = self._expected_keys()
         missing = sorted(expected - base_keys)
         unexpected = sorted(k for k in base_keys if k not in expected)

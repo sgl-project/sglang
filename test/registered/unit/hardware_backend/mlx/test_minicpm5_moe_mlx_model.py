@@ -90,11 +90,11 @@ _TINY = dict(
 _TOKENS = [1, 5, 7, 2, 9]
 
 
-def _tiny_args(**overrides) -> "ModelArgs":
+def _tiny_args(**overrides) -> ModelArgs:
     return ModelArgs(**{**_TINY, **overrides})
 
 
-def _tiny_weights(args: "ModelArgs", seed: int = 0) -> dict:
+def _tiny_weights(args: ModelArgs, seed: int = 0) -> dict:
     """A complete MiniCPM5 MoE checkpoint with deterministic values."""
     rng = np.random.default_rng(seed)
 
@@ -106,9 +106,7 @@ def _tiny_weights(args: "ModelArgs", seed: int = 0) -> dict:
 
     weights = {
         "model.embed_tokens.weight": norm((V, hid), 0.5),
-        "model.norm.weight": (1.0 + 0.1 * rng.standard_normal(hid)).astype(
-            np.float32
-        ),
+        "model.norm.weight": (1.0 + 0.1 * rng.standard_normal(hid)).astype(np.float32),
         "lm_head.weight": norm((V, hid), 0.5),
     }
     for i in range(args.num_hidden_layers):
@@ -133,9 +131,7 @@ def _tiny_weights(args: "ModelArgs", seed: int = 0) -> dict:
                     p + "mlp.gate_proj.weight": norm(
                         (args.intermediate_size, hid), 0.2
                     ),
-                    p + "mlp.up_proj.weight": norm(
-                        (args.intermediate_size, hid), 0.2
-                    ),
+                    p + "mlp.up_proj.weight": norm((args.intermediate_size, hid), 0.2),
                     p + "mlp.down_proj.weight": norm(
                         (hid, args.intermediate_size), 0.2
                     ),
@@ -160,7 +156,7 @@ def _tiny_weights(args: "ModelArgs", seed: int = 0) -> dict:
     return weights
 
 
-def _load_mlx_model(args: "ModelArgs", weights: dict) -> "Model":
+def _load_mlx_model(args: ModelArgs, weights: dict) -> Model:
     model = Model(args)
     model.load_weights(
         list(model.sanitize({k: mx.array(v) for k, v in weights.items()}).items())
@@ -169,7 +165,7 @@ def _load_mlx_model(args: "ModelArgs", weights: dict) -> "Model":
     return model
 
 
-def _torch_reference(args: "ModelArgs", weights: dict, tokens) -> np.ndarray:
+def _torch_reference(args: ModelArgs, weights: dict, tokens) -> np.ndarray:
     """Independent PyTorch implementation of the MiniCPM5 MoE decoder."""
     H = args.num_attention_heads
     Hk = args.num_key_value_heads
@@ -220,9 +216,7 @@ def _torch_reference(args: "ModelArgs", weights: dict, tokens) -> np.ndarray:
             )[e].T
             out[rows] += coef[:, None] * down
         routed = out * args.routed_scaling_factor
-        shared = swiglu(
-            x.reshape(-1, args.hidden_size), prefix + "shared_experts."
-        )
+        shared = swiglu(x.reshape(-1, args.hidden_size), prefix + "shared_experts.")
         return (routed + shared).reshape(B, L, -1)
 
     with torch.no_grad():
@@ -263,7 +257,7 @@ def _torch_reference(args: "ModelArgs", weights: dict, tokens) -> np.ndarray:
         return (h @ T("lm_head.weight").T).numpy()
 
 
-def _write_checkpoint(directory: Path, args: "ModelArgs", weights: dict) -> None:
+def _write_checkpoint(directory: Path, args: ModelArgs, weights: dict) -> None:
     config = {
         "model_type": "minicpm5_moe",
         "architectures": ["MiniCPM5MoEForCausalLM"],
@@ -386,9 +380,7 @@ class TestLoader(CustomTestCase):
         self.assertIsInstance(loaded, Model)
         logits = loaded(mx.array([_TOKENS], dtype=mx.int32), cache=None)
         mx.eval(logits)
-        self.assertEqual(
-            tuple(logits.shape), (1, len(_TOKENS), args.vocab_size)
-        )
+        self.assertEqual(tuple(logits.shape), (1, len(_TOKENS), args.vocab_size))
         self.assertTrue(bool(mx.all(mx.isfinite(logits))))
 
     def test_load_config_reads_vendored_model_type(self):
@@ -416,9 +408,7 @@ class TestQuantizedCheckpoint(CustomTestCase):
             if not hasattr(module, "to_quantized"):
                 return False
             return not (
-                path in ("lm_head",)
-                or "embed_tokens" in path
-                or path.endswith(".gate")
+                path in ("lm_head",) or "embed_tokens" in path or path.endswith(".gate")
             )
 
         nn.quantize(model, group_size=32, bits=4, class_predicate=predicate)

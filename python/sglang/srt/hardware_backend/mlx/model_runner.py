@@ -578,9 +578,7 @@ class MlxModelRunner:
         # hook its SDPA to compute in the cache dtype; otherwise MLX promotes
         # the cached prefix back to the model dtype on every call.
         if self._kv_cache_dtype is not None and checkpoint_model_type:
-            install_attention_compute_dtype(
-                checkpoint_model_type, self._kv_cache_dtype
-            )
+            install_attention_compute_dtype(checkpoint_model_type, self._kv_cache_dtype)
 
         # We need the config dict to pass into quantize_model so it knows tied/embedding
         # layout. return_config=True is cheap and ignored when no quantization is requested.
@@ -691,9 +689,7 @@ class MlxModelRunner:
 
     @staticmethod
     def _module_bytes(module: Any) -> int:
-        return sum(
-            p.size * p.itemsize for _, p in tree_flatten(module.parameters())
-        )
+        return sum(p.size * p.itemsize for _, p in tree_flatten(module.parameters()))
 
     def _cast_float_parameters(self, target: mx.Dtype) -> list[str]:
         """Rewrite every float parameter to *target*; returns the old dtypes."""

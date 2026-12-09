@@ -211,9 +211,7 @@ class TestAttentionComputeDtypeHook(CustomTestCase):
         # architecture is registered under that name at load time.
         install_vendored_model_architectures("minicpm5_moe")
         self._original = minicpm5_moe_mlx.scaled_dot_product_attention
-        self._had_marker = hasattr(
-            minicpm5_moe_mlx, "_sglang_attention_compute_dtype"
-        )
+        self._had_marker = hasattr(minicpm5_moe_mlx, "_sglang_attention_compute_dtype")
         self._marker = getattr(
             minicpm5_moe_mlx, "_sglang_attention_compute_dtype", None
         )

@@ -104,9 +104,7 @@ class ContiguousAttentionKVCache:
         B, n_kv_heads, _, head_dim = keys.shape
         dtype = self.dtype if self.dtype is not None else keys.dtype
         self.keys = mx.zeros((B, n_kv_heads, self.max_seq_len, head_dim), dtype=dtype)
-        self.values = mx.zeros(
-            (B, n_kv_heads, self.max_seq_len, head_dim), dtype=dtype
-        )
+        self.values = mx.zeros((B, n_kv_heads, self.max_seq_len, head_dim), dtype=dtype)
 
     @property
     def state(self):

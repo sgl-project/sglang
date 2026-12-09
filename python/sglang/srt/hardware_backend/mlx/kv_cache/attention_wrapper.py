@@ -288,9 +288,7 @@ class MLXAttentionWrapper(nn.Module):
         # fallback path below).  ``kv_pool`` is optional on the rope context,
         # hence the guarded lookup.
         rope_ctx = ctx.aot.rope
-        rope_pool = (
-            getattr(rope_ctx, "kv_pool", None) if rope_ctx is not None else None
-        )
+        rope_pool = getattr(rope_ctx, "kv_pool", None) if rope_ctx is not None else None
         if (
             rope_ctx is not None
             and window is None
@@ -343,12 +341,8 @@ class MLXAttentionWrapper(nn.Module):
 
                 pad = pad_sizes[i]
                 if pad > 0:
-                    k_pad = mx.zeros(
-                        (1, n_kv_heads, pad, head_dim), dtype=k_all.dtype
-                    )
-                    v_pad = mx.zeros(
-                        (1, n_kv_heads, pad, head_dim), dtype=v_all.dtype
-                    )
+                    k_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=k_all.dtype)
+                    v_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=v_all.dtype)
                     k_all = mx.concatenate([k_all, k_pad], axis=2)
                     v_all = mx.concatenate([v_all, v_pad], axis=2)
 

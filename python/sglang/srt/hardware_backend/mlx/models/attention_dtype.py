@@ -105,7 +105,5 @@ def install_attention_compute_dtype(model_type: str, dtype: mx.Dtype) -> bool:
 
     module.scaled_dot_product_attention = cast_scaled_dot_product_attention
     setattr(module, _HOOK_ATTR, dtype)
-    logger.info(
-        "Attention in %s computes in the KV cache dtype %s", module_name, dtype
-    )
+    logger.info("Attention in %s computes in the KV cache dtype %s", module_name, dtype)
     return True
