@@ -104,12 +104,13 @@ def aiter_paged_mqa_logits(
     kv_block_size: int,
     persistent_schedule: torch.Tensor | None = None,
     next_n: int = 1,
-    **grid,
+    chunk_k: int | None = None,
+    waves_per_eu: int | None = None,
 ) -> torch.Tensor:
     """With ``next_n > 1``, rows ``b * next_n + j`` form request ``b``:
     ``seq_lens[b]`` and ``block_tables[b]`` are per request, and row ``j``
-    scores columns ``<= seq_lens[b] - next_n + j``. ``grid``: AITER's grid knobs
-    (``WavePerEU``, ``ChunkK``), the ones the persistent schedule was built with."""
+    scores columns ``<= seq_lens[b] - next_n + j``. ``chunk_k`` and ``waves_per_eu``
+    must match the persistent schedule's; None keeps AITER's default."""
     from aiter.ops.triton.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
 
     q_fp8 = q_fp8.view(-1, next_n, q_fp8.shape[1], q_fp8.shape[2])
@@ -135,13 +136,18 @@ def aiter_paged_mqa_logits(
             if persistent_schedule is None
             else {"PersistentSchedule": persistent_schedule}
         ),
-        **grid,
+        **({} if chunk_k is None else {"ChunkK": chunk_k}),
+        **({} if waves_per_eu is None else {"WavePerEU": waves_per_eu}),
     )
     return logits
 
 
 def aiter_paged_mqa_logits_persistent_schedule(
-    seq_lens: torch.Tensor, max_seq_len: int, **grid
+    seq_lens: torch.Tensor,
+    max_seq_len: int,
+    *,
+    chunk_k: int | None = None,
+    waves_per_eu: int | None = None,
 ) -> torch.Tensor:
     """Work table that splits every row's chunks evenly over the grid by its real length
     (one query row per entry of seq_lens); built on the device, so graph-safe."""
@@ -150,7 +156,12 @@ def aiter_paged_mqa_logits_persistent_schedule(
     )
 
     return deepgemm_fp8_paged_mqa_logits_persistent_schedule(
-        seq_lens.shape[0], 1, seq_lens, max_seq_len, **grid
+        seq_lens.shape[0],
+        1,
+        seq_lens,
+        max_seq_len,
+        **({} if chunk_k is None else {"ChunkK": chunk_k}),
+        **({} if waves_per_eu is None else {"WavePerEU": waves_per_eu}),
     )
 
 
