@@ -194,6 +194,7 @@ _MODEL_NAME_DETECTORS: List[Tuple[str, Callable[[str], bool]]] = []
 # aliases next to the resolver that consumes them so CLI detection and
 # pipeline selection cannot drift apart
 KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
+    "abot-world-0-5-5b-iris": "ABotWorldIrisPipeline",
     "sana-video_2.0": "SanaVideo2Pipeline",
     "sana-video2": "SanaVideo2Pipeline",
     "sana_video2": "SanaVideo2Pipeline",

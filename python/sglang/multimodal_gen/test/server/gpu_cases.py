@@ -569,6 +569,28 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
         run_t2v_input_reference_check=False,
     ),
     DiffusionTestCase(
+        "abot_world_iris_offline",
+        DiffusionServerArgs(
+            model_path="acvlab/ABot-World-0-5-5B-Iris",
+            modality="video",
+            num_gpus=1,
+            text_encoder_cpu_offload=True,
+        ),
+        DiffusionSamplingParams(
+            prompt="The hiker moves forward along the path, then steps to the right.",
+            image_path="https://raw.githubusercontent.com/amap-cvlab/ABot-World/ad97aac0bf68ad3751e8927da2699f42fc5637b7/examples/first_frames/37ff0564314c12d4.png",
+            output_size="384x256",
+            num_frames=25,
+            fps=12,
+            extras={"action_sequence": ["W", "D"], "seed": 42},
+        ),
+        min_input_first_frame_psnr=18.0,
+        run_perf_check=False,
+        run_consistency_check=False,
+        # Iris' native relative-RoPE DiT has no Diffusers component oracle.
+        run_component_accuracy_check=False,
+    ),
+    DiffusionTestCase(
         "lingbot_world_realtime_plastic_beach",
         DiffusionServerArgs(
             model_path="robbyant/lingbot-world-fast-diffusers",
