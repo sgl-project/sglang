@@ -314,7 +314,9 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
         for targets, prefix, wrapped in cases:
             for is_w4a16 in (False, True):
                 with (
-                    self.subTest(targets=sorted(targets), prefix=prefix, w4a16=is_w4a16),
+                    self.subTest(
+                        targets=sorted(targets), prefix=prefix, w4a16=is_w4a16
+                    ),
                     _gpu(lora_target_modules=targets) as modelopt,
                 ):
                     config = _fp4_config(is_w4a16)
