@@ -307,7 +307,7 @@ needs no `parser` feature. `tests/reasoning_parity.rs` and the test in
 `tool_call/models/<model>.rs` and its names in that `models/mod.rs`. A detector
 that overrides the base splitting, as Kimi-K3's does, is its own `ThinkConfig`
 variant. Tool detectors get the request's tools: Qwen3-Coder's types argument
-values by their schemas. Kimi-K3's `auto` tool-call structural tag is in `openai/kimi_k3_tag.rs`;
+values by their schemas. Kimi-K3's `auto` tool-call structural tag is in `openai/tag/kimi_k3.rs`;
 `tests/fixtures/openai_parity/kimi-k3.json` checks it byte for byte.
 
 Pass-through for parsing:
@@ -356,7 +356,8 @@ by the JSON-schema array `get_json_schema_constraint` builds
 as SGLang returns it without a parser. DeepSeek-V4 and V4.1, under their own
 encoding spec, reasoning parser and tool-call parser, constrain a forced call
 or strict tools by xgrammar's `deepseek_v4` / `deepseek_v4_1` model tag
-(`openai/chat/deepseek_tag.rs`). A forced call or strict tools under any other
+(`openai/tag/deepseek.rs`, over the xgrammar formats in
+`openai/tag/mod.rs`). A forced call or strict tools under any other
 tool-call parser or chat encoding spec, and tool schemas with definitions
 nested below their root, are `Unsupported`.
 

@@ -1,16 +1,17 @@
 //! xgrammar's `deepseek_v4` and `deepseek_v4_1` model structural tags
 //! (`get_model_structural_tag`), as `FunctionCallParser.get_structure_constraint`
 //! builds them for a forced call or strict tools under SGLang's DeepSeek
-//! reasoning parser, whose think tokens leave the excludes empty. Dumped as
-//! `StructuralTag.model_dump(by_alias=True)`.
+//! reasoning parser, whose think tokens leave the excludes empty.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::Unsupported;
-use super::tools::{RequestTools, ToolChoice};
+use super::{
+    const_string, json_schema, sequence, structural_tag, tag, tags_with_separator, triggered_tags,
+};
+use crate::openai::Unsupported;
 
 /// One DeepSeek version's DSML spelling.
-struct Dsml {
+pub(in crate::openai) struct Dsml {
     calls_open: &'static str,
     calls_close: &'static str,
     invoke_open: &'static str,
@@ -34,72 +35,82 @@ const V41: Dsml = Dsml {
     style: "deepseek_v4_1_xml",
 };
 
+/// The DSML a DeepSeek tool parser is constrained by, under the encoding spec
+/// and reasoning parser it pairs with; `None` for any other combination.
+pub(in crate::openai) fn deepseek_dsml(
+    tool_parser: Option<&str>,
+    chat_encoding_spec: Option<&str>,
+    reasoning_parser: Option<&str>,
+) -> Option<&'static Dsml> {
+    match (tool_parser?, chat_encoding_spec?, reasoning_parser?) {
+        ("deepseekv4", "dsv4", "deepseek-v4") => Some(&V4),
+        ("deepseekv41", "dsv41", "deepseek-v41") => Some(&V41),
+        _ => None,
+    }
+}
+
+/// The calls a tag allows.
+pub(in crate::openai) enum Calls<'a> {
+    Required,
+    Named(&'a str),
+    Auto,
+}
+
+/// `(name, parameters, strict)` of a declared tool.
+pub(in crate::openai) type Function<'a> = (&'a str, &'a Value, bool);
+
 /// `None` when the tag adds no constraint: `auto` without strict tools.
 ///
 /// # Errors
-/// What this port does not reproduce: strict tools next to non-strict ones,
-/// which recipe rejects for V4.1, `parameters: true`, which Python fails on,
-/// and `$ref`s into the root structure, which `localize_root_refs` rewrites.
-pub(super) fn deepseek_tool_tag(
-    tool_parser: &str,
-    tools: &RequestTools,
+/// Strict tools next to non-strict ones, which recipe rejects, and what this
+/// port does not reproduce: `parameters: true`, which Python fails on, and
+/// `$ref`s into the root structure, which `localize_root_refs` rewrites.
+pub(in crate::openai) fn deepseek_tool_tag(
+    dsml: &Dsml,
+    calls: Calls<'_>,
+    functions: &[Function<'_>],
     parallel_tool_calls: bool,
 ) -> Result<Option<Value>, Unsupported> {
-    let dsml = match tool_parser {
-        "deepseekv4" => &V4,
-        "deepseekv41" => &V41,
-        _ => return Err(Unsupported("tool_parser")),
-    };
-    let functions: Vec<_> = tools.functions().collect();
     let strict = functions.iter().filter(|(_, _, strict)| *strict).count();
     if strict != 0 && strict != functions.len() {
-        return Err(Unsupported("tool_choice"));
+        return Err(Unsupported("invalid_request"));
     }
-    let calls = || -> Result<Value, Unsupported> {
+    let any_calls = || -> Result<Value, Unsupported> {
         let tags = functions
             .iter()
             .map(|&(name, parameters, _)| invoke(dsml, name, parameters))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(json!({
-            "type": "tags_with_separator",
-            "tags": tags,
-            "separator": "",
-            "at_least_one": true,
-            "stop_after_first": !parallel_tool_calls,
-        }))
+            .collect::<Result<_, _>>()?;
+        let mut calls = tags_with_separator(tags, "", true);
+        calls["stop_after_first"] = (!parallel_tool_calls).into();
+        Ok(calls)
     };
-    let format = match &tools.choice {
-        ToolChoice::Required => calls_block(dsml, calls()?),
-        ToolChoice::Named(name) => {
+    let format = match calls {
+        Calls::Required => calls_block(dsml, any_calls()?),
+        Calls::Named(name) => {
             let &(name, parameters, _) = functions
                 .iter()
-                .find(|(declared, _, _)| declared == name)
+                .find(|(declared, _, _)| *declared == name)
                 .ok_or(Unsupported("invalid_request"))?;
             calls_block(dsml, invoke(dsml, name, parameters)?)
         }
-        ToolChoice::Auto if strict > 0 => json!({
-            "type": "triggered_tags",
-            "triggers": [dsml.calls_open],
-            "tags": [{
-                "type": "tag",
-                "begin": format!("{}\n", dsml.calls_open),
-                "content": calls()?,
-                "end": dsml.calls_close,
-            }],
-            "at_least_one": false,
-            "stop_after_first": true,
-            "excludes": [],
-        }),
-        ToolChoice::Auto | ToolChoice::None => return Ok(None),
+        Calls::Auto if strict > 0 => {
+            let open = format!("{}\n", dsml.calls_open);
+            let block = tag(&open, any_calls()?, dsml.calls_close);
+            triggered_tags(&[dsml.calls_open], vec![block], false, true, &[])
+        }
+        Calls::Auto => return Ok(None),
     };
-    Ok(Some(json!({"type": "structural_tag", "format": format})))
+    Ok(Some(structural_tag(format)))
 }
 
 /// The calls block a forced call must open, after the reply's text.
 fn calls_block(dsml: &Dsml, calls: Value) -> Value {
-    let open = json!({"type": "const_string", "value": format!("\n\n{}\n", dsml.calls_open)});
-    let close = json!({"type": "const_string", "value": dsml.calls_close});
-    json!({"type": "sequence", "elements": [open, calls, close]})
+    let open = format!("\n\n{}\n", dsml.calls_open);
+    sequence(vec![
+        const_string(&open),
+        calls,
+        const_string(dsml.calls_close),
+    ])
 }
 
 /// A tool without parameters takes any arguments.
@@ -109,19 +120,12 @@ fn invoke(dsml: &Dsml, name: &str, parameters: &Value) -> Result<Value, Unsuppor
         Value::Object(_) if !has_root_structure_ref(parameters) => parameters.clone(),
         _ => return Err(Unsupported("tool_definition")),
     };
-    Ok(json!({
-        "type": "tag",
-        "begin": format!("{}\"{name}\">\n", dsml.invoke_open),
-        "content": {
-            "type": "json_schema",
-            "json_schema": schema,
-            "style": dsml.style,
-            "any_order": false,
-            "max_whitespace_cnt": null,
-            "excludes": [],
-        },
-        "end": dsml.invoke_close,
-    }))
+    let begin = format!("{}\"{name}\">\n", dsml.invoke_open);
+    Ok(tag(
+        &begin,
+        json_schema(schema, dsml.style),
+        dsml.invoke_close,
+    ))
 }
 
 /// `is_root_structure_ref` anywhere in `schema`.
@@ -145,22 +149,24 @@ fn has_root_structure_ref(schema: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
-
-    fn request(tools: Value, choice: Value) -> RequestTools {
-        let raw = json!({"tools": tools, "tool_choice": choice});
-        RequestTools::parse(raw.as_object().unwrap())
-            .unwrap()
-            .unwrap()
-    }
-
-    fn tool(name: &str, parameters: Value, strict: bool) -> Value {
-        json!({"type": "function", "function": {"name": name, "parameters": parameters, "strict": strict}})
-    }
 
     fn city() -> Value {
         json!({"type": "object", "properties": {"city": {"type": "string"}},
             "required": ["city"], "additionalProperties": false})
+    }
+
+    fn format(
+        dsml: &Dsml,
+        calls: Calls<'_>,
+        functions: &[Function<'_>],
+        parallel: bool,
+    ) -> Option<Value> {
+        deepseek_tool_tag(dsml, calls, functions, parallel)
+            .unwrap()
+            .map(|tag| tag["format"].clone())
     }
 
     /// `parallel_tool_calls: false` limits a required choice and strict `auto`
@@ -168,36 +174,27 @@ mod tests {
     /// tools adds nothing. Shapes from `get_structure_constraint` in Python.
     #[test]
     fn tags_follow_the_choice_as_xgrammar_builds_them() {
-        let two = json!([tool("a", city(), false), tool("b", city(), false)]);
-        let tag = |tools: &Value, choice: Value, parallel| {
-            deepseek_tool_tag("deepseekv41", &request(tools.clone(), choice), parallel)
-                .unwrap()
-                .map(|tag| tag["format"].clone())
-        };
+        let city = city();
+        let two = [("a", &city, false), ("b", &city, false)];
         for parallel in [true, false] {
-            let required = tag(&two, json!("required"), parallel).unwrap();
+            let required = format(&V41, Calls::Required, &two, parallel).unwrap();
             assert_eq!(required["elements"][1]["stop_after_first"], !parallel);
             assert_eq!(required["elements"][0]["value"], "\n\n<｜DSML｜ calls>\n");
-            let named = tag(&two, json!({"function": {"name": "b"}}), parallel).unwrap();
+            let named = format(&V41, Calls::Named("b"), &two, parallel).unwrap();
             assert_eq!(
                 named["elements"][1]["begin"],
                 "<｜DSML｜ invoke name=\"b\">\n"
             );
         }
-        let strict = json!([tool("a", city(), true)]);
-        let auto = tag(&strict, json!("auto"), false).unwrap();
+        let auto = format(&V41, Calls::Auto, &[("a", &city, true)], false).unwrap();
         assert_eq!(auto["stop_after_first"], true);
         assert_eq!(auto["tags"][0]["content"]["stop_after_first"], true);
-        assert_eq!(tag(&two, json!("auto"), true), None);
+        assert_eq!(format(&V41, Calls::Auto, &two, true), None);
     }
 
     #[test]
     fn v4_spells_its_dsml() {
-        let tools = request(json!([tool("a", Value::Null, false)]), json!("required"));
-        let format = deepseek_tool_tag("deepseekv4", &tools, true)
-            .unwrap()
-            .unwrap()["format"]
-            .clone();
+        let format = format(&V4, Calls::Required, &[("a", &Value::Null, false)], true).unwrap();
         assert_eq!(format["elements"][0]["value"], "\n\n<｜DSML｜tool_calls>\n");
         let invoke = &format["elements"][1]["tags"][0];
         assert_eq!(invoke["content"]["style"], "deepseek_xml");
@@ -205,23 +202,33 @@ mod tests {
     }
 
     #[test]
+    fn only_matching_parsers_take_the_tag() {
+        assert!(deepseek_dsml(Some("deepseekv41"), Some("dsv41"), Some("deepseek-v41")).is_some());
+        assert!(deepseek_dsml(Some("deepseekv41"), Some("dsv4"), Some("deepseek-v41")).is_none());
+        assert!(deepseek_dsml(Some("deepseekv4"), Some("dsv4"), None).is_none());
+    }
+
+    #[test]
     fn what_python_rewrites_or_rejects_is_refused() {
-        let mixed = json!([tool("a", city(), true), tool("b", city(), false)]);
+        let city = city();
         let root_ref = json!({"type": "object", "properties": {"a": {"$ref": "#/properties/b"}, "b": {"type": "string"}}});
         let pool_ref = json!({"type": "object", "properties": {"a": {"$ref": "#/$defs/A"}},
             "$defs": {"A": {"type": "string"}}});
-        let refused = |tools: Value| {
-            deepseek_tool_tag("deepseekv41", &request(tools, json!("required")), true).err()
+        let refused = |functions: &[Function<'_>]| {
+            deepseek_tool_tag(&V41, Calls::Required, functions, true).err()
         };
-        assert_eq!(refused(mixed), Some(Unsupported("tool_choice")));
         assert_eq!(
-            refused(json!([tool("a", json!(true), false)])),
+            refused(&[("a", &city, true), ("b", &city, false)]),
+            Some(Unsupported("invalid_request"))
+        );
+        assert_eq!(
+            refused(&[("a", &json!(true), false)]),
             Some(Unsupported("tool_definition"))
         );
         assert_eq!(
-            refused(json!([tool("a", root_ref, false)])),
+            refused(&[("a", &root_ref, false)]),
             Some(Unsupported("tool_definition"))
         );
-        assert_eq!(refused(json!([tool("a", pool_ref, false)])), None);
+        assert_eq!(refused(&[("a", &pool_ref, false)]), None);
     }
 }
