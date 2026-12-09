@@ -5143,6 +5143,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         use_dsa: bool = False,
         override_kv_cache_dim: Optional[int] = None,
         dcp_replicated: bool = False,
+        rocm_fp8_cast_on_write: bool = False,
     ):
         super().__init__(
             size,
@@ -5159,15 +5160,14 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         self.qk_rope_head_dim = qk_rope_head_dim
         self.use_dsa = use_dsa
         self.dcp_replicated = dcp_replicated
-        # SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE: a non-DSA raw-fp8 pool (the
-        # DFLASH draft KV) casts bf16 rows to fp8 inside the write kernel.
-        # Out-of-range values saturate there, where the torch cast ahead of the
-        # scatter writes NaN.
+        # A non-DSA raw-fp8 pool built with rocm_fp8_cast_on_write casts bf16 rows to
+        # fp8 inside the write kernel. Out-of-range values saturate there, where the
+        # torch cast ahead of the scatter writes NaN.
         self.rocm_fp8_cast_on_write = (
-            is_hip()
+            rocm_fp8_cast_on_write
+            and is_hip()
             and not use_dsa
             and dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-            and envs.SGLANG_OPT_DFLASH_DRAFT_KV_FP8_CAST_ON_WRITE.get()
         )
         self.dsa_kv_cache_store_fp8 = (
             use_dsa
