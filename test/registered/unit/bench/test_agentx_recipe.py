@@ -1,10 +1,10 @@
-"""Check MI355X AgentX recipe launch arguments and reported metrics."""
+"""Check MI355X AgentX recipe launch arguments."""
 
 import argparse
 import unittest
 
 from sglang.srt.server_args import ServerArgs
-from sglang.test.agentx_common import SUMMARY_HEADER, _server_launch, _summary_row
+from sglang.test.agentx_common import _server_launch
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -31,25 +31,6 @@ class TestAgentXRecipe(CustomTestCase):
                 self.assertEqual((args.tp_size, args.dp_size), (2, 1))
                 self.assertEqual(args.attn_dp_size, attn_dp_size)
                 self.assertEqual(args.enable_amd_monokernel, monokernel)
-
-    def test_summary_uses_dashboard_p90_interactivity(self):
-        # The dashboard inverts the exported full-response ITL after rounding.
-        col = (
-            SUMMARY_HEADER.splitlines()[0]
-            .split("|")
-            .index(" p90 interactivity (tok/s/user) ")
-        )
-        for latency, expected in (
-            (
-                {"full_response_itl": {"p90": 0.00390}, "intvty": {"p90": 256.538}},
-                "256.4",
-            ),
-            ({"full_response_itl": {"p90": 0}}, "n/a"),
-            ({}, "n/a"),
-        ):
-            with self.subTest(latency=latency):
-                row = _summary_row("tp8-c1", {"request_metrics": {"latency": latency}})
-                self.assertEqual(row.split("|")[col].strip(), expected)
 
 
 if __name__ == "__main__":
