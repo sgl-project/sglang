@@ -56,13 +56,13 @@ def _ctx_kv_write_fp8_kernel(
     R: tl.constexpr,
     P: tl.constexpr,
     BLOCK: tl.constexpr,
-    WORLD: tl.constexpr = 1,
-    RANK: tl.constexpr = 0,
+    DCP_WORLD_SIZE: tl.constexpr,
+    DCP_RANK: tl.constexpr,
 ):
     # set_mla_kv_buffer_fp8_quant_kernel (BLOCK 128) for every layer, at
     # set_mla_kv_buffer_prefix_valid's locs: column j of row b is written while
     # j < commit_lens[b]; the rest, like the reserved slot 0, is skipped. A
-    # DCP-sharded pool (WORLD > 1) stores loc on rank loc % WORLD, row loc // WORLD.
+    # DCP-sharded pool stores loc on rank loc % DCP_WORLD_SIZE, row loc // DCP_WORLD_SIZE.
     row = tl.program_id(0)
     blk = tl.program_id(1)
     layer = tl.program_id(2).to(tl.int64)
@@ -71,8 +71,8 @@ def _ctx_kv_write_fp8_kernel(
     commit = tl.load(commit_ptr + b)
     loc = tl.load(loc2d_ptr + b * W + j).to(tl.int64)
     loc = tl.where(j < commit, loc, 0)
-    if (loc != 0) & (loc % WORLD == RANK):
-        loc = loc // WORLD
+    if (loc != 0) & (loc % DCP_WORLD_SIZE == DCP_RANK):
+        loc = loc // DCP_WORLD_SIZE
         dst = tl.load(buf_ptrs + layer).to(tl.pointer_type(tl.float8e4nv))
         base = blk * BLOCK
         offs = base + tl.arange(0, BLOCK)
@@ -126,6 +126,6 @@ def write_ctx_kv_fp8(
         R=R,
         P=P,
         BLOCK=BLOCK,
-        WORLD=dcp_world_size,
-        RANK=dcp_rank,
+        DCP_WORLD_SIZE=dcp_world_size,
+        DCP_RANK=dcp_rank,
     )

@@ -66,6 +66,8 @@ class MlaContextKV:
         self._pool_takes_fused_write = False
         self._layer_buffer_ptrs: Optional[torch.Tensor] = None
         self._layer_buffer_stride = 0
+        self._dcp_world_size = 1
+        self._dcp_rank = 0
 
     @classmethod
     def for_worker(cls, worker) -> Optional["MlaContextKV"]:
@@ -188,10 +190,10 @@ class MlaContextKV:
                         device=first.device,
                     )
                     self._layer_buffer_stride = first.stride(0)
-                    # the pool's owner rule (_write_mla_kv_buffer): rank loc % span
-                    self._dcp_world = pool._write_loc_dcp_span
+                    # the owner rule of the per-layer cast-on-write it replaces
+                    self._dcp_world_size = pool._write_loc_dcp_span
                     self._dcp_rank = (
-                        get_parallel().attn_dcp_rank if self._dcp_world > 1 else 0
+                        get_parallel().attn_dcp_rank if self._dcp_world_size > 1 else 0
                     )
             self._pool_takes_fused_write = fusable
             if get_parallel().tp_rank == 0:
@@ -219,6 +221,6 @@ class MlaContextKV:
             k_pe,
             cache_loc_2d,
             commit_lens,
-            dcp_world_size=self._dcp_world,
+            dcp_world_size=self._dcp_world_size,
             dcp_rank=self._dcp_rank,
         )
