@@ -36,6 +36,7 @@ def launch_server(
     """
     from sglang.srt.entrypoints.http_server import (
         _execute_server_warmup,
+        _limit_tokenizer_intra_op_threads,
         _reserve_http_socket,
         _setup_and_run_http_server,
     )
@@ -45,6 +46,7 @@ def launch_server(
         execute_warmup_func = _execute_server_warmup
 
     reserved_socket = _reserve_http_socket(server_args)
+    _limit_tokenizer_intra_op_threads()
     port_args = None
     try:
         (
