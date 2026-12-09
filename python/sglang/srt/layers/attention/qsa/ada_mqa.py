@@ -41,6 +41,8 @@ def _prefill(Q,K,A,Z,Y,M,N,H:tl.constexpr,D:tl.constexpr,qs0:tl.constexpr,qs1:tl
 def prefill(q,k,a,z,scale=None):
     m,h,d=q.shape
     n=k.size(0)
+    a=a.to(device=q.device,dtype=torch.int32).contiguous()
+    z=z.to(device=q.device,dtype=torch.int32).contiguous()
     y=torch.empty((m,n),device=q.device,dtype=torch.float32)
     _prefill[(triton.cdiv(m,32//h),triton.cdiv(n,64))](q,k,a,z,y,m,n,h,d,q.stride(0),q.stride(1),k.stride(0),1/(scale or math.sqrt(d)))
     return y
