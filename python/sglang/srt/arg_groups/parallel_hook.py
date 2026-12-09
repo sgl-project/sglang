@@ -263,18 +263,19 @@ def handle_lm_head_vp(server_args: Any):
     )
     if size < 1 or cfg.tp_size % size != 0:
         raise ValueError(
-            f"--lm-head-vp-size ({size}) must be a positive divisor of the TP size "
-            f"({cfg.tp_size})."
+            f"--lm-head-vp-size ({size}) must be a positive number that divides "
+            f"the TP size ({cfg.tp_size})."
         )
     if replica_size % size != 0 and size % replica_size != 0:
         raise ValueError(
-            f"--lm-head-vp-size ({size}) must divide or be a multiple of the "
-            f"attention replica size ({replica_size}, attention TP x CP)."
+            f"--lm-head-vp-size ({size}) must divide or be a multiple of "
+            f"attention TP x attention CP ({replica_size})."
         )
     if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
         raise ValueError(
             "--lm-head-vp-size currently requires a DeepSeek-V4 model configuration."
         )
+    # TODO(kpham-sgl): Extend VP to other architectures by picking the group in ParallelLMHead.
     model_arch = model_config_of(server_args).hf_config.architectures[0]
     if model_arch != "DeepseekV4ForCausalLM":
         raise ValueError("--lm-head-vp-size currently supports only DeepSeek-V4.")

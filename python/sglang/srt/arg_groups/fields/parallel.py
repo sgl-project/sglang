@@ -228,10 +228,12 @@ class Parallel(msgspec.Struct):
     ] = None
     lm_head_vp_size: A[
         int,
-        "Shard the LM head over contiguous groups of this many ranks (currently "
-        "DeepSeek-V4 only). Must divide the TP size and be a divisor or multiple "
-        "of the attention replica size (attention TP x CP); a group wider than one "
-        "replica gathers hidden states from the other replicas. 1 disables it.",
+        "Split the LM head's vocabulary across groups of this many consecutive "
+        "GPUs, so each GPU holds and computes only its slice. Currently "
+        "DeepSeek-V4 only. Must divide the TP size, and must divide or be a "
+        "multiple of attention TP x attention CP. A larger value makes each "
+        "group span several attention DP replicas, which then exchange hidden "
+        "states. Default 1 (off).",
     ] = 1
     enable_attn_tp_input_scattered: A[
         bool,
