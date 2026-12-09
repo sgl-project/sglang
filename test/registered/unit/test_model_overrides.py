@@ -19,6 +19,7 @@ from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.arg_groups import model_override_base as base_module
+from sglang.srt.arg_groups import overrides as overrides_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
@@ -2532,6 +2533,8 @@ class TestDeepSeekV4Bf16CacheValidation(CustomTestCase):
             enable_bf16_indexer=False,
             enable_deepseek_v4_fp4_indexer=False,
             dsv4_attn_backend="flashmla",
+            dsv4_prefill_backend="auto",
+            enable_two_batch_overlap=False,
             speculative_algorithm=None,
             disaggregation_mode="null",
             enable_hierarchical_cache=False,
@@ -2578,6 +2581,22 @@ class TestDeepSeekV4Bf16CacheValidation(CustomTestCase):
             kv_cache_dtype="bfloat16",
         )
 
+    def test_bf16_alias_resolves_to_bfloat16(self):
+        """--kv-cache-dtype bf16 is a CLI choice and must select the BF16 rows
+        like bfloat16, the spelling the pool and this validator compare against,
+        instead of failing the dtype assertion at startup."""
+        view = SimpleNamespace(kv_cache_dtype="bf16", device="cuda")
+        hf_config = SimpleNamespace(architectures=["NexN3ForCausalLM"])
+        with patch.object(
+            overrides_module,
+            "model_config_of",
+            return_value=SimpleNamespace(hf_config=hf_config),
+        ):
+            self.assertEqual(
+                overrides_module._deepseek_v4_kv_cache_dtype(view),
+                {"kv_cache_dtype": "bfloat16"},
+            )
+
     def test_bf16_main_kv_refuses_readers_of_the_fp8_rows(self):
         main_kv_only = (
             ("--dsv4-attn-backend trtllm", dict(dsv4_attn_backend="trtllm")),
@@ -2585,6 +2604,13 @@ class TestDeepSeekV4Bf16CacheValidation(CustomTestCase):
                 "--dsv4-attn-backend flashmla_mega",
                 dict(dsv4_attn_backend="flashmla_mega"),
             ),
+            # Otherwise accepted and never run: the BF16 extend path has one kernel.
+            (
+                "--dsv4-prefill-backend cutedsl_h16",
+                dict(dsv4_prefill_backend="cutedsl_h16"),
+            ),
+            # Each TBO child backend would pin a decode workspace the budget omits.
+            ("two-batch overlap", dict(enable_two_batch_overlap=True)),
             # The late-layer tail would send extend rows to the per-query gather.
             ("SWA bounded replay", dict(enable_decoder_swa_bounded_replay=True)),
             ("SWA bounded replay", dict(enable_encoder_swa_bounded_replay=True)),

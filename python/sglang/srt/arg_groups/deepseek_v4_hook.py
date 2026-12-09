@@ -328,9 +328,16 @@ def _validate_bf16_main_kv(cfg, hf_config) -> None:
         unsupported.append("SM120")
     if cfg.dsv4_attn_backend in ("trtllm", "flashmla_mega"):
         unsupported.append(f"--dsv4-attn-backend {cfg.dsv4_attn_backend}")
+    if cfg.dsv4_prefill_backend == "cutedsl_h16":
+        # The BF16 extend path always attends with flash_mla_sparse_fwd.
+        unsupported.append("--dsv4-prefill-backend cutedsl_h16")
     unsupported += _features_on_fp8_cache_rows(cfg)
     if cfg.enable_encoder_swa_bounded_replay or cfg.enable_decoder_swa_bounded_replay:
         unsupported.append("SWA bounded replay")
+    if cfg.enable_two_batch_overlap:
+        # Each TBO child backend pins its own decode gather workspace;
+        # DSV4PoolConfigurator sets aside one.
+        unsupported.append("two-batch overlap")
     kv_layout = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
     if kv_layout != "v4":
         # The BF16 rows are written under the V4 layout alone, and "auto" picks a
