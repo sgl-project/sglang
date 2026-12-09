@@ -2,6 +2,7 @@
 title: Nemotron3-Nano
 metatags:
     description: "Deploy NVIDIA Nemotron3-Nano 30B hybrid LLM with SGLang - MoE, Mamba2, and attention layers with BF16/FP8 precision options."
+modalities: [text]
 ---
 
 import { Nemotron3NanoDeployment } from '/src/snippets/autoregressive/nemotron3-nano-deployment.jsx';
