@@ -11,6 +11,7 @@ from sglang.srt.speculative import spec_utils, token_frequency
 from sglang.srt.speculative.token_frequency import (
     blend_prior,
     build_token_map,
+    check_record_tokenizer,
     count_outputs,
     iter_request_dump_outputs,
     iter_request_log_outputs,
@@ -19,6 +20,7 @@ from sglang.srt.speculative.token_frequency import (
     map_coverage,
     merge_records,
     output_token_ids,
+    request_beam_width,
     token_map_from_record,
     tokenizer_fingerprint,
     tokenizer_special_ids,
@@ -28,13 +30,19 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _out(ids, completion_tokens=None):
-    meta = {} if completion_tokens is None else {"completion_tokens": completion_tokens}
+def _out(ids, completion_tokens=None, finish="stop"):
+    meta = {"finish_reason": {"type": finish}}
+    if completion_tokens is not None:
+        meta["completion_tokens"] = completion_tokens
     return {"output_ids": ids, "meta_info": meta}
 
 
 def _beam_out(*seqs):
     return {"beam_results": [{"output_ids": s} for s in seqs]}
+
+
+def _req(**params):
+    return SimpleNamespace(sampling_params=params)
 
 
 def _hf_tokenizer(vocab=("a", "b", "c"), special=(3,)):
@@ -45,9 +53,15 @@ def _hf_tokenizer(vocab=("a", "b", "c"), special=(3,)):
     )
 
 
+def _tiktoken(ranks, special=None, name="enc"):
+    encoding = SimpleNamespace(
+        name=name, _mergeable_ranks=ranks, _special_tokens=special or {"<|eos|>": 9}
+    )
+    return SimpleNamespace(tokenizer=encoding, eos_token_id=9, bos_token_id=None)
+
+
 def test_output_ids_cover_beams_and_reject_partial_outputs():
     assert output_token_ids(_out([4, 5], 2)) == [[4, 5]]
-    # Beam search: every returned sequence, from the dump's or the log's layout.
     assert output_token_ids(_beam_out([6, 6], [7])) == [[6, 6], [7]]
     logged = {
         "output_ids": [6, 6],
@@ -60,33 +74,69 @@ def test_output_ids_cover_beams_and_reject_partial_outputs():
     assert output_token_ids({"text": "x"}) is None
 
 
-def test_count_outputs_reports_what_it_skipped():
-    outs = [_out([1, 1, 3], 3), _out([9, 2], 2), _out([5], 4), {"embedding": [0.1]}]
-    counts, stats = count_outputs(outs, vocab_size=8)
-    assert counts.tolist() == [0, 2, 1, 1, 0, 0, 0, 0]  # id 9 is outside the vocabulary
-    assert (stats.requests, stats.tokens) == (2, 4)
-    assert (stats.skipped_partial, stats.skipped_no_ids) == (1, 1)
+def test_beam_width_comes_from_the_request_or_the_server_defaults():
+    assert request_beam_width(_req(beam_width=4)) == 4
+    assert request_beam_width({"sampling_params": {"beam_width": 2}}) == 2
+    assert request_beam_width(_req(temperature=0)) == 1
+    assert request_beam_width(_req(temperature=0), {"beam_width": 2}) == 2
+    # The request's own value wins over the server default.
+    assert request_beam_width(_req(beam_width=1), {"beam_width": 2}) == 1
+
+
+def test_count_skips_aborted_requests_and_beam_groups_without_results():
+    items = [
+        (_req(), _out([1, 1, 3], 3), None),
+        (_req(), _out([9, 2], 2), None),  # id 9 is outside the vocabulary
+        (_req(), _out([5], 4), None),  # partial
+        (_req(), {"embedding": [0.1]}, None),  # no output ids
+        (_req(), _out([4, 4], 2, finish="abort"), None),  # aborted
+        # beam_width from preferred_sampling_params, group aborted: placeholders
+        (_req(), _out([0, 0], 2), {"beam_width": 2}),
+        (_req(), _beam_out([6], [7]), {"beam_width": 2}),
+    ]
+    counts, stats = count_outputs(items, vocab_size=8)
+    assert counts.tolist() == [0, 2, 1, 1, 0, 0, 1, 1]
+    assert (stats.requests, stats.tokens) == (3, 6)
+    assert (stats.skipped_aborted, stats.skipped_partial, stats.skipped_no_ids) == (
+        2,
+        1,
+        1,
+    )
+    # Without per-source defaults, the CLI's --preferred-sampling-params applies.
+    counts, stats = count_outputs(
+        [(_req(), _out([0, 0], 2), None)], 8, {"beam_width": 2}
+    )
+    assert counts.sum() == 0 and stats.skipped_aborted == 1
 
 
 def test_reads_request_dumps_and_json_request_logs(tmp_path):
     dump_dir = tmp_path / "dumps"
     dump_dir.mkdir()
+    server_args = {"preferred_sampling_params": json.dumps({"beam_width": 2})}
     for name, out in (("a.pkl", _out([1, 2], 2)), ("b.pkl", _beam_out([3], [4]))):
         with open(dump_dir / name, "wb") as f:
-            pickle.dump({"requests": [(None, out, 0.0, 1.0)]}, f)
-    assert [
-        output_token_ids(o) for o in iter_request_dump_outputs([str(dump_dir)])
-    ] == [[[1, 2]], [[3], [4]]]
+            pickle.dump(
+                {"server_args": server_args, "requests": [(None, out, 0.0, 1.0)]}, f
+            )
+    items = list(iter_request_dump_outputs([str(dump_dir)]))
+    assert [output_token_ids(o) for _, o, _ in items] == [[[1, 2]], [[3], [4]]]
+    assert all(d == {"beam_width": 2} for _, _, d in items)
 
     log = tmp_path / "server.log"
-    finished = {"event": "request.finished", "rid": "r", "out": _out([7, 7], 2)}
+    finished = {
+        "event": "request.finished",
+        "obj": {"rid": "r"},
+        "out": _out([7, 7], 2),
+    }
     received = {"event": "request.received", "rid": "r", "obj": {}}
     log.write_text(
         "plain text line\n"
         f"[2026-12-09 10:00:00] {json.dumps(received)}\n"
         f"[2026-12-09 10:00:01] {json.dumps(finished)}\n"
     )
-    assert list(iter_request_log_outputs([str(log)])) == [finished["out"]]
+    assert list(iter_request_log_outputs([str(log)])) == [
+        (finished["obj"], finished["out"], None)
+    ]
 
 
 def test_special_ids_include_added_and_tiktoken_tokens():
@@ -95,19 +145,28 @@ def test_special_ids_include_added_and_tiktoken_tokens():
     )
     assert tokenizer_special_ids(hf) == [0, 2, 7]
     assert tokenizer_special_ids(None) == []
-    tiktoken_like = SimpleNamespace(
-        tokenizer=SimpleNamespace(_special_tokens={"<|eos|>": 9, "<|sep|>": 10}),
-        eos_token_id=9,
-        bos_token_id=None,
-        additional_stop_token_ids=[11],
-    )
+    tiktoken_like = _tiktoken({b"a": 0}, {"<|eos|>": 9, "<|sep|>": 10})
+    tiktoken_like.additional_stop_token_ids = [11]
     assert tokenizer_special_ids(tiktoken_like) == [9, 10, 11]
 
 
-def test_fingerprint_tells_tokenizers_apart():
+def test_fingerprint_follows_the_id_assignment_not_names():
     a = tokenizer_fingerprint(_hf_tokenizer(("a", "b")))
     assert a == tokenizer_fingerprint(_hf_tokenizer(("a", "b")))
     assert a != tokenizer_fingerprint(_hf_tokenizer(("b", "a")))
+    ranks = {b"x": 0, b"y": 1}
+    t = tokenizer_fingerprint(_tiktoken(ranks, name="/mnt/a/tok.json"))
+    assert t == tokenizer_fingerprint(_tiktoken(dict(ranks), name="/mnt/b/tok.json"))
+    assert t != tokenizer_fingerprint(_tiktoken({b"x": 1, b"y": 0}))
+    assert t != tokenizer_fingerprint(_tiktoken(ranks, {"<|eos|>": 10}))
+
+
+def test_record_must_match_the_target_tokenizer():
+    tok = _hf_tokenizer(("a", "b"))
+    record = make_record(torch.tensor([1, 2]), [], tokenizer_fingerprint(tok))
+    check_record_tokenizer(record, tok)
+    with pytest.raises(ValueError, match="wrong rows"):
+        check_record_tokenizer(record, _hf_tokenizer(("b", "a")))
 
 
 def test_map_keeps_specials_then_frequency_then_lowest_unused_ids():
@@ -134,20 +193,38 @@ def test_record_map_clamps_to_the_vocabulary_and_checks_the_target():
         token_map_from_record(record, 2, vocab_size=32000)
 
 
-def test_speculative_token_map_accepts_a_record_and_validates_both_ends(tmp_path):
+def test_speculative_token_map_loads_records_and_plain_lists(tmp_path):
+    tok = _hf_tokenizer(("a", "b", "c", "d", "e"))
     record_path = str(tmp_path / "record.pt")
-    torch.save(make_record(torch.tensor([0, 9, 0, 4, 1]), [0]), record_path)
+    torch.save(
+        make_record(torch.tensor([0, 9, 0, 4, 1]), [0], tokenizer_fingerprint(tok)),
+        record_path,
+    )
     plain_path = str(tmp_path / "plain.pt")
     torch.save([3, 1], plain_path)
     spec = SimpleNamespace(speculative_token_map_size=3, speculative_eagle_topk=2)
-    with mock.patch.object(spec_utils, "get_spec", return_value=spec):
+    with (
+        mock.patch.object(spec_utils, "get_spec", return_value=spec),
+        mock.patch.object(spec_utils, "load_server_tokenizer", return_value=tok),
+    ):
         assert spec_utils.load_token_map(record_path, 5).tolist() == [0, 1, 3]
         assert spec_utils.load_token_map(plain_path, 5).tolist() == [3, 1]
+        # A record selecting the whole vocabulary means no token map at all.
+        spec.speculative_token_map_size = 65536
+        assert spec_utils.load_token_map(record_path, 5) is None
+        spec.speculative_token_map_size = 3
         with pytest.raises(ValueError, match="outside"):
             spec_utils.load_token_map(plain_path, 2)
         spec.speculative_eagle_topk = 4
         with pytest.raises(ValueError, match="top-k"):
             spec_utils.load_token_map(plain_path, 5)
+    other = _hf_tokenizer(("e", "d", "c", "b", "a"))
+    with (
+        mock.patch.object(spec_utils, "get_spec", return_value=spec),
+        mock.patch.object(spec_utils, "load_server_tokenizer", return_value=other),
+    ):
+        with pytest.raises(ValueError, match="wrong rows"):
+            spec_utils.load_token_map(record_path, 5)
 
 
 def test_records_merge_and_blend_only_within_one_tokenizer():
@@ -157,7 +234,6 @@ def test_records_merge_and_blend_only_within_one_tokenizer():
     assert merged["counts"].tolist() == [0, 3, 0, 5, 0, 0]
     assert merged["special_ids"].tolist() == [0, 2]
     prior = make_record(torch.tensor([0, 0, 0, 0, 0, 100]), [], "tok")
-    # The prior's only token now outranks both recorded ones.
     assert token_map_from_record(blend_prior(merged, prior, 1.0), 3).tolist() == [
         0,
         2,
@@ -178,7 +254,10 @@ def test_cli_writes_a_record_from_dumps_logs_and_records(tmp_path):
         pickle.dump({"requests": [(None, _out([1, 2, 2], 3), 0.0, 1.0)]}, f)
     log = tmp_path / "l.log"
     log.write_text(
-        json.dumps({"event": "request.finished", "out": _out([4], 1)}) + "\n"
+        json.dumps({"event": "request.finished", "obj": {}, "out": _out([4], 1)})
+        + "\n"
+        + json.dumps({"event": "request.finished", "obj": {}, "out": _out([0, 0], 2)})
+        + "\n"
     )
     old = tmp_path / "old.pt"
     tok = _hf_tokenizer(special=(5,))
@@ -202,14 +281,40 @@ def test_cli_writes_a_record_from_dumps_logs_and_records(tmp_path):
                 str(log),
                 "--records",
                 str(old),
+                "--preferred-sampling-params",
+                '{"beam_width": 2}',
                 "--output",
                 out,
             ]
         )
     record = load_record(out)
-    assert record["counts"].tolist() == [0, 1, 2, 7, 1, 0]
+    # The dump carries no server defaults, so the CLI's beam_width=2 marks every
+    # request as a beam group without results; only the old record remains.
+    assert record["counts"].tolist() == [0, 0, 0, 7, 0, 0]
+    out2 = str(tmp_path / "record2.pt")
+    with mock.patch(
+        "sglang.srt.hf_transformers.tokenizer.get_tokenizer", return_value=tok
+    ):
+        token_frequency.main(
+            [
+                "--model-path",
+                "m",
+                "--vocab-size",
+                "6",
+                "--request-dumps",
+                str(dump),
+                "--request-logs",
+                str(log),
+                "--records",
+                str(old),
+                "--output",
+                out2,
+            ]
+        )
+    record = load_record(out2)
+    assert record["counts"].tolist() == [2, 1, 2, 7, 1, 0]
     assert record["special_ids"].tolist() == [5]
-    assert token_map_from_record(record, 3).tolist() == [2, 3, 5]
+    assert token_map_from_record(record, 3).tolist() == [0, 3, 5]
 
 
 def test_load_record_rejects_other_files(tmp_path):

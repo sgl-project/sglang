@@ -47,7 +47,9 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.token_frequency import (
+    check_record_tokenizer,
     is_token_frequency_record,
+    load_server_tokenizer,
     token_map_from_record,
 )
 from sglang.srt.utils import (
@@ -736,7 +738,9 @@ def generate_simulated_accept_index_device(
 
 def load_token_map(
     token_map_path: str, vocab_size: Optional[int] = None
-) -> torch.Tensor:
+) -> Optional[torch.Tensor]:
+    """The draft's token table, or None when a token frequency record selects the
+    whole vocabulary (the caller then takes its no-map path)."""
     if not os.path.exists(token_map_path):
         repo_id = os.path.dirname(token_map_path)
         file_name = os.path.basename(token_map_path)
@@ -765,6 +769,15 @@ def load_token_map(
     hot_token_id = torch.load(token_map_path, weights_only=True)
     spec = get_spec()
     if is_token_frequency_record(hot_token_id):
+        check_record_tokenizer(hot_token_id, load_server_tokenizer())
+        if spec.speculative_token_map_size >= hot_token_id["counts"].numel():
+            logger.info(
+                "--speculative-token-map-size %d covers the whole %d-id vocabulary; "
+                "drafting without a token map.",
+                spec.speculative_token_map_size,
+                hot_token_id["counts"].numel(),
+            )
+            return None
         ids = token_map_from_record(
             hot_token_id, spec.speculative_token_map_size, vocab_size
         )

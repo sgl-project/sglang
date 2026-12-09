@@ -42,6 +42,7 @@ class CountStats:
     tokens: int = 0
     skipped_partial: int = 0
     skipped_no_ids: int = 0
+    skipped_aborted: int = 0
 
 
 def output_token_ids(out: dict) -> Optional[List[List[int]]]:
@@ -61,15 +62,47 @@ def output_token_ids(out: dict) -> Optional[List[List[int]]]:
     return seqs
 
 
-def iter_request_dump_outputs(paths: Sequence[str]) -> Iterator[dict]:
+def _params_dict(params) -> dict:
+    if isinstance(params, str):
+        try:
+            params = json.loads(params)
+        except json.JSONDecodeError:
+            return {}
+    return params if isinstance(params, dict) else {}
+
+
+def request_beam_width(req_obj, server_defaults: Optional[dict] = None) -> int:
+    """The request's own beam_width, else the server's preferred_sampling_params one."""
+    params = (
+        req_obj.get("sampling_params")
+        if isinstance(req_obj, dict)
+        else getattr(req_obj, "sampling_params", None)
+    )
+    params = _params_dict(params)
+    if "beam_width" in params:
+        return params["beam_width"] or 1
+    return (server_defaults or {}).get("beam_width") or 1
+
+
+def _is_aborted(out: dict) -> bool:
+    reason = (out.get("meta_info") or {}).get("finish_reason")
+    return isinstance(reason, dict) and reason.get("type") == "abort"
+
+
+def iter_request_dump_outputs(paths: Sequence[str]) -> Iterator[tuple]:
+    """``(request, output dict, server preferred_sampling_params)`` per request."""
     for path in _expand(paths, "*.pkl"):
         with open(path, "rb") as f:
             data = pickle.load(f)
+        defaults = _params_dict(
+            (data.get("server_args") or {}).get("preferred_sampling_params")
+        )
         for req in data.get("requests", []):
-            yield req[1]
+            yield req[0], req[1], defaults
 
 
-def iter_request_log_outputs(paths: Sequence[str]) -> Iterator[dict]:
+def iter_request_log_outputs(paths: Sequence[str]) -> Iterator[tuple]:
+    """``(request, output dict, None)``: logs carry no server settings."""
     for path in _expand(paths, "*"):
         with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -83,7 +116,7 @@ def iter_request_log_outputs(paths: Sequence[str]) -> Iterator[dict]:
                 if entry.get("event") == "request.finished" and isinstance(
                     entry.get("out"), dict
                 ):
-                    yield entry["out"]
+                    yield entry.get("obj"), entry["out"], None
 
 
 def _expand(paths: Sequence[str], pattern: str) -> List[str]:
@@ -95,20 +128,33 @@ def _expand(paths: Sequence[str], pattern: str) -> List[str]:
     return [f for f in files if os.path.isfile(f)]
 
 
-def count_outputs(outputs: Iterable[dict], vocab_size: int) -> tuple:
+def count_outputs(
+    items: Iterable[tuple], vocab_size: int, default_params: Optional[dict] = None
+) -> tuple:
+    """``items`` are ``(request, output dict, server defaults)``. ``default_params``
+    stands in for the server's preferred_sampling_params when a source lacks them."""
     counts = torch.zeros(vocab_size, dtype=torch.int64)
     stats = CountStats()
-    for out in outputs:
+    for req_obj, out, defaults in items:
+        beam = request_beam_width(req_obj, defaults or default_params) > 1
+        has_beams = bool(
+            out.get("beam_results") or (out.get("meta_info") or {}).get("beam_results")
+        )
+        # An aborted request, or a beam group that returned no sequences, holds
+        # partial or placeholder ids (a beam leader's rows are length placeholders).
+        if _is_aborted(out) or (beam and not has_beams):
+            stats.skipped_aborted += 1
+            continue
         seqs = output_token_ids(out)
         if seqs is None:
-            if out.get("output_ids") is None and not out.get("beam_results"):
+            if out.get("output_ids") is None and not has_beams:
                 stats.skipped_no_ids += 1
             else:
                 stats.skipped_partial += 1
             continue
         stats.requests += 1
-        for s in seqs:
-            ids = torch.tensor(s, dtype=torch.int64)
+        for seq in seqs:
+            ids = torch.tensor(seq, dtype=torch.int64)
             ids = ids[(ids >= 0) & (ids < vocab_size)]
             counts += torch.bincount(ids, minlength=vocab_size)
             stats.tokens += ids.numel()
@@ -250,19 +296,50 @@ def tokenizer_special_ids(tokenizer) -> List[int]:
 
 
 def tokenizer_fingerprint(tokenizer) -> str:
-    """Identifies the id-to-token assignment, so records from other tokenizers are rejected."""
-    get_vocab = getattr(tokenizer, "get_vocab", None)
-    if callable(get_vocab):
-        items = sorted(get_vocab().items(), key=lambda kv: kv[1])
-    else:
-        encoding = getattr(tokenizer, "tokenizer", None)
+    """Hash of the id-to-token assignment alone (no names or paths), so the same
+    tokenizer matches wherever it is mounted and a different one never does."""
+    encoding = getattr(tokenizer, "tokenizer", None)
+    ranks = getattr(encoding, "_mergeable_ranks", None)
+    if isinstance(ranks, dict):
+        # TiktokenTokenizer: regular tokens are byte strings ranked by id.
         items = [
-            getattr(encoding, "name", type(tokenizer).__name__),
-            getattr(tokenizer, "vocab_size", None),
+            sorted((rank, token.hex()) for token, rank in ranks.items()),
             sorted((getattr(encoding, "_special_tokens", None) or {}).items()),
         ]
+    else:
+        get_vocab = getattr(tokenizer, "get_vocab", None)
+        if not callable(get_vocab):
+            raise ValueError(
+                f"Cannot read the vocabulary of {type(tokenizer).__name__} to fingerprint it."
+            )
+        items = sorted((i, t) for t, i in get_vocab().items())
     data = json.dumps(items, ensure_ascii=False, default=str)
     return hashlib.sha256(data.encode()).hexdigest()[:16]
+
+
+def check_record_tokenizer(record: dict, tokenizer) -> None:
+    """Reject a record counted under a different tokenizer than the target's."""
+    expected = record.get("tokenizer", "")
+    actual = tokenizer_fingerprint(tokenizer)
+    if expected != actual:
+        raise ValueError(
+            f"The token frequency record was counted with tokenizer {expected or '<none>'} "
+            f"but the target tokenizer is {actual}; its ids would select the wrong rows."
+        )
+
+
+def load_server_tokenizer():
+    """The target tokenizer, as the server resolves it."""
+    from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+    from sglang.srt.runtime_context import get_model, get_serving
+
+    serving, model = get_serving(), get_model()
+    return get_tokenizer(
+        serving.tokenizer_path or model.model_path,
+        tokenizer_mode=serving.tokenizer_mode,
+        trust_remote_code=model.trust_remote_code,
+        tokenizer_revision=model.revision,
+    )
 
 
 def model_vocab_size(model_path: str) -> int:
@@ -295,6 +372,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     )
     parser.add_argument("--prior-weight", type=float, default=0.5)
     parser.add_argument("--vocab-size", type=int, help="Defaults to the model config's")
+    parser.add_argument(
+        "--preferred-sampling-params",
+        type=json.loads,
+        help="The server's --preferred-sampling-params, for request logs (dumps carry them)",
+    )
     parser.add_argument("--output", required=True)
     args = parser.parse_args(argv)
     if not (args.request_dumps or args.request_logs or args.records):
@@ -315,7 +397,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         yield from iter_request_dump_outputs(args.request_dumps)
         yield from iter_request_log_outputs(args.request_logs)
 
-    counts, stats = count_outputs(outputs(), vocab_size)
+    counts, stats = count_outputs(outputs(), vocab_size, args.preferred_sampling_params)
     records = [make_record(counts, special_ids, tokenizer_fingerprint(tokenizer))]
     records += [load_record(p) for p in args.records]
     record = merge_records(records)
@@ -325,8 +407,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     print(
         f"{args.output}: {stats.requests} requests, {stats.tokens} tokens, "
         f"{int((record['counts'] > 0).sum())} distinct ids, "
-        f"{len(record['special_ids'])} special; skipped {stats.skipped_partial} "
-        f"partial and {stats.skipped_no_ids} without output ids"
+        f"{len(record['special_ids'])} special; skipped {stats.skipped_aborted} "
+        f"aborted, {stats.skipped_partial} partial and {stats.skipped_no_ids} "
+        "without output ids"
     )
     if stats.skipped_partial:
         print(
