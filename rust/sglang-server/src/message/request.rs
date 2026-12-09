@@ -554,6 +554,8 @@ pub fn into_requests(
                 mm_buffers: Vec::new(),
                 // Native `/generate` sets it from an HTTP layer's extension.
                 ext: None,
+                // Native `/generate` sets it from its header.
+                prefill_received_ts: None,
                 dispatch_finish_time: DispatchFinishTime::default(),
             }
         },
@@ -802,6 +804,11 @@ pub struct GenerateRequest {
     /// An HTTP layer's data for the scheduler (see [`crate::GenerateExt`]),
     /// sent as the `ext` buffer by [`take_buffers`](Self::take_buffers).
     pub ext: Option<crate::GenerateExt>,
+    /// When this P/D decode's prefill received the request, in epoch
+    /// seconds: native `/generate` reads it from the router's
+    /// `x-override-pd-prefill-received-ts`, and the time to first token
+    /// counts from it. Never sent to the scheduler.
+    pub prefill_received_ts: Option<f64>,
     /// When the request was handed to the scheduler, set by the stage that
     /// pushes it.
     pub dispatch_finish_time: DispatchFinishTime,

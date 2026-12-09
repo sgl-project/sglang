@@ -9,7 +9,7 @@ An example of the monitoring dashboard is available in [examples/monitoring/graf
 
 ## Language model metrics
 
-`sglang:time_to_first_token_seconds` measures the time from request creation in the API server to the first token. For streaming requests it ends when the first output arrives after detokenization, which may contain no printable text. Non-streaming clients only see the final response, so for them it ends when the scheduler produced the first token.
+`sglang:time_to_first_token_seconds` measures the time from request creation in the API server to the first token. For streaming requests it ends when the first output arrives after detokenization, which may contain no printable text. Non-streaming clients only see the final response, so for them it ends when the scheduler produced the first token. On a PD decode given `x-override-pd-prefill-received-ts` (the prefill's receipt, epoch seconds), it starts there instead, never later than the decode's own request creation.
 
 Here is an example of the metrics, taken from a server after 49 chat requests (24 of them streaming). It shows a subset; `/metrics` on a running server lists all of them. The scheduler gauges carry the labels `model_name`, `engine_type`, `tp_rank`, `pp_rank`, and `moe_ep_rank`; the token counters and the latency histograms carry `model_name`, `engine_type`, and `is_streaming`.
 

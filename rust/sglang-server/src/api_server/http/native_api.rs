@@ -17,7 +17,7 @@ use super::generate_hook::{
     GenerateFrameHook, GenerateFrameInfo, GenerateFrameKeys, GenerateHook, GenerateTerminal,
 };
 use super::pre_generate::HeldGeneration;
-use super::request_headers::apply_header_overrides;
+use super::request_headers::{apply_header_overrides, prefill_received_ts};
 use crate::api_server::core::flat_top_logprobs::{self, FrameKeys, TopLogprobKeys};
 use crate::api_server::core::{
     CoreError, CoreEvent, CoreOutput, HealthStatus, RawBody, ReceivedAs,
@@ -846,13 +846,15 @@ fn decode_body(
         // handler runs).
         Err(rejection) => return Err((StatusCode::BAD_REQUEST, rejection.body_text(), false)),
     };
-    let overrides = if state.server_args.enable_request_header_overrides {
-        match apply_header_overrides(&mut body, headers) {
-            Ok(applied) => Some(applied),
+    let (overrides, prefill_received_ts) = if state.server_args.enable_request_header_overrides {
+        match apply_header_overrides(&mut body, headers)
+            .and_then(|applied| Ok((Some(applied), prefill_received_ts(headers)?)))
+        {
+            Ok(read) => read,
             Err(error) => return Err((StatusCode::BAD_REQUEST, error, false)),
         }
     } else {
-        None
+        (None, None)
     };
     let client_sampling_params = state
         .generate_hook
@@ -868,7 +870,10 @@ fn decode_body(
         snapshot: state.core.snapshot_body(&body, Some(raw_body), headers),
         started_at,
     };
-    let (payloads, is_batch) = generate_requests(state, body)?;
+    let (mut payloads, is_batch) = generate_requests(state, body)?;
+    for payload in &mut payloads {
+        payload.prefill_received_ts = prefill_received_ts;
+    }
     Ok(DecodedBody {
         payloads,
         is_batch,

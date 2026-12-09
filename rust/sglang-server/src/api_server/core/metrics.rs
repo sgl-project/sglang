@@ -34,7 +34,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::message::config::{DisaggregationMode, MetricsConfig};
 use crate::message::finish_reason::FinishReason;
@@ -652,6 +652,14 @@ impl FrontendMetrics {
         request: &GenerateRequest,
         created_at: Instant,
     ) -> RequestMetrics {
+        // Never negative: a prefill clock ahead of this one must not make the
+        // time to first token shorter than this server's own.
+        let since_prefill_received = request.prefill_received_ts.map_or(0.0, |received| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            (now.as_secs_f64() - created_at.elapsed().as_secs_f64() - received).max(0.0)
+        });
         let sampling = &request.sampling_params;
         let has_grammar = [
             &sampling.json_schema,
@@ -667,6 +675,7 @@ impl FrontendMetrics {
             stream: request.stream,
             has_grammar,
             created_at,
+            since_prefill_received,
             first_output_at: None,
             last_at: created_at,
             ttft_observed: false,
@@ -832,6 +841,9 @@ pub(crate) struct RequestMetrics {
     stream: bool,
     has_grammar: bool,
     created_at: Instant,
+    /// From the P/D prefill's receipt of the request to `created_at`, which
+    /// the time to first token adds (see [`GenerateRequest::prefill_received_ts`]).
+    since_prefill_received: f64,
     first_output_at: Option<Instant>,
     /// The inter-token latency baseline.
     last_at: Instant,
@@ -959,11 +971,8 @@ impl RequestMetrics {
 
     fn observe_first_token(&self, first_token_at: Instant) {
         if let Some(histogram) = &self.series.time_to_first_token {
-            histogram.observe(
-                first_token_at
-                    .saturating_duration_since(self.created_at)
-                    .as_secs_f64(),
-            );
+            let latency = first_token_at.saturating_duration_since(self.created_at);
+            histogram.observe(self.since_prefill_received + latency.as_secs_f64());
         }
     }
 
@@ -1598,6 +1607,43 @@ mod tests {
         ] {
             assert!(!text.contains(family), "{text}");
         }
+    }
+
+    /// A PD decode's time to first token counts from its prefill's receipt
+    /// when the router names it, and never less than from its own receipt (a
+    /// prefill clock ahead of this one).
+    #[test]
+    fn decode_counts_time_to_first_token_from_the_prefill_receipt() {
+        let dir = temp_dir("decode");
+        let metrics = Arc::new(
+            FrontendMetrics::new(&config(&dir, BTreeMap::new()), DisaggregationMode::Decode)
+                .unwrap(),
+        );
+        let start = Instant::now();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let created = Instant::now() - Duration::from_millis(50);
+        // Received 200 ms before this server (plus the time from `now` to
+        // `created`), none named, a clock 10 s ahead: each adds that to its own
+        // latency, between 50 ms and the time elapsed since `created`.
+        for prefill_received_ts in [Some(now - 0.25), None, Some(now + 10.0)] {
+            let request = GenerateRequest {
+                prefill_received_ts,
+                ..request(true, None)
+            };
+            let mut call = metrics.start_request(&request, created);
+            call.observe(Some(&ResponseItem::Done(chunk(1, stop()))));
+        }
+        let (elapsed, sampled) = (created.elapsed(), start.elapsed());
+        let text = rendered(&metrics, &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let get = |name| sample(&text, &format!(r#"sglang:{name}{{is_streaming="true"}}"#));
+        assert_eq!(get("time_to_first_token_seconds_count"), Some(3.0));
+        let ttft = get("time_to_first_token_seconds_sum").unwrap();
+        let most = 0.2 + sampled.as_secs_f64() + 3.0 * elapsed.as_secs_f64();
+        assert!((0.35 - 1e-3..=most + 1e-3).contains(&ttft), "{ttft} {most}");
     }
 
     /// Configured buckets replace the defaults; unsorted ones fail at startup,

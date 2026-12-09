@@ -417,6 +417,9 @@ class APIServerReqTimeStats(ReqTimeStatsBase):
     api_server_dispatch_time: float = 0.0
     api_server_dispatch_finish_time: float = 0.0
     response_sent_to_client_time: float = 0.0
+    # A P/D decode: from its prefill's receipt of the request to created_time,
+    # which the TTFT metric adds (the router's x-override-pd-prefill-received-ts).
+    since_prefill_received: float = 0.0
 
     def set_created_time(self, ts=None):
         ts = ts or time.perf_counter()

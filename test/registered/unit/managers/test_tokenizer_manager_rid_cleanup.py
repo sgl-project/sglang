@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import msgspec
 import numpy as np
 from fastapi import HTTPException
+from starlette.datastructures import Headers
 from starlette.requests import Request
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -40,6 +41,7 @@ import zmq.asyncio  # noqa: E402
 from zmq.utils.monitor import recv_monitor_message  # noqa: E402
 
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry  # noqa: E402
 from sglang.srt.managers import io_struct, mm_utils  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
@@ -74,6 +76,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
 from sglang.srt.observability.req_time_stats import (  # noqa: E402
     APIServerReqTimeStats,
     SchedulerReqTimeStats,
+    convert_time_to_realtime,
 )
 from sglang.srt.observability.request_logger import RequestLogger  # noqa: E402
 from sglang.srt.runtime_context import get_context
@@ -851,6 +854,47 @@ class TestNonStreamingFirstTokenTime(CustomTestCase):
         stats, arrival = self._run(stream=False, prefill_finished_time=produced)
         self.assertAlmostEqual(stats.first_token_time, produced, delta=1e-3)
         self.assertGreaterEqual(stats.last_time, arrival)
+
+
+class TestPdDecodeTimeToFirstToken(CustomTestCase):
+    """A PD decode's TTFT counts from its prefill's receipt when the router
+    names it, and never less than from its own receipt."""
+
+    def _ttft_beyond_own(self, prefill_ago):
+        """How much the observed TTFT exceeds the decode's own latency, and how
+        long the request took to set up (the most the header's age can grow)."""
+        tm = _make_tokenizer_manager(self)
+        tm.enable_metrics = True
+        tm.enable_priority_scheduling = False
+        tm.disaggregation_mode = DisaggregationMode.DECODE
+        tm.metrics_collector = MagicMock(labels={})
+        obj = GenerateReqInput(text="prompt", rid="pd_ttft_rid", stream=True)
+        obj.normalize_batch_and_arguments()
+        headers = {}
+        start = time.perf_counter()
+        if prefill_ago is not None:
+            received = convert_time_to_realtime(start) - prefill_ago
+            headers["x-override-pd-prefill-received-ts"] = repr(received)
+        with envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.override(True):
+            tm._init_req_state(obj, SimpleNamespace(headers=Headers(headers)))
+        setup = time.perf_counter() - start
+        state = tm.rid_to_state[obj.rid]
+        batch_output = _make_batch_str_output(obj.rid, finished_reason=_NOT_FINISHED)
+        batch_output.request_stats = [_request_stats()]
+        asyncio.run(tm._handle_batch_output(batch_output))
+        ((_, ttft), kwargs) = tm.metrics_collector.observe_time_to_first_token.call_args
+        self.assertEqual(kwargs, {"stream": True})
+        return ttft - state.time_stats.get_first_token_latency(), setup
+
+    def test_counts_from_the_prefill_receipt(self):
+        beyond, setup = self._ttft_beyond_own(0.2)
+        self.assertGreaterEqual(beyond, 0.2 - 1e-6)
+        self.assertLessEqual(beyond, 0.2 + setup + 1e-6)
+
+    def test_without_the_header_or_with_a_prefill_clock_ahead(self):
+        for prefill_ago in (None, -10.0):
+            with self.subTest(prefill_ago=prefill_ago):
+                self.assertEqual(self._ttft_beyond_own(prefill_ago)[0], 0.0)
 
 
 class TestInitReqStateAtomicity(CustomTestCase):
