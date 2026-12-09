@@ -361,7 +361,6 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 )
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
-from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.managers.utils import (
     EmbeddingBatchResult,
     GenerationBatchResult,
@@ -775,9 +774,6 @@ class Scheduler(
 
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
-        self.metrics_reporter.shortest_prefill_load_scaling = (
-            self.policy.shortest_prefill_load_scaling
-        )
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -1690,13 +1686,6 @@ class Scheduler(
             uniboost_rank_invariant=get_parallel().tp_size > 1
             or get_parallel().pp_size > 1,
             uniboost_step_clock=lambda: self.forward_ct,
-            shortest_prefill_load_scaling=ShortestPrefillLoadScaling.resolve(
-                chunked_prefill_size=self.chunked_prefill_size,
-                halving_chunks=get_schedule().shortest_prefill_boundary_halving_chunks,
-                decay_start_chunks=get_schedule().shortest_prefill_boundary_decay_start_chunks,
-                budget_min_ratio=get_schedule().shortest_prefill_budget_min_ratio,
-                budget_doubling_chunks=get_schedule().shortest_prefill_budget_doubling_chunks,
-            ),
         )
         self.policy._on_bounded_state_change = lambda active: (
             self.waiting_queue.set_on_leave(
@@ -5285,6 +5274,23 @@ class Scheduler(
             pending += SchedulePolicy._shortest_prefill_work(req)
         return min(pending, budget)
 
+    def _full_pass_admits_no_one(self, running_batch: ScheduleBatch) -> bool:
+        """Whether a unified pass with preemption on and no free row can admit
+        no one: no waiting request outranks a running one by enough to preempt
+        it, nor is a session turn, which may borrow its parked row. It lets the
+        pass skip the prefill adder, which prices every running window."""
+        if not self.enable_unified_memory:
+            return False
+        direction = 1 if self.schedule_low_priority_values_first else -1
+        reach = max(
+            (direction * r.priority for r in running_batch.reqs), default=-math.inf
+        )
+        reach -= self.priority_scheduling_preemption_threshold
+        return all(
+            r.session is None and direction * r.priority >= reach
+            for r in self.waiting_queue
+        )
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -5366,9 +5372,16 @@ class Scheduler(
                     if self.disagg_prefill_bootstrap_queue is not None
                     else []
                 ),
-                chunked_req=self.chunked_req,
             )
         )
+
+        if (
+            num_allocatable_reqs <= 0
+            and self.chunked_req is None
+            and self._full_pass_admits_no_one(running_batch)
+        ):
+            running_batch.batch_is_full = True
+            return None, running_batch
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -5395,14 +5408,6 @@ class Scheduler(
                 chunked_prefill_size = dynamic_size
         max_prefill_tokens = self.max_prefill_tokens
         num_mixed_decode_tokens = running_bs if self.is_mixed_chunk else 0
-        token_budget = self.policy.prefill_token_budget(
-            page_size=self.page_size, align=self.truncation_align_size
-        )
-        if token_budget is not None:
-            # The budget counts prefill tokens; the adder takes the decode rows out.
-            token_budget += num_mixed_decode_tokens
-            chunked_prefill_size = min(chunked_prefill_size, token_budget)
-            max_prefill_tokens = min(max_prefill_tokens, token_budget)
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -5516,13 +5521,6 @@ class Scheduler(
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
-                break
-            # Beside a continuing chunk, admission stops at the first request the
-            # shortest-prefill class boundary orders by arrival.
-            if (
-                self.chunked_req is not None
-                and not self.policy.can_join_continuing_chunk(req)
-            ):
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 if bounded_active:

@@ -107,6 +107,7 @@ def _prepare_preempting_pass(s, adder_class, waiting):
     ``adder_class`` with priority preemption on."""
     s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
     s.enable_priority_preemption = True
+    s.enable_unified_memory = False
     s.is_hybrid_swa = False
     move(waiting, s.waiting_queue)
     s.min_free_slots_delayer = None
@@ -114,7 +115,6 @@ def _prepare_preempting_pass(s, adder_class, waiting):
         _bounded_active=False,
         calc_priority=lambda waiting, *args, **kwargs: list(waiting),
         admission_candidates=lambda waiting: iter(waiting),
-        prefill_token_budget=lambda **kwargs: None,
     )
     s.disagg_prefill_bootstrap_queue = None
     s.chunked_prefill_size = 8192
@@ -865,6 +865,36 @@ class TestRunningReqsHooks(CustomTestCase):
         self.assertIsNone(new_batch)
         self.assertEqual(list(s.waiting_queue), [waiting, victim])
         self.assertEqual(list(s.running_reqs), [other])
+
+    def test_a_full_unified_pass_builds_an_adder_only_to_preempt(self):
+        """With no free row, only a request that outranks a running one by more
+        than the threshold, or a session turn, is worth pricing the pool for."""
+        for priority, session, builds in (
+            (5, None, False),
+            (6, None, True),
+            (5, 1, True),
+        ):
+            with self.subTest(priority=priority, session=session):
+                s = _scheduler()
+                running, waiting = _req("running"), _waiting_req()
+                running.priority, waiting.priority, waiting.session = (
+                    0,
+                    priority,
+                    session,
+                )
+                batch = ScheduleBatch(reqs=[running])
+                _prepare_preempting_pass(s, Mock(side_effect=_PassSeen), [waiting])
+                _seat_by_rows(s, lambda: 0)
+                s.enable_unified_memory = True
+                s.schedule_low_priority_values_first = False
+                s.priority_scheduling_preemption_threshold = 5
+
+                if builds:
+                    with self.assertRaises(_PassSeen):
+                        s._get_new_batch_prefill_raw(None, batch)
+                else:
+                    self.assertIsNone(s._get_new_batch_prefill_raw(None, batch)[0])
+                    self.assertTrue(batch.batch_is_full)
 
     def test_launch_counts_in_flight_steps_and_processing_drops_them(self):
         s = _scheduler()
