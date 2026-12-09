@@ -62,7 +62,7 @@ class _Load:
 class _Batch:
     index: int
     loads: tuple[_Load, ...]
-    ready: object
+    ready: TransferReady | None
     work: object
     remaining: list[int]
     active: int = 0
@@ -78,7 +78,7 @@ class _Batch:
 @dataclass
 class _Offload:
     transfers: tuple
-    ready: object
+    ready: TransferReady | None
     dependencies: tuple[_Load, ...]
     keys: set[bytes]
     work: object = None
@@ -226,10 +226,17 @@ def _offset_source_ports(hints, offset):
     return hints
 
 
-def _is_ready(ready: TransferReady) -> bool:
-    return ready.indices_ready.query() and (
-        ready.forward_done is None or ready.forward_done.query()
-    )
+def _is_ready(owner) -> bool:
+    """Query a batch's or offload's producer events until they complete."""
+    ready = owner.ready
+    if ready is not None and not (
+        ready.indices_ready.query()
+        and (ready.forward_done is None or ready.forward_done.query())
+    ):
+        return False
+    # Completed events stay complete; stop querying them on every owner pass.
+    owner.ready = None
+    return True
 
 
 class KVCRDirectLinker(UnifiedCacheLinker):
@@ -1038,7 +1045,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             isinstance(op.owner, _Batch) for op in self._operations.values()
         )
         for batch in self._batches:
-            if not _is_ready(batch.ready):
+            if not _is_ready(batch):
                 continue
             while not batch.exhausted and deliveries < 4:
                 try:
@@ -1093,9 +1100,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             batch.completion.set_result(batch.error is None)
         if self._offloads:
             task = self._offloads[0]
-            if not _is_ready(task.ready) or any(
-                not load.done for load in task.dependencies
-            ):
+            if not _is_ready(task) or any(not load.done for load in task.dependencies):
                 return
             if any(load.error for load in task.dependencies):
                 task.success, task.exhausted = False, True

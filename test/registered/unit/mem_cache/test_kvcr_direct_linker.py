@@ -955,6 +955,30 @@ class TestKVCRDirectLinker(CustomTestCase):
         ):
             self.assertEqual(timeout(batch(), other), 0.0005)
 
+    def test_completed_producer_events_are_not_queried_again(self):
+        from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import _is_ready
+
+        queries = Counter()
+
+        class Counted(Event):
+            def query(self):
+                queries[self] += 1
+                return self.ready
+
+        indices, forward = Counted(), Counted()
+        owner = SimpleNamespace(
+            ready=SimpleNamespace(indices_ready=indices, forward_done=forward)
+        )
+        forward.ready = False
+        self.assertFalse(_is_ready(owner))
+        self.assertFalse(_is_ready(owner))
+        self.assertEqual((queries[indices], queries[forward]), (2, 2))
+        forward.ready = True
+        for _ in range(3):
+            self.assertTrue(_is_ready(owner))
+        self.assertEqual((queries[indices], queries[forward]), (3, 3))
+        self.assertIsNone(owner.ready)
+
     def test_batches_complete_in_admission_order_and_idle_source_keeps_polling(self):
         self.linker.load("a", self.transfer(["a"]))
         first = self.linker.start_layer_wise_loading()
