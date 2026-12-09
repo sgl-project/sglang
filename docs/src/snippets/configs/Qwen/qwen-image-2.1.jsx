@@ -7,12 +7,13 @@ const effectiveAttention = (s) => s.attention === "platform" || (sm12Hardware.in
 
 const config = {
   modelName: "Qwen-Image 2.1 / Turbo",
-  supportedHardware: ["h200", "b200", "rtxpro6000", "rtx5090", "rtx4090", "dgx-spark", "xeon"],
+  supportedHardware: ["h200", "b200", "rtxpro6000", "rtx5090", "rtx4090", "dgx-spark", "xeon", "arc_b"],
   hardware: [
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "consumer" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
     { id: "rtx4090", label: "RTX 4090", vram: "24GB", vendor: "consumer" },
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
   groupHardware: false,
   matchDims: [],
@@ -51,8 +52,8 @@ const config = {
       options: [
         {
           id: "resident", label: "Resident",
-          recommendedWhen: (s) => ["h200", "b200", "rtxpro6000", "dgx-spark", "xeon"].includes(s.hw),
-          disabled: (s) => ["rtx5090", "rtx4090"].includes(s.hw) && Number(s.gpus_per_node) === 1,
+          recommendedWhen: (s) => ["h200", "b200", "rtxpro6000", "dgx-spark", "xeon"].includes(s.hw) || (s.hw === "arc_b" && Number(s.gpus_per_node) >= 2),
+          disabled: (s) => ["rtx5090", "rtx4090", "arc_b"].includes(s.hw) && Number(s.gpus_per_node) === 1,
           disableReason: "The full resident pipeline exceeds one consumer GPU's memory. Select CPU offload.",
           flags: (s) => s.hw === "xeon" ? [] : ["--performance-mode speed"],
           description: "Keep all components resident. Recommended for H200, B200, RTX PRO 6000 96GB, and DGX Spark 128GB unified memory. RTX 5090 and RTX 4090 need offload.",
@@ -88,7 +89,7 @@ const config = {
       options: [
         {
           id: "platform", label: "Automatic", recommended: true,
-          flags: (s) => s.hw === "b200" && Number(s.gpus_per_node) !== 1 ? ["--attention-backend fa"] : [],
+          flags: (s) => (s.hw === "b200" && Number(s.gpus_per_node) !== 1) || s.hw === "arc_b" ? ["--attention-backend fa"] : [],
           description: "Uses cuDNN SDPA on one B200, SDPA on RTX PRO 6000, RTX 5090, DGX Spark, and Intel Xeon CPUs, and FlashAttention on the other listed GPUs.",
         },
         {
@@ -336,11 +337,12 @@ const config = {
         { id: "rtx5090-1-offload", hw: "rtx5090", nodes: 1, gpus_per_node: 1, placement: "offload", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["sdpa"], default: true },
         { id: "rtx4090-1-offload", hw: "rtx4090", nodes: 1, gpus_per_node: 1, placement: "offload", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["fa", "sdpa"], batchSizes: [1, 2], batchAttentions: ["fa"], default: true },
         { id: "dgx-spark-1-resident", hw: "dgx-spark", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["sdpa"], batchSizes: [1], default: true },
+        { id: "arc_b-2-tp", hw: "arc_b", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 2, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["fa"], batchSizes: [1], verifiedWhen: (s) => (!s.batching || s.batching === "off"), default: true },
       ],
       // B200 x2 (b200-2-tp above), 1024x1024 40 steps: TP2 1.43 s vs Ulysses 2
       // 1.59 s.
       autoTopology: (s) => Number(s.gpus_per_node) === 2
-        && ((s.weights === "turbo" && s.hw === "h200") || s.hw === "b200")
+        && ((s.weights === "turbo" && s.hw === "h200") || s.hw === "b200" || s.hw === "arc_b")
         ? { tp_size: 2, ulysses_degree: 1, ring_degree: 1 }
         : { tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 },
       validateTopology: (s, topology) => {
@@ -356,7 +358,7 @@ const config = {
         if (32 % (tp * ulysses) !== 0) errors.push("32 attention heads must be divisible by TP × Ulysses.");
         if (ring > 1 && ["sdpa", "cudnn"].includes(effectiveAttention(s))) errors.push(`Ring requires FlashAttention or SageAttention; ${effectiveAttention(s) === "sdpa" ? "Torch" : "cuDNN"} SDPA is unsupported.`);
         if (s.precision?.startsWith("nvfp4_") && !["b200", "rtxpro6000", "rtx5090", "dgx-spark"].includes(s.hw)) errors.push("Native NVFP4 requires a Blackwell GPU. Select B200, RTX PRO 6000, RTX 5090, or DGX Spark.");
-        if (perNode === 1 && ["rtx5090", "rtx4090"].includes(s.hw) && s.placement === "resident") errors.push("The full resident pipeline exceeds this GPU's memory. Select CPU offload.");
+        if (perNode === 1 && ["rtx5090", "rtx4090", "arc_b"].includes(s.hw) && s.placement === "resident") errors.push("The full resident pipeline exceeds this GPU's memory. Select CPU offload.");
         return errors;
       },
     },
@@ -406,7 +408,7 @@ const config = {
       if (!requestVerified && !errors.length) warnings.push("This request shape is outside the verified HTTP matrix.");
       return {
         match: { hw: s.hw }, nnodes: Number(s.nodes), verified: serveVerified, flags,
-        env: s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],
+        env: s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : s.hw === "arc_b" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : [],
         builder: {
           topology,
           topologySummary: s.hw === "xeon" ? "CPU" : `TP ${topology.tp_size} · Ulysses ${topology.ulysses_degree} · Ring ${topology.ring_degree}`,
