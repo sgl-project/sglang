@@ -151,6 +151,7 @@ class DsparkDraftSampler:
                 device=self.out.device,
             ),
             specialize=acceptance_estimator is None,
+            verify_ids=self.verify_ids,
         )
         self._draft_strategy = bound_strategy.strategy
         self.step_logits = bound_strategy.step_logits
@@ -269,7 +270,9 @@ class DsparkDraftSampler:
             )
             self.confidence_out[:bs].copy_(confidence)
             self.confidence_raw_out[:bs].copy_(confidence_raw)
-        if self.verify_ids is not None:
+        if self.verify_ids is not None and not self._draft_strategy.writes_verify_ids(
+            bs
+        ):
             torch.cat(
                 [anchor.view(bs, 1), self.out[: bs * self.gamma].view(bs, self.gamma)],
                 dim=1,

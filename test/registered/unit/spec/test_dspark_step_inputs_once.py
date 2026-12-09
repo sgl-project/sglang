@@ -153,7 +153,7 @@ class TestUniformVerifyWindowExtras(unittest.TestCase):
 class TestDraftSamplerVerifyIds(unittest.TestCase):
     """The folded draft tail writes [anchor | draft tokens], as the eager concat."""
 
-    def test_tail_writes_verify_ids(self):
+    def _run_tail(self, strategy_writes_ids):
         from sglang.srt.speculative.dspark_components.dspark_draft import DraftParams
         from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
             DsparkDraftSampler,
@@ -185,7 +185,8 @@ class TestDraftSamplerVerifyIds(unittest.TestCase):
             return draft, None
 
         s._draft_strategy = SimpleNamespace(
-            run=lambda **kw: step(kw["model_hidden"], kw["anchor_tokens"])
+            run=lambda **kw: step(kw["model_hidden"], kw["anchor_tokens"]),
+            writes_verify_ids=lambda batch_size: strategy_writes_ids,
         )
         input_ids = torch.arange(bs * gamma, dtype=torch.int64) * 3
         s(
@@ -193,11 +194,21 @@ class TestDraftSamplerVerifyIds(unittest.TestCase):
             input_ids,
             torch.zeros(bs, dtype=torch.int64),
         )
-        anchor = input_ids.view(bs, gamma)[:, :1]
+        return s, input_ids.view(bs, gamma)[:, :1], draft
+
+    def test_tail_writes_verify_ids(self):
+        """The strategy leaves the ids to the tail, which concats them."""
+        s, anchor, draft = self._run_tail(strategy_writes_ids=False)
+        bs = anchor.shape[0]
         self.assertTrue(
             torch.equal(s.verify_ids[:bs], torch.cat([anchor, draft], dim=1))
         )
         self.assertTrue(bool((s.verify_ids[bs:] == -1).all()))
+
+    def test_tail_skips_ids_the_strategy_writes(self):
+        """A megakernel step writes the ids itself: the tail leaves the buffer."""
+        s, _, _ = self._run_tail(strategy_writes_ids=True)
+        self.assertTrue(bool((s.verify_ids == -1).all()))
 
 
 class _Written:
