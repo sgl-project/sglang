@@ -113,13 +113,17 @@ class TestQSADraftExtendOpts(CustomTestCase):
     def test_can_split_prefill_draft_extend_for_qwen4_mtp(self):
         mtp = Qwen4ExpForCausalLMMTP.__new__(Qwen4ExpForCausalLMMTP)
         worker = eagle_mod.EagleDraftWorker.__new__(eagle_mod.EagleDraftWorker)
-        worker.draft_runner = SimpleNamespace(model=mtp, kv_cache_dtype=torch.bfloat16)
+        # The DSA FP8 prefill exclusion must not reach a QSA draft.
+        worker.draft_runner = SimpleNamespace(
+            model=mtp, kv_cache_dtype=torch.float8_e4m3fn
+        )
 
         parallel = SimpleNamespace(
             attn_dp_enabled=False, enable_prefill_cp=False, dcp_enabled=False
         )
         exec_cfg = SimpleNamespace(
-            features=SimpleNamespace(enable_return_indexer_topk=False)
+            features=SimpleNamespace(enable_return_indexer_topk=False),
+            kernel=SimpleNamespace(dsa_prefill_backend="flashmla_auto"),
         )
         with (
             patch.object(eagle_mod, "_is_cuda", True),

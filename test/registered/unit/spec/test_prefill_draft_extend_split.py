@@ -163,6 +163,35 @@ class TestSplitPrefillDraftExtend(CustomTestCase):
         self.assertFalse(_should_split(batch))
         self.assertTrue(_should_split(batch, mm_input_embeds=torch.zeros(_LONG, 2)))
 
+    def test_dsa_draft_keeps_the_fp8_flashmla_prefill_exclusion(self):
+        """An FP8 DSA prefill on these backends reads fresh KV while the last-token
+        pass reads the cache, so such a DSA draft never splits."""
+        from types import MethodType
+        from unittest.mock import patch
+
+        from sglang.srt.models import deepseek_nextn
+
+        mixin = deepseek_nextn.DeepseekMLAForwardMixin
+        attn = SimpleNamespace(use_dsa=True, rotary_emb=None)
+        attn.run_mla_indexer = MethodType(mixin.run_mla_indexer, attn)
+        attn.prepare_mla_qkv = MethodType(mixin.prepare_mla_qkv, attn)
+        model = deepseek_nextn.DeepseekV3ForCausalLMNextN.__new__(
+            deepseek_nextn.DeepseekV3ForCausalLMNextN
+        )
+        model.model = SimpleNamespace(decoder=SimpleNamespace(self_attn=attn))
+        exec_cfg = SimpleNamespace(
+            kernel=SimpleNamespace(
+                dsa_prefill_backend="flashmla_auto", dsa_decode_backend="flashmla_auto"
+            )
+        )
+        with patch.object(deepseek_nextn, "get_exec", return_value=exec_cfg):
+            self.assertTrue(
+                model.supports_forward_kv_only(kv_cache_dtype=torch.bfloat16)
+            )
+            self.assertFalse(
+                model.supports_forward_kv_only(kv_cache_dtype=torch.float8_e4m3fn)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

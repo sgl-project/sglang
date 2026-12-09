@@ -1200,18 +1200,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         return (
             supports_forward_kv_only is not None
             and supports_forward_kv_only(kv_cache_dtype=kv_cache_dtype)
-            # With an FP8 cache and no prefix, these DSA prefills read fresh KV,
-            # while the last-token pass reads the cache; flashmla_auto may pick one.
-            and not (
-                kv_cache_dtype == torch.float8_e4m3fn
-                and get_exec().kernel.dsa_prefill_backend
-                in (
-                    "flashmla_sparse",
-                    "flashmla_sparse_q8",
-                    "triton_sparse_mla",
-                    "flashmla_auto",
-                )
-            )
             and not get_parallel().attn_dp_enabled
             and not get_parallel().enable_prefill_cp
             # The split is not validated with decode context parallel's KV layout.
