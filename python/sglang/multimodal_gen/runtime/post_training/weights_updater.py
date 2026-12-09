@@ -246,7 +246,7 @@ def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
         dtype = None if name in whole_only else check.local_dtype(name, tensor)
         if dtype is not None:
             if tensor.dtype != dtype and not (
-                tensor.dtype in _FLOAT_DTYPES and dtype in _FLOAT_DTYPES
+                tensor.dtype.is_floating_point and dtype.is_floating_point
             ):
                 raise ValueError(
                     f"Cannot update {name} ({dtype}) from a {tensor.dtype} tensor"
@@ -280,9 +280,6 @@ def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
             else:
                 module.load_weights([entries[index]], params=targets)
         targets.commit()
-
-
-_FLOAT_DTYPES = frozenset({torch.float16, torch.bfloat16, torch.float32, torch.float64})
 
 
 def _group_by_parameter(writes: list[tuple[int, set[int]]]) -> list[list[int]]:
