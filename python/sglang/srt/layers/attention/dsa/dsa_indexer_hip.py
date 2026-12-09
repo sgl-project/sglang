@@ -622,7 +622,7 @@ def _filter_topk_supported(indexer) -> bool:
 def filter_topk_usable(indexer, metadata, forward_batch) -> bool:
     """Whether this extend's ragged top-k can come from prefill_filter_topk_hip: the
     top-k of the FlyDSL fp8_mqa_logits scores the dense path ranks, without the
-    logits matrix. Equal scores at the k-th place go to the lowest positions."""
+    logits matrix."""
     from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 
@@ -635,12 +635,8 @@ def filter_topk_usable(indexer, metadata, forward_batch) -> bool:
         and not torch.cuda.is_current_stream_capturing()
     ):
         return False
-    # Row i of a request sees its cached prefix and the new tokens up to itself, so
-    # an extend of e new tokens onto s total scores about e * (s - e / 2) keys. Take
-    # the batch's average per row, not its shortest row: a short request batched with
-    # long cached ones costs the filter little (a row of at most top-k keys appends
-    # nothing and takes all its keys), while the dense path writes and reads every
-    # long row's logits.
+    # an extend of e tokens onto s total scores about e * (s - e / 2) keys; gate on the
+    # batch's average, not its shortest row, which costs the filter little
     rows = keys = 0
     for seq_len, extend_len in zip(
         forward_batch.seq_lens_cpu, forward_batch.extend_seq_lens_cpu
