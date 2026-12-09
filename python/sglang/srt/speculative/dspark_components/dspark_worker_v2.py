@@ -779,9 +779,19 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
         if self._simulate_acc_len > 0 and self._simulate_acc_len != 1.0:
             return
-        target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
-        tier_latencies = getattr(target_runner, "ragged_tier_latencies_s", None)
-        if not tier_latencies or len(tier_latencies) < 2:
+        tp_group = get_parallel().tp_group
+        local_items: list[tuple[int, float]] = []
+        if tp_group.rank_in_group == 0:
+            target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+            tier_latencies = getattr(target_runner, "ragged_tier_latencies_s", None)
+            if tier_latencies:
+                local_items = sorted(
+                    (int(tier), float(latency_s))
+                    for tier, latency_s in tier_latencies.items()
+                    if float(latency_s) > 0.0
+                )
+        synced_items = tp_group.broadcast_object(local_items, src=0)
+        if not synced_items or len(synced_items) < 2:
             if get_parallel().tp_rank == 0:
                 logger.warning(
                     "DSpark SPS table is uninitialized (flat): auto-profiling "
@@ -791,19 +801,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
             return
 
-        tiers = sorted(tier_latencies)
-        latency_tensor = torch.tensor(
-            [tier_latencies[tier] for tier in tiers],
-            dtype=torch.float64,
-            device=self.device,
-        )
-        tp_group = get_parallel().tp_group
-        if tp_group.world_size > 1:
-            tp_group.broadcast(latency_tensor, src=0)
-        synced_latencies = {
-            tier: float(latency_s)
-            for tier, latency_s in zip(tiers, latency_tensor.cpu().tolist())
-        }
+        tiers = [tier for tier, _ in synced_items]
+        synced_latencies = dict(synced_items)
         max_batch_tokens = max(
             tiers[-1],
             int(get_schedule().max_running_requests or 1)

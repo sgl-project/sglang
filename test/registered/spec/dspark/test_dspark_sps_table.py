@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -164,6 +165,69 @@ class TestBuildSpsTableFromGraphLatencies(CustomTestCase):
         )
         self.assertTrue(planner.is_verify_all)
         self.assertFalse(planner.needs_auto_sps_profile)
+
+    def test_worker_broadcasts_tier_ids_and_timings_from_rank0(self):
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            DSparkWorkerV2,
+        )
+
+        planner = object.__new__(DSparkVerifyPlanner)
+        planner._ragged_verify_mode = RaggedVerifyMode.COMPACT
+        planner._dynamic_graph_tier = True
+        planner._dp_tier_gather_enabled = False
+        planner._is_verify_all = True
+        planner._uniform_layout_cache = {}
+        planner._budget_planner = HostConfidenceBudgetPlanner(
+            sps_table=build_uninitialized_sps_table(max_batch_tokens=64),
+            cfg=DSparkScheduleConfig(gamma=7),
+            model_runner=SimpleNamespace(),
+            relay_lag_steps=0,
+        )
+
+        # Simulate a non-zero rank whose local runner dropped all tiers
+        # (e.g. zero-duration samples): it must still enter broadcast_object
+        # and install rank 0's (tier_id, latency_s) pairs.
+        rank0_items = [(8, 0.010), (32, 0.020), (64, 0.040)]
+        broadcast_calls = []
+
+        class _FakeTpGroup:
+            rank_in_group = 1
+            world_size = 2
+
+            def broadcast_object(self, obj, src=0):
+                broadcast_calls.append((obj, src))
+                return rank0_items
+
+        worker = object.__new__(DSparkWorkerV2)
+        worker._verify_planner = planner
+        worker._simulate_acc_len = -1.0
+        worker.verify_num_draft_tokens = 8
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                decode_cuda_graph_runner=SimpleNamespace(ragged_tier_latencies_s={})
+            )
+        )
+
+        with (
+            patch(
+                "sglang.srt.speculative.dspark_components.dspark_worker_v2.get_parallel",
+                return_value=SimpleNamespace(tp_group=_FakeTpGroup(), tp_rank=1),
+            ),
+            patch(
+                "sglang.srt.speculative.dspark_components.dspark_worker_v2.get_schedule",
+                return_value=SimpleNamespace(max_running_requests=8),
+            ),
+        ):
+            worker._maybe_install_auto_profiled_sps_table()
+
+        self.assertEqual(broadcast_calls, [([], 0)])
+        self.assertFalse(planner.is_verify_all)
+        self.assertEqual(
+            planner._budget_planner.sps_table.sample_batch_tokens, [1, 9, 33]
+        )
+        self.assertAlmostEqual(
+            planner._budget_planner.sps_table.lookup(32), 50.0, places=6
+        )
 
 
 if __name__ == "__main__":
