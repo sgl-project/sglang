@@ -89,6 +89,9 @@ def stop_worker(rank, root, failure):
             profiler_module.SGLDiffusionProfiler.get_instance() is None
         )
         (Path(root) / f"rank{rank}.json").write_text(json.dumps(result))
+        # Failure paths skip the generation barrier above. Keep the group alive
+        # until both ranks have finished exercising profiler cleanup.
+        dist.monitored_barrier()
     finally:
         dist.destroy_process_group()
 

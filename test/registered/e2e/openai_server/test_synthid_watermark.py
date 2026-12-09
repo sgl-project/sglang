@@ -20,7 +20,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=180, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=149, stage="extra-a", runner_config="1-gpu-small")
 
 _CONFIG = SynthIDConfig(keys=SYNTHID_TEST_KEYS)
 # Each prompt is over 64 tokens, so a 64-token chunked prefill splits it.

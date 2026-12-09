@@ -35,7 +35,7 @@ from sglang.test.ascend.test_npu_rl_utils import (
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_npu_ci(est_time=500, suite="extra-b-test-2-npu-a3")
+register_npu_ci(est_time=500, suite="extra-b-test-2-npu-a3", nightly=True)
 register_npu_ci(est_time=500, suite="nightly-test-2-npu-a3", nightly=True)
 
 MODEL = QWEN3_0_6B_WEIGHTS_PATH
@@ -92,9 +92,8 @@ class TestNpuDeviceBarrier(CustomTestCase):
                 "_export_static_state",
                 lambda model: events.append(("export", None)),
             ),
-            patch.object(
-                weight_updater_module,
-                "get_model",
+            patch(
+                "sglang.srt.weight_cache.utils.get_model",
                 lambda: SimpleNamespace(weight_cache_mode="off"),
             ),
             patch.object(
@@ -131,9 +130,8 @@ class TestNpuDeviceBarrier(CustomTestCase):
                 "_import_static_state",
                 lambda model, state: events.append(("import", None)),
             ),
-            patch.object(
-                weight_updater_module,
-                "get_model",
+            patch(
+                "sglang.srt.weight_cache.utils.get_model",
                 lambda: SimpleNamespace(weight_cache_mode="off"),
             ),
             patch.object(
