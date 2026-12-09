@@ -668,31 +668,3 @@ class DiffusionCPUCompileRunner:
             return self.transformer(**kwargs)
 
         return self.run_verified(**kwargs)
-        prepare_fn = getattr(self.transformer, "prepare_cpu_compile_kwargs", None)
-        call_kwargs = prepare_fn(kwargs) if callable(prepare_fn) else kwargs
-        call_kwargs = _normalize_compile_inputs(
-            call_kwargs, detach_sliced_views=self.dynamic
-        )
-        key = _signature_kwargs(call_kwargs, dynamic=self.dynamic)
-        compiled_transformer = self._compile_for_key(key)
-        if compiled_transformer is None:
-            return self.transformer(**kwargs)
-
-        try:
-            if self.dynamic:
-                _mark_dynamic_inputs(call_kwargs)
-            with (
-                _cpu_compile_context(),
-                _disable_duck_shape(),
-                _without_request_context(),
-            ):
-                return compiled_transformer(**call_kwargs)
-        except Exception:
-            self.compile_failed = True
-            self._compiled_graphs.clear()
-            self.compiled_transformer = None
-            logger.exception(
-                "CPU diffusion compiled forward failed for %s; using eager execution",
-                type(self.transformer).__name__,
-            )
-            return self.transformer(**kwargs)
