@@ -207,7 +207,9 @@ class TestNpuTileLangGdnWiring(unittest.TestCase):
         fake_backend.forward.assert_called_once()
 
     def test_qwen3_5_fused_gdn_mode_guards_prefill_graph_and_dp_padding(self):
-        from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as gdn_mod
+        from sglang.srt.hardware_backend.npu.attention import (
+            ascend_gdn_backend as gdn_mod,
+        )
         from sglang.srt.model_executor.runner_utils import prefill_graph as pg_mod
         from sglang.srt.models import qwen3_5 as q35_mod
 
@@ -222,9 +224,15 @@ class TestNpuTileLangGdnWiring(unittest.TestCase):
 
         with (
             patch.object(q35_mod, "_is_npu", True),
-            patch.object(gdn_mod, "tilelang_fused_gdn_prefill_enabled", return_value=True),
-            patch.object(gdn_mod, "tilelang_fused_gdn_decode_enabled", return_value=True),
-            patch.object(gdn_mod, "tilelang_fused_gdn_verify_enabled", return_value=True),
+            patch.object(
+                gdn_mod, "tilelang_fused_gdn_prefill_enabled", return_value=True
+            ),
+            patch.object(
+                gdn_mod, "tilelang_fused_gdn_decode_enabled", return_value=True
+            ),
+            patch.object(
+                gdn_mod, "tilelang_fused_gdn_verify_enabled", return_value=True
+            ),
         ):
             fb_prefill = SimpleNamespace(
                 forward_mode=ForwardMode.EXTEND,
@@ -361,13 +369,15 @@ class TestNpuTileLangGdnWiring(unittest.TestCase):
         spec_info = SimpleNamespace(draft_token_num=3)
 
         npu_mod = getattr(torch, "npu", None)
-        with patch.object(
-            npu_mod, "is_current_stream_capturing", return_value=False
-        ) if npu_mod is not None else patch.object(
-            torch,
-            "npu",
-            SimpleNamespace(is_current_stream_capturing=lambda: False),
-            create=True,
+        with (
+            patch.object(npu_mod, "is_current_stream_capturing", return_value=False)
+            if npu_mod is not None
+            else patch.object(
+                torch,
+                "npu",
+                SimpleNamespace(is_current_stream_capturing=lambda: False),
+                create=True,
+            )
         ):
             backend.prepare_gdn_inputs(4, ForwardMode.DECODE, None)
             first_accept = backend.num_accept_tokens
@@ -443,13 +453,15 @@ class TestNpuTileLangGdnWiring(unittest.TestCase):
         seq_cpu = torch.tensor([10, 20], dtype=torch.int32)
 
         npu_mod = getattr(torch, "npu", None)
-        with patch.object(
-            npu_mod, "is_current_stream_capturing", return_value=False
-        ) if npu_mod is not None else patch.object(
-            torch,
-            "npu",
-            SimpleNamespace(is_current_stream_capturing=lambda: False),
-            create=True,
+        with (
+            patch.object(npu_mod, "is_current_stream_capturing", return_value=False)
+            if npu_mod is not None
+            else patch.object(
+                torch,
+                "npu",
+                SimpleNamespace(is_current_stream_capturing=lambda: False),
+                create=True,
+            )
         ):
             backend._replay_metadata(
                 bs=2,

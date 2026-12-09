@@ -184,9 +184,9 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             )
         )
         backends = bound_linear_attn_backends()
-        decode_backend = backends.decode
-        prefill_backend = backends.prefill
-        self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
+        self.kernel_dispatcher = GDNKernelDispatcher(
+            backends.decode, backends.prefill, backends.verify
+        )
         # Persistent static workspace & state for Ascend 950 fused GDN verify.
         self._fused_verify_ws = (
             _create_gdn_verify_workspace()
@@ -770,9 +770,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         else:
             chunk_meta = getattr(self, "_gdn_tl_chunk_meta", None)
             qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
-            tl_norm_weight = (
-                prefill_norm_weight if _PREFILL_SUPPORTS_NORM else None
-            )
+            tl_norm_weight = prefill_norm_weight if _PREFILL_SUPPORTS_NORM else None
             has_recompute_track = (
                 forward_metadata.has_mamba_track_mask
                 and getattr(forward_metadata, "track_ssm_recompute_dst", None)
@@ -860,9 +858,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     ]
                 if tl_norm_weight is not None:
                     return (
-                        core_attn_out.view(
-                            mixed_qkv.shape[0], layer.num_v_heads * 128
-                        ),
+                        core_attn_out.view(mixed_qkv.shape[0], layer.num_v_heads * 128),
                         NPU_FUSED_GDN_RMSNORM_SENTINEL,
                     )
                 return core_attn_out

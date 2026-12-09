@@ -16,7 +16,7 @@ register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-large")
 
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
-    "FlashInfer gather/scatter decode runs on SM90",
+    "Checks the FlashInfer GDN decode on SM90",
 )
 class TestFlashInferPostCaptureState(CustomTestCase):
     def test_padded_graph_reads_only_finalized_backing(self):
@@ -48,7 +48,6 @@ class TestFlashInferPostCaptureState(CustomTestCase):
         identity = (states.data_ptr(), tuple(states.shape), tuple(states.stride()))
         self.assertNotEqual(states.stride(0), states[0].numel())
         kernel = FlashInferGDNKernel()
-        self.assertFalse(kernel.use_state_pool)
         torch.manual_seed(42)
         q = torch.randn((1, 3, 1, 128), dtype=torch.bfloat16, device="cuda")
         k = torch.randn_like(q)
@@ -126,6 +125,87 @@ class TestFlashInferPostCaptureState(CustomTestCase):
         torch.cuda.synchronize()
         torch.testing.assert_close(states[:3], before_idle)
         self.assertEqual(torch.count_nonzero(output).item(), 0)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
+    "Checks the FlashInfer GDN decode on SM90",
+)
+class TestFlashInferSm90InPlaceDecode(CustomTestCase):
+    def test_in_place_decode_matches_triton(self):
+        """In-place pool decode matches the Triton decode on live lanes and touches no
+        slot but theirs and the slot-0 sink of the -1 padded lanes."""
+        from sglang.srt.layers.attention.linear.kernels.gdn_triton import (
+            TritonGDNKernel,
+        )
+
+        heads, v_heads, dim = 16, 32, 128
+        kernel = FlashInferGDNKernel()
+        reference_kernel = TritonGDNKernel()
+        for state_dtype in (torch.bfloat16, torch.float32):
+            for batch in (1, 5, 64):
+                with self.subTest(state_dtype=state_dtype, batch=batch):
+                    torch.manual_seed(batch)
+                    pool = 2 * batch + 4
+                    states = (
+                        torch.randn(pool, v_heads, dim, dim, device="cuda") * 0.1
+                    ).to(state_dtype)
+                    states[0].zero_()
+                    indices = (torch.randperm(pool - 1, device="cuda")[:batch] + 1).to(
+                        torch.int32
+                    )
+                    # CUDA graph padding: the tail lanes carry -1.
+                    live = batch - batch // 4
+                    indices[live:] = -1
+                    rows = indices[:live].long()
+                    q = torch.randn(
+                        (1, batch, heads, dim), dtype=torch.bfloat16, device="cuda"
+                    )
+                    k = torch.randn_like(q)
+                    v = torch.randn(
+                        (1, batch, v_heads, dim), dtype=torch.bfloat16, device="cuda"
+                    )
+                    a = torch.randn(
+                        (batch, v_heads), dtype=torch.bfloat16, device="cuda"
+                    )
+                    b = torch.randn_like(a)
+                    A_log = torch.randn(v_heads, device="cuda") * 0.5
+                    dt_bias = torch.randn(v_heads, device="cuda") * 0.5
+                    starts = torch.arange(batch + 1, dtype=torch.int32, device="cuda")
+                    reference = states.clone()
+
+                    def run(decoder, pool_states):
+                        return decoder.decode(
+                            q,
+                            k,
+                            v,
+                            a,
+                            b,
+                            A_log=A_log,
+                            dt_bias=dt_bias,
+                            ssm_states=pool_states,
+                            cache_indices=indices,
+                            query_start_loc=starts,
+                        )
+
+                    expected = run(reference_kernel, reference)
+                    out = run(kernel, states)
+                    torch.cuda.synchronize()
+                    torch.testing.assert_close(
+                        out[:, :live], expected[:, :live], rtol=0, atol=2e-4
+                    )
+                    torch.testing.assert_close(
+                        states[rows].float(),
+                        reference[rows].float(),
+                        rtol=0,
+                        atol=4e-3 if state_dtype == torch.bfloat16 else 1e-5,
+                    )
+                    untouched = torch.ones(pool, dtype=torch.bool, device="cuda")
+                    untouched[rows] = False
+                    untouched[0] = False
+                    torch.testing.assert_close(
+                        states[untouched], reference[untouched], rtol=0, atol=0
+                    )
 
 
 if __name__ == "__main__":
