@@ -39,6 +39,7 @@ from sglang.srt.layers.layer_boundary.adapters.attention import (
     attn_tp_gather,
     attn_tp_slice,
     get_attn_tp_context,
+    megakernel_attn_tp_collectives,
     tp_gather,
 )
 from sglang.srt.layers.layer_boundary.contracts import EntryPath, ReadoutFusion
@@ -494,6 +495,16 @@ def _attn_tp_reduce_scatter_update_read(
     )
     if result is not None:
         return result
+    collectives = megakernel_attn_tp_collectives()
+    if (
+        collectives is not None
+        and residual is not None
+        and update.is_plain_add
+        and read is NORM_READOUT
+    ):
+        result = collectives.reduce_scatter_add_norm(hidden_states, residual, norm)
+        if result is not None:
+            return result
     hidden_states = attn_tp_reduce_scatter(hidden_states)
     if scatters_residual and residual is not None:
         residual = update.slice_residual_attn_tp(residual)

@@ -141,6 +141,30 @@ class MoeA2ATransport(Protocol):
     def get_combine_input_buffer(self, dtype: torch.dtype) -> torch.Tensor: ...
 
 
+class AttnTpCollectives(Protocol):
+    """The attention-TP collectives of the layer boundaries (gather to the DP group's
+    rows, reduce-scatter onto this rank's slice) run in place of SGLang's. Each
+    returns None, before it communicates, to leave the collective to SGLang. Slices
+    follow attn_tp_slice (tensor_split over the attention-TP size)."""
+
+    def all_gather(self, out: torch.Tensor, x: torch.Tensor) -> Optional[torch.Tensor]:
+        """Gather this rank's slice x into out (the rows of every rank, in rank
+        order), returning out."""
+
+    def reduce_scatter(self, x: torch.Tensor) -> Optional[torch.Tensor]:
+        """This rank's slice of the sum of x over attention TP."""
+
+    def reduce_scatter_add_norm(
+        self,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        norm: torch.nn.Module,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """The reduce-scatter, the residual add and the norm of a stage's entry: its
+        (input, residual) on this rank's slice. residual may still hold every row
+        (the stack's first layer); the slice is this rank's part of it."""
+
+
 class MegakernelSlots(msgspec.Struct, frozen=True):
     """The points where a covered step runs the megakernel's code inside SGLang's own
     forward. A plan returns it on Step.slots, and SGLang activates it as
@@ -196,6 +220,9 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     # shard of every DP rank's rows; scatter maps [those rows, k] to this DP rank's
     # rows. The output's next_token_logits are then that shard.
     lm_head_vocab_reduce: Optional[Callable[..., Optional[Any]]] = None
+    # The layer boundaries' attention-TP gathers, reduce-scatters and the
+    # reduce-scatter + residual add + norm of a stage's entry.
+    attn_tp_collectives: Optional[AttnTpCollectives] = None
 
 
 class Step(msgspec.Struct, frozen=True):
