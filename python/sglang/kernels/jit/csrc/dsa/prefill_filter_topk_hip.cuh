@@ -673,12 +673,19 @@ struct PrefillFilterTopkHip {
         kv.ndim() == 2 && kv.size(1) == kDim && kv.is_contiguous() && is_fp8_e4m3fn(kv.dtype()),
         "kv must be a dense fp8 e4m3fn [keys, 128]");
     RuntimeCheck(kv.size(0) >= 1 && kv.size(0) < (int64_t{1} << 24), "kv must hold 1 to 2^24 - 1 keys");
-    RuntimeCheck(kscale.ndim() == 1 && kscale.size(0) == kv.size(0) && kscale.is_contiguous(), "one scale per key");
     RuntimeCheck(
-        weights.ndim() == 2 && weights.size(0) == rows && weights.size(1) == kHeads && weights.is_contiguous(),
-        "weights must be a dense [rows, 32]");
-    RuntimeCheck(ks.ndim() == 1 && ks.size(0) == rows && ks.is_contiguous(), "one window start per row");
-    RuntimeCheck(ke.ndim() == 1 && ke.size(0) == rows && ke.is_contiguous(), "one window end per row");
+        kscale.ndim() == 1 && kscale.size(0) == kv.size(0) && kscale.is_contiguous() && is_type<float>(kscale.dtype()),
+        "kscale must be one fp32 scale per key");
+    RuntimeCheck(
+        weights.ndim() == 2 && weights.size(0) == rows && weights.size(1) == kHeads && weights.is_contiguous() &&
+            is_type<float>(weights.dtype()),
+        "weights must be a dense fp32 [rows, 32]");
+    RuntimeCheck(
+        ks.ndim() == 1 && ks.size(0) == rows && ks.is_contiguous() && is_type<int32_t>(ks.dtype()),
+        "ks must be one int32 window start per row");
+    RuntimeCheck(
+        ke.ndim() == 1 && ke.size(0) == rows && ke.is_contiguous() && is_type<int32_t>(ke.dtype()),
+        "ke must be one int32 window end per row");
   }
 
   // sample[row, j] = score of key j * stride for the row's window
@@ -699,9 +706,9 @@ struct PrefillFilterTopkHip {
     RuntimeCheck(stride >= 1 && splits >= 1, "stride and splits must be positive");
     // the last tile is written whole
     RuntimeCheck(
-        sample.ndim() == 2 && sample.size(0) == rows && sample.stride(1) == 1 &&
+        sample.ndim() == 2 && sample.size(0) == rows && sample.stride(1) == 1 && is_type<float>(sample.dtype()) &&
             sample.size(1) >= ((n_kv + stride - 1) / stride + kTile - 1) / kTile * kTile,
-        "sample must be [rows, at least the slots of whole tiles]");
+        "sample must be fp32 [rows, at least the slots of whole tiles]");
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>((rows + RPW - 1) / RPW * splits), 64, q.device())(
         score_kernel<RPW, false>,
@@ -739,11 +746,16 @@ struct PrefillFilterTopkHip {
     using namespace prefill_filter_topk_hip_detail;
     check_inputs(q, kv, kscale, weights, ks, ke);
     const int64_t rows = q.size(0);
-    RuntimeCheck(thr.ndim() == 1 && thr.size(0) == rows && thr.is_contiguous(), "one threshold per row");
     RuntimeCheck(
-        cand.ndim() == 2 && cand.size(0) == rows && cand.size(1) == kCandCap && cand.is_contiguous(),
-        "cand must be a dense [rows, 8192]");
-    RuntimeCheck(cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous(), "one count per row");
+        thr.ndim() == 1 && thr.size(0) == rows && thr.is_contiguous() && is_type<float>(thr.dtype()),
+        "thr must be one fp32 threshold per row");
+    RuntimeCheck(
+        cand.ndim() == 2 && cand.size(0) == rows && cand.size(1) == kCandCap && cand.is_contiguous() &&
+            is_type<int64_t>(cand.dtype()),
+        "cand must be a dense int64 [rows, 8192]");
+    RuntimeCheck(
+        cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous() && is_type<int32_t>(cnt.dtype()),
+        "cnt must be one int32 count per row");
     RuntimeCheck(splits >= 1, "splits must be positive");
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>((rows + RPW - 1) / RPW * splits), 64, q.device())(
@@ -781,10 +793,16 @@ struct PrefillFilterTopkSelectHip {
     using namespace host;
     using namespace prefill_filter_topk_hip_detail;
     const int64_t rows = thr.size(0);
-    RuntimeCheck(sample.ndim() == 2 && sample.size(0) == rows && sample.stride(1) == 1, "one sample row per row");
+    RuntimeCheck(
+        sample.ndim() == 2 && sample.size(0) == rows && sample.stride(1) == 1 && is_type<float>(sample.dtype()),
+        "sample must be one fp32 row per row");
     RuntimeCheck(sample.size(1) >= (n_kv + stride - 1) / stride, "sample must cover every slot");
-    RuntimeCheck(ks.size(0) == rows && ke.size(0) == rows, "one window per row");
-    RuntimeCheck(cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous(), "one count per row");
+    RuntimeCheck(
+        ks.size(0) == rows && ke.size(0) == rows && is_type<int32_t>(ks.dtype()) && is_type<int32_t>(ke.dtype()),
+        "ks / ke must be one int32 window per row");
+    RuntimeCheck(
+        cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous() && is_type<int32_t>(cnt.dtype()),
+        "cnt must be one int32 count per row");
     RuntimeCheck(stride >= 1 && topk >= 1, "stride and topk must be positive");
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>(rows), THR, thr.device())(
@@ -817,15 +835,22 @@ struct PrefillFilterTopkSelectHip {
     PrefillFilterTopkHip<1>::check_inputs(q, kv, kscale, weights, ks, ke);
     const int64_t rows = q.size(0);
     RuntimeCheck(
-        cand.ndim() == 2 && cand.size(0) == rows && cand.size(1) == kCandCap && cand.is_contiguous(),
-        "cand must be a dense [rows, 8192]");
-    RuntimeCheck(cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous(), "one count per row");
+        cand.ndim() == 2 && cand.size(0) == rows && cand.size(1) == kCandCap && cand.is_contiguous() &&
+            is_type<int64_t>(cand.dtype()),
+        "cand must be a dense int64 [rows, 8192]");
     RuntimeCheck(
-        out.ndim() == 2 && out.size(0) == rows && out.is_contiguous() && out.size(1) >= 1 && out.size(1) <= kCandCap,
-        "out must be a dense [rows, topk]");
+        cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous() && is_type<int32_t>(cnt.dtype()),
+        "cnt must be one int32 count per row");
+    RuntimeCheck(
+        out.ndim() == 2 && out.size(0) == rows && out.is_contiguous() && out.size(1) >= 1 && out.size(1) <= kCandCap &&
+            is_type<int32_t>(out.dtype()),
+        "out must be a dense int32 [rows, topk]");
     const int32_t* offsets_ptr = nullptr;
     if (offsets.has_value()) {
-      RuntimeCheck(offsets.value().size(0) >= rows && offsets.value().is_contiguous(), "one output offset per row");
+      RuntimeCheck(
+          offsets.value().size(0) >= rows && offsets.value().is_contiguous() &&
+              is_type<int32_t>(offsets.value().dtype()),
+          "offsets must be one int32 output offset per row");
       offsets_ptr = static_cast<const int32_t*>(offsets.value().data_ptr());
     }
     if (rows == 0) return;
