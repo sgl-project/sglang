@@ -1533,7 +1533,8 @@ class Envs:
     # FlashInfer TRT-LLM or CuTe DSL v2 MoE.
     SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION = EnvBool(False)
     # Use BF16 activations with FlashInfer CuTe DSL NVFP4 dense and MoE weights,
-    # including the flashinfer_megamoe runner (BF16 combine).
+    # including the flashinfer_megamoe runner (BF16 combine) and the lora_cutedsl
+    # runner's NVFP4 experts.
     SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16 = EnvBool(False)
     # Launch the TRT-LLM MoE grouped GEMMs with PDL only at or below this
     # token count.

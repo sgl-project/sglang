@@ -2405,55 +2405,57 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         # Current-chunk K/V has already been committed to the cache above.
         pool = self.token_to_kv_pool
-        bs = len(extend_lens)
+        batch_size = len(sequence_lens)
         max_q = max(extend_lens, default=1)
+        max_seqlen = max(sequence_lens, default=1)
         metadata = self.forward_metadata
-        if (
-            metadata is None
-            and self.req_to_token is not None
-            and getattr(forward_batch, "req_pool_indices", None) is not None
-        ):
-            metadata = self._resolve_metadata(forward_batch)
         if (
             metadata is not None
             and getattr(metadata, "sequence_lengths", None) is not None
-            and metadata.sequence_lengths.shape[0] >= bs
+            and metadata.sequence_lengths.shape[0] >= batch_size
         ):
-            sequence_lens_tensor = metadata.sequence_lengths[:bs].to(
+            sequence_lens_tensor = metadata.sequence_lengths[:batch_size].to(
                 device=q.device, dtype=torch.int32
             )
         elif (
             getattr(forward_batch, "seq_lens", None) is not None
-            and forward_batch.seq_lens.shape[0] >= bs
+            and forward_batch.seq_lens.shape[0] >= batch_size
         ):
-            sequence_lens_tensor = forward_batch.seq_lens[:bs].to(
+            sequence_lens_tensor = forward_batch.seq_lens[:batch_size].to(
                 device=q.device, dtype=torch.int32
             )
         else:
             sequence_lens_tensor = torch.tensor(
-                sequence_lens[:bs], dtype=torch.int32, device=q.device
+                sequence_lens, dtype=torch.int32, device=q.device
             )
-
-        slot_table = None
-        if metadata is not None:
-            slot_table = (
-                getattr(metadata, "token_slot_table", None)
-                if self._kv_shard_pool is None
-                else getattr(metadata, "kv_shard_slot_table", None)
-            )
-        if (
-            save_kv_cache
-            and is_sm100_supported()
-            and slot_table is not None
-            and slot_table.is_cuda
-        ):
+        if save_kv_cache:
             # Every selected token, prefix or new, is in the pool now, so read
-            # K/V in place instead of packing each request's whole context per layer.
+            # it in place instead of packing each request's whole context per
+            # layer.
+            kv_layer = pool.layer_router.read(layer.layer_id)
+            if self._kv_shard_pool is not None:
+                slot_table = self._resolve_metadata(forward_batch).kv_shard_slot_table[
+                    :batch_size
+                ]
+            elif (
+                metadata is not None
+                and metadata.token_slot_table is not None
+                and metadata.token_slot_table.device == q.device
+                and metadata.token_slot_table.shape[0] >= batch_size
+                and metadata.token_slot_table.shape[1] >= max_seqlen
+            ):
+                slot_table = metadata.token_slot_table[:batch_size]
+            else:
+                slot_table = self.req_to_token_pool.req_to_token[
+                    forward_batch.req_pool_indices, :max_seqlen
+                ]
+            if slot_table.stride(-1) != 1:
+                slot_table = slot_table.contiguous()
             output = sparse_gqa_paged_prefill_triton(
                 q.contiguous(),
-                pool.layer_router.read(layer.layer_id).key(),
-                pool.layer_router.read(layer.layer_id).value(),
-                slot_table[:bs],
+                kv_layer.key(),
+                kv_layer.value(),
+                slot_table,
                 topk_indices,
                 cu_seqlens_q,
                 sequence_lens_tensor,
@@ -2478,7 +2480,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             req_indices=req_indices,
             cu_k=cu_seqlens_k,
             total_k=sum(sequence_lens),
-            max_k=max(sequence_lens, default=1),
+            max_k=max_seqlen,
             output_dtype=q.dtype,
         )
         output = sparse_gqa_fwd_interface_triton_ck(
