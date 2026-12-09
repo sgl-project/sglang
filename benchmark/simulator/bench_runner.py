@@ -7,8 +7,6 @@ import os
 from typing import Iterator, Optional
 
 import numpy as np
-from msgspec.structs import asdict
-from sglang_simulator.compat import apply_simulator_server_args
 from sglang_simulator.dataset import BaseDataset, GenericRequest
 from sglang_simulator.simulation.benchmark import BaseBenchmarkRunner, BenchmarkConfig
 from sglang_simulator.utils.logger import get_logger
@@ -26,7 +24,8 @@ from sglang_simulator.simulation.sglang.engine import (  # noqa: E402
     SGLangSimulationEngine,
 )
 
-# SGLang must be imported after the simulator hooks are installed by engine.py.
+# isort: split
+# Import SGLang after engine.py installs the simulator hooks.
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 
 logger = get_logger("sglang_simulator")
@@ -56,14 +55,10 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
         self.output_dir = output_dir or SGLANG_SIMULATOR_OUTPUT_DIR
         self.metrics_path = f"{self.output_dir}/metrics.json"
 
-        # Disable features that are unnecessary for simulation.
-        server_args_kwargs = asdict(server_args)
-        apply_simulator_server_args(server_args_kwargs)
-
         previous_output_dir = os.environ.get("SGLANG_SIMULATOR_OUTPUT_DIR")
         os.environ["SGLANG_SIMULATOR_OUTPUT_DIR"] = self.output_dir
         try:
-            self.engine = SGLangSimulationEngine(**server_args_kwargs)
+            self.engine = SGLangSimulationEngine(server_args=server_args)
         finally:
             # Otherwise the next engine spawned here would inherit it.
             if previous_output_dir is None:
