@@ -174,8 +174,6 @@ def _dynamic_dims(name: str, tensor: torch.Tensor) -> tuple[int, ...]:
         if tensor.ndim >= 4:
             return (0, *range(2, tensor.ndim))
         return tuple(range(max(1, tensor.ndim - 1)))
-    if name == "precomputed_text_kvs":
-        return (0, 1) if tensor.ndim >= 2 else (0,)
     if name in _CONDITIONING_SEQ_KEYS:
         return tuple(range(max(1, tensor.ndim - 1)))
     if name in _MASK_ALL_DIMS_KEYS:
@@ -414,11 +412,7 @@ class DiffusionCPUCompileRunner:
         self._disabled_reason: str | None = None
         self._static_miss_logged = False
         self.dynamic = _env_bool("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", True)
-        self.allow_static_recompile = _env_bool(
-            "SGLANG_DIFFUSION_CPU_COMPILE_ALLOW_RECOMPILE", False
-        )
         self.mode = mode or resolve_torch_compile_mode(
-            "SGLANG_DIFFUSION_CPU_COMPILE_MODE",
             "SGLANG_TORCH_COMPILE_MODE",
             default="default",
         )
@@ -453,8 +447,7 @@ class DiffusionCPUCompileRunner:
                 inductor_config.cpp, "dynamic_threads"
             ):
                 inductor_config.cpp.dynamic_threads = True
-            if _env_bool("SGLANG_DIFFUSION_CPU_COMPILE_FREEZING", True):
-                inductor_config.freezing = True
+            inductor_config.freezing = True
             dynamo_config.accumulated_cache_size_limit = max(
                 dynamo_config.accumulated_cache_size_limit, 1024
             )
@@ -548,8 +541,6 @@ class DiffusionCPUCompileRunner:
             self._disabled_reason = disabled_reason
 
     def _should_compile_static_miss(self) -> bool:
-        if self.allow_static_recompile:
-            return True
         if not self._compiled_graphs:
             return True
         return _in_warmup_or_prewarm()
@@ -608,8 +599,7 @@ class DiffusionCPUCompileRunner:
     def _prepare_and_sign(
         self, kwargs: dict[str, Any]
     ) -> tuple[dict[str, Any], tuple[Any, ...]]:
-        prepare_fn = getattr(self.transformer, "prepare_cpu_compile_kwargs", None)
-        call_kwargs = prepare_fn(kwargs) if callable(prepare_fn) else kwargs
+        call_kwargs = kwargs
         call_kwargs = _normalize_compile_inputs(
             call_kwargs, detach_sliced_views=self.dynamic
         )
