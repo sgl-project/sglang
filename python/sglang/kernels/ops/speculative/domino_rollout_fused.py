@@ -1,10 +1,4 @@
-"""Dense steps of the Domino transformer corrector's rollout, fused.
-
-Coverage: CUDA, BF16 streams of at most ``MAX_ROWS`` rows and a power-of-two
-width in [``MIN_WIDTH``, ``max_width(device)``]. Sums accumulate in FP32 and round
-to BF16 where the unfused ops store, but in another order than their GEMMs, so a
-result can differ from theirs in the last BF16 place.
-"""
+"""Fused dense steps of the Domino rollout, within a BF16 ulp of the unfused ops."""
 
 import functools
 
@@ -17,9 +11,7 @@ MAX_ROWS = 16
 # The GEMM tiles are 64 wide.
 MIN_WIDTH = 64
 _K_TILE = 64
-# A program holds the whole [MAX_ROWS, width] residual in shared memory. At width
-# 512 the residual norm-GEMM needs 139,232 B on gfx950 and 135,168 B on sm_90 and
-# sm_120, more than gfx942's 64 KB or sm_120's 99 KB per block.
+# At width 512 the residual norm-GEMM needs up to 139,232 B of shared memory.
 _WIDE_WIDTH = 512
 _WIDE_SHARED_MEM = 136 * 1024
 
@@ -206,19 +198,12 @@ def corrector_norm_gemm(
     previous: torch.Tensor | None = None,
     slot_inputs: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``rmsnorm(x) @ w_out``, [rows, out], after an optional update of ``x``.
-
-    With ``res_in`` and ``w_res``, the streams are ``x + res_in @ w_res`` and are
-    stored to ``x_out``. With ``token_table`` [vocab, width], ``previous``
-    [requests] and ``slot_inputs`` [requests, 2, width], they are
-    ``token_table[previous][:, None] + slot_inputs`` and are stored to ``x``. With
-    ``act`` the result is the SiLU-and-mul of the product's halves. Weights are
-    input-major and contiguous.
-    """
+    """rmsnorm(streams) @ w_out, [rows, out], after an optional residual or gather."""
     rows, width = _check_streams(x)
     out_width = w_out.shape[1]
     assert w_out.shape[0] == width and w_out.is_contiguous()
     assert w_out.dtype == x.dtype
+    # With act, the result is the SiLU-and-mul of the product's halves.
     if act:
         out_cols, out_tile = out_width // 2, 32
     else:
@@ -227,6 +212,7 @@ def corrector_norm_gemm(
     out = x.new_empty((rows, out_cols))
     has_res, has_gather = res_in is not None, token_table is not None
     assert not (has_res and has_gather)
+    # The residual streams x + res_in @ w_res go to x_out.
     if has_res:
         assert x_out is not x and x_out.shape == x.shape and x_out.is_contiguous()
         assert res_in.shape[0] == rows and res_in.is_contiguous()
@@ -236,6 +222,7 @@ def corrector_norm_gemm(
     else:
         # Unread without HAS_RES: the kernel only needs pointers of a valid type.
         res_in, w_res, x_out = x, w_out, x
+    # The gathered streams token_table[previous][:, None] + slot_inputs go to x.
     if has_gather:
         assert token_table.shape[1] == width and token_table.is_contiguous()
         assert slot_inputs.shape == (rows // 2, 2, width) and rows % 2 == 0
@@ -278,7 +265,7 @@ def corrector_norm_gemm(
 def corrector_residual(
     x: torch.Tensor, res_in: torch.Tensor, w_res: torch.Tensor
 ) -> None:
-    """``x += res_in @ w_res`` in place, rounded once; ``w_res`` is input-major."""
+    """x += res_in @ w_res in place, rounded once; w_res is input-major."""
     rows, width = _check_streams(x)
     assert res_in.shape[0] == rows and res_in.is_contiguous()
     assert w_res.shape == (res_in.shape[1], width) and w_res.is_contiguous()
@@ -305,8 +292,7 @@ def corrector_head_correction(
     hidden_part: torch.Tensor,
     state_t: torch.Tensor,
 ) -> torch.Tensor:
-    """``silu(hidden_part + rmsnorm(streams[:, 1].float()) @ state_t)``, [requests,
-    emb] FP32: the output head's correction input for a slot."""
+    """FP32 silu(hidden_part + rmsnorm(streams[:, 1]) @ state_t), [requests, emb]."""
     bs, num_streams, width = streams.shape
     emb = state_t.shape[1]
     assert streams.is_cuda and streams.is_contiguous() and num_streams == 2

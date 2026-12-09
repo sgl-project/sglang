@@ -274,11 +274,7 @@ class TransformerCorrector(nn.Module):
         context_kv: torch.Tensor,
         context_valid: torch.Tensor,
     ) -> torch.Tensor:
-        """A slot's streams, [2 * batch, width], after every block.
-
-        The streams and each step's rounding points are ``propose``'s unfused
-        loop's; the launches are ``domino_rollout_fused``'s.
-        """
+        """A slot's streams, [2 * batch, width], after its blocks, as propose rounds."""
         from sglang.kernels.ops.speculative.domino_corrector import (
             corrector_context_attention,
             corrector_history_attention,
