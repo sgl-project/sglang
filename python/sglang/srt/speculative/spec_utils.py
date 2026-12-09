@@ -297,6 +297,68 @@ def sample_draft_proposal(
     return probs, topk_p, topk_index
 
 
+# A draft tree under rejection sampling ranks a node below its parent by this
+# factor per level. At 1 the node budget goes to the single best path (a chain);
+# smaller values spend it on siblings. 0.6 gave the longest acceptance for
+# GLM-5.3-Flash with 7 steps, topk 3 and 8 draft tokens.
+_TREE_DEPTH_FACTOR = 0.6
+
+
+def draft_tree_root_proposal(next_token_logits, temperatures, topk):
+    """q = softmax(logits / T) of each request's root, for a draft tree under
+    rejection sampling, with q's top-k as the proposal an all-greedy round drafts
+    from. A sampled round redraws the children from q (draft_tree_children).
+
+    Returns (q, topk_p, topk_index)."""
+    probs = sampling_softmax(next_token_logits, temperatures=temperatures)
+    topk_p, topk_index = fast_topk(probs, topk, dim=-1)
+    return probs, topk_p, topk_index
+
+
+def draft_tree_children(q, parent_u, topk, greedy=None):
+    """One step of stochastic beam search for the rows of a draft tree.
+
+    Per row, the children are the top-k tokens by perturbed score log q + Gumbel:
+    a draw of k tokens without replacement from q, in order. A row's own perturbed
+    score G bounds its children's, and the best child keeps it, so ranking rows by
+    G keeps a tree: a node never outranks its parent, nor a later sibling an
+    earlier one. Which nodes the tree keeps then depends on the perturbed scores
+    only, never on which tokens were drawn, which rejection sampling needs.
+
+    ``parent_u`` [rows] is G minus the row's log-probability (0 at a root).
+    ``greedy`` [rows] rows take q's top-k unperturbed: their target is one-hot, so
+    any children verify exactly.
+
+    Returns (factor, index, u): [rows, topk] each; ``factor`` is
+    exp(G_child - G_row) * _TREE_DEPTH_FACTOR in (0, 1), the score the tree
+    multiplies along a path, and ``u`` the children's own ``parent_u``."""
+    logq = torch.log(q.float().clamp_min(1e-30))
+    noise = torch.empty_like(logq).exponential_(1.0)
+    noise.clamp_min_(torch.finfo(torch.float32).tiny).log_().neg_()
+    if greedy is not None:
+        noise = noise.masked_fill(greedy.view(-1, 1), 0.0)
+    lk, idx = (logq + noise).topk(topk, dim=-1)
+    lk = lk.double()
+    u = parent_u.double().unsqueeze(1)
+    # G_child - log-prob of the row = -log(exp(-u) + exp(-l) - exp(-max l))
+    log_gap = -lk + torch.log((-torch.expm1(lk - lk[:, :1])).clamp_min(0))
+    w = -torch.logaddexp(-u, log_gap)
+    factor = (torch.exp(w - u) * _TREE_DEPTH_FACTOR).float()
+    child_u = (w - logq.gather(1, idx).double()).float()
+    return factor, idx, child_u
+
+
+def draft_tree_node_rows(parent_list, top_scores_index):
+    """Which forwarded draft row each node of a draft tree is, [bs, 1 + nodes]
+    int32: the row holding the distribution the node's children were drawn from,
+    -1 for a node the draft did not forward. ``parent_list`` [bs, rows] lists the
+    forwarded rows' candidate ids (the root first), ``top_scores_index``
+    [bs, nodes] the kept nodes' candidate ids."""
+    eq = parent_list[:, :, None] == top_scores_index[:, None, :]
+    row = torch.where(eq.any(1), eq.int().argmax(1), -1)
+    return torch.cat([torch.zeros_like(row[:, :1]), row], dim=1).int()
+
+
 def scatter_draft_probs_to_target_vocab(
     draft_probs: torch.Tensor,
     hot_token_id: torch.Tensor,
@@ -1222,6 +1284,7 @@ def commit_mamba_states_after_verify(
         )
 
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
+        is_tree = (get_spec().speculative_eagle_topk or 1) > 1
         ring_indices = None
         if mamba_pool.replayssm_request_ring:
             # The ring rows the forward resolved, never the live request table.
@@ -1237,6 +1300,9 @@ def commit_mamba_states_after_verify(
             src_indices_raw=src_indices_raw,
             null_block_id=-1,  # SGLang: valid slots >= 0, padding == -1
             ring_indices=ring_indices,
+            # a draft tree: the fold follows the accepted path through the ring
+            accept_index=accept_index if is_tree else None,
+            draft_token_num=draft_token_num,
         )
         return
 
