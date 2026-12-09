@@ -86,6 +86,9 @@ from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
@@ -422,6 +425,15 @@ def _eager_temb_table_slices(
     return tuple(part.squeeze(2) for part in parts)
 
 
+def _framewise_temb(temb: torch.Tensor, num_frames: int) -> torch.Tensor:
+    """Keep one projected row per frame only when every spatial row has the same bits."""
+    frames = temb.unflatten(1, (num_frames, -1))
+    bits = frames.view(torch.int16)
+    if torch.equal(bits, bits[:, :, :1].expand_as(bits)):
+        return frames[:, :, :1].float()
+    return temb
+
+
 def _wan_temb_table_slices(
     table: torch.Tensor, temb: torch.Tensor
 ) -> tuple[torch.Tensor, ...]:
@@ -434,18 +446,25 @@ def _wan_temb_table_slices(
     verifies ``torch.equal`` and falls back permanently on mismatch.
     """
 
+    framewise = temb.ndim == 5
+    if framewise:
+        temb = temb.squeeze(2)
+
     def fused():
         buf = fused_temb_table_slices(table, temb)
         return tuple(buf[j] for j in range(6))
 
     if _is_cuda and temb.is_cuda:
-        return _WAN_TEMB_SLICES.run(
+        slices = _WAN_TEMB_SLICES.run(
             fused,
             lambda: _eager_temb_table_slices(table, temb),
             equal=tensors_equal,
             logger=logger,
         )
-    return _eager_temb_table_slices(table, temb)
+    else:
+        slices = _eager_temb_table_slices(table, temb)
+    # Keep the spatial broadcast dimension without copying any frame rows.
+    return tuple(part.unsqueeze(2) for part in slices) if framewise else slices
 
 
 class WanTransformerBlock(nn.Module):
@@ -1003,27 +1022,11 @@ class WanTransformerBlock(nn.Module):
             hidden_states = hidden_states.squeeze(1)
         bs, seq_length, _ = hidden_states.shape
         orig_dtype = hidden_states.dtype
-        if temb.dim() == 4:
-            # temb: batch_size, seq_len, 6, inner_dim (wan2.2 ti2v)
-            (
-                shift_msa,
-                scale_msa,
-                gate_msa,
-                c_shift_msa,
-                c_scale_msa,
-                c_gate_msa,
-            ) = _wan_temb_table_slices(self.scale_shift_table, temb)
+        if temb.dim() in (4, 5):
+            slices = _wan_temb_table_slices(self.scale_shift_table, temb)
         else:
-            # temb: batch_size, 6, inner_dim (wan2.1/wan2.2 14B)
-            e = self.scale_shift_table + temb.float()
-            (
-                shift_msa,
-                scale_msa,
-                gate_msa,
-                c_shift_msa,
-                c_scale_msa,
-                c_gate_msa,
-            ) = e.chunk(6, dim=1)
+            slices = (self.scale_shift_table + temb.float()).chunk(6, dim=1)
+        shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = slices
 
         assert shift_msa.dtype == torch.float32
 
@@ -1543,8 +1546,10 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         for block in self.blocks:
             if isinstance(block, WanTransformerBlock):
                 block.fuse_qkv_weights()
+        # A quantized to_q may hold no ``weight`` (GGUF registers ``qweight``).
         fused = sum(
             isinstance(block, WanTransformerBlock)
+            and block.qkv_fusable
             and block._fused_qkv(block.to_q.weight.device) is not None
             for block in self.blocks
         )
@@ -1774,6 +1779,27 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             # cast once for every block's fp32 add (the TI2V table stays bf16)
             if timestep_proj.dim() == 3:
                 timestep_proj = timestep_proj.float()
+            elif (
+                _is_cuda
+                and timestep_proj.is_cuda
+                and timestep_proj.dtype == torch.bfloat16
+                and self.sp_size == 1
+                and post_patch_num_frames > 0
+                and timestep_proj.shape[1] == seq_len_orig
+                and post_patch_height * post_patch_width > 1
+                and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+                and not is_in_breakable_cuda_graph()
+                and not is_device_stream_capturing(timestep_proj.device)
+                and not self.layerwise_offload_managers
+                and self._plain_blocks()
+                and not any(
+                    b._forward_pre_hooks or b._forward_hooks for b in self.blocks
+                )
+            ):
+                # Preserve the projection GEMMs. Masked I2V timesteps can still use
+                # per-frame modulation in every block after one exact comparison.
+                timestep_proj = _framewise_temb(timestep_proj, post_patch_num_frames)
             rope_cos_sin_cache = None
             if _is_cuda and freqs_cis is not None:
                 cos, sin = freqs_cis
