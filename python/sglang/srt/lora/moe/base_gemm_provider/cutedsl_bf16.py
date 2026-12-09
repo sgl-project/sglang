@@ -94,11 +94,6 @@ class _CuteDslBf16Mixin(CuteDslTileMixin):
             row_state.gemm2_tiles,
         )
 
-    def down_output(self, row_state, workspace: LoraWorkspace) -> torch.Tensor:
-        """Reuses the input-row buffer: the fill writes it, gate/up reads it last,
-        then the down GEMM overwrites it with the output finalize reads."""
-        return self._input_rows(row_state)
-
 
 class CuteDslBf16MaskedRowState(MaskedRowState, kw_only=True):
     token_width: int
