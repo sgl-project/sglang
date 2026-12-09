@@ -156,6 +156,13 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 False,
             )
         )
+        attn_backend = getattr(runner, "attn_backend", None)
+        full_attn_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
+        if getattr(full_attn_backend, "has_sliding_window", False) and (
+            getattr(full_attn_backend, "use_fia", False)
+            or not getattr(full_attn_backend, "is_hybrid_swa", False)
+        ):
+            use_v2 = True
         return "actual_seq_kvlen" if use_v2 else "actual_seq_lengths_kv"
 
     def _decode_update_lengths(self, forward_batch):
