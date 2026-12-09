@@ -441,7 +441,7 @@ python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct --d
 
 For Llama-3.1-8B-Instruct, a 123K-token prompt reaches its first token in 43 s at
 PP2, 25 s at PP4 and 18 s at PP8, against 29 s at TP4. The
-[B60 case study](../advanced_features/pipeline_parallelism#case-study-on-intel-arc-pro-b60)
+[B60 case study](/docs/advanced_features/pipeline_parallelism#case-study-on-intel-arc-pro-b60)
 has the full table and the tuning results.
 
 - Tested with Llama-3.1-8B-Instruct (PP2, PP4, PP8 and TP2 × PP2, prompts up to
@@ -451,11 +451,12 @@ has the full table and the tuning results.
 - Pass `--attention-backend intel_xpu`. With the default `triton` backend, chunked
   prefill over a long prefix is far slower: a 32K-token prompt on PP2 takes 145 s,
   against 6 s with `intel_xpu`.
-- Everything in the [pipeline parallelism guide](../advanced_features/pipeline_parallelism)
-  applies on XPU. That covers `--pp-size` alone or with `--tp-size`, chunked prefill,
-  `--enable-dynamic-chunking` with `SGLANG_DYNAMIC_CHUNKING_SMOOTH_FACTOR`,
-  `SGLANG_PP_LAYER_PARTITION`, and PP communication on a dedicated stream
-  (`SGLANG_PP_COMM_OVERLAP=1`).
+- The single-node features of the
+  [pipeline parallelism guide](/docs/advanced_features/pipeline_parallelism) run on XPU:
+  `--pp-size` alone or with `--tp-size`, chunked prefill, `--enable-dynamic-chunking`
+  with `SGLANG_DYNAMIC_CHUNKING_SMOOTH_FACTOR`, `SGLANG_PP_LAYER_PARTITION`, and PP
+  communication on a dedicated stream (`SGLANG_PP_COMM_OVERLAP=1`). Multi-node PP and
+  PP with PD disaggregation have not been validated on XPU.
 - Dynamic chunking profiles prefills of up to 1.25× `--chunked-prefill-size` at
   startup. On 24 GB cards, keep `--mem-fraction-static` at 0.80 or lower for an
   8K-16K initial chunk. With less headroom the probe runs out of memory and dynamic

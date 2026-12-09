@@ -2382,7 +2382,7 @@ class Scheduler(
         ) and self.schedule_stream is not self.forward_stream:
             # CUDA/HIP and XPU streams come from a fixed round-robin pool. Redraw if
             # this stream aliases forward_stream, which would eliminate scheduler
-            # overlap. NPU streams skip the alias check.
+            # overlap. Other accelerators skip the alias check.
             if self._gpu_work_on_forward_stream():
                 self.schedule_stream = self.forward_stream
             elif self.schedule_stream.stream_id == self.forward_stream.stream_id:
