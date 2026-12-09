@@ -32,6 +32,10 @@ from sglang.srt.managers.auxiliary_output import CommittedTokens
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.request_retirer import (
+    run_release_ops,
+    stream_then_release,
+)
 from sglang.srt.managers.utils import (
     complete_mm_embedding_validations,
     decode_mm_embedding_errors,
@@ -216,12 +220,15 @@ class SchedulerBatchResultProcessor:
         use_free_group = get_disagg().disaggregation_decode_enable_radix_cache
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_begin()
+        release_ops: List[Callable[[], None]] = []
         for req in batch.reqs:
             req.time_stats.set_decode_prebuilt_finish_time()
             req.update_finish_state()
             if req.finished():
                 req.time_stats.set_quick_finish_time()
-                self.request_retirer.release(req, checkpoint=True)
+                release_ops.append(
+                    partial(self.request_retirer.release, req, checkpoint=True)
+                )
 
         # With "first_decode", running requests send the prefill token with their
         # first decode output instead (--disaggregation-decode-first-token-stream).
@@ -230,7 +237,13 @@ class SchedulerBatchResultProcessor:
             stream_reqs = batch.reqs
         else:
             stream_reqs = [req for req in batch.reqs if req.finished()]
-        self.output_streamer.stream_output(stream_reqs, batch.return_logprob)
+        stream_then_release(
+            stream=lambda: self.output_streamer.stream_output(
+                stream_reqs, batch.return_logprob
+            ),
+            reqs=stream_reqs,
+            release_ops=release_ops,
+        )
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_end()
 
@@ -402,21 +415,14 @@ class SchedulerBatchResultProcessor:
         kv_ops: List[Callable[[], None]],
         skip_stream_req: Optional[Req],
     ) -> None:
-        """Run a prefill batch's queued KV calls in order, end the free group, then
-        send the outputs of ``stream_reqs``, the requests still in the batch.
-
-        The loop queues each row's KV work (HiSparse finish, release, checkpoint,
-        staging admit) in row order, so an override that sends first moves only the
-        send. The send and the KV calls are coupled both ways: stream_output sets
-        finished_output and fills finished_len where it is None, and release_kv_cache
-        reads finished_len.
-        """
-        for op in kv_ops:
-            op()
-        self.token_to_kv_pool_allocator.free_group_end()
-        self.output_streamer.stream_output(
-            stream_reqs, batch.return_logprob, skip_stream_req
+        stream_then_release(
+            stream=lambda: self.output_streamer.stream_output(
+                stream_reqs, batch.return_logprob, skip_stream_req
+            ),
+            reqs=stream_reqs,
+            release_ops=kv_ops,
         )
+        self.token_to_kv_pool_allocator.free_group_end()
 
     def process_batch_result_prefill(
         self,
@@ -720,7 +726,9 @@ class SchedulerBatchResultProcessor:
                 if req.discard_output_reason is not None and not is_middle_chunk:
                     req.request_finish(req.discard_output_reason)
                     req.update_finish_state(0)
-                    self.request_retirer.release(req, checkpoint=False)
+                    kv_ops.append(
+                        partial(self.request_retirer.release, req, checkpoint=False)
+                    )
                     req.time_stats.set_completion_time()
                     continue
 
@@ -738,10 +746,14 @@ class SchedulerBatchResultProcessor:
                     req.update_finish_state()
 
                     if req.finished():
-                        self.request_retirer.release(req, checkpoint=True)
+                        kv_ops.append(
+                            partial(self.request_retirer.release, req, checkpoint=True)
+                        )
                         req.time_stats.set_completion_time()
                     else:
-                        checkpoint_kv_cache(req, self.tree_cache)
+                        kv_ops.append(
+                            partial(checkpoint_kv_cache, req, self.tree_cache)
+                        )
                 else:
                     # being chunked reqs' prefill is not finished
                     req.time_stats.set_last_chunked_prefill_finish_time()
@@ -751,9 +763,7 @@ class SchedulerBatchResultProcessor:
             if self.is_generation and auxiliary_output is not None:
                 # Observers can defer finished responses only after release and before send.
                 commits = self._build_auxiliary_commits(batch, auxiliary_output_starts)
-                for op in kv_ops:
-                    op()
-                kv_ops.clear()
+                run_release_ops(kv_ops)
                 auxiliary_output.consume(batch, commits)
             self._flush_prefill(
                 batch,
@@ -1435,7 +1445,7 @@ class SchedulerBatchResultProcessor:
 
         self.token_to_kv_pool_allocator.free_group_begin()
         # Releases of the requests finishing in this step, run after their send.
-        pending_releases: List[Tuple[Req, bool]] = []
+        release_ops: List[Callable[[], None]] = []
 
         # Folds the relay point's selection into the DAG and sets the finish
         # states the loop below observes. Beam + spec is rejected at admission.
@@ -1471,7 +1481,7 @@ class SchedulerBatchResultProcessor:
             if req.beam_group is not None:
                 req.time_stats.set_last_decode_finish_time()
                 self._handle_finish_state_updated_req(
-                    req, batch, result, i, logits_output
+                    req, batch, result, i, logits_output, release_ops=release_ops
                 )
                 continue
 
@@ -1507,7 +1517,7 @@ class SchedulerBatchResultProcessor:
                     if is_spec
                     else 1
                 )
-                self._release_uncommitted_abort(req)
+                self._release_uncommitted_abort(req, release_ops=release_ops)
                 continue
 
             self._handle_finish_state_updated_req(
@@ -1517,7 +1527,7 @@ class SchedulerBatchResultProcessor:
                 i,
                 logits_output,
                 new_accept_len,
-                pending_releases=pending_releases,
+                release_ops=release_ops,
             )
 
             if req.return_logprob:
@@ -1554,16 +1564,19 @@ class SchedulerBatchResultProcessor:
         if not result.output_emitted:
             if auxiliary_output is not None:
                 # A consumer may defer_response a finished request: release first.
-                self._run_pending_releases(pending_releases)
+                run_release_ops(release_ops)
                 self.consume_auxiliary_output(
                     batch,
                     auxiliary_output,
                     auxiliary_output_starts,
                 )
-            self.output_streamer.stream_output(
-                reqs_still_in_batch, batch.return_logprob
+            stream_then_release(
+                stream=lambda: self.output_streamer.stream_output(
+                    reqs_still_in_batch, batch.return_logprob
+                ),
+                reqs=reqs_still_in_batch,
+                release_ops=release_ops,
             )
-        self._run_pending_releases(pending_releases)
         self.token_to_kv_pool_allocator.free_group_end()
 
         self.metrics_reporter.num_generated_tokens += (
@@ -1814,22 +1827,33 @@ class SchedulerBatchResultProcessor:
         if callable(prepare_release):
             prepare_release(req)
 
-    def _run_pending_releases(self, pending_releases: List[Tuple[Req, bool]]) -> None:
-        for req, checkpoint in pending_releases:
+    def _release_finished_req(self, req: Req, *, cache: bool) -> None:
+        if get_disagg().disaggregation_decode_enable_offload_kvcache:
+            if cache:
+                # The release waits for every Device->Host copy of the request to land.
+                self.decode_offload_manager.offload_kv_cache(req)
+            self.decode_offload_manager.finalize_release_on_finish(req)
+        else:
             self._prepare_kv_cache_release(req)
+            checkpoint = cache and (
+                req.mamba_lazy_checkpoint
+                if get_exec().mamba.enable_mamba_extra_buffer_lazy
+                else True
+            )
             self.request_retirer.release(req, checkpoint=checkpoint)
-        pending_releases.clear()
 
-    def _release_uncommitted_abort(self, req: Req) -> None:
+    def _release_uncommitted_abort(
+        self, req: Req, *, release_ops: Optional[List[Callable[[], None]]] = None
+    ) -> None:
         """Release a request whose step committed no output."""
         if req.multimodal_inputs is not None and req.session is None:
             req.get_mm_token_counts()
             req.release_mm_inputs_on_abort()
-        if get_disagg().disaggregation_decode_enable_offload_kvcache:
-            self.decode_offload_manager.finalize_release_on_finish(req)
+        release = partial(self._release_finished_req, req, cache=False)
+        if release_ops is None:
+            release()
         else:
-            self._prepare_kv_cache_release(req)
-            self.request_retirer.release(req, checkpoint=False)
+            release_ops.append(release)
         req.time_stats.set_completion_time()
 
     def _handle_finish_state_updated_req(
@@ -1841,7 +1865,7 @@ class SchedulerBatchResultProcessor:
         logits_output: LogitsProcessorOutput,
         num_new_tokens: int = 1,
         *,
-        pending_releases: Optional[List[Tuple[Req, bool]]] = None,
+        release_ops: Optional[List[Callable[[], None]]] = None,
         output_emitted: bool = False,
     ):
         """Settle a row whose finish state is up to date. ``output_emitted`` is
@@ -1923,22 +1947,11 @@ class SchedulerBatchResultProcessor:
             self._maybe_collect_routed_experts(req)
             self._maybe_collect_indexer_topk(req)
 
-            if get_disagg().disaggregation_decode_enable_offload_kvcache:
-                # The release waits for every Device->Host copy of the request to land.
-                self.decode_offload_manager.offload_kv_cache(req)
-                self.decode_offload_manager.finalize_release_on_finish(req)
+            release = partial(self._release_finished_req, req, cache=True)
+            if release_ops is None:
+                release()
             else:
-                checkpoint = (
-                    req.mamba_lazy_checkpoint
-                    if get_exec().mamba.enable_mamba_extra_buffer_lazy
-                    else True
-                )
-                # The send fills a None finished_len, which the release reads.
-                if pending_releases is not None and req.finished_len is not None:
-                    pending_releases.append((req, checkpoint))
-                else:
-                    self._prepare_kv_cache_release(req)
-                    self.request_retirer.release(req, checkpoint=checkpoint)
+                release_ops.append(release)
 
             if not output_emitted:
                 req.time_stats.set_completion_time()
