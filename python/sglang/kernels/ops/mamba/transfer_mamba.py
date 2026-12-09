@@ -15,10 +15,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from sglang.kernels.jit.utils import cache_once, is_hip_runtime, load_jit
+from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.kernel_api_logging import debug_kernel_api
-from sglang.kernels.ops.kvcache.hicache import hicache_block_quota_from_env
-from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     import torch
@@ -28,14 +26,6 @@ logger = logging.getLogger(__name__)
 
 # Split chunks are whole 16 KiB block steps of the 1024-thread copy loop (16 B per thread).
 _SPLIT_CHUNK_ALIGN = 16 * 1024
-
-
-@cache_once
-def mamba_split_load_block_quota() -> int | None:
-    """CTA quota of the split Mamba state load; None keeps the stock kernel."""
-    if is_hip_runtime():
-        return None
-    return hicache_block_quota_from_env(envs.SGLANG_HICACHE_MAMBA_LOAD_BLOCK_QUOTA)
 
 
 def _split_chunk_bytes(*, total_bytes: int, item_size: int, block_quota: int) -> int:
@@ -57,9 +47,8 @@ def _jit_transfer_mamba_split_module() -> Module:
 
 
 def warm_up_mamba_split_kernels() -> None:
-    """Build the split kernel now if the quota is set (else the first load compiles it)."""
-    if mamba_split_load_block_quota() is not None:
-        _jit_transfer_mamba_split_module()
+    """Build the split kernel now (else the first split load compiles it)."""
+    _jit_transfer_mamba_split_module()
 
 
 _split_logged: set[str] = set()
@@ -104,8 +93,10 @@ def transfer_kv_mamba_pf_lf(
     item_size: int,
     src_layout_dim: int,
     num_warps_per_item: int = 32,
+    block_quota: int | None = None,
 ):
-    block_quota = mamba_split_load_block_quota()
+    # The stock kernel is the default and the ROCm path; the split kernel
+    # (block_quota set, CUDA only) is measured on GB300 and VR200 only.
     if block_quota is not None:
         num_items = src_indices.numel()
         chunk_bytes = _split_chunk_bytes(
