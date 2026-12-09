@@ -21,9 +21,14 @@ export const LagunaXS2Deployment = () => {
     quantization: {
       name: 'quantization',
       title: 'Quantization',
-      getDynamicItems: (values) => [
+      items: [
         { id: 'bf16',  label: 'BF16',  default: true },
-        { id: 'fp8',   label: 'FP8',   default: false, disabled: values.hardware === 'xeon' },
+        { id: 'fp8',   label: 'FP8',   default: false },
+        { id: 'nvfp4', label: 'NVFP4', default: false }
+      ],
+      getDynamicItems: (values) => [
+        { id: 'bf16', label: 'BF16', default: true },
+        { id: 'fp8', label: 'FP8', default: false, disabled: values.hardware === 'xeon' },
         { id: 'nvfp4', label: 'NVFP4', default: false, disabled: values.hardware === 'xeon' || values.hardware === 'arc_b' }
       ]
     },
