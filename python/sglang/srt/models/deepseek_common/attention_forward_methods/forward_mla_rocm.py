@@ -520,7 +520,7 @@ def _fused_rope_cat_and_cache(
     )
 
 
-def _front_kv_store_ok(attn, forward_batch) -> bool:
+def _indexer_front_can_store_kv(attn, forward_batch) -> bool:
     """Whether core would store exactly (k_nope, latent's rope part) through the
     absorb path's plain attn_mqa / attn_mqa_for_dcp_decode call -- no RoPE and no
     fused rope-and-cache write -- so prepare may write it instead."""
@@ -538,10 +538,10 @@ def _front_kv_store_ok(attn, forward_batch) -> bool:
 
 
 @contextmanager
-def _kv_store_rides_indexer_front(attn, forward_batch, k_nope, latent_cache):
+def _defer_kv_store_to_indexer_front(attn, forward_batch, k_nope, latent_cache):
     """Run the indexer inside: this layer's MLA KV write is deferred so the indexer
     front's launch can take it (the indexer reads no MLA KV), and core skips it."""
-    if not _front_kv_store_ok(attn, forward_batch):
+    if not _indexer_front_can_store_kv(attn, forward_batch):
         yield
         return
     with defer_dsa_kv_store():
@@ -750,7 +750,7 @@ class DeepseekMLARocmForwardMixin:
             k_nope = pre["k_nope"].unsqueeze(1)
             q_lora = pre["q_lora"]
             if self.should_run_indexer(prev_topk_indices):
-                with _kv_store_rides_indexer_front(
+                with _defer_kv_store_to_indexer_front(
                     self, forward_batch, k_nope, latent_cache
                 ):
                     topk_indices = self.indexer(
@@ -895,7 +895,7 @@ class DeepseekMLARocmForwardMixin:
 
                 if q_lora is not None:
                     if self.should_run_indexer(prev_topk_indices):
-                        with _kv_store_rides_indexer_front(
+                        with _defer_kv_store_to_indexer_front(
                             self, forward_batch, k_nope, latent_cache
                         ):
                             topk_indices = self.indexer(
@@ -1123,7 +1123,7 @@ class DeepseekMLARocmForwardMixin:
         q_nope_unabsorbed=None,
         asm_q8: bool = False,
     ):
-        # prepare already wrote this layer's MLA KV (_kv_store_rides_indexer_front)
+        # prepare already wrote this layer's MLA KV (_defer_kv_store_to_indexer_front)
         kv_saved = self.__dict__.pop("_mla_kv_saved", False)
         save_kv_cache = self.save_kv_cache and not kv_saved
 
