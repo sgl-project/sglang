@@ -5,7 +5,7 @@ import unittest
 from contextlib import ExitStack
 from itertools import product
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import torch
 
@@ -411,13 +411,25 @@ class TestPLAPrefillContract(CustomTestCase):
         output = torch.zeros(1, tokens, hv, 128, dtype=packed.dtype)
         packed_call = Mock(return_value=(output, None, None))
         backend.kernel_dispatcher = object.__new__(GDNKernelDispatcher)
-        backend.kernel_dispatcher.extend_kernel = SimpleNamespace(
-            packed_prefill=packed_call
-        )
-        with patch.object(
-            torch, "split", side_effect=AssertionError("unnecessary split")
+
+        class ExtendKernel:
+            pass
+
+        backend.kernel_dispatcher.extend_kernel = ExtendKernel()
+        with (
+            patch.object(
+                ExtendKernel,
+                "packed_prefill",
+                new_callable=PropertyMock,
+                create=True,
+                return_value=packed_call,
+            ) as lookup,
+            patch.object(
+                torch, "split", side_effect=AssertionError("unnecessary split")
+            ),
         ):
             self.assertIs(backend.forward_extend(layer, batch, packed, a, b), output)
+            lookup.assert_called_once_with()
         self.assertIs(packed_call.call_args.args[0], convolved)
         self.assertIs(packed_call.call_args.args[1], a)
         self.assertIs(packed_call.call_args.args[2], b)
@@ -437,11 +449,14 @@ class TestPLAPrefillContract(CustomTestCase):
 
         dispatcher = object.__new__(GDNKernelDispatcher)
         dispatcher.extend_kernel = TritonGDNKernel()
-        self.assertFalse(dispatcher.supports_packed_prefill)
+        self.assertIsNone(dispatcher.packed_prefill)
         dispatcher.extend_kernel = SailTritonGDNKernel()
-        self.assertTrue(dispatcher.supports_packed_prefill)
-        dispatcher.extend_kernel = SimpleNamespace(packed_prefill=None)
-        self.assertFalse(dispatcher.supports_packed_prefill)
+        self.assertEqual(
+            dispatcher.packed_prefill, dispatcher.extend_kernel.packed_prefill
+        )
+        for value in (None, False):
+            dispatcher.extend_kernel = SimpleNamespace(packed_prefill=value)
+            self.assertIsNone(dispatcher.packed_prefill)
 
     def test_capture_warmup_uses_independent_scratch_and_bounded_cache(self):
         from sglang.kernels.ops.attention.fla import chunk, index
@@ -506,9 +521,8 @@ class TestPLAPrefillContract(CustomTestCase):
         )
         self.assertIs(type(dispatcher.extend_kernel), TritonGDNKernel)
         self.assertFalse(hasattr(dispatcher.extend_kernel, "packed_prefill"))
-        self.assertFalse(dispatcher.supports_packed_prefill)
         with patch.object(gdn_pla, "pla_gdn_prefill") as native:
-            self.assertIsNone(dispatcher.packed_prefill(None, None, None))
+            self.assertIsNone(dispatcher.packed_prefill)
         native.assert_not_called()
 
     def test_sail_dispatcher_preserves_beta_rounding_contract(self):

@@ -23,13 +23,25 @@ class TestQwen4QSAIdle(CustomTestCase):
         compute = (
             qwen4_exp.Qwen4ExpAttentionDecoderLayer._compute_qsa_topk_indices_eager
         )
+        forward = qwen4_exp.Qwen4ExpAttentionDecoderLayer.self_attention
         live_output = torch.zeros(8, 5, dtype=torch.int32)
         indexer = Mock(return_value=live_output, token_topk=4, compress_ratio=2)
-        layer = SimpleNamespace(indexer=indexer, layer_id=0)
+        layer = SimpleNamespace(
+            indexer=indexer,
+            layer_id=0,
+            is_qsa=True,
+            alt_stream=None,
+            _prepare_qkv_gate=Mock(return_value=(None, None, None, None)),
+            _compute_qsa_topk_indices=lambda *args: compute(layer, *args),
+            attn=Mock(return_value=live_output),
+            o_proj=Mock(side_effect=lambda x: (x, None)),
+        )
         metadata = Mock()
         backend = SimpleNamespace()
         resolver = SimpleNamespace(resolve=lambda mode: backend)
-        prefill = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        prefill = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, _original_forward_mode=None
+        )
         with (
             patch.object(qwen4_exp, "get_attn_backend", return_value=resolver),
             patch(
@@ -37,23 +49,45 @@ class TestQwen4QSAIdle(CustomTestCase):
                 return_value=metadata,
             ) as read,
             patch.object(qwen4_exp, "_shards_rows_over_cp", return_value=False),
+            patch.object(qwen4_exp, "get_is_capture_mode", return_value=False),
         ):
             self.assertIs(
-                compute(layer, torch.zeros(8, 4), torch.arange(8), prefill), live_output
+                forward(layer, torch.arange(8), torch.zeros(8, 4), prefill), live_output
             )
+            self.assertIs(layer.attn.call_args.kwargs["topk_indices"], live_output)
             read.assert_called_once()
             indexer.assert_called_once()
             read.reset_mock()
             indexer.reset_mock()
-            for mode in (ForwardMode.IDLE, ForwardMode.TARGET_VERIFY):
-                for rows in (0, 3):
-                    idle = SimpleNamespace(
-                        forward_mode=mode, _original_forward_mode=ForwardMode.IDLE
-                    )
-                    out = compute(layer, torch.zeros(rows, 4), torch.arange(rows), idle)
-                    self.assertEqual(out.shape, (rows, 5))
-                    self.assertEqual(out.dtype, torch.int32)
-                    self.assertTrue(out.eq(-1).all())
+            layer.alt_stream = object()
+            with (
+                patch.object(qwen4_exp, "get_is_capture_mode", return_value=True),
+                patch.object(
+                    torch.cuda,
+                    "current_stream",
+                    side_effect=AssertionError("idle overlap"),
+                ),
+                patch.object(
+                    torch, "full", side_effect=AssertionError("idle top-k fill")
+                ),
+                patch.object(
+                    layer,
+                    "_compute_qsa_topk_indices",
+                    side_effect=AssertionError("idle indexer"),
+                ) as compute_idle,
+            ):
+                for mode in (ForwardMode.IDLE, ForwardMode.TARGET_VERIFY):
+                    for rows in (0, 3):
+                        idle = SimpleNamespace(
+                            forward_mode=mode, _original_forward_mode=ForwardMode.IDLE
+                        )
+                        hidden = torch.zeros(rows, 4)
+                        layer.attn.return_value = hidden
+                        self.assertIs(
+                            forward(layer, torch.arange(rows), hidden, idle), hidden
+                        )
+                        self.assertNotIn("topk_indices", layer.attn.call_args.kwargs)
+                compute_idle.assert_not_called()
             read.assert_not_called()
             indexer.assert_not_called()
 

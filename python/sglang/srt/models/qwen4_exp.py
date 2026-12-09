@@ -2137,24 +2137,6 @@ class Qwen4ExpAttentionDecoderLayer(
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
 
-        logical_mode = getattr(
-            forward_batch, "_original_forward_mode", forward_batch.forward_mode
-        )
-        if logical_mode is None:
-            logical_mode = forward_batch.forward_mode
-        if logical_mode.is_idle():
-            # DP may rewrite IDLE to TARGET_VERIFY without refreshing QSA metadata.
-            # Keep the physical row shape, but never read the previous batch's map.
-            return torch.full(
-                (
-                    hidden_states.shape[0],
-                    self.indexer.token_topk + self.indexer.compress_ratio - 1,
-                ),
-                -1,
-                dtype=torch.int32,
-                device=hidden_states.device,
-            )
-
         sparse_backend = get_attn_backend().resolve(forward_batch.forward_mode)
         should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
         if should_reuse is not None and should_reuse(forward_batch):
@@ -2198,8 +2180,13 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        # Hybrid attention ignores sparse indices for logical IDLE, even when DP
+        # rewrites it to TARGET_VERIFY with physical padding rows.
+        run_qsa_indexer = (
+            self.is_qsa and not _get_ple_forward_mode(forward_batch).is_idle()
+        )
         overlap_indexer = (
-            self.is_qsa
+            run_qsa_indexer
             and self.alt_stream is not None
             and get_is_capture_mode()
             # Graph breaks must stay off the decode overlap stream.
@@ -2229,7 +2216,7 @@ class Qwen4ExpAttentionDecoderLayer(
             # stream; tell the caching allocator before alt_stream is reused.
             topk_indices.record_stream(current_stream)
             attention_kwargs["topk_indices"] = topk_indices
-        elif self.is_qsa:
+        elif run_qsa_indexer:
             if _shards_rows_over_cp(forward_batch) and not get_is_capture_mode():
                 # Every CP rank issues the K/V gather before the index-key
                 # gather, overlapping it with the indexer's local computation.

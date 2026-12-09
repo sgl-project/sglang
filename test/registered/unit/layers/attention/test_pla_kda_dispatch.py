@@ -457,6 +457,7 @@ class TestPLAKDADispatch(CustomTestCase):
                 kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=True)
             ),
             patch.object(kimi_k3, "_is_sail", True),
+            patch.object(kimi_k3, "is_sail", return_value=True),
             patch.object(kimi_k3, "_is_hip", False),
             patch.object(kimi_k3, "_is_npu", False),
             envs.SGLANG_SAIL_PLA.override(True),
