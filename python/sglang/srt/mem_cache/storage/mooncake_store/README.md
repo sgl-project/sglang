@@ -76,9 +76,9 @@ The deprecated HiCache extra config is used only when linker JSON is omitted.
 `prefetch` does, but into device slots that only this request references, as
 `layer_wise` does. The loaded KV joins the radix tree when the request inserts
 it after its forward, so nothing can evict it between the read and the forward,
-and a failed read reaches no other request. Like `prefetch` it supports
-Full/SWA/Mamba within the linker layout limits, requires PP=1 and does not
-support KV sharding. It is off unless selected; `layer_wise` stays the default.
+and a failed read reaches no other request. It supports Full/SWA within the
+linker layout limits (not Mamba state), requires PP=1 and does not support KV
+sharding. It is off unless selected; `layer_wise` stays the default.
 
 Once per scheduling pass, before prefill admission, the scheduler takes each
 waiting request's split between device prefix and store, in arrival order, and
@@ -88,7 +88,9 @@ same reservation for every read already issued. A request that does not fit
 waits and the pass goes on to later arrivals; a request whose read has landed
 is admitted ahead of the queue, and admission prices only its tail. A read
 ends by being adopted, by failing or timing out (the request then computes
-from its device prefix), or when its request leaves.
+from its device prefix), or when its request leaves. On a prefill server, after
+a bootstrapped request was refused for KV, one request still bootstrapping
+gives up its landed load per pass and computes instead.
 
 Options:
 
@@ -110,7 +112,8 @@ Options:
 * `SGLANG_LINKER_OWNED_GATE_WAIT_S` (default `30`): a request refused for memory
   this long computes instead.
 * `SGLANG_LINKER_OWNED_READ_TIMEOUT_S` (default `60`): a read not landed this
-  long after it was issued is cancelled once every rank has stopped writing.
+  long after it was issued is cancelled and its request computes at once; the
+  slots are freed once every rank has stopped writing.
 * `SGLANG_LINKER_OWNED_LOG_INTERVAL_S` (default `10`): period of the
   `Linker owned state` log line (reads in flight, reserved tokens, counters).
 

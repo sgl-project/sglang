@@ -1070,7 +1070,8 @@ class Envs:
     # Seconds a gate-refused request waits before the pool drains towards it
     # (later arrivals stop loading, its need is reserved). Negative disables.
     SGLANG_LINKER_OWNED_DRAIN_AFTER_S = EnvFloat(3.0)
-    # A read not landed this long after it was issued is cancelled.
+    # A read not landed this long after it was issued is cancelled; its request
+    # computes, its slots are freed once the read has ended.
     SGLANG_LINKER_OWNED_READ_TIMEOUT_S = EnvFloat(60.0)
     SGLANG_LINKER_OWNED_LOG_INTERVAL_S = EnvFloat(10.0)
     MOONCAKE_MASTER = EnvStr(None)

@@ -72,6 +72,7 @@ import torch.distributed
 if TYPE_CHECKING:
     from torch.cuda import Stream as CudaStream
 
+    from sglang.srt.mem_cache.unified_cache.owned_load import OwnedLoads
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 try:
@@ -274,6 +275,7 @@ from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     SchedulePolicy,
     mamba_prefill_chunk_grid,
+    running_request_token_offset,
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     get_batch_result_processor_class,
@@ -4867,7 +4869,13 @@ class Scheduler(
             self.tree_cache.check_hicache_events()
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
-            self._admit_owned_loads()
+            linker = (
+                self.tree_cache.linker
+                if self.enable_unified_cache_external_linker
+                else None
+            )
+            if linker is not None and linker.owned is not None:
+                self._admit_owned_loads(linker.owned)
 
     def _owned_loads(self):
         """The request-owned load state of linker load_mode "owned", else None."""
@@ -4878,22 +4886,31 @@ class Scheduler(
             return None
         return self.tree_cache.linker.owned
 
-    def _admit_owned_loads(self) -> None:
+    def _admit_owned_loads(self, owned: "OwnedLoads") -> None:
         """Load admission of linker load_mode "owned": once per scheduling
         pass, after finished reads were polled and before prefill admission."""
-        owned = self._owned_loads()
-        if owned is None:
-            return
         reqs = list(self.waiting_queue)
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            bootstrapping = self.disagg_prefill_bootstrap_queue.queue
+            if self.prefill_admission_no_token and self.has_bootstrapped_waiting_req():
+                # A request holding its decode room was refused for KV: one
+                # request without that room gives its landed load up.
+                owned.yield_one(
+                    [*(req for req in reqs if req.pending_bootstrap), *bootstrapping]
+                )
             # Read while the request bootstraps, as prefetch does on enqueue.
-            reqs.extend(self.disagg_prefill_bootstrap_queue.queue)
-        # What the request between two chunks still allocates is not free room.
+            reqs.extend(bootstrapping)
+        # What the request between two chunks still allocates is not free
+        # room, nor is what the running batch reserves for its decode.
         chunked = self.chunked_req
         running_need = (
             max(0, len(chunked.full_untruncated_fill_ids) - chunked.prefix_len)
             if chunked is not None
             else 0
+        )
+        ratio = self.new_token_ratio_tracker.current
+        running_need += sum(
+            running_request_token_offset(req, ratio) for req in self.running_batch.reqs
         )
         owned.admit_loads(reqs, running_need)
 
@@ -5419,7 +5436,11 @@ class Scheduler(
             # against requests that hold no load.
             drain_reserve = owned.drain_reserve()
             adder.memory_budget.total_offset += owned.ledger_tokens() + drain_reserve
-            candidates = owned.ready_first(candidates)
+            candidates = owned.ready_first(
+                candidates,
+                keep_order=self.enable_priority_scheduling,
+                head=len(self.policy._bounded_members) if bounded_active else None,
+            )
         for req in candidates:
             if bounded_active and not self.policy.allows_admission(req):
                 break
@@ -5578,6 +5599,9 @@ class Scheduler(
                         # look further down the queue instead of ending the
                         # pass part empty.
                         owned_skips += 1
+                        if res == AddReqResult.NO_TOKEN:
+                            # The refusal stands for the parked-KV yield.
+                            self.prefill_admission_no_token = True
                         self._drop_unadmitted_match(req)
                         if bounded_active:
                             self.policy.mark_admission_skipped(req)

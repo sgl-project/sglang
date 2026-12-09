@@ -19,7 +19,8 @@ Per scheduling pass, before prefill admission:
       free + evictable - ledger - running_need >= store_part + tail
 
   where ``ledger`` is the sum of the tails of every load in flight (loading or
-  ready) and ``running_need`` what the chunked request still has to allocate.
+  ready) and ``running_need`` what the chunked request still has to allocate
+  plus the decode reservation of the running batch.
   A refused request waits; the scan goes on past it (bounded), so small
   requests keep passes full.
 
@@ -27,9 +28,12 @@ At prefill admission ``ready`` requests go first. :meth:`OwnedLoads.adopt`
 hands the loaded slots to the request (``prefix_len`` becomes device + loaded)
 and the adder prices only its tail, which the ledger already reserved.
 
-A load is never revoked for another request. It ends by being adopted, or by
-a failed read, a read timeout or the request leaving; each of those frees the
-slots, the ledger entry and the prefix lock.
+A load ends by being adopted, or by a failed read, a read timeout or the
+request leaving; each of those frees the slots, the ledger entry and the prefix
+lock (a read still running keeps its slots until it ends, while its request
+computes). It is revoked for another request only on a prefill server, by
+:meth:`OwnedLoads.yield_one`, when a request holding decode room was refused
+for KV.
 
 Every decision reads pool, tree or ledger state, which is identical on the
 ranks of an attention group; asynchronous results and clocks enter only through
@@ -45,12 +49,14 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
+from itertools import chain, islice
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle, DecLockRefParams
+from sglang.srt.mem_cache.common import storage_prefetch_end
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -70,8 +76,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Decode headroom a tail reserves, as the prefill adder clips it.
-_TAIL_MAX_NEW_TOKENS = 4096
 # A plain request that is never sent back to load admission.
 _PLAIN_FINAL = -1
 
@@ -91,6 +95,7 @@ class _OwnedLoad:
     issued_at: float
     ready: bool = False
     # The result is not wanted; the slots are freed once the writer stopped.
+    # The request no longer waits for it: it computes or has left.
     discard: bool = False
     # The request left; nothing to fall back to when the load ends.
     released: bool = False
@@ -166,13 +171,16 @@ class OwnedLoads:
         }
         for other in stale:
             self.release(other)
-        if request in self.loads:
+        load = self.loads.get(request)
+        if load is not None and not load.discard:
             return
         # A re-queued attempt is evaluated afresh.
         self.plain.pop(request, None)
         self.waiting.pop(request, None)
         self.lookups.pop(request, None)
-        if self.cache.disable:
+        if self.cache.disable or load is not None:
+            # A discarded read of this attempt still holds its slots until it
+            # ends: the request computes rather than wait for it.
             self.plain[request] = _PLAIN_FINAL
         if request not in self.arrival:
             self.arrival[request] = self._seq
@@ -244,7 +252,10 @@ class OwnedLoads:
         return bool(self.loads) or bool(self.pending_lookups)
 
     def num_loading(self) -> int:
-        return sum(1 for load in self.loads.values() if not load.ready)
+        """Reads in flight that a request still waits for."""
+        return sum(
+            1 for load in self.loads.values() if not load.ready and not load.discard
+        )
 
     def num_ready(self) -> int:
         return sum(1 for load in self.loads.values() if load.ready)
@@ -288,19 +299,17 @@ class OwnedLoads:
                 if self.wrapper.metrics is not None:
                     self.wrapper.metrics.increment_linker_load_tokens(tokens, "owned")
             elif done:
-                reason = load.stop_reason or "read_failed"
-                released = load.released
-                self._drop(request, reason)
-                if not released:
+                discarded = load.discard
+                self._drop(request, load.stop_reason or "read_failed")
+                if not discarded:
                     # The request computes what it could not load.
-                    self.plain[request] = _PLAIN_FINAL
-                    if self.wrapper.metrics is not None and reason == "read_failed":
+                    self._set_plain(request, _PLAIN_FINAL, "read_failed")
+                    if self.wrapper.metrics is not None:
                         self.wrapper.metrics.increment_linker_failures("load")
             elif timed_out and not load.discard:
-                load.discard = True
-                load.stop_reason = "read_timeout"
-                if load.future is not None:
-                    load.future.cancel()
+                # A started store call cannot be stopped: the slots stay
+                # quarantined until it ends, the request computes now.
+                self._discard(request, load, "read_timeout")
         self._maybe_log()
 
     # ---- load admission ----
@@ -382,11 +391,13 @@ class OwnedLoads:
             self._set_plain(request, _PLAIN_FINAL, "unsupported")
             return None, lookups_left
         page = cache.page_size
+        fill_ids = req.full_untruncated_fill_ids
+        # The match key's own cap: a SWA re-prefill tail is never read.
+        limit = storage_prefetch_end(
+            cache, req, req._compute_max_prefix_len(len(fill_ids))
+        )
         key = RadixKey.from_req(
-            req,
-            req.full_untruncated_fill_ids,
-            is_bigram=cache.tree_core.is_eagle,
-            limit=req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
+            req, fill_ids, is_bigram=cache.tree_core.is_eagle, limit=limit
         ).page_aligned(page)
         if start % page or len(key) <= start:
             self._set_plain(request, start, "device_hit")
@@ -525,9 +536,13 @@ class OwnedLoads:
             )
 
     def _tail(self, req: Req, end: int) -> int:
+        # Imported here: schedule_policy imports the cache that imports this.
+        from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
+
         page = self.cache.page_size
         prompt = len(req.full_untruncated_fill_ids)
-        max_new = min(req.sampling_params.max_new_tokens or 0, _TAIL_MAX_NEW_TOKENS)
+        # The decode headroom the prefill adder prices the request with.
+        max_new = min(req.sampling_params.max_new_tokens or 0, CLIP_MAX_NEW_TOKENS)
         return max(0, prompt - end) + max_new + 2 * page
 
     def _issue(
@@ -571,14 +586,9 @@ class OwnedLoads:
         cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
         self.loads[request] = load
         if not accepted.item():
-            if load.future is not None:
-                # A peer refused: this rank's read ends through poll().
-                load.discard = True
-                load.stop_reason = "submit_refused"
-                load.future.cancel()
-            else:
-                self._drop(request, "submit_refused")
-                self.plain[request] = _PLAIN_FINAL
+            # Every rank keeps the entry, so poll() reduces over the same loads
+            # everywhere and frees it once no rank writes into its slots.
+            self._discard(request, load, "submit_refused")
             return False
         self._end_drain(request)
         self.waiting.pop(request, None)
@@ -627,6 +637,35 @@ class OwnedLoads:
             self.draining = None
             self.drain_need = 0
 
+    def _discard(
+        self, request: CacheRequestHandle, load: _OwnedLoad, reason: str
+    ) -> None:
+        """The request stops waiting for ``load`` and computes; poll() frees
+        the slots once the read has ended on every rank."""
+        load.discard = True
+        load.stop_reason = reason
+        if load.future is not None:
+            load.future.cancel()
+        self._set_plain(request, _PLAIN_FINAL, reason)
+
+    def yield_one(self, reqs: Iterable[Req]) -> bool:
+        """Drop the landed load of the latest arrival among ``reqs``, which
+        hold no decode room; it computes instead. A refused request that holds
+        decode room then finds the slots free. Returns whether one yielded."""
+        holders = [
+            req.cache_request_handle
+            for req in reqs
+            if self.is_ready(req.cache_request_handle)
+        ]
+        if not holders:
+            return False
+        request = max(holders, key=lambda r: self.arrival.get(r, -1))
+        load = self.loads[request]
+        self.counters["yielded_tokens"] += load.end - load.start
+        self._drop(request, "yielded")
+        self._set_plain(request, _PLAIN_FINAL, "yielded")
+        return True
+
     def _set_plain(self, request: CacheRequestHandle, start: int, reason: str) -> None:
         self._end_drain(request)
         self.waiting.pop(request, None)
@@ -659,8 +698,8 @@ class OwnedLoads:
     def admissible(self, request: CacheRequestHandle) -> bool:
         """Whether prefill admission may consider the request in this pass."""
         load = self.loads.get(request)
-        if load is not None:
-            return load.ready and not load.discard
+        if load is not None and not load.discard:
+            return load.ready
         return request in self.plain or request not in self.arrival
 
     def is_ready(self, request: CacheRequestHandle) -> bool:
@@ -672,14 +711,26 @@ class OwnedLoads:
         load = self.loads.get(request)
         return load.end if load is not None and load.ready and not load.discard else 0
 
-    def ready_first(self, candidates: Iterable[Req]) -> list[Req]:
-        """Requests whose load has landed, in landing order, then the rest."""
-        candidates = list(candidates)
+    def ready_first(
+        self,
+        candidates: Iterable[Req],
+        keep_order: bool = False,
+        head: Optional[int] = None,
+    ) -> Iterable[Req]:
+        """Requests whose load has landed, in landing order, then the rest.
+
+        ``keep_order`` (priority scheduling) leaves the policy's order as it
+        is. With ``head``, only the first ``head`` candidates are reordered and
+        the rest is drawn lazily, so a policy can still extend them."""
+        if keep_order:
+            return candidates
+        rest = iter(candidates)
+        first = list(rest if head is None else islice(rest, head))
         order = {request: i for i, request in enumerate(self.loads)}
-        ready = [r for r in candidates if self.is_ready(r.cache_request_handle)]
+        ready = [r for r in first if self.is_ready(r.cache_request_handle)]
         ready.sort(key=lambda r: order[r.cache_request_handle])
         taken = {id(r) for r in ready}
-        return ready + [r for r in candidates if id(r) not in taken]
+        return chain(ready, [r for r in first if id(r) not in taken], rest)
 
     def plain_prefix_kept(self, req: Req) -> bool:
         """False when a plain request lost device prefix while it queued: it

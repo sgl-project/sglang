@@ -424,6 +424,10 @@ class UnifiedCacheLinkerWrapper:
                 f"External linker load_mode {self.load_mode!r} does not support "
                 "KV sharding."
             )
+        if self.load_mode == "owned" and cache.supports_mamba():
+            raise ValueError(
+                "External linker load_mode 'owned' does not support Mamba state."
+            )
         self._windows = tuple(cache.components[slot] for slot in windows)
         # A window whose pages the store lacks tombstones restored tails instead.
         self._skipped_windows = tuple(
@@ -835,12 +839,9 @@ class UnifiedCacheLinkerWrapper:
         """Full-attention KV slots a new read can take: free or evictable, as
         prefill admission counts them."""
         cache = self.cache
-        evictable = (
-            cache.full_evictable_size()
-            if cache.supports_mamba()
-            else cache.evictable_size()
+        return cache.token_to_kv_pool_allocator.available_size() + (
+            cache.evictable_size()
         )
-        return cache.token_to_kv_pool_allocator.available_size() + evictable
 
     def check_prefetch_events(self) -> None:
         if self.owned is not None:

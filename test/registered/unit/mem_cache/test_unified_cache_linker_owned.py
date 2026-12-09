@@ -22,6 +22,7 @@ import torch
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
+from sglang.srt.managers import schedule_policy
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
@@ -44,6 +45,9 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.linker_config import parse_linker_load_options
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    UnifiedCacheLinkerWrapper,
+)
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -135,7 +139,16 @@ class TestLinkerOwnedLoad(CustomTestCase):
         req.cache_request_handle = CacheRequestHandle(rid, attempt)
         return req
 
-    def _scheduler(self, cache, waiting=(), bootstrap=None, chunked=None):
+    def _scheduler(
+        self,
+        cache,
+        waiting=(),
+        bootstrap=None,
+        chunked=None,
+        running=(),
+        no_token=False,
+        bootstrapped=False,
+    ):
         return SimpleNamespace(
             enable_unified_cache_external_linker=True,
             enable_hicache_storage=False,
@@ -149,7 +162,10 @@ class TestLinkerOwnedLoad(CustomTestCase):
             ),
             disagg_prefill_bootstrap_queue=SimpleNamespace(queue=list(bootstrap or ())),
             chunked_req=chunked,
-            _owned_loads=lambda: cache.linker.owned,
+            running_batch=SimpleNamespace(reqs=list(running)),
+            new_token_ratio_tracker=SimpleNamespace(current=1.0),
+            prefill_admission_no_token=no_token,
+            has_bootstrapped_waiting_req=lambda: bootstrapped,
         )
 
     def _enqueue(self, cache, *reqs):
@@ -158,7 +174,9 @@ class TestLinkerOwnedLoad(CustomTestCase):
 
     def _load_admission(self, cache, reqs, **kwargs):
         cache.check_hicache_events()
-        Scheduler._admit_owned_loads(self._scheduler(cache, reqs, **kwargs))
+        Scheduler._admit_owned_loads(
+            self._scheduler(cache, reqs, **kwargs), cache.linker.owned
+        )
 
     def _adder(self, cache, allocator, chunk=None):
         return PrefillAdder(
@@ -210,6 +228,8 @@ class TestLinkerOwnedLoad(CustomTestCase):
         s = Scheduler.__new__(Scheduler)
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
+        s.enable_priority_scheduling = False
+        s.running_batch = ScheduleBatch(reqs=[])
         s.is_hybrid_swa = False
         s.waiting_queue = IndexedReqList(ListKind.WAITING)
         move(list(waiting), s.waiting_queue)
@@ -277,6 +297,8 @@ class TestLinkerOwnedLoad(CustomTestCase):
                 )
             except _BatchBuilt as built:
                 return built.args[0]
+            finally:
+                self.last_scheduler = s
         assert batch is None
         return []
 
@@ -788,6 +810,13 @@ class TestLinkerOwnedLoad(CustomTestCase):
         load = owned.loads[handle]
         assert load.discard and load.stop_reason == "read_timeout"
         assert self._free(allocator) == KV - 6 and owned.ledger_tokens() == 0
+        # The request computes at once; the slots stay until the read ends and
+        # no longer count against the load cap.
+        assert cache.check_prefetch_progress(handle) and owned.num_loading() == 0
+        assert owned.counters["plain_read_timeout"] == 1
+        # Queued again meanwhile, it still computes instead of waiting.
+        self._enqueue(cache, req)
+        assert cache.check_prefetch_progress(handle)
         # A late success is not used: the timeout verdict was agreed first.
         backend.futures[0].set_result(True)
         cache.check_hicache_events()
@@ -805,10 +834,95 @@ class TestLinkerOwnedLoad(CustomTestCase):
         self._enqueue(cache, req)
         self._load_admission(cache, [req])
         owned = cache.linker.owned
+        # The request computes at once; the entry stays until the next poll,
+        # which every rank runs over the same loads.
+        assert cache.check_prefetch_progress(req.cache_request_handle)
+        load = owned.loads[req.cache_request_handle]
+        assert load.discard and load.stop_reason == "submit_refused"
+        assert owned.ledger_tokens() == 0 and owned.num_loading() == 0
+        cache.check_hicache_events()
         assert not owned.loads and self._free(allocator) == KV
         assert owned.counters["dropped_submit_refused"] == 1
         assert cache.check_prefetch_progress(req.cache_request_handle)
         self._assert_balanced(cache, allocator)
+
+    def test_submission_refused_by_a_peer_keeps_the_ranks_in_step(self):
+        def peer_reduce(shapes):
+            # MIN with a peer that refused the read and whose read still runs.
+            def reduce(value, op):
+                shapes.append((tuple(value.shape), op))
+                if op == torch.distributed.ReduceOp.MIN:
+                    value[..., 0] = 0
+
+            return reduce
+
+        # Rank 0 took the read (and it has started); rank 1 refused it.
+        ranks = []
+        for accepts in (True, False):
+            cache, backend, allocator = self._fixture()
+            shapes = []
+            if accepts:
+
+                def submit(transfers, cache=cache, backend=backend, shapes=shapes):
+                    future = Future()
+                    future.set_running_or_notify_cancel()
+                    backend.futures.append(future)
+                    cache._all_reduce_attn_groups = peer_reduce(shapes)
+                    return future
+
+                backend.prefetch = MagicMock(side_effect=submit)
+            else:
+                backend.prefetch = MagicMock(return_value=None)
+            req = self._request("a")
+            self._enqueue(cache, req)
+            self._load_admission(cache, [req])
+            cache._all_reduce_attn_groups = peer_reduce(shapes)
+            ranks.append((cache, backend, allocator, req, shapes))
+        for cache, backend, allocator, req, shapes in ranks:
+            owned = cache.linker.owned
+            handle = req.cache_request_handle
+            assert list(owned.loads) == [handle] and owned.loads[handle].discard
+            assert cache.check_prefetch_progress(handle)
+            shapes.clear()
+            cache.check_hicache_events()
+            # Both ranks reduce over the one load; neither frees it yet.
+            assert list(owned.loads) == [handle] and self._free(allocator) < KV
+        assert ranks[0][4] and ranks[0][4] == ranks[1][4]
+        ranks[0][1].futures[0].set_result(True)
+        for cache, backend, allocator, req, shapes in ranks:
+            cache._all_reduce_attn_groups = lambda value, op: None
+            cache.check_hicache_events()
+            assert not cache.linker.owned.loads and self._free(allocator) == KV
+            self._assert_balanced(cache, allocator)
+
+    def test_refused_submission_of_the_draining_request_ends_the_drain(self):
+        cache, backend, allocator = self._fixture(
+            SGLANG_LINKER_OWNED_DRAIN_AFTER_S=0.0, SGLANG_LINKER_OWNED_GATE_WAIT_S=1e9
+        )
+        owned = cache.linker.owned
+        held = allocator.alloc(KV - 20)
+        big = self._request("big", BIG, start=100)
+        late = self._request("late", start=500)
+        self._enqueue(cache, big, late)
+        self._load_admission(cache, [big])
+        self._load_admission(cache, [big, late])
+        assert owned.draining == big.cache_request_handle and owned.drain_reserve()
+        # Room appears, but the store refuses the drained request's read.
+        allocator.free(held)
+        submit = backend.prefetch.side_effect
+        backend.prefetch = MagicMock(
+            side_effect=lambda transfers: (
+                None if len(transfers[0].keys) == 10 else submit(transfers)
+            )
+        )
+        self._load_admission(cache, [big, late])
+        assert owned.draining is None and owned.drain_reserve() == 0
+        assert cache.check_prefetch_progress(big.cache_request_handle)
+        assert owned.counters["plain_submit_refused"] == 1
+        # Later arrivals load again in the same pass.
+        assert owned.loads[late.cache_request_handle].future is not None
+        cache.check_hicache_events()
+        assert list(owned.loads) == [late.cache_request_handle]
 
     def test_reset_frees_every_load(self):
         cache, backend, allocator = self._fixture()
@@ -992,7 +1106,12 @@ class TestLinkerOwnedLoad(CustomTestCase):
         assert owned.plain[plain.cache_request_handle] == 0
         backend.futures[0].set_result(True)
         cache.check_hicache_events()
-        assert owned.ready_first([plain, holder]) == [holder, plain]
+        assert list(owned.ready_first([plain, holder])) == [holder, plain]
+        # Priority scheduling keeps the policy's order.
+        assert list(owned.ready_first([plain, holder], keep_order=True)) == [
+            plain,
+            holder,
+        ]
         # 20 free: the plain request (15 + 1 + pages) fits only by taking the
         # holder's reserved tail, so it is refused; the holder is not.
         held = allocator.alloc(KV - 6 - 20)
@@ -1084,6 +1203,8 @@ class TestLinkerOwnedLoad(CustomTestCase):
         # memory; the small one behind it still runs in the same pass.
         held = allocator.alloc(KV - 30)
         assert self._scheduler_pass(cache, allocator, [big, small]) == [small]
+        # The refusal for KV is kept for the parked-KV yield.
+        assert self.last_scheduler.prefill_admission_no_token
         cache.unlock(small.lock)
         allocator.free(held)
 
@@ -1093,7 +1214,7 @@ class TestLinkerOwnedLoad(CustomTestCase):
         req = self._request("a")
         self._publish_prefix(cache, backend, allocator, req, 2, 4, 6)
         self._enqueue(cache, req)
-        Scheduler._admit_owned_loads(self._scheduler(cache, [req]))
+        Scheduler._admit_owned_loads(self._scheduler(cache, [req]), owned)
         assert owned.plain[req.cache_request_handle] == 6
         cache.evict(EvictParams(num_tokens=4))
         # The pass that finds the prefix gone admits nothing and computes
@@ -1115,6 +1236,134 @@ class TestLinkerOwnedLoad(CustomTestCase):
         self._enqueue(cache, waiting, booting)
         self._load_admission(cache, [waiting], bootstrap=[booting])
         assert [h.rid for h in cache.linker.owned.loads] == ["w", "b"]
+
+    def test_a_request_without_decode_room_yields_its_landed_load(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        a, b, c = (self._request(r, start=100 * i) for i, r in enumerate("abc", 1))
+        self._enqueue(cache, a, b, c)
+        a.pending_bootstrap = True
+        self._load_admission(cache, [a], bootstrap=[b, c])
+        backend.futures[0].set_result(True)
+        backend.futures[1].set_result(True)
+        cache.check_hicache_events()
+        # No refusal, or no bootstrapped request refused: nothing yields.
+        for no_token, bootstrapped in ((False, True), (True, False)):
+            Scheduler._admit_owned_loads(
+                self._scheduler(
+                    cache,
+                    [a],
+                    bootstrap=[b, c],
+                    no_token=no_token,
+                    bootstrapped=bootstrapped,
+                ),
+                owned,
+            )
+            assert [h.rid for h in owned.loads] == ["a", "b", "c"]
+        # A bootstrapped request was refused for KV: the latest arrival with a
+        # landed load gives it up and computes; one per pass.
+        scheduler = self._scheduler(
+            cache, [a], bootstrap=[b, c], no_token=True, bootstrapped=True
+        )
+        Scheduler._admit_owned_loads(scheduler, owned)
+        assert [h.rid for h in owned.loads] == ["a", "c"]
+        assert cache.check_prefetch_progress(b.cache_request_handle)
+        assert self._free(allocator) == KV - 12
+        assert owned.counters["dropped_yielded"] == 1
+        Scheduler._admit_owned_loads(scheduler, owned)
+        assert [h.rid for h in owned.loads] == ["c"]
+        # A read still running cannot yield.
+        Scheduler._admit_owned_loads(scheduler, owned)
+        assert [h.rid for h in owned.loads] == ["c"]
+        self._assert_balanced(cache, allocator)
+
+    def test_gate_counts_the_running_batch_decode_reservation(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        req = self._request("a")
+        self._enqueue(cache, req)
+        running = self._request("r", start=900)
+        running.sampling_params.max_new_tokens = 54
+        running.output_ids = [1]
+        # 64 free - 53 the running request may still decode = 11 < 12.
+        self._load_admission(cache, [req], running=[running])
+        assert not owned.loads and owned.waiting[req.cache_request_handle][0] == "gate"
+        running.output_ids = [1, 2]
+        self._load_admission(cache, [req], running=[running])
+        assert list(owned.loads) == [req.cache_request_handle]
+
+    def test_tail_reserves_the_decode_headroom_admission_prices(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        a, b = self._request("a"), self._request("b", start=400)
+        a.sampling_params.max_new_tokens = b.sampling_params.max_new_tokens = 10
+        self._enqueue(cache, a, b)
+        # Tail: 1 prompt token + min(10, clip) + 2 pages.
+        with patch.object(schedule_policy, "CLIP_MAX_NEW_TOKENS", 8):
+            self._load_admission(cache, [a])
+        assert owned.ledger_tokens() == 13
+        with patch.object(schedule_policy, "CLIP_MAX_NEW_TOKENS", 16):
+            self._load_admission(cache, [a, b])
+        assert owned.ledger_tokens() == 13 + 15
+
+    def test_lookup_stops_where_the_match_key_stops(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        req = self._request("a")
+        self._enqueue(cache, req)
+        # A window re-prefill tail of 3 caps the key at 4 of 7 tokens.
+        with patch.object(cache, "window_reprefill_tail_tokens", return_value=3):
+            self._load_admission(cache, [req])
+        load = owned.loads[req.cache_request_handle]
+        assert (load.start, load.end) == (0, 4)
+        assert len(backend.lookup.call_args.args[1][0].keys) == 2
+
+    def test_ready_first_reorders_only_the_head_and_draws_the_rest_lazily(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        plain = self._request("plain", start=900)
+        a, b = self._request("a"), self._request("b", start=400)
+        self._enqueue(cache, a, b)
+        self._load_admission(cache, [a, b])
+        for future in backend.futures:
+            future.set_result(True)
+        cache.check_hicache_events()
+        drawn = []
+
+        def candidates():
+            for req in (plain, a, b):
+                drawn.append(req.rid)
+                yield req
+
+        ordered = owned.ready_first(candidates(), head=2)
+        assert drawn == ["plain", "a"]
+        assert list(ordered) == [a, plain, b]
+
+    def test_owned_mode_rejects_mamba_state(self):
+        cache, backend, allocator = self._fixture()
+        with (
+            patch.object(cache, "supports_mamba", return_value=True),
+            self.assertRaisesRegex(ValueError, "Mamba"),
+        ):
+            UnifiedCacheLinkerWrapper(cache, backend)
+
+    def test_hicache_tick_runs_load_admission_only_in_owned_mode(self):
+        cache, backend, allocator = self._fixture()
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=False,
+            enable_hicache_storage=False,
+            enable_lmcache=False,
+            enable_unified_cache_external_linker=True,
+            tree_cache=cache,
+            _admit_owned_loads=Mock(),
+        )
+        Scheduler._process_hicache_events(scheduler)
+        scheduler._admit_owned_loads.assert_called_once_with(cache.linker.owned)
+        owned, cache.linker.owned = cache.linker.owned, None
+        scheduler._admit_owned_loads.reset_mock()
+        Scheduler._process_hicache_events(scheduler)
+        scheduler._admit_owned_loads.assert_not_called()
+        cache.linker.owned = owned
 
     def test_state_line_is_logged(self):
         cache, backend, allocator = self._fixture()
