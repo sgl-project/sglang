@@ -294,6 +294,8 @@ __global__ void __launch_bounds__(kUpWarps * 32) up_mix_lowm_kernel(
   for (int c = 0; c < kUpChunks; ++c) {
     w[c] = PREFETCH ? load_weight_now(w_ptr + c * kSpan) : load_weight(w_ptr + c * kSpan);
   }
+  // The next projection starts streaming its weights; it still waits for this grid.
+  device::PDLTriggerSecondary<PDL>();
   device::PDLWaitPrimary<PDL>();
 
   bool const active = group < M;
@@ -478,6 +480,8 @@ __global__ void __launch_bounds__(kUpWarps * 32) up_mix_tile_kernel(
   for (int c = 0; c < kUpChunks; ++c) {
     w[c] = load_weight_now(w_ptr + c * kSpan);
   }
+  // The next projection starts streaming its weights; it still waits for this grid.
+  device::PDLTriggerSecondary<PDL>();
   device::PDLWaitPrimary<PDL>();
 
   bool const has_low = FULL_LOW ? true : (group < rows);
