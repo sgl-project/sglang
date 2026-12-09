@@ -16,7 +16,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(
-    est_time=30, stage="base-b-kernel-benchmark", runner_config="1-gpu-small"
+    est_time=65, stage="base-b-kernel-benchmark", runner_config="1-gpu-small"
 )
 
 _BLOCK = 128
