@@ -631,6 +631,8 @@ class TestSWARetainWindow(CustomTestCase):
             cache = batch.tree_cache
             req.full_untruncated_fill_ids = array("q", req.origin_input_ids)
             req.extend_end = pre_len
+            # Every forward of the request has run: no chunk is in flight.
+            req.prefix_len = pre_len
             req.kv.kv_committed_len = pre_len
             req.kv.cache_protected_len = 0
             req.last_node = cache.root_node_handle()
