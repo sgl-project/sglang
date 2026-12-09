@@ -45,6 +45,7 @@ from typing import (
     Callable,
     Dict,
     List,
+    Literal,
     Optional,
     Union,
 )
@@ -161,6 +162,8 @@ from sglang.srt.managers.io_struct import (
     AbortReq,
     AttachHiCacheStorageReqInput,
     BeginWeightUpdateReqInput,
+    CheckpointReqOutput,
+    CheckpointState,
     CheckWeightsReqInput,
     CloseSessionReqInput,
     ConfigureLoggingReq,
@@ -233,7 +236,7 @@ from sglang.srt.utils import (
     is_mps,
     kill_process_tree,
 )
-from sglang.srt.utils.auth import add_api_key_middleware
+from sglang.srt.utils.auth import add_api_key_middleware, admin_auth_headers
 from sglang.srt.utils.json_response import (
     SGLangORJSONResponse,
     dumps_json,
@@ -242,6 +245,7 @@ from sglang.srt.utils.json_response import (
 )
 from sglang.srt.utils.log_utils import suppress_noisy_warnings
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
+from sglang.srt.utils.process import available_cpu_count
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.version import __version__
 
@@ -1893,10 +1897,57 @@ async def continue_generation(
     obj: Annotated[ContinueGenerationReqInput, Body()], request: Request
 ):
     """Continue generation."""
-    await _global_state.tokenizer_manager.continue_generation(obj)
+    try:
+        await _global_state.tokenizer_manager.continue_generation(obj)
+    except ValueError as e:
+        return _create_error_response(e)
     return ORJSONResponse(
         content={"message": "Generation continued successfully.", "status": "ok"},
         status_code=200,
+    )
+
+
+@app.post("/checkpoint/prepare")
+async def checkpoint_prepare(mode: Literal["abort", "retract"] = "abort"):
+    """Pause generation with `mode` and release the KV cache for an external
+    process checkpoint. Returns once started. Poll /checkpoint/status."""
+    out = await _global_state.tokenizer_manager.checkpoint_prepare(mode)
+    return _checkpoint_response(out)
+
+
+@app.post("/checkpoint/restore")
+async def checkpoint_restore():
+    """Bring the KV cache back and continue generation, in a process started
+    from the capture or in place. Orchestrators redeliver it, so a restore
+    already done returns 200."""
+    out = await _global_state.tokenizer_manager.checkpoint_restore()
+    return _checkpoint_response(out)
+
+
+@app.get("/checkpoint/status")
+async def checkpoint_status():
+    """200 once safe to capture, 503 until then and 500 if that cannot happen."""
+    out = await _global_state.tokenizer_manager.checkpoint_state()
+    status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    if out.state == CheckpointState.PREPARED:
+        status_code = HTTPStatus.OK
+    elif out.state == CheckpointState.FAILED:
+        status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+    return _checkpoint_response(out, status_code)
+
+
+def _checkpoint_response(
+    out: CheckpointReqOutput, status_code: Optional[HTTPStatus] = None
+) -> ORJSONResponse:
+    if status_code is None:
+        status_code = HTTPStatus.OK
+        if not out.success:
+            status_code = HTTPStatus.BAD_REQUEST
+        elif out.state == CheckpointState.FAILED:
+            status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+    return ORJSONResponse(
+        content={"state": out.state.value, "message": out.message},
+        status_code=status_code,
     )
 
 
@@ -2692,7 +2743,7 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
-            _global_state.tokenizer_manager.server_status = ServerStatus.Up
+            _mark_server_up(server_args)
 
         else:
             logger.info(f"Start of pd disaggregation warmup ...")
@@ -2718,9 +2769,10 @@ def _execute_server_warmup(server_args: ServerArgs):
                     get_disagg().disaggregation_mode,
                     failed_status_codes,
                 )
-            _global_state.tokenizer_manager.server_status = (
-                ServerStatus.Up if not failed_status_codes else ServerStatus.UnHealthy
-            )
+            if failed_status_codes:
+                _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
+            else:
+                _mark_server_up(server_args)
 
     except Exception:
         last_traceback = traceback.format_exc()
@@ -2763,6 +2815,39 @@ def _freeze_gc_after_server_warmup(server_args: ServerArgs):
         logger.warning("post-warmup freeze_gc failed", exc_info=True)
 
 
+def _mark_server_up(server_args: ServerArgs):
+    # Prepare before marking the server Up, so no request starts in between.
+    if get_serving().checkpoint_prepare_on_startup and not _prepare_on_startup(
+        server_args
+    ):
+        kill_process_tree(os.getpid())
+        return
+    _global_state.tokenizer_manager.server_status = ServerStatus.Up
+
+
+def _prepare_on_startup(server_args: ServerArgs) -> bool:
+    # Without warmup this runs before the server listens, so retry like warmup.
+    for _ in range(120):
+        try:
+            res = requests.post(
+                server_args.url() + "/checkpoint/prepare",
+                headers=admin_auth_headers(get_serving().admin_api_key),
+                timeout=60,
+                verify=ssl_verify_of(server_args),
+            )
+        except requests.exceptions.ConnectionError:
+            time.sleep(1)
+            continue
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Checkpoint prepare on startup failed: {e}")
+            return False
+        if res.status_code != 200:
+            logger.error(f"Checkpoint prepare on startup failed: {res.text}")
+        return res.status_code == 200
+    logger.error("Checkpoint prepare on startup could not reach the server")
+    return False
+
+
 def _wait_and_warmup(
     server_args: ServerArgs,
     launch_callback: Optional[Callable[[], None]] = None,
@@ -2784,7 +2869,7 @@ def _wait_and_warmup(
         if not execute_warmup_func(server_args):
             return
     else:
-        _global_state.tokenizer_manager.server_status = ServerStatus.Up
+        _mark_server_up(server_args)
 
     if post_warmup_callback is not None:
         post_warmup_callback()
@@ -3098,6 +3183,38 @@ def _run_granian_server(
         uvloop.run(serve())
     else:
         server.serve()
+
+
+# Measured on Qwen3-VL preprocessing of one 1080p to 8K image with 64-128 CPUs:
+# 48 threads are at least as fast as torch's default; 24 are up to 7% slower on 4K.
+_MAX_TOKENIZER_INTRA_OP_THREADS = 48
+
+
+def _tokenizer_intra_op_threads(*, default: int, cpus: int) -> int:
+    return min(default, cpus, _MAX_TOKENIZER_INTRA_OP_THREADS)
+
+
+def _limit_tokenizer_intra_op_threads() -> None:
+    """Cap torch's intra-op thread pool in the process that runs the tokenizer.
+
+    torch defaults to one OpenMP thread per CPU, and after every parallel op
+    each of them spins before it sleeps, so on a large host the tokenizer's
+    feature copies and preprocessing burn many cores. Every thread that runs a
+    parallel op gets its own pool of this size, including processor and I/O
+    worker threads. The cap is 48 threads and the CPU quota on the process's own
+    cgroup; below both, torch's default stays. Both HTTP launchers call this
+    before starting the engine; Engine leaves the caller's setting.
+    Multi-tokenizer workers already run one thread each. OMP_NUM_THREADS or
+    MKL_NUM_THREADS, when set, still decide.
+    """
+    if "OMP_NUM_THREADS" in os.environ or "MKL_NUM_THREADS" in os.environ:
+        return
+    default = torch.get_num_threads()
+    threads = _tokenizer_intra_op_threads(default=default, cpus=available_cpu_count())
+    if threads == default:
+        return
+    torch.set_num_threads(threads)
+    logger.info("Tokenizer process: %d torch intra-op threads.", threads)
 
 
 def _reserve_http_socket(server_args: ServerArgs) -> Optional[socket.socket]:
@@ -3418,6 +3535,7 @@ def launch_server(
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
     reserved_socket = _reserve_http_socket(server_args)
+    _limit_tokenizer_intra_op_threads()
     try:
         # Launch subprocesses
         (
