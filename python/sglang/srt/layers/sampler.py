@@ -137,6 +137,11 @@ class Sampler(nn.Module):
         # In RL on-policy mode, we use log_softmax to compute logprobs to match the trainer.
         self.use_log_softmax_logprob = self.rl_on_policy_target is not None
         self.use_ascend_backend = get_exec().kernel.sampling_backend == "ascend"
+        # Whether a decode step with random rows may be sampled from vocabulary
+        # shards (sampling/vocab_shard_sampling.py); greedy steps always may.
+        self.vocab_shard_random_sampling = (
+            not self.enable_deterministic and self.rl_on_policy_target is None
+        )
         self.sampling_mask_max_tokens = get_exec().features.sampling_mask_max_tokens
 
         self.output_logprob_processor = OutputLogprobProcessor()

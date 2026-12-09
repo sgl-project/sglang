@@ -1892,6 +1892,10 @@ class Envs:
     # Sanitize NaN logits before sampling kernels and log a throttled warning
     # (see sanitize_nan_logits).
     SGLANG_SANITIZE_NAN_LOGITS = EnvBool(False)
+    # Under TP, sample greedy and bounded top-k decode steps from each rank's
+    # LM-head vocabulary shard (top-k candidates + logsumexp) instead of
+    # all-gathering the full logits. Steps that need the full logits gather.
+    SGLANG_ENABLE_VOCAB_SHARD_SAMPLING = EnvBool(True)
     SGLANG_ENABLE_LOGPROB_CHUNK = EnvBool(True)
     SGLANG_LOGPROB_CHUNK_SIZE = EnvInt(2048)
     # Compute input logprobs from logits via per-row logsumexp instead of
