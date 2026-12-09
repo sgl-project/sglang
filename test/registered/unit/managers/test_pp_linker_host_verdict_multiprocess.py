@@ -29,8 +29,8 @@ class _LoopDone(Exception):
 def _stage_worker(rank, path, case):
     """One stage of the real PP prefill loop. A request is a row
     ``(rid, prompt tokens, linker boundary)``; a prompt longer than a chunk runs
-    alone, one chunk an iteration. ``case["fail"]`` lists the ``(stage, rid)``
-    loads that fail."""
+    one chunk an iteration, alone unless a ``_JOINS_A_CHUNK`` row is next.
+    ``case["fail"]`` lists the ``(stage, rid)`` loads that fail."""
     from collections import deque
     from contextlib import ExitStack, nullcontext
     from datetime import timedelta
@@ -198,6 +198,8 @@ def _stage_worker(rank, path, case):
                 # it cannot; then nothing is scheduled until the verdict.
                 if not (case.get("hold") and chunked.pp_linker_verdict_pending):
                     rows = [chunked]
+                    if self.queue and self.queue[0][0][0] in _JOINS_A_CHUNK:
+                        rows += [Req(*row) for row in self.queue.popleft()]
             elif self.queue:
                 rows = [Req(*row) for row in self.queue.popleft()]
             batch = None
@@ -233,7 +235,13 @@ def _stage_worker(rank, path, case):
         def run_batch(self, batch, pp_proxy_tensors):
             failed = ()
             if batch.pp_linker_load:
-                failed = tuple(req.rid for req in batch.reqs if (rank, req.rid) in fail)
+                # A row loads in the chunk that covers its boundary.
+                failed = tuple(
+                    req.rid
+                    for req in batch.reqs
+                    if (rank, req.rid) in fail
+                    and req.prefix_len < req.external_cache_hit_length <= req.extend_end
+                )
             return GenerationBatchResult(
                 next_token_ids=torch.arange(len(batch.reqs)),
                 pp_failed_load_rids=failed,
@@ -371,9 +379,14 @@ _SCRIPT = {
     # Eight chunks: the verdict arrives while it still has chunks to run.
     9: [("j", 64, 8), ("k", 8, 8)],
     10: [("m", 8, 8)],
+    # The last chunk of a request whose load failed shares its batch with a
+    # request that has a verdict of its own.
+    28: [("p", 16, 8)],
+    29: [("n", 8, 8)],
 }
-_LANDED = ("a", "b", "c", "d", "h", "k", "m")
-_FAILED_AT_RESULT = {"f0": 0, "f1": 1, "fl": -1, "g": 1, "i": -1}
+_JOINS_A_CHUNK = ("n",)
+_LANDED = ("a", "b", "c", "d", "h", "k", "m", "n")
+_FAILED_AT_RESULT = {"f0": 0, "f1": 1, "fl": -1, "g": 1, "i": -1, "p": 0}
 _FAILED_WHILE_CHUNKING = {"j": 0}
 
 
@@ -446,9 +459,12 @@ class TestLinkerHostVerdictInThePipelineLoop(CustomTestCase):
         self.assertEqual(
             {rid for _, _, _, failed in verdicts for rid in failed}, set(failed_stage)
         )
+        named = set()
         for entry in verdicts:
             _, _, rows, failed = entry
-            self.assertEqual(set(failed), set(rows) & set(failed_stage))
+            # A row fails in the verdict of the chunk that loaded for it.
+            self.assertEqual(set(failed), set(rows) & set(failed_stage) - named)
+            named.update(failed)
             # One result is processed an iteration: this batch's.
             self.assertLess(log.index(entry), log.index((entry[0], "result", rows)))
         return verdicts

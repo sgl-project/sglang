@@ -315,6 +315,10 @@ class TestLinkerHostVerdict(CustomTestCase):
             ("a", "b"),
         )
         self.assertTrue(_unchanged(rows))
+        # Known until their own verdict is applied, whatever launches meanwhile.
+        _, meta, _, _ = _launch_verdict_batch(stage, [_Row("c")])
+        self.assertEqual(meta.linker_verdict_seq, 2)
+        self.assertEqual(stage._pp_linker_failed_rids, {"a", "b"})
 
     def test_switch_off_keeps_the_verdict_on_the_output(self):
         stage = _verdict_stage(pp_rank=1, pp_size=2, host_verdict=False)
@@ -398,12 +402,12 @@ class TestLinkerHostVerdict(CustomTestCase):
         # The first stage: not before the result, the only wait on the last stage.
         stage, meta = stage_with_a_launched_verdict_batch(0)
         stage.inbox.append({tag: [1, ("a",)]})
-        self.assertIs(stage._pp_take_linker_host_verdict(0), meta)
-        self.assertEqual(len(stage.inbox), 1)
         stage._pp_linker_failed_rids = {"a", "other"}
         with mock.patch.object(
             scheduler_pp_mixin, "get_parallel", return_value=stage.topology
         ):
+            self.assertIs(stage._pp_take_linker_host_verdict(0), meta)
+            self.assertEqual(len(stage.inbox), 1)
             stage._pp_apply_linker_host_verdict(stage.mbs[0], meta)
         self.assertFalse(stage.inbox)
         self.assertEqual(row.discard_output_reason.status_code, 503)
