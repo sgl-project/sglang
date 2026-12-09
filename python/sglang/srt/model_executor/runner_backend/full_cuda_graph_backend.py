@@ -17,6 +17,7 @@ torch.cuda.CUDAGraph per shape.
 
 from __future__ import annotations
 
+import logging
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
@@ -62,6 +63,8 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
 
 
+logger = logging.getLogger(__name__)
+
 _TORCH_CUDA_GRAPH = torch.cuda.CUDAGraph
 _TORCH_CUDA_STREAM = torch.cuda.Stream
 
@@ -69,22 +72,22 @@ _TORCH_CUDA_STREAM = torch.cuda.Stream
 def _upload_cuda_graph(
     graph: torch.cuda.CUDAGraph, stream: Optional[torch.cuda.Stream]
 ) -> bool:
-    """Instantiate and pre-upload a captured CUDA graph onto the device so the
-    first serving-time replay does not incur a lazy upload stall."""
+    """Pre-upload an instantiated CUDA graph onto the device so the first
+    serving-time replay does not incur a lazy upload stall."""
     if (
         cuda_rt is None
         or not isinstance(stream, _TORCH_CUDA_STREAM)
         or not isinstance(graph, _TORCH_CUDA_GRAPH)
     ):
         return False
-    graph.instantiate()
     try:
         graph_exec = int(graph.raw_cuda_graph_exec())
-    except RuntimeError:
+        if not graph_exec:
+            return False
+        checkCudaErrors(cuda_rt.cudaGraphUpload(graph_exec, stream.cuda_stream))
+    except RuntimeError as exc:
+        logger.warning("Skipping CUDA graph pre-upload: %s", exc)
         return False
-    if not graph_exec:
-        return False
-    checkCudaErrors(cuda_rt.cudaGraphUpload(graph_exec, stream.cuda_stream))
     return True
 
 

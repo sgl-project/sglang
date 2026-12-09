@@ -301,6 +301,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     logits_graph_variants: tuple = (None,)
     _verify_logits_processor: Optional[LogitsProcessor] = None
     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
+    _metadata_glue: Optional[MetadataGlueGraph] = None
     _draft_metadata_glue = False
     _target_metadata_glue = False
     _padded_glue = False
@@ -1687,7 +1688,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if (
             self._verify_checkpoint_ids is not None
             and fb_view.mamba_track_indices is None
-            and forward_batch.mamba_track_indices is not None
         ):
             fb_view.mamba_track_indices = self._verify_checkpoint_ids[:bs]
         self._glue_draft_inputs(fb_view, num_tokens)
