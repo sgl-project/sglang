@@ -134,7 +134,6 @@ from sglang.srt.runtime_context import (
     get_stream,
 )
 from sglang.srt.utils import (
-    LazyValue,
     get_device_sm,
     is_cuda,
     is_gfx95_supported,
@@ -2357,13 +2356,11 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
             self.lm_head = PPMissingLayer()
 
         self.capture_aux_hidden_states = False
-        self._routed_experts_weights_of_layer = LazyValue(
-            lambda: collect_routed_experts_weights(self.model)
-        )
 
     @property
     def routed_experts_weights_of_layer(self):
-        return self._routed_experts_weights_of_layer.value
+        # Collected on each read: a post-load pass may replace a parameter's storage.
+        return collect_routed_experts_weights(self.model)
 
     def get_input_embeddings(self):
         return self.model.get_input_embeddings()

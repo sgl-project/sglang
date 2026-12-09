@@ -1,4 +1,5 @@
-"""MiniMax-M3 hands EPLB every per-expert tensor, NVFP4 MegaMoE alphas included."""
+"""MiniMax-M3 hands EPLB every per-expert tensor, NVFP4 MegaMoE alphas included,
+and refuses --enable-eplb on the configurations where it cannot."""
 
 import unittest
 from types import SimpleNamespace
@@ -6,13 +7,21 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+from sglang.srt.arg_groups.model_overrides.minimax_m3 import _minimax_m3_overrides
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
 from sglang.srt.layers.quantization.minimax_m3_nvfp4 import (
+    _check_eplb_moves_per_expert_params,
     _set_mega_moe_alphas,
     _set_trtllm_swiglu_params,
 )
-from sglang.srt.models.minimax_m3 import MiniMaxM3MoE, collect_routed_experts_weights
+from sglang.srt.models.minimax_m3 import (
+    MiniMaxM3MoE,
+    MiniMaxM3SparseForCausalLM,
+    collect_routed_experts_weights,
+)
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
+from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -76,6 +85,24 @@ class TestMegaMoeAlphasMoveWithExperts(CustomTestCase):
         experts.w2_input_global_scale.data.fill_(1.0)
         torch.testing.assert_close(experts.mega_l2_act_scales.data, before)
 
+    def test_reprocessing_keeps_parameter_identity(self):
+        experts = _experts()
+        _set_mega_moe_alphas(experts)
+        names = ("mega_l1_alphas", "mega_l2_act_scales", "mega_l2_alphas")
+        before = {name: getattr(experts, name) for name in names}
+        views = {name: param.data[:2] for name, param in before.items()}
+        experts.w13_weight_global_scale.data.mul_(2.0)
+        experts.w2_input_global_scale.data.mul_(4.0)
+        _set_mega_moe_alphas(experts)
+        for name in names:
+            self.assertIs(getattr(experts, name), before[name])
+            # A slice EPLB took before the second pass still reads the parameter.
+            self.assertEqual(views[name].data_ptr(), before[name].data_ptr())
+        torch.testing.assert_close(
+            experts.mega_l1_alphas.data,
+            experts.w13_weight_global_scale.data.reciprocal(),
+        )
+
 
 def _trtllm_experts(activation="swigluoai", clamp=7.0):
     experts = _experts()
@@ -99,7 +126,6 @@ class TestTrtllmSwigluParamsMoveWithExperts(CustomTestCase):
         expected = {
             "gemm1_clamp_limit": 7.0 / g1,
             "gemm1_beta": 1.0 / g1,
-            "gemm1_alpha": torch.full_like(g1, 1.702),
         }
         for name, value in expected.items():
             self.assertIn(name, params)
@@ -107,6 +133,16 @@ class TestTrtllmSwigluParamsMoveWithExperts(CustomTestCase):
                 filter_moe_weight_param_global_expert(name, params[name], NUM_LOCAL)
             )
             torch.testing.assert_close(params[name].data, value)
+
+    def test_alpha_is_a_constant_eplb_does_not_move(self):
+        experts = _trtllm_experts()
+        _set_trtllm_swiglu_params(experts)
+        self.assertNotIn("gemm1_alpha", dict(experts.named_parameters()))
+        torch.testing.assert_close(
+            experts.gemm1_alpha, torch.full_like(experts.g1_alphas.data, 1.702)
+        )
+        ptrs = {w.data_ptr() for w in _moe(experts).get_moe_weights()}
+        self.assertNotIn(experts.gemm1_alpha.data_ptr(), ptrs)
 
     def test_eplb_moves_clamp_and_beta_with_g1(self):
         experts = _trtllm_experts()
@@ -164,14 +200,156 @@ class TestRoutedExpertsWeights(CustomTestCase):
         self.assertEqual(list(out), [1])
         self.assertEqual(len(out[1]), len(sparse.get_moe_weights()))
 
-    def test_loaded_architecture_exposes_the_eplb_hook(self):
-        # The checkpoint loads the VL class, so EPLB reads the hook there.
-        self.assertIsInstance(
-            MiniMaxM3SparseForConditionalGeneration.__dict__.get(
-                "routed_experts_weights_of_layer"
-            ),
-            property,
+    def test_model_property_reads_the_live_expert_tensors(self):
+        # The checkpoint loads the VL class; the text-only class serves the same hook.
+        for model_cls in (
+            MiniMaxM3SparseForConditionalGeneration,
+            MiniMaxM3SparseForCausalLM,
+        ):
+            with self.subTest(model_cls=model_cls.__name__):
+                experts = _experts()
+                model = model_cls.__new__(model_cls)
+                nn.Module.__init__(model)
+                model.model = SimpleNamespace(
+                    layers=[
+                        SimpleNamespace(mlp=nn.Identity()),
+                        SimpleNamespace(mlp=_moe(experts)),
+                    ],
+                    start_layer=0,
+                    end_layer=2,
+                )
+                weights = model.routed_experts_weights_of_layer
+                self.assertEqual(list(weights), [1])
+                self.assertIn(
+                    experts.w13_weight_packed.data_ptr(),
+                    {w.data_ptr() for w in weights[1]},
+                )
+                # A post-load pass may swap a parameter's storage.
+                experts.w13_weight_packed.data = torch.zeros(NUM_LOCAL, 8, 4)
+                self.assertIn(
+                    experts.w13_weight_packed.data_ptr(),
+                    {w.data_ptr() for w in model.routed_experts_weights_of_layer[1]},
+                )
+
+
+class TestPerExpertParamsAreExpertLeading(CustomTestCase):
+    def _layer(self):
+        experts = _trtllm_experts()
+        _set_mega_moe_alphas(experts)
+        _set_trtllm_swiglu_params(experts)
+        experts.register_parameter(
+            "w13_weight_scale",
+            nn.Parameter(torch.ones(NUM_LOCAL, 8, 2), requires_grad=False),
         )
+        return experts
+
+    def test_expert_leading_layout_passes(self):
+        _check_eplb_moves_per_expert_params(self._layer())
+
+    def test_flattened_block_scales_are_refused_by_name(self):
+        experts = self._layer()
+        experts.w13_weight_scale.data = torch.ones(NUM_LOCAL * 8, 2)
+        experts.mega_l2_alphas.data = torch.ones(1, NUM_LOCAL)
+        with self.assertRaisesRegex(
+            ValueError, r"w13_weight_scale\(32, 2\), mega_l2_alphas\(1, 4\)"
+        ):
+            _check_eplb_moves_per_expert_params(experts)
+
+
+_NVFP4_QUANT_CONFIG = {
+    "quant_method": "mxfp8",
+    "moe_quant_algo": "NVFP4",
+    "moe_quant_format": "nvfp4-pack-quantized",
+}
+
+
+def _resolve(quant_config, platform, enable_eplb=True, **options):
+    hf_config = SimpleNamespace(
+        architectures=["MiniMaxM3SparseForConditionalGeneration"]
+    )
+    if quant_config is not None:
+        hf_config.quantization_config = quant_config
+    args = dict(
+        quantization=None,
+        _quantization_explicitly_unset=False,
+        enable_eplb=enable_eplb,
+        speculative_algorithm=None,
+        page_size=None,
+        moe_runner_backend="auto",
+        moe_a2a_backend="none",
+        fp8_gemm_runner_backend="auto",
+        disaggregation_mode="null",
+        kv_cache_dtype="auto",
+        attention_backend=None,
+        prefill_attention_backend=None,
+        decode_attention_backend=None,
+        tp_size=4,
+        ep_size=4,
+        enable_aiter_allreduce_fusion=False,
+    )
+    args.update(options)
+    facts = dict(
+        is_hip=False, is_gfx95=False, is_blackwell=False, is_sm100=False, is_sm90=False
+    )
+    facts.update(platform)
+    with override_platform(**facts), envs.USE_ROCM_AITER_ROPE_BACKEND.override("0"):
+        return _minimax_m3_overrides(SimpleNamespace(**args), hf_config)
+
+
+_BLACKWELL = dict(is_blackwell=True, is_sm100=True)
+_GFX950 = dict(is_hip=True, is_gfx95=True)
+
+
+class TestEplbIsScopedToNvfp4MegaMoe(CustomTestCase):
+    def test_nvfp4_megamoe_defaults_pass(self):
+        # The default runner resolves the a2a backend to megamoe on its own.
+        overrides = _resolve(_NVFP4_QUANT_CONFIG, _BLACKWELL)
+        self.assertEqual(overrides["moe_a2a_backend"], "megamoe")
+
+    def test_nvfp4_routed_runner_with_megamoe_passes(self):
+        _resolve(
+            _NVFP4_QUANT_CONFIG,
+            _BLACKWELL,
+            moe_runner_backend="flashinfer_trtllm_routed",
+            moe_a2a_backend="megamoe",
+        )
+
+    def test_nvfp4_routed_runner_without_megamoe_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "moe_a2a_backend=none"):
+            _resolve(
+                _NVFP4_QUANT_CONFIG,
+                _BLACKWELL,
+                moe_runner_backend="flashinfer_trtllm_routed",
+                ep_size=2,
+            )
+
+    def test_mxfp8_on_gfx950_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "quantization=mxfp8"):
+            _resolve({"quant_method": "mxfp8"}, _GFX950, moe_runner_backend="aiter")
+
+    def test_unquantized_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "quantization=None"):
+            _resolve(None, _BLACKWELL)
+
+    def test_nvfp4_off_blackwell_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "moe_runner_backend=marlin"):
+            _resolve(_NVFP4_QUANT_CONFIG, dict(is_sm90=True))
+
+    def test_unsupported_configs_still_resolve_without_eplb(self):
+        for quant_config, platform, options in (
+            (
+                _NVFP4_QUANT_CONFIG,
+                _BLACKWELL,
+                dict(moe_runner_backend="flashinfer_trtllm_routed"),
+            ),
+            ({"quant_method": "mxfp8"}, _GFX950, dict(moe_runner_backend="aiter")),
+            (None, _BLACKWELL, {}),
+        ):
+            with self.subTest(quant_config=quant_config, platform=platform):
+                self.assertIsInstance(
+                    _resolve(quant_config, platform, enable_eplb=False, **options),
+                    dict,
+                )
 
 
 if __name__ == "__main__":

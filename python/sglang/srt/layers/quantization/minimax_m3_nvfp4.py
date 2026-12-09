@@ -6,7 +6,11 @@ from typing import Any
 
 import torch
 
-from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
+from sglang.srt.layers.moe.utils import (
+    filter_moe_weight_param_global_expert,
+    get_moe_a2a_backend,
+    get_moe_runner_backend,
+)
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsFusedMoEMethod,
 )
@@ -16,7 +20,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.utils import copy_or_rebind_param
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_exec, get_platform
 from sglang.srt.utils import is_hip
 
 _is_hip = is_hip()
@@ -24,6 +28,25 @@ if _is_hip:
     from sglang.srt.layers.quantization import minimax_m3_nvfp4_hip as _hip
 
 logger = logging.getLogger(__name__)
+
+# Every tensor that belongs to one expert on the MegaMoE and TRT-LLM layouts:
+# packed weights, block scales, dequant alphas, and the SwiGLU clamp and beta.
+_PER_EXPERT_PARAMS = (
+    "w13_weight_packed",
+    "w2_weight_packed",
+    "w13_weight",
+    "w2_weight",
+    "w13_weight_scale",
+    "w2_weight_scale",
+    "mega_l1_alphas",
+    "mega_l2_act_scales",
+    "mega_l2_alphas",
+    "g1_alphas",
+    "g2_alphas",
+    "g1_scale_c",
+    "gemm1_clamp_limit",
+    "gemm1_beta",
+)
 
 
 class MiniMaxM3Nvfp4Config(Fp8Config):
@@ -264,6 +287,8 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         _set_trtllm_swiglu_params(layer)
         if self.use_mega_moe_prefill:
             _alias_mega_moe_to_trtllm_weights(layer)
+        if get_exec().moe.enable_eplb:
+            _check_eplb_moves_per_expert_params(layer)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self.requantizes_experts:
@@ -304,6 +329,8 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         layer.w2_weight_scale.data = l2[1]
         layer._mega_moe_nvfp4 = True
         layer._mega_moe_weights_built = True
+        if get_exec().moe.enable_eplb:
+            _check_eplb_moves_per_expert_params(layer)
 
     def apply_weights(self, layer, dispatch_output):
         if self.requantizes_experts:
@@ -358,11 +385,12 @@ def _set_trtllm_swiglu_params(layer: torch.nn.Module) -> None:
     clamp = cfg.gemm1_clamp_limit or cfg.swiglu_limit
     values = {
         "gemm1_clamp_limit": None if clamp is None else (clamp / g1).float(),
-        "gemm1_alpha": None,
         "gemm1_beta": None,
     }
+    # The same constant in every slot, so a plain tensor EPLB has no reason to move.
+    layer.gemm1_alpha = None
     if layer._minimax_activation == "swigluoai":
-        values["gemm1_alpha"] = torch.full_like(g1, cfg.gemm1_alpha)
+        layer.gemm1_alpha = torch.full_like(g1, cfg.gemm1_alpha)
         values["gemm1_beta"] = (cfg.gemm1_beta / g1).float()
     for name, value in values.items():
         if value is None:
@@ -384,13 +412,32 @@ def _set_mega_moe_alphas(layer: torch.nn.Module) -> None:
     # Checkpoints store encode scales. Apply each inverse before the
     # nonlinear FC1 activation, and the FC2 input inverse at its epilogue.
     # TRT-LLM preparation overwrites the source FC2 input scale in place, hence
-    # the clone. Parameters, so EPLB moves each expert's values with its weights.
+    # the clone. Parameters, so EPLB moves each expert's values with its weights;
+    # a later pass refills them in place, keeping the tensors EPLB already holds.
     for name, value in (
         ("mega_l1_alphas", scales[0].float().reciprocal().contiguous()),
         ("mega_l2_act_scales", scales[2].float().clone()),
         ("mega_l2_alphas", (scales[1].float().reciprocal() / scales[2]).contiguous()),
     ):
-        layer.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
+        copy_or_rebind_param(layer, name, value)
+
+
+def _check_eplb_moves_per_expert_params(layer: torch.nn.Module) -> None:
+    # EPLB moves only tensors whose leading dim is the local expert count. One
+    # in any other layout would stay behind while its expert's weights move.
+    skipped = []
+    for name in _PER_EXPERT_PARAMS:
+        param = getattr(layer, name, None)
+        if param is not None and not filter_moe_weight_param_global_expert(
+            name, param, layer.num_local_experts
+        ):
+            skipped.append(f"{name}{tuple(param.shape)}")
+    if skipped:
+        raise ValueError(
+            "M3.1 NVFP4 --enable-eplb needs every per-expert tensor to lead with "
+            f"the {layer.num_local_experts} local experts; EPLB would skip "
+            f"{', '.join(skipped)}"
+        )
 
 
 def _alias_mega_moe_to_trtllm_weights(layer: torch.nn.Module) -> None:
