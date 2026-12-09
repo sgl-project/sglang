@@ -3,6 +3,7 @@ title: LingBot Video MoE
 description: Serve LingBot Video MoE 30B-A3B for text-to-video, image-to-video, and text-to-image with SGLang Diffusion.
 metatags:
     description: "Run robbyant/lingbot-video-moe-30b-a3b text-to-video, image-to-video, text-to-image, and refiner generation with SGLang Diffusion."
+modalities: [image, video]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
