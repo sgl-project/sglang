@@ -11,6 +11,7 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.lora.layers import unwrap_lora_layer
@@ -202,6 +203,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_relayed_in_graph_steps = 0
     _verify_inputs_ready = None
     _draft_weight_update_error = None
+    _runtime = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -583,9 +585,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                     ),
                 ),
             )
-            self.model_runner.capture_tail_hooks.append(
-                self._verify_epilogue.capture_hook
-            )
             if (
                 envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
                 and static_epilogue_supported
@@ -650,6 +649,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             with draft_model_scope():
                 self.draft_model.prune_to_ctx_kv_injection()
         self._publish_draft_weight_update_restriction()
+        self._bind_runtime()
 
     def _publish_draft_weight_update_restriction(self):
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
@@ -669,8 +669,31 @@ class DSparkWorkerV2(BaseSpecWorker):
         if error is not None:
             self.model_runner.model._derived_weight_cache_error = error
 
+    def _bind_runtime(self) -> None:
+        """Before either graph captures: a megakernel runtime's graph runners replace
+        SGLang's, and its target runner records its own epilogue."""
+        self._runtime = bind_dspark_runtime(self, self.model_runner.model)
+        if self._runtime is not None:
+            self.model_runner.decode_graph_runner_cls = (
+                self._runtime.target_graph_runner
+            )
+            self.draft_model_runner.decode_graph_runner_cls = (
+                self._runtime.draft_graph_runner
+            )
+        if (
+            self._verify_epilogue is not None
+            and self.model_runner.decode_graph_runner_cls is None
+        ):
+            self.model_runner.capture_tail_hooks.append(
+                self._verify_epilogue.capture_hook
+            )
+
     def _build_verify_executor(self, **kwargs):
         return TargetVerifyExecutor(**kwargs)
+
+    @property
+    def _simulated_acc_len_rng(self) -> Optional[torch.Generator]:
+        return self._verify_executor._simulated_acc_len_rng
 
     def _on_prefill_target_hidden(self, batch, target_hidden):
         pass
@@ -849,6 +872,8 @@ class DSparkWorkerV2(BaseSpecWorker):
     def clear_cache_pool(self):
         if not self._hosts_draft:
             return
+        if self._runtime is not None:
+            self._runtime.reset_cache()
         # The staged rows' slots were just freed.
         if self._deferred_draft_kv is not None:
             self._deferred_draft_kv.disarm()
@@ -910,6 +935,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._observers.note_prefill_step()
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
+        if self._runtime is not None:
+            # The bound runtime runs the whole round, or returns None for the stock one.
+            result = self._runtime.decode_round(batch, on_publish=on_publish)
+            if result is not None:
+                return result
         return self._forward_decode(batch, on_publish)
 
     def _forward_dp_spec_prefill_coordination(
