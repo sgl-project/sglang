@@ -231,9 +231,9 @@ class Parallel(msgspec.Struct):
         "Split the LM head's vocabulary across groups of this many consecutive "
         "GPUs, so each GPU holds and computes only its slice. Currently "
         "DeepSeek-V4 only. Must divide the TP size, and must divide or be a "
-        "multiple of attention TP x attention CP. A larger value makes each "
-        "group span several attention DP replicas, which then exchange hidden "
-        "states. Default 1 (off).",
+        "multiple of TP size / attention DP size, the GPUs of one attention "
+        "replica. A multiple makes each group span several replicas, which then "
+        "exchange hidden states. Default 1 (off).",
     ] = 1
     enable_attn_tp_input_scattered: A[
         bool,
