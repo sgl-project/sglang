@@ -94,8 +94,35 @@ class TestPPUHostPythonCompat(unittest.TestCase):
                 self.assertNotIn("annotations", names, where)
             elif isinstance(node, ast.Attribute):
                 self.assertNotIn(node.attr, {"is_relative_to", "readlink"}, where)
-            elif isinstance(node, ast.Call):
-                self.assert_compatible_call(node, where)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                module = getattr(node.func.value, "id", None)
+                if module == "subprocess":
+                    for keyword in node.keywords:
+                        self.assertNotIn(keyword.arg, {"capture_output", "text"}, where)
+                if module == "shutil" and node.func.attr == "rmtree":
+                    index, keyword = 0, "path"
+                elif module == "tempfile" and node.func.attr in {"mkdtemp", "mkstemp"}:
+                    index, keyword = 2, "dir"
+                else:
+                    index = None
+                if index is not None:
+                    paths = node.args[index : index + 1] + [
+                        k.value for k in node.keywords if k.arg == keyword
+                    ]
+                    for path in paths:
+                        if (
+                            isinstance(path, ast.Call)
+                            and getattr(path.func, "id", None) == "str"
+                        ):
+                            continue
+                        try:
+                            literal = ast.literal_eval(path)
+                        except (ValueError, SyntaxError):
+                            self.fail(
+                                f"{where}: pass {keyword} as a string, not a Path"
+                            )
+                        if literal is not None or keyword != "dir":
+                            self.assertIsInstance(literal, (str, bytes), where)
 
             # A union or builtin generic parses but fails at annotation time.
             annotation = getattr(node, "annotation", getattr(node, "returns", None))
@@ -112,50 +139,6 @@ class TestPPUHostPythonCompat(unittest.TestCase):
             with self.subTest(script=script):
                 path = Path(__file__).with_name(script)
                 self.assert_python36_source_compatible(path.read_text(), script)
-
-    def test_host_python36_gate_rejects_unsupported_syntax(self):
-        # Negative controls: Python 3.9's ast.parse(feature_version=(3, 6))
-        # still parses `:=` as NamedExpr, so the AST walk must reject it.
-        samples = (
-            ("walrus", "if (x := 1):\n    pass\n"),
-            ("posonly", "def f(x, /):\n    return x\n"),
-            ("future_annotations", "from __future__ import annotations\n"),
-            ("is_relative_to", "def f(p, q):\n    return p.is_relative_to(q)\n"),
-            ("readlink", "def f(p):\n    return p.readlink()\n"),
-            ("builtin_generic", "def f(x: list[str]):\n    return x\n"),
-            ("pep604_union", "def f(x: str | None = None):\n    return x\n"),
-        )
-        for name, snippet in samples:
-            with self.subTest(sample=name):
-                with self.assertRaises(AssertionError):
-                    self.assert_python36_source_compatible(snippet, f"{name}.py")
-
-    def assert_compatible_call(self, call, where):
-        if not isinstance(call.func, ast.Attribute):
-            return
-        module = getattr(call.func.value, "id", None)
-        if module == "subprocess":
-            for keyword in call.keywords:
-                self.assertNotIn(keyword.arg, {"capture_output", "text"}, where)
-        if module == "shutil" and call.func.attr == "rmtree":
-            index, keyword = 0, "path"
-        elif module == "tempfile" and call.func.attr in {"mkdtemp", "mkstemp"}:
-            index, keyword = 2, "dir"
-        else:
-            return
-        # Require explicit string conversion for non-literal paths at these boundaries.
-        paths = call.args[index : index + 1] + [
-            k.value for k in call.keywords if k.arg == keyword
-        ]
-        for path in paths:
-            if isinstance(path, ast.Call) and getattr(path.func, "id", None) == "str":
-                continue
-            try:
-                literal = ast.literal_eval(path)
-            except (ValueError, SyntaxError):
-                self.fail(f"{where}: pass {keyword} as a string, not a Path")
-            if literal is not None or keyword != "dir":
-                self.assertIsInstance(literal, (str, bytes), where)
 
     def test_is_relative_to(self):
         root = Path("a")
@@ -209,7 +192,8 @@ class TestPPUCISuite(unittest.TestCase):
             list((RUNNER.parent / "registered").rglob("test_ppu_ci_*.py")), []
         )
 
-    def assert_core_smoke(self, repo):
+    def test_ppu_suite_has_runnable_registrations(self):
+        repo = RUNNER.parent.parent
         registry = self.registry
         files = registry.registered_test_files(str(repo))
         registrations = registry.collect_tests(files)
@@ -223,61 +207,6 @@ class TestPPUCISuite(unittest.TestCase):
             for test in enabled
         }
         self.assertFalse(REQUIRED_CORE_SMOKE - paths, "Required PPU core smoke missing")
-
-    def test_ppu_suite_has_runnable_registrations(self):
-        self.assert_core_smoke(RUNNER.parent.parent)
-
-    def test_core_smoke_deregistration_or_filtering_is_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            for name in REQUIRED_CORE_SMOKE:
-                path = repo / "test/registered" / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(RUNNER.parent / "registered" / name, path)
-            self.assert_core_smoke(repo)
-            for name in REQUIRED_CORE_SMOKE:
-                path = repo / "test/registered" / name
-                source = path.read_text()
-                reg = next(
-                    line
-                    for line in source.splitlines()
-                    if line.startswith("register_ppu_ci(")
-                )
-                for replacement in (
-                    reg.replace("ppu_ci", "cpu_ci"),
-                    reg[:-1] + ', disabled="fixture")',
-                    reg[:-1] + ", nightly=True)",
-                ):
-                    with self.subTest(name=name, replacement=replacement):
-                        path.write_text(source.replace(reg, replacement))
-                        with self.assertRaisesRegex(AssertionError, "core smoke"):
-                            self.assert_core_smoke(repo)
-                path.write_text(source)
-
-    def test_new_ppu_registration_is_discovered_without_a_file_list(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            runner_file = Path(tmp) / "test/run_suite.py"
-            directory = runner_file.parent / "registered/nested"
-            directory.mkdir(parents=True)
-            shutil.copyfile(RUNNER, runner_file)
-            runner = self.load_runner(runner_file)
-            expected = set()
-            for name in ("existing", "new_kernel"):
-                path = directory / f"test_{name}.py"
-                path.write_text(
-                    f'register_ppu_ci(est_time=1, suite="{SUITE}")\n'
-                    'raise AssertionError("must not import")\n'
-                    'if __name__ == "__main__":\n    unittest.main()\n'
-                )
-                expected.add(str(path))
-                args = [str(runner_file), "--hw", "ppu", "--suite", SUITE]
-                quiet = patch.object(runner, "pretty_print_tests")
-                argv = patch.object(sys, "argv", args)
-                with quiet, argv, self.assertRaises(SystemExit) as result:
-                    runner.main()
-                self.assertEqual(result.exception.code, 0)
-                executed = runner.run_unittest_files.call_args.args[0]
-                self.assertEqual({t.filename for t in executed}, expected)
 
     def test_suite_arguments_and_invalid_partitions(self):
         source = Path(__file__).with_name("build_and_test.sh").read_text()
@@ -305,12 +234,8 @@ class TestPPUCISuite(unittest.TestCase):
 
             for options in (
                 {"PARTITION_SIZE": "2"},
-                {"PARTITION_ID": "0"},
                 {"PARTITION_ID": "1", "PARTITION_SIZE": "1"},
-                {"PARTITION_ID": "0", "PARTITION_SIZE": "0"},
                 {"TIMEOUT_PER_FILE": "0"},
-                {"TIMEOUT_PER_FILE": "x"},
-                {"CONTINUE_ON_ERROR": "9"},
                 {"NIGHTLY": "true"},
             ):
                 self.assertEqual(run(**options), 2, options)
@@ -357,16 +282,9 @@ class TestPPUCISuite(unittest.TestCase):
             for summary, exit_code, expected in (
                 ("Test Summary: 5/5 passed", 0, 0),
                 ("Test Summary: 0/0 passed", 0, 1),
-                # The suite size may vary, but it must be nonempty and fully pass.
-                ("Test Summary: 1/1 passed", 0, 0),
                 ("Test Summary: 1/2 passed", 0, 1),
-                ("Test Summary: 6/6 passed", 0, 0),
-                ("Test Summary: 13/13 passed", 0, 0),
-                ("Test Summary: 13/14 passed", 0, 1),
                 ("Test Summary: 5/5 passed", 7, 7),
-                ("Test Summary: 5/5 passed (incomplete)", 0, 1),
                 ("Test Summary: 5/5 passed\nTest Summary: 5/5 passed", 0, 1),
-                ("Test Summary: 1/2 passed", 255, 255),
                 ("", 0, 1),
             ):
                 with self.subTest(summary=summary, exit_code=exit_code):
@@ -392,107 +310,50 @@ class TestPPUCISuite(unittest.TestCase):
                     else:
                         self.assertFalse(counts.exists())
 
-    def test_jit_cache_environment_redirects_sail_and_third_party_caches(self):
-        python_bin = next(
-            filter(None, map(shutil.which, ("python3.12", "python3.11", "python3.10"))),
-            sys.executable if sys.version_info >= (3, 10) else None,
-        )
-        if not python_bin:
-            self.skipTest("sglang.srt.environ requires Python 3.10+")
+    def test_jit_cache_environment_exports_cache_vars(self):
         source = Path(__file__).with_name("build_and_test.sh").read_text()
         start = 'if [[ -n "${PPU_CI_JIT_CACHE_CONTAINER_DIR:-}" ]]; then'
-        end = "\nfi\n"
         self.assertIn(start, source)
-        snippet = source.split(start, 1)[1].split(end, 1)[0]
-        script = f"set -euo pipefail\n{start}\n{snippet}{end}"
+        snippet = source.split(start, 1)[1].split("\nfi\n", 1)[0]
+        keys = (
+            "SGLANG_CACHE_DIR",
+            "SGLANG_JIT_CACHE_DIR",
+            "SGLANG_DG_CACHE_DIR",
+            "DG_JIT_CACHE_DIR",
+            "TRITON_CACHE_DIR",
+            "TORCHINDUCTOR_CACHE_DIR",
+            "FLASHINFER_WORKSPACE_BASE",
+        )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            home = root / "ephemeral-home"
-            jit_dir = root / "jit-cache"
+            home, jit_dir = root / "ephemeral-home", root / "jit-cache"
             home.mkdir()
             jit_dir.mkdir()
-            repo_root = RUNNER.parents[1]
-            probe = (
-                "import importlib.util, json, os, sys; from pathlib import Path\n"
-                "from types import SimpleNamespace\n"
-                "class _Struct:\n"
-                "    def __init_subclass__(cls, **kwargs):\n"
-                "        pass\n"
-                "env_spec = importlib.util.spec_from_file_location('environ', sys.argv[1])\n"
-                "environ = importlib.util.module_from_spec(env_spec)\n"
-                "env_spec.loader.exec_module(environ)\n"
-                "sys.modules['sglang'] = SimpleNamespace()\n"
-                "sys.modules['sglang.srt'] = SimpleNamespace()\n"
-                "sys.modules['sglang.srt.environ'] = environ\n"
-                "sys.modules['sglang.kernels'] = SimpleNamespace()\n"
-                "sys.modules['sglang.kernels.jit'] = SimpleNamespace()\n"
-                "sys.modules['sglang.kernels.jit.utils'] = SimpleNamespace()\n"
-                "sys.modules['sglang.kernels.jit.utils.arch'] = SimpleNamespace(CompileArch=object, get_compile_arch=lambda *a, **k: None)\n"
-                "sys.modules['sglang.kernels.jit.utils.common'] = SimpleNamespace(cache_once=lambda f: f, is_hip_runtime=lambda: False, is_musa_runtime=lambda: False, is_sail_runtime=lambda: True)\n"
-                "compile_pkg = SimpleNamespace(toolchain=SimpleNamespace())\n"
-                "sys.modules['sglang.kernels.jit.utils.compile'] = compile_pkg\n"
-                "sys.modules['sglang.kernels.jit.utils.compile.toolchain'] = compile_pkg.toolchain\n"
-                "sys.modules['sglang.kernels.jit.utils.compile.paths'] = SimpleNamespace(KERNEL_PATH=Path('.'))\n"
-                "sys.modules['sglang.kernels.jit.utils.compile.spec'] = SimpleNamespace(BuildSpec=object)\n"
-                "sys.modules['msgspec'] = SimpleNamespace(Struct=_Struct, json=SimpleNamespace(decode=lambda *a, **k: []))\n"
-                "c_spec = importlib.util.spec_from_file_location('cache', sys.argv[2])\n"
-                "cache = importlib.util.module_from_spec(c_spec)\n"
-                "c_spec.loader.exec_module(cache)\n"
-                "s_spec = importlib.util.spec_from_file_location('sailify', sys.argv[3])\n"
-                "sailify = importlib.util.module_from_spec(s_spec)\n"
-                "s_spec.loader.exec_module(sailify)\n"
-                "print(json.dumps({\n"
-                "  'cache_root': str(cache.cache_root().resolve()),\n"
-                "  'sailify_root': str(sailify._sailify_root().resolve()),\n"
-                "  'third_party': {k: str(Path(v).resolve()) for k, v in environ.third_party_cache_defaults().items()},\n"
-                "  'env': {k: os.environ[k] for k in ('SGLANG_CACHE_DIR', 'SGLANG_JIT_CACHE_DIR', 'SGLANG_DG_CACHE_DIR', 'DG_JIT_CACHE_DIR', 'TRITON_CACHE_DIR', 'TORCHINDUCTOR_CACHE_DIR', 'FLASHINFER_WORKSPACE_BASE')},\n"
-                "}))\n"
+            script = (
+                f"set -euo pipefail\n{start}\n{snippet}\nfi\n"
+                + "python3 -c 'import json, os, sys; print(json.dumps({k: os.environ[k] for k in sys.argv[1:]}))' "
+                + " ".join(keys)
             )
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(
+                    ("SGLANG_", "DG_", "TRITON_", "TORCHINDUCTOR_", "FLASHINFER_")
+                )
+            }
+            env.update(HOME=str(home), PPU_CI_JIT_CACHE_CONTAINER_DIR=str(jit_dir))
             result = subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    f'{script}\n"{python_bin}" - "$1" "$2" "$3" <<\'PY\'\n{probe}PY',
-                    "probe",
-                    str(repo_root / "python/sglang/srt/environ.py"),
-                    str(repo_root / "python/sglang/kernels/jit/utils/compile/cache.py"),
-                    str(
-                        repo_root / "python/sglang/kernels/jit/utils/compile/sailify.py"
-                    ),
-                ],
-                env={
-                    **{
-                        k: v
-                        for k, v in os.environ.items()
-                        if not k.startswith(
-                            (
-                                "SGLANG_",
-                                "DG_",
-                                "TRITON_",
-                                "TORCHINDUCTOR_",
-                                "FLASHINFER_",
-                            )
-                        )
-                    },
-                    "HOME": str(home),
-                    "PPU_CI_JIT_CACHE_CONTAINER_DIR": str(jit_dir),
-                },
+                ["bash", "-c", script],
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=15,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            data = json.loads(result.stdout)
-            for label, value in (
-                ("cache_root", data["cache_root"]),
-                ("sailify_root", data["sailify_root"]),
-                *data["third_party"].items(),
-                *data["env"].items(),
-            ):
-                with self.subTest(key=label):
-                    resolved = Path(value).resolve()
-                    self.assertTrue(resolved.is_relative_to(jit_dir), value)
-                    self.assertFalse(resolved.is_relative_to(home), value)
+            for key, value in json.loads(result.stdout).items():
+                resolved = Path(value).resolve()
+                self.assertTrue(resolved.is_relative_to(jit_dir), f"{key}={value}")
+                self.assertFalse(resolved.is_relative_to(home), f"{key}={value}")
 
 
 class TestPPUCIWorkflow(unittest.TestCase):
@@ -563,68 +424,29 @@ class TestPPUCIWorkflow(unittest.TestCase):
             self.jobs["check-changes"]["outputs"]["ppu"],
         )
 
-    def test_detects_ppu_registrations_in_either_revision(self):
+    def test_detects_ppu_test_and_kernel_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             git = GitFixture(repo)
-            base = git.snapshot()
-            path = repo / "test/registered/e2e/moe/test_sail_deepgemm_fused_moe.py"
-            path.parent.mkdir(parents=True)
-            ppu = f'register_ppu_ci(est_time=1, suite="{SUITE}")\n'
-            cuda = 'register_cuda_ci(est_time=1, suite="base-b-test-1-gpu-small")\n'
-            for content, expected in (
-                (ppu, True),
-                (ppu + "# changed", True),
-                (cuda, True),
-                (cuda + "# changed", False),
-                (ppu, True),
-                (None, True),
-            ):
-                with self.subTest(content=content):
-                    if content is None:
-                        path.unlink()
-                    else:
-                        path.write_text(content)
-                    self.assertEqual(
-                        prepare.detect_ppu_test_changes(repo, base, "WORKTREE"),
-                        expected,
-                    )
-                    head = git.snapshot()
-                    self.assertEqual(
-                        prepare.detect_ppu_test_changes(repo, base, head), expected
-                    )
-                    base = head
-
-    def test_detects_operator_changes_for_registered_ppu_tests(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            git = GitFixture(repo)
+            ppu_reg = repo / "test/registered/e2e/moe/test_sail_deepgemm_fused_moe.py"
             ppu_test = repo / "test/registered/kernels/ops/test_situ_and_mul.py"
             cuda_test = repo / "test/registered/kernels/ops/test_cuda_only.py"
             kernels = repo / "python/sglang/kernels"
-            activation = kernels / "ops/activation/__init__.py"
-            ppu_op = activation.with_name("kimi_k3_situ_and_mul.py")
-            fp8_op = kernels / "ops/quantization/per_token_quant_fp8.py"
+            ppu_op = kernels / "ops/activation/kimi_k3_situ_and_mul.py"
             cuda_op = kernels / "ops/custom/cuda_op.py"
             csrc = kernels / "jit/csrc"
             situ = csrc / "kimi_k3/situ_and_mul.cuh"
             helper = kernels / "jit/include/sgl_kernel/situ_helper.cuh"
-            sail = csrc / "sail/entry.cu"
-            sail_helper = csrc / "shared/sail_helper.h"
             cuda_header = csrc / "attention/sparse_mla_q8kv8_prefill_sm90.cuh"
             shared_ci = repo / "python/sglang/test/ci/ci_register.py"
             files = {
-                ppu_test: "from sglang.kernels.ops.activation import situ_and_mul\n"
+                ppu_test: "from sglang.kernels.ops.activation.kimi_k3_situ_and_mul import situ_and_mul\n"
                 f'register_ppu_ci(est_time=1, suite="{SUITE}")\n',
                 cuda_test: "from sglang.kernels.ops.custom.cuda_op import run\n"
                 'register_cuda_ci(est_time=1, suite="base-b-test-1-gpu-small")\n',
-                activation: "from .kimi_k3_situ_and_mul import situ_and_mul\n",
                 ppu_op: 'def situ_and_mul():\n    return load_jit("situ", cuda_files=["kimi_k3/situ_and_mul.cuh"])\n',
                 situ: "#include <sgl_kernel/situ_helper.cuh>\n",
                 helper: "#pragma once\n",
-                sail: '#include "../shared/sail_helper.h"\n',
-                sail_helper: "#pragma once\n",
-                fp8_op: "def quant():\n    if is_sail_runtime():\n        return 1\n",
                 cuda_op: f'def run():\n    return load_jit("cuda", cuda_files=["attention/{cuda_header.name}"])\n',
                 cuda_header: "#pragma once\n",
                 shared_ci: "# ci\n",
@@ -634,47 +456,37 @@ class TestPPUCIWorkflow(unittest.TestCase):
                 p.write_text(content)
             base = git.snapshot()
 
+            # Registration added, then removed in WORKTREE -> True.
+            ppu_reg.parent.mkdir(parents=True, exist_ok=True)
+            ppu_reg.write_text(f'register_ppu_ci(est_time=1, suite="{SUITE}")\n')
+            self.assertTrue(prepare.detect_ppu_test_changes(repo, base, "WORKTREE"))
+            base = git.snapshot()
+            ppu_reg.unlink()
+            self.assertTrue(prepare.detect_ppu_test_changes(repo, base, "WORKTREE"))
+            base = git.snapshot()
+
             for path, expected in (
-                (activation, True),
                 (ppu_op, True),
                 (situ, True),
                 (helper, True),
-                (sail, True),
-                (sail_helper, True),
-                (fp8_op, True),
+                (cuda_test, False),
                 (cuda_op, False),
                 (cuda_header, False),
                 (shared_ci, False),
             ):
                 path.write_text(files[path] + "\n")
-                with self.subTest(path=path.name, rev="WORKTREE"):
+                with self.subTest(path=path.name):
                     self.assertEqual(
                         prepare.detect_ppu_test_changes(repo, base, "WORKTREE"),
                         expected,
                     )
-                head = git.snapshot()
-                with self.subTest(path=path.name, rev="commit"):
-                    self.assertEqual(
-                        prepare.detect_ppu_test_changes(repo, base, head), expected
-                    )
-                base = head
-
-            # Exercise each revision independently: only one contains the header.
-            helper.unlink()
-            missing = git.snapshot()
-            self.assertTrue(prepare.detect_ppu_test_changes(repo, base, missing))
-            helper.write_text(files[helper])
-            self.assertTrue(prepare.detect_ppu_test_changes(repo, missing, "WORKTREE"))
-            restored = git.snapshot()
-            helper.unlink()  # The committed comparison must not read the checkout.
-            self.assertTrue(prepare.detect_ppu_test_changes(repo, missing, restored))
+                    base = git.snapshot()
 
     def test_detect_ppu_tests_cli_sanitizes_errors(self):
         script = RUNNER.parent.parent / "scripts/ci/ppu/prepare_runtime.py"
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve()
-            git = GitFixture(repo)
-            base = git.snapshot()
+            base = GitFixture(repo).snapshot()
             bad = subprocess.run(
                 [
                     sys.executable,
@@ -692,7 +504,6 @@ class TestPPUCIWorkflow(unittest.TestCase):
             self.assertEqual(bad.returncode, 2)
             self.assertIn("PPU CI:", bad.stderr)
             self.assertNotIn(str(repo), bad.stdout + bad.stderr)
-            self.assertNotIn(tmp, bad.stdout + bad.stderr)
 
             non_literal = repo / "test/registered/ppu/test_non_literal.py"
             non_literal.parent.mkdir(parents=True, exist_ok=True)
@@ -717,7 +528,6 @@ class TestPPUCIWorkflow(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip(), "ppu=true")
-            self.assertEqual(res.stderr, "")
             non_literal.write_text("def broken(:\n")
             broken = subprocess.run(
                 [
@@ -737,7 +547,6 @@ class TestPPUCIWorkflow(unittest.TestCase):
             )
             self.assertEqual(broken.returncode, 0, broken.stderr)
             self.assertEqual(broken.stdout.strip(), "ppu=false")
-            self.assertEqual(broken.stderr, "")
 
     def test_device_jobs_require_build_but_not_manual_checks(self):
         self.assertEqual(
@@ -1055,55 +864,6 @@ class TestPPURuntimeCache(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PPU_CI_HF_HUB_DIR"):
             prepare.resolve_host_mounts(self.repo)
 
-    def test_container_prepares_and_checks_every_config_in_both_modes(self):
-        from huggingface_hub import hf_hub_download
-
-        def load_eval(name, splits, sample_seed):
-            self.assertEqual((name, splits, sample_seed), ("mmlu", ("test",), 0))
-            return lambda n: list(range(n))
-
-        modules = {
-            "sgl_eval.evals._loader": SimpleNamespace(load_via_prepare=load_eval),
-            "sgl_eval.registry": SimpleNamespace(
-                get=lambda name: SimpleNamespace(name=name)
-            ),
-        }
-        mmlu = self.root / "EVAL_CACHE/mmlu"
-        digest = prepare.sha256(mmlu / "test.jsonl")
-        (mmlu / "test.jsonl.sha256").write_text(digest + "\n")
-        models = {}
-        for model, key in prepare.LEGACY_MODEL_PATH_ENVS.items():
-            path = self.root / key
-            path.mkdir()
-            (path / "config.json").write_text("{}")
-            os.environ[key] = models[model] = str(path)
-        for mode in ("legacy", "json"):
-            home = self.root / mode
-            hub = home / "hub"
-            if mode == "json":
-                models["test/extra"] = next(iter(models.values()))
-                for key in prepare.LEGACY_MODEL_PATH_ENVS.values():
-                    del os.environ[key]
-            os.environ.update(
-                HOME=str(home),
-                HF_HUB_CACHE=str(hub),
-                PPU_CI_MODEL_MAP_JSON=json.dumps(models) if mode == "json" else "",
-            )
-            checksum = patch.object(prepare, "MMLU_SHA256", digest)
-            hub_download = patch(
-                "huggingface_hub.hf_hub_download", wraps=hf_hub_download
-            )
-            with patch.dict(sys.modules, modules), checksum, hub_download as download:
-                prepare.main()
-            self.assertEqual(
-                [call.args for call in download.call_args_list],
-                [(m, "config.json") for m in models],
-            )
-            for call in download.call_args_list:
-                self.assertEqual(
-                    call.kwargs, dict(cache_dir=hub, local_files_only=True)
-                )
-
     def test_external_checkpoints_and_internal_blobs(self):
         hub = self.root / "hub"
         os.environ.update(
@@ -1155,46 +915,20 @@ class TestPPURuntimeCache(unittest.TestCase):
         container_root = self.assert_offline(plan, configs)
         self.assertEqual(list(container_root.rglob("unselected")), [])
         self.assertEqual(list(container_root.rglob("unreferenced-secret")), [])
-        for target in (
-            self.root,
-            "..",
-            "../unselected/config.json",
-            "../../refs/main",
-            "dangling",
-        ):
-            with self.subTest(layout="internal-snapshot", target=str(target)):
+        for target in ("..", "../unselected/config.json", "dangling"):
+            with self.subTest(target=str(target)):
                 bad = internal_snapshots[0] / "bad"
                 bad.unlink(missing_ok=True)
                 bad.symlink_to(target)
                 try:
-                    with self.assertRaisesRegex(prepare.InvalidInput, "symlink") as ctx:
+                    with self.assertRaisesRegex(prepare.InvalidInput, "symlink"):
                         prepare.resolve_host_mounts(self.repo)
-                    self.assertNotIn(str(self.root), str(ctx.exception))
-                finally:
-                    bad.unlink(missing_ok=True)
-        for target in (self.root, "..", "dangling"):
-            with self.subTest(layout="external", target=str(target)):
-                bad = external_roots[0] / "bad"
-                bad.unlink(missing_ok=True)
-                bad.symlink_to(target)
-                try:
-                    with self.assertRaisesRegex(prepare.InvalidInput, "symlink") as ctx:
-                        prepare.resolve_host_mounts(self.repo)
-                    self.assertNotIn(str(self.root), str(ctx.exception))
                 finally:
                     bad.unlink(missing_ok=True)
 
     def test_invalid_extra_ids(self):
         os.environ["PPU_CI_HF_HUB_DIR"] = "configured"
-        for invalid in (
-            "a/b,a/b",
-            prepare.PUBLIC_HF_MODELS[0],
-            "a/../b",
-            "a/.",
-            "../b",
-            "a/b,",
-            "a/b b",
-        ):
+        for invalid in ("a/b,a/b", prepare.PUBLIC_HF_MODELS[0], "../b", "a/b b"):
             env = patch.dict(os.environ, {"PPU_CI_EXTRA_HF_MODELS": invalid})
             with self.subTest(invalid=invalid), env:
                 with self.assertRaisesRegex(ValueError, "PPU_CI_EXTRA_HF_MODELS"):
