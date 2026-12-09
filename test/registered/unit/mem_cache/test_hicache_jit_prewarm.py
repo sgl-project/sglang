@@ -74,6 +74,32 @@ class TestHicacheJitPrewarmProvider(unittest.TestCase):
 
 
 class TestDsaTopkJitPrewarmProvider(unittest.TestCase):
+    def test_provider_matches_runtime_topk_v2_selection(self):
+        for target in dsa_topk_backend.DSATopKBackend:
+            for draft in (None, *dsa_topk_backend.DSATopKBackend):
+                for enabled in (False, True):
+                    with (
+                        self.subTest(target=target, draft=draft, enabled=enabled),
+                        mock.patch.object(
+                            dsa_topk_backend.envs.SGLANG_OPT_USE_TOPK_V2,
+                            "get",
+                            return_value=enabled,
+                        ),
+                    ):
+                        runtime = target.should_use_topk_v2() or (
+                            draft is not None and draft.should_use_topk_v2()
+                        )
+                        self.assertEqual(
+                            bool(
+                                self._builders(
+                                    target=target.value,
+                                    spec=draft.value if draft else None,
+                                    topk_v2=enabled,
+                                )
+                            ),
+                            runtime,
+                        )
+
     def _builders(self, *, dsa=True, target="sgl-kernel", spec=None, topk_v2=True):
         with (
             mock.patch(
