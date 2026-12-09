@@ -149,7 +149,7 @@ class ChatWire(Protocol):
         ...
 
 
-class _OpenAIChatWire:
+class OpenAIChatWire:
     """OpenAI's shape; stateless, so it is also its own per-response object."""
 
     serialization_context = None
@@ -194,7 +194,7 @@ class _OpenAIChatWire:
         return None
 
 
-OPENAI_CHAT_WIRE = _OpenAIChatWire()
+OPENAI_CHAT_WIRE = OpenAIChatWire()
 
 
 def reported_prompt_tokens(meta_info: dict[str, Any], uncounted: int) -> int:

@@ -948,7 +948,10 @@ class OutputItemsTestCase(CustomTestCase):
                 )
                 for prepare, request_type in (
                     (serving._convert_to_internal_request, ChatCompletionRequest),
-                    (tokenize._tokenize_chat_request, TokenizeRequest),
+                    (
+                        lambda req: asyncio.run(tokenize._tokenize_chat_request(req)),
+                        TokenizeRequest,
+                    ),
                 ):
                     tokenizer.apply_chat_template.reset_mock()
                     prepare(request_type(**chat_fields))
