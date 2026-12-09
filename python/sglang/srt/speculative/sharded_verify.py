@@ -68,6 +68,7 @@ def _shard_key_kernel(
     vocab_size,
     span,
     KEY_FLOOR: tl.constexpr,
+    NAN_SCORE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # program (row, part): columns [part * span, (part + 1) * span) of the row's shard
@@ -84,8 +85,9 @@ def _shard_key_kernel(
             logits_ptr + row * stride_row + cols, mask=mask, other=float("-inf")
         )
         x = x.to(tl.float32)
-        # NaN never wins, as after sanitize_nan_logits; -0.0 ties +0.0 as in torch.argmax
-        x = tl.where(x == x, x, float("-inf")) + 0.0
+        # NaN scores NAN_SCORE (-inf: never wins, as after sanitize_nan_logits);
+        # -0.0 ties +0.0 as in torch.argmax
+        x = tl.where(x == x, x, NAN_SCORE) + 0.0
         bits = x.to(tl.int32, bitcast=True)
         # monotone in x as a signed int32; the low word prefers the smaller token id
         ordered = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits).to(tl.int64)
@@ -111,11 +113,14 @@ def shard_keys(
     *,
     temperatures: Optional[torch.Tensor] = None,
     seeds: Optional[torch.Tensor] = None,
+    nan_score: float = float("-inf"),
 ) -> torch.Tensor:
     """One int64 key per row of this rank's shard: (order-preserving FP32 bits of the
     row's best value) << 32 | (0xFFFFFFFF - token id). ``splits > 1`` returns
-    ``[rows, splits]``, the best key from each column range. Greedy ignores existing
-    per-request seed material; numeric temperature policies use the local-key seam."""
+    ``[rows, splits]``, the best key from each column range. A NaN logit scores
+    ``nan_score`` (the draft top-1's rule is DRAFT_TOPK1_NAN_SCORE). Greedy ignores
+    existing per-request seed material; numeric temperature policies use the
+    local-key seam."""
     if temperatures is not None:
         raise ValueError("runtime shard_keys is greedy-only")
     assert logits.stride(-1) == 1
@@ -136,6 +141,7 @@ def shard_keys(
         shard.vocab_size,
         -(-shard.valid // splits),
         KEY_FLOOR=_KEY_FLOOR,
+        NAN_SCORE=nan_score,
         BLOCK=_KEY_BLOCK,
         num_warps=8,
     )
