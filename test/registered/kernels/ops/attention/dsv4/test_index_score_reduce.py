@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+
 from sglang.kernels.ops.attention.dsv4.index_score_reduce import (
     _fused_32_heads,
     _reduce_32_heads,
