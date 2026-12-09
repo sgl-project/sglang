@@ -550,6 +550,14 @@ def _stage_worker(rank, tmp, pp, depth, modes, options):
                     f.write(str(time.time()))
                 time.sleep(5 * timeout.total_seconds())
 
+    elif options.get("idle_nap") and rank == 0:
+        first_round, last_round, nap = options["idle_nap"]
+
+        def stall(sched):
+            # Healthy, and slow while no request arrives.
+            if first_round <= sched.round <= last_round:
+                time.sleep(nap)
+
     for decouple in modes:
         with (
             published_topology(
@@ -656,8 +664,8 @@ def _events(log, kind):
 
 
 class TestDecoupledHostLoopOnGlooRanks(CustomTestCase):
-    def _check_run(self, pp, depth, digest):
-        logs = _run_stages(pp, depth, digest=digest)
+    def _check_run(self, pp, depth, digest, **options):
+        logs = _run_stages(pp, depth, digest=digest, **options)
         lockstep, decoupled = logs[False], logs[True]
         for rank in range(pp):
             # Same events in the same iterations and order, whatever the timing.
@@ -781,14 +789,24 @@ class TestDecoupledHostLoopOnGlooRanks(CustomTestCase):
             _run_stages(3, 0, modes=(True,), corrupt_layout_at={1: 52})
         self.assertIn("PP batch layout mismatch", str(ctx.exception))
 
+    def test_an_idle_pipeline_outlasts_the_group_timeout(self):
+        """No batch runs for three times the group's timeout while the first stage
+        is slow. A pop is called only where a message is due, so no stage raises
+        and each logs what it logs in lockstep."""
+        # Iterations 26 to 49 carry probes and verdict requests, and no batch.
+        self._check_run(
+            3, 0, False, timeout=timedelta(seconds=4), idle_nap=(26, 49, 0.5)
+        )
+
     def test_a_stage_waiting_on_a_stuck_stage_fails_at_the_group_timeout(self):
         """The last stage is alive but stuck while a ring-bound batch is in
-        flight. The first stage raises once it has waited the group's timeout, as
-        its blocking receive does in lockstep: for that batch's output from the
-        thread, or first, right next to the stuck stage, for a send it never took.
-        """
-        timeout, stuck_at = timedelta(seconds=8), 59
-        for pp, depth in ((2, 0), (3, 1)):
+        flight. The first stage raises once it has waited the group's timeout for
+        that batch's output from the thread, as its blocking receive does in
+        lockstep."""
+        timeout = timedelta(seconds=8)
+        # On PP2 the first stage sits next to the stuck one, which stops taking its
+        # proxies: only stuck at 55 is the ring output due before its sends block.
+        for pp, depth, stuck_at in ((2, 0, 55), (3, 1, 59)):
             with self.subTest(pp=pp, depth=depth), tempfile.TemporaryDirectory() as tmp:
                 with self.assertRaises(mp.ProcessRaisedException):
                     _spawn_stages(
@@ -797,13 +815,8 @@ class TestDecoupledHostLoopOnGlooRanks(CustomTestCase):
                 raised = _read(os.path.join(tmp, "raised0"))
                 self.assertIsNotNone(raised, "the first stage did not fail")
                 raised_at, error = raised.split(" ", 1)
-                if pp > 2:
-                    # The middle stage keeps taking the first stage's sends, so
-                    # the wait the first stage reaches is the pop.
-                    self.assertIn("TimeoutError", error)
-                    self.assertIn("pp0-dict-recv", error)
-                else:
-                    self.assertRegex(error, "pp0-dict-recv|Timed out waiting")
+                self.assertIn("TimeoutError", error)
+                self.assertIn("pp0-dict-recv", error)
                 # After the group's timeout, long before the stuck stage moves.
                 waited = float(raised_at) - float(_read(os.path.join(tmp, "stuck")))
                 self.assertGreater(waited, timeout.total_seconds() - 1)
