@@ -112,6 +112,7 @@ def sparse_attention_fwd_kernel_v1(
     block_I=64,
     num_stages=2,
     threads=256,
+    use_topk_lengths=False,
 ):
     assert dim == tilelang.math.next_power_of_2(dim) or dim % 64 == 0, (
         f"dim={dim} must be a power of 2 or a multiple of 64"
@@ -159,13 +160,8 @@ def sparse_attention_fwd_kernel_v1(
 
     H_per_block = padded_H if REPLICATE_H == 1 else 64
 
-    @T.prim_func
-    def main(
-        Q: T.Tensor(q_shape, dtype),  # type: ignore
-        KV: T.Tensor(kv_shape, dtype),  # type: ignore
-        Indices: T.Tensor(indices_shape, indices_dtype),  # type: ignore
-        Output: T.Tensor(o_shape, dtype),  # type: ignore
-    ):
+    @T.macro
+    def attention(Q, KV, Indices, Output, Lengths=None):
         with T.Kernel(seq_len * REPLICATE_H, batch, kv_group, threads=threads) as (
             bx,
             by,
@@ -203,7 +199,11 @@ def sparse_attention_fwd_kernel_v1(
             if has_tail:
                 T.copy(Q[b_i, s_i, H0:H1, D:], Q_tail_shared)
 
-            for i_i in T.Pipelined(NI, num_stages=num_stages):
+            if use_topk_lengths:
+                tiles = T.min(T.ceildiv(Lengths[s_i], BI), NI)
+            else:
+                tiles = NI
+            for i_i in T.Pipelined(tiles, num_stages=num_stages):
                 for bi_i in T.Parallel(BI):
                     mask[bi_i] = Indices[b_i, s_i, g_i, i_i * BI + bi_i] >= 0
 
@@ -264,6 +264,29 @@ def sparse_attention_fwd_kernel_v1(
 
             T.copy(acc_o, O_shared)
             T.copy(acc_o, Output[b_i, s_i, H0:H1, :])
+
+    if use_topk_lengths:
+
+        @T.prim_func
+        def bounded(
+            Q: T.Tensor(q_shape, dtype),  # type: ignore
+            KV: T.Tensor(kv_shape, dtype),  # type: ignore
+            Indices: T.Tensor(indices_shape, indices_dtype),  # type: ignore
+            Lengths: T.Tensor((seq_len,), indices_dtype),  # type: ignore
+            Output: T.Tensor(o_shape, dtype),  # type: ignore
+        ):
+            attention(Q, KV, Indices, Output, Lengths)
+
+        return bounded
+
+    @T.prim_func
+    def main(
+        Q: T.Tensor(q_shape, dtype),  # type: ignore
+        KV: T.Tensor(kv_shape, dtype),  # type: ignore
+        Indices: T.Tensor(indices_shape, indices_dtype),  # type: ignore
+        Output: T.Tensor(o_shape, dtype),  # type: ignore
+    ):
+        attention(Q, KV, Indices, Output)
 
     return main
 
@@ -1223,6 +1246,7 @@ def tilelang_sparse_fwd(
     indices: torch.Tensor,
     sm_scale: float,
     d_v: int = 512,
+    topk_lengths: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     assert q.dim() == 3 and kv.dim() == 3 and indices.dim() == 3
     num_heads = q.shape[1]
@@ -1303,6 +1327,15 @@ def tilelang_sparse_fwd(
             threads=threads,
         )
         out = kernel_combine(partial_o_batched, partial_lse_batched)
+    elif tail_dim == 0 and topk_lengths is not None:
+        # Counts describe the compact live prefix of each row. A graph may
+        # replay the same query shape with completely different prefix lengths.
+        kernel = sparse_attention_fwd_kernel_v1(
+            num_heads, d_v, tail_dim, topk, sm_scale=sm_scale, use_topk_lengths=True
+        )
+        out = kernel(
+            q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0), topk_lengths
+        )
     else:
         kernel_factory = (
             sparse_attention_fwd_kernel_v1

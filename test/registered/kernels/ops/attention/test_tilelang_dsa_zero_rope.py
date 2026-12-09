@@ -200,6 +200,46 @@ class TestTileLangDSAZeroRope(CustomTestCase):
                 torch.cuda.synchronize()
                 torch.testing.assert_close(captured, actual, atol=0, rtol=0)
 
+    @unittest.skipUnless(is_sm90_supported(), "TileLang bounded top-k path uses SM90")
+    def test_cuda_bf16_topk_lengths_change_on_graph_replay(self):
+        from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
+
+        tokens, heads, d_v, topk = 128, 8, 512, 2112
+        torch.manual_seed(42)
+        q = torch.randn(tokens, heads, d_v, device="cuda", dtype=torch.bfloat16)
+        kv = torch.randn(4096, 1, d_v, device="cuda", dtype=torch.bfloat16)
+        ids = torch.randint(4096, (tokens, 1, topk), device="cuda", dtype=torch.int32)
+        cols = torch.arange(topk, device="cuda")
+        indices = torch.empty_like(ids)
+        lengths = torch.empty(tokens, device="cuda", dtype=torch.int32)
+        scale = 0.0625
+
+        def write_indices(values):
+            values = torch.tensor(values, dtype=lengths.dtype, device=lengths.device)
+            lengths.copy_(values.repeat(tokens // values.numel()))
+            indices.copy_(ids.masked_fill(cols >= lengths[:, None, None], -1))
+
+        def bounded():
+            return tilelang_sparse_fwd(q, kv, indices, scale, d_v, lengths)
+
+        # Includes all-masked padding, partial KV tiles, and 2048+KPool tails.
+        write_indices([0, 1, 63, 64, 65, 2048, 2049, 2051])
+        bounded()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = bounded()
+
+        for values in (
+            [0, 1, 63, 64, 65, 2048, 2049, 2051],
+            [257, 256, 127, 131, 2048, 2051, 1, 0],
+        ):
+            write_indices(values)
+            expected = tilelang_sparse_fwd(q, kv, indices, scale, d_v)
+            graph.replay()
+            self.assertTrue(
+                torch.equal(captured.view(torch.int16), expected.view(torch.int16))
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

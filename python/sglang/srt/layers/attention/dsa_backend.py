@@ -1190,6 +1190,19 @@ class DeepseekSparseAttnBackend(
         else:
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
+        self.use_tilelang_topk_lengths = (
+            envs.SGLANG_OPT_DSA_TILELANG_TOPK_LENGTHS.get()
+            and "tilelang" in (self.dsa_prefill_impl, self.dsa_decode_impl)
+            and _is_cuda
+            and self.device_sm_major == 9
+            and model_runner.kv_cache_dtype == torch.bfloat16
+            and self.qk_rope_head_dim == 0
+            and self.dsa_index_kpool > 1
+            and self.attn_dcp_size == 1
+            and not is_dsa_enable_prefill_cp()
+            and self.hisparse_coordinator is None
+            and self.use_fused_topk
+        )
         self.flashmla_sparse_head_padding = self._flashmla_sparse_head_padding(
             device_sm_major=self.device_sm_major,
             head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
@@ -3151,6 +3164,12 @@ class DeepseekSparseAttnBackend(
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
+                topk_lengths=(
+                    metadata.dsa_cache_seqlens_int32
+                    if self.use_tilelang_topk_lengths
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    else None
+                ),
             )
         elif dsa_impl == "triton":
             if (
@@ -3544,12 +3563,20 @@ class DeepseekSparseAttnBackend(
             # CUDA / MUSA paths byte-identical to pre-patch by always re-cat.
             if q_all is None or not _is_hip:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            # A reused MTP index row can retain a longer tail than the current
+            # step's metadata when another KPool group becomes complete.
             return self._forward_tilelang(
                 q_all=q_all,
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
+                topk_lengths=(
+                    metadata.dsa_cache_seqlens_int32
+                    if self.use_tilelang_topk_lengths
+                    and not forward_batch.reuse_dsa_topk_indices
+                    else None
+                ),
             )
         elif dsa_impl == "triton":
             # CUDA keeps upstream's dispatch: #43735 wires DCP to the trtllm
@@ -4510,6 +4537,7 @@ class DeepseekSparseAttnBackend(
         v_head_dim: int,
         page_table_1: torch.Tensor,
         sm_scale: float,
+        topk_lengths: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
 
@@ -4534,6 +4562,11 @@ class DeepseekSparseAttnBackend(
             indices=page_table_1.unsqueeze(1),
             sm_scale=sm_scale,
             d_v=v_head_dim,
+            topk_lengths=(
+                topk_lengths
+                if topk_lengths is not None and topk_lengths.shape[0] == q_all.shape[0]
+                else None
+            ),
         ).squeeze(0)
 
     def _forward_triton_decode(

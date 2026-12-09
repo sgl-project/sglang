@@ -5,7 +5,11 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.attention import graph_utils
-from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+    DSATopKBackend,
+    TopkTransformMethod,
+)
+from sglang.srt.layers.attention.dsa.utils import compute_dsa_seqlens
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
     _apply_q_row_plan,
@@ -177,6 +181,7 @@ class TestDSABackendDPPadding(CustomTestCase):
             dsa_prefill_impl=implementation,
             use_mha=False,
             use_fused_topk=True,
+            use_tilelang_topk_lengths=False,
             hisparse_coordinator=None,
             dsa_index_kpool=1,
             forward_metadata=SimpleNamespace(
@@ -221,6 +226,62 @@ class TestDSABackendDPPadding(CustomTestCase):
         torch.testing.assert_close(output[:real_rows], values[0])
         self.assertTrue(torch.all(output[real_rows:] == 0))
         self.assertEqual(batch.out_cache_loc.shape[0], rows)
+
+    def test_tilelang_decode_keeps_live_tail_of_reused_topk(self):
+        """A draft step crossing a KPool boundary must keep the seed's live tail."""
+        num_queries, num_heads, head_dim = 65, 8, 512
+        topk, kpool, seed_len = 2048, 4, 2051
+        q = torch.zeros(num_queries, num_heads, head_dim, dtype=torch.bfloat16)
+        kv = torch.zeros(seed_len + 1, 1, head_dim, dtype=torch.bfloat16)
+        layer = SimpleNamespace(
+            layer_id=0,
+            head_dim=head_dim,
+            v_head_dim=head_dim,
+            tp_q_head_num=num_heads,
+            is_cross_attention=False,
+            scaling=0.0625,
+        )
+        seq_lens = torch.full((num_queries,), seed_len + 1, dtype=torch.int32)
+        lengths = compute_dsa_seqlens(seq_lens, topk, kpool)
+        seed_indices = torch.arange(seed_len, dtype=torch.int32).expand(num_queries, -1)
+        fresh_indices = seed_indices.clone()
+        fresh_indices[:, topk:] = -1
+        backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
+        backend.__dict__.update(
+            dsa_decode_impl="tilelang",
+            dsa_index_kpool=kpool,
+            dsa_topk_backend=DSATopKBackend.SGL_KERNEL,
+            forward_metadata=SimpleNamespace(dsa_cache_seqlens_int32=lengths),
+            hisparse_coordinator=None,
+            token_to_kv_pool=_routed(SimpleNamespace(get_key_buffer=lambda _: kv)),
+            use_fused_topk=True,
+            use_tilelang_topk_lengths=True,
+        )
+        launches = []
+        kernel = ModuleType("sglang.kernels.ops.attention.dsa.tilelang_kernel")
+
+        def fake_sparse_fwd(*, q, indices, topk_lengths, **kwargs):
+            launches.append((indices, topk_lengths))
+            return q.unsqueeze(0)
+
+        kernel.tilelang_sparse_fwd = fake_sparse_fwd
+        with patch.dict("sys.modules", {kernel.__name__: kernel}):
+            for reused, indices, expected_lengths in (
+                (True, seed_indices, None),
+                (False, fresh_indices, lengths),
+            ):
+                with self.subTest(reused=reused):
+                    backend.forward_decode(
+                        q,
+                        None,
+                        None,
+                        layer,
+                        SimpleNamespace(reuse_dsa_topk_indices=reused),
+                        topk_indices=indices,
+                    )
+                    (page_table, launch_lengths) = launches.pop()
+                    torch.testing.assert_close(page_table[:, 0, :seed_len], indices)
+                    self.assertIs(launch_lengths, expected_lengths)
 
     def test_rejects_metadata_larger_than_physical_batch(self):
         with (
