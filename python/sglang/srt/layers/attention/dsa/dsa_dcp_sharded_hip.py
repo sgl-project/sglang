@@ -58,7 +58,10 @@ class DcpTopKHip:
     def __init__(self, page_size: int, max_rows: int = 0):
         self.page_size = page_size
         self._ll_comm = None
-        if envs.SGLANG_DSA_DCP_LL_TOPK.get():
+        # The LL top-k selects the same top-2048 scores, but tied positions and the
+        # slot order can differ from the all-gather path's, so sparse attention is
+        # not bitwise the same: it follows the Kimi-K3.1 runtime master.
+        if envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get():
             self._ll_comm = _create_ll_topk_comm(page_size, max_rows)
 
     def usable(self, rows: int) -> bool:

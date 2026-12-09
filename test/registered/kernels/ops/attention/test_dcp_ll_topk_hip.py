@@ -1,4 +1,4 @@
-"""Multi-GPU test of the opt-in one-launch DCP top-k on gfx950 (dcp_ll_topk_hip):
+"""Multi-GPU test of the one-launch DCP top-k on gfx950 (dcp_ll_topk_hip):
 every rank gets the same top-2048 as the default all-gather path, whichever of
 the short, certified, chunked and fallback paths a row takes.
 

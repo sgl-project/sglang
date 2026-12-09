@@ -1,5 +1,5 @@
-"""DCP sparse-attention top-2048 over LL xGMI peer scratch on gfx950, opt-in
-with SGLANG_DSA_DCP_LL_TOPK.
+"""DCP sparse-attention top-2048 over LL xGMI peer scratch on gfx950, on with the
+Kimi-K3.1 runtime master (SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION).
 
 See ``csrc/dsa/dcp_ll_topk_hip.cuh``: exchanges only ``kCandK`` (448 at world=8)
 ordered keys per rank via tagged 16-byte LL lines in the meta buffer tail of a
