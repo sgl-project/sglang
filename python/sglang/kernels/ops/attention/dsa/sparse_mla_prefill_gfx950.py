@@ -42,8 +42,6 @@ def supports_sparse_mla_prefill_gfx950(
         and kv.shape[-1] == _ROW_BYTES
         and kv.element_size() == 1
         and kv.stride(0) == _ROW_BYTES
-        # rows are addressed by a 31-bit buffer offset
-        and kv.shape[0] * _ROW_BYTES <= 0x7FFFFFFF
     )
 
 
