@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from sglang.srt.managers.req_types import FINISH_ABORT
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 
 EFFORT_MULTIPLIERS = {

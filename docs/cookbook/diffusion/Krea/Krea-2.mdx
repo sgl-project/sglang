@@ -3,6 +3,7 @@ title: Krea-2
 description: "Deploy Krea-2 with SGLang - fast, high-quality text-to-image generation."
 metatags:
     description: "Deploy Krea-2 with SGLang - fast, high-quality text-to-image generation."
+modalities: [image]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

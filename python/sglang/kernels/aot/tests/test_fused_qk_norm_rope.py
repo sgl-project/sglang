@@ -54,7 +54,6 @@ def torch_ref_rms_norm_rope(
         Combined tensor with Q and K parts normalized and RoPE applied
     """
     # Get input shape information
-    num_tokens = qkv.shape[0]
     hidden_size = qkv.shape[1]
 
     # Calculate dimensions for Q, K, V segments
