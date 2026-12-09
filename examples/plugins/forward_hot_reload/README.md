@@ -109,10 +109,10 @@ def make_layer_forward(original):
 - `full`: experimental recapture via existing graph cleanup and
   `ModelRunner.init_prefill_cuda_graph()` plus decode recapture.
 - `breakable`: recapture through the breakable backend's own `cleanup()`, which
-  resets the graph segments and releases the shared graph pool. That needs the
-  Core fix for [#44284](https://github.com/sgl-project/sglang/issues/44284)
-  (`BreakableCUDAGraph.reset()`); without it, and under custom all-reduce's
-  registered capture, BREAKABLE recapture is refused.
+  resets the graph segments
+  ([#56483](https://github.com/sgl-project/sglang/pull/56483)).
+- Under custom all-reduce's registered capture, prefill recapture is refused
+  (see **Graph release and the graph pool** below).
 - `disabled`: use existing eager-prefill behavior, no prefill recapture needed.
 - `tc_piecewise`: legacy/internal path; not supported by this draft.
 - Speculative **draft** graphs, distributed/DP/PP graph pools, and runtime
@@ -128,16 +128,16 @@ def make_layer_forward(original):
 
 ### Graph release and the graph pool
 
-Recapture releases the Decode graphs, then the old Prefill graphs through their
-backend's `cleanup()`, and captures Prefill and Decode again in a **fresh graph
-pool**. Releasing every graph of a pool drains it, and PyTorch asserts when a
-capture revives a drained pool (`use_count > 0` in `CachingHostAllocator`,
-[#44284](https://github.com/sgl-project/sglang/issues/44284)):
-Qwen2.5-0.5B-Instruct TP2 hit it on its first swap, and its rollback failed the
-same way. DeepSeek-V4.1-Flash did not, because its speculative draft graphs
-stay in the pool. A breakable backend's `cleanup()` resets its segments and
-releases the pool itself; a full backend's keeps the pool, so the plugin starts
-the fresh one for FULL.
+Recapture releases the Decode graphs, then the old Prefill graphs, through their
+backends' `cleanup()`, and captures Prefill and Decode again. Once no backend
+holds graphs in the shared graph pool, the next capture starts a **fresh graph
+pool** ([#56483](https://github.com/sgl-project/sglang/pull/56483)): PyTorch
+asserts when a capture revives a pool whose graphs were all reset while
+something allocated from it is alive (`use_count > 0`,
+[#44284](https://github.com/sgl-project/sglang/issues/44284)). Without that fix,
+Qwen2.5-0.5B-Instruct TP2 hit the assert on its first swap, and its rollback
+failed the same way. DeepSeek-V4.1-Flash did not, because its speculative draft
+graphs stay in the pool, which therefore is kept.
 
 The fresh pool leaks only under custom all-reduce's registered capture: custom
 all-reduce registered every recapture's new buffer addresses as IPC handles, the
@@ -145,9 +145,8 @@ other ranks kept the freed ones mapped, and on DeepSeek-V4.1-Flash TP2 (MI355X)
 each recapture of the default prefill shapes held about 3.8 GB outside
 PyTorch's accounting until the fourth cycle ran out of memory. With the copy-in
 capture below, the same engine stayed between 45.9 and 48.8 GiB free per GPU
-over 6 cycles. Under the registered capture a FULL recapture keeps the pool, as
-it does with `SGLANG_FORWARD_HOT_RELOAD_KEEP_GRAPH_POOL=1`, and a BREAKABLE one
-is refused.
+over 6 cycles. Prefill recapture is therefore refused under the registered
+capture.
 
 Prefill recapture captures custom all-reduce through its input buffer like any
 recapture (see **Custom all-reduce** above). With the registered capture, one
