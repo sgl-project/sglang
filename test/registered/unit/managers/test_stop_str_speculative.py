@@ -8,9 +8,13 @@ a fake tokenizer; pure CPU. Each test guards a distinct branch of
 import unittest
 from array import array
 
+from tokenizers import Tokenizer, decoders, models
+from transformers import PreTrainedTokenizerFast
+
 from sglang.srt.managers.req import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -139,6 +143,89 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertTrue(req.finished())
         self.assertEqual(req.finished_reason.matched, r"[.!?]\s*$")
         self.assertEqual(req.finished_len, 2)
+
+
+def _make_byte_fallback_tokenizer():
+    # Llama-2 style: characters outside the vocab are emitted as <0xNN> tokens.
+    vocab = {f"<0x{b:02X}>": b for b in range(256)}
+    for piece in ["Sure", ":", "U", "s", "e", "r", "Us", "Use", "User"]:
+        vocab[piece] = len(vocab)
+    # Merges so that a stop string such as "\nUser:" encodes to 3 tokens.
+    merges = [("U", "s"), ("Us", "e"), ("Use", "r")]
+    tokenizer = Tokenizer(models.BPE(vocab=vocab, merges=merges, byte_fallback=True))
+    tokenizer.decoder = decoders.Sequence([decoders.ByteFallback(), decoders.Fuse()])
+    hf_tokenizer = PreTrainedTokenizerFast(tokenizer_object=tokenizer)
+    hf_tokenizer.additional_stop_token_ids = None
+    return hf_tokenizer, vocab
+
+
+class TestStopStrAfterByteFallbackChar(CustomTestCase):
+    """A stop string that starts with a newline (byte token <0x0A>) right after
+    a character written as byte tokens (an emoji) must finish the request on its
+    last token and be held back from streaming, even when the decode window
+    starts in the middle of that character."""
+
+    def setUp(self):
+        self.tokenizer, self.vocab = _make_byte_fallback_tokenizer()
+
+    def _encode(self, text_after_emoji):
+        # "Sure", then 4 byte tokens for the emoji, then the given text.
+        ids = [self.vocab["Sure"]] + list("\U0001f600".encode())
+        for piece in text_after_emoji:
+            ids += [self.vocab[piece]] if piece in self.vocab else list(piece.encode())
+        return ids
+
+    def _make_req(self, stop, output_ids):
+        sp = SamplingParams(max_new_tokens=1000, stop=stop)
+        sp.normalize(tokenizer=self.tokenizer)
+        req = Req(
+            rid="t",
+            origin_input_text="",
+            origin_input_ids=array("q", [0]),
+            sampling_params=sp,
+            vocab_size=len(self.tokenizer),
+        )
+        req.tokenizer = self.tokenizer
+        req.output_ids = array("q", output_ids)
+        return req
+
+    def _steps_and_finished_len(self, stop, ids):
+        req = self._make_req(stop, [])
+        for token_id in ids:
+            req.output_ids.append(token_id)
+            req.update_finish_state(new_accepted_len=1)
+            if req.finished():
+                return len(req.output_ids), req.finished_len
+        return None
+
+    def test_stop_finishes_on_its_last_token(self):
+        ids = self._encode(["\n", "\n", "User", ":"])
+        self.assertEqual(self._steps_and_finished_len(["\n\n"], ids), (7, 7))
+
+    def test_stop_is_not_missed(self):
+        ids = self._encode(["\n", "User", ":"])
+        self.assertEqual(self._steps_and_finished_len(["\nUser:"], ids), (8, 8))
+
+    def test_stop_prefix_is_held_back_from_streaming(self):
+        req = self._make_req(["\n\n"], self._encode(["\n"]))
+        self.assertTrue(req.check_match_stop_str_prefix())
+
+    def test_stop_in_multi_token_step(self):
+        # One step accepts "\n", "\n" and "User".
+        req = self._make_req(["\n\n"], self._encode(["\n", "\n", "User"]))
+        req.update_finish_state(new_accepted_len=3)
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_len, 7)
+
+    def test_window_is_not_widened_when_output_ends_mid_character(self):
+        # The last token is the first byte of a second emoji, so the byte run
+        # is cut at the end and widening the start cannot help.
+        ids = self._encode([]) + list("\U0001f600".encode())[:1]
+        req = self._make_req(["\n\n"], ids)
+        self.assertEqual(
+            req._decode_stop_match_tail(new_accepted_len=1)[0],
+            req._stop_match_tail_len(new_accepted_len=1),
+        )
 
 
 if __name__ == "__main__":
