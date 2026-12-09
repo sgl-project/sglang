@@ -99,9 +99,10 @@ def _select_module() -> Module:
 def matches_prefill_logits(logits_fn) -> bool:
     """Whether ``logits_fn`` (the dense prefill logits) scores as this kernel does:
     FlyDSL fp8_mqa_logits on its own variant pick, not the Triton fallback."""
-    return getattr(logits_fn, "__name__", None) == "flydsl_fp8_mqa_logits" and (
-        os.environ.get("FLYDSL_FP8_MQA_LOGITS_VARIANT", "") in ("",) + _FLYDSL_VARIANTS
-    )
+    if logits_fn.__name__ != "flydsl_fp8_mqa_logits":
+        return False
+    forced_variant = os.environ.get("FLYDSL_FP8_MQA_LOGITS_VARIANT", "")
+    return not forced_variant or forced_variant in _FLYDSL_VARIANTS
 
 
 def build() -> None:
