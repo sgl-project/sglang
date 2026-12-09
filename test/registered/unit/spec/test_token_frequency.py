@@ -349,31 +349,34 @@ def test_cli_writes_a_record_from_dumps_logs_and_records(tmp_path):
     assert token_map_from_record(record, 3).tolist() == [0, 3, 5]
 
 
-def test_recorder_keeps_the_record_current(tmp_path):
+def test_profiling_run_record_counts_dumps_and_the_unwritten_batch(tmp_path):
     from sglang.srt.speculative.token_frequency import (
-        TokenMapRecorder,
-        maybe_create_token_map_recorder,
+        record_dump_folder,
+        write_record_from_dumps,
     )
 
     tok = _hf_tokenizer(vocab=("a", "b", "c", "d", "e", "f"), special=(5,))
-    assert maybe_create_token_map_recorder(False, None, 6, tok) is None
     path = str(tmp_path / "run1" / "record.pt")
-    rec = TokenMapRecorder(path, 6, tok, {"beam_width": 2}, flush_seconds=3600)
-    rec.add(_req(beam_width=1), _out([1, 2, 2], 3))
-    rec.add(_req(), _out([0, 0], 2))  # beam_width=2 by server default: placeholders
-    rec.add({"rid": "HEALTH_CHECK_1"}, _out([4], 1))
-    rec.flush()
+    folder = record_dump_folder(path)
+    assert folder == path + ".dumps"
+    import os
+
+    os.makedirs(folder)
+    with open(os.path.join(folder, "batch1.pkl"), "wb") as f:
+        pickle.dump({"requests": [(_req(beam_width=1), _out([1, 2, 2], 3), 0, 1)]}, f)
+    pending = [
+        (_req(), _out([0, 0], 2)),  # beam_width=2 by server default: placeholders
+        (_req(beam_width=1), _out([3], 1)),
+    ]
+    assert write_record_from_dumps(path, pending, 6, tok, {"beam_width": 2}) == path
     record = load_record(path)
-    assert record["counts"].tolist() == [0, 1, 2, 0, 0, 0]
+    assert record["counts"].tolist() == [0, 1, 2, 1, 0, 0]
     assert record["special_ids"].tolist() == [5]
     assert record["tokenizer"] == tokenizer_fingerprint(tok)
-    rec.add(_req(beam_width=1), _out([3], 1))
-    rec.flush()
-    assert load_record(path)["counts"].tolist() == [0, 1, 2, 1, 0, 0]
-    rec.flush()  # nothing pending: the file stays as it is
-    assert load_record(path)["counts"].tolist() == [0, 1, 2, 1, 0, 0]
-    with pytest.raises(ValueError, match="special tokens"):
-        TokenMapRecorder(path, 6, _hf_tokenizer(special=()))
+    # No special tokens: no record rather than one that could drop stop tokens.
+    other = str(tmp_path / "other.pt")
+    assert write_record_from_dumps(other, [], 6, _hf_tokenizer(special=())) is None
+    assert not os.path.exists(other)
 
 
 @pytest.mark.parametrize(

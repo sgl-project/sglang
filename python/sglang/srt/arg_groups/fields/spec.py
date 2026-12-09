@@ -134,9 +134,9 @@ class Spec(msgspec.Struct):
     ] = None
     speculative_token_map_record: A[
         bool,
-        "Profiling run: record the token ids this server generates into a token "
-        "frequency record, kept current while serving. Pass the record to "
-        "--speculative-token-map in the serving run.",
+        "Profiling run: dump finished requests once the server is up and, at "
+        "graceful shutdown, count their generated token ids into a token frequency "
+        "record. Pass the record to --speculative-token-map in the serving run.",
     ] = False
     speculative_token_map_record_path: A[
         Optional[str],

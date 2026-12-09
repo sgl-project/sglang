@@ -1,11 +1,13 @@
 """Profile-guided ``--speculative-token-map``.
 
 Two runs. The profiling run adds ``--speculative-token-map-record`` (and
-optionally ``--speculative-token-map-record-path``): the server counts the token
-ids it generates for finished requests and keeps a record file current. The
-serving run passes that record to ``--speculative-token-map`` (and optionally
+optionally ``--speculative-token-map-record-path``): once the server is up it
+turns on the existing request dumps, and at graceful shutdown it counts the
+dumped requests' generated token ids into a record. The serving run passes that
+record to ``--speculative-token-map`` (and optionally
 ``--speculative-token-map-size``); the table is built at load time: every
-special token, then the most frequent ids.
+special token, then the most frequent ids. Nothing runs per request beyond
+the existing request-dump path.
 
 The same record can also be counted offline from request dumps or JSON request
 logs, and records from several servers merged::
@@ -18,14 +20,12 @@ logs, and records from several servers merged::
 from __future__ import annotations
 
 import argparse
-import atexit
 import glob
 import hashlib
 import json
 import logging
 import os
 import pickle
-import threading
 import time
 from dataclasses import dataclass
 from typing import Iterable, Iterator, List, Optional, Sequence
@@ -203,93 +203,68 @@ def count_outputs(
 DEFAULT_RECORD_PATH = "speculative_token_map_record.pt"
 
 
-class TokenMapRecorder:
-    """``--speculative-token-map-record``: counts the generated ids of the
-    requests this server finishes and keeps the record file current, for
-    ``--speculative-token-map`` on the next launch.
-
-    ``add`` only queues the request; a background thread counts the queue every
-    ``flush_seconds`` (and at exit) and rewrites the file atomically, so the
-    serving loop never counts or writes.
-    """
-
-    def __init__(
-        self,
-        path: str,
-        vocab_size: int,
-        tokenizer,
-        preferred_sampling_params: Optional[dict] = None,
-        flush_seconds: float = 10.0,
-    ):
-        special_ids = tokenizer_special_ids(tokenizer)
-        if not special_ids:
-            raise ValueError(
-                f"Cannot read the special tokens of {type(tokenizer).__name__}; "
-                "a token map built without them could drop stop tokens."
-            )
-        self.path = os.path.abspath(path)
-        self.vocab_size = vocab_size
-        self.special_ids = special_ids
-        self.fingerprint = tokenizer_fingerprint(tokenizer)
-        self.default_params = _params_dict(preferred_sampling_params)
-        self.counts = torch.zeros(vocab_size, dtype=torch.int64)
-        self.stats = CountStats()
-        self._pending: List[tuple] = []
-        self._pending_lock = threading.Lock()
-        self._save_lock = threading.Lock()
-        self._flush_seconds = flush_seconds
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        threading.Thread(
-            target=self._loop, daemon=True, name="token-map-recorder"
-        ).start()
-        atexit.register(self.flush)
-        logger.info(
-            "Recording generated tokens into %s; launch the serving run with "
-            "--speculative-token-map %s.",
-            self.path,
-            self.path,
-        )
-
-    def add(self, req_obj, out: dict) -> None:
-        with self._pending_lock:
-            self._pending.append((req_obj, out, None))
-
-    def _loop(self) -> None:
-        while True:
-            time.sleep(self._flush_seconds)
-            try:
-                self.flush()
-            except Exception:
-                logger.exception("Failed to update the token frequency record")
-
-    def flush(self) -> None:
-        with self._pending_lock:
-            batch, self._pending = self._pending, []
-        if not batch:
-            return
-        with self._save_lock:
-            counts, _ = count_outputs(
-                batch, self.vocab_size, self.default_params, self.stats
-            )
-            self.counts += counts
-            record = make_record(self.counts, self.special_ids, self.fingerprint)
-            tmp = self.path + ".tmp"
-            torch.save(record, tmp)
-            os.replace(tmp, self.path)
+def record_dump_folder(record_path: Optional[str]) -> str:
+    """Where a --speculative-token-map-record run dumps its finished requests."""
+    return os.path.abspath(record_path or DEFAULT_RECORD_PATH) + ".dumps"
 
 
-def maybe_create_token_map_recorder(
-    enabled: bool,
-    path: Optional[str],
+def _load_dump(path: str, retries: int = 10) -> Optional[dict]:
+    # The last dump may still be being written by its background thread.
+    for _ in range(retries):
+        try:
+            with open(path, "rb") as f:
+                return pickle.load(f)
+        except (EOFError, pickle.UnpicklingError):
+            time.sleep(1)
+    logger.warning("Skipping unreadable request dump %s", path)
+    return None
+
+
+def write_record_from_dumps(
+    record_path: Optional[str],
+    pending: Sequence[tuple],
     vocab_size: int,
     tokenizer,
     preferred_sampling_params: Optional[dict] = None,
-) -> Optional[TokenMapRecorder]:
-    if not enabled:
+) -> Optional[str]:
+    """End of a --speculative-token-map-record run: count its request dumps plus
+    the ``(request, output dict)`` pairs not yet dumped, and write the record."""
+    path = os.path.abspath(record_path or DEFAULT_RECORD_PATH)
+    special_ids = tokenizer_special_ids(tokenizer)
+    if not special_ids:
+        logger.error(
+            "No token map record written: cannot read the special tokens of %s.",
+            type(tokenizer).__name__,
+        )
         return None
-    return TokenMapRecorder(
-        path or DEFAULT_RECORD_PATH, vocab_size, tokenizer, preferred_sampling_params
+    defaults = _params_dict(preferred_sampling_params)
+
+    def items():
+        for dump in sorted(glob.glob(os.path.join(record_dump_folder(path), "*.pkl"))):
+            data = _load_dump(dump)
+            for req in (data or {}).get("requests", []):
+                yield req[0], req[1], defaults
+        for req_obj, out in pending:
+            yield req_obj, out, defaults
+
+    counts, stats = count_outputs(items(), vocab_size)
+    record = make_record(counts, special_ids, tokenizer_fingerprint(tokenizer))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    torch.save(record, path + ".tmp")
+    os.replace(path + ".tmp", path)
+    logger.info(
+        "Token map record %s: %d requests, %d tokens, %d distinct ids; skipped %d "
+        "aborted or beam placeholders, %d partial. Serve with "
+        "--speculative-token-map %s.",
+        path,
+        stats.requests,
+        stats.tokens,
+        int((counts > 0).sum()),
+        stats.skipped_aborted,
+        stats.skipped_partial,
+        path,
     )
+    return path
 
 
 def make_record(

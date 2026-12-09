@@ -508,6 +508,39 @@ class TokenizerControlMixin:
         req = ExpertDistributionReq(action=ExpertDistributionReqType.DUMP_RECORD)
         await self.expert_distribution_communicator(req)
 
+    def start_token_map_record_dumps(self: TokenizerManager) -> None:
+        """--speculative-token-map-record: dump finished requests from now on (called
+        once the server is Up, so its warm-up request is not dumped)."""
+        from sglang.srt.speculative.token_frequency import record_dump_folder
+
+        self.dump_requests_folder = record_dump_folder(
+            get_spec().speculative_token_map_record_path
+        )
+        logger.info(
+            "Profiling run: dumping finished requests into %s; the token map "
+            "record is written at shutdown.",
+            self.dump_requests_folder,
+        )
+
+    def write_token_map_record(self: TokenizerManager) -> None:
+        """Count the profiling run's dumps, plus the batch not yet written, into
+        the --speculative-token-map record."""
+        from sglang.srt.speculative.token_frequency import write_record_from_dumps
+
+        # Reached from both SIGTERM draining and the HTTP server's shutdown (Ctrl-C).
+        if getattr(self, "_token_map_record_written", False):
+            return
+        self._token_map_record_written = True
+        pending = [(req[0], req[1]) for req in self.dump_request_list]
+        self.dump_request_list = []
+        write_record_from_dumps(
+            get_spec().speculative_token_map_record_path,
+            pending,
+            self.model_config.vocab_size,
+            self.tokenizer,
+            get_serving().preferred_sampling_params,
+        )
+
     async def init_weights_update_group(
         self: TokenizerManager,
         obj: InitWeightsUpdateGroupReqInput,

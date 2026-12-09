@@ -485,6 +485,10 @@ async def lifespan(fast_api_app: FastAPI):
     finally:
         if tool_server is not None and hasattr(tool_server, "aclose"):
             await tool_server.aclose()
+        if get_spec().speculative_token_map_record:
+            await asyncio.to_thread(
+                _global_state.tokenizer_manager.write_token_map_record
+            )
         if warmup_thread is not None:
             warmup_thread.join()
 
@@ -553,6 +557,7 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_serving,
+    get_spec,
     publish,
 )
 
@@ -2821,6 +2826,8 @@ def _mark_server_up(server_args: ServerArgs):
     ):
         kill_process_tree(os.getpid())
         return
+    if get_spec().speculative_token_map_record:
+        _global_state.tokenizer_manager.start_token_map_record_dumps()
     _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
 
