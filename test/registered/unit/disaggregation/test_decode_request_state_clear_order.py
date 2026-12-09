@@ -12,10 +12,16 @@ from sglang.srt.disaggregation import decode
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.mem_cache import deepseek_v4_memory_pool
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
+
+# The side streams and the device-side sleep below exist on CUDA and XPU.
+_ACCEL = torch.accelerator.current_accelerator(check_available=True)
+DEVICE = _ACCEL.type if _ACCEL is not None and _ACCEL.type in ("cuda", "xpu") else None
+DEVICE_MODULE = torch.get_device_module(DEVICE) if DEVICE else None
 
 ROW = 3
 HEAD_DIM = 128
@@ -28,7 +34,7 @@ PEER_SLICE = slice(HEAD_DIM, HEAD_DIM + 16)  # what the peer writes
 def _pool():
     """One online C128 row per request."""
     pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
-    kv_score = torch.full((8, 3 * HEAD_DIM), STALE, device="cuda")
+    kv_score = torch.full((8, 3 * HEAD_DIM), STALE, device=DEVICE)
     pool.compress_state_pools = [
         SimpleNamespace(
             request_scoped=True,
@@ -43,7 +49,7 @@ def _queue(pool, *, defer_publish, forward_stream):
     queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
     queue.scheduler = SimpleNamespace(
         forward_stream=forward_stream,
-        device_module=torch.cuda,
+        device_module=DEVICE_MODULE,
     )
     queue._defer_publish = defer_publish
     queue.token_to_kv_pool = pool
@@ -64,7 +70,7 @@ def _entry(on_send=None):
 
 def _peer_writes(kv_score):
     """The peer's RDMA: ordered after nothing on this side."""
-    with torch.cuda.stream(torch.cuda.Stream()):
+    with DEVICE_MODULE.stream(DEVICE_MODULE.Stream()):
         kv_score[ROW, PEER_SLICE].fill_(PEER)
 
 
@@ -75,7 +81,7 @@ def _publish(queue, pool, entry, kv_indices, *, overlap, slow_reset=False):
 
     def reset_state():
         if slow_reset:
-            torch.cuda._sleep(SLEEP_CYCLES)
+            DEVICE_MODULE._sleep(SLEEP_CYCLES)
         pool.clear_request_scoped_state(ROW)
 
     schedule = SimpleNamespace(launches_before_result=overlap)
@@ -85,11 +91,11 @@ def _publish(queue, pool, entry, kv_indices, *, overlap, slow_reset=False):
         )
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+@unittest.skipUnless(DEVICE is not None, "needs a CUDA or XPU device")
 @mock.patch.object(deepseek_v4_memory_pool, "ONLINE_C128", True)
 class TestRequestStateClearOrder(CustomTestCase):
     def assert_reset_then_peer(self, kv_score):
-        torch.cuda.synchronize()
+        DEVICE_MODULE.synchronize()
         expected = torch.zeros(3 * HEAD_DIM)
         expected[:HEAD_DIM] = float("-inf")
         expected[PEER_SLICE] = PEER
@@ -98,20 +104,20 @@ class TestRequestStateClearOrder(CustomTestCase):
     def test_a_held_send_lands_after_the_old_owners_forward_and_the_reset(self):
         """Overlap: the previous owner's forward still writes the row."""
         pool, kv_score = _pool()
-        forward, schedule = torch.cuda.Stream(), torch.cuda.Stream()
+        forward, schedule = DEVICE_MODULE.Stream(), DEVICE_MODULE.Stream()
         queue = _queue(pool, defer_publish=False, forward_stream=forward)
-        with torch.cuda.stream(schedule):
-            # Warm the allocator: a first cudaMalloc waits for the whole device.
-            kv_indices = torch.arange(4, device="cuda")
-            torch.empty(1 << 20, device="cuda")
-        torch.cuda.synchronize()
-        with torch.cuda.stream(forward):
-            torch.cuda._sleep(SLEEP_CYCLES)
+        with DEVICE_MODULE.stream(schedule):
+            # Warm the allocator: a first device allocation waits for the whole device.
+            kv_indices = torch.arange(4, device=DEVICE)
+            torch.empty(1 << 20, device=DEVICE)
+        DEVICE_MODULE.synchronize()
+        with DEVICE_MODULE.stream(forward):
+            DEVICE_MODULE._sleep(SLEEP_CYCLES)
             kv_score[ROW].fill_(STALE)
         entry = _entry()
 
         # Unlike the default stream, it does not wait for other streams.
-        with torch.cuda.stream(schedule):
+        with DEVICE_MODULE.stream(schedule):
             _publish(queue, pool, entry, kv_indices, overlap=True)
 
         # The held send goes out once its event is done.
@@ -126,9 +132,9 @@ class TestRequestStateClearOrder(CustomTestCase):
         short HiSparse request) and host indices must wait explicitly."""
         indices = {
             "empty device indices": lambda: torch.empty(
-                0, dtype=torch.int64, device="cuda"
+                0, dtype=torch.int64, device=DEVICE
             ),
-            "device indices": lambda: torch.arange(4, device="cuda"),
+            "device indices": lambda: torch.arange(4, device=DEVICE),
             "host indices": lambda: torch.arange(4),
         }
         for overlap, defer_publish in ((False, False), (True, True)):
@@ -140,15 +146,15 @@ class TestRequestStateClearOrder(CustomTestCase):
                     queue = _queue(
                         pool,
                         defer_publish=defer_publish,
-                        forward_stream=torch.cuda.Stream(),
+                        forward_stream=DEVICE_MODULE.Stream(),
                     )
                     entry = _entry(on_send=lambda: _peer_writes(kv_score))
-                    publishing = torch.cuda.Stream()
-                    with torch.cuda.stream(publishing):
+                    publishing = DEVICE_MODULE.Stream()
+                    with DEVICE_MODULE.stream(publishing):
                         kv_indices = make_indices()
-                        torch.empty(1 << 20, device="cuda")
-                    torch.cuda.synchronize()
-                    with torch.cuda.stream(publishing):
+                        torch.empty(1 << 20, device=DEVICE)
+                    DEVICE_MODULE.synchronize()
+                    with DEVICE_MODULE.stream(publishing):
                         _publish(
                             queue,
                             pool,
