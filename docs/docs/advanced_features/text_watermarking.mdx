@@ -351,7 +351,7 @@ A detector written from scratch instead of reusing this package must implement t
 | Embedded Rust API server | Rejected | Startup validation fails closed. |
 | Non-CUDA devices | Rejected | Startup validation fails closed. |
 
-Keep watermarking disabled on both workers during a rolling binary upgrade. Enable the same policy on a matched prefill/decode pool before routing marked traffic to it. An older decoder ignores active headers, and a decoder expecting a mark rejects an unmarked handoff.
+Keep watermarking disabled on both workers during a rolling binary upgrade. Older decoders can ignore the policy advertised at bootstrap. Enable the same policy on both workers before routing marked traffic to the pool.
 
 To roll back, stop routing new requests to the marked pool and drain its in-flight requests. Disable watermarking on both roles before downgrading either worker.
 
