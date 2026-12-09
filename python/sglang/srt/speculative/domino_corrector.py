@@ -288,7 +288,7 @@ class TransformerCorrector(nn.Module):
         heads = width // self.head_dim
         flat = slot_inputs.new_empty((bs * 2, width))
         # The first launch also forms the streams and stores them to flat.
-        gather = {
+        gather_inputs = {
             "token_table": token_inputs,
             "previous": previous,
             "slot_inputs": slot_inputs,
@@ -299,7 +299,7 @@ class TransformerCorrector(nn.Module):
                 norms.self_norm.weight,
                 norms.self_norm.eps,
                 block.query_key_value_t[slot],
-                **(gather if j == 0 else {}),
+                **(gather_inputs if j == 0 else {}),
             )
             attended = corrector_history_attention(
                 qkv.view(bs, 2, 3 * width), history[j], slot, heads=heads

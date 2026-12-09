@@ -46,7 +46,7 @@ def _randn(shape, gen, scale=1.0):
     return values.to(torch.bfloat16)
 
 
-def _norm(width, gen):
+def _rms_norm_layer(width, gen):
     norm = nn.RMSNorm(width, EPS).to("cuda", torch.bfloat16)
     with torch.no_grad():
         norm.weight.copy_(0.5 + torch.rand(width, device="cuda", generator=gen))
@@ -83,7 +83,7 @@ def _assert_gemm_close(out, ref, normed, weight):
 @pytest.mark.parametrize("rows,width", SHAPES)
 def test_norm_gemm_matches_the_unfused_ops(rows, width):
     gen = torch.Generator(device="cuda").manual_seed(rows * 1000 + width)
-    norm = _norm(width, gen)
+    norm = _rms_norm_layer(width, gen)
     x = _streams(rows, width, gen)
     w_qkv = _randn((width, 3 * width), gen, width**-0.5)
     normed = _rms_norm(x, norm)
@@ -95,7 +95,7 @@ def test_norm_gemm_matches_the_unfused_ops(rows, width):
 @pytest.mark.parametrize("rows,width", SHAPES)
 def test_residual_norm_gemm_matches_the_unfused_ops(rows, width, act):
     gen = torch.Generator(device="cuda").manual_seed(rows * 1000 + width + act)
-    norm = _norm(width, gen)
+    norm = _rms_norm_layer(width, gen)
     x = _streams(rows, width, gen)
     attended = _randn((rows, width), gen)
     w_res = _randn((width, width), gen, width**-0.5)
@@ -128,7 +128,7 @@ def test_gathered_streams_are_bitwise_for_strided_tokens_and_slots():
     """Read as unit-stride, propose's column views give a request another's token."""
     bs, width, vocab, slots, slot = MAX_ROWS // 2, MIN_WIDTH, 97, 5, 3
     gen = torch.Generator(device="cuda").manual_seed(bs)
-    norm = _norm(width, gen)
+    norm = _rms_norm_layer(width, gen)
     token_table = _randn((vocab, width), gen)
     slot_inputs = _randn((bs, slots, 2, width), gen)[:, slot]
     previous = torch.randint(0, vocab, (bs, slots), device="cuda", generator=gen)[:, 1]
@@ -153,7 +153,7 @@ def test_gathered_streams_are_bitwise_for_strided_tokens_and_slots():
 def test_head_correction_matches_the_unfused_head(bs, width, emb):
     slots, slot, hidden_size = 3, 1, 40
     gen = torch.Generator(device="cuda").manual_seed(bs * 1000 + width + emb)
-    norm = _norm(width, gen)
+    norm = _rms_norm_layer(width, gen)
     streams = _randn((bs, 2, width), gen)
     # Strided as propose passes them: one slot of hidden_part, a transposed weight block.
     hidden_part = torch.randn((bs, slots, emb), device="cuda", generator=gen)[:, slot]
@@ -246,7 +246,7 @@ def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
 
 
 @pytest.mark.parametrize(
-    "kwargs",
+    "propose_kwargs",
     [
         dict(bs=MAX_ROWS // 2 + 1, width=MIN_WIDTH),
         dict(bs=18, width=MIN_WIDTH),
@@ -264,10 +264,10 @@ def test_fused_rollout_matches_the_unfused_rollout(bs, width, layers, emb):
         "table-view",
     ],
 )
-def test_rollout_outside_the_fused_coverage_stays_unfused(kwargs):
+def test_rollout_outside_the_fused_coverage_stays_unfused(propose_kwargs):
     """A shape a launch cannot hold must run unfused, not as a truncated or misread launch."""
     with envs.SGLANG_DOMINO_FUSED_ROLLOUT.override(False):
-        ref, ref_picks, _ = _propose(layers=1, **kwargs)
+        ref, ref_picks, _ = _propose(layers=1, **propose_kwargs)
     outside = AssertionError("fused launch outside its coverage")
     with (
         envs.SGLANG_DOMINO_FUSED_ROLLOUT.override(True),
@@ -277,7 +277,7 @@ def test_rollout_outside_the_fused_coverage_stays_unfused(kwargs):
             domino_rollout_fused, "corrector_head_correction", side_effect=outside
         ),
     ):
-        out, picks, _ = _propose(layers=1, **kwargs)
+        out, picks, _ = _propose(layers=1, **propose_kwargs)
     assert torch.equal(out, ref) and torch.equal(picks, ref_picks)
 
 

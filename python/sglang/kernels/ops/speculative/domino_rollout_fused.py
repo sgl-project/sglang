@@ -19,8 +19,8 @@ _WIDE_SHARED_MEM = 136 * 1024
 @functools.cache
 def max_width(device_index: int) -> int:
     """The widest streams the launches cover on a GPU."""
-    utils = triton.runtime.driver.active.utils
-    shared_mem = utils.get_device_properties(device_index)["max_shared_mem"]
+    properties = triton.runtime.driver.active.utils.get_device_properties(device_index)
+    shared_mem = properties["max_shared_mem"]
     return _WIDE_WIDTH if shared_mem >= _WIDE_SHARED_MEM else _WIDE_WIDTH // 2
 
 
