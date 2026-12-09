@@ -226,6 +226,12 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     # MoEGate.forward: the rows up to which the router GEMM runs on the tiny GEMM, in
     # place of the gate's own cutoff.
     router_tiny_gemm_max_rows: Optional[int] = None
+    # DeepseekV2MLP.forward on its plain unquantized gate_up + SiLU-mul path, in place
+    # of those two: (mlp, x) -> the SiLU-mul output [rows, intermediate], which SGLang
+    # hands to down_proj.
+    mlp_gate_up_act: Optional[Callable[[Any, torch.Tensor], Optional[torch.Tensor]]] = (
+        None
+    )
 
 
 class Step(msgspec.Struct, frozen=True):
