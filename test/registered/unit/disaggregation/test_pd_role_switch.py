@@ -318,17 +318,22 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
             )
             t.start()
             m._worker_threads.append(t)
-        # The last-chunk relay parks in FastQueue.get() like a transfer worker.
+        # The last-chunk relay parks in FastQueue.get() like a transfer worker,
+        # and like one it has to run on this stage's device.
+        m.kv_args.gpu_id = 2
         with patch(
             "sglang.srt.disaggregation.mooncake.conn.run_on_device",
-            lambda gpu_id, fn, *args: fn(*args),
-        ):
+            side_effect=lambda gpu_id, fn, *args: fn(*args),
+        ) as run_on_device:
             m.start_last_chunk_relay()
         started = list(m._worker_threads)
         self.assertEqual(len(started), 4)
         time.sleep(0.05)  # let workers park in FastQueue.get()
         for t in started:
             self.assertTrue(t.is_alive())
+        run_on_device.assert_called_once_with(
+            2, m.last_chunk_relay_worker, m.last_chunk_relay
+        )
 
         MooncakeKVManager.teardown(m)
 

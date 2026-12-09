@@ -986,7 +986,8 @@ class TestMooncakeEarlySend(CustomTestCase):
             with self.subTest(fails=fails):
                 forward = MagicMock()
                 manager, queue = self._worker(None)
-                queue.get_nowait(), queue.get_nowait()  # Only this test's chunk.
+                queue.get_nowait()  # Drop the chunk that _worker queued
+                queue.get_nowait()  # and its stop sentinel.
                 chunk = TransferKVChunk(
                     1, [0], slice(0, 1), True, None, None, wait_event=forward
                 )
@@ -1020,7 +1021,8 @@ class TestMooncakeEarlySend(CustomTestCase):
 
     def test_worker_does_not_count_a_chunk_from_the_relay_again(self):
         manager, queue = self._worker(None)
-        queue.get_nowait(), queue.get_nowait()  # Only this test's chunk.
+        queue.get_nowait()  # Drop the chunk that _worker queued
+        queue.get_nowait()  # and its stop sentinel.
         # A dummy target: the worker concludes the room without a transfer.
         peer = SimpleNamespace(is_dummy=True, room=1)
         relay = SimpleQueue()
@@ -1050,7 +1052,8 @@ class TestMooncakeEarlySend(CustomTestCase):
         forward = MagicMock()
         forward.synchronize.side_effect = RuntimeError("device lost")
         manager, queue = self._worker(None)
-        queue.get_nowait(), queue.get_nowait()  # Only this test's chunks.
+        queue.get_nowait()  # Drop the chunk that _worker queued
+        queue.get_nowait()  # and its stop sentinel.
         chunk = TransferKVChunk(
             1, [0], slice(0, 1), True, None, None, wait_event=forward
         )
