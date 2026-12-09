@@ -76,6 +76,9 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.utils import should_deepgemm_weight_requant_ue8m0
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
+    _clone_if_runai_streamed_tensor,
+)
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.longcat_flash import LongcatFlashForCausalLM, LongcatFlashMLP
 from sglang.srt.runtime_context import get_parallel, get_stream
@@ -648,7 +651,9 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
                     if fuse_qkv_a_proj and (
                         "q_a_proj" in name or "kv_a_proj_with_mqa" in name
                     ):
-                        cached_a_proj[name] = loaded_weight
+                        cached_a_proj[name] = _clone_if_runai_streamed_tensor(
+                            loaded_weight
+                        )
                         q_a_proj_name = (
                             name
                             if "q_a_proj" in name

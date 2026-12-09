@@ -18,6 +18,7 @@ from sglang.srt.models.deepseek_v4 import (
 )
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.glm5_next_nextn import Glm5NextForConditionalGenerationNextN
+from sglang.srt.models.kimi_k25_eagle3 import Eagle3DeepseekV2ForCausalLM
 from sglang.srt.utils import runai_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -93,11 +94,11 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         # A RunAI-tagged view is consumed inline before the buffer is reused.
         self.assertEqual(consume_view(mark_as_runai=True), ([1], 0))
 
-    def test_glm5_next_fuses_mla_from_reused_runai_storage(self):
+    def test_fused_mla_loaders_preserve_reused_runai_storage(self):
         q_weight = torch.tensor([[1.0, 2.0]])
         kv_weight = torch.tensor([[3.0, 4.0]])
 
-        def streamed_projections(layer):
+        def streamed_projections(checkpoint_prefix):
             staging = torch.empty_like(q_weight)
             for projection, weight in (
                 ("q_a_proj", q_weight),
@@ -107,13 +108,22 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                 view = staging.view_as(weight)
                 setattr(view, weight_utils.RUNAI_STREAMER_TENSOR_ATTR, True)
                 yield (
-                    f"model.language_model.layers.{layer}.self_attn.{projection}.weight",
+                    f"{checkpoint_prefix}.self_attn.{projection}.weight",
                     view,
                 )
 
-        for loader, layer, prefix in (
-            (Glm5NextForConditionalGeneration, 0, "model.layers.0"),
-            (Glm5NextForConditionalGenerationNextN, 2, "model.decoder"),
+        for loader, checkpoint_prefix, prefix in (
+            (
+                Glm5NextForConditionalGeneration,
+                "model.language_model.layers.0",
+                "model.layers.0",
+            ),
+            (
+                Glm5NextForConditionalGenerationNextN,
+                "model.language_model.layers.2",
+                "model.decoder",
+            ),
+            (Eagle3DeepseekV2ForCausalLM, "layers.0", "model.midlayer"),
         ):
             with self.subTest(loader=loader.__name__):
                 fused = torch.empty(2, 2)
@@ -127,6 +137,7 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                     model=SimpleNamespace(decoder=SimpleNamespace()),
                     num_fused_shared_experts=0,
                     quant_config=None,
+                    post_load_weights=lambda: None,
                     named_parameters=lambda: [
                         (f"{prefix}.self_attn.fused_qkv_a_proj_with_mqa.weight", fused)
                     ],
@@ -135,7 +146,7 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                     deepseek_weight_loader.DeepseekV2WeightLoaderMixin,
                     "post_load_weights",
                 ):
-                    loader.load_weights(model, streamed_projections(layer))
+                    loader.load_weights(model, streamed_projections(checkpoint_prefix))
                 torch.testing.assert_close(fused, torch.cat([q_weight, kv_weight]))
 
     def test_deepseek_v4_streaming_dequant_fp8_wo_a_pairs_weight_and_scale(self):
