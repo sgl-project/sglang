@@ -953,6 +953,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         # (1 = token-wise FP8 + FP32 scale, 3 = block-32 MXFP8 + E8M0,
         # 5 = block-32 MXFP4 + E8M0); None = quantized indexer disabled.
         self.indexer_quant_mode = None
+        # The explicit --indexer-kv-cache-dtype selection, folded into
+        # self.indexer_quant_mode by _create_buffers. Held on the instance
+        # (not passed as an argument) so subclasses that override
+        # _create_buffers keep the base call signature.
+        self._requested_indexer_quant_mode = indexer_quant_mode
         self.index_k_view_dtype = None
         # --fake-quant-kv-dtype: QDQ function applied to the BF16 KV written
         # below (None = fake quantization disabled).
@@ -1083,8 +1088,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                     self.indexer_quant_mode = mode
                 elif self.dsa_kv_cache_store_fp8 and self.num_indexer_layers > 0:
                     mode = (
-                        indexer_quant_mode
-                        if indexer_quant_mode is not None
+                        self._requested_indexer_quant_mode
+                        if self._requested_indexer_quant_mode is not None
                         else QUANT_MODE_MXFP8
                     )
                     assert mode in (
@@ -1116,7 +1121,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                             1,
                             self.index_head_dim // 2,
                         ),
-                        dtype=self.index_k_scale_dtype,
+                        dtype=torch.uint8,
                         device=self.device,
                     )
                     self.index_k_view_dtype = torch.float4_e2m1fn_x2
@@ -1161,7 +1166,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                                 self.index_head_dim // 64,
                                 2,
                             ),
-                            dtype=self.index_k_scale_dtype,
+                            dtype=torch.uint8,
                             device=self.device,
                         )
                     self.indexer_hadamard_128 = create_npu_hadamard_128(
@@ -1435,9 +1440,6 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         scatter_nd_update_(cache, indices, updates, impl=impl)
 
     def set_index_k_scale_buffer(self, layer_id: int, loc, scale):
-        assert scale.dtype == self.index_k_scale_dtype, (
-            f"input scale has to be {scale.dtype=} but it is {self.index_k_scale_dtype=}"
-        )
         # Scatter whole per-token scale rows so the scales keep the layout
         # the reader expects: one FP16/FP32 per token-head (mode 0 /
         # quant_mode 1) or (k_n, d/64, 2) E8M0 bytes (quant_mode 3/5).

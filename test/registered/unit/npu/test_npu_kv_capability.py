@@ -387,7 +387,10 @@ class TestHostPoolMirrorsTheDevicePool(CustomTestCase):
         cases = (
             (INT8, False, None, INT8, torch.float16),
             (INT8, False, QUANT_MODE_TOKEN_INT8, INT8, torch.float16),
-            (FP8, True, None, FP8, torch.float32),
+            # arch35 FP8 defaults to the quant_lightning_indexer MXFP8
+            # recipe: E8M0 scales stored as raw uint8, one byte per
+            # 32-element block ((d/64, 2) per-token tail).
+            (FP8, True, None, FP8, torch.uint8),
         )
         for dtype, arch35, recipe, index_dtype, scale_dtype in cases:
             pool = _build_pool(dtype, arch35=arch35, indexer_quant_mode=recipe)
@@ -405,9 +408,16 @@ class TestHostPoolMirrorsTheDevicePool(CustomTestCase):
                         host.kv_buffer.element_size() * host.kv_buffer.shape[-1],
                         PACKED_KV_CACHE_DIM,
                     )
-                    index_bytes = INDEX_HEAD_DIM * index_dtype.itemsize + (
-                        scale_dtype.itemsize if scale_dtype is not None else 0
-                    )
+                    index_bytes = INDEX_HEAD_DIM * index_dtype.itemsize
+                    if scale_dtype is not None:
+                        # Token-wise scale: one value per token-head. The MX
+                        # recipes instead store one byte per 32-element
+                        # block.
+                        index_bytes += (
+                            INDEX_HEAD_DIM // 32
+                            if scale_dtype == torch.uint8
+                            else scale_dtype.itemsize
+                        )
                     host_index_bytes = host.index_k_buffer.numel() * (
                         host.index_k_buffer.element_size()
                     )

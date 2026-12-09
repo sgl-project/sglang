@@ -261,9 +261,11 @@ class TestQuantizeNPUIndexerActivation(unittest.TestCase):
             quant_mode=QUANT_MODE_TOKEN_INT8,
         )
         rotated = x.cpu().float() @ self.hadamard.cpu().float()
+        # The v1 contract returns the per-token scale 1-D (x.shape[:-1]);
+        # widen it to a column for the dequant multiply.
         dequantized = quantized.cpu().to(torch.float32) * scale.cpu().to(
             torch.float32
-        )
+        ).reshape(-1, 1)
         torch.testing.assert_close(dequantized, rotated, rtol=0.05, atol=0.02)
 
     @unittest.skipUnless(HAVE_FP4X2, "torch.float4_e2m1fn_x2 required")
