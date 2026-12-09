@@ -15,6 +15,7 @@ import unittest
 
 import torch
 
+from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
@@ -101,7 +102,7 @@ class TestLowBatchOProj(unittest.TestCase):
 
         x = torch.randn(16, self.K, dtype=torch.bfloat16, device="cuda")
         x_q, x_scale = mxfp8_quantize(x, is_sf_swizzled_layout=True, alignment=32)
-        out = self.o_proj.run((x_q, x_scale.view(torch.uint8)))
+        out = self.o_proj.run(Mxfp8SwizzledInput(x_q, x_scale.view(torch.uint8)))
         torch.cuda.synchronize()
         self._check(out, x)
 
@@ -136,7 +137,7 @@ class TestLowBatchOProj(unittest.TestCase):
                 x_q, x_scale = mxfp8_quantize(
                     x, is_sf_swizzled_layout=True, alignment=32
                 )
-                got = as_bf16((x_q, x_scale.view(torch.uint8)))
+                got = as_bf16(Mxfp8SwizzledInput(x_q, x_scale.view(torch.uint8)))
                 self.assertEqual(got.dtype, torch.bfloat16)
                 self.assertTrue(torch.equal(got, want.to(torch.bfloat16)))
 

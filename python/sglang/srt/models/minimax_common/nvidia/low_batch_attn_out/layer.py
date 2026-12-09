@@ -13,11 +13,13 @@ eager (non-captured) calls and logs the output error.
 from __future__ import annotations
 
 import logging
-from typing import NamedTuple, Optional, Tuple, Union
+from typing import NamedTuple, Optional, Union
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -29,23 +31,36 @@ _announced = False
 
 
 def enabled() -> bool:
-    return envs.SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ.get()
+    """Whether the switch is on. Off in the batch-invariant and deterministic
+    modes: the fixed tactics change split-K with the row count, and the
+    attention's MXFP8 output only feeds this o_proj. Callers read it once at
+    init."""
+    if not envs.SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ.get():
+        return False
+    from sglang.srt.layers.quantization.mxfp8_input import (
+        batch_invariant_or_deterministic,
+    )
+
+    return not batch_invariant_or_deterministic()
 
 
 def serves(rows: int) -> bool:
-    """Whether the switch is on and a call of ``rows`` rows is in range."""
-    return enabled() and 0 < rows <= MAX_ROWS
+    """Whether a call of ``rows`` rows is in the low-latency o_proj's range."""
+    return 0 < rows <= MAX_ROWS
 
 
 def dense_backend_fits() -> bool:
-    """Whether MXFP8 linears are loaded for a GEMM backend that keeps the
-    weight K-major with 128x4 swizzled scales (flashinfer_cutlass, the default
-    of aggregated MiniMax-M3.1 servers, or flashinfer_cutedsl, the default of
-    decode servers). The attention writes MXFP8 only for such an o_proj."""
+    """Whether this is an SM100 device with MXFP8 linears loaded for a GEMM
+    backend that keeps the weight K-major with 128x4 swizzled scales
+    (flashinfer_cutlass, the default of aggregated MiniMax-M3.1 servers, or
+    flashinfer_cutedsl, the default of decode servers). The attention writes
+    MXFP8 only for such an o_proj."""
     from sglang.srt.layers.quantization.fp8_utils import (
         resolve_mxfp8_dense_gemm_backend,
     )
 
+    if not get_platform().is_sm100:
+        return False
     try:
         backend = resolve_mxfp8_dense_gemm_backend()
     except RuntimeError:
@@ -57,14 +72,12 @@ class LowBatchOProj(NamedTuple):
     weight: torch.Tensor  # [HIDDEN, q_size] E4M3, K-major
     weight_scale: torch.Tensor  # 128x4 swizzled UE8M0
 
-    def run(
-        self, x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
-    ) -> torch.Tensor:
+    def run(self, x: Union[torch.Tensor, Mxfp8SwizzledInput]) -> torch.Tensor:
         """o_proj's BF16 output [rows, HIDDEN] of the attention output ``x``:
-        BF16 [rows, q_size], or already MXFP8 as ``(data, swizzled scale)``."""
+        BF16 [rows, q_size], or already MXFP8 as ``Mxfp8SwizzledInput``."""
         from .o_proj import o_proj_gemm
 
-        if isinstance(x, tuple):
+        if isinstance(x, Mxfp8SwizzledInput):
             act, act_scale = x
         else:
             from flashinfer import mxfp8_quantize
@@ -81,6 +94,8 @@ class LowBatchOProj(NamedTuple):
 
 
 def _unsupported_reason(o_proj) -> Optional[str]:
+    if not get_platform().is_sm100:
+        return "the low-latency MXFP8 GEMM needs an SM100 device"
     if getattr(o_proj, "bias", None) is not None:
         return "o_proj has a bias"
     weight = getattr(o_proj, "weight", None)
@@ -154,10 +169,10 @@ def dequant_mxfp8(data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return (data.float().view(rows, -1, 32) * factor[:, :, None]).view(rows, columns)
 
 
-def as_bf16(x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
+def as_bf16(x: Union[torch.Tensor, Mxfp8SwizzledInput]) -> torch.Tensor:
     """The attention output as the stock linear takes it: BF16, dequantized
-    when the attention wrote it as MXFP8 ``(data, swizzled scale)``."""
-    if isinstance(x, tuple):
+    when the attention wrote it as ``Mxfp8SwizzledInput``."""
+    if isinstance(x, Mxfp8SwizzledInput):
         return dequant_mxfp8(*x).to(torch.bfloat16)
     return x
 
