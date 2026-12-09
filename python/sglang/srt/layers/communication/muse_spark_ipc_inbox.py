@@ -4,9 +4,9 @@
 
 Each rank's inbox is 3 call slots of ``slot_stride_bytes``; a slot holds (NR + 1) x max_rows records of
 ``row_bytes`` (NR stage-1 senders, then the stage-2 sums), and a kernel fills the leading bytes of a record. Both
-kernels advance the same per-row call counters ``row_state``: row-call c of either kernel uses slot c % 3 and resets
-the whole records the previous row-call of either kernel left in this rank's inbox, so every rank must issue the same
-sequence of calls over both kernels.
+kernels advance the same per-row call counters ``row_state``, kept mod 3: row-call c of either kernel uses slot c % 3
+and resets the whole records the previous row-call of either kernel left in this rank's inbox, so every rank must issue
+the same sequence of calls over both kernels.
 """
 
 from __future__ import annotations
@@ -78,7 +78,7 @@ def _open_peer_inboxes(cpu_group, rank: int, nr: int, nbytes: int):
 
 class MuseSparkIpcInbox:
     """This rank's inbox, every rank's mapping of it (``peers``) and the int32 [max_rows, 2] per-row call counters
-    (call count, owner of the previous call or -1). One per process: use ``get_or_create``."""
+    (call count mod 3, owner of the previous call or -1). One per process: use ``get_or_create``."""
 
     def __init__(self, cpu_group, rank: int, nr: int, max_rows: int, row_bytes: int):
         assert row_bytes % 16 == 0
@@ -103,26 +103,39 @@ class MuseSparkIpcInbox:
         torch.cuda.synchronize(self.device)
         dist.barrier(group=cpu_group)
 
+    def misfit(
+        self, cpu_group, rank: int, nr: int, max_rows: int, row_bytes: int
+    ) -> str | None:
+        """Why a caller of ``max_rows`` rows of ``row_bytes`` B records on this rank cannot use this inbox, or None."""
+        if (
+            cpu_group is self.cpu_group
+            and (rank, nr) == (self.rank, self.nr)
+            and torch.cuda.current_device() == self.device.index
+            and max_rows <= self.max_rows
+            and row_bytes <= self.row_bytes
+        ):
+            return None
+        return (
+            f"the Muse Spark IPC inbox holds {self.max_rows} rows of {self.row_bytes} B records for rank {self.rank} "
+            f"of {self.nr}; {max_rows} rows of {row_bytes} B requested by rank {rank} of {nr}"
+        )
+
+    @staticmethod
+    def existing() -> MuseSparkIpcInbox | None:
+        """The process-wide inbox, or None before the first ``get_or_create``."""
+        return _inbox
+
     @classmethod
     def get_or_create(
-        cls, cpu_group, rank: int, nr: int, max_rows: int, max_row_bytes: int
-    ) -> MuseSparkIpcInbox:
+        cls, cpu_group, rank: int, nr: int, max_rows: int, row_bytes: int
+    ) -> MuseSparkIpcInbox | None:
         """The process-wide inbox, built on the current device on first use (collective over ``cpu_group``, call
-        outside graph capture). Later callers must fit in it: same group and rank count, at most its rows and its
-        record bytes."""
+        outside graph capture), or None when it already exists and does not fit the caller (see ``misfit``)."""
         global _inbox
         if _inbox is None:
-            _inbox = cls(cpu_group, rank, nr, max_rows, max_row_bytes)
-        assert (
-            cpu_group is _inbox.cpu_group
-            and (rank, nr) == (_inbox.rank, _inbox.nr)
-            and max_rows <= _inbox.max_rows
-            and max_row_bytes <= _inbox.row_bytes
-            and torch.cuda.current_device() == _inbox.device.index
-        ), (
-            f"the Muse Spark IPC inbox holds {_inbox.max_rows} rows of {_inbox.row_bytes} B for {_inbox.nr} ranks; "
-            f"{max_rows} rows of {max_row_bytes} B requested"
-        )
+            _inbox = cls(cpu_group, rank, nr, max_rows, row_bytes)
+        elif _inbox.misfit(cpu_group, rank, nr, max_rows, row_bytes) is not None:
+            return None
         return _inbox
 
 

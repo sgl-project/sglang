@@ -8,7 +8,9 @@ bounds below allow one BF16 ulp of the post-norm row, carried through the gate a
 each output.
 
 The op shares its IPC inbox and per-row call counters with the MoE finalize all-reduce (finalize_allreduce); the
-interleaved cases check both ops against their references when their calls alternate, eagerly and in one graph."""
+interleaved cases check both ops against their references when their calls alternate, eagerly and in one graph. The
+finalize all-reduce is also checked bitwise against the path it replaces (the FlyDSL finalize, then the TP group's
+aiter all-reduce), and an inbox created too small for this op must make it fall back, not fail."""
 
 import os
 
@@ -357,6 +359,85 @@ def test_interleaved_graph_replay(group, op, fin):
                 assert _equal_bits(f, _run_finalize(fin, fin_in[j])), (seed, j)
             op(*attn_in[j], b, fp8_out=False)
         torch.cuda.synchronize()
+
+
+def _flydsl_finalize_all_reduce(group, inputs):
+    """The path the fused finalize all-reduce replaces: this rank's FlyDSL finalize, then the TP all-reduce."""
+    from sglang.srt.rocm_muse_spark.mxfp4_moe import _finalize_per_slot
+
+    return group.all_reduce(_finalize_per_slot(*inputs, FIN_EPS, FIN_GAIN))
+
+
+def _finalize_inputs_with_zeros(rows, seed):
+    """_finalize_inputs with -0.0 lanes, a row whose slots are all -0.0, and a row routed to rank 0's experts only
+    (a zero partial on the other ranks)."""
+    y, gamma, scores, ids, local_start, num_local = _finalize_inputs(rows, seed)
+    y[:, 3::97] = -0.0
+    y[(rows // 2) * 8 : (rows // 2) * 8 + 8] = -0.0
+    ids[rows - 1] = torch.arange(8, device=ids.device, dtype=ids.dtype)
+    return y, gamma, scores, ids, local_start, num_local
+
+
+def test_finalize_matches_flydsl_finalize_then_all_reduce(group, op, fin):
+    """The finalize all-reduce on the shared inbox against the unfused pair at 4-512 rows, alternating with attention
+    calls: bitwise, except that a -0.0 may come out +0.0."""
+    b = _boundary(probe=True)
+    world = group.world_size
+    widths = [w for w in [4, 8, 16, 32, 96, 160, 256, 264, 512] if fin.applies(w)]
+    for i, rows in enumerate(widths + widths[::-1]):
+        if op.applies(rows):
+            partial, stream = _inputs(rows, seed=800 + i)
+            ref = group.all_reduce(partial.clone()).float() * PROBE_SCALE
+            _, new_stream, _, _ = op(partial, stream, b, fp8_out=False)
+        inputs = _finalize_inputs_with_zeros(rows, seed=900 + i)
+        want = _flydsl_finalize_all_reduce(group, inputs)
+        got = _run_finalize(fin, inputs)
+        torch.cuda.synchronize()
+        assert _equal_bits(got + 0.0, want + 0.0), (rows, world)
+        if op.applies(rows):
+            assert torch.equal(new_stream + 0.0, ref + 0.0), rows
+
+
+def test_attention_falls_back_on_a_small_inbox(group, fin, monkeypatch):
+    """The finalize all-reduce created the shared inbox with its own 8 KB records (as when the attention op was off at
+    model construction); attaching the attention op afterwards keeps the all-reduce + Triton boundary on every rank
+    with one warning, and the finalize all-reduce on that inbox still matches the unfused pair."""
+    from sglang.srt.layers.communication import (
+        muse_spark_attn_all_reduce_boundary as attn_ar,
+    )
+    from sglang.srt.layers.communication.muse_spark_ipc_inbox import MuseSparkIpcInbox
+    from sglang.srt.rocm_muse_spark.finalize_allreduce import (
+        ROW_BYTES,
+        MuseFinalizeAllreduce,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    monkeypatch.setattr(
+        "sglang.srt.layers.communication.muse_spark_ipc_inbox._inbox", None
+    )
+    monkeypatch.setattr(attn_ar, "_instance", None)
+    monkeypatch.setattr(attn_ar, "_unavailable", False)
+    warnings = []
+    monkeypatch.setattr(
+        attn_ar.logger, "warning", lambda msg, *args: warnings.append(msg % args)
+    )
+    small = MuseFinalizeAllreduce(group.cpu_group, device, inbox_row_bytes=ROW_BYTES)
+    assert small.inbox is not fin.inbox and small.inbox.row_bytes == ROW_BYTES
+
+    assert attn_ar.ensure_attn_all_reduce_boundary(group.cpu_group, device) is None
+    assert attn_ar.ensure_attn_all_reduce_boundary(group.cpu_group, device) is None
+    assert len(warnings) == 1 and f"{ROW_BYTES} B records" in warnings[0], warnings
+    assert MuseSparkIpcInbox.existing() is small.inbox
+
+    b = _boundary(probe=False)
+    for i, rows in enumerate([w for w in [32, 160, 512, 8] if small.applies(w)]):
+        partial, stream = _inputs(rows, seed=1000 + i)
+        b.forward(stream, group.all_reduce(partial), branch_dtype=torch.bfloat16)
+        inputs = _finalize_inputs_with_zeros(rows, seed=1100 + i)
+        want = _flydsl_finalize_all_reduce(group, inputs)
+        got = small(*inputs, eps=FIN_EPS, gain=FIN_GAIN)
+        torch.cuda.synchronize()
+        assert _equal_bits(got + 0.0, want + 0.0), rows
 
 
 if __name__ == "__main__":

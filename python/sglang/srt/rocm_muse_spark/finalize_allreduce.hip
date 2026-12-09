@@ -12,8 +12,8 @@
 // -0.0 can come out as +0.0.
 //
 // The data is its own flag (Lamport): inbox records start as the BF16 -0.0 pattern (0x8000), senders map -0.0 to
-// +0.0, readers spin with cache-bypassing volatile loads until no lane holds the sentinel. Each row keeps a call
-// counter and the owner of its previous call (advanced identically on every rank because every rank runs the same
+// +0.0, readers spin with cache-bypassing volatile loads until no lane holds the sentinel. Each row keeps its call
+// count mod 3 and the owner of its previous call (advanced identically on every rank because every rank runs the same
 // shapes); row-call c uses inbox slot c % 3 and resets the whole records the previous row-call left in this rank's
 // inbox (slot (c + 2) % 3, placed by that call's owner), which no peer can write again before this rank's next call.
 // The inbox and the counters are shared with muse_spark_attn_all_reduce_boundary.hip (see muse_spark_ipc_inbox.py),
@@ -46,7 +46,7 @@ struct Args {
     const int32_t* ids;      // [M, 8] global expert ids
     uint4* out;              // [M, 4096] bf16
     Peers peers;
-    int32_t* row_state;      // [max_rows][2]: row-call count, owner of the previous row-call (-1 before the first)
+    int32_t* row_state;      // [max_rows][2]: call count mod 3, owner of the previous row-call (-1 before the first)
     int32_t local_start;
     int32_t num_local;
     float eps;
@@ -123,9 +123,9 @@ __device__ __forceinline__ void reset_record(const Args& a, rsrc_t my, uint32_t 
 extern "C" __global__ void __launch_bounds__(256) muse_finalize_allreduce(Args a) {
     const int r = blockIdx.x;
     const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
-    const uint32_t call = (uint32_t)a.row_state[2 * r];
+    const uint32_t slot = (uint32_t)a.row_state[2 * r];
     const int prev_owner = a.row_state[2 * r + 1];
-    const uint32_t slot = call % 3u, prev = (call + 2u) % 3u;
+    const uint32_t prev = (slot + 2u) % 3u;
     // a one-shot row is summed by every rank: each counts as its owner (for the inbox reset below)
     const int owner = a.oneshot ? a.rank : r / (a.rows / NR);
     __shared__ float sums[TOPK * 4];
@@ -255,7 +255,7 @@ extern "C" __global__ void __launch_bounds__(256) muse_finalize_allreduce(Args a
     }
     wg_barrier();  // every wave has read row_state[r] before it advances
     if (tid == 0) {
-        a.row_state[2 * r] = (int32_t)(call + 1u);
+        a.row_state[2 * r] = (int32_t)((slot + 1u) % 3u);
         a.row_state[2 * r + 1] = owner;
     }
 }

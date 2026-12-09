@@ -170,13 +170,16 @@ class MuseFinalizeAllreduce:
                 shutil.rmtree(os.path.dirname(co), ignore_errors=True)
             self._module = module
             self._k = _Kernel(module, "muse_finalize_allreduce")
+            row_bytes = max(ROW_BYTES, inbox_row_bytes)
             self.inbox = MuseSparkIpcInbox.get_or_create(
-                cpu_group,
-                self.rank,
-                self.nr,
-                self.max_rows,
-                max(ROW_BYTES, inbox_row_bytes),
+                cpu_group, self.rank, self.nr, self.max_rows, row_bytes
             )
+            if self.inbox is None:
+                raise ValueError(
+                    MuseSparkIpcInbox.existing().misfit(
+                        cpu_group, self.rank, self.nr, self.max_rows, row_bytes
+                    )
+                )
 
     def applies(self, rows: int) -> bool:
         return (

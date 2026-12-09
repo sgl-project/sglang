@@ -14,7 +14,7 @@ import torch.distributed as dist
 from sglang.kernels.ops.communication import muse_spark_attn_all_reduce_boundary as k
 from sglang.srt.environ import envs
 from sglang.srt.layers.communication.muse_spark_ipc_inbox import MuseSparkIpcInbox
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_gfx95_supported
 
 logger = logging.getLogger(__name__)
@@ -26,19 +26,21 @@ class AttnAllReduceBoundaryUnavailable(RuntimeError):
     pass
 
 
-def enabled_for(tp_world_size: int) -> bool:
-    """TP4 on gfx950 with the custom all-reduce allowed. TP8 is off until it is validated end to end."""
+def enabled() -> bool:
+    """TP4 on gfx950 with the custom all-reduce allowed. TP8 is off until it is validated end to end. The rank count
+    is the TP group's, the group the shared IPC inbox spans."""
     return (
         _ENABLED
         and is_gfx95_supported()
         and not get_exec().comm.disable_custom_all_reduce
-        and tp_world_size == 4
+        and get_parallel().tp_group.world_size == 4
     )
 
 
-def inbox_row_bytes(tp_world_size: int) -> int:
-    """Record bytes this op needs in the shared IPC inbox at ``tp_world_size`` (0 when it is off)."""
-    return k.ROW_BYTES if enabled_for(tp_world_size) else 0
+def inbox_row_bytes() -> int:
+    """Record bytes this op needs in the shared IPC inbox (0 when it is off); the MoE finalize all-reduce, which
+    creates the inbox at model construction, sizes its records with this."""
+    return k.ROW_BYTES if enabled() else 0
 
 
 def boundary_supported(boundary) -> bool:
@@ -54,8 +56,8 @@ class MuseSparkAttnAllReduceBoundary:
     issue the same sequence of calls to both.
 
     Construction is collective over ``cpu_group`` and creates the inbox if no one has; call it at load, outside graph
-    capture. Raises AttnAllReduceBoundaryUnavailable on every rank when the kernel fails to build or load on any
-    rank."""
+    capture. Raises AttnAllReduceBoundaryUnavailable on every rank when, on any rank, the kernel fails to build or load
+    or the existing inbox is too small for it."""
 
     def __init__(self, cpu_group, device: torch.device, max_rows: int = k.MAX_ROWS):
         self.rank = dist.get_rank(group=cpu_group)
@@ -69,6 +71,11 @@ class MuseSparkAttnAllReduceBoundary:
                 error = f"hipcc failed: {e.stderr.strip()[-400:]}"
             except (OSError, RuntimeError, ValueError) as e:
                 error = str(e)
+            inbox = MuseSparkIpcInbox.existing()
+            if error is None and inbox is not None:
+                error = inbox.misfit(
+                    cpu_group, self.rank, self.nr, self.max_rows, k.ROW_BYTES
+                )
             errors = [None] * self.nr
             dist.all_gather_object(errors, error, group=cpu_group)
             failed = [(i, e) for i, e in enumerate(errors) if e is not None]
@@ -116,7 +123,7 @@ def ensure_attn_all_reduce_boundary(
         except AttnAllReduceBoundaryUnavailable as e:
             _unavailable = True
             logger.warning(
-                "Muse attention all-reduce + boundary kernel unavailable (%s); "
+                "Muse attention all-reduce + boundary unavailable (%s); "
                 "keeping the all-reduce + Triton attention boundary",
                 e,
             )

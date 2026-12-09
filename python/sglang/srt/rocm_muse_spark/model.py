@@ -1196,7 +1196,7 @@ class MuseSpark1xMoE(nn.Module):
             finalize_allreduce.ensure_finalize_allreduce(
                 get_parallel().tp_group.cpu_group,
                 torch.device("cuda", torch.cuda.current_device()),
-                inbox_row_bytes=attn_ar_boundary.inbox_row_bytes(self.tp_size),
+                inbox_row_bytes=attn_ar_boundary.inbox_row_bytes(),
             )
             if _FINALIZE_AR_PUSH
             and _is_rocm()
@@ -2114,7 +2114,7 @@ def _attach_attn_all_reduce_boundary(layers) -> None:
     """Route every layer's attention all-reduce + boundary to the fused kernel when all of them qualify (collective
     and allocating: at load, never under graph capture)."""
     tp = get_parallel().tp_group
-    if not attn_ar_boundary.enabled_for(tp.world_size) or not all(
+    if not attn_ar_boundary.enabled() or not all(
         layer.self_attn.tp_size == tp.world_size
         and attn_ar_boundary.boundary_supported(layer._fused_attn_boundary)
         for layer in layers

@@ -3,8 +3,8 @@
 //
 // One NT-thread block per token row r of an M-row batch (M a multiple of NR). The all-reduce is finalize_allreduce.hip's
 // Lamport protocol (inbox records start as the BF16 -0.0 pattern, senders map -0.0 to +0.0 in partials and sums,
-// readers spin with cache-bypassing loads while any BF16 of a 16-byte record is -0.0; per-row call counter and previous
-// owner, slot c % 3; counters and inbox shared with finalize_allreduce.hip, see muse_spark_ipc_inbox.py): two-stage
+// readers spin with cache-bypassing loads while any BF16 of a 16-byte record is -0.0; per-row call count mod 3 and
+// previous owner; counters and inbox shared with finalize_allreduce.hip, see muse_spark_ipc_inbox.py): two-stage
 // rows go to their owner row_owner(r), which sums and pushes the sum back; one-shot rows go to every rank. Every sum is FP32 in rank order 0..NR-1 with one BF16 rounding, the order of aiter's
 // cross_device_reduce_1stage / _2stage, so the reduced row is bitwise aiter's (a -0.0 in a partial is added as +0.0
 // and a -0.0 sum comes out +0.0, on every rank alike).
@@ -44,7 +44,7 @@ struct Args {
     const float* alpha;      // [H]
     const float* beta;       // [H]
     Peers peers;
-    int32_t* row_state;      // [max_rows][2]: row-call count, owner of the previous row-call (-1 before the first)
+    int32_t* row_state;      // [max_rows][2]: call count mod 3, owner of the previous row-call (-1 before the first)
     float post_eps;
     float pre_eps;
     int32_t rank;
@@ -167,9 +167,9 @@ __device__ __forceinline__ int row_owner(int r, int m, int g) {
 extern "C" __global__ void __launch_bounds__(NT) muse_attn_allreduce_boundary(Args a) {
     __shared__ float red[3][NW];
     const int r = blockIdx.x;
-    const uint32_t call = (uint32_t)a.row_state[2 * r];
+    const uint32_t slot = (uint32_t)a.row_state[2 * r];
     const int prev_owner = a.row_state[2 * r + 1];
-    const uint32_t slot = call % 3u, prev = (call + 2u) % 3u;
+    const uint32_t prev = (slot + 2u) % 3u;
     const int owner = a.oneshot ? a.rank : row_owner(r, a.rows, a.group);
 
     uint4 mine[CH];
@@ -309,7 +309,7 @@ extern "C" __global__ void __launch_bounds__(NT) muse_attn_allreduce_boundary(Ar
     }
     wg_barrier();  // every wave has read row_state[r] before it advances
     if (threadIdx.x == 0) {
-        a.row_state[2 * r] = (int32_t)(call + 1u);
+        a.row_state[2 * r] = (int32_t)((slot + 1u) % 3u);
         a.row_state[2 * r + 1] = owner;
     }
 }
