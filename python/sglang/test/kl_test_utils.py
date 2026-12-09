@@ -261,6 +261,7 @@ def test_input_output_logprobs_match_prefill_cache_hit_helper(
     max_samples=None,
     max_new_tokens=8192,
     trust_remote_code=False,
+    max_prompt_tokens=DEFAULT_PROMPT_TOKENS,
 ):
     server_info = requests.get(base_url + "/server_info").json()
     if server_info["disable_radix_cache"]:
@@ -272,6 +273,7 @@ def test_input_output_logprobs_match_prefill_cache_hit_helper(
         num_samples = max_samples
     input_ids = get_input_ids(
         tokenizer_path=model_name,
+        max_prompt_tokens=max_prompt_tokens,
         num_samples=num_samples,
         trust_remote_code=trust_remote_code,
     )
