@@ -174,8 +174,8 @@ class TestDecodeRetractionBackup(CustomTestCase):
         return cache, pools, event
 
     def test_partial_release_retry_preserves_slots_and_restore_event(self):
-        """Reset and restore completion must resume after the last successful free."""
-        for mode in ("reset", "finish"):
+        """Each cleanup owner must resume after the last successful side-pool free."""
+        for mode in ("reset", "finish", "direct"):
             with self.subTest(mode=mode):
                 cache, pools, event = self._partially_released_backup()
                 kv = SimpleNamespace(restore_done_event=event)
@@ -184,6 +184,9 @@ class TestDecodeRetractionBackup(CustomTestCase):
                     if mode == "finish"
                     else cache._discard_restore_backups
                 )
+                if mode == "direct":
+                    _, backup = cache._pending_restore_backups.pop()
+                    release = lambda: cache.discard_kv_cache_backup(backup)
                 side = pools[PoolName.INDEXER]
                 free = side.free
                 attempts = 0
@@ -201,10 +204,16 @@ class TestDecodeRetractionBackup(CustomTestCase):
                     self.assertEqual(pools[PoolName.KV].available_size(), 2)
                     self.assertEqual(pools[PoolName.SWA].available_size(), 2)
                     self.assertEqual(side.available_size(), 1)
-                    self.assertEqual(len(cache._pending_restore_backups), 1)
+                    self.assertEqual(
+                        len(cache._pending_restore_backups),
+                        0 if mode == "direct" else 1,
+                    )
                     if mode == "finish":
                         self.assertIs(kv.restore_done_event, event)
-                    release()
+                    if mode == "direct":
+                        cache._discard_restore_backups()
+                    else:
+                        release()
                 if mode == "finish":
                     self.assertIsNone(kv.restore_done_event)
                 self.assertEqual(cache._pending_restore_backups, [])
@@ -214,20 +223,6 @@ class TestDecodeRetractionBackup(CustomTestCase):
                     self.assertEqual(
                         torch.unique(pool.alloc(pool.size)).numel(), pool.size
                     )
-
-    def test_reset_reclaims_a_failed_direct_backup_discard(self):
-        """Reset must retry partial releases even when no restore event was queued."""
-        cache, pools, _ = self._partially_released_backup()
-        _, backup = cache._pending_restore_backups.pop()
-        side = pools[PoolName.INDEXER]
-        with patch.object(side, "free", side_effect=RuntimeError("side release")):
-            with self.assertRaisesRegex(RuntimeError, "side release"):
-                cache.discard_kv_cache_backup(backup)
-        cache._discard_restore_backups()
-        self.assertEqual(cache._backup_release_progress, {})
-        for pool in pools.values():
-            self.assertEqual(pool.available_size(), pool.size)
-            self.assertEqual(torch.unique(pool.alloc(pool.size)).numel(), pool.size)
 
     def test_host_receive_dense_subclass_checks_actual_buffer_geometry(self):
         class DensePool(MHATokenToKVPool):
