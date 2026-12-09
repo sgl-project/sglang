@@ -1348,7 +1348,8 @@ class CPUGraphRunner:
             return False
         if getattr(forward_batch, "return_pooled_hidden_states", False):
             return False
-        if getattr(forward_batch, "lora_ids", None):
+        lora_ids = getattr(forward_batch, "lora_ids", None)
+        if lora_ids and any(lora_id is not None for lora_id in lora_ids):
             return False
         return True
 

@@ -1339,6 +1339,12 @@ class TestCPUGraph(CustomTestCase):
         self.assertEqual(executed_with_skip_guard, [False])
 
         captured_forward_batch.return_logprob = False
+        captured_forward_batch.lora_ids = [None, None]
+        executed_with_skip_guard.clear()
+        runner.skip_guard_eval_on_replay = True
+        runner.execute(forward_batch)
+        self.assertEqual(executed_with_skip_guard, [True])
+
         captured_forward_batch.lora_ids = ["lora_a"]
         executed_with_skip_guard.clear()
         runner.execute(forward_batch)
