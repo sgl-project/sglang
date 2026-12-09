@@ -639,6 +639,11 @@ class TestHybridSWAConfigurator(CustomTestCase):
                 "torch._utils._element_size",
                 side_effect=lambda dtype: 2 if dtype == torch.bfloat16 else 1,
             ),
+            # The real check also requires CUDA, which the CPU runner lacks.
+            patch(
+                "sglang.srt.model_executor.pool_configurator.is_float4_e2m1fn_x2",
+                side_effect=lambda dtype: dtype == torch.float4_e2m1fn_x2,
+            ),
             patch(
                 "sglang.srt.layers.quantization.fp4_kv_cache_quant_method."
                 "get_kv_cache_quant_method",
