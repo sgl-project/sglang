@@ -151,8 +151,11 @@ class TestHostIndexKScaleMirror(unittest.TestCase):
                 index_head_dim=INDEX_HEAD_DIM,
                 kv_cache_dim=KV_CACHE_DIM,
             )
+        # 1:1 ratio without an explicit host_token_capacity so the host
+        # reserves its padding page exactly like the device pool (the test
+        # asserts page-for-page shape equality).
         host = MLATokenToKVPoolHost(
-            device_pool=device_pool,
+            device_pool._mla_buffer_info(),
             host_to_device_ratio=1.0,
             host_size=0,
             page_size=PAGE_SIZE,
@@ -161,9 +164,10 @@ class TestHostIndexKScaleMirror(unittest.TestCase):
             # production path always uses (npu/utils.py).
             layout="page_first_kv_split",
             pin_memory=False,
-            device="cpu",
-            allocator_type="default",
-            override_kv_cache_dim=device_pool.kv_cache_dim,
+            device_capacity_tokens=device_pool.size,
+            start_layer=device_pool.start_layer,
+            end_layer=device_pool.start_layer + device_pool.layer_num,
+            target_layer_num=device_pool.layer_num,
         )
         self.assertIsNotNone(host.index_k_scale_buffer)
         # The host mirror is page-first (page, layer, ...) — the same
