@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.logprob_test_utils import finalized
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()  # must precede imports that transitively pull sgl_kernel
@@ -202,6 +203,7 @@ class TestTrainerExactLogprobsCPU(CustomTestCase):
                     get_logits_fn=lambda states, *a, **kw: states,
                     logits_metadata=meta,
                 )
+                res = finalized(res)
                 label = f"chunk_size={chunk_size}"
                 _assert_fp32_bits_equal(
                     self, res.token_logprobs, expected_tokens, label

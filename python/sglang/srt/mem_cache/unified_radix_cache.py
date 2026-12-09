@@ -1732,14 +1732,21 @@ class UnifiedRadixCache(BasePrefixCache):
     def maybe_hand_to_session(self, req: Req) -> None:
         self.session.take(req)
 
-    def free_kv_row(self, kv: ReqKvInfo, ranges: list[tuple[int, int]]) -> None:
+    def free_kv_row(
+        self,
+        kv: ReqKvInfo,
+        ranges: list[tuple[int, int]],
+        *,
+        rotation_base: Optional[int] = None,
+    ) -> None:
         # A restore's host-to-device copy may still be writing this row's
         # pages; they must not return to the allocator before it finishes.
         self._finish_restore(kv)
         if len(self.window_slots()) > 1:
+            # Window pools never run under logical-page KV sharding.
             self.kv_storage().free_row(kv, ranges)
         else:
-            super().free_kv_row(kv, ranges)
+            super().free_kv_row(kv, ranges, rotation_base=rotation_base)
 
     def claim_kv_row(self, req: Req) -> bool:
         if (
@@ -5120,6 +5127,14 @@ class UnifiedRadixCache(BasePrefixCache):
             return False
         return comp._mamba_host_only_checkpoint()
 
+    def _anchor_lacks_mamba_state(self, node_id: NodeId) -> bool:
+        return (
+            self._mamba_host_only_checkpoint()
+            and not self.tree_core.is_root(node_id)
+            and self.tree_core.get_component_device_value(node_id, ComponentType.MAMBA)
+            is None
+        )
+
     def _init_mamba_path_cap_counts_host(self) -> None:
         """Let the per-path Mamba state cap count and free host copies; a no-op
         without a cap (checkpoints level 3) or a Mamba host pool in cache mode."""
@@ -5142,7 +5157,8 @@ class UnifiedRadixCache(BasePrefixCache):
         params: InitLoadBackParams,
     ) -> Optional[tuple[int, NodeId]]:
         """None means admission retries without committing a load: buffer
-        mode, or a host-only anchor whose previous load-back is still in flight."""
+        mode, a host-only anchor whose previous load-back is still in flight,
+        or a refused load-back whose device anchor has no state to extend from."""
         if self.buffer_pipeline is not None:
             return self.buffer_pipeline.init_load_back(params)
         best_match_node_id = params.best_match_node
@@ -5173,6 +5189,7 @@ class UnifiedRadixCache(BasePrefixCache):
             ):
                 return None
             if self.load_back(best_match_node_id, mem_quota, req=req):
+                req.load_back_refusals = 0
                 new_indices = self.tree_core.collect_full_device_indices(
                     best_match_node_id, last_best_match_device_node_id
                 )
@@ -5185,6 +5202,13 @@ class UnifiedRadixCache(BasePrefixCache):
                     best_match_node_id,
                 )
                 return len(new_indices), best_match_node_id
+            # A refused load-back falls back to the device anchor and extends from
+            # its device Mamba state. A non-root anchor without one (host-only
+            # checkpoints) would extend from zeros, so admission retries instead;
+            # past LOAD_BACK_REFUSAL_LIMIT the request matches from root.
+            if self._anchor_lacks_mamba_state(last_best_match_device_node_id):
+                req.load_back_refusals += 1
+                return None
 
         return 0, last_best_match_device_node_id
 
@@ -5395,6 +5419,8 @@ class UnifiedRadixCache(BasePrefixCache):
         writes late-layer window KV only for an extend's tail rows, so a matched
         prefix may lack it; a streaming turn borrowing its own record has it.
         """
+        if not self.supports_prefix_sharing():
+            return 0
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_triton,
         )

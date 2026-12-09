@@ -2304,6 +2304,7 @@ class TestDeclaredParts(CustomTestCase):
             supports_mamba=lambda: False,
             supports_prefix_sharing=lambda: True,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
             evict_for_alloc=lambda *args, **kwargs: EvictResult(),
         )
@@ -3463,6 +3464,11 @@ class TestDeclaredParts(CustomTestCase):
                 StateSlotStrategy(
                     extra_buffer=True, overlap=True, lazy=True, skip_decode_lock=True
                 ),
+                3,
+                1,
+            ),
+            (
+                StateSlotStrategy(extra_buffer=True, overlap=True, lazy=True),
                 4,
                 1,
             ),

@@ -293,8 +293,6 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_GPQA(TestNpuAccuracyMultiNodePdSepTestCa
                 **mooncake_envs,
             },
             "router_args": [
-                "--policy",
-                "round_robin",
                 "--request-timeout-secs",
                 7200,
                 "--disable-circuit-breaker",
