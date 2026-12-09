@@ -58,7 +58,8 @@ class Session:
         self.close_on_finish: bool = False
         self._inflight: bool = False
         # rid of a finished turn -> (where its output starts in the session's
-        # tokens, how long that output is).
+        # tokens, its length). Valid because a streaming turn never rewrites
+        # committed tokens (it refuses replace, drop_previous_output, offset > 0).
         self._turn_outputs: Dict[str, Tuple[int, int]] = {}
         # Token-array lengths of last_req as of its finish_req. The share path
         # appends speculatively beyond these; only finish_req confirms them, so
@@ -185,16 +186,6 @@ class Session:
     ):
         assert req.session_params is not None
         session_params = req.session_params
-        if self._forks(session_params):
-            return self.create_fork_req(
-                req,
-                tokenizer=tokenizer,
-                vocab_size=vocab_size,
-                eos_token_ids=eos_token_ids,
-                disagg_mode=disagg_mode,
-                req_factory=req_factory,
-                dllm_config=dllm_config,
-            )
 
         last_req = None
         abort = False
@@ -219,6 +210,16 @@ class Session:
             abort_message = (
                 "Prompt readouts (token_indices_to_pool, multi_item_delimiter_indices) "
                 "are not supported with sessions."
+            )
+        elif self.streaming and (session_params.offset or 0) < 0:
+            return self._create_fork_req(
+                req,
+                tokenizer=tokenizer,
+                vocab_size=vocab_size,
+                eos_token_ids=eos_token_ids,
+                disagg_mode=disagg_mode,
+                req_factory=req_factory,
+                dllm_config=dllm_config,
             )
         elif session_params.share_history and not self.streaming:
             abort = True
@@ -387,20 +388,11 @@ class Session:
             filler_seed=req.filler_seed,
         )
 
-    def _forks(self, session_params) -> bool:
-        """Whether a request forks this session instead of appending a turn to
-        it: a streaming session's request with a negative offset."""
-        return self.streaming and (session_params.offset or 0) < 0
-
     def _fork_point(self, session_params) -> Tuple[Optional[str], int]:
         """Where in the session's tokens a fork continues from, or why it cannot:
         ``-offset`` tokens before the end of finished turn ``rid``'s output."""
-        if (
-            session_params.replace
-            or session_params.drop_previous_output
-            or session_params.share_history
-        ):
-            # Its KV enters the prefix cache like any sessionless request's.
+        if session_params.drop_previous_output or session_params.share_history:
+            # A fork's KV enters the prefix cache like any sessionless request's.
             return "A fork takes only a session's id, rid and offset.", 0
         if not self.turns:
             return "Session has no finished turn to fork from.", 0
@@ -429,22 +421,20 @@ class Session:
             + last_req.output_ids[: end - self.committed_origin_len]
         )
 
-    def create_fork_req(
+    def _create_fork_req(
         self,
         req: TokenizedGenerateReqInput,
+        *,
         tokenizer,
         vocab_size: int,
-        eos_token_ids=None,
-        disagg_mode: Optional[DisaggregationMode] = None,
-        req_factory: Callable[..., Req] = Req,
-        dllm_config=None,
-    ):
-        """A one-off request that continues from a finished turn of this
-        streaming session without becoming one of its turns (`_fork_point`). It
-        copies the session's tokens up to that point and takes its own view of
-        the media, then runs like any sessionless request, so the session goes
-        on while it runs."""
-        assert req.session_params is not None and self._forks(req.session_params)
+        eos_token_ids,
+        disagg_mode: Optional[DisaggregationMode],
+        req_factory: Callable[..., Req],
+        dllm_config,
+    ) -> Req:
+        """A sessionless request that continues from a finished turn
+        (`_fork_point`) with a copy of the session's tokens and its own view of
+        the media, so the session goes on while it runs."""
         abort_message, end = self._fork_point(req.session_params)
         input_ids = input_ids_unpadded = req.input_ids
         mm_inputs = None
@@ -452,17 +442,16 @@ class Session:
             [last_req] = self.turns.values()
             self._strip_bos_token(req, tokenizer)
             input_ids = self._tokens_through(last_req, end) + req.input_ids
-            # With media, a turn's unpadded ids are its own input only, not the
-            # session's, so the fork's are its own input too.
+            # Padding gave a media turn new ids, so its unpadded ids do not line
+            # up with ``end``; the fork's unpadded ids are its own input only.
             input_ids_unpadded = (
                 input_ids
                 if last_req.origin_input_ids_unpadded is last_req.origin_input_ids
                 else req.input_ids
             )
             try:
-                # Media the fork brings merge onto the session's cut at ``end``.
                 mm_inputs = last_req.multimodal_inputs_through(
-                    end=end, fork_len=end if req.mm_inputs else len(input_ids)
+                    end=end, fork_len=len(input_ids)
                 )
             except ValueError as error:
                 abort_message = str(error)

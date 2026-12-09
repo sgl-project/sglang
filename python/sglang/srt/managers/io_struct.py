@@ -159,9 +159,9 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # spliced into the accumulated context at this position instead of being
     # appended at the end (i.e. ``context[:offset] + new_tokens``).
     # A streaming session takes only a negative offset, which forks it: the
-    # request continues from finished turn `rid` (default: the latest) with that
-    # many tokens dropped from the end of the turn's output, and sends only the
-    # tokens to add. It runs outside the session, which goes on meanwhile.
+    # request continues from finished turn `rid` (default: the latest) minus that
+    # many tokens of its output, sends only the tokens to add, and runs outside
+    # the session.
     offset: Optional[int] = None
     # Unsupported: a request that sets it is rejected. The field keeps the
     # positional (array_like) wire layout of the fields after it.

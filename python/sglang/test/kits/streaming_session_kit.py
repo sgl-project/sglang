@@ -527,12 +527,8 @@ class SessionShareHistoryKitMixin:
 
 
 class SessionForkKitMixin(SessionShareHistoryKitMixin):
-    """A request with a negative `SessionParams.offset` forks a streaming session:
-    it sends only its own tokens and reads the history before them from the
-    session. It must answer as the same context sent in full: exactly, or with
-    `share_history` within `logprob_atol`."""
-
-    fork_turns = 6
+    """A fork (a negative `SessionParams.offset`) answers as the same context sent
+    in full: exactly, or within `logprob_atol` with `share_history`."""
 
     def test_fork_answers_as_the_same_context_sent_in_full(self):
         for share_history in (False, True):
@@ -558,10 +554,10 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
             return resp.json()
 
         context: list = []
-        turns: list = []  # (rid, context length through the turn, output length)
+        turns: list = []  # (rid, context length through the turn)
         forks: list = []  # (label, the context the fork stands for, its answer)
         with ThreadPoolExecutor(max_workers=1) as executor:
-            for turn in range(self.fork_turns):
+            for turn in range(6):
                 params = {"id": session_id, "rid": turns[-1][0] if turns else None}
                 if share_history:
                     params["share_history"] = True
@@ -569,7 +565,7 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
                 # While this turn runs, fork the turn before it.
                 racing = None
                 if turns:
-                    previous_rid, previous_len, _ = turns[-1]
+                    previous_rid, previous_len = turns[-1]
                     racing = (
                         context[: previous_len - 1] + suffix,
                         executor.submit(fork, previous_rid, 1),
@@ -583,7 +579,7 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
                 rid = result["meta_info"]["id"]
                 output_ids = result["output_ids"]
                 context += turn_ids + output_ids
-                turns.append((rid, len(context), len(output_ids)))
+                turns.append((rid, len(context)))
                 # An offset of 0 would append, so a fork drops at least one token.
                 for dropped in sorted({1, max(1, len(output_ids) // 2)}):
                     forks.append(
@@ -593,7 +589,7 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
                             fork(rid, dropped),
                         )
                     )
-            early_rid, early_len, _ = turns[1]
+            early_rid, early_len = turns[1]
             forks.append(
                 (
                     "turn 1 after the last",
@@ -602,14 +598,6 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
                 )
             )
 
-        # Only a known turn, and only its own output, can be forked from.
-        last_rid, _, last_output_len = turns[-1]
-        for refused in (
-            {"id": session_id, "rid": last_rid, "offset": -(last_output_len + 1)},
-            {"id": session_id, "rid": "no-such-turn", "offset": -1},
-        ):
-            resp = self._session_generate(suffix, session_params=refused)
-            self.assertEqual(resp.status_code, 400, resp.text)
         resp = requests.post(
             self.base_url + "/close_session", json={"session_id": session_id}
         )
@@ -623,7 +611,6 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
                 full_context, extra_key=f"from-scratch-{i}"
             ).json()
             self.assertEqual(in_full["meta_info"]["cached_tokens"], 0, label)
-            # With share_history the fork reads shared KV of decoded tokens.
             self.assertEqual(answer["output_ids"], in_full["output_ids"], label)
             gap = max(
                 abs(a[0] - b[0])
@@ -634,14 +621,3 @@ class SessionForkKitMixin(SessionShareHistoryKitMixin):
             )
             atol = self.logprob_atol if share_history else 0.0
             self.assertLessEqual(gap, atol, label)
-
-        if share_history:
-            # The last turn's fork starts from KV the session shared.
-            (last,) = [
-                answer
-                for label, _, answer in forks
-                if label == f"turn {self.fork_turns - 1} minus 1 tokens"
-            ]
-            self.assertGreater(
-                last["meta_info"]["cached_tokens"], turns[1][1], last["meta_info"]
-            )

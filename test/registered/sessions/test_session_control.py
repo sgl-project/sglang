@@ -781,10 +781,8 @@ class TestSessionControlMrope(CustomTestCase):
                 )
 
     def test_fork_after_an_image_turn(self):
-        """A fork of a streaming session that holds images answers as the same
-        context sent in full: its M-RoPE positions cover its own tokens, and none
-        of a later turn's image. An image the fork brings continues the
-        positions of the context it forks from."""
+        """Forks of an image session, from its latest turn, from an earlier one,
+        and with an image of their own, answer as the context sent in full."""
         images = self._images()
         suffix = "<|im_end|>\n<|im_start|>user\nAnd its shape?<|im_end|>\n<|im_start|>assistant\n"
         salt = uuid.uuid4().hex

@@ -3885,7 +3885,7 @@ class Scheduler(
                 req_factory=partial(self._create_generation_req, recv_req),
                 dllm_config=self.dllm_config,
             )
-            if self.enable_session_radix_cache and req.session is not None:
+            if self.enable_session_radix_cache:
                 req.session_generation = self.tree_cache.ensure_session_generation(
                     session_id
                 )

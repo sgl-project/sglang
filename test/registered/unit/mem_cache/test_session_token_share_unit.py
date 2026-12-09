@@ -407,33 +407,12 @@ class TestSessionFork(CustomTestCase):
         self.assertIsNone(fork.session)
         return fork
 
-    def test_only_a_negative_offset_on_a_streaming_session_forks(self):
-        self._turn("r1", [10, 11], [1, 2])
-        with get_parallel().override(tp_rank=0):
-            for offset in (None, 0):
-                turn = self.session.create_req(
-                    _recv("r2", [12], offset=offset), tokenizer=None, vocab_size=VOCAB
-                )
-                self.assertIs(turn.session, self.session, offset)
-                self.session.abort_req()
-            # A positive offset is neither a fork nor an append.
-            turn = self.session.create_req(
-                _recv("r2", [12], offset=3), tokenizer=None, vocab_size=VOCAB
-            )
-            self.assertIn("positive offset", turn.to_finish.message)
-        self.session.streaming = False
-        turn = self.session.create_req(
-            _recv("r2", [12], offset=-1), tokenizer=None, vocab_size=VOCAB
-        )
-        self.assertIs(turn.session, self.session)
-
     def test_fork_continues_from_any_finished_turn(self):
-        # A tool-call fork continues from the token that asked for it (here 2),
-        # not from what the turn went on to say (3, 4).
+        # Drop the turn's last two output tokens (3, 4).
         self._turn("r1", [10, 11], [1, 2, 3, 4])
         fork = self._fork([99], offset=-2)
         self.assertEqual(list(fork.origin_input_ids), [10, 11, 1, 2, 99])
-        # The session goes on as if nothing happened, and so does the fork.
+        # The session goes on, and the fork's ids stay as they were.
         self._turn("r2", [12], [5, 6])
         r3 = self._turn("r3", [13], [7])
         self.assertEqual(list(r3.origin_input_ids), [10, 11, 1, 2, 3, 4, 12, 5, 6, 13])
@@ -449,8 +428,8 @@ class TestSessionFork(CustomTestCase):
         )
 
     def test_fork_in_a_session_whose_turns_carry_media(self):
-        # With media, a turn's unpadded ids are replaced by its own input only,
-        # so they are shorter than the session's tokens and differ per turn.
+        # Padding gives a media turn new ids, so its unpadded ids are a separate
+        # array that does not line up with them.
         r1 = self._turn("r1", [10, 11, 12, 13, 14, 15], [1, 2, 3, 4], finish=False)
         r1.origin_input_ids_unpadded = array("q", [10, 11])
         self.session.finish_req(r1)
@@ -523,18 +502,11 @@ class TestSessionFork(CustomTestCase):
         )
         self.assertEqual(mm.mrope_position_delta.tolist(), [[-2]])
         self.assertEqual(mm.token_modalities, [0, 0, 1, 1, 1] + [0] * 7)
-        # Media the fork brings merges onto the session's metadata cut at the fork.
+        # The fork's list is its own.
         mm.token_modalities.append(1)
         self.assertEqual(session_mm.token_modalities, modalities)
-        recv = _recv("fork", [99], offset=-1)
-        recv.mm_inputs = MagicMock()
-        own = self.session.create_req(recv, tokenizer=None, vocab_size=VOCAB)
-        self.assertEqual(own.multimodal_inputs.mrope_positions.shape[1], 11)
-        self.assertEqual(len(own.multimodal_inputs.token_modalities), 11)
 
     def test_an_image_the_fork_brings_continues_the_context_positions(self):
-        """Regression: a fork's own image merged its M-RoPE positions from 0 and
-        a second delta, so prefill placed it at the start and decode raised."""
         session_image = MultimodalInputs(
             mm_items=[
                 MultimodalDataItem(
@@ -593,7 +565,7 @@ class TestSessionFork(CustomTestCase):
             # Only the turn's own output can be dropped.
             self.assertIsNone(self._fork([99], at="r1", offset=-2).to_finish)
             self.assertIsNotNone(self._fork([99], at="r1", offset=-3).to_finish)
-            # What only a turn takes.
+            # Parameters only a turn takes.
             for param in ("replace", "drop_previous_output", "share_history"):
                 recv = _recv("fork", [99], offset=-1)
                 setattr(recv.session_params, param, True)

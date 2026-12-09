@@ -1029,9 +1029,8 @@ class Req(ReqDllmMixin):
         self._append_mm_after_context(image_inputs)
 
     def _append_mm_after_context(self, image_inputs):
-        """Append media that follow context this request did not send (a
-        session's history, or the cut a fork continues from): the position table
-        and per-token modalities continue the context's instead of restarting."""
+        """Append media after context this request did not send (a session's
+        history, or a fork's cut), continuing its positions and modalities."""
         if self.multimodal_inputs is not None:
             # Branches and aborted turns must leave the parent's metadata intact.
             self.multimodal_inputs = dataclasses.replace(self.multimodal_inputs)
@@ -1091,11 +1090,9 @@ class Req(ReqDllmMixin):
     def multimodal_inputs_through(
         self, *, end: int, fork_len: int
     ) -> Optional[MultimodalInputs]:
-        """The media of this request's context before token ``end``, for a
-        request forked there whose ids are ``fork_len`` long. The fork owns the
-        container, its items and its per-token metadata and shares only the
-        feature tensors, so neither side's release or later appends reach the
-        other. ``end`` must not fall inside a media item."""
+        """The media before token ``end``, for a request forked there whose ids
+        are ``fork_len`` long. The view owns its container, items and per-token
+        metadata and shares only feature tensors."""
         mm = self.multimodal_inputs
         if mm is None:
             return None
@@ -1107,8 +1104,8 @@ class Req(ReqDllmMixin):
         view = dataclasses.replace(mm, mm_items=items)
         view.mrope_position_delta_repeated_cache = None
         view.mrope_position_delta_device_cache = None
-        # Per-token metadata past ``end`` is the session's, and a sessionless
-        # request gets no session tail fill: cover the fork's own ids as text.
+        # A sessionless request gets no session tail fill: cover the fork's own
+        # ids as text.
         if mm.mrope_positions is not None:
             kept = mm.mrope_positions[:, :end]
             next_position = kept.max() + 1 if kept.numel() else 0
@@ -1130,7 +1127,7 @@ class Req(ReqDllmMixin):
     def _mm_item_through(
         self, *, item: MultimodalDataItem, end: int
     ) -> Optional[MultimodalDataItem]:
-        """``item`` as a fork at ``end`` holds it, or None when it lies past ``end``."""
+        """A copy of ``item`` sharing its feature, or None if it lies past ``end``."""
         if item.offsets and item.offsets[0][0] >= end:
             return None
         if item.offsets and item.offsets[-1][1] >= end:
