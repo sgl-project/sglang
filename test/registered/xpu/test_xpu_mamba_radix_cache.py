@@ -1,20 +1,34 @@
 import unittest
 
 import requests
+from transformers import AutoTokenizer
 
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.server_fixtures.default_fixture import DefaultServerBase
 
 register_xpu_ci(est_time=360, suite="extra-test-1-gpu-xpu")
 
-PROMPT = list(range(1000, 1384))
-FOLLOW_UP = list(range(2000, 2032))
+# Natural-language prompt (>384 tokens so it spans multiple 128-token pages)
+# rather than synthetic token-ID ranges, whose flat high-entropy distribution
+# can flip greedy argmax on 1-ULP bf16 differences between cold and warm runs.
+PROMPT_TEXT = (
+    "You are a helpful assistant. Please summarize the key properties of "
+    "relational databases, including ACID transactions, indexing with B-trees, "
+    "query planning, normalization, and isolation levels. "
+) * 14
+FOLLOW_UP_TEXT = "\nNow list the four ACID properties in order: 1."
 XPU_ARGS = ["--device", "xpu", "--attention-backend", "intel_xpu"]
 
 
 class MambaRadixCacheXPUMixin:
     expected_page_size = 128
     expected_strategy = "extra_buffer"
+
+    def _get_prompt_ids(self):
+        tokenizer = AutoTokenizer.from_pretrained(self.model)
+        prompt = tokenizer.encode(PROMPT_TEXT)
+        follow_up_suffix = tokenizer.encode(FOLLOW_UP_TEXT, add_special_tokens=False)
+        return prompt, follow_up_suffix
 
     def _generate(self, input_ids):
         response = requests.post(
@@ -38,13 +52,14 @@ class MambaRadixCacheXPUMixin:
         self.assertEqual(info["mamba_radix_cache_strategy"], self.expected_strategy)
 
     def test_follow_up_turn_hits_cache_and_matches_cold_output(self):
+        prompt, follow_up_suffix = self._get_prompt_ids()
         self._flush()
-        first = self._generate(PROMPT)
-        follow_up = PROMPT + first["output_ids"] + FOLLOW_UP
+        first = self._generate(prompt)
+        follow_up = prompt + first["output_ids"] + follow_up_suffix
         self._flush()
         cold = self._generate(follow_up)
         self._flush()
-        self._generate(PROMPT)
+        self._generate(prompt)
         warm = self._generate(follow_up)
         self.assertGreater(warm["meta_info"]["cached_tokens"], 0)
         self.assertEqual(warm["output_ids"], cold["output_ids"])
