@@ -556,6 +556,119 @@ class TestDPShutdownVote(CustomTestCase):
         self.assertTrue(info.any_shutting_down)
 
 
+class TestDPDecodingBatchSize(CustomTestCase):
+    """Post-step decoding batch size rides col 15 of MLPSyncBatchInfo, sanitizes
+    elastic all-reduce retiree garbage, and stays None when gather is skipped."""
+
+    @staticmethod
+    def _info(*, num_dp_ranks: int, decoding_bs: int) -> dp_attn.MLPSyncBatchInfo:
+        return dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=num_dp_ranks,
+            tp_size=1,
+            cp_size=1,
+            num_tokens=1,
+            num_tokens_for_logprob=1,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=False,
+            local_forward_mode=ForwardMode.DECODE.value,
+            decoding_bs=decoding_bs,
+        )
+
+    def test_decoding_bs_column_and_finalize_local(self):
+        info = self._info(num_dp_ranks=1, decoding_bs=7)
+        self.assertEqual(info._get_local_tensor(device="cpu")[15].item(), 7)
+        self.assertEqual(info._get_fallback_tensor(device="cpu")[15].item(), 0)
+        info.finalize_local()
+        self.assertEqual(info.max_decoding_bs, 7)
+
+    def test_elastic_all_reduce_sanitizes_retiree_garbage(self):
+        for bogus in ((1 << 30) + 1, -5):
+            with self.subTest(bogus=bogus):
+                info = self._info(num_dp_ranks=2, decoding_bs=4)
+
+                def fake_all_reduce(tensor, op, group, bogus=bogus):
+                    rows = tensor.view(2, -1)
+                    rows[1] = rows[0].clone()
+                    rows[1, 15] = bogus
+
+                with (
+                    patch.object(dist, "get_rank", return_value=0),
+                    patch.object(dist, "all_reduce", side_effect=fake_all_reduce),
+                    patch.object(
+                        dp_attn,
+                        "get_parallel",
+                        return_value=SimpleNamespace(
+                            tp_group=SimpleNamespace(
+                                active_ranks_cpu=torch.ones(2, dtype=torch.int64)
+                            )
+                        ),
+                    ),
+                ):
+                    info.all_gather(device="cpu", group=object(), use_all_reduce=True)
+                self.assertEqual(info.max_decoding_bs, 4)
+
+    def test_skip_all_gather_leaves_multi_dp_max_bs_none(self):
+        tbo_preparer = Mock()
+        tbo_preparer.prepare_all_gather.return_value = (True, ForwardMode.DECODE.value)
+        dp_bs = dp_attn.DPDecodingBatchSize(5)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=lambda: 5,
+            spec_info=None,
+            reqs=[SimpleNamespace(rid=f"r-{i}", seqlen=1) for i in range(5)],
+            seq_lens_cpu=None,
+            dp_balance_stats=None,
+        )
+        with (
+            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(True),
+            patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
+            patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
+            patch.object(
+                dp_attn,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    num_dp_ranks=2,
+                    attn_dp_size=2,
+                    pp_size=1,
+                    attn_tp_size=1,
+                    attn_cp_size=1,
+                    dwdp_size=1,
+                    tp_group=SimpleNamespace(
+                        device_group=object(),
+                        device="cpu",
+                        cpu_group=object(),
+                        active_ranks_cpu=torch.ones(2, dtype=torch.int64),
+                    ),
+                ),
+            ),
+            patch.object(dp_attn, "check_cuda_graph_backend", return_value=False),
+            patch.object(
+                dp_attn,
+                "get_schedule",
+                return_value=SimpleNamespace(
+                    runs_ahead_of_forwards=False, disable_overlap_schedule=True
+                ),
+            ),
+        ):
+            dp_attn.prepare_mlp_sync_batch_raw(
+                batch,
+                model_runner=SimpleNamespace(
+                    prefill_cuda_graph_runner=None,
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                    model_config=object(),
+                ),
+                get_idle_batch=Mock(),
+                disable_cuda_graph=True,
+                require_mlp_tp_gather=True,
+                offload_tags=set(),
+                decoding_bs=dp_bs,
+            )
+        self.assertIsNone(dp_bs.max_bs)
+
+
 class TestDPStepCounter(CustomTestCase):
     """A step that every attention-DP rank launches together gets the same id
     on every rank, from that step's MLP-sync gather."""
@@ -784,6 +897,7 @@ def _exchange_worker(rank, world, port, out_q):
                     ),
                     drain_state=(rank + round_idx) % 8,
                     last_step_id=10 * rank + round_idx,
+                    decoding_bs=5 + rank + round_idx,
                 )
                 local = info._get_local_tensor(device="cpu")
                 reference = torch.zeros(sub * local.numel(), dtype=torch.int64)
@@ -815,6 +929,7 @@ def _exchange_worker(rank, world, port, out_q):
                         info.any_shutting_down,
                         info.tp0_info_cpu[:, 12].tolist(),
                         info.tp0_info_cpu[:, 13].tolist(),
+                        info.max_decoding_bs,
                     )
                 )
     finally:
@@ -860,9 +975,9 @@ class TestSyncRowExchangeGloo(CustomTestCase):
         for sub in _EXCHANGE_WORLDS:
             for round_idx in range(_EXCHANGE_ROUNDS):
                 for rank in range(sub):
-                    same, tokens, pairs, graph, stop, drain, step_ids = results[
-                        (sub, round_idx, rank)
-                    ]
+                    same, tokens, pairs, graph, stop, drain, step_ids, max_dec = (
+                        results[(sub, round_idx, rank)]
+                    )
                     self.assertTrue(
                         same, f"world {sub} round {round_idx} rank {rank} differs"
                     )
@@ -880,6 +995,8 @@ class TestSyncRowExchangeGloo(CustomTestCase):
                     self.assertEqual(drain, [(r + round_idx) % 8 for r in range(sub)])
                     # Every rank's last step id, likewise.
                     self.assertEqual(step_ids, [10 * r + round_idx for r in range(sub)])
+                    # Max decoding batch size across DP ranks reaches every rank.
+                    self.assertEqual(max_dec, 5 + (sub - 1) + round_idx)
 
 
 if __name__ == "__main__":
