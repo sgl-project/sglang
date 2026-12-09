@@ -553,13 +553,21 @@ class Step5AttnBackend(AttentionBackend):
             dtype=torch.int32,
             device=self.req_to_token_pool.req_to_token.device,
         )
-        return self._build_decode_metadata(fb, valid_rows=valid_rows)
+        history_bound = self.context_len
+        if fb.seq_lens_cpu is not None:
+            history_bound = min(int(fb.seq_lens_cpu.max()), history_bound)
+        return self._build_decode_metadata(
+            fb,
+            valid_rows=valid_rows,
+            score_width=max(1, triton.cdiv(history_bound, self.region_size)),
+        )
 
     def _build_decode_metadata(
         self,
         fb: ForwardBatch,
         *,
         valid_rows: torch.Tensor,
+        score_width: int,
         graph_workspace: Step5SelectionWorkspace | None = None,
     ) -> Step5IndexerMetadata:
         plan, row_to_req, positions = Step5CompressionPlan.for_decode(
@@ -575,7 +583,7 @@ class Step5AttnBackend(AttentionBackend):
             plan=plan,
             row_to_req=row_to_req,
             positions=positions,
-            score_width=triton.cdiv(self.context_len, self.region_size),
+            score_width=score_width,
             selection_workspace=(
                 None
                 if graph_workspace is None
@@ -608,6 +616,7 @@ class Step5AttnBackend(AttentionBackend):
         self.forward_metadata = self._build_decode_metadata(
             forward_batch,
             valid_rows=self._graph_valid_rows,
+            score_width=triton.cdiv(self.context_len, self.region_size),
             graph_workspace=self._graph_workspace,
         )
         self._cuda_graph_metadata[forward_batch.batch_size] = self.forward_metadata
@@ -704,6 +713,7 @@ class Step5AttnBackend(AttentionBackend):
         save_kv_cache: bool = True,
         *,
         index_selection: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        out: torch.Tensor,
     ) -> torch.Tensor:
         if save_kv_cache:
             self.token_to_kv_pool.set_kv_buffer(
@@ -723,7 +733,7 @@ class Step5AttnBackend(AttentionBackend):
             packed=packed,
             counts=counts,
             lengths=lengths,
-            out=torch.empty_like(q),
+            out=out,
             scale=layer.scaling,
             region_size=self.region_size,
         )

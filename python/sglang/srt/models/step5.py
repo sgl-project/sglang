@@ -567,6 +567,7 @@ class Step5Attention(nn.Module):
             kwargs["index_selection"] = self.indexer(
                 hidden_states[:num_tokens], positions[:num_tokens], metadata
             )
+            kwargs["out"] = output[:num_tokens].view_as(q[:num_tokens])
         batch_view = copy.copy(forward_batch)
         batch_view.out_cache_loc = forward_batch.out_cache_loc[:num_tokens]
         result = backend.forward(
@@ -578,7 +579,8 @@ class Step5Attention(nn.Module):
             save_kv_cache=True,
             **kwargs,
         )
-        output[:num_tokens].copy_(result.reshape(num_tokens, -1))
+        if not self.is_dsa:
+            output[:num_tokens].copy_(result.reshape(num_tokens, -1))
         output[num_tokens:].zero_()
 
 
