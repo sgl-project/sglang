@@ -95,7 +95,6 @@ sgl-eval run gsm8k \\
 
   // No speculative axis: the server rejects speculative decoding for LFM3.
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "arc_b" ? {} : deltas,
     // Both variants are served at TP=1 in the cells; TP=2 is verified on the
     // text model.
     attention: {
@@ -473,7 +472,7 @@ sgl-eval run gsm8k \\
     },
 
     // ====================================================================
-    // Intel Arc Pro B-Series (BMG / arc_b) — TP=1 native XPU recipes
+    // Intel Arc Pro B-Series (BMG) - TP=1, BF16
     // ====================================================================
     {
       match: { hw: "arc_b", variant: "1.7b", quant: "bf16", strategy: "balanced", nodes: "single" },
