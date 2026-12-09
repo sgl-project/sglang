@@ -7,6 +7,7 @@ from sglang.kernels.ops.attention.dsa.index_k_norm_store import (
 )
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     _quantize_k_cache_store_body,
+    quantize_k_cache_store_plan,
 )
 
 
@@ -293,17 +294,18 @@ def indexer_front(
     q8 = torch.empty(query.shape, device=query.device, dtype=torch.float8_e4m3fn)
     weights = torch.empty((tokens, heads, 1), device=query.device, dtype=torch.float32)
     num_q_blocks = triton.cdiv(tokens * heads, 32)
-    kv_args, kv_kw, kv_progs = [query] * 5 + [0, 0, 0], {}, 0
-    if mla_kv_store is not None:
-        from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
-            quantize_k_cache_store_plan,
+    if mla_kv_store is None:
+        # HAS_KV=False never reads the KV store's pointers and strides
+        kv_args, kv_constexprs, kv_programs = [query] * 5 + [0, 0, 0], {}, 0
+    else:
+        kv_args, kv_constexprs, kv_programs = quantize_k_cache_store_plan(
+            **mla_kv_store
         )
-
-        kv_args, kv_kw, kv_progs = quantize_k_cache_store_plan(**mla_kv_store)
-    if num_q_blocks + key_tokens + kv_progs == 0:
+    num_programs = num_q_blocks + key_tokens + kv_programs
+    if num_programs == 0:
         return q8, weights
     flat = kv_cache.reshape(-1)
-    _indexer_front_kernel[(num_q_blocks + key_tokens + kv_progs,)](
+    _indexer_front_kernel[(num_programs,)](
         query,
         gate,
         q8,
@@ -329,9 +331,9 @@ def indexer_front(
         D=128,
         PAGE=64,
         TOK_STRIDE=132,
-        HAS_KV=kv_progs > 0,
         Q_STRIDE_T=query.stride(0),
-        **kv_kw,
+        HAS_KV=kv_programs > 0,
+        **kv_constexprs,
         num_stages=0 if scale_fmt is not None else 2,
     )
     return q8, weights

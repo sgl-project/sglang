@@ -338,7 +338,7 @@ def quantize_k_cache_store_plan(
     reserved_skip_index: int = 0,
     dcp_world_size: int = 1,
     dcp_rank: int = 0,
-):
+) -> tuple[list, dict[str, int], int]:
     """``(args, constexprs, programs)`` of the one-launch fp8_ds_mla store, for
     ``_quantize_k_cache_store_kernel`` or another kernel that runs its body."""
     k_nope = k_nope.squeeze(1) if k_nope.ndim == 3 else k_nope
@@ -378,7 +378,7 @@ def quantize_k_cache_store_plan(
         k_nope.stride(0),
         k_rope.stride(0),
     ]
-    kw = dict(
+    constexprs = dict(
         KV_BLOCKS=blocks,
         KV_ROW_STRIDE=row_stride,
         KV_PAGE_SIZE=page_size,
@@ -391,7 +391,7 @@ def quantize_k_cache_store_plan(
         KV_DCP_RANK=dcp_rank,
         KV_DCP_WORLD=dcp_world_size,
     )
-    return args, kw, num_tokens * blocks
+    return args, constexprs, num_tokens * blocks
 
 
 def quantize_k_cache_store(
@@ -408,26 +408,27 @@ def quantize_k_cache_store(
     Rows whose loc is ``reserved_skip_index`` or another DCP rank's are skipped,
     as ``set_mla_kv_buffer_kernel`` skips them.
     """
-    args, kw, progs = quantize_k_cache_store_plan(
+    args, constexprs, num_programs = quantize_k_cache_store_plan(
         kv_buffer, loc, k_nope, k_rope, **kwargs
     )
-    if progs == 0:
+    if num_programs == 0:
         return
-    _quantize_k_cache_store_kernel[(progs // kw["KV_BLOCKS"], kw["KV_BLOCKS"])](
+    blocks = constexprs["KV_BLOCKS"]
+    _quantize_k_cache_store_kernel[(num_programs // blocks, blocks)](
         *args,
-        ROW_STRIDE=kw["KV_ROW_STRIDE"],
-        PAGE_SIZE=kw["KV_PAGE_SIZE"],
-        PAGE_STRIDE=kw["KV_PAGE_STRIDE"],
-        NUM_NOPE_BLOCKS=kw["KV_NOPE_BLOCKS"],
+        ROW_STRIDE=constexprs["KV_ROW_STRIDE"],
+        PAGE_SIZE=constexprs["KV_PAGE_SIZE"],
+        PAGE_STRIDE=constexprs["KV_PAGE_STRIDE"],
+        NUM_NOPE_BLOCKS=constexprs["KV_NOPE_BLOCKS"],
         GROUP_SIZE=128,
-        DIM_NOPE=kw["KV_DIM_NOPE"],
-        DIM_ROPE=kw["KV_DIM_ROPE"],
-        NOPE_PART_BYTES=kw["KV_NOPE_PART_BYTES"],
+        DIM_NOPE=constexprs["KV_DIM_NOPE"],
+        DIM_ROPE=constexprs["KV_DIM_ROPE"],
+        NOPE_PART_BYTES=constexprs["KV_NOPE_PART_BYTES"],
         FP8_MIN=torch.finfo(torch.float8_e4m3fn).min,
         FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,
-        SCALE_UE8M0=kw["KV_UE8M0"],
-        DCP_RANK=kw["KV_DCP_RANK"],
-        DCP_WORLD_SIZE=kw["KV_DCP_WORLD"],
+        SCALE_UE8M0=constexprs["KV_UE8M0"],
+        DCP_RANK=constexprs["KV_DCP_RANK"],
+        DCP_WORLD_SIZE=constexprs["KV_DCP_WORLD"],
     )
 
 
