@@ -158,9 +158,16 @@ def prefill_filter_topk(
     cand = torch.empty((rows, SLAB), dtype=torch.int64, device=device)
     cnt = torch.empty((rows,), dtype=torch.int32, device=device)
     score.sample(
-        q_fp8, kv_fp8, kv_scale, weights, ks, ke, sample, SAMPLE_STRIDE,
+        q_fp8,
+        kv_fp8,
+        kv_scale,
+        weights,
+        ks,
+        ke,
+        sample,
+        SAMPLE_STRIDE,
         _splits(blocks, slots),
-    )  # fmt: skip
+    )
     select.threshold(sample, ks, ke, thr, cnt, n_kv, SAMPLE_STRIDE, topk, sigmas)
     if splits is None:
         splits = _splits(blocks, n_kv)

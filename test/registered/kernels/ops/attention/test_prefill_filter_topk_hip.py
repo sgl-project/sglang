@@ -211,9 +211,16 @@ def test_short_rows_get_an_infinite_threshold():
     thr = torch.empty(rows, device="cuda")
     cnt = torch.full((rows,), 9, dtype=torch.int32, device="cuda")
     filter_topk._select_module().threshold(
-        sample, ks, ke, thr, cnt, keys, filter_topk.SAMPLE_STRIDE, TOPK,
+        sample,
+        ks,
+        ke,
+        thr,
+        cnt,
+        keys,
+        filter_topk.SAMPLE_STRIDE,
+        TOPK,
         filter_topk.SIGMAS,
-    )  # fmt: skip
+    )
     short = torch.tensor(lengths, device="cuda") <= TOPK
     assert bool((thr[short] == float("inf")).all())
     # the 30000-key row's sample is large enough for a finite threshold

@@ -672,9 +672,16 @@ def filter_topk(
 
     kv, scale = kv_fp8
     filter_hip.prefill_filter_topk(
-        q.contiguous(), weights.contiguous(), kv, scale, ks, ke,
-        indexer.index_topk, out, offsets,
-    )  # fmt: skip
+        q.contiguous(),
+        weights.contiguous(),
+        kv,
+        scale,
+        ks,
+        ke,
+        indexer.index_topk,
+        out,
+        offsets,
+    )
 
 
 def tp_split_topk_rows(
