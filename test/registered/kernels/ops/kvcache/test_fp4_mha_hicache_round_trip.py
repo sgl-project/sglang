@@ -91,8 +91,8 @@ def _fill_random(buffers):
 
 
 def _transfers(host, pool, io_backend, host_pages, device_pages, *, write_back):
-    # Same placement as the controller: kernel IO reads host indices on the
-    # GPU except for the staged write-back, direct IO reads them on the CPU.
+    # Same placement as the controller: kernel IO reads host indices on the GPU,
+    # except the staged write-back; direct IO reads them on the CPU.
     on_cpu = io_backend == "direct" or (write_back and host.can_use_write_back_jit)
     return [
         L2Transfer(
@@ -108,23 +108,30 @@ def _transfers(host, pool, io_backend, host_pages, device_pages, *, write_back):
     ]
 
 
-def _check_host_scales(host, before):
-    # get_page_buffer_meta hands L3 storage the scale page at these coordinates.
-    for evicted, host_pages, _ in BATCHES:
-        for name, host_scales in (
+def _host_scale_pages(host):
+    # [page, layer, scale page bytes] views; get_page_buffer_meta hands L3 these pages.
+    return {
+        name: scales.transpose(0, 1) if host.layout == "layer_first" else scales
+        for name, scales in (
             ("k_scale", host.k_scale_host),
             ("v_scale", host.v_scale_host),
-        ):
+        )
+    }
+
+
+def _check_host_scales(host, before, host_before):
+    written = [p for _, host_pages, _ in BATCHES for p in host_pages]
+    others = [p for p in range(host.page_num) if p not in written]
+    for name, pages in _host_scale_pages(host).items():
+        assert torch.equal(pages[others], host_before[name][others]), (
+            f"host {name}: stray write outside {written}"
+        )
+        for evicted, host_pages, _ in BATCHES:
             for layer_id, device_scales in enumerate(before[name]):
                 want = device_scales[_rows(evicted, host.page_size, "cuda")]
-                got = (
-                    host_scales[layer_id, host_pages]
-                    if host.layout == "layer_first"
-                    else host_scales[host_pages, layer_id]
-                )
-                assert torch.equal(got, want.reshape(len(evicted), -1).cpu()), (
-                    f"host {name} layer {layer_id}: pages {evicted} -> {host_pages}"
-                )
+                assert torch.equal(
+                    pages[host_pages, layer_id], want.reshape(len(evicted), -1).cpu()
+                ), f"host {name} layer {layer_id}: pages {evicted} -> {host_pages}"
 
 
 def _check_device(buffers, before, page_size):
@@ -172,12 +179,22 @@ def test_fp4_pages_restore_into_other_slots(
             "v_scale": pool.v_scale_buffer,
         }
         before = _fill_random(buffers)
+        host_before = {
+            name: pages.clone() for name, pages in _host_scale_pages(host).items()
+        }
         engine = L2TransferEngine(io_backend)
         for evicted, host_pages, _ in BATCHES:
             engine.submit_device_to_host(
-                _transfers(host, pool, io_backend, host_pages, evicted, write_back=True)
+                _transfers(
+                    host=host,
+                    pool=pool,
+                    io_backend=io_backend,
+                    host_pages=host_pages,
+                    device_pages=evicted,
+                    write_back=True,
+                )
             ).finish_event.synchronize()
-        _check_host_scales(host, before)
+        _check_host_scales(host, before, host_before)
 
         for layers in buffers.values():
             for buf in layers:
@@ -185,7 +202,12 @@ def test_fp4_pages_restore_into_other_slots(
         for _, host_pages, restored in BATCHES:
             engine.submit_host_to_device(
                 _transfers(
-                    host, pool, io_backend, host_pages, restored, write_back=False
+                    host=host,
+                    pool=pool,
+                    io_backend=io_backend,
+                    host_pages=host_pages,
+                    device_pages=restored,
+                    write_back=False,
                 ),
                 transfer_layer_id_max=LAYER_NUM,
             ).finish_event.synchronize()
