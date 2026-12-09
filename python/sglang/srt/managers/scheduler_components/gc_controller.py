@@ -82,7 +82,7 @@ class GCController:
     def on_cache_reset(self) -> None:
         if self._freeze_on_idle_secs > 0 or self._freeze_after_batches > 0:
             gc.unfreeze()
-        if self._batch_froze:
+        if self._freeze_after_batches > 0:
             # The unfrozen heap lands in the oldest generation, which collect(1)
             # never reaches; a flush runs with empty queues, so collect and refreeze.
             gc.collect()

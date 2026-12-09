@@ -88,11 +88,11 @@ class TestGCController(CustomTestCase):
                 self.assertLessEqual(self.gc_ops.get_freeze_count.call_count, 1)
 
     def test_cache_reset_refreezes_at_once_and_keeps_the_schedule(self):
-        """With M=0 the next freeze can be N batches away, so a reset refreezes."""
+        """The next scheduled freeze can be N batches away, so a reset refreezes."""
         with self.subTest("before the first freeze"):
             freezer = self._freezer(freeze_after_batches=4, freeze_every_batches=2)
             freezer.on_cache_reset()
-            self.assertEqual(self._gc_calls(), [call.unfreeze()])
+            self.assertEqual(self._gc_calls(), _FULL)
             self.assertEqual(self._schedule(freezer, range(1, 7)), ([4, 6], []))
         with self.subTest("M=0"):
             freezer = self._freezer(freeze_after_batches=3)
