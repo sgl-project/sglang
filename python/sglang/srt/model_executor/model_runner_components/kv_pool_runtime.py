@@ -129,8 +129,11 @@ def compute_post_capture_kv_resize(
     # (PrefillCudaGraphRunner.can_run_graph), so a mamba-like model's prefill
     # does not fall back to eager and the measured worst-shape transient covers
     # it; Full prefill graphs have fixed request slots that batches can exceed.
+    # A PD decode worker runs no prefill forward: transferred requests enter as
+    # PREBUILT batches and retracted ones restore their KV from the host.
     mamba_prefill_eager_tail = (
         mambaish_config(model_runner.model_config) is not None
+        and get_disagg().disaggregation_mode != "decode"
         and get_exec().graph.cuda_graph_config.prefill.backend != Backend.BREAKABLE
     )
     if eager_decode_gap or mamba_prefill_eager_tail:

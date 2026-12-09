@@ -38,6 +38,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
         prefill_backend=Backend.BREAKABLE,
         eager_gap=False,
         unreplayable=(),
+        disaggregation_mode="null",
     ):
         config = MemoryPoolConfig(max_total_num_tokens=1024)
         pool = Mock(post_capture_backed_bytes=_BACKED_GB * _GIB, dtype="bfloat16")
@@ -64,7 +65,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
         runner.kv_cache_configurator.resolve_max_num_reqs.return_value = 16
         with (
             get_context().override_server_args(
-                disaggregation_mode="null",
+                disaggregation_mode=disaggregation_mode,
                 cuda_graph_config=CudaGraphConfig(
                     decode=PhaseConfig(backend=Backend.FULL, max_bs=8),
                     prefill=PhaseConfig(backend=prefill_backend, max_bs=16384),
@@ -130,6 +131,18 @@ class TestPostCaptureHeadroom(CustomTestCase):
         self.assertEqual(
             self._budget(mamba=True, prefill_backend=Backend.FULL, transient_gb=1),
             self._expected(_ACTIVATION_RESERVE_GB),
+        )
+
+    def test_pd_decode_worker_reserves_no_prefill_tail(self):
+        """A decode worker runs no prefill forward, whatever its prefill backend."""
+        self.assertEqual(
+            self._budget(
+                mamba=True,
+                prefill_backend=Backend.FULL,
+                transient_gb=1,
+                disaggregation_mode="decode",
+            ),
+            self._expected(1 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB),
         )
 
     def test_unreplayable_worst_shape_keeps_activation_reserve(self):
