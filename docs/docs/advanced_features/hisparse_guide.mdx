@@ -124,6 +124,21 @@ When a model reuses one anchor layer's top-k selection across a run of subsequen
 
 The prefetch is enabled automatically for eligible models (no pipeline parallelism, no speculative decoding) and can be turned off for A/B comparison with `SGLANG_DISABLE_HISPARSE_PREFETCH=1`.
 
+#### Optional UMBP refill in eager decode
+
+On a Linux decode worker with CUDA or ROCm, install a MORI build that provides
+`mori.umbp_sparse`. For an IndexShare MLA model with pipeline parallelism set to
+one and speculative decoding disabled, add `"umbp_refill": {"backend": "file",
+"directory": "/mnt/kv"}` to your existing `--hisparse-config` JSON. Use a
+writable directory on the storage device you want to test. Run with
+`--disable-decode-cuda-graph` to exercise eager refill.
+
+HiSparse seals the shared-index layers' prefill rows on admission. The anchor
+submits those layers' misses, and each consuming layer finishes its own reads
+before attention uses the original slot table. Newly decoded rows and failed
+reads use the host replica. This mode retains the host pool; captured graphs
+use the native copy kernel.
+
 ## Deployment
 
 HiSparse currently requires **PD disaggregation mode** and is enabled only on the **decode instance**.
