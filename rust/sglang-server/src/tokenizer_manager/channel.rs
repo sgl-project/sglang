@@ -5,7 +5,8 @@
 //! `mpsc`/`mpmc`, no shared memory, no serialization beyond the msgpack bytes
 //! the payload already is.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -20,6 +21,37 @@ use crate::message::request::SchedulerRequest;
 pub struct ToSchedulerTx {
     tx: flume::Sender<SchedulerRequest>,
     priority_tx: flume::Sender<SchedulerRequest>,
+    pushed: Arc<PushedCounters>,
+}
+
+/// Cumulative generation requests, and their input tokens, pushed onto the
+/// request ring. The scheduler counts the ones it takes in and publishes that
+/// count in each load snapshot (`total_received_*`), so pushed minus received
+/// is what a snapshot does not show yet, however old it is.
+#[derive(Debug, Default)]
+pub struct PushedCounters {
+    reqs: AtomicU64,
+    tokens: AtomicU64,
+}
+
+impl PushedCounters {
+    /// `(requests, input tokens)` pushed so far.
+    pub fn get(&self) -> (u64, u64) {
+        (
+            self.reqs.load(Ordering::SeqCst),
+            self.tokens.load(Ordering::SeqCst),
+        )
+    }
+
+    fn add(&self, reqs: u64, tokens: u64) {
+        self.reqs.fetch_add(reqs, Ordering::SeqCst);
+        self.tokens.fetch_add(tokens, Ordering::SeqCst);
+    }
+
+    fn sub(&self, reqs: u64, tokens: u64) {
+        self.reqs.fetch_sub(reqs, Ordering::SeqCst);
+        self.tokens.fetch_sub(tokens, Ordering::SeqCst);
+    }
 }
 
 pub struct ToSchedulerRx {
@@ -46,6 +78,24 @@ impl ToSchedulerTx {
     #[inline]
     pub fn try_push(&self, msg: SchedulerRequest) -> bool {
         self.tx.try_send(msg).is_ok()
+    }
+
+    /// [`try_push`](Self::try_push) for a generation request of
+    /// `input_tokens`, counted in [`PushedCounters`]. Counted before the push
+    /// and taken back if it fails, so a count read after a snapshot is never
+    /// behind what that snapshot received.
+    pub fn try_push_generation(&self, msg: SchedulerRequest, input_tokens: u64) -> bool {
+        self.pushed.add(1, input_tokens);
+        let pushed = self.try_push(msg);
+        if !pushed {
+            self.pushed.sub(1, input_tokens);
+        }
+        pushed
+    }
+
+    /// The counters [`try_push_generation`](Self::try_push_generation) adds to.
+    pub fn pushed(&self) -> Arc<PushedCounters> {
+        self.pushed.clone()
     }
 
     /// Reserved, unbounded lane for scheduler cancellation and the one-way
@@ -170,7 +220,11 @@ pub fn to_scheduler(cap: usize) -> (ToSchedulerTx, ToSchedulerRx) {
     let (priority_tx, priority_rx) = flume::unbounded();
     let (wake_tx, wake_rx) = flume::unbounded();
     (
-        ToSchedulerTx { tx, priority_tx },
+        ToSchedulerTx {
+            tx,
+            priority_tx,
+            pushed: Arc::default(),
+        },
         ToSchedulerRx {
             rx,
             priority_rx,
@@ -226,6 +280,20 @@ mod tests {
         // push lands.
         assert!(rx.wait(Duration::from_secs(5)));
         assert_eq!(rx.drain(16).len(), 1);
+    }
+
+    /// A generation push counts its request and tokens; one the full ring
+    /// refuses is not counted, and neither is a plain push.
+    #[test]
+    fn generation_push_counts_only_what_the_ring_takes() {
+        let (tx, rx) = to_scheduler(1);
+        let pushed = tx.pushed();
+        assert!(tx.try_push_generation(msg(b"a"), 7));
+        assert!(!tx.try_push_generation(msg(b"b"), 5));
+        assert_eq!(pushed.get(), (1, 7));
+        rx.drain(1);
+        assert!(tx.try_push(msg(b"control")));
+        assert_eq!(pushed.get(), (1, 7));
     }
 
     #[test]

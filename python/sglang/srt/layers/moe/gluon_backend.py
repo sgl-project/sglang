@@ -78,9 +78,7 @@ def prepare_gluon_moe_weights(experts: torch.nn.Module) -> None:
 def should_use_gluon_moe(layer: torch.nn.Module) -> bool:
     """Return whether Gluon owns this layer, raising instead of falling back."""
 
-    from sglang.srt.layers.moe.utils import get_moe_runner_backend
-
-    if not get_moe_runner_backend().is_gluon():
+    if not layer.moe_runner_backend.is_gluon():
         return False
     if getattr(layer, _BACKEND_ATTR, None) is None:
         raise RuntimeError(

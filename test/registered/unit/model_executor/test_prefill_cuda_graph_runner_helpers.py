@@ -22,7 +22,7 @@ from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _make_pp_buffers_and_registry():
@@ -80,7 +80,10 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
                         return_value=cuda,
                     ),
                     runner._prefill_forward_context(
-                        SimpleNamespace(moe_num_token_non_padded=lambda: None),
+                        SimpleNamespace(
+                            moe_num_token_non_padded=lambda: None,
+                            moe_dp_real_rows=lambda: None,
+                        ),
                         num_tokens=4,
                         raw_num_tokens=2,
                     ),

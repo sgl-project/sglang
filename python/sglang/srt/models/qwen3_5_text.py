@@ -52,12 +52,17 @@ class Qwen3_5ForCausalLM(nn.Module):
     packed_modules_mapping = qwen3_5.Qwen3_5ForCausalLM.packed_modules_mapping
     supported_lora_modules = qwen3_5.Qwen3_5ForCausalLM.supported_lora_modules
 
+    shared_experts_appended_by_layer = True
+
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
-        # The body decides; it is handed this config and quantization verbatim.
         return cls.body_cls.shared_experts_fusion_disable_reason(
             hf_config, quant_config
         )
+
+    @classmethod
+    def num_fusable_shared_experts(cls, hf_config) -> int:
+        return cls.body_cls.num_fusable_shared_experts(hf_config)
 
     def __init__(
         self,

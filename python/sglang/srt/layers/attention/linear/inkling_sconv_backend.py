@@ -41,6 +41,18 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.mamba.inkling_sconv_triton import (
+    HIS_ONES,
+    HIS_PREFIX,
+    HIS_SEQ_MINUS_EXT,
+    HIS_ZEROS,
+    SconvDecodeMetadata,
+    SconvExtendMetadata,
+    SconvMetadataOut,
+    fused_decode_sconv_metadata,
+    fused_extend_sconv_metadata,
+    precompute_helion_extend_metadata,
+)
 from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
     fused_replay_state_indices,
 )
@@ -57,18 +69,6 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardStateSlots,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.models.inkling_common.kernels.sconv import (
-    HIS_ONES,
-    HIS_PREFIX,
-    HIS_SEQ_MINUS_EXT,
-    HIS_ZEROS,
-    SconvDecodeMetadata,
-    SconvExtendMetadata,
-    SconvMetadataOut,
-    fused_decode_sconv_metadata,
-    fused_extend_sconv_metadata,
-    precompute_helion_extend_metadata,
-)
 from sglang.srt.runtime_context import (
     get_exec,
     get_spec,
@@ -648,12 +648,15 @@ class InklingShortConvHybridAttnBackend(ShortConvHybridAttnBackend):
                 self.full_attn_backend.init_forward_metadata_out_graph(
                     forward_batch, in_capture=True
                 )
-            self.full_attn_backend.stage_draft_extend_metadata(forward_batch)
-            self.short_conv_backend._prepare_slot_indices(forward_batch)
+            self.stage_draft_extend_metadata(forward_batch)
         else:
             super().init_forward_metadata_out_graph(
                 forward_batch, in_capture=in_capture
             )
+
+    def stage_draft_extend_metadata(self, forward_batch: ForwardBatch):
+        self.full_attn_backend.stage_draft_extend_metadata(forward_batch)
+        self.short_conv_backend._prepare_slot_indices(forward_batch)
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         if (

@@ -506,7 +506,11 @@ class FlashIndexPool(nn.Module):
         elif mode.is_extend():
             lens = forward_batch.extend_seq_lens.to(torch.int64)
             last = torch.cumsum(lens, 0) - 1
-            seeds = get_attn_backend().prepare_mtp_seed_indices(indices[last], mode)
+            seeds = (
+                get_attn_backend()
+                .resolve(mode)
+                .prepare_mtp_seed_indices(indices[last], mode)
+            )
             capture[: last.shape[0]].copy_(seeds)
 
     def _select(self, layout: "_RowLayout", q_fp8, weights, decode: bool):

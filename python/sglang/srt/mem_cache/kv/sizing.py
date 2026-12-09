@@ -116,39 +116,8 @@ def _fixed_terms(plan, inp, running, strategy):
     return tuple(terms)
 
 
-def _derived_terms(plan, chain_bytes):
-    return tuple(
-        FixedAllocation(
-            name=f"{d.sub_pool}.{d.part.name}",
-            bytes=(
-                chain_bytes
-                // (
-                    plan.sub_pool(d.sub_pool).unit
-                    * plan.sub_pool(d.sub_pool).spec.entry_bytes()
-                )
-            )
-            * d.part.row_bytes,
-        )
-        for d in plan.derived_parts
-    )
-
-
-def _chain_budget(plan, budget, fixed, alignment):
-    # Page-indexed storage spans every physical page of the reserved arena.
-    low, high = 0, max(0, budget - sum(t.bytes for t in fixed)) // alignment
-    while low < high:
-        mid = (low + high + 1) // 2
-        chain = mid * alignment
-        if (
-            chain
-            + sum(t.bytes for t in _derived_terms(plan, chain))
-            + sum(t.bytes for t in fixed)
-            <= budget
-        ):
-            low = mid
-        else:
-            high = mid - 1
-    return low * alignment
+def _chain_budget(budget, fixed, alignment):
+    return max(0, budget - sum(t.bytes for t in fixed)) // alignment * alignment
 
 
 def _window_units(sub_pool, full, inp, running, page):
@@ -277,7 +246,7 @@ def _targets_for_running(
     )
     if frozen is None:
         chain = (
-            _chain_budget(plan, budget, fixed, inp.alignment)
+            _chain_budget(budget, fixed, inp.alignment)
             if explicit_chain is None
             else explicit_chain
         )
@@ -320,7 +289,7 @@ def size_plan(
         chain += sum((inp.state_slots or 0) * s.spec.entry_bytes() for s in states)
         chain += sum(running * s.spec.entry_bytes() for s in plan.requests())
         explicit_chain = chain // inp.alignment * inp.alignment
-        budget = chain + sum(t.bytes for t in (*fixed, *_derived_terms(plan, chain)))
+        budget = chain + sum(t.bytes for t in fixed)
     terms = (
         ()
         if inp.context_len is None
@@ -366,7 +335,6 @@ def size_plan(
         frozen,
     )
     if frozen is None:
-        fixed += _derived_terms(plan, chain)
         if explicit_chain is not None:
             budget = chain + sum(t.bytes for t in fixed)
         scratch_rows, request_rows = running + 1, running + inp.pre_alloc_rows + 1

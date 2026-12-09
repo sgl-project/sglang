@@ -103,13 +103,18 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_PREFILL_ARGS = [
     "--max-running-requests",
     64,
     "--mem-fraction-static",
-    0.82,
+    # 0.82 collapses the profiled KV pool to ~29k tokens (context 27.6k), so
+    # the 125k-token accuracy requests are rejected; keep the 0.84 pool.
+    0.84,
     "--quantization",
     "modelslim",
     "--max-prefill-tokens",
     70000,
+    # attn-dp divides this by 8 -> 4096 tokens per DP rank. The 8192-token
+    # chunk's MoE fp32 upcast needs ~1.9 GiB and OOMs PP1 (only ~1.7 GiB free
+    # at 0.84); 4096 halves that buffer while keeping the KV pool unchanged.
     "--chunked-prefill-size",
-    65536,
+    32768,
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
@@ -219,8 +224,14 @@ class TestNPUDeepSeekV4ProW4A8PDSEPGPQAHigh(TestNpuAccuracyMultiNodePdSepTestCas
 
     def test_npu_deepseek_v4_pro_0813_w4a8_1p1d_32p_l2_host_hit_rate(self):
         """Run the 18k GSP bench; assert_metrics checks the host hit rate"""
-        # 3 groups x 32 prompts share a 16200-token system prompt (18k * 0.9)
-        # plus a 1800-token question, which exceeds L1 so evictions land in L2.
+        # 16 groups share a 16200-token system prompt (18k * 0.9) each, plus a
+        # 1800-token question. Every DP rank keeps its own radix cache, so the
+        # resident prefix set is ~16 * 16200 = 259k tokens, which exceeds the
+        # ~140k-token prefill L1 KV pool (max_total_num_tokens per rank) and
+        # makes LRU evict into L2; the evicted prefixes are read back from host.
+        # Keep input_len at 18k: 3 groups (48.6k tokens) all stay resident in
+        # L1, so the host hit rate stays at 0; longer prompts only add prefill
+        # pressure (21k/24k previously OOMed prefill PP1).
         metrics = run_bench_serving(
             host=self.host,
             port=self.port,
@@ -229,8 +240,8 @@ class TestNPUDeepSeekV4ProW4A8PDSEPGPQAHigh(TestNpuAccuracyMultiNodePdSepTestCas
             input_len=18000,
             output_len=1024,
             max_concurrency=32,
-            gsp_num_groups=3,
-            gsp_prompts_per_group=32,
+            gsp_num_groups=16,
+            gsp_prompts_per_group=16,
             seed=100,
             warmup_requests=16,
             cache_report=True,

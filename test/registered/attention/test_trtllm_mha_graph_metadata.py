@@ -31,7 +31,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 
 # trtllm_mha kernels are sm100-only; run this kernel-unit test on Blackwell.
-register_cuda_ci(est_time=14, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=24, stage="base-b", runner_config="4-gpu-b200")
 
 DEVICE = "cuda"
 PAGE_SIZE = 128
@@ -54,6 +54,7 @@ def make_xqa_backend(monkeypatch):
                 kind=trtllm_mha_backend.KVCacheAttentionAccessKind.PLAIN
             )
         )
+        self.runner_ids = SimpleNamespace(is_fused_draft=False)
 
     monkeypatch.setattr(
         trtllm_mha_backend.FlashInferAttnBackend, "__init__", parent_init

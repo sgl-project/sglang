@@ -2,6 +2,7 @@ import itertools
 
 import torch
 
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_disagg, get_platform
 from sglang.srt.speculative.dspark_components.dspark_verify import TargetVerifyExecutor
@@ -39,12 +40,13 @@ class Inkling2MTPVerifyExecutor(TargetVerifyExecutor):
         )
         assert hidden is not None
         if bs:
-            self.draft_model.store_verify_commit(
-                req_pool_indices=batch.req_pool_indices,
-                verify_hidden=hidden,
-                commit_lens=commit_lens,
-                stride=self.verify_num_draft_tokens,
-            )
+            with draft_model_scope():
+                self.draft_model.store_verify_commit(
+                    req_pool_indices=batch.req_pool_indices,
+                    verify_hidden=hidden,
+                    commit_lens=commit_lens,
+                    stride=self.verify_num_draft_tokens,
+                )
 
 
 class Inkling2MTPWorker(DSparkWorkerV2):
@@ -52,7 +54,8 @@ class Inkling2MTPWorker(DSparkWorkerV2):
         if get_disagg().disaggregation_mode != "null":
             raise ValueError("Inkling2 MTP does not support disaggregated serving")
         super().__init__(*args, **kwargs)
-        self.draft_model.set_block_size(self.query_token_num)
+        with draft_model_scope():
+            self.draft_model.set_block_size(self.query_token_num)
 
     def _resolve_target_embed_tokens(self, target_model):
         return target_model.get_draft_input_embeddings()
@@ -78,7 +81,8 @@ class Inkling2MTPWorker(DSparkWorkerV2):
             if target_window is None or draft_window > target_window:
                 raise ValueError("MTP sliding window must not exceed the target window")
         req_pool = self.model_runner.req_to_token_pool
-        self.draft_model.ensure_propose_staging(req_pool.req_to_token.shape[0])
+        with draft_model_scope():
+            self.draft_model.ensure_propose_staging(req_pool.req_to_token.shape[0])
 
     def _on_prefill_target_hidden(self, batch, target_hidden):
         assert target_hidden is not None
@@ -89,4 +93,5 @@ class Inkling2MTPWorker(DSparkWorkerV2):
             device=target_hidden.device,
         )
         last_rows = target_hidden.index_select(0, last_row_ids - 1)
-        self.draft_model.store_f_rnn(batch.req_pool_indices, last_rows)
+        with draft_model_scope():
+            self.draft_model.store_f_rnn(batch.req_pool_indices, last_rows)

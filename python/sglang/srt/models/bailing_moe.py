@@ -65,6 +65,7 @@ from sglang.srt.layers.multi_gate import (
     create_multi_gate_mm_indices,
     multi_gate_triton_kernel,
 )
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -78,12 +79,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.utils import (
-    apply_qk_norm,
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-    is_non_idle_and_non_empty,
-)
+from sglang.srt.models.utils import is_non_idle_and_non_empty
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import is_cuda
 
@@ -179,6 +175,7 @@ class BailingMoESparseMoeBlock(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.layer_id = layer_id
         self.alt_stream = alt_stream
         self.tp_size = get_parallel().tp_size
@@ -345,8 +342,8 @@ class BailingMoESparseMoeBlock(nn.Module):
         forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
         if (
-            not get_moe_a2a_backend().is_deepep()
-            and not get_moe_a2a_backend().is_ascend_ops()
+            not self.moe_a2a_backend.is_deepep()
+            and not self.moe_a2a_backend.is_ascend_ops()
         ):
             return self.forward_normal(hidden_states, forward_batch)
         else:
@@ -563,7 +560,6 @@ class BailingMoEAttention(nn.Module):
             base=config.rope_parameters["rope_theta"],
             rope_scaling=config.rope_parameters,
         )
-        self.is_mrope_enabled = "mrope_section" in config.rope_parameters
 
         self.attn = RadixAttention(
             self.num_heads,
@@ -572,6 +568,7 @@ class BailingMoEAttention(nn.Module):
             num_kv_heads=self.num_kv_heads,
             layer_id=layer_id,
             prefix=add_prefix("attn", prefix),
+            rotary_emb=self.rotary_emb,
         )
 
         self.alt_stream = alt_stream
@@ -595,32 +592,7 @@ class BailingMoEAttention(nn.Module):
                 head_dim=self.head_dim,
                 alt_stream=self.alt_stream,
             )
-        can_fuse_set_kv = (
-            self.head_dim == self.rotary_emb.rotary_dim
-            and enable_fused_set_kv_buffer(forward_batch)
-            and not self.is_mrope_enabled
-        )
-        q, k = self.rotary_emb(
-            positions,
-            q,
-            k,
-            fused_set_kv_buffer_arg=(
-                create_fused_set_kv_buffer_arg(
-                    value=v,
-                    layer=self.attn,
-                    forward_batch=forward_batch,
-                )
-                if can_fuse_set_kv
-                else None
-            ),
-        )
-        context_layer = self.attn(
-            q,
-            k,
-            v,
-            forward_batch,
-            save_kv_cache=not can_fuse_set_kv,
-        )
+        context_layer = self.attn(q, k, v, forward_batch, positions=positions)
         attn_output, _ = self.dense(context_layer)
         return attn_output
 

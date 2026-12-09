@@ -28,9 +28,6 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 
-# The assembled image VAE (CNN encoder + 2D ViT decoder) is one standard
-# diffusers component weight file, unlike the video VAE's source/ layout.
-IMAGE_VAE_WEIGHTS_NAME = "diffusion_pytorch_model.safetensors"
 # model_index.json ``_minimax_h3.tasks`` names -> the task types the HTTP layer resolves.
 _IMAGE_TASK_TYPES = {"t2i": ModelTaskType.T2I, "edit": ModelTaskType.I2I}
 
@@ -87,13 +84,6 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
     # None disables the canvas: requests then need 32px-aligned sizes and may
     # not set the field.
     min_generation_area: int | None = 2048 * 2048
-
-    def accepts_audio_input(self) -> bool:
-        return False
-
-    @property
-    def requires_audio_output(self) -> bool:
-        return False
 
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         # Automatic layerwise offload, FSDP and compile policies stay separate
@@ -438,7 +428,7 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         raise ValueError("MiniMax H3 image does not support Cache-DiT")
 
 
-__all__ = ["IMAGE_VAE_WEIGHTS_NAME", "MiniMaxH3ImagePipelineConfig"]
+__all__ = ["MiniMaxH3ImagePipelineConfig"]
 
 
 def register():

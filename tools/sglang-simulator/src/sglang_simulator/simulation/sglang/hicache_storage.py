@@ -42,10 +42,11 @@ class MockHiCacheStorage:
         """Simulated storage tracks keys only and does not consume request hints."""
         return False
 
-    # Simulated storage has no rank-keyed objects and owns no router source
-    # (see HiCacheStorage).
+    # Simulated storage has no rank-keyed objects, owns no router source and
+    # publishes no KV events (see HiCacheStorage).
     requires_rank_local_backup = False
     rank_keyed_mha_drafts = False
+    publishes_kv_events = False
 
     def get_kv_hint_source(self) -> Optional[dict]:
         return None

@@ -662,17 +662,11 @@ def post(
         return torch.empty((0, cfg.mult, x.shape[-1]), dtype=x.dtype, device=x.device)
 
     if _is_npu:
-        if cfg.pre_from_prev:
-            if not is_npu_arch35():
-                from sglang.srt.hardware_backend.npu.dsv4.dsv4_mhc import post_torch
-
-                return post_torch(x, residual, post_mix, comb)
+        if cfg.pre_from_prev and is_npu_arch35():
             # V4.1 (A5) CANN mhc_post(x, hRes, hOut, hPost): the residual is
             # the base stream, comb its res-mixing matrix, x the sublayer
             # output and post its post-mix.
             return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post_mix)
-        # DSV4: the sgl_kernel_npu wrapper owns the pre-950 / Ascend 950
-        # (batched) npu_hc_post dispatch.
         from sgl_kernel_npu.operators.hyper_conn import mhc_post_dpskv4
 
         return mhc_post_dpskv4(x, residual, post_mix, comb)
@@ -840,7 +834,8 @@ def _hip_flydsl_mega_mhc(
 def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
     return (
         0 < rows <= DECODE_POST_COMBINE_MAX_ROWS
-        and get_platform().is_blackwell
+        # SM80 runs the kernel with one CTA per row (no clusters).
+        and (get_platform().is_blackwell or get_platform().device_sm == 80)
         and cfg.pre_from_prev
         and cfg.mult == 4
         and cfg.hidden == 5120

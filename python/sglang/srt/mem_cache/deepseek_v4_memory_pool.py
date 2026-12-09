@@ -150,9 +150,17 @@ def is_dspark_spec() -> bool:
 
 def uses_draft_swa_ring() -> bool:
     """Whether the DSpark draft keeps its SWA KV in a per-request ring, so no SWA
-    state is tree-owned under encoder replay. The HIP backend still addresses the
-    draft SWA through the target's paged full-to-SWA mapping."""
-    return get_exec().features.enable_encoder_swa_bounded_replay and not _is_hip
+    state is tree-owned under encoder replay. HIP unified_kv keeps the draft SWA in
+    its own (slot, position) ring instead."""
+    if not get_exec().features.enable_encoder_swa_bounded_replay:
+        return False
+    if _is_hip:
+        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+            is_unified_kv_triton,
+        )
+
+        return not is_unified_kv_triton()
+    return True
 
 
 def get_draft_swa_ring_size(
@@ -234,11 +242,19 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
         )
         if mode == "auto" and not supported:
             return KVLayout.V4, None
-        if not supported or mode == "v41_new":
+        if not supported:
             raise ValueError(
-                "V4.1 KV layouts on HIP require gfx950 with aiter_sparse attention, "
-                "which reads the block-split v41 layout"
+                "V4.1 KV layouts on HIP require gfx950 with aiter_sparse attention"
             )
+        if mode == "v41_new":
+            # read only by aiter's opus mla_sparse_prefill_v41 (opus_v41_attention_hip)
+            from sglang.kernels.ops.attention.dsv4.opus_v41_attention_hip import (
+                aiter_mla_sparse_prefill_v41,
+            )
+
+            aiter_mla_sparse_prefill_v41()
+
+            return KVLayout.V41_NEW, option
         return KVLayout.V41, option
     if mode == "auto" and not is_sm100:
         return KVLayout.V4, None
@@ -1313,7 +1329,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
         if (
             is_draft_worker
-            and not _is_hip
+            and (not _is_hip or uses_draft_swa_ring())
             and self.swa_kv_pool is not None
             and is_dspark_spec()
         ):

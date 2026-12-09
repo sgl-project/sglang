@@ -41,7 +41,7 @@ from sglang.srt.models.qwen2 import Qwen2ForCausalLM
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.sampling.custom_logit_processor import (
     CustomLogitProcessor,
-    output_ids_with_row_prefix,
+    output_ids_with_uncommitted,
 )
 
 logger = logging.getLogger(__name__)
@@ -311,7 +311,7 @@ class LocateAnythingBoxGrammarLogitProcessor(CustomLogitProcessor):
     no-ops — both must be present together.
     """
 
-    supports_row_prefix = True
+    supports_uncommitted_output_ids = True
 
     @classmethod
     def build_sampling_params(cls, config: "LocateAnythingConfig") -> Dict[str, Any]:
@@ -366,7 +366,7 @@ class LocateAnythingBoxGrammarLogitProcessor(CustomLogitProcessor):
             # <box>: a closed <box>...</box> in a few-shot / multi-turn prompt is
             # harmless (last_open finds no open box here), but an unclosed <box>
             # left dangling in the prompt would not be constrained.
-            output_ids = list(output_ids_with_row_prefix(req, params))
+            output_ids = list(output_ids_with_uncommitted(req, params))
 
             # Find the last box_start; if a box_end follows it, no box is open.
             try:

@@ -188,6 +188,9 @@ NIGHTLY_SUITES = {
     HWBackend.MUSA: [
         "nightly-test-1-gpu-musa",
     ],
+    HWBackend.MLU: [
+        "nightly-test-1-mlu",
+    ],
     HWBackend.CPU: [
         "nightly-test-cpu-intel",
     ],
@@ -464,7 +467,7 @@ def main():
         "--nightly",
         action="store_true",
         help=(
-            "Include tests registered with nightly=True (AMD/NPU/XPU/MUSA). "
+            "Include tests registered with nightly=True (AMD/NPU/XPU/MUSA/MLU). "
             "CUDA/CPU scheduled suites are selected by name and take no flag."
         ),
     )

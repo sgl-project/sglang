@@ -33,6 +33,7 @@ get_mm_processor -> TokenSpaceSGLangProcessor
 
 import asyncio
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -68,7 +69,7 @@ from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestMMTokenExpansion(CustomTestCase):
@@ -275,6 +276,7 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
         self.addCleanup(configure_media_url_security, [], 64)
+        allowed_dir = str(Path(__file__).resolve().parent)
         server_args = ServerArgs(
             model_path="dummy",
             model_impl="sglang",
@@ -285,6 +287,7 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
             media_url_max_file_size_mb=7,
             media_url_timeout=3.0,
             allow_local_media_files=False,
+            allowed_local_media_paths=[allowed_dir],
         )
         publish(server_args, role="test")
         configure_media_url_security([], 64)
@@ -293,7 +296,8 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
         )(None, server_args, _bare_tokenizer(), None)
         self.addCleanup(processor.shutdown)
         self.assertEqual(
-            media_url_security_config(), (["media.example.com"], 7, 3.0, False, False)
+            media_url_security_config(),
+            (["media.example.com"], 7, 3.0, False, False, [allowed_dir]),
         )
 
     def test_serving_offsets_come_from_mm_spans(self):

@@ -92,9 +92,10 @@ jobs:
           PRETEND_VERSION: ${{ steps.version.outputs.pretend_version }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          # BUILD_UTLX=1 fails on gfx942-rocm1000 (see docker/rocm.Dockerfile).
           case "$GPU_ARCH" in
-            gfx942-rocm1000) rocm_tag="rocm10-mi30x" ;;
-            gfx950-rocm1000) rocm_tag="rocm10-mi35x" ;;
+            gfx942-rocm1000) rocm_tag="rocm10-mi30x"; build_utlx=0 ;;
+            gfx950-rocm1000) rocm_tag="rocm10-mi35x"; build_utlx=1 ;;
             *)
               echo "Unsupported GPU arch: $GPU_ARCH"
               exit 1
@@ -109,6 +110,7 @@ jobs:
             --build-arg "SGL_BRANCH=${GITHUB_SHA}" \
             --build-arg "BUILD_TYPE=${BUILD_TYPE}" \
             --build-arg "GPU_ARCH=${GPU_ARCH}" \
+            --build-arg "BUILD_UTLX=${build_utlx}" \
             --build-arg ENABLE_MORI=1 \
             --build-arg ENABLE_NIXL=1 \
             --build-arg "SETUPTOOLS_SCM_PRETEND_VERSION=${PRETEND_VERSION}" \

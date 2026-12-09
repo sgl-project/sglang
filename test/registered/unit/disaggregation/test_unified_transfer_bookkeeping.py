@@ -24,6 +24,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.mem_cache.kv.alloc import band as band_mod
 from sglang.srt.mem_cache.kv.alloc import signals as signals_mod
@@ -565,6 +566,78 @@ class TestTransferBookkeeping(CustomTestCase):
         )
         (use,) = allocator.mamba_allocator.usage.transfers()
         self.assertEqual(np.asarray(use.ids).tolist(), [3])
+
+
+class TestCheckStatusMissingRoom(CustomTestCase):
+    """check_status reports an absent room as Failed instead of raising KeyError.
+
+    Regression: a disaggregated decode hit KeyError in check_status when it polled
+    a bootstrap_room already removed from request_status (seen under a racing n>1
+    fan-out). The raw dict lookup escaped the scheduler event loop and killed the
+    whole scheduler; a missing room must poll as Failed so only that one transfer
+    fails.
+    """
+
+    def test_missing_room_polls_failed(self):
+        manager = _Manager()
+        self.assertEqual(manager.check_status(6957026300721322536), KVPoll.Failed)
+
+    def test_present_room_keeps_its_status(self):
+        # The default must not swallow a live status: a registered room still
+        # reports what it holds.
+        manager = _Manager()
+        manager.request_status[5] = KVPoll.Transferring
+        self.assertEqual(manager.check_status(5), KVPoll.Transferring)
+
+
+class TestUnexpectedBootstrapPoll(CustomTestCase):
+    """A sender past the handshake while its request still waits on bootstrap
+    fails that request; the scheduler keeps serving the others."""
+
+    def test_bootstrap_queue_fails_the_request_and_moves_the_rest(self):
+        for unexpected in (KVPoll.Transferring, KVPoll.Success):
+            with self.subTest(poll=unexpected):
+                queue = prefill.PrefillBootstrapQueue.__new__(
+                    prefill.PrefillBootstrapQueue
+                )
+                queue.pp_size = 1
+                queue.room_waiters = {}
+                queue.scheduler_stage_metrics = None
+                queue.scheduler = mock.MagicMock(processed_tokens_counter=0)
+                queue.finalize_bootstrap = mock.Mock(return_value=True)
+                stale, ready = (
+                    FakeReq(rid=rid, disagg_kv_sender=None, time_stats=mock.Mock())
+                    for rid in ("stale", "ready")
+                )
+                queue.queue = IndexedReqList(ListKind.PD_BOOTSTRAP)
+                move([stale, ready], queue.queue)
+                waiting = IndexedReqList(ListKind.WAITING)
+
+                with (
+                    mock.patch.object(
+                        prefill,
+                        "poll_and_all_reduce_attn_cp_tp_group",
+                        return_value=[unexpected, KVPoll.WaitingForInput],
+                    ),
+                    mock.patch.object(
+                        prefill, "should_force_retry", return_value=False
+                    ),
+                ):
+                    moved = queue.move_bootstrapped(waiting)
+
+                self.assertEqual(moved, [ready])
+                self.assertEqual(list(waiting), [ready])
+                queue.scheduler.handle_bootstrap_failure.assert_called_once_with(stale)
+
+    def test_pending_bootstrap_fails_the_request(self):
+        for unexpected in (KVPoll.Transferring, KVPoll.Success):
+            with self.subTest(poll=unexpected):
+                scheduler, req = mock.MagicMock(), FakeReq(rid="stale")
+                finalized = prefill.SchedulerDisaggregationPrefillMixin.handle_pending_bootstrap(
+                    scheduler, req, unexpected
+                )
+                self.assertFalse(finalized)
+                scheduler.handle_bootstrap_failure.assert_called_once_with(req)
 
 
 if __name__ == "__main__":

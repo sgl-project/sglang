@@ -470,7 +470,3 @@ class MambaMixer1(nn.Module):
             state_batch_indices=state_indices,
             out=out_k,
         )
-
-    @property
-    def mamba_type(self) -> str:
-        return "mamba1"

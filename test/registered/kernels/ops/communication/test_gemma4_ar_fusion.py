@@ -259,7 +259,9 @@ def test_final(hidden: int, rows: int):
     out = staged.clone()
     ref_res, _ = _reference(_gather(partial), residual_all, w_a, w_a, scalar)
     all_out = _gather(out)
-    torch.testing.assert_close(out.float(), ref_res.float(), rtol=2e-2, atol=2e-2)
+    # the same residual math as test_site, so the same bound: x one bf16 ulp off from
+    # multimem.ld_reduce moves a = bf16(norm(x)) by up to two ulps, times 0.75
+    torch.testing.assert_close(out.float(), ref_res.float(), rtol=2e-2, atol=5e-2)
     torch.testing.assert_close(residual, out[row0 : row0 + mine])
     for i, other in enumerate(all_out):
         assert torch.equal(other, out), f"out differs on rank {i}"

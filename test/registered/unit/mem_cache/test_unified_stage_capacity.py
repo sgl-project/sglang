@@ -13,7 +13,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # One byte budget, two layer mixes: the first stage holds mostly full
 # attention, the second mostly recurrent state.
@@ -201,7 +201,6 @@ def _request_stage(
     """A scheduler that runs production request intake on ``allocator``."""
     from types import SimpleNamespace as NS
 
-    from sglang.srt.disaggregation.mode import DisaggregationMode
     from sglang.srt.managers.scheduler import Scheduler
 
     s = Scheduler.__new__(Scheduler)
@@ -221,7 +220,7 @@ def _request_stage(
         cache_controller=None,
     )
     s.enable_session_radix_cache = False
-    s.disaggregation_mode = DisaggregationMode.NULL
+    s.enable_unified_cache_external_linker = False
     s.model_config = NS(hf_eos_token_id={1}, vocab_size=128, token_id_vocab_size=128)
     s.metrics_reporter = NS(enable_metrics=False)
     s.tokenizer = s.dllm_config = None

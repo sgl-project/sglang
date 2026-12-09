@@ -80,6 +80,9 @@ pub enum ApiError {
     #[error("bad request: {0}")]
     BadRequest(String),
 
+    #[error("cannot lower this request to /generate: {0}")]
+    OpenAiLowering(&'static str),
+
     #[error("model not found: {0}")]
     ModelNotFound(String),
 
@@ -115,6 +118,11 @@ pub enum ApiError {
         #[source]
         source: anyhow::Error,
     },
+
+    /// The worker closed the connection before answering a PD leg, which the
+    /// proxy must not send again as is; the dispatcher sends a new pair instead.
+    #[error("upstream closed the connection before answering: worker {worker}")]
+    UpstreamClosed { worker: reqwest::Url },
 
     /// The worker started a response (status + headers received) but failed
     /// to deliver the full body — mid-body socket drop, framing error, etc.
@@ -217,6 +225,9 @@ impl ApiError {
     fn class(&self) -> ErrorClass {
         match self {
             ApiError::BadRequest(_) => ErrorClass::BadRequest,
+            ApiError::OpenAiLowering("engine_settings_unknown") => ErrorClass::NoTarget,
+            ApiError::OpenAiLowering("generate_serialization") => ErrorClass::Internal,
+            ApiError::OpenAiLowering(_) => ErrorClass::BadRequest,
             ApiError::SamplingContract { .. } => ErrorClass::BadRequest,
             ApiError::ModelNotFound(_) => ErrorClass::NotFound,
             ApiError::WorkerControl(error) => match error {
@@ -234,7 +245,9 @@ impl ApiError {
                 }
                 crate::workers::control::WorkerControlError::Unavailable => ErrorClass::NoTarget,
             },
-            ApiError::UpstreamUnreachable { .. } => ErrorClass::Upstream,
+            ApiError::UpstreamUnreachable { .. } | ApiError::UpstreamClosed { .. } => {
+                ErrorClass::Upstream
+            }
             ApiError::UpstreamStatus { .. } | ApiError::PrefillFailed { .. } => {
                 ErrorClass::Upstream
             }
@@ -259,6 +272,7 @@ impl ApiError {
     fn error_code(&self) -> &'static str {
         match self {
             ApiError::BadRequest(_) => "bad_request",
+            ApiError::OpenAiLowering(_) => "openai_lowering_failed",
             // Shares `ErrorClass::BadRequest` (and thus the 400) with
             // `BadRequest`, but keeps its own code: an operator rolling a
             // sampling contract across a fleet has to be able to alert on
@@ -267,6 +281,7 @@ impl ApiError {
             ApiError::ModelNotFound(_) => "model_not_found",
             ApiError::WorkerControl(error) => error.code(),
             ApiError::UpstreamUnreachable { .. } => "upstream_unreachable",
+            ApiError::UpstreamClosed { .. } => "upstream_connection_closed",
             // Mid-body drop: headers (incl. a status) arrived, then the body
             // didn't. We surface a 502 but echo the worker's status in
             // `x-router-upstream-status` (see `into_response`).
@@ -298,8 +313,10 @@ impl ApiError {
             ApiError::PrefillFailed { status } => *status,
             ApiError::BadRequest(_)
             | ApiError::SamplingContract { .. }
+            | ApiError::OpenAiLowering(_)
             | ApiError::ModelNotFound(_)
             | ApiError::UpstreamUnreachable { .. }
+            | ApiError::UpstreamClosed { .. }
             | ApiError::UpstreamTimeout { .. }
             | ApiError::NoHealthyWorkers { .. }
             | ApiError::NoPrefillWorkersAvailable { .. }
@@ -401,6 +418,10 @@ impl ApiError {
                 );
                 "upstream unavailable".to_string()
             }
+            ApiError::UpstreamClosed { worker } => {
+                tracing::warn!(upstream = %worker, "upstream closed the connection before answering");
+                "upstream closed the connection".to_string()
+            }
             ApiError::UpstreamStatus { status } => {
                 // The worker's status is usually 200 here — it answered, then
                 // dropped the body — so neither message may call it an error
@@ -459,6 +480,7 @@ impl ApiError {
             }
             ApiError::BadRequest(_)
             | ApiError::ModelNotFound(_)
+            | ApiError::OpenAiLowering(_)
             | ApiError::SamplingContract { .. }
             | ApiError::UnsupportedEndpoint { .. }
             | ApiError::WorkerControl(_) => self.to_string(),
@@ -754,6 +776,15 @@ mod tests {
                 },
                 StatusCode::BAD_GATEWAY,
                 "upstream_unreachable",
+                None,
+            ),
+            (
+                "connection closed",
+                ApiError::UpstreamClosed {
+                    worker: worker.clone(),
+                },
+                StatusCode::BAD_GATEWAY,
+                "upstream_connection_closed",
                 None,
             ),
             (

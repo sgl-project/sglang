@@ -8,7 +8,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=300, suite="extra-b-test-8-npu-a3")
+register_npu_ci(est_time=300, suite="extra-b-test-8-npu-a3", nightly=True)
 register_npu_ci(est_time=300, suite="nightly-test-8-npu-a3", nightly=True)
 
 

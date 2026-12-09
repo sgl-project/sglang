@@ -93,19 +93,28 @@ class SchedulerInternalStateController:
     def _add_disaggregation(self, state: Dict[str, Any]) -> None:
         # PD role switch: report this instance's role and the decode CUDA graph
         # batch sizes it captured, which a router feeds back as
-        # PdRoleSwitchReqInput.decode_cuda_graph_bs. Unset until
-        # init_disaggregation runs, which also re-derives it on every flip.
-        mode = getattr(self.scheduler, "disaggregation_mode", None)
-        if mode is None:
-            return
+        # PdRoleSwitchReqInput.decode_cuda_graph_bs.
+        mode = self.scheduler.disaggregation_mode
         graph_memory = state["memory_usage"]["graph"]
         state["disaggregation_mode"] = mode.value
+        # Last chunks this PP prefill stage sent at forward end
+        # (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND).
+        early_send = self.scheduler.disagg_prefill_early_send_stats
+        if early_send is not None:
+            state["pp_pd_prefill_early_sends"] = early_send["early"]
         state["decode_cuda_graph_bs"] = (
             self.scheduler.tp_worker.get_decode_cuda_graph_bs()
         )
         state["decode_cuda_graph_memory_gb"] = round(
             sum(graph_memory[phase] for phase in _DECODE_GRAPH_PHASES), 3
         )
+        prealloc_queue = self.scheduler.disagg_decode_prealloc_queue
+        if prealloc_queue is not None:
+            state["decode_prefix_reuse"] = {
+                "published": prealloc_queue.published_destinations,
+                "prefix": prealloc_queue.prefix_destinations,
+                "prefix_tokens": prealloc_queue.prefix_destination_tokens,
+            }
 
     def _add_elastic_ep(self, state: Dict[str, Any]) -> None:
         if get_exec().moe.elastic_ep_backend is None:
@@ -132,6 +141,17 @@ class SchedulerInternalStateController:
             info_record = scheduler.draft_worker.dump_info_records()
             if info_record is not None:
                 state["dspark_info_record"] = info_record
+            if scheduler.spec_algorithm.is_dflash():
+                self._add_dflash_sparse_verify(state)
+
+    def _add_dflash_sparse_verify(self, state: Dict[str, Any]) -> None:
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        draft_worker = self.scheduler.draft_worker
+        if isinstance(draft_worker, DFlashWorkerV2):
+            sparse_verify_ct = draft_worker.sparse_verify_ct
+            if sparse_verify_ct is not None:
+                state["dflash_sparse_verify_ct"] = sparse_verify_ct
 
     def _add_step_times(self, state: Dict[str, Any]) -> None:
         if self.record_step_time:
@@ -168,6 +188,8 @@ class SchedulerInternalStateController:
         if overrides:
             get_context().override(source="update_server_args", **overrides)
             logger.info(f"Config updated via context override: {overrides}")
+            if "pp_max_micro_batch_size" in overrides:
+                self.scheduler.init_min_free_slots_delayer()
         return SetInternalStateReqOutput(updated=True)
 
     def _update_handlers(self) -> Dict[str, _UpdateHandler]:

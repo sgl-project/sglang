@@ -23,7 +23,7 @@ from sglang.test.unified_allocator_fixtures import (
 # A request that holds no request row: no other holder of memory unless a
 # test takes rows for one.
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=69, suite="base-a-test-cpu")
 
 
 def _build(*, window, lazy):
