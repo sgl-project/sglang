@@ -7,13 +7,21 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import torch
+import torch_mlu_ops
 
+from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlu.attention.mha_backend import MLUMHABackend
+from sglang.srt.hardware_backend.mlu.attention.multi_step_backend import (
+    MLUMultiStepDraftBackend,
+)
 from sglang.srt.hardware_backend.mlu.memory_pool import MLUMHATokenToKVPool
-from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative.eagle_worker_common import build_eagle_verify_input
 from sglang.test.ci.ci_register import register_mlu_ci
+from sglang.test.mlu.kernels.attention import check_mlu_attention_graph_replay
 from sglang.test.test_utils import CustomTestCase
 
 register_mlu_ci(est_time=60, suite="extra-test-1-mlu")
@@ -28,7 +36,15 @@ class TestMLUMHABackend(CustomTestCase):
         stack.enter_context(envs.SGLANG_USE_HND_KVCACHE.override(True))
         torch.manual_seed(42)
 
-    def _create_fixture(self, mode, query_lens, mixed_prefill_reqs=None):
+    def _create_fixture(
+        self,
+        mode,
+        query_lens,
+        mixed_prefill_reqs=None,
+        context_len=128,
+        *,
+        num_q_heads=8,
+    ):
         pool = MLUMHATokenToKVPool(
             size=256,
             page_size=16,
@@ -44,28 +60,25 @@ class TestMLUMHABackend(CustomTestCase):
             req_to_token[i, : 16 * len(pages)] = torch.cat(
                 [torch.arange(p * 16, (p + 1) * 16, device="mlu") for p in pages]
             )
+        layer = RadixAttention(
+            num_heads=num_q_heads,
+            head_dim=128,
+            scaling=128**-0.5,
+            num_kv_heads=2,
+            layer_id=0,
+            v_head_dim=128,
+        )
         backend = MLUMHABackend(
             NS(
                 device="mlu",
+                is_draft_worker=False,
+                model=layer,
                 page_size=16,
-                model_config=NS(context_len=128),
+                model_config=NS(context_len=context_len),
                 req_to_token_pool=NS(req_to_token=req_to_token),
                 token_to_kv_pool=pool,
                 kv_cache_dtype=torch.bfloat16,
             )
-        )
-        layer = NS(
-            layer_id=0,
-            tp_q_head_num=8,
-            tp_k_head_num=2,
-            tp_v_head_num=2,
-            qk_head_dim=128,
-            v_head_dim=128,
-            scaling=128**-0.5,
-            sliding_window_size=-1,
-            logit_cap=0.0,
-            is_cross_attention=False,
-            attn_type=AttentionType.DECODER,
         )
         kv_lens = [21, 35]
         k = torch.randn(sum(kv_lens), 2, 128, device="mlu", dtype=torch.bfloat16)
@@ -95,11 +108,16 @@ class TestMLUMHABackend(CustomTestCase):
             ],
             mixed_prefill_reqs=mixed_prefill_reqs,
             forward_mode=mode,
+            ragged_verify_layout=None,
             out_cache_loc=loc,
             _attn_output=None,
         )
+        forward_batch.spec_info = NS(num_tokens_per_req=query_lens[0])
+        if mode.is_target_verify():
+            forward_batch.seq_lens -= query_lens[0]
+            forward_batch.seq_lens_cpu -= query_lens[0]
         backend.init_forward_metadata(forward_batch)
-        q = torch.randn(sum(query_lens), 8, 128, device="mlu", dtype=k.dtype)
+        q = torch.randn(sum(query_lens), num_q_heads, 128, device="mlu", dtype=k.dtype)
         current_k, current_v = (
             torch.cat(
                 [
@@ -120,14 +138,28 @@ class TestMLUMHABackend(CustomTestCase):
             current_v=current_v,
         )
 
-    def _check_attention(self, mode, query_lens, mixed_prefill_reqs, window=-1):
+    def _check_attention(
+        self,
+        mode,
+        query_lens,
+        mixed_prefill_reqs,
+        window=-1,
+        context_len=48,
+        *,
+        num_q_heads=8,
+    ):
         # Create the backend, batch, and input tensors.
-        fixture = self._create_fixture(mode, query_lens, mixed_prefill_reqs)
+        fixture = self._create_fixture(
+            mode, query_lens, mixed_prefill_reqs, context_len, num_q_heads=num_q_heads
+        )
         fixture.layer.sliding_window_size = window
 
         # Compute causal GQA outputs and LSE on CPU for each request.
         expected_outputs, expected_lses = [], []
+        heads_per_kv = fixture.q.shape[1] // fixture.k.shape[1]
         kv_lens = fixture.forward_batch.seq_lens_cpu.tolist()
+        if mode.is_target_verify():
+            kv_lens = [length + query_lens[0] for length in kv_lens]
         for q, k, v in zip(
             fixture.q.cpu().float().split(query_lens),
             fixture.k.cpu().float().split(kv_lens),
@@ -135,8 +167,8 @@ class TestMLUMHABackend(CustomTestCase):
         ):
             query_len, kv_len = q.shape[0], k.shape[0]
             q = q.transpose(0, 1)
-            k = k.repeat_interleave(4, 1).transpose(0, 1)
-            v = v.repeat_interleave(4, 1).transpose(0, 1)
+            k = k.repeat_interleave(heads_per_kv, 1).transpose(0, 1)
+            v = v.repeat_interleave(heads_per_kv, 1).transpose(0, 1)
             scores = q @ k.transpose(-1, -2) * fixture.layer.scaling
             key_positions = torch.arange(kv_len)[None, :]
             query_positions = torch.arange(kv_len - query_len, kv_len)[:, None]
@@ -173,6 +205,61 @@ class TestMLUMHABackend(CustomTestCase):
         self.assertEqual(lse.dtype, torch.float32)
         torch.testing.assert_close(lse.cpu(), expected_lse, rtol=1e-3, atol=1e-3)
 
+    def test_chain_verify_input_across_pages(self):
+        """Reordered requests must keep their verify positions and paged KV slots."""
+        width = 4
+        fixture = self._create_fixture(ForwardMode.TARGET_VERIFY, [width, width])
+        backend, batch = fixture.backend, fixture.forward_batch
+        batch.req_to_token_pool = NS(req_to_token=backend.req_to_token)
+        batch.seq_lens_sum = None
+        batch.multimodal_inputs = [None, None]
+        worker = NS(
+            model_runner=NS(attn_backend=backend, model_config=NS(model_is_mrope=True))
+        )
+        bonus = torch.tensor([10, 20], device="mlu")
+        draft = torch.tensor([[11, 12, 13], [21, 22, 23]], device="mlu")
+        parents = torch.tensor([[-1, 0, 1]] * 2, device="mlu")
+        selected = torch.tensor([[0, 1, 2]] * 2, device="mlu")
+        with get_context().override_server_args(
+            speculative_eagle_topk=1, speculative_num_draft_tokens=width
+        ):
+            for rows in ([0, 1], [1, 0]):
+                batch.req_pool_indices = torch.tensor(rows, device="mlu")
+                batch.seq_lens = batch.seq_lens_cpu[rows].to("mlu")
+                info = build_eagle_verify_input(
+                    batch,
+                    NS(bonus_tokens=bonus),
+                    parents,
+                    selected,
+                    draft,
+                    None,
+                    target_worker=worker,
+                    topk=1,
+                    num_steps=3,
+                    num_draft_tokens=width,
+                    tree_mask_mode=TreeMaskMode.FULL_MASK,
+                    device="mlu",
+                )
+                triangle = torch.ones(width, width, dtype=torch.bool).tril()
+                torch.testing.assert_close(
+                    info.custom_mask.cpu().view(2, width, width),
+                    triangle.expand(2, -1, -1),
+                )
+                positions = (
+                    batch.seq_lens_cpu[rows, None] + torch.arange(width)
+                ).flatten()
+                torch.testing.assert_close(info.positions.cpu(), positions)
+                torch.testing.assert_close(
+                    info.prepared_mrope_positions.cpu(), positions.expand(3, -1)
+                )
+                self.assertEqual(
+                    info.prepared_out_cache_loc.tolist(),
+                    batch.out_cache_loc.view(2, width)[rows].flatten().tolist(),
+                )
+                self.assertEqual(
+                    info.draft_token.tolist(), [10, 11, 12, 13, 20, 21, 22, 23]
+                )
+
     def test_paged_gqa(self):
         for mode, query_lens, count in (
             (ForwardMode.EXTEND, [21, 35], None),  # No cached prefixes.
@@ -191,6 +278,88 @@ class TestMLUMHABackend(CustomTestCase):
     def test_mixed_sliding_window(self):
         """Prefill and decode must include the same left window boundary."""
         self._check_attention(ForwardMode.MIXED, [2, 1], 1, window=8)
+
+    def test_speculative_graph_replay(self):
+        """Graph replay must match eager attention with updated lengths and queries."""
+        for mode, width, heads in (
+            (ForwardMode.DECODE, 1, 8),
+            (ForwardMode.TARGET_VERIFY, 4, 128),
+            (ForwardMode.TARGET_VERIFY, 5, 128),
+            (ForwardMode.DRAFT_EXTEND_V2, 4, 8),
+        ):
+            with self.subTest(mode=mode, width=width):
+                fixture = self._create_fixture(mode, [width, width], num_q_heads=heads)
+                check_mlu_attention_graph_replay(fixture, fixture.k, fixture.v)
+
+    def test_graph_page_table_replay(self):
+        pages = torch.tensor([[3, 7, 2], [5, 1, 4]], dtype=torch.int32, device="mlu")
+        for page_size in (16, 24):
+            with self.subTest(page_size=page_size):
+                req_to_token = (
+                    pages[:, :, None] * page_size
+                    + torch.arange(page_size, device="mlu", dtype=torch.int32)
+                ).flatten(1)
+                runner = NS(
+                    device="mlu",
+                    is_draft_worker=True,
+                    use_mla_backend=False,
+                    page_size=page_size,
+                    req_to_token_pool=NS(
+                        req_to_token=req_to_token, row_width=req_to_token.shape[1]
+                    ),
+                    token_to_kv_pool=None,
+                    kv_cache_dtype=torch.bfloat16,
+                )
+                backend = MLUMultiStepDraftBackend(
+                    runner, topk=1, speculative_num_steps=4
+                )
+                batch = NS(
+                    forward_mode=ForwardMode.DECODE,
+                    batch_size=1,
+                    req_pool_indices=torch.zeros(1, device="mlu", dtype=torch.int64),
+                    seq_lens=torch.ones(1, device="mlu", dtype=torch.int64),
+                )
+                backend.init_cuda_graph_state(max_bs=1, max_num_tokens=1)
+                backend.init_forward_metadata_out_graph(batch, in_capture=True)
+                table = backend.attn_backends[-1].forward_metadata.block_tables
+                table.fill_(-1)
+                backend.init_forward_metadata_in_graph(batch)
+                torch.mlu.synchronize()
+                graph = torch.mlu.MLUGraph()
+                with torch.mlu.graph(graph):
+                    backend.init_forward_metadata_in_graph(batch)
+
+                for req, count in ((1, 2), (0, 3)):
+                    batch.req_pool_indices.fill_(req)
+                    # Only the third draft forward crosses the page boundary.
+                    batch.seq_lens.fill_((count - 1) * page_size - 2)
+                    graph.replay()
+                    torch.testing.assert_close(table[0, :count], pages[req, :count])
+
+    def test_speculative_context_headroom(self):
+        # Context=32, but a valid prefix=27 plus eight verify tokens needs
+        # three pages. Draft decode and draft extend must retain them too.
+        for mode, width, num_q_heads in (
+            (ForwardMode.TARGET_VERIFY, 8, 8),
+            (ForwardMode.TARGET_VERIFY, 5, 128),  # Per-token verify fallback.
+            (ForwardMode.DRAFT_EXTEND_V2, 8, 8),
+            (ForwardMode.DECODE, 1, 8),
+        ):
+            with (
+                self.subTest(mode=mode, width=width, num_q_heads=num_q_heads),
+                patch.object(
+                    torch_mlu_ops,
+                    "single_query_cached_kv_attn",
+                    wraps=torch_mlu_ops.single_query_cached_kv_attn,
+                ) as attention,
+            ):
+                self._check_attention(
+                    mode, [width, width], None, context_len=32, num_q_heads=num_q_heads
+                )
+                for call in attention.call_args_list:
+                    kwargs = call.kwargs
+                    self.assertGreaterEqual(kwargs["block_tables"].shape[1] * 16, 35)
+                    self.assertGreaterEqual(kwargs["max_context_len"], 35)
 
     def test_invalid_mixed_prefill_reqs_rejected(self):
         """Reject missing or out-of-range prefill request counts in mixed batches."""

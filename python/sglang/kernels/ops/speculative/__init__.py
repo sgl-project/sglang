@@ -142,4 +142,16 @@ for _fn in ("dflash_local_topk", "dflash_select_walk"):
         )
     )
 
+register_kernel(
+    KernelSpec(
+        op="speculative.chain_speculative_sampling_target_only_mlu",
+        backend=KernelBackend.TORCH,
+        target=(
+            "sglang.srt.hardware_backend.mlu.speculative.sampling:"
+            "chain_speculative_sampling_target_only"
+        ),
+        capabilities=frozenset({CapabilityRequirement.MLU}),
+    )
+)
+
 __all__ = []

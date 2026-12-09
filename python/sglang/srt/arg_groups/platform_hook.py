@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Server-argument resolution for the per-platform backend defaults."""
 
 from __future__ import annotations
@@ -53,7 +52,60 @@ def handle_mlu_backends(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.device != "mlu":
         return
+    handle_mlu_speculative_defaults(server_args)
+    handle_mlu_graph_defaults(server_args)
+    if cfg.quantization is not None:
+        raise NotImplementedError(
+            "MLU inference currently requires unquantized weights."
+        )
+    if cfg.sampling_backend is None:
+        declare_resolution(
+            server_args, "handle_mlu_backends", sampling_backend="pytorch"
+        )
+    if cfg.sampling_backend != "pytorch":
+        raise ValueError("MLU inference requires the pytorch sampling backend.")
+    if cfg.page_size is None:
+        declare_resolution(server_args, "handle_mlu_backends", page_size=16)
+    # MLU does not support CustomAllReduce.
+    declare_resolution(
+        server_args, "handle_mlu_backends", disable_custom_all_reduce=True
+    )
+
+
+def handle_mlu_graph_defaults(server_args: Any) -> None:
+    cfg = resolving_view(server_args)
+    if cfg.speculative_algorithm is None:
+        _apply_mlu_graph_compatibility(server_args)
+        return
+
+    # Speculative prefill stays eager. Triton also requires eager decode.
+    use_triton = attention_backends_of(cfg) == ("triton", "triton")
     graph_config = cfg.cuda_graph_config
+    for phase in Phase.ALL if use_triton else (Phase.PREFILL,):
+        graph_config = with_phase(graph_config, phase, backend=Backend.DISABLED)
+    if graph_config != cfg.cuda_graph_config:
+        declare_resolution(
+            server_args, "handle_mlu_graph_defaults", cuda_graph_config=graph_config
+        )
+    if use_triton and not cfg.disable_cuda_graph:
+        declare_resolution(
+            server_args, "handle_mlu_graph_defaults", disable_cuda_graph=True
+        )
+
+
+def handle_mlu_graph_backend_compatibility(server_args: Any) -> None:
+    cfg = resolving_view(server_args)
+    if cfg.device != "mlu" or cfg.speculative_algorithm is None:
+        return
+
+    # Model defaults can select Triton. Apply its eager policy before
+    # checking options that only matter when graphs are enabled.
+    handle_mlu_graph_defaults(server_args)
+    _apply_mlu_graph_compatibility(server_args)
+
+
+def _apply_mlu_graph_compatibility(server_args: Any) -> None:
+    graph_config = resolving_view(server_args).cuda_graph_config
     if (
         graph_config.decode.backend != Backend.DISABLED
         and envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get()
@@ -99,26 +151,21 @@ def handle_mlu_backends(server_args: Any):
         for phase in Phase.ALL:
             graph_config = with_phase(graph_config, phase, backend=Backend.DISABLED)
         declare_resolution(
-            server_args, "handle_mlu_backends", cuda_graph_config=graph_config
+            server_args,
+            "_apply_mlu_graph_compatibility",
+            cuda_graph_config=graph_config,
         )
-    if cfg.quantization is not None:
-        raise NotImplementedError(
-            "MLU inference currently requires unquantized weights."
-        )
-    if cfg.speculative_algorithm is not None:
-        raise NotImplementedError("MLU speculative decoding is not supported yet.")
-    if cfg.sampling_backend not in (None, "pytorch"):
-        raise ValueError("MLU inference requires the pytorch sampling backend.")
-    if cfg.sampling_backend is None:
-        declare_resolution(
-            server_args, "handle_mlu_backends", sampling_backend="pytorch"
-        )
-    if cfg.page_size is None:
-        declare_resolution(server_args, "handle_mlu_backends", page_size=16)
-    # MLU does not support CustomAllReduce.
-    declare_resolution(
-        server_args, "handle_mlu_backends", disable_custom_all_reduce=True
+
+
+def handle_mlu_speculative_defaults(server_args: Any) -> None:
+    if resolving_view(server_args).speculative_algorithm is None:
+        return
+
+    from sglang.srt.hardware_backend.mlu.speculative.config import (
+        set_speculative_defaults,
     )
+
+    set_speculative_defaults(server_args)
 
 
 def handle_mlu_attention_backend_compatibility(server_args: Any):

@@ -15,6 +15,7 @@ from transformers import (
     Qwen3_5Config,
 )
 
+from sglang.srt.arg_groups.serving_hook import handle_missing_default_values
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_hybrid_layer_ids,
@@ -128,6 +129,35 @@ class TestEmbeddingGemmaConfig(CustomTestCase):
 
 
 class TestDraftModelConfig(CustomTestCase):
+    def _mlu_draft_config(self, requested_method, *, fp8_checkpoint=False):
+        with TemporaryDirectory() as checkpoint:
+            config = LlamaConfig(
+                architectures=["LlamaForCausalLMEagle3"], dtype="bfloat16"
+            )
+            if fp8_checkpoint:
+                config.quantization_config = {
+                    "quant_method": "fp8",
+                    "activation_scheme": "dynamic",
+                }
+            config.save_pretrained(checkpoint)
+            args = ServerArgs(
+                model_path=checkpoint,
+                device="mlu",
+                speculative_algorithm="EAGLE3",
+                speculative_draft_model_quantization=requested_method,
+            )
+            handle_missing_default_values(args)
+            return ModelConfig.from_server_args(args, is_draft_model=True)
+
+    def test_mlu_rejects_quantized_draft(self):
+        for method, fp8_checkpoint in (("fp8", False), (None, True)):
+            with self.subTest(method=method, fp8_checkpoint=fp8_checkpoint):
+                with self.assertRaisesRegex(NotImplementedError, "draft.*fp8"):
+                    self._mlu_draft_config(method, fp8_checkpoint=fp8_checkpoint)
+
+    def test_mlu_accepts_explicitly_unquantized_draft(self):
+        self.assertIsNone(self._mlu_draft_config("unquant").quantization)
+
     def test_draft_is_hybrid_swa_only_by_the_listed_rules(self):
         """FROZEN_KV_MTP gives its draft a single-pool dummy config, so a draft
         whose layer_types mix sliding and full layers keeps one KV pool."""

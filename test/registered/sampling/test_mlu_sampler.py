@@ -1,0 +1,401 @@
+"""MLU probability filtering, seeded draws and sampling masks."""
+
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
+from sglang.srt.hardware_backend.mlu.sampling.gumbel import multinomial_with_seed
+from sglang.srt.hardware_backend.mlu.sampling.renorm import top_k_top_p_renorm_prob
+from sglang.srt.layers import sampling_renorm
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.sampler import Sampler
+from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.test.ci.ci_register import register_mlu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_mlu_ci(est_time=20, suite="extra-test-1-mlu")
+
+
+def _sample(sampler, logits, info, positions, *, return_logprob=False):
+    bs = logits.shape[0]
+    out = LogitsProcessorOutput(next_token_logits=logits)
+    ids = sampler(out, info, return_logprob, [0] * bs, [None] * bs, positions)
+    return ids, out
+
+
+class TestMLUSampler(CustomTestCase):
+    def test_seeded_sampler_uses_token_ids_in_mixed_batches(self):
+        row = torch.tensor([[0.2, -1, 0.1, 0.5, -0.3, 0, 0.4, 0.3]], device="mlu")
+        with (
+            get_context().override_server_args(
+                device="mlu",
+                tp_size=1,
+                sampling_backend="pytorch",
+                sampling_mask_max_tokens=8,
+            ),
+            patch("sglang.srt.layers.sampler.get_parallel"),
+        ):
+            sampler = Sampler()
+            for ks, ps, peer_support in (
+                ([TOP_K_ALL], [1.0], []),
+                ([TOP_K_ALL, 2], [1.0, 1.0], [3, 6]),
+                ([TOP_K_ALL, TOP_K_ALL], [1.0, 0.5], [3, 6, 7]),
+            ):
+                bs = len(ks)
+                seeds = torch.full((bs,), 42, dtype=torch.int64, device="mlu")
+                info = SamplingBatchInfo(
+                    vocab_size=row.shape[1],
+                    device="mlu",
+                    temperatures=row.new_ones(bs, 1),
+                    min_ps=row.new_zeros(bs),
+                    top_ks=seeds.new_tensor(ks, dtype=torch.int32),
+                    top_ps=row.new_tensor(ps),
+                    sampling_seeds=seeds,
+                    facts=SamplingFacts.from_top_ks(
+                        min(ks), max(ks), need_top_p=min(ps) < 1, need_min_p=False
+                    ),
+                )
+                positions = torch.full_like(seeds, 7)
+                mask_cases = [[], list(range(bs))]
+                if bs > 1:
+                    mask_cases.append([1])
+                for mask_rows in mask_cases:
+                    if mask_rows:
+                        info.sampling_mask_batch_indices = seeds.new_tensor(mask_rows)
+                        info.sampling_support_logprobs_capture_indices = torch.arange(
+                            len(mask_rows), device="mlu"
+                        )
+                    ids, out = _sample(sampler, row.repeat(bs, 1), info, positions)
+                    self.assertEqual(ids[0].item(), 7)
+                    if not mask_rows:
+                        self.assertIsNone(out.sampling_mask_output)
+                        ids_without_mask = ids
+                        continue
+                    torch.testing.assert_close(ids, ids_without_mask)
+                    mask = out.sampling_mask_output
+                    self.assertEqual(len(mask.lengths), len(mask_rows))
+                    for i, batch_row in enumerate(mask_rows):
+                        kept = mask.token_ids[i, : mask.lengths[i].item()].long()
+                        self.assertCountEqual(
+                            kept.tolist(),
+                            range(row.shape[1]) if batch_row == 0 else peer_support,
+                        )
+                        logprobs = row[0, kept].log_softmax(0)
+                        torch.testing.assert_close(
+                            mask.support_logprobs[i, : len(kept)], logprobs
+                        )
+                        torch.testing.assert_close(
+                            mask.selected_logprobs[i],
+                            logprobs[kept == ids[batch_row]].squeeze(0),
+                        )
+
+    def test_seeded_min_p_is_batch_invariant(self):
+        """Batch size must preserve the sampled token and the min-p support."""
+        row = torch.randn(4096, generator=torch.Generator().manual_seed(2)).to("mlu")
+        # The third token is exactly on the FP32 min-p cutoff on MLU590.
+        min_p = 0.7474013566970825
+        for deterministic in (False, True):
+            with (
+                get_context().override_server_args(
+                    device="mlu",
+                    tp_size=1,
+                    sampling_backend="pytorch",
+                    sampling_mask_max_tokens=4,
+                    enable_deterministic_inference=deterministic,
+                ),
+                patch("sglang.srt.layers.sampler.get_parallel"),
+            ):
+                sampler = Sampler()
+                for bs in (1, 32):
+                    seeds = torch.zeros(bs, dtype=torch.int64, device="mlu")
+                    info = SamplingBatchInfo(
+                        vocab_size=row.numel(),
+                        device="mlu",
+                        temperatures=row.new_ones(bs, 1),
+                        top_ks=seeds.new_full((bs,), TOP_K_ALL, dtype=torch.int32),
+                        top_ps=row.new_ones(bs),
+                        min_ps=row.new_full((bs,), min_p),
+                        sampling_seeds=seeds,
+                        facts=SamplingFacts(need_min_p=True, seeded=True),
+                    )
+                    positions = torch.full_like(seeds, 19)
+                    for capture in (False, True):
+                        with self.subTest(
+                            deterministic=deterministic, bs=bs, capture=capture
+                        ):
+                            if capture:
+                                info.sampling_mask_batch_indices = seeds.new_tensor([0])
+                            ids, out = _sample(
+                                sampler, row.repeat(bs, 1), info, positions
+                            )
+                            self.assertEqual(ids.tolist(), [2900] * bs)
+                            if capture:
+                                mask = out.sampling_mask_output
+                                kept = mask.token_ids[0, : mask.lengths[0].item()]
+                                self.assertCountEqual(kept.tolist(), [1426, 2282, 2900])
+
+    def test_greedy_rows_in_sampled_batch(self):
+        # Row 0 ties in logits; row 1 only ties after FP32 softmax rounds.
+        # Row 2 samples with k=2 and must keep all four tied tokens.
+        logits = torch.tensor(
+            [[-1, 0, 0, -1], [-1, 0, 1e-10, -1], [0, 0, 0, 0]], device="mlu"
+        )
+        probs = logits.softmax(1)
+        torch.testing.assert_close(probs[1, 1], probs[1, 2], atol=0, rtol=0)
+        ks = torch.tensor([1, 1, 2], dtype=torch.int32, device="mlu")
+        ps = torch.ones(3, device="mlu")
+        expected = torch.tensor([[0, 1, 0, 0], [0, 0, 1, 0], [0.25] * 4], device="mlu")
+        info = SamplingBatchInfo(
+            vocab_size=4,
+            device="mlu",
+            temperatures=ps[:, None],
+            min_ps=torch.zeros_like(ps),
+            top_ks=ks,
+            top_ps=ps,
+            facts=SamplingFacts.from_top_ks(1, 2, need_top_p=False, need_min_p=False),
+        )
+        with (
+            get_context().override_server_args(
+                device="mlu",
+                tp_size=1,
+                sampling_backend="pytorch",
+                sampling_mask_max_tokens=4,
+            ),
+            patch("sglang.srt.layers.sampler.get_parallel"),
+        ):
+            positions = torch.zeros_like(ks)
+            sampler = Sampler()
+            for mask_rows in ([], [0, 1, 2], [0, 2]):
+                info.sampling_mask_batch_indices = (
+                    torch.tensor(mask_rows, device="mlu") if mask_rows else None
+                )
+                ids, out = _sample(
+                    sampler, logits.clone(), info, positions, return_logprob=True
+                )
+                self.assertEqual(ids.shape, (3,))
+                self.assertEqual(ids[:2].tolist(), [1, 2])
+                torch.testing.assert_close(
+                    out.next_token_logprobs,
+                    probs.log().gather(1, ids.long()[:, None]).squeeze(1),
+                )
+                if mask_rows:
+                    mask = out.sampling_mask_output
+                    self.assertEqual(len(mask.lengths), len(mask_rows))
+                    for i, batch_row in enumerate(mask_rows):
+                        weights = expected[batch_row]
+                        kept = mask.token_ids[i, : mask.lengths[i].item()]
+                        self.assertCountEqual(
+                            kept.tolist(), weights.nonzero().flatten().tolist()
+                        )
+                        torch.testing.assert_close(
+                            mask.selected_logprobs[i],
+                            weights[ids[batch_row].long()].log(),
+                        )
+
+    def test_seed_hash_uses_both_words(self):
+        seeds = torch.tensor(
+            [1, 0x123456789ABCDEF0, 1 << 63], dtype=torch.uint64, device="mlu"
+        )
+        positions = torch.tensor([7, 456, 7], device="mlu")
+        columns = torch.tensor([0, 1, 2, 17], device="mlu")
+        # Ordinary sampling uses signed seeds and verify uses unsigned seeds.
+        expected = [
+            [3755322398, 4196701286, 1002451629, 183234019],
+            [3746406971, 2891010872, 104055988, 3372550890],
+            [481783108, 2496278326, 2288875638, 3429220718],
+        ]
+        for dtype in (torch.int64, torch.uint64):
+            with self.subTest(dtype=dtype):
+                self.assertEqual(
+                    murmur_hash32(seeds.view(dtype), positions, columns).tolist(),
+                    expected,
+                )
+
+    def test_public_renorm_scalar_and_per_row(self):
+        """Scalar cutoffs preserve ties and each row honors its own cutoff."""
+        tied = torch.tensor([[0.25] * 4, [0.25, 0.375, 0.125, 0.25]], device="mlu")
+        kept_ties = [[0.25] * 4, [2 / 7, 3 / 7, 0, 2 / 7]]
+        row = [0.6, 0.3, 0.1]
+        repeated = torch.tensor([row, row], device="mlu")
+        for fn, scalar, per_row, filtered in (
+            (sampling_renorm.top_k_renorm_prob, 2, [1, TOP_K_ALL], [1.0, 0.0, 0.0]),
+            (sampling_renorm.top_p_renorm_prob, 0.5, [0.8, 1.0], [2 / 3, 1 / 3, 0.0]),
+        ):
+            for case, probs, value, expected in (
+                ("scalar", tied, scalar, kept_ties),
+                ("0d", tied, torch.tensor(scalar, device="mlu"), kept_ties),
+                (
+                    "per_row",
+                    repeated,
+                    torch.tensor(per_row, device="mlu"),
+                    [filtered, row],
+                ),
+            ):
+                with self.subTest(op=fn.__name__, case=case):
+                    got = fn(probs, value, deterministic=False)
+                    torch.testing.assert_close(got, probs.new_tensor(expected))
+
+    def test_deterministic_top_k_renorm_is_batch_invariant(self):
+        """Deterministic renorm must preserve probabilities across batch sizes."""
+        for vocab_size, bs, global_deterministic, deterministic in (
+            (4096, 2, False, True),
+            (8193, 9, True, None),
+        ):
+            with (
+                self.subTest(vocab_size=vocab_size, bs=bs),
+                get_context().override_server_args(
+                    enable_deterministic_inference=global_deterministic
+                ),
+            ):
+                row = torch.randn(
+                    1, vocab_size, generator=torch.Generator().manual_seed(0)
+                )
+                if vocab_size == 8193:
+                    # Keep the final token so an incomplete reduction tail changes the mass.
+                    row[0, -1] = 4.0
+                row = row.softmax(1).to("mlu")
+                expected = sampling_renorm.top_k_renorm_prob(
+                    row, 128, deterministic=deterministic
+                )
+                actual = sampling_renorm.top_k_renorm_prob(
+                    row.repeat(bs, 1), 128, deterministic=deterministic
+                )
+                torch.testing.assert_close(
+                    expected.cpu().sum(1), torch.ones(1), rtol=1e-6, atol=0
+                )
+                torch.testing.assert_close(
+                    actual, expected.expand_as(actual), rtol=0, atol=0
+                )
+
+    def test_public_renorm_scalar_graph_replay(self):
+        probs = torch.tensor([[0.625, 0.25, 0.125], [0.25, 0.25, 0.5]], device="mlu")
+        for fn, scalar in (
+            (sampling_renorm.top_k_renorm_prob, 2),
+            (sampling_renorm.top_p_renorm_prob, 0.5),
+        ):
+            for deterministic in (False, True):
+                with self.subTest(fn=fn.__name__, deterministic=deterministic):
+                    graph = torch.mlu.MLUGraph()
+                    with torch.mlu.graph(graph):
+                        output = fn(probs, scalar, deterministic=deterministic)
+                    probs.copy_(probs.flip([1]))
+                    graph.replay()
+                    expected = fn(probs, scalar, deterministic=deterministic)
+                    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+    def test_bounded_top_k_at_top_p_boundary(self):
+        # Reordering the omitted tail sum can move the cutoff by one token.
+        g = torch.Generator().manual_seed(42)
+        probs = torch.randn(32, 97, generator=g).softmax(1).to("mlu")
+        asc = probs.sort(1).values
+        ranks = torch.arange(32, device="mlu").reshape(-1, 1)
+        boundary = (1 - asc.cumsum(1).gather(1, 96 - ranks)).flatten().cpu()
+        ks = torch.full((32,), 40, dtype=torch.int32, device="mlu")
+        for ps in (
+            boundary,
+            torch.nextafter(boundary, torch.zeros_like(boundary)),
+            torch.nextafter(boundary, torch.ones_like(boundary)),
+        ):
+            ps = ps.to("mlu")
+            full = top_k_top_p_renorm_prob(probs, ks, ps)
+            bounded = top_k_top_p_renorm_prob(probs, ks, ps, max_top_k=40)
+            torch.testing.assert_close(bounded, full, atol=0, rtol=0)
+
+    def test_bounded_top_k_top_p_graph_replay(self):
+        row = (
+            torch.randn(1, 1024, generator=torch.Generator().manual_seed(17))
+            .softmax(1)
+            .to("mlu")
+        )
+        rows = torch.cat([row.roll(i, 1) for i in range(4)])
+        initial_ks = [40, 39, 38, 40]
+        probs = rows.clone()
+        ks = torch.tensor(initial_ks, dtype=torch.int32, device="mlu")
+        ps = probs.new_ones(4)
+        graph = torch.mlu.MLUGraph()
+        with torch.mlu.graph(graph):
+            captured = top_k_top_p_renorm_prob(probs, ks, ps, max_top_k=40)
+
+        # Move the top-p boundary between rows, then replay with new probabilities and top-k.
+        boundary = 0.20586419105529785
+        sparse = torch.zeros_like(rows)
+        sparse[:, -3:] = rows.new_tensor([0.8, 0.1, 0.1])
+        updates = (
+            (rows, initial_ks, [boundary, 1, 1, 1]),
+            (rows, initial_ks, [1, boundary, 1, boundary]),
+            (rows, initial_ks, [boundary] * 4),
+            (rows, initial_ks, [1] * 4),
+            (torch.full_like(rows, 1 / row.numel()), [1, 3, 2, 4], [1, 0.25, 0.5, 0.6]),
+            (sparse, [1, 2, 3, 2], [1] * 4),
+        )
+        for step, (next_probs, next_ks, next_ps) in enumerate(updates):
+            with self.subTest(step=step):
+                probs.copy_(next_probs)
+                ks.copy_(ks.new_tensor(next_ks))
+                ps.copy_(ps.new_tensor(next_ps))
+                graph.replay()
+                eager = top_k_top_p_renorm_prob(probs, ks, ps, max_top_k=40)
+                full = top_k_top_p_renorm_prob(probs, ks, ps)
+                torch.testing.assert_close(eager, full, rtol=0, atol=0)
+                torch.testing.assert_close(captured, eager, rtol=0, atol=0)
+
+    def test_seeded_sampler_hash_endpoints(self):
+        # At position 7, token 0 hashes to 0, UINT32_MAX and UINT32_MAX - 64.
+        seeds = torch.tensor([1548520980, 4152235459, 2885376318], device="mlu")
+        positions = torch.tensor([7, 0, 7, 0, 7, 0], device="mlu")[::2]
+        logprobs = torch.tensor(
+            [[0.0, -torch.inf], [-torch.inf, 0.0], [-20.0, 0.0]], device="mlu"
+        )
+        hashes = murmur_hash32(
+            seeds, positions.contiguous(), torch.arange(2, device="mlu")
+        ).cpu()
+        log_u = (
+            (hashes.double() / (2**32 - 1))
+            .log()
+            .clamp_(min=torch.finfo(torch.float64).min, max=-(2.0**-32))
+        )
+        expected = (logprobs.cpu().double() - (-log_u).log()).argmax(1, keepdim=True)
+        actual = multinomial_with_seed(logprobs, seeds, positions)
+        torch.testing.assert_close(actual.cpu(), expected)
+
+    def test_seeded_sampler_tiled_graph_replay(self):
+        """Preserve close Gumbel winners, cross-block ties and updated graph inputs."""
+        seed = 2**50 + 32 + 2 * (2**32 + 37)
+        seeds = torch.tensor([seed, seed, 42], device="mlu")
+        positions = torch.tensor([123, 123, 7], device="mlu")
+        logprobs = torch.full((3, 154881), -torch.inf, device="mlu")
+        # Row 0 has nearly equal Gumbel scores; token 135153 must win.
+        logprobs[0, 81965] = 0.9920738935470581
+        logprobs[0, 135153] = 1.151761531829834
+        # The two scores cancel their Gumbel noise exactly; choose the lower ID.
+        logprobs[1, 81965] = -12.402130126953125
+        logprobs[1, 135153] = -12.243925094604492
+        logprobs[2, -1] = 0
+        expected = torch.tensor([[135153], [81965], [154880]], device="mlu")
+        for row in range(3):
+            torch.testing.assert_close(
+                multinomial_with_seed(
+                    logprobs[row : row + 1],
+                    seeds[row : row + 1],
+                    positions[row : row + 1],
+                ),
+                expected[row : row + 1],
+            )
+        graph = torch.mlu.MLUGraph()
+        with torch.mlu.graph(graph):
+            output = multinomial_with_seed(logprobs, seeds, positions)
+        for _ in range(3):
+            logprobs.copy_(logprobs.roll(1, dims=0))
+            seeds.copy_(seeds.roll(1))
+            positions.copy_(positions.roll(1))
+            expected = expected.roll(1, dims=0)
+            graph.replay()
+            torch.testing.assert_close(output, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

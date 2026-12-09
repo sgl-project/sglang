@@ -270,6 +270,12 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
         from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 
         algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+        if cfg.device == "mlu":
+            from sglang.srt.hardware_backend.mlu.speculative.config import (
+                validate_speculative_config,
+            )
+
+            validate_speculative_config(cfg)
 
         # TODO: move the per-algorithm validation below into spec module hooks.
         if isinstance(algo, CustomSpecAlgo) and algo.validate_server_args is not None:

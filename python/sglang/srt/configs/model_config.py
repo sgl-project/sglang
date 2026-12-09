@@ -1238,7 +1238,7 @@ class ModelConfig:
             load_format = (
                 cfg.speculative_draft_load_format or draft_forced or load_format
             )
-        return ModelConfig(
+        model_config = ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
             revision=model_revision or cfg.revision,
@@ -1275,6 +1275,16 @@ class ModelConfig:
             load_format=load_format,
             **kwargs,
         )
+        if (
+            cfg.device == "mlu"
+            and is_draft_model
+            and model_config.quantization is not None
+        ):
+            raise NotImplementedError(
+                "MLU speculative decoding requires unquantized draft weights. "
+                f"Got draft quantization {model_config.quantization!r}."
+            )
+        return model_config
 
     def _configure_inkling2_loop(
         self, *, num_passes: Optional[int], share_cache: bool
