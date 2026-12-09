@@ -26,6 +26,9 @@ from unittest import mock
 import torch
 
 from sglang.srt.arg_groups.kv_cache_hook import handle_fake_quant_kv_compatibility
+from sglang.srt.hardware_backend.npu.kv_capability import (
+    PackedQuantKvCapability,
+)
 from sglang.srt.hardware_backend.npu.utils import (
     FAKE_QUANT_KV_FUNCTIONS,
     fake_quant_kv,
@@ -157,11 +160,21 @@ class TestFakeQuantKvPoolIntegration(unittest.TestCase):
         # disabled (use_quant_indexer is False), so this pool must keep the
         # quant path intact. The A2 INT8 record is a c8 packed store:
         # kv_cache_dim = latent + latent/128 * 4 (fp32 scales) + 2 * rope.
+        # The A2 record is pinned explicitly: auto-resolution is SoC
+        # dependent (arch35/950 hosts reject INT8 DSA KV by design).
         pool = self._make_pool(
             fake_quant_kv_dtype="custom",
             dtype=torch.int8,
             kv_lora_rank=128,
             kv_cache_dim=128 + 128 // 128 * 4 + 64 * 2,
+            kv_capability=PackedQuantKvCapability(
+                kv_cache_dtype=torch.int8,
+                main_kv_packed=True,
+                main_kv_scale_dtype=torch.float32,
+                indexer_quant=False,
+                indexer_kv_dtype=torch.bfloat16,
+                indexer_scale_dtype=None,
+            ),
         )
         self.assertEqual(pool.indexer_quant_mode, QUANT_MODE_TOKEN_INT8)
         self.assertEqual(pool.index_k_store_dtype, torch.int8)
