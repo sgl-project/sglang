@@ -105,6 +105,10 @@ class _Operation:
 # delivers it from the peer straight into device slots.
 _REMOTE = object()
 
+# Owner wait while every batch has landed and only awaits its forward's last
+# gather; the forward posts _finish_gather, which wakes the owner earlier.
+_FORWARD_WAIT_SECONDS = 0.02
+
 
 class _SplitLayerGather:
     """Each rank reads 1/tp of a load's pages; every layer is all-gathered.
@@ -461,7 +465,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             )
             try:
                 function, args, future = self._commands.get(
-                    timeout=0 if active else (0.0005 if self._batches else 0.001)
+                    timeout=0 if active else self._idle_timeout()
                 )
             except Empty:
                 if active:
@@ -977,6 +981,18 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             # Unblock the scheduler with a fatal error, not a reusable failed
             # load. Native registrations and private slots remain retained.
             batch.completion.set_exception(error)
+
+    def _idle_timeout(self):
+        if not self._batches:
+            return 0.001
+        if all(
+            batch.gather_pending and batch.gather_done is None and batch.error is None
+            for batch in self._batches
+        ):
+            # Polling here only takes the GIL and the CUDA driver lock from the
+            # forward thread while it launches the layers being waited on.
+            return _FORWARD_WAIT_SECONDS
+        return 0.0005
 
     def _progress(self):
         results = list(self._runtime.client.poll_completed())

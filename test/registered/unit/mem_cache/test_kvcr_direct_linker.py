@@ -930,6 +930,31 @@ class TestKVCRDirectLinker(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "KVCR linker is closed"):
             self.linker.start_layer_wise_loading()
 
+    def test_owner_blocks_while_landed_batches_await_their_forward(self):
+        from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import (
+            _FORWARD_WAIT_SECONDS,
+            KVCRDirectLinker,
+        )
+
+        def batch(**fields):
+            state = {"gather_pending": True, "gather_done": None, "error": None}
+            state.update(fields)
+            return SimpleNamespace(**state)
+
+        def timeout(*batches):
+            owner = SimpleNamespace(_batches=deque(batches))
+            return KVCRDirectLinker._idle_timeout(owner)
+
+        self.assertEqual(timeout(), 0.001)
+        self.assertEqual(timeout(batch(), batch()), _FORWARD_WAIT_SECONDS)
+        # Anything the owner must drain or report keeps the short poll.
+        for other in (
+            batch(gather_pending=False),
+            batch(gather_done=Event()),
+            batch(error=RuntimeError("failed")),
+        ):
+            self.assertEqual(timeout(batch(), other), 0.0005)
+
     def test_batches_complete_in_admission_order_and_idle_source_keeps_polling(self):
         self.linker.load("a", self.transfer(["a"]))
         first = self.linker.start_layer_wise_loading()
