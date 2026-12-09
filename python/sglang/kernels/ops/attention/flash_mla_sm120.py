@@ -214,6 +214,94 @@ _sm120_default_backend = envs.SGLANG_SM120_FLASHMLA_BACKEND.get()
 SM120_DECODE_MAX_TOKENS = 64
 
 
+class CakeSparseMLASm120Attention:
+    """SM120 sparse MLA over the persistent packed NVFP4 KV pools."""
+
+    def __init__(self, device: torch.device, head_dim_v: int):
+        from flashinfer.mla import SparseMLASm120Wrapper
+
+        self._wrapper = SparseMLASm120Wrapper(
+            device=device, d_v=head_dim_v, backend="cake", kv_cache_format="nvfp4"
+        )
+        self._num_sms = (
+            torch.cuda.get_device_properties(device).multi_processor_count
+            if device.type == "cuda"
+            else 0
+        )
+
+    def _capture_scratch(
+        self,
+        q: torch.Tensor,
+        indices: torch.Tensor,
+        extra_indices: torch.Tensor | None,
+    ) -> dict[str, torch.Tensor]:
+        from flashinfer.mla import (
+            cake_sparse_mla_sm120_dsv4_nvfp4_plan_head_tiles,
+            cake_sparse_mla_sm120_dsv4_nvfp4_plan_splits,
+            cake_sparse_mla_sm120_dsv4_nvfp4_select_kernel,
+        )
+
+        num_tokens, num_heads, head_dim = q.shape
+        plan_args = {
+            "num_tokens": num_tokens,
+            "num_heads": num_heads,
+            "topk": indices.shape[-1],
+            "extra_topk": 0 if extra_indices is None else extra_indices.shape[-1],
+            "num_sms": self._num_sms,
+        }
+        # Allocate in the active graph's pool. The wrapper's eager arena can
+        # grow and replace pointers while an older graph still uses them.
+        scratch = {"out_lse": q.new_empty((num_tokens, num_heads), dtype=torch.float32)}
+        if cake_sparse_mla_sm120_dsv4_nvfp4_select_kernel(**plan_args) == "decode":
+            head_tiles = cake_sparse_mla_sm120_dsv4_nvfp4_plan_head_tiles(**plan_args)
+            num_splits, _ = cake_sparse_mla_sm120_dsv4_nvfp4_plan_splits(
+                **plan_args, head_tiles=head_tiles
+            )
+            if num_splits > 1:
+                split_shape = (num_tokens, num_heads, num_splits)
+                scratch["mid_out"] = q.new_empty((*split_shape, head_dim))
+                scratch["mid_lse"] = q.new_empty(split_shape, dtype=torch.float32)
+        return scratch
+
+    def run(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        indices: torch.Tensor,
+        softmax_scale: float,
+        *,
+        attn_sink: Optional[torch.Tensor],
+        topk_length: torch.Tensor,
+        extra_k_cache: Optional[torch.Tensor],
+        extra_indices: Optional[torch.Tensor],
+        extra_topk_length: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        if q.ndim == 4:
+            q = q.squeeze(1)
+        q = q.contiguous()
+        output = torch.empty_like(q)
+        if q.shape[0] != 0:
+            scratch = (
+                self._capture_scratch(q, indices, extra_indices)
+                if q.is_cuda and torch.cuda.is_current_stream_capturing()
+                else {}
+            )
+            self._wrapper.run(
+                q,
+                k_cache,
+                indices,
+                output,
+                softmax_scale,
+                topk_length=topk_length,
+                attn_sink=attn_sink,
+                extra_kv_cache=extra_k_cache,
+                extra_indices=extra_indices,
+                extra_topk_length=extra_topk_length,
+                **scratch,
+            )
+        return output
+
+
 def _flash_mla_sm120_prefill(
     q,
     k_cache,

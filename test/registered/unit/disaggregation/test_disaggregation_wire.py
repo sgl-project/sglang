@@ -13,6 +13,7 @@ import msgspec
 import numpy as np
 import torch
 
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import CommonKVManager
@@ -22,7 +23,11 @@ from sglang.srt.disaggregation.common.messages import (
     KvStatus,
     StagingReq,
 )
-from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
+from sglang.srt.disaggregation.common.negotiation import (
+    LEGACY_WIRE,
+    WireVersion,
+    negotiate_versions,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -50,12 +55,16 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 )
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
-from sglang.srt.disaggregation.mooncake.wire.v1 import MooncakeExport
+from sglang.srt.disaggregation.mooncake.wire.v1 import (
+    CAKE_TRANSPORT_VER,
+    MooncakeExport,
+)
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
+    get_pd_kv_layout,
     get_qsa_pending_state_indices,
     pp_sync_polls,
     should_send_replicated_state,
@@ -390,6 +399,7 @@ class TestDisaggregationWire(unittest.TestCase):
         def register(dst_item_len):
             info = SimpleNamespace(
                 mooncake_session_id="decode",
+                cake_kv_layout=None,
                 dst_kv_ptrs=[],
                 staging_base_ptr=0,
                 dst_state_data_ptrs=[[0x2000]],
@@ -586,6 +596,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager._peers = {}
                 info = SimpleNamespace(
                     mooncake_session_id="decode",
+                    cake_kv_layout=None,
                     dst_kv_ptrs=[0x2000 + i for i in range(len(dst_lens))],
                     dst_state_data_ptrs=[],
                     staging_base_ptr=0,
@@ -665,6 +676,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager._peers = {}
                 info = SimpleNamespace(
                     mooncake_session_id="decode",
+                    cake_kv_layout=None,
                     dst_kv_ptrs=[0x2000 + i for i in range(len(dst_lens))],
                     dst_state_data_ptrs=[],
                     staging_base_ptr=0,
@@ -2627,6 +2639,82 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                 self.assertEqual(info.dst_state_data_ptrs, [[0x4000, 0x5000]])
                 self.assertEqual(info.staging_base_ptr, 0x9000 if staging else 0)
                 self.assertEqual(info.staging is not None, staging)
+
+    def test_cake_registration_preserves_target_and_draft_physical_pages(self):
+        def pool(layout, ratios, page_size):
+            kv_pool = object.__new__(DeepSeekV4TokenToKVPool)
+            kv_pool.kv_layout = layout
+            kv_pool.uniform_fp8 = False
+            kv_pool.compression_ratios = ratios
+            kv_pool.compressed_kv_layout_option = None
+            kv_pool.request_window = None
+            kv_pool.swa_kv_pool = SimpleNamespace(page_size=page_size)
+            return kv_pool
+
+        target = pool(KVLayout.V4_NVFP4, [0, 1, 2], 64)
+        draft = pool(KVLayout.V4_NVFP4, [0], 32)
+        version = WireVersion(header_ver=1, transport_ver=CAKE_TRANSPORT_VER)
+        manager = self._manager()
+        manager.kv_layout = get_pd_kv_layout(target, draft)
+        manager.wire_codec = WireCodec(
+            transport=TransportId.MOONCAKE,
+            versions=manager.cake_supported_versions,
+            bodies=manager.wire_bodies,
+        )
+        self.assertEqual(
+            negotiate_versions(
+                local=manager.cake_supported_versions,
+                remote=manager.cake_supported_versions,
+            ),
+            version,
+        )
+        for local, remote in (
+            (manager.cake_supported_versions, manager.supported_versions),
+            (manager.supported_versions, manager.cake_supported_versions),
+        ):
+            self.assertIsNone(negotiate_versions(local=local, remote=remote))
+
+        registration = manager._parse_prefill_inbound(
+            manager.build_registration_frames(version=version)
+        )
+        self.assertEqual(
+            registration.cake_kv_layout,
+            "v4_nvfp4,c1:v4_nvfp4,c2:v4_nvfp4,swa_physical_page_size:64,"
+            "draft_swa:v4_nvfp4,draft_swa_physical_page_size:32",
+        )
+        self.assertEqual(registration.dst_kv_ptrs, [0x1000, 0x2000])
+        ordinary_target = pool(KVLayout.V4, [0, 1, 2], 64)
+        self.assertEqual(get_pd_kv_layout(ordinary_target, draft), "v4,c1:v4,c2:v4")
+
+    def test_cake_registration_rejects_missing_or_mismatched_layout_before_import(self):
+        manager = self._manager()
+        manager.kv_layout = "v4_nvfp4,swa_physical_page_size:64"
+        manager.session_lock = threading.Lock()
+        manager._unblacklist_session = Mock()
+        manager._validate_peer_state_layout = Mock(return_value=(True, None))
+        manager._kv_layout_mismatch = Mock(return_value=None)
+        manager.check_peer_aux_buffer_count = Mock()
+        manager._import_peer = Mock()
+        manager.state_strides_validated = set()
+        manager.state_layout_rejections = {}
+        manager.decode_kv_args_table = {}
+        manager._peers = {}
+
+        good = manager._registration()
+        session = good.mooncake_session_id
+        self.assertIsNone(manager._publish_peer_registration(session, good))
+        self.assertIn(session, manager._peers)
+
+        for layout in (None, "v4_nvfp4,swa_physical_page_size:32"):
+            with self.subTest(layout=layout):
+                bad = dataclasses.replace(good, cake_kv_layout=layout)
+                reason = manager._publish_peer_registration(session, bad)
+                self.assertIn("CAKE NVFP4 KV layout mismatch", reason)
+                self.assertEqual(manager.state_layout_rejections[session], reason)
+                self.assertNotIn(session, manager.state_strides_validated)
+                self.assertNotIn(session, manager._peers)
+        manager._validate_peer_state_layout.assert_called_once_with(good)
+        manager._import_peer.assert_called_once_with(session, good)
 
     def test_transfer_is_the_same_in_both_versions(self):
         manager = self._manager()

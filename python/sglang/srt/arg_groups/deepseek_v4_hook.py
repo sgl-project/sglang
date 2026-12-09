@@ -164,6 +164,42 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
             and is_sm100_supported()
         ), "--dsv4-attn-backend flashmla_mega requires DeepSeek-V4.1 on SM100/SM103."
 
+    if cfg.dsv4_attn_backend == "cake":
+        import torch
+
+        model_config = model_config_of(server_args)
+        hf_config = model_config.hf_config
+        if (
+            hf_config.model_type != "deepseek_v41"
+            or cfg.device != "cuda"
+            or get_platform().device_capability != (12, 0)
+        ):
+            raise ValueError(
+                "--dsv4-attn-backend cake requires DeepSeek-V4.1 on SM120."
+            )
+        if model_config.dtype != torch.bfloat16:
+            raise ValueError("--dsv4-attn-backend cake requires --dtype bfloat16.")
+        if (hf_config.head_dim, hf_config.qk_rope_head_dim) != (512, 64):
+            raise ValueError(
+                "--dsv4-attn-backend cake requires head_dim=512 and "
+                "qk_rope_head_dim=64."
+            )
+        if hf_config.num_attention_heads not in (8, 16, 32, 48, 64, 80, 96, 112, 128):
+            raise ValueError(
+                "--dsv4-attn-backend cake requires 8 or a multiple of 16 "
+                "attention heads, up to 128."
+            )
+        if cfg.kv_cache_dtype != "fp8_e4m3":
+            raise ValueError(
+                "--dsv4-attn-backend cake selects packed NVFP4 itself. "
+                "Leave --kv-cache-dtype at auto or fp8_e4m3 for the byte-backed pool."
+            )
+        if set(hf_config.compress_ratios) - {0, 1, 2}:
+            raise ValueError(
+                "--dsv4-attn-backend cake supports compression ratios 0, 1, and 2."
+            )
+        logger.info("DeepSeek V4.1 attention: CAKE with packed NVFP4 KV pools.")
+
     if cfg.dsv4_attn_backend == "trtllm":
         from sglang.srt.utils.device import is_sm100_supported
 
@@ -335,6 +371,51 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
             )
         return
+    use_cake = cfg.dsv4_attn_backend == "cake"
+    if use_cake:
+        cake_dspark_pd = (
+            cfg.disaggregation_mode in ("prefill", "decode")
+            and str(cfg.speculative_algorithm).upper() == "DSPARK"
+        )
+        incompatible = (
+            (
+                "P/D disaggregation with a transfer backend other than Mooncake",
+                cfg.disaggregation_mode != "null"
+                and cfg.disaggregation_transfer_backend != "mooncake",
+            ),
+            (
+                "speculative decoding other than DSpark in P/D",
+                cfg.speculative_algorithm is not None and not cake_dspark_pd,
+            ),
+            (
+                "DSpark with decoder SWA bounded replay",
+                cake_dspark_pd and cfg.enable_decoder_swa_bounded_replay is True,
+            ),
+            ("HiCache", cfg.enable_hierarchical_cache),
+            ("encoder SWA bounded replay", cfg.enable_encoder_swa_bounded_replay),
+            (
+                "context parallelism",
+                cfg.enable_prefill_cp or cfg.attn_cp_size > 1 or cfg.dcp_size > 1,
+            ),
+        )
+        for name, enabled in incompatible:
+            if enabled:
+                raise ValueError(
+                    f"--dsv4-attn-backend cake does not support {name} yet."
+                )
+        if cfg.cuda_graph_config.prefill.backend != Backend.DISABLED:
+            raise ValueError(
+                "--dsv4-attn-backend cake requires --cuda-graph-backend-prefill "
+                "disabled."
+            )
+        if cfg.cuda_graph_config.decode.backend != Backend.DISABLED and not (
+            cfg.disaggregation_mode == "decode"
+            and cfg.cuda_graph_config.decode.backend == Backend.FULL
+        ):
+            raise ValueError(
+                "--dsv4-attn-backend cake supports --cuda-graph-backend-decode "
+                "disabled, or full with --disaggregation-mode decode."
+            )
     if (
         cfg.dsv4_attn_backend == "trtllm"
         and cfg.cuda_graph_config.prefill.backend
@@ -479,7 +560,9 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         return
 
     enabled = (
-        (get_platform().is_cuda or get_platform().is_hip)
+        # CAKE enables the tail replay path only when the caller opts in.
+        not use_cake
+        and (get_platform().is_cuda or get_platform().is_hip)
         # Both PD roles run it on CUDA; PD on ROCm has not been run with it.
         and (cfg.disaggregation_mode == "null" or get_platform().is_cuda)
         and not (cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1)

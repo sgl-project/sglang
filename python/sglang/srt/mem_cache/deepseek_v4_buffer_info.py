@@ -21,6 +21,7 @@ class DSV4PagedBufferInfo(msgspec.Struct, frozen=True, kw_only=True):
     page_slots: int
     layout: Literal[
         "v4",
+        "v4_nvfp4",
         "v41",
         "v41_fp4",
         "v41_new",

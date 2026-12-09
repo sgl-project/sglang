@@ -37,6 +37,10 @@ from sglang.srt.arg_groups.cuda_graph_hook import (
     finalize_cuda_graph_prefill_max_context,
     handle_cuda_graph_config,
 )
+from sglang.srt.arg_groups.deepseek_v4_hook import (
+    apply_deepseek_v4_defaults,
+    validate_deepseek_v41_features,
+)
 from sglang.srt.arg_groups.field_order import POSITIONAL_FIELD_ORDER
 from sglang.srt.arg_groups.hicache_hook import (
     handle_hicache,
@@ -194,6 +198,146 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             tuple(field.name for field in msgspec.structs.fields(ServerArgs)),
             POSITIONAL_FIELD_ORDER,
         )
+
+
+class TestDeepseekV41CakeArgs(CustomTestCase):
+    def _resolve(
+        self,
+        *flags,
+        device="cuda",
+        capability=(12, 0),
+        prefill="disabled",
+        decode="disabled",
+    ):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        args = ServerArgs.from_cli_args(
+            parser.parse_args(
+                [
+                    "--model-path",
+                    "dummy",
+                    "--device",
+                    device,
+                    "--cuda-graph-backend-prefill",
+                    prefill,
+                    "--cuda-graph-backend-decode",
+                    decode,
+                    *flags,
+                ]
+            )
+        )
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["DeepseekV4ForCausalLM"],
+                model_type="deepseek_v41",
+                head_dim=512,
+                qk_rope_head_dim=64,
+                num_attention_heads=64,
+                compress_ratios=[0, 1, 2],
+            ),
+            dtype=torch.bfloat16,
+            is_multimodal=False,
+            is_piecewise_cuda_graph_disabled_model=False,
+        )
+        with (
+            override_platform(is_cuda=True, is_hip=False, device_capability=capability),
+            patch("sglang.srt.utils.device.is_sm100_supported", return_value=False),
+        ):
+            apply_deepseek_v4_defaults(args, "DeepseekV4ForCausalLM")
+            handle_cuda_graph_config(args)
+            validate_deepseek_v41_features(args)
+        return args
+
+    def test_cake_is_opt_in_and_resolves_on_sm120(self):
+        default = self._resolve()
+        self.assertEqual(resolution_result(default, "dsv4_attn_backend"), "flashmla")
+
+        cake = self._resolve("--dsv4-attn-backend", "cake")
+        self.assertEqual(resolution_result(cake, "dsv4_attn_backend"), "cake")
+        self.assertEqual(resolution_result(cake, "kv_cache_dtype"), "fp8_e4m3")
+        self.assertFalse(resolution_result(cake, "enable_decoder_swa_bounded_replay"))
+
+    def test_cake_rejects_other_devices(self):
+        for device, capability in (("cpu", (12, 0)), ("cuda", (12, 1))):
+            with (
+                self.subTest(device=device, capability=capability),
+                self.assertRaisesRegex(ValueError, "requires DeepSeek-V4.1 on SM120"),
+            ):
+                self._resolve(
+                    "--dsv4-attn-backend", "cake", device=device, capability=capability
+                )
+
+    def test_cake_pd_supports_bounded_prefill_and_full_decode_graph(self):
+        flags = (
+            "--dsv4-attn-backend",
+            "cake",
+            "--disaggregation-transfer-backend",
+            "mooncake",
+        )
+        prefill = self._resolve(
+            *flags,
+            "--disaggregation-mode",
+            "prefill",
+            "--enable-decoder-swa-bounded-replay",
+        )
+        self.assertTrue(resolution_result(prefill, "enable_decoder_swa_bounded_replay"))
+
+        decode = self._resolve(*flags, "--disaggregation-mode", "decode", decode="full")
+        self.assertEqual(
+            resolution_result(decode, "cuda_graph_config").decode.backend, Backend.FULL
+        )
+
+    def test_cake_graph_is_full_only_on_pd_decode(self):
+        flags = ("--dsv4-attn-backend", "cake")
+        with self.assertRaisesRegex(
+            ValueError, "--cuda-graph-backend-prefill disabled"
+        ):
+            self._resolve(*flags, prefill="breakable")
+        with self.assertRaisesRegex(
+            ValueError, "full with --disaggregation-mode decode"
+        ):
+            self._resolve(*flags, decode="full")
+
+    def test_cake_pd_requires_mooncake(self):
+        with self.assertRaisesRegex(ValueError, "transfer backend other than Mooncake"):
+            self._resolve(
+                "--dsv4-attn-backend",
+                "cake",
+                "--disaggregation-mode",
+                "prefill",
+                "--disaggregation-transfer-backend",
+                "nixl",
+            )
+
+    def test_cake_pd_dspark_static_verify_with_full_decode_graph(self):
+        from sglang.srt.environ import envs
+
+        flags = (
+            "--dsv4-attn-backend",
+            "cake",
+            "--disaggregation-mode",
+            "decode",
+            "--disaggregation-transfer-backend",
+            "mooncake",
+            "--speculative-algorithm",
+            "DSPARK",
+        )
+        with envs.SGLANG_RAGGED_VERIFY_MODE.override("static"):
+            args = self._resolve(*flags, decode="full")
+            self.assertFalse(
+                resolution_result(args, "enable_decoder_swa_bounded_replay")
+            )
+            with self.assertRaisesRegex(
+                ValueError, "DSpark with decoder SWA bounded replay"
+            ):
+                self._resolve(
+                    *flags, "--enable-decoder-swa-bounded-replay", decode="full"
+                )
+        with (
+            envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
+            self.assertRaisesRegex(ValueError, "DSpark PD requires static verify"),
+        ):
+            self._resolve(*flags, decode="full")
 
 
 class TestMuseSparkLaunchDefaults(CustomTestCase):

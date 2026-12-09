@@ -90,6 +90,7 @@ from sglang.srt.disaggregation.utils import (
     get_dsv41_spec_layout,
     get_spec_kv_layout,
     is_abort_failure_reason,
+    is_cake_kv_layout,
     state_wire,
 )
 from sglang.srt.environ import envs
@@ -1911,15 +1912,16 @@ class CommonKVManager(BaseKVManager):
                 f"prefill={info.attn_tp_size}, decode={self.attn_tp_size}."
             )
 
-        if (
-            info.kv_layout is not None
-            and self.kv_layout is not None
-            and info.kv_layout != self.kv_layout
+        if info.kv_layout != self.kv_layout and (
+            (info.kv_layout is not None and self.kv_layout is not None)
+            or is_cake_kv_layout(info.kv_layout)
+            or is_cake_kv_layout(self.kv_layout)
         ):
             raise RuntimeError(
                 f"KV layout mismatch: prefill server has kv_layout={info.kv_layout}, "
                 f"but decode server has kv_layout={self.kv_layout}. Both servers "
-                f"must use the same --dsv4-attn-backend and SGLANG_DSV4_KV_LAYOUT."
+                "must use the same --dsv4-attn-backend and SGLANG_DSV4_KV_LAYOUT. "
+                "CAKE peers also need matching physical SWA page sizes."
             )
 
         self._check_prefill_state_entries(info)
@@ -3849,6 +3851,14 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             return web.Response(
                 text="Transfer backend or PD versions differ across prefill ranks",
                 status=400,
+            )
+        if (
+            self._registered_count
+            and self.kv_layout != kv_layout
+            and (is_cake_kv_layout(self.kv_layout) or is_cake_kv_layout(kv_layout))
+        ):
+            return web.Response(
+                text="CAKE NVFP4 KV layout differs across prefill ranks", status=400
             )
         if self._registered_count and self.dsv41_spec_layout != dsv41_spec_layout:
             return web.Response(

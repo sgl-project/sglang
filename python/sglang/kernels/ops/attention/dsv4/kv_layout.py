@@ -5,7 +5,7 @@ Block-split layouts store a page as ``page_size`` data rows followed by
 multiple of its TMA row stride, which :meth:`KVLayout.page_bytes` pads to. The
 ``_NEW`` layouts (FlashMLA's 2026.09.30 kernels) interleave them instead: each
 token is its data immediately followed by its scales, with no page padding.
-Mirrors ``sgl_kernel/deepseek_v4/kv_layout.cuh``.
+Mirrors the SGLang kernel layouts. The CAKE NVFP4 cache is owned by FlashInfer.
 """
 
 from __future__ import annotations
@@ -27,6 +27,8 @@ class KVLayout(str, enum.Enum):
     # V41 / V41_FP4 encodings, each token's scales right after its data.
     V41_NEW = "v41_new"
     V41_FP4_NEW = "v41_fp4_new"
+    # CAKE: 448 E2M1 NoPE + 64 BF16 RoPE, 28 E4M3 scales (+4 pad) per token.
+    V4_NVFP4 = "v4_nvfp4"
 
     @functools.cached_property
     def is_interleaved(self) -> bool:
@@ -55,6 +57,7 @@ class KVLayout(str, enum.Enum):
             KVLayout.V41_FP4: 256,
             KVLayout.V41_FP4_NEW: 256,
             KVLayout.UNIFORM_FP8: 512,
+            KVLayout.V4_NVFP4: 352,
         }[self]
 
     @functools.cached_property
@@ -66,6 +69,7 @@ class KVLayout(str, enum.Enum):
             KVLayout.V41_FP4: 32,
             KVLayout.V41_FP4_NEW: 32,
             KVLayout.UNIFORM_FP8: 0,
+            KVLayout.V4_NVFP4: 32,
         }[self]
 
     @functools.cached_property
@@ -78,6 +82,7 @@ class KVLayout(str, enum.Enum):
             KVLayout.V41_FP4: 16,
             KVLayout.V41_FP4_NEW: 16,
             KVLayout.UNIFORM_FP8: 512,
+            KVLayout.V4_NVFP4: 16,
         }[self]
 
     @functools.cached_property
@@ -86,7 +91,7 @@ class KVLayout(str, enum.Enum):
 
     @functools.cached_property
     def page_align(self) -> int:
-        """Unit the page stride is padded to: the reader's TMA row stride."""
+        """Alignment required by the reader for pages."""
         return {
             KVLayout.V4: 576,
             KVLayout.V41: 512,
@@ -94,6 +99,7 @@ class KVLayout(str, enum.Enum):
             KVLayout.V41_FP4: 256,
             KVLayout.V41_FP4_NEW: 288,
             KVLayout.UNIFORM_FP8: 512,
+            KVLayout.V4_NVFP4: 16,
         }[self]
 
     @functools.cached_property
@@ -115,6 +121,8 @@ class KVLayout(str, enum.Enum):
     def cpp_name(self) -> str:
         """The C++ enumerator, for JIT template arguments. Bare, because it is
         also part of the JIT module name; the headers `using enum` it in."""
+        if self is KVLayout.V4_NVFP4:
+            raise ValueError("CAKE NVFP4 pages are handled by FlashInfer kernels")
         return self.name
 
     @classmethod

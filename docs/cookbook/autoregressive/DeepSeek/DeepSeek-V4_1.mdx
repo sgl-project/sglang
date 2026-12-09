@@ -134,6 +134,20 @@ The RTX PRO 6000 cell serves the 1017 checkpoint on eight 96 GB cards with TP8 a
 
 `--tp 8 --ep-size 8` with no other flags also starts on this image, at the default 1M context, but it decodes a single request at about 34 tokens/s, against 160 to 303 with this cell. `--tp 8` alone does not load: the MXFP4 MoE runner needs the per-partition intermediate size to be a multiple of 128, and at TP8 without EP it is 288.
 
+### CAKE NVFP4 sparse MLA (SM120)
+
+Use `--dsv4-attn-backend cake --dtype bfloat16` to opt into FlashInfer CAKE with packed NVFP4 SWA and compressed KV pools. Leave `--kv-cache-dtype` on `auto`. CAKE selects the KV page encoding for both pools.
+
+For [PD disaggregation](#34-pd-disaggregation), set `--disaggregation-transfer-backend mooncake` on both servers. Run both roles on the same SGLang revision with matching CAKE page layouts. Use these graph settings for each role.
+
+| Role | `--cuda-graph-backend-prefill` | `--cuda-graph-backend-decode` |
+| --- | --- | --- |
+| Combined | `disabled` | `disabled` |
+| PD prefill | `disabled` | `disabled` |
+| PD decode | `disabled` | `full` or `disabled` |
+
+For deployments without DSpark, set `--enable-decoder-swa-bounded-replay` on the prefill server to enable the bounded tail of the prompt forward. This tail has its own CUDA Graph and runs with the main prefill graph disabled. For PD with DSpark static verify, use `SGLANG_RAGGED_VERIFY_MODE=static` on both roles and keep SWA bounded replay disabled. CAKE currently requires HiCache, encoder SWA bounded replay, and context parallelism to be disabled.
+
 ## 3. Advanced Usage
 
 ### 3.1 Reasoning
