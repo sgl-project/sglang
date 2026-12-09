@@ -769,6 +769,28 @@ class Sampler(nn.Module):
             logprob_result.write_output_to(logits_output)
 
 
+def sampling_argmax_jit_prewarm_builders(inputs) -> list:
+    """`jit_prewarm` provider: the fp32 JIT argmax of greedy sampling on CUDA.
+
+    The greedy sampler and the speculative verify paths call ``sampling_argmax``
+    on the logits, which the logits processor gives in float32. The other key part
+    (PDL) comes from the device.
+    """
+    if not is_cuda() or not inputs.model_config.is_generation:
+        return []
+    backend = get_exec().kernel.sampling_backend
+    if not _uses_builtin_sampler(backend):
+        return []
+    from sglang.kernels.ops.sampling.argmax_jit import (
+        _jit_argmax_module,
+        argmax_vector_bytes,
+    )
+
+    if not argmax_vector_bytes(inputs.model_config.vocab_size, torch.float32):
+        return []
+    return [partial(_jit_argmax_module, torch.float32)]
+
+
 def register_sampler_backend(backend: str, factory: Callable[[], "Sampler"]) -> None:
     """Register a custom sampler factory for a backend string."""
 
@@ -781,6 +803,12 @@ def register_sampler_backend(backend: str, factory: Callable[[], "Sampler"]) -> 
         logger.warning("Overriding existing sampler factory for backend '%s'", backend)
     SAMPLING_BACKEND_CHOICES.add(backend)
     _CUSTOM_SAMPLER_FACTORIES[backend] = factory
+
+
+def _uses_builtin_sampler(backend: Optional[str]) -> bool:
+    return backend not in _CUSTOM_SAMPLER_FACTORIES and (
+        backend is None or backend in BUILT_IN_SAMPLING_BACKENDS
+    )
 
 
 def create_sampler(backend: Optional[str] = None) -> "Sampler":
@@ -797,7 +825,7 @@ def create_sampler(backend: Optional[str] = None) -> "Sampler":
             )
         return sampler
 
-    if backend is None or backend in BUILT_IN_SAMPLING_BACKENDS:
+    if _uses_builtin_sampler(backend):
         return Sampler()
 
     raise ValueError(

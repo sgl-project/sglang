@@ -111,6 +111,11 @@ PROVIDERS = (
         weight=15,
         enabled=_dsa_metadata_enabled,
     ),
+    Provider(
+        "sglang.srt.layers.sampler:sampling_argmax_jit_prewarm_builders",
+        weight=7,
+        enabled=lambda inputs: getattr(inputs.model_config, "is_generation", False),
+    ),
 )
 
 
