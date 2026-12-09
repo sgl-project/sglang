@@ -9,7 +9,7 @@ only aligned to the 32px grid. After decoding, the canvas image is resized back
 to the requested width x height with PIL LANCZOS on the 8-bit image.
 
 The resize runs on the accelerator when it can reproduce Pillow byte for byte
-(see ``_gpu_lanczos_resize_chw``); otherwise it is the Pillow call itself.
+(see ``_device_lanczos_resize``); otherwise it is the Pillow call itself.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from sglang.kernels import get_kernel
 from sglang.multimodal_gen import envs
 
 logger = logging.getLogger(__name__)
@@ -177,6 +178,25 @@ def _gpu_lanczos_resize_chw(q: torch.Tensor, width: int, height: int) -> torch.T
     return out.to(torch.uint8)
 
 
+def _device_lanczos_resize(quantized: torch.Tensor, width: int, height: int):
+    """Pillow LANCZOS resize of ``[3, H, W]`` uint8 device pixels.
+
+    NVIDIA CUDA runs ``mm.resize_rgb``. It has no HIP build, so ROCm keeps the
+    tap-matrix resize above until ``mm.resize_rgb`` supports HIP and is verified
+    byte-identical on MI3xx.
+    """
+    if torch.version.hip is not None:
+        return _gpu_lanczos_resize_chw(quantized, width, height)
+    resized = get_kernel("mm.resize_rgb")(
+        quantized.permute(1, 2, 0),
+        height,
+        width,
+        filter="lanczos",
+        reference="pillow",
+    )
+    return resized.permute(2, 0, 1).contiguous()
+
+
 _GPU_RESIZE_VERDICT: dict[tuple, bool] = {}
 
 
@@ -188,10 +208,10 @@ def _gpu_resize_is_exact(
     The first request with a given (input size, output size) resizes one random
     8-bit noise image both ways. Noise exercises every filter tap, so a tap that
     differs from Pillow's by a single unit changes some output byte. This guards
-    against a Pillow version that resamples differently or a device without a
-    working float64 matmul; on any difference (or error) that geometry keeps
+    against a Pillow version that resamples differently or a device the
+    resize does not run on; on any difference (or error) that geometry keeps
     using Pillow. The one-time cost is one Pillow resize of the canvas
-    (~40 ms for 2720x1536 -> 1344x768) plus building the tap matrices.
+    (~40 ms for 2720x1536 -> 1344x768), plus building the tap matrices on ROCm.
     """
     key = (in_h, in_w, height, width, device.type)
     verdict = _GPU_RESIZE_VERDICT.get(key)
@@ -205,7 +225,7 @@ def _gpu_resize_is_exact(
             Image.fromarray(noise).resize((width, height), Image.Resampling.LANCZOS)
         )
         q = torch.from_numpy(noise).to(device).permute(2, 0, 1).contiguous()
-        got = _gpu_lanczos_resize_chw(q, width, height).permute(1, 2, 0)
+        got = _device_lanczos_resize(q, width, height).permute(1, 2, 0)
         verdict = bool(np.array_equal(got.cpu().numpy(), ref))
     except Exception:
         logger.warning("H3 device LANCZOS resize self-check failed", exc_info=True)
@@ -256,7 +276,7 @@ def minimax_h3_resize_image_output(
     for image in pixels:
         quantized = (image * 255).clamp(0, 255).to(torch.uint8)
         if use_device:
-            resized.append(_gpu_lanczos_resize_chw(quantized, width, height).cpu())
+            resized.append(_device_lanczos_resize(quantized, width, height).cpu())
             continue
         array = quantized.permute(1, 2, 0).contiguous().cpu().numpy()
         output = _pil_lanczos_resize(array, width, height)
