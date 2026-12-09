@@ -142,6 +142,54 @@ def _maxt_gather_ok(src_tp: int, dst_tp: int) -> bool:
     return _MAXT_GATHER and src_tp < dst_tp
 
 
+class _LocalStateFailure(int):
+    """Nonzero state-send rc for a failure local to one request (layout / item-length checks,
+    scratch allocation): nothing reached the decode session, so only the request fails and the
+    session is not blacklisted. Compares equal to -1 like any other failed rc."""
+
+
+_STATE_LOCAL_FAIL = _LocalStateFailure(-1)
+
+
+_CUDA_STICKY_ERRORS = (
+    "illegal memory access",
+    "device-side assert",
+    "unspecified launch failure",
+    "misaligned address",
+    "an illegal instruction",
+    "hardware stack error",
+    "uncorrectable ecc",
+)
+_CUDA_RECOVERABLE_ERRORS = (
+    "out of memory",
+    "invalid argument",
+    "invalid configuration",
+    "too many resources requested",
+)
+
+
+def _is_cuda_fatal(exc: BaseException) -> bool:
+    """A sticky CUDA fault (the context is unusable) the worker must not swallow. Recoverable
+    launch errors (invalid argument / configuration, too many resources, out of memory) are
+    request-local."""
+    msg = str(exc).lower()
+    if any(s in msg for s in _CUDA_STICKY_ERRORS):
+        return True
+    accel = getattr(torch, "AcceleratorError", None)
+    return (
+        accel is not None
+        and isinstance(exc, accel)
+        and not any(s in msg for s in _CUDA_RECOVERABLE_ERRORS)
+    )
+
+
+# Gather scratches retired after a failed send (see _maxt_send_scratch). Module-level so they
+# outlive a KV manager torn down by a PD role switch: the shared transfer engine may still be
+# reading a timed-out batch out of them.
+_MAXT_RETIRED_SCRATCH: List = []
+_MAXT_RETIRED_SCRATCH_LOCK = threading.Lock()
+
+
 # DWDP-2 overlay: TP-up (prefill attn TP < decode attn TP, e.g. a TP1 DWDP prefill worker -> DEP16 attn-TP2/4 decode)
 # full-attention KV sent DIRECT: gather this rank's head slice for the target decode rank into a registered scratch
 # laid out as decode pages, then one transfer per run of consecutive decode pages straight into the decode KV pool.
@@ -3079,8 +3127,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         target_rank_registration_info.dst_attn_tp_size,
                     )
                 ):
-                    # A failed gather fails this request only, like the per-token
-                    # path's nonzero return; it must not end the transfer worker.
+                    # A local gather error (layout check, scratch allocation) fails
+                    # this request only and stops its remaining state; it must not
+                    # end the transfer worker or blacklist the session. The send
+                    # itself never raises (_maxt_send_scratch turns a transport
+                    # exception into a nonzero rc); a sticky CUDA fault and the
+                    # retired-scratch limit propagate to the worker's handler.
                     try:
                         gather_rc = self._maxt_send_state_gathered(
                             req=req,
@@ -3101,11 +3153,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 target_rank_registration_info.dst_attn_tp_size
                             ),
                         )
-                    except Exception:
+                    except Exception as exc:
+                        if _is_cuda_fatal(exc):
+                            raise
                         logger.exception(
                             "TP-up %s state gather failed for room %s", st, getattr(req, "room", None)
                         )
-                        gather_rc = -1
+                        # An earlier transport failure keeps its own rc.
+                        return rc or _STATE_LOCAL_FAIL
                     rc = gather_rc or rc
                     continue
                 slice_kv_heads = (
@@ -3618,7 +3673,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         )
                 nblk += len(blocks)
                 t0 = X2.now()
-                ret = self._transfer_data(mooncake_session_id, blocks)
+                ret = self._maxt_send_scratch(mooncake_session_id, scratch, blocks)
                 X2.add("p.dw2_bts", X2.now() - t0, per_entry * n_e)
                 if ret != 0:
                     return ret
@@ -3657,6 +3712,50 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             bufs[tid] = buf
             logger.info("MAXT gather scratch %.0f MB on %s (thread %s)", size / 2**20, dev, tid)
         return buf
+
+    def _maxt_send_scratch(self, mooncake_session_id, scratch, blocks) -> int:
+        """Send `blocks` out of `scratch`; on failure retire the scratch.
+
+        batch_transfer_sync returns -1 on its timeout with the batch still reading
+        the scratch (see _poison_unsettled_send), so a failed send's scratch leaves
+        this thread's cache and stays allocated and registered for good: the next
+        gather gets a fresh one instead of overwriting or deregistering it.
+
+        Everything past this point is a transport failure: an exception from the
+        send (other than a sticky CUDA fault) returns -1 like a failed write."""
+        try:
+            ret = self._transfer_data(mooncake_session_id, blocks)
+        except Exception as exc:
+            self._maxt_retire_scratch(scratch)
+            if _is_cuda_fatal(exc):
+                raise
+            logger.exception("MAXT gather send to session %s raised", mooncake_session_id)
+            return -1
+        if ret != 0:
+            self._maxt_retire_scratch(scratch)
+        return ret
+
+    def _maxt_retire_scratch(self, scratch) -> None:
+        bufs = self.__dict__.get("_maxt_scratch_bufs", {})
+        tid = threading.get_ident()
+        if bufs.get(tid) is scratch:
+            del bufs[tid]
+        # A transport-tracked registration (_register_staging_memory) would be
+        # deregistered by transport.close() on teardown: stop tracking it, keeping
+        # the engine registration. The key stays in _staging_keys so later keys
+        # never reuse its index.
+        key = getattr(self, "_staging_keys", {}).get(scratch.get_ptr())
+        regs = getattr(getattr(self, "transport", None), "_registrations", None)
+        if key is not None and regs is not None:
+            regs.pop(key, None)
+        with _MAXT_RETIRED_SCRATCH_LOCK:
+            _MAXT_RETIRED_SCRATCH.append(scratch)
+            n = len(_MAXT_RETIRED_SCRATCH)
+            total = sum(s.get_size() for s in _MAXT_RETIRED_SCRATCH)
+        logger.warning(
+            "MAXT gather scratch [%#x, +%d) retired after a failed send (%d retired, %.0f MB)",
+            scratch.get_ptr(), scratch.get_size(), n, total / 2**20,
+        )
 
     def _xr1_regrow(self, bufs, tid, size: int, dev: str, gpu: int, tag: str):
         """XRACK-1: replace this thread's scratch in bufs[tid] by a fresh `size`-byte cudaMalloc scratch.
@@ -3853,7 +3952,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             "%d entries x %d items, %d blocks"
             % (st, self.attn_tp_size, dst_attn_tp_size, total, n_entries, n_items, len(blocks))
         )
-        return self._transfer_data(req.mooncake_session_id, blocks)
+        return self._maxt_send_scratch(req.mooncake_session_id, scratch, blocks)
 
     # ------------------------------------------------------------------
     # XFER-1 overlay: staged TP-down state chunk (SWA window + DFLASH ring)
@@ -4682,13 +4781,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 ):
                                     break
                                 if state_rc != 0:
-                                    with self.session_lock:
-                                        self.session_failures[
-                                            req.mooncake_session_id
-                                        ] += 1
-                                        self.failed_sessions.add(
-                                            req.mooncake_session_id
-                                        )
+                                    # A request-local failure never reached the session.
+                                    if not isinstance(state_rc, _LocalStateFailure):
+                                        with self.session_lock:
+                                            self.session_failures[
+                                                req.mooncake_session_id
+                                            ] += 1
+                                            self.failed_sessions.add(
+                                                req.mooncake_session_id
+                                            )
                                     self.conclude_failure(
                                         bootstrap_room=kv_chunk.room,
                                         failure_reason=(
