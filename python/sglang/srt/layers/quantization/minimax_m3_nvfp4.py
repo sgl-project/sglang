@@ -20,7 +20,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.utils import copy_or_rebind_param
-from sglang.srt.runtime_context import get_exec, get_platform
+from sglang.srt.runtime_context import get_context, get_exec, get_platform
 from sglang.srt.utils import is_hip
 
 _is_hip = is_hip()
@@ -287,7 +287,7 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         _set_trtllm_swiglu_params(layer)
         if self.use_mega_moe_prefill:
             _alias_mega_moe_to_trtllm_weights(layer)
-        if get_exec().moe.enable_eplb:
+        if _eplb_enabled():
             _check_eplb_moves_per_expert_params(layer)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -329,7 +329,7 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         layer.w2_weight_scale.data = l2[1]
         layer._mega_moe_nvfp4 = True
         layer._mega_moe_weights_built = True
-        if get_exec().moe.enable_eplb:
+        if _eplb_enabled():
             _check_eplb_moves_per_expert_params(layer)
 
     def apply_weights(self, layer, dispatch_output):
@@ -420,6 +420,14 @@ def _set_mega_moe_alphas(layer: torch.nn.Module) -> None:
         ("mega_l2_alphas", (scales[1].float().reciprocal() / scales[2]).contiguous()),
     ):
         copy_or_rebind_param(layer, name, value)
+
+
+def _eplb_enabled() -> bool:
+    # Standalone kernel tests prepare weights without a published exec config.
+    return (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().moe.enable_eplb
+    )
 
 
 def _check_eplb_moves_per_expert_params(layer: torch.nn.Module) -> None:

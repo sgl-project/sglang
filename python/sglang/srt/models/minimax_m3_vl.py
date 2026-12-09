@@ -331,7 +331,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
 
     @property
     def routed_experts_weights_of_layer(self):
-        # Collected on each read: a post-load pass may replace a parameter's storage.
+        # Looked up per layer on access: a post-load pass may replace a parameter's storage.
         return collect_routed_experts_weights(self.model)
 
     @property

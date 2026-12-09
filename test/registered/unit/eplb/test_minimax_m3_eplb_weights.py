@@ -3,6 +3,7 @@ and refuses --enable-eplb on the configurations where it cannot."""
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 from torch import nn
@@ -12,6 +13,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
 from sglang.srt.layers.quantization.minimax_m3_nvfp4 import (
     _check_eplb_moves_per_expert_params,
+    _eplb_enabled,
     _set_mega_moe_alphas,
     _set_trtllm_swiglu_params,
 )
@@ -231,6 +233,27 @@ class TestRoutedExpertsWeights(CustomTestCase):
                     {w.data_ptr() for w in model.routed_experts_weights_of_layer[1]},
                 )
 
+    def test_layer_ids_are_read_without_collecting_any_layer(self):
+        experts = _experts()
+        sparse = _moe(experts)
+        sparse.get_moe_weights = mock.Mock(wraps=sparse.get_moe_weights)
+        model = SimpleNamespace(
+            layers=[
+                SimpleNamespace(mlp=nn.Identity()),
+                SimpleNamespace(mlp=sparse),
+            ],
+            start_layer=0,
+            end_layer=2,
+        )
+        weights = collect_routed_experts_weights(model)
+        self.assertEqual(list(weights.keys()), [1])
+        self.assertEqual(len(weights), 1)
+        sparse.get_moe_weights.assert_not_called()
+        self.assertIsNotNone(weights[1])
+        sparse.get_moe_weights.assert_called_once()
+        with self.assertRaises(KeyError):
+            weights[0]
+
 
 class TestPerExpertParamsAreExpertLeading(CustomTestCase):
     def _layer(self):
@@ -242,6 +265,19 @@ class TestPerExpertParamsAreExpertLeading(CustomTestCase):
             nn.Parameter(torch.ones(NUM_LOCAL, 8, 2), requires_grad=False),
         )
         return experts
+
+    def test_check_is_off_without_a_published_exec_config(self):
+        # Standalone kernel tests prepare weights with no server config.
+        context = mock.Mock()
+        context.is_config_namespace_published.return_value = False
+        get_exec = mock.Mock(side_effect=AssertionError("exec read"))
+        with mock.patch.multiple(
+            "sglang.srt.layers.quantization.minimax_m3_nvfp4",
+            get_context=mock.Mock(return_value=context),
+            get_exec=get_exec,
+        ):
+            self.assertFalse(_eplb_enabled())
+        get_exec.assert_not_called()
 
     def test_expert_leading_layout_passes(self):
         _check_eplb_moves_per_expert_params(self._layer())

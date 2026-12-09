@@ -17,6 +17,7 @@
 
 import dataclasses
 import logging
+from collections.abc import Mapping
 from contextlib import nullcontext
 from functools import partial
 from typing import Iterable, List, Optional, Set, Tuple, Union
@@ -2302,13 +2303,35 @@ class MiniMaxM3Model(nn.Module):
         return hidden_states, aux_hidden_states
 
 
-def collect_routed_experts_weights(model: "MiniMaxM3Model"):
+class _RoutedExpertsWeights(Mapping):
+    """Per sparse layer, the expert tensors EPLB moves on a rebalance.
+
+    Each layer's tensors are collected when looked up, so a chunk sees the
+    current storage and builds views only for the layers it moves."""
+
+    def __init__(self, model: "MiniMaxM3Model"):
+        self._layers = model.layers
+        self._layer_ids = [
+            layer_id
+            for layer_id in range(model.start_layer, model.end_layer)
+            if isinstance(model.layers[layer_id].mlp, MiniMaxM3MoE)
+        ]
+
+    def __getitem__(self, layer_id: int):
+        if layer_id not in self._layer_ids:
+            raise KeyError(layer_id)
+        return self._layers[layer_id].mlp.get_moe_weights()
+
+    def __iter__(self):
+        return iter(self._layer_ids)
+
+    def __len__(self) -> int:
+        return len(self._layer_ids)
+
+
+def collect_routed_experts_weights(model: "MiniMaxM3Model") -> Mapping:
     """Per sparse layer, the expert tensors EPLB moves on a rebalance."""
-    return {
-        layer_id: model.layers[layer_id].mlp.get_moe_weights()
-        for layer_id in range(model.start_layer, model.end_layer)
-        if isinstance(model.layers[layer_id].mlp, MiniMaxM3MoE)
-    }
+    return _RoutedExpertsWeights(model)
 
 
 class MiniMaxM3SparseForCausalLM(nn.Module):
@@ -2359,7 +2382,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
     @property
     def routed_experts_weights_of_layer(self):
-        # Collected on each read: a post-load pass may replace a parameter's storage.
+        # Looked up per layer on access: a post-load pass may replace a parameter's storage.
         return collect_routed_experts_weights(self.model)
 
     def get_input_embeddings(self):
