@@ -1523,6 +1523,11 @@ class DeepseekV4AttnBackend(
         )
 
         self.is_dspark_draft = model_runner.is_draft_worker and spec_alg.is_dspark()
+        # DSpark draft graphs: the full metadata of each batch size's warmup, on which
+        # the capture records only the SWA metadata the draft attention reads
+        # (_init_dspark_draft_swa_metadata_in_graph).
+        self._dspark_draft_full_metadata: Dict[int, DSV4Metadata] = {}
+        self._dspark_draft_swa_only_logged: set = set()
         self.is_draft_runner = model_runner.is_draft_worker
         self._verify_mask = None
         self.cuda_graph_swa_out_cache_loc: Optional[torch.Tensor] = None
@@ -2625,7 +2630,87 @@ class DeepseekV4AttnBackend(
         )
         return buf[:n]
 
+    def dspark_draft_swa_only_prep(self, forward_batch: ForwardBatch) -> bool:
+        """A DSpark draft graph capture records only the metadata its attention reads
+        (the SWA write locations and the block-causal SWA page indices / lengths; DSpark
+        draft attention has compress ratio 0), on the full metadata of this batch size's
+        warmup. Eager draft forwards keep the full build."""
+        return (
+            self.is_dspark_draft
+            and forward_batch.forward_mode.is_target_verify()
+            and self.token_to_kv_pool.request_window is None
+            and forward_batch.out_cache_loc is not None
+            and forward_batch.batch_size in self._dspark_draft_full_metadata
+            and torch.cuda.is_current_stream_capturing()
+        )
+
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        # DSpark draft capture: the SWA-only metadata on the warmup's full metadata
+        # (no Raw -> Full rebuild, page tables, indexer or compressor metadata, which
+        # the SWA-only draft attention never reads).
+        if self.dspark_draft_swa_only_prep(forward_batch):
+            self._init_dspark_draft_swa_metadata_in_graph(forward_batch)
+            return
+        self._init_forward_metadata_in_graph(forward_batch)
+        if (
+            self.is_dspark_draft
+            and forward_batch.forward_mode.is_target_verify()
+            and isinstance(self.forward_metadata, DSV4Metadata)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # The warmup's full metadata (static tensors) the capture right after it
+            # reuses; the latest one, whose FlashMLA schedules the warmup reset.
+            self._dspark_draft_full_metadata[forward_batch.batch_size] = (
+                self.forward_metadata
+            )
+
+    def _init_dspark_draft_swa_metadata_in_graph(
+        self, forward_batch: ForwardBatch
+    ) -> None:
+        """The SWA write locations and the DSpark block-causal SWA page indices /
+        lengths from the step's inputs, as the full build below computes them for the
+        draft; the rest of the metadata stays the warmup's (its FlashMLA schedules were
+        reset after the warmup, so the capture plans them again)."""
+        metadata = self._dspark_draft_full_metadata[forward_batch.batch_size]
+        if forward_batch.batch_size not in self._dspark_draft_swa_only_logged:
+            self._dspark_draft_swa_only_logged.add(forward_batch.batch_size)
+            logger.info(
+                "DSpark draft graph bs=%d: SWA-only attention metadata in the graph",
+                forward_batch.batch_size,
+            )
+        self.forward_metadata = metadata
+        self.tail_forward_metadata = None
+        core_attn = metadata.core_attn_metadata
+        out_cache_loc = forward_batch.out_cache_loc
+        pool = self.token_to_kv_pool
+        if pool.swa_req_ring_size is None:
+            core_attn.swa_out_cache_loc = pool.translate_loc_from_full_to_swa(
+                out_cache_loc
+            ).to(torch.int32)
+        block_size = int(forward_batch.spec_info.draft_token_num)
+        seq_lens_casual = self._dspark_seq_lens_casual(
+            seq_lens=forward_batch.seq_lens, block_size=block_size
+        )
+        req_pool_indices_repeated = forward_batch.req_pool_indices.repeat_interleave(
+            block_size
+        )
+        swa_page_indices, swa_topk_lengths = self.get_dspark_swa_page_indices(
+            seq_lens_casual=seq_lens_casual,
+            req_pool_indices_repeated=req_pool_indices_repeated,
+            out_loc=out_cache_loc,
+            block_size=block_size,
+        )
+        core_attn.swa_page_indices = swa_page_indices
+        core_attn.swa_topk_lengths = swa_topk_lengths
+        if pool.swa_req_ring_size is not None:
+            core_attn.swa_out_cache_loc = self._dspark_swa_ring_out_cache_loc(
+                seq_lens_casual=seq_lens_casual,
+                req_pool_indices_repeated=req_pool_indices_repeated,
+            )
+        if self.trtllm_attn:
+            core_attn.init_trtllm_sparse_buffers()
+
+    def _init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         from sglang.srt.model_executor.runner_utils.capture_mode import (
             skip_low_ratio_indexer,
         )
