@@ -323,16 +323,24 @@ class QSAMTPSharedSparseIndices:
         current_positions: torch.Tensor,
         layer_id: int,
     ) -> torch.Tensor:
-        """Frozen selection plus a tail of positions drafted since the capture;
-        tail slots past current_position hold -1, which downstream drops."""
+        """Frozen selection plus the positions drafted since the capture, up to
+        current_position; the rest of the row holds -1, which downstream drops."""
         slot = self.layer_slots[int(layer_id)]
         rows = req_pool_indices.to(torch.long)
         out = self.indices[slot, rows]
+        frozen_width = out.shape[1] - self.tail_width
         base = self.captured_len[slot, rows].to(torch.int64)
         tail = base.unsqueeze(1) + self._tail_offsets.unsqueeze(0)
         valid = tail <= current_positions.to(torch.int64).unsqueeze(1)
-        out[:, out.shape[1] - self.tail_width :] = torch.where(valid, tail, -1).to(
-            out.dtype
+        # The packed K/V gather needs each row's valid entries contiguous at the
+        # front, so the tail goes right after the frozen selection's valid entries
+        # (also contiguous at the front) instead of after its -1 padding.
+        frozen_count = (out[:, :frozen_width] >= 0).sum(dim=1, keepdim=True)
+        out[:, frozen_width:] = -1
+        out.scatter_(
+            1,
+            frozen_count + self._tail_offsets.unsqueeze(0),
+            torch.where(valid, tail, -1).to(out.dtype),
         )
         return out
 
@@ -1815,6 +1823,44 @@ class QwenSparseAttnBackend(AttentionBackend):
         sequence_lens_tensor = torch.tensor(
             sequence_lens, dtype=torch.int32, device=q.device
         )
+        max_seqlen = max(sequence_lens, default=1)
+        if save_kv_cache:
+            # Every selected token, prefix or new, is in the pool now, so read
+            # it in place instead of packing each request's whole context per
+            # layer.
+            batch_size = len(sequence_lens)
+            kv_layer = pool.layer_router.read(layer.layer_id)
+            if self._kv_shard_pool is not None:
+                slot_table = self._resolve_metadata(forward_batch).kv_shard_slot_table[
+                    :batch_size
+                ]
+            elif (
+                metadata is not None
+                and metadata.token_slot_table is not None
+                and metadata.token_slot_table.device == q.device
+                and metadata.token_slot_table.shape[0] >= batch_size
+                and metadata.token_slot_table.shape[1] >= max_seqlen
+            ):
+                slot_table = metadata.token_slot_table[:batch_size]
+            else:
+                slot_table = self.req_to_token_pool.req_to_token[
+                    forward_batch.req_pool_indices, :max_seqlen
+                ]
+            if slot_table.stride(-1) != 1:
+                slot_table = slot_table.contiguous()
+            output = sparse_gqa_paged_prefill_triton(
+                q.contiguous(),
+                kv_layer.key(),
+                kv_layer.value(),
+                slot_table,
+                topk_indices,
+                cu_seqlens_q,
+                sequence_lens_tensor,
+                layer.scaling,
+                max_q=max(extend_lens, default=1),
+            )
+            return self._pad_extend_output(output, num_output_rows)
+
         cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
         req_to_token = self.req_to_token_pool.req_to_token
         req_indices = forward_batch.req_pool_indices
@@ -1831,7 +1877,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             req_indices=req_indices,
             cu_k=cu_seqlens_k,
             total_k=sum(sequence_lens),
-            max_k=max(sequence_lens, default=1),
+            max_k=max_seqlen,
             output_dtype=q.dtype,
         )
         output = sparse_gqa_fwd_interface_triton_ck(

@@ -310,8 +310,19 @@ class TestRequestEndCheckpoints(CustomTestCase):
         or completed length."""
         cache, _, _ = _build(2)
         mamba = cache.components[ComponentType.MAMBA]
-        req = SimpleNamespace(mamba_branching_seqlen=None)
+        req = SimpleNamespace(mamba_branching_seqlen=None, shares_history=False)
         self.assertTrue(mamba._defers_checkpoint(req, len(PROMPT), len(PROMPT)))
+
+    def test_level2_checkpoints_a_streaming_turn_that_shares_its_history(self):
+        """A streaming turn's finish inserts nothing, so a deferred checkpoint
+        would never reach the tree."""
+        cache, allocator, pool = _build(2)
+        req = _running_req(cache, allocator, pool, up_to=8)
+        req.shares_history = True
+        cache.checkpoint(req, up_to=8)
+        self.assertEqual(_cached_len(cache, PROMPT), 8)
+        cache.unlock(req.lock)
+        cache.sanity_check()
 
     def test_level2_keeps_every_chunk_with_sliding_window(self):
         cache, allocator, pool = _build(
