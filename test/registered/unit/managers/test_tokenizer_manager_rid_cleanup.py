@@ -253,6 +253,7 @@ def _make_tokenizer_manager(case) -> TokenizerManager:
     tm.disaggregation_mode = "none"
     tm.rid_to_state = {}
     tm.pending_aborts = PendingAbortTable()
+    tm.token_map_recorder = None
     tm.encoder_dispatch_ready = {}
     tm.enable_metrics = False
     tm.enable_trace = False

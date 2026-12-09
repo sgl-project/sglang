@@ -610,5 +610,7 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_radix_cache_prompt_only",
     "checkpoint_prepare_on_startup",
     "speculative_token_map_size",
+    "speculative_token_map_record",
+    "speculative_token_map_record_path",
 )
 # fmt: on

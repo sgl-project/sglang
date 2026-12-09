@@ -1,16 +1,14 @@
-"""Profile-guided ``--speculative-token-map`` from logged traffic, counted offline.
+"""Profile-guided ``--speculative-token-map``.
 
-The server already records what it generates; nothing runs in the serving path:
+Two runs. The profiling run adds ``--speculative-token-map-record`` (and
+optionally ``--speculative-token-map-record-path``): the server counts the token
+ids it generates for finished requests and keeps a record file current. The
+serving run passes that record to ``--speculative-token-map`` (and optionally
+``--speculative-token-map-size``); the table is built at load time: every
+special token, then the most frequent ids.
 
-- request dumps: ``/configure_logging`` with ``dump_requests_folder`` writes the
-  finished requests' outputs into pickle files, and can be turned off again;
-- JSON request logs: ``--log-requests --log-requests-level 3
-  --log-requests-format json`` writes one ``request.finished`` line per request.
-
-This tool counts the generated token ids in them and writes a record: the
-counts plus the tokenizer's special tokens and fingerprint. Passing the record
-to ``--speculative-token-map`` builds the table at load time: every special
-token, then the most frequent ids, ``--speculative-token-map-size`` in all::
+The same record can also be counted offline from request dumps or JSON request
+logs, and records from several servers merged::
 
     python -m sglang.srt.speculative.token_frequency --model-path <model> \\
         --request-dumps <dump folder or .pkl files> --request-logs <log files> \\
@@ -20,12 +18,15 @@ token, then the most frequent ids, ``--speculative-token-map-size`` in all::
 from __future__ import annotations
 
 import argparse
+import atexit
 import glob
 import hashlib
 import json
 import logging
 import os
 import pickle
+import threading
+import time
 from dataclasses import dataclass
 from typing import Iterable, Iterator, List, Optional, Sequence
 
@@ -167,6 +168,7 @@ def count_outputs(
     stands in for the server's preferred_sampling_params when a source lacks them."""
     counts = torch.zeros(vocab_size, dtype=torch.int64)
     stats = stats if stats is not None else CountStats()
+    flat: List[int] = []
     for req_obj, out, defaults in items:
         if is_health_check_request(_rid(req_obj)):
             stats.skipped_warmup += 1
@@ -189,11 +191,105 @@ def count_outputs(
             continue
         stats.requests += 1
         for seq in seqs:
-            ids = torch.tensor(seq, dtype=torch.int64)
-            ids = ids[(ids >= 0) & (ids < vocab_size)]
-            counts += torch.bincount(ids, minlength=vocab_size)
-            stats.tokens += ids.numel()
+            flat.extend(seq)
+    if flat:
+        ids = torch.tensor(flat, dtype=torch.int64)
+        ids = ids[(ids >= 0) & (ids < vocab_size)]
+        counts += torch.bincount(ids, minlength=vocab_size)
+        stats.tokens += ids.numel()
     return counts, stats
+
+
+DEFAULT_RECORD_PATH = "speculative_token_map_record.pt"
+
+
+class TokenMapRecorder:
+    """``--speculative-token-map-record``: counts the generated ids of the
+    requests this server finishes and keeps the record file current, for
+    ``--speculative-token-map`` on the next launch.
+
+    ``add`` only queues the request; a background thread counts the queue every
+    ``flush_seconds`` (and at exit) and rewrites the file atomically, so the
+    serving loop never counts or writes.
+    """
+
+    def __init__(
+        self,
+        path: str,
+        vocab_size: int,
+        tokenizer,
+        preferred_sampling_params: Optional[dict] = None,
+        flush_seconds: float = 10.0,
+    ):
+        special_ids = tokenizer_special_ids(tokenizer)
+        if not special_ids:
+            raise ValueError(
+                f"Cannot read the special tokens of {type(tokenizer).__name__}; "
+                "a token map built without them could drop stop tokens."
+            )
+        self.path = os.path.abspath(path)
+        self.vocab_size = vocab_size
+        self.special_ids = special_ids
+        self.fingerprint = tokenizer_fingerprint(tokenizer)
+        self.default_params = _params_dict(preferred_sampling_params)
+        self.counts = torch.zeros(vocab_size, dtype=torch.int64)
+        self.stats = CountStats()
+        self._pending: List[tuple] = []
+        self._pending_lock = threading.Lock()
+        self._save_lock = threading.Lock()
+        self._flush_seconds = flush_seconds
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        threading.Thread(
+            target=self._loop, daemon=True, name="token-map-recorder"
+        ).start()
+        atexit.register(self.flush)
+        logger.info(
+            "Recording generated tokens into %s; launch the serving run with "
+            "--speculative-token-map %s.",
+            self.path,
+            self.path,
+        )
+
+    def add(self, req_obj, out: dict) -> None:
+        with self._pending_lock:
+            self._pending.append((req_obj, out, None))
+
+    def _loop(self) -> None:
+        while True:
+            time.sleep(self._flush_seconds)
+            try:
+                self.flush()
+            except Exception:
+                logger.exception("Failed to update the token frequency record")
+
+    def flush(self) -> None:
+        with self._pending_lock:
+            batch, self._pending = self._pending, []
+        if not batch:
+            return
+        with self._save_lock:
+            counts, _ = count_outputs(
+                batch, self.vocab_size, self.default_params, self.stats
+            )
+            self.counts += counts
+            record = make_record(self.counts, self.special_ids, self.fingerprint)
+            tmp = self.path + ".tmp"
+            torch.save(record, tmp)
+            os.replace(tmp, self.path)
+
+
+def maybe_create_token_map_recorder(
+    enabled: bool,
+    path: Optional[str],
+    vocab_size: int,
+    tokenizer,
+    preferred_sampling_params: Optional[dict] = None,
+) -> Optional[TokenMapRecorder]:
+    if not enabled:
+        return None
+    return TokenMapRecorder(
+        path or DEFAULT_RECORD_PATH, vocab_size, tokenizer, preferred_sampling_params
+    )
 
 
 def make_record(

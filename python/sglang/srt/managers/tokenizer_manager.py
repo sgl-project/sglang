@@ -244,6 +244,7 @@ from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.token_frequency import maybe_create_token_map_recorder
 from sglang.srt.utils import (
     configure_gc_logging,
     freeze_gc,
@@ -951,6 +952,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def init_running_status(self):
         # Request states
         self.rid_to_state: Dict[str, ReqState] = {}
+        # --speculative-token-map-record (profiling run); None otherwise.
+        self.token_map_recorder = maybe_create_token_map_recorder(
+            get_spec().speculative_token_map_record,
+            get_spec().speculative_token_map_record_path,
+            self.model_config.vocab_size,
+            self.tokenizer,
+            get_serving().preferred_sampling_params,
+        )
         # Used with a single tokenizer worker; with several, the router's table.
         self.pending_aborts = PendingAbortTable()
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
@@ -3939,6 +3948,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             if self.dump_requests_folder and dumpable:
                 self.dump_requests(state, out_dict)
+            # Once Up, so the server's own warm-up request is not recorded.
+            if (
+                self.token_map_recorder is not None
+                and dumpable
+                and self.server_status == ServerStatus.Up
+            ):
+                self.token_map_recorder.add(state.obj, out_dict)
             if self.crash_dump_folder and dumpable:
                 self.record_request_for_crash_dump(state, out_dict)
 

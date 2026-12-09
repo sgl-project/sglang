@@ -349,6 +349,55 @@ def test_cli_writes_a_record_from_dumps_logs_and_records(tmp_path):
     assert token_map_from_record(record, 3).tolist() == [0, 3, 5]
 
 
+def test_recorder_keeps_the_record_current(tmp_path):
+    from sglang.srt.speculative.token_frequency import (
+        TokenMapRecorder,
+        maybe_create_token_map_recorder,
+    )
+
+    tok = _hf_tokenizer(vocab=("a", "b", "c", "d", "e", "f"), special=(5,))
+    assert maybe_create_token_map_recorder(False, None, 6, tok) is None
+    path = str(tmp_path / "run1" / "record.pt")
+    rec = TokenMapRecorder(path, 6, tok, {"beam_width": 2}, flush_seconds=3600)
+    rec.add(_req(beam_width=1), _out([1, 2, 2], 3))
+    rec.add(_req(), _out([0, 0], 2))  # beam_width=2 by server default: placeholders
+    rec.add({"rid": "HEALTH_CHECK_1"}, _out([4], 1))
+    rec.flush()
+    record = load_record(path)
+    assert record["counts"].tolist() == [0, 1, 2, 0, 0, 0]
+    assert record["special_ids"].tolist() == [5]
+    assert record["tokenizer"] == tokenizer_fingerprint(tok)
+    rec.add(_req(beam_width=1), _out([3], 1))
+    rec.flush()
+    assert load_record(path)["counts"].tolist() == [0, 1, 2, 1, 0, 0]
+    rec.flush()  # nothing pending: the file stays as it is
+    assert load_record(path)["counts"].tolist() == [0, 1, 2, 1, 0, 0]
+    with pytest.raises(ValueError, match="special tokens"):
+        TokenMapRecorder(path, 6, _hf_tokenizer(special=()))
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"tokenizer_worker_num": 2}, "single tokenizer worker"),
+        ({"skip_tokenizer_init": True}, "skip-tokenizer-init"),
+    ],
+)
+def test_record_flag_is_rejected_before_launch(overrides, match):
+    from sglang.srt.arg_groups.serving_hook import handle_other_validations
+    from sglang.srt.server_args import ServerArgs
+
+    with pytest.raises(ValueError, match=match):
+        handle_other_validations(
+            ServerArgs(
+                model_path="dummy", speculative_token_map_record=True, **overrides
+            )
+        )
+    handle_other_validations(
+        ServerArgs(model_path="dummy", speculative_token_map_record=True)
+    )
+
+
 def test_load_record_rejects_other_files(tmp_path):
     path = str(tmp_path / "plain.pt")
     torch.save([1, 2], path)
