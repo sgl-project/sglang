@@ -23,6 +23,7 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
 )
+from sglang.srt.layers.sampling_renorm import request_top_p_renorm
 from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
@@ -39,7 +40,6 @@ from sglang.srt.utils.device import (
 
 if is_cuda():
     from sglang.srt.layers.sampling_renorm import (
-        request_top_p_renorm,
         top_k_renorm_prob,
         top_p_renorm_prob,
     )
@@ -60,7 +60,6 @@ if is_musa() or is_xpu():
     )
 
     from sglang.srt.layers.sampling_renorm import (
-        request_top_p_renorm,
         top_k_renorm_prob,
         top_p_renorm_prob,
     )
@@ -394,11 +393,18 @@ class Sampler(nn.Module):
             if backend in ("flashinfer", "intel_xpu"):
                 if sampling_info.facts.need_min_p:
                     # Apply top-p before top-k renormalization to preserve the original
-                    # nucleus and match the other samplers' joint support.
-                    probs = request_top_p_renorm(
-                        probs, sampling_info.top_ps, sampling_info, top_p_renorm_prob
-                    )
-                    probs = top_k_renorm_prob(probs, sampling_info.top_ks)
+                    # nucleus and match the other samplers' joint support. A renorm is
+                    # the identity when no row asks for it, so skip it rather than
+                    # allocating a full [B, V] copy that changes nothing.
+                    if sampling_info.facts.need_top_p:
+                        probs = request_top_p_renorm(
+                            probs,
+                            sampling_info.top_ps,
+                            sampling_info,
+                            top_p_renorm_prob,
+                        )
+                    if sampling_info.facts.need_top_k:
+                        probs = top_k_renorm_prob(probs, sampling_info.top_ks)
                     batch_next_token_ids = min_p_sampling_from_probs(
                         probs, sampling_info.min_ps
                     )
@@ -827,7 +833,11 @@ def top_k_top_p_min_p_filter_sorted_probs_torch(
         torch.arange(0, probs_sort.shape[-1], device=probs_sort.device).view(1, -1)
         >= top_ks.view(-1, 1)
     ] = 0.0
-    probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
+    # In-place: the top-k zeroing above means ``probs_sum`` now holds the prefix
+    # sum, i.e. exactly the operand the subtraction below used to allocate.
+    probs_sum.sub_(probs_sort)
+    probs_sort[probs_sum > top_ps.view(-1, 1)] = 0.0
+    del probs_sum
 
     if need_min_p_sampling:
         min_p_thresholds = probs_sort[:, 0] * min_ps
@@ -890,12 +900,18 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     if return_filtered_probs:
         selected_weight = torch.gather(probs_sort, 1, sampled_index).view(-1)
 
-    # int32 range is enough to represent the token ids
-    probs_idx = probs_idx.to(torch.int32)
-    batch_next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index).view(-1)
     if return_filtered_probs:
+        # int32 range is enough to represent the token ids
+        probs_idx = probs_idx.to(torch.int32)
+        batch_next_token_ids = torch.gather(
+            probs_idx, dim=1, index=sampled_index
+        ).view(-1)
         return batch_next_token_ids, probs_sort, probs_idx, selected_weight
-    return batch_next_token_ids
+    # Gather first: converting the whole [B, V] permutation to int32 only to read
+    # one column per row would allocate a full vocabulary for nothing.
+    return (
+        torch.gather(probs_idx, dim=1, index=sampled_index).view(-1).to(torch.int32)
+    )
 
 
 def top_k_top_p_min_p_sampling_from_logits_ascend(
