@@ -1635,6 +1635,100 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             arch, ServerArgs(model_path="dummy", **invalid), config
                         )
 
+    def test_qwen4_unified_memory_admits_nextn(self):
+        base = dict(
+            config_extra={
+                "indexer_n_heads": 4,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 128,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "num_nextn_predict_layers": 1,
+            },
+            enable_unified_memory=True,
+            attention_backend="triton",
+            cuda_graph_backend_decode="disabled",
+            cuda_graph_backend_prefill="disabled",
+        )
+        nextn = dict(
+            base,
+            speculative_algorithm="NEXTN",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        )
+        qwen4 = ("Qwen4ExpForConditionalGeneration", "qwen4_exp")
+        eager = dict(
+            config_extra=base["config_extra"],
+            enable_unified_memory=True,
+            attention_backend="triton",
+        )
+        with override_platform(is_cuda=True, is_sm90=True):
+            for options in (
+                nextn,
+                {**nextn, "speculative_algorithm": "nextn"},
+                {**nextn, "enable_linear_replayssm_spec": True},
+                {
+                    **nextn,
+                    "enable_linear_replayssm_spec": True,
+                    "qsa_indexer_dtype": "fp8_e4m3",
+                },
+                {**nextn, "speculative_algorithm": "EAGLE"},
+                base,
+                {**eager, "disable_cuda_graph": True},
+            ):
+                with self.subTest(options=options):
+                    sa = self._construct(*qwen4, **options)
+                    self.assertTrue(self._resolved(sa, "enable_unified_memory"))
+                    if options is nextn:
+                        self.assertEqual(
+                            self._resolved(sa, "speculative_algorithm"), "EAGLE"
+                        )
+            for options, error in (
+                (
+                    {**nextn, "enable_multi_layer_eagle": True},
+                    "--enable-multi-layer-eagle",
+                ),
+                ({**base, "enable_mixed_chunk": True}, "--enable-mixed-chunk"),
+                (
+                    {**base, "enable_streaming_session": True},
+                    "--enable-streaming-session",
+                ),
+                ({**base, "kv_cache_dtype": "mxfp8"}, "--kv-cache-dtype mxfp8"),
+                (eager, "eager inference"),
+                (
+                    {**base, "enable_hierarchical_cache": True},
+                    "without PP, prefill CP, DCP, or HiCache",
+                ),
+                (
+                    {
+                        **base,
+                        "tp_size": 2,
+                        "enable_prefill_cp": True,
+                        "attn_cp_size": 2,
+                    },
+                    "without PP, prefill CP, DCP, or HiCache",
+                ),
+                (
+                    {**base, "tp_size": 2, "attn_cp_size": 2},
+                    "without PP, prefill CP, DCP, or HiCache",
+                ),
+                (
+                    {**base, "pp_size": 2},
+                    "without PP, prefill CP, DCP, or HiCache",
+                ),
+            ):
+                with (
+                    self.subTest(**options),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    self._construct(*qwen4, **options)
+        with (
+            override_platform(is_cuda=False, is_npu=True),
+            self.assertRaisesRegex(ValueError, "CUDA platforms"),
+        ):
+            self._construct(*qwen4, **base)
+
 
 class TestDeclarationValidation(CustomTestCase):
     def test_declarations_never_mutate_server_args(self):

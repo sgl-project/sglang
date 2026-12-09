@@ -895,6 +895,9 @@ class KVCacheConfigurator:
                         model_config=self.model_config,
                         req_to_token_pool=req_to_token_pool,
                         page_size=self.page_size,
+                        cache_factory=self._unified_cache_factory(
+                            draft_runner=runner,
+                        ),
                     )
                     return _InitializedPools(
                         req_to_token_pool=binding.req_to_token_pool,
@@ -1200,7 +1203,7 @@ class KVCacheConfigurator:
         )
         return row_format, index_keys
 
-    def _kv_layer_decls(self) -> tuple:
+    def _kv_layer_decls(self, *, fused_draft=None) -> tuple:
         """This runner's per-layer KV and state declarations for the unified pool."""
         from sglang.srt.mem_cache.kv.decl import (
             MHAGeometry,
@@ -1345,13 +1348,67 @@ class KVCacheConfigurator:
                 f"{n_local_layers} layers in [{start}, {end}) -- the ModelConfig "
                 "full/swa split is wrong for this architecture"
             )
+        extra_full_parts, extra_request_parts = self._unified_extra_storage_parts(
+            full_layer_ids, fused_draft=fused_draft
+        )
+        if extra_request_parts:
+            if not has_state:
+                raise ValueError("request parts require a state owner")
+            geometry = state["state_geometry"]
+            state["state_geometry"] = msgspec.structs.replace(
+                geometry,
+                request_parts=(*geometry.request_parts, *extra_request_parts),
+            )
         return kv_layer_decls(
             full_layer_ids=full_layer_ids,
             full_geometry=full_geometry,
-            full_layer_parts=full_layer_parts,
+            full_layer_parts=(*full_layer_parts, *extra_full_parts),
             **window,
             **state,
         )
+
+    def _unified_extra_storage_parts(self, full_layer_ids, *, fused_draft):
+        """Return model-specific unified plan page/request parts, or empty tuples."""
+        from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+
+        qsa_profile = parse_qsa_profile(getattr(self.model_config, "hf_config", None))
+        if qsa_profile is not None:
+            from sglang.srt.mem_cache.qsa_kv_pool import (
+                QSAUnifiedKVCache,
+                resolve_qsa_indexer_dtype,
+            )
+
+            # Host discovery runs before the draft placement is known. Declare
+            # only target storage then; the final plan adds the placed draft's
+            # compressed keys and request rings alongside the target's parts.
+            draft = (
+                self.spec_aux_config.draft_model_config
+                if fused_draft is not None
+                else None
+            )
+            return QSAUnifiedKVCache.storage_parts(
+                full_layer_ids,
+                qsa_profile,
+                resolve_qsa_indexer_dtype(get_model().qsa_indexer_dtype),
+                page_size=self.page_size,
+                fused_draft=fused_draft,
+                draft_profile=parse_qsa_profile(draft.hf_config) if draft else None,
+                max_verify_tokens=max_speculative_num_draft_tokens(),
+            )
+        return (), ()
+
+    def _unified_cache_factory(self, *, draft_runner=None):
+        """Return a custom RoutedKVCache constructor for extra unified buffers, or None."""
+        from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+
+        qsa_profile = parse_qsa_profile(getattr(self.model_config, "hf_config", None))
+        if qsa_profile is not None:
+            from sglang.srt.mem_cache.qsa_kv_pool import QSAUnifiedKVCache
+
+            return partial(
+                QSAUnifiedKVCache, profile=qsa_profile, draft_runner=draft_runner
+            )
+        return None
 
     def _init_unified_pools(self, *, sizes: _PoolSizes) -> KVStorage:
         """Build the unified pool stack: one byte buffer shared by every sub-pool
@@ -1385,6 +1442,7 @@ class KVCacheConfigurator:
                     get_parallel().attn_tp_size, get_parallel().attn_dcp_size
                 ),
                 head_dim=self.model_config.head_dim,
+                cache_factory=self._unified_cache_factory(),
                 max_num_reqs=sizes.max_running_requests,
                 state_cache_params=(
                     self.mambaish_config.mamba2_cache_params if has_state else None
@@ -1770,7 +1828,9 @@ class KVCacheConfigurator:
         if region is None:
             return None
         plan = plan_kv_storage(
-            self._kv_layer_decls(), page_size=self.page_size, fused_draft=placement
+            self._kv_layer_decls(fused_draft=placement),
+            page_size=self.page_size,
+            fused_draft=placement,
         )
         return plan.sub_pool(sub_pool_name).spec.entry_bytes()
 
@@ -3991,7 +4051,7 @@ class KVCacheConfigurator:
                     "plan; a separate private draft pool is not budgeted."
                 )
             self._unified_plan = plan_kv_storage(
-                self._kv_layer_decls(),
+                self._kv_layer_decls(fused_draft=placement),
                 page_size=self.page_size,
                 fused_draft=placement,
                 speculative_num_draft_tokens=None
