@@ -334,6 +334,102 @@ class TestDraftCaptureWithMultiStepBackend(CustomTestCase):
                 self.assertEqual(captured, [(2, (None, None)), (1, (None, None))])
 
 
+class TestCaptureOverridesForwardBackendVariant(CustomTestCase):
+    """The shared capture loop passes each backend variant to capture_one_shape;
+    subclass overrides must accept it and capture every graph under it."""
+
+    @staticmethod
+    def _base_captures(runner):
+        import contextlib
+
+        manager = mock.Mock()
+        manager.get_cuda_graph_capture_variants.return_value = ("v1", "v2")
+        runner.capture_bs, runner.compile_bs = [1], []
+        runner.captured_req_width, runner.record_nolora_graph = 1, False
+        runner.attn_backend = SimpleNamespace(
+            get_cuda_graph_variant_manager=lambda mode: manager
+        )
+        runner.capture_forward_mode = None
+        runner.ragged_verify_mode = False
+        runner.attention_graph_variants = None
+        runner.attention_variant_sizes = None
+        runner.backend = SimpleNamespace(
+            prepare_capture_forward=lambda *a, **k: contextlib.nullcontext()
+        )
+        captured = []
+
+        def base_capture_one_shape(
+            self,
+            size,
+            forward,
+            variant_label=None,
+            attention_variant=None,
+            backend_attention_variant=None,
+        ):
+            captured.append((variant_label, backend_attention_variant))
+
+        with (
+            mock.patch.object(
+                DecodeCudaGraphRunner, "capture_one_shape", base_capture_one_shape
+            ),
+            mock.patch.object(
+                mod,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_rank=1, tp_group=None),
+            ),
+            mock.patch.object(mod, "get_available_gpu_memory", return_value=0),
+        ):
+            runner._capture_one_stream()
+        return captured
+
+    def test_beam_captures_both_graphs_under_each_backend_variant(self):
+        from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
+            BEAM_GRAPH_VARIANT,
+            BeamDecodeCudaGraphRunner,
+        )
+
+        runner = BeamDecodeCudaGraphRunner.__new__(BeamDecodeCudaGraphRunner)
+        runner.model_runner = SimpleNamespace(
+            model=None, device="cpu", gpu_id=0, is_draft_worker=False
+        )
+        runner._beam_graph_inputs = SimpleNamespace(can_capture=lambda size: True)
+        self.assertEqual(
+            self._base_captures(runner),
+            [
+                (None, "v1"),
+                (BEAM_GRAPH_VARIANT, "v1"),
+                (None, "v2"),
+                (BEAM_GRAPH_VARIANT, "v2"),
+            ],
+        )
+
+    def test_uno_captures_each_mode_under_each_backend_variant(self):
+        from sglang.srt.speculative.uno_cuda_graph_runner import (
+            UnoDecodeCudaGraphRunner,
+        )
+
+        for tree_draft_mode, tree_mode in (
+            (True, False),
+            (False, True),
+            (False, False),
+        ):
+            with self.subTest(tree_draft_mode=tree_draft_mode, tree_mode=tree_mode):
+                runner = UnoDecodeCudaGraphRunner.__new__(UnoDecodeCudaGraphRunner)
+                runner.model_runner = SimpleNamespace(
+                    model=None,
+                    device="cpu",
+                    gpu_id=0,
+                    is_draft_worker=False,
+                    lora_manager=mock.Mock(),
+                )
+                runner._tree_draft_mode, runner._tree_mode = tree_draft_mode, tree_mode
+                runner._lora_state = mock.Mock()
+                self.assertEqual(
+                    [variant for _, variant in self._base_captures(runner)],
+                    ["v1", "v2"],
+                )
+
+
 class TestRaggedVerifyLayoutPerTier(CustomTestCase):
     """Every graph variant of a token tier must replay the staged live layout."""
 
