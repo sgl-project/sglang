@@ -128,9 +128,9 @@ class GenerationBatchResult:
     dllm_algo_state: Optional[List[Any]] = None
     can_run_cuda_graph: bool = False
 
-    # PP skip output comm: True when output send/recv was skipped and
-    # next_token_ids are placeholder zeros. Used by process_batch_result_prefill
-    # to validate that skipped output is never consumed.
+    # PP: no output came over the ring and next_token_ids are placeholder zeros.
+    # A regular prefill result must never consume them; a PD prefill stage off
+    # the ring does, and leaves decode's aux to the last stage.
     skipped_output_comm: bool = False
     # Requests whose external-linker load failed on this or an earlier PP stage.
     pp_failed_load_rids: tuple[str, ...] = ()

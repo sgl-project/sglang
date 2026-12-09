@@ -434,7 +434,9 @@ def _make_stage(
         )
         event = _Event()
         mb_metadata[mb_id] = PPBatchMetadata(
-            can_run_cuda_graph=result.can_run_cuda_graph, forward_done=event
+            can_run_cuda_graph=result.can_run_cuda_graph,
+            forward_done=event,
+            pd_local_result=sched._pp_pd_local_result(batch),
         )
         if pp_group.is_last_rank:
             tokens = torch.tensor([batch.seq * 100 + i for i in range(len(batch.reqs))])

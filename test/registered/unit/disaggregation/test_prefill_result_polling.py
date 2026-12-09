@@ -1271,6 +1271,29 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertFalse(positional(3 * 8))  # an extra pointer per layer
         self.assertFalse(positional(2 * 8 + 2))  # draft entries appended
 
+    def test_stage_layout_must_show_which_layers_a_decode_pulls(self):
+        # A stage's own registration, read as decode's is above: the first of
+        # four stages over 8 layers holds layers 0 and 1.
+        def shows(num_ptrs, layer_ids=(), is_mla=False):
+            stage = SimpleNamespace(
+                is_mla_backend=is_mla,
+                kv_args=SimpleNamespace(
+                    kv_data_ptrs=[0] * num_ptrs, kv_layer_ids=list(layer_ids)
+                ),
+            )
+            return MooncakeKVManager.kv_layout_shows_pulled_layers(stage, range(0, 2))
+
+        self.assertTrue(shows(2 * 2))  # K and V of each of its layers
+        self.assertTrue(shows(2, is_mla=True))  # one region per layer
+        # Paired by layer id, whatever the count (here with draft entries).
+        self.assertTrue(shows(2 * 2 + 2, layer_ids=[0, 1, 0, 1, 8, 8]))
+        self.assertTrue(shows(2 * 2, layer_ids=[0, 0, 1, 1], is_mla=True))
+        self.assertFalse(shows(2 * 2 + 2))  # draft entries appended
+        self.assertFalse(shows(3 * 2))  # an extra pointer per layer
+        self.assertFalse(shows(2 * 2, is_mla=True))  # compressed MLA's buffer groups
+        self.assertFalse(shows(1))  # one page envelope
+        self.assertFalse(shows(0))
+
     def test_gate_needs_the_flag_and_a_verified_layout(self):
         self.enterContext(
             published_topology(

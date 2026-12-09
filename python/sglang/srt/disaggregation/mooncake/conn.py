@@ -251,6 +251,12 @@ def _uses_flat_entry_layout(
     return mla_backend or force_flat or has_layer_ids or is_single_region_swa
 
 
+def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
+    """Entries a pool that pairs by position registers for num_layers layers when
+    it holds nothing but each layer's K and V (one region with MLA)."""
+    return (1 if mla_backend else 2) * num_layers
+
+
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
@@ -4012,6 +4018,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         t = self._start_heartbeat_checker_thread()
         self._worker_threads.append(t)
 
+    def kv_layout_shows_pulled_layers(self, stage_layers: range) -> bool:
+        """Whether this stage registers a layout decode_pulls_last_pp_stage can
+        read on a peer: entries paired by layer id, or by position with exactly
+        each layer's. Appended draft entries, compressed MLA's buffer groups and a
+        page envelope are not."""
+        if self.kv_args.kv_layer_ids:
+            return True
+        return len(self.kv_args.kv_data_ptrs) == _positional_kv_entries(
+            self.is_mla_backend, len(stage_layers)
+        )
+
     def decode_pulls_last_pp_stage(
         self, bootstrap_room: int, last_stage_layers: range
     ) -> bool:
@@ -4036,9 +4053,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # peer with exactly every layer's pointers runs no PP and pulls
                 # every stage. Any other count (extra per-layer or draft pointers)
                 # keeps the aux here.
-                ptrs_per_layer = 1 if self.is_mla_backend else 2
-                pulls_last = (
-                    len(peer.dst_kv_ptrs) == ptrs_per_layer * last_stage_layers.stop
+                pulls_last = len(peer.dst_kv_ptrs) == _positional_kv_entries(
+                    self.is_mla_backend, last_stage_layers.stop
                 )
             if not pulls_last:
                 return False

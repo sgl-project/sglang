@@ -26,7 +26,7 @@ from sglang.srt.distributed.pp_sync_window import (
     PPReceiveAhead,
     PPSyncSendWindow,
 )
-from sglang.srt.distributed.utils import get_pp_indices
+from sglang.srt.distributed.utils import get_last_pp_stage_layers, get_pp_indices
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -198,6 +198,8 @@ class PPBatchMetadata:
     unified_forward_done: Optional[torch.cuda.Event] = None
     # Rank-local: recorded on the forward stream after this forward, any pool.
     forward_done: Optional[torch.cuda.Event] = None
+    # Rank-local: whether the result stays on each stage. Decided once, at launch.
+    pd_local_result: bool = False
 
 
 class SchedulerPPMixin:
@@ -407,11 +409,8 @@ class SchedulerPPMixin:
         if not reqs:
             return
         if not self.pp_group.is_last_rank:
-            pp_size = get_parallel().pp_size
-            last_stage_layers = range(
-                *get_pp_indices(
-                    self.model_config.num_hidden_layers, pp_size - 1, pp_size
-                )
+            last_stage_layers = get_last_pp_stage_layers(
+                self.model_config.num_hidden_layers, get_parallel().pp_size
             )
             for _, req in reqs:
                 # A decode rank that never pulls the last stage (decode runs PP)
@@ -493,13 +492,23 @@ class SchedulerPPMixin:
         """SGLANG_ENABLE_PP_PD_LOCAL_RESULT, where an earlier stage needs nothing the
         output ring brings and the engine can leave the aux to the last stage (only
         the Mooncake sender takes ``send_aux``)."""
+        parallel = get_parallel()
+        if not (envs.SGLANG_ENABLE_PP_PD_LOCAL_RESULT.get() and parallel.pp_size > 1):
+            return False
+        kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
+        stage_layers = range(
+            *get_pp_indices(
+                self.model_config.num_hidden_layers, parallel.pp_rank, parallel.pp_size
+            )
+        )
         return (
-            envs.SGLANG_ENABLE_PP_PD_LOCAL_RESULT.get()
-            and get_parallel().pp_size > 1
-            and get_disagg().disaggregation_transfer_backend == "mooncake"
+            get_disagg().disaggregation_transfer_backend == "mooncake"
             # Each stage's checksum travels in its own aux.
             and self.kv_checksum_computer is None
             and not self._pp_spec_relay
+            # On any other KV layout a decode's registration cannot show that it
+            # pulls the last stage, and every request would fail.
+            and kv_mgr.kv_layout_shows_pulled_layers(stage_layers)
             # Both reach the first stage only over the ring.
             and not get_exec().features.enable_return_routed_experts
             and self.tp_worker.model_runner.sampling_observer is None
@@ -2178,7 +2187,7 @@ class SchedulerPPMixin:
             target = mbs[next_first_rank_mb_id]
             if target is not None:
                 q_event, pp_outputs_to_send = last_rank_comm_queue.popleft()
-                if self._pp_pd_local_result(target):
+                if self.mb_metadata[next_first_rank_mb_id].pd_local_result:
                     # This stage processes them itself; nothing to send.
                     self._pp_local_outputs[next_first_rank_mb_id] = (
                         q_event,
@@ -2270,7 +2279,7 @@ class SchedulerPPMixin:
                     self._pp_make_skip_output_result(target, mb_metadata[next_mb_id])
                 )
                 return
-            if self._pp_pd_local_result(target):
+            if mb_metadata[next_mb_id].pd_local_result:
                 next_pp_outputs, batch_result, d2h_event = self._pp_make_local_result(
                     target, mb_metadata[next_mb_id], next_mb_id
                 )
@@ -2489,12 +2498,13 @@ class SchedulerPPMixin:
                     forward_launch=result.forward_launch,
                     unified_forward_done=result.unified_forward_done,
                     forward_done=event,
+                    pd_local_result=self._pp_pd_local_result(cur_batch),
                 )
                 if self.pp_group.is_last_rank:
                     # (last rank) buffer the outputs for async batch depth
                     tensor_dict = self._pp_prepare_tensor_dict(result, cur_batch)
                     ready_event = event
-                    if self._pp_pd_local_result(cur_batch):
+                    if mb_metadata[mb_id].pd_local_result:
                         # Kept until this stage processes the micro-batch: copy
                         # out of buffers a later forward (a CUDA graph replay) reuses.
                         tensor_dict = {

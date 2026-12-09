@@ -6,6 +6,7 @@ the received outputs follow it), and a prebuilt step's inner idle forward.
 """
 
 import contextlib
+import functools
 import unittest
 from collections import deque
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.environ import envs
 from sglang.srt.managers import scheduler_pp_mixin
 from sglang.srt.managers.scheduler import Scheduler
@@ -211,6 +213,7 @@ def _local_stage(is_last_rank):
 
 
 def _exchange(stage, pp_rank, next_first_rank_mb_id, next_mb_id, mbs, metas, queue):
+    stage.mb_metadata = metas
     with (
         mock.patch.object(
             scheduler_pp_mixin,
@@ -218,6 +221,8 @@ def _exchange(stage, pp_rank, next_first_rank_mb_id, next_mb_id, mbs, metas, que
             return_value=SimpleNamespace(pp_rank=pp_rank, pp_size=2),
         ),
         mock.patch.object(scheduler_pp_mixin, "_is_npu", False),
+        # Decided once, at launch: the exchange reads the micro-batch's metadata.
+        mock.patch.object(stage, "_pp_pd_local_result", side_effect=AssertionError),
     ):
         return stage._pp_send_recv_and_preprocess_output_tensors(
             next_first_rank_mb_id, next_mb_id, mbs, metas, queue, None
@@ -340,7 +345,9 @@ class TestLocalResult(CustomTestCase):
         # A placeholder on the device would be read back through the schedule stream.
         stage.device = "cuda"
         forward_done = object()
-        meta = PPBatchMetadata(can_run_cuda_graph=False, forward_done=forward_done)
+        meta = PPBatchMetadata(
+            can_run_cuda_graph=False, forward_done=forward_done, pd_local_result=True
+        )
         batch = _local_batch(reqs=[_local_req(), _local_req()])
         outputs, result, completion, work = _exchange(
             stage, 0, 0, 0, [batch], [meta], deque()
@@ -367,7 +374,9 @@ class TestLocalResult(CustomTestCase):
 
         stage._pp_prep_batch_result = prep
         ready, forward_done = object(), object()
-        meta = PPBatchMetadata(can_run_cuda_graph=False, forward_done=forward_done)
+        meta = PPBatchMetadata(
+            can_run_cuda_graph=False, forward_done=forward_done, pd_local_result=True
+        )
         batch = _local_batch()
         kept = PPProxyTensors({"next_token_ids": torch.tensor([7])})
         # PP2: slot 0's send turn comes at its launch, its result one iteration on.
@@ -408,11 +417,12 @@ class TestLocalResult(CustomTestCase):
                 self.assertEqual(outputs["next_token_ids"].tolist(), [7])
                 self.assertEqual(outputs["next_token_ids"] is token_ids, not local)
 
-    def test_last_stage_host_waits_for_the_forwards_last_kv_write(self):
+    def test_last_stage_host_waits_for_what_the_forward_queued(self):
         """The last stage sends a micro-batch's last KV chunk from its result.
-        What its host synchronizes before that follows every KV write of the
-        forward, the draft layers' and the indexer's included."""
-        kv_writes = ["target layers", "draft layers", "indexer"]
+        What its host synchronizes before that is recorded on the forward's
+        stream after ``run_batch`` returns. The forward is a stand-in: which
+        stream a real worker queues each KV write on is not pinned here."""
+        kv_writes = ["the forward's work"]
         for decoupled in (False, True):
             with self.subTest(decoupled=decoupled):
                 stage, forward_stream, order = _run_loop(True, kv_writes, decoupled)
@@ -429,13 +439,13 @@ class TestLocalResult(CustomTestCase):
 
     def test_earlier_stage_host_waits_for_its_own_forward(self):
         """An earlier stage completes the micro-batch alone. Its host synchronizes
-        this stage's own forward of it, then processes the result, which queues
-        the requests' transfers; a finished transfer's release, which frees the
-        rows that forward read, can only come after."""
+        this stage's own forward of it (a stand-in, as above), then processes the
+        result, which queues the requests' transfers; the loop polls finished
+        transfers, whose release frees the rows that forward read, after that."""
         for decoupled in (False, True):
             with self.subTest(decoupled=decoupled):
                 stage, forward_stream, order = _run_loop(
-                    False, ["this stage's layers"], decoupled
+                    False, ["the forward's work"], decoupled
                 )
                 self.assertEqual(stage._pp_host_send_window is not None, decoupled)
                 completion = order[0]
@@ -444,7 +454,7 @@ class TestLocalResult(CustomTestCase):
                 (forward_done,) = completion.after
                 self.assertIs(forward_done, stage.mb_metadata[0].forward_done)
                 self.assertIs(forward_done.stream, forward_stream)
-                self.assertEqual(forward_done.after, ["this stage's layers"])
+                self.assertEqual(forward_done.after, ["the forward's work"])
 
     def test_stage_votes_against_it_where_an_earlier_stage_needs_the_ring(self):
         defaults = dict(
@@ -455,6 +465,13 @@ class TestLocalResult(CustomTestCase):
             spec_relay=False,
             routed_experts=False,
             observer=None,
+            # Five layers over two stages: the first holds two, the last three.
+            pp_rank=0,
+            pp_size=2,
+            mla=False,
+            kv_entries=2 * 2,
+            layer_ids=[],
+            npu=False,
         )
 
         def vote(**overrides):
@@ -462,6 +479,22 @@ class TestLocalResult(CustomTestCase):
             stage = _Stage()
             stage.kv_checksum_computer = case["checksum"]
             stage._pp_spec_relay = case["spec_relay"]
+            stage.model_config = SimpleNamespace(num_hidden_layers=5)
+            kv_manager = SimpleNamespace(
+                is_mla_backend=case["mla"],
+                kv_args=SimpleNamespace(
+                    kv_data_ptrs=[0] * case["kv_entries"],
+                    kv_layer_ids=case["layer_ids"],
+                ),
+            )
+            # Only the Mooncake manager has the layout check.
+            if case["backend"] == "mooncake":
+                kv_manager.kv_layout_shows_pulled_layers = functools.partial(
+                    MooncakeKVManager.kv_layout_shows_pulled_layers, kv_manager
+                )
+            stage.disagg_prefill_bootstrap_queue = SimpleNamespace(
+                kv_manager=kv_manager
+            )
             stage.tp_worker = SimpleNamespace(
                 model_runner=SimpleNamespace(sampling_observer=case["observer"])
             )
@@ -474,11 +507,13 @@ class TestLocalResult(CustomTestCase):
             )
             with (
                 envs.SGLANG_ENABLE_PP_PD_LOCAL_RESULT.override(case["env"]),
-                mock.patch.object(scheduler_pp_mixin, "_is_npu", False),
+                mock.patch.object(scheduler_pp_mixin, "_is_npu", case["npu"]),
                 mock.patch.object(
                     scheduler_pp_mixin,
                     "get_parallel",
-                    return_value=SimpleNamespace(pp_size=2),
+                    return_value=SimpleNamespace(
+                        pp_rank=case["pp_rank"], pp_size=case["pp_size"]
+                    ),
                 ),
                 mock.patch.object(
                     scheduler_pp_mixin, "get_disagg", return_value=disagg
@@ -494,8 +529,20 @@ class TestLocalResult(CustomTestCase):
         self.assertTrue(vote())
         # A request parked on its bootstrap leaves the aux to the last stage too.
         self.assertTrue(vote(policy="prefill_complete"))
+        # Each stage counts its own layers' entries.
+        self.assertTrue(vote(pp_rank=1, kv_entries=2 * 3))
+        self.assertTrue(vote(mla=True, kv_entries=2))
+        # Entries paired by layer id show which stages decode pulls, draft or not.
+        self.assertTrue(vote(kv_entries=2 * 2 + 2, layer_ids=[0, 1, 0, 1, 5, 5]))
         for override in (
             dict(env=False),
+            dict(pp_size=1),
+            dict(npu=True),
+            # By position, a decode with draft pointers reads like one that runs PP,
+            dict(kv_entries=2 * 2 + 2),
+            # and so does one with compressed MLA's buffer groups or a page envelope.
+            dict(mla=True, kv_entries=2 * 2),
+            dict(kv_entries=1),
             # Only the Mooncake sender can leave the aux to another stage.
             dict(backend="nixl"),
             dict(checksum=object()),
