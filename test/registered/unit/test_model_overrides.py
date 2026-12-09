@@ -823,22 +823,62 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         )
         self.assertEqual(self._leaf("attention_backend"), deterministic_fills[0])
 
-    def test_deterministic_inference_disables_mixed_chunk(self):
+    def test_deterministic_inference_rejects_explicit_mixed_chunk(self):
         """A mixed batch runs decode tokens through the extend kernels, so deterministic
-        mode must not put prefill and decode tokens in one batch."""
-        sa = self._construct(
-            "LlamaForCausalLM",
-            "llama",
-            enable_deterministic_inference=True,
-            enable_mixed_chunk=True,
-        )
-        self.assertFalse(resolution_result(sa, "enable_mixed_chunk"))
+        mode must reject an explicit --enable-mixed-chunk instead of dropping it."""
+        with self.assertRaisesRegex(ValueError, "--enable-mixed-chunk.*deterministic"):
+            self._construct(
+                "LlamaForCausalLM",
+                "llama",
+                enable_deterministic_inference=True,
+                enable_mixed_chunk=True,
+            )
         self.assertTrue(
             resolution_result(
                 self._construct("LlamaForCausalLM", "llama", enable_mixed_chunk=True),
                 "enable_mixed_chunk",
             )
         )
+
+    def test_deterministic_inference_rejects_explicit_torch_symm_mem(self):
+        """Deterministic mode with TP > 1 must reject an explicit
+        --enable-torch-symm-mem instead of dropping it."""
+        with (
+            override_platform(is_hip=False),
+            patch.dict(os.environ),
+            self.assertRaisesRegex(
+                ValueError, "--enable-torch-symm-mem.*deterministic"
+            ),
+        ):
+            self._construct(
+                "LlamaForCausalLM",
+                "llama",
+                enable_deterministic_inference=True,
+                tp_size=2,
+                enable_torch_symm_mem=True,
+            )
+
+    def test_deterministic_inference_rejects_explicit_allreduce_fusion(self):
+        """Deterministic mode must reject an explicit
+        --flashinfer-allreduce-fusion-backend instead of dropping it."""
+        with self.assertRaisesRegex(
+            ValueError, "--flashinfer-allreduce-fusion-backend.*deterministic"
+        ):
+            self._construct(
+                "LlamaForCausalLM",
+                "llama",
+                enable_deterministic_inference=True,
+                flashinfer_allreduce_fusion_backend="trtllm",
+            )
+        # The user's own enforce-disable switch still wins without an error.
+        sa = self._construct(
+            "LlamaForCausalLM",
+            "llama",
+            enable_deterministic_inference=True,
+            flashinfer_allreduce_fusion_backend="trtllm",
+            enforce_disable_flashinfer_allreduce_fusion=True,
+        )
+        self.assertIsNone(resolution_result(sa, "flashinfer_allreduce_fusion_backend"))
 
     def test_deterministic_incompatible_backend_raises(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
@@ -1634,6 +1674,36 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                         collect_model_override_declarations(
                             arch, ServerArgs(model_path="dummy", **invalid), config
                         )
+
+
+class TestDeterministicDisablesResolvedDefaults(CustomTestCase):
+    """A value that resolution chose, not the user, is still disabled without an error."""
+
+    def test_resolved_values_are_disabled(self):
+        from sglang.srt.arg_groups.attention_hook import handle_deterministic_inference
+        from sglang.srt.arg_groups.overrides import declare_resolution
+
+        for field, enabled, disabled in (
+            ("enable_mixed_chunk", True, False),
+            ("enable_torch_symm_mem", True, False),
+            ("flashinfer_allreduce_fusion_backend", "auto", None),
+        ):
+            with (
+                self.subTest(field=field),
+                override_platform(is_hip=False),
+                patch.dict(os.environ),
+            ):
+                args = ServerArgs(
+                    model_path="instance://127.0.0.1:8000/dummy",
+                    attention_backend="triton",
+                    enable_deterministic_inference=True,
+                    tp_size=2,
+                )
+                declare_resolution(
+                    args, "_handle_model_specific_adjustments", **{field: enabled}
+                )
+                handle_deterministic_inference(args)
+                self.assertEqual(resolution_result(args, field), disabled)
 
 
 class TestDeclarationValidation(CustomTestCase):

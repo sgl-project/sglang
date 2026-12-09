@@ -755,6 +755,14 @@ def handle_deterministic_inference(server_args: Any):
 
         # A mixed batch runs its decode tokens through the prefill (extend) kernels,
         # so a decode step's result would depend on whether a prefill shares the batch.
+        # The raw field is the user's input; a value resolution chose is still
+        # disabled below.
+        if server_args.enable_mixed_chunk:
+            raise ValueError(
+                "--enable-mixed-chunk is not supported with deterministic "
+                "inference, including --rl-on-policy-target. Remove "
+                "--enable-mixed-chunk."
+            )
         if cfg.enable_mixed_chunk:
             logger.warning(
                 "Disable --enable-mixed-chunk because deterministic inference is enabled."
@@ -763,6 +771,18 @@ def handle_deterministic_inference(server_args: Any):
                 server_args,
                 "_handle_deterministic_inference",
                 enable_mixed_chunk=False,
+            )
+
+        # Read the raw field: under --enable-deterministic-inference the
+        # enforce-disable declaration has already cleared the resolved backend.
+        if (
+            server_args.flashinfer_allreduce_fusion_backend is not None
+            and not server_args.enforce_disable_flashinfer_allreduce_fusion
+        ):
+            raise ValueError(
+                "--flashinfer-allreduce-fusion-backend is not supported with "
+                "deterministic inference, including --rl-on-policy-target. "
+                "Remove --flashinfer-allreduce-fusion-backend."
             )
 
         # Moved to the resolution pipeline (arg_groups/overrides.py:
@@ -843,6 +863,12 @@ def handle_deterministic_inference(server_args: Any):
                 # should_torch_symm_mem_allreduce() takes the
                 # symmetric-memory path only below a byte threshold, so
                 # which reduce runs would follow the token count.
+                if server_args.enable_torch_symm_mem:
+                    raise ValueError(
+                        "--enable-torch-symm-mem is not supported with "
+                        "deterministic inference, including --rl-on-policy-target, "
+                        "when TP size > 1. Remove --enable-torch-symm-mem."
+                    )
                 declare_resolution(
                     server_args,
                     "_handle_deterministic_inference",
