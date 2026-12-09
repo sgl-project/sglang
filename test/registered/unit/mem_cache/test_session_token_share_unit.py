@@ -25,11 +25,13 @@ import torch
 
 from sglang.srt.managers.io_struct import CloseSessionReqInput
 from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
     FINISH_LENGTH,
     MultimodalDataItem,
     MultimodalInputs,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import Session, SessionController
 from sglang.test.test_utils import CustomTestCase
@@ -101,6 +103,46 @@ class TestSessionTokenShare(CustomTestCase):
         req.refresh_fill_ids()
         req.output_ids.extend(output[baked:])
         self.session.finish_req(req)
+
+    def test_offset_branch_keeps_only_whole_media_before_the_cut(self):
+        session = Session(capacity_of_str_len=0, session_id="s", streaming=False)
+        parent = session.create_req(
+            _recv("a", [1, 2, 3, 4, 5]), tokenizer=None, vocab_size=VOCAB
+        )
+        parent.finished_reason = object()
+        image = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE, offsets=[(1, 2)])]
+        )
+        # Dropped by a cut before it, so later text at its position is not media.
+        late = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE, offsets=[(3, 4)])]
+        )
+        encoder = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE)], num_image_tokens=2
+        )
+        # (media, offset, rejected, media the branch inherits)
+        for i, (media, offset, rejected, inherited) in enumerate(
+            (
+                (image, -5, False, None),
+                (image, -3, True, None),
+                (image, -2, False, image),
+                (late, -3, False, None),
+                (encoder, -4, True, None),
+                (encoder, -3, False, encoder),
+            )
+        ):
+            with (
+                self.subTest(offset=offset, encoder=media is encoder),
+                get_parallel().override(tp_rank=0),
+            ):
+                parent.multimodal_inputs = media
+                request = _recv(f"b{i}", [9], parent="a")
+                request.session_params.offset = offset
+                child = session.create_req(request, tokenizer=None, vocab_size=VOCAB)
+                self.assertEqual(isinstance(child.to_finish, FINISH_ABORT), rejected)
+                if not rejected:
+                    self.assertIs(child.multimodal_inputs, inherited)
+                self.assertIs(parent.multimodal_inputs, media)
 
     def test_full_media_namespace_survives_text_only_turns(self):
         first = self._create("first", [1, 2, 3])
