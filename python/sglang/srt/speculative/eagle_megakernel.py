@@ -78,6 +78,18 @@ class EagleDraftRuntime:
         """Return the fused draft token chain, or None to use native draft."""
         return None
 
+    def owns_draft_round(
+        self, *, runner: EAGLEDraftCudaGraphRunner, forward_batch: ForwardBatch
+    ) -> bool:
+        """Whether the runtime needs the host's per-step draft loop."""
+        return False
+
+    def run_draft_step(
+        self, *, runner: Any, forward_batch: ForwardBatch, stock: Callable[[], Any]
+    ) -> Any:
+        """Run one model forward inside the host's draft loop."""
+        return stock()
+
     def run_draft_extend(
         self,
         *,

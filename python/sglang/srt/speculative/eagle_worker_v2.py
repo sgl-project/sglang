@@ -981,9 +981,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     ),
                     canary_index_ctx,
                 ):
-                    logits_output = self.draft_runner.forward(
-                        forward_batch
-                    ).logits_output
+                    logits_output = self.draft_runtime.run_draft_step(
+                        runner=self.draft_runner,
+                        forward_batch=forward_batch,
+                        stock=lambda: self.draft_runner.forward(
+                            forward_batch
+                        ).logits_output,
+                    )
                 maybe_detect_nan(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
