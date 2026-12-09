@@ -30,10 +30,6 @@ def validate_spec_sampling_mask_request(
     if req.sampling_params.min_p > 0:
         return "return_sampling_mask with speculative decoding does not support min_p."
 
-    # DFlash top-p-only needs its own verification coverage.
-    if spec_algorithm.is_dflash() and req.sampling_params.top_k == TOP_K_ALL:
-        return "DFlash sampling masks require a finite top_k."
-
     if envs.SGLANG_SIMULATE_ACC_LEN.get() > 0:
         return (
             "return_sampling_mask is not supported with simulated speculative "
