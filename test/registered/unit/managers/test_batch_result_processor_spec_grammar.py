@@ -524,6 +524,7 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
             tree.supports_mamba.return_value = True
             tree.request_mamba_only = False
             tree.claim_kv_row.return_value = False
+            tree.hold_failed_load.return_value = False
             tree.token_to_kv_pool_allocator.page_size = 1
             tree.logical_page_size = 1
             processor = replace(

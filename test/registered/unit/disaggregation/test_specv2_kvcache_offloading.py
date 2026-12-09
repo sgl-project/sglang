@@ -109,6 +109,7 @@ def _make_manager(pool_size: int, page_size: int = 1):
         BasePrefixCache.free_kv_row(tree_cache, owner, ranges, **kwargs)
     )
     tree_cache.claim_kv_row.return_value = False
+    tree_cache.hold_failed_load.return_value = False
 
     # Bypass __init__ entirely and set attributes directly
     manager = object.__new__(DecodeKVCacheOffloadManager)

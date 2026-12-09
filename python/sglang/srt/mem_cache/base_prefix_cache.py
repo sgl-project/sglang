@@ -541,6 +541,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         if outcome != CacheRequestOutcome.SUCCESS:
             self._abandon_attempt(handle)
 
+    def hold_failed_load(self, req: Req, *, checkpoint: bool) -> bool:
+        """Whether the cache keeps a released request's KV for a later free."""
+        return False
+
     @abstractmethod
     def reset(self):
         pass

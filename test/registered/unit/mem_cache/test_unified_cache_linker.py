@@ -2223,6 +2223,7 @@ def test_check_hicache_events_commits_common_rank_results():
         take_completed_offloads=lambda count: [True] * count,
         commit_completed_offloads=committed.append,
         check_prefetch_events=lambda: None,
+        release_held_loads=lambda: None,
     )
 
     reduce_calls = 0
@@ -2251,6 +2252,7 @@ def test_check_hicache_events_skips_the_reduction_without_pending_offloads():
     cache.linker = SimpleNamespace(
         pending_offloads=[],
         check_prefetch_events=lambda: prefetch_checks.append(True),
+        release_held_loads=lambda: None,
     )
 
     def fail_reduce(value, op):

@@ -273,6 +273,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         # release_kv_cache: an unclaimed row is freed through free_kv_row, then
         # the req_to_token row is given back (a real pool clears req_pool_idx).
         scheduler.tree_cache.claim_kv_row.return_value = False
+        scheduler.tree_cache.hold_failed_load.return_value = False
         scheduler.tree_cache.free_kv_row.side_effect = record_free
         scheduler.token_to_kv_pool_allocator.page_size = 1
         scheduler.tree_cache.token_to_kv_pool_allocator = (

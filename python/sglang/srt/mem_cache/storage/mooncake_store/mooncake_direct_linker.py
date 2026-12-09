@@ -180,6 +180,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.load_threads = max(
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
+        self.load_timeout_s = float(extra_config.get("linker_load_timeout", 0))
+        self.failed_load_hold_s = float(extra_config.get("linker_failed_load_hold", 0))
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
         self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
@@ -297,6 +299,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.layer_done_counter = LayerWiseLoadCounter(
             self.num_layers,
             self._broadcast_loaded_layers if self.mla_broadcaster else None,
+            load_timeout_s=self.load_timeout_s,
         )
         self.pending_loads: dict[str, list[PoolTransfer]] = {}
         self.gc_frozen = False
@@ -531,6 +534,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         # An MLA dedup peer's layers complete at start; its data arrives through
         # the broadcast on the forward stream, ordered before any later reuse.
         return self.layer_done_counter.finish(counter_index)
+
+    def load_stopped_writing(self, counter_index: int) -> bool:
+        return self.layer_done_counter.stopped_writing(counter_index)
 
     def freeze_gc_once(self) -> None:
         if self.gc_frozen:

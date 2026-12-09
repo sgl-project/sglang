@@ -453,6 +453,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
                 tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator
             ).release_state_slot(req)
         return
+    if tree_cache.hold_failed_load(req, checkpoint=checkpoint):
+        return
     req_pool_idx = req.kv.req_pool_idx
     if tree_cache.claim_kv_row(req):
         # A streaming session can keep its logical row between decode turns.

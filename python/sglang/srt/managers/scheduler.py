@@ -3173,10 +3173,15 @@ class Scheduler(
             ),
             get_pp_mbs=lambda: self.mbs if get_parallel().pp_size > 1 else (),
             # Hisparse pool counters diverge during host backup (see the
-            # _get_swa_token_info clamp), and pending deferred KV releases hold
-            # pages out of the allocator by design.
+            # _get_swa_token_info clamp), and pending deferred KV releases and
+            # parked failed linker loads hold pages out of the allocator by design.
             get_skip_idle_pool_checks=lambda: (
                 self.enable_hisparse
+                or (
+                    self.enable_unified_cache_external_linker
+                    and self.tree_cache.linker is not None
+                    and self.tree_cache.linker.has_held_loads()
+                )
                 or (
                     self.disaggregation_mode == DisaggregationMode.DECODE
                     and self.disagg_decode_transfer_queue.has_pending_deferred_releases()
@@ -6979,6 +6984,7 @@ class Scheduler(
                 # An offload pins its nodes until its ack commits.
                 linker = self.tree_cache.linker
                 idle &= not linker.prefetches and not linker.pending_offloads
+                idle &= not linker.has_held_loads()
 
         return idle
 

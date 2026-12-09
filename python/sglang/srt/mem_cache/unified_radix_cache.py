@@ -5227,6 +5227,11 @@ class UnifiedRadixCache(BasePrefixCache):
             return []
         return self.mark_failed_linker_loads(reqs, self.linker.finish_loads())
 
+    def hold_failed_load(self, req: Req, *, checkpoint: bool) -> bool:
+        return self.linker is not None and self.linker.hold_failed_load(
+            req, checkpoint=checkpoint
+        )
+
     @staticmethod
     def mark_failed_linker_loads(reqs: list[Req], failed_rids) -> list[Req]:
         failed_rids = set(failed_rids)
@@ -5267,6 +5272,7 @@ class UnifiedRadixCache(BasePrefixCache):
             elif self.linker.pending_offloads:
                 self._commit_linker_offloads()
             self.linker.check_prefetch_events()
+            self.linker.release_held_loads()
             return
 
         if self.enable_storage:

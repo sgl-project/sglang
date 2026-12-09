@@ -52,6 +52,14 @@ restorable prefix with each request, so every stage admits the same prefix. A
 stage whose read fails reports the request through the pipeline, and every stage
 aborts it. An offload is committed only after every stage has stored its part.
 
+A `layer_wise` forward waits for its reads without a bound by default, so one
+unresponsive store node can stall every batch that reads from it. Set
+`linker_load_timeout` (seconds) to stop waiting: the forward goes on, and the
+loading requests are aborted. A Mooncake transfer can still land after it reports
+failure, so set `linker_failed_load_hold` (seconds) to keep a failed load's device
+slots allocated that long after its reads return. With either set, an aborted
+request's KV is freed only once its reads have stopped and the hold has passed.
+
 Set `prefetch_policy` in the same JSON:
 
 - `best_effort`: use completed KV at admission; otherwise stop waiting and recompute.

@@ -30,6 +30,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, NamedTuple, Optional
@@ -93,19 +94,30 @@ class LayerWiseLoadCounter:
         self,
         num_layers: int,
         on_layer_ready: Optional[Callable[[int, int], None]] = None,
+        load_timeout_s: float = 0.0,
     ):
         self.num_layers = num_layers
         self.on_layer_ready = on_layer_ready
+        self.load_timeout_s = load_timeout_s
         self.producer_index = -1
         self.consumer_index = -1
         self.futures: dict[int, list[Future]] = {}
+        self.deadlines: dict[int, float] = {}
         # Seconds the consumer spent blocked on unfinished layers, per batch.
         self.blocked_seconds: dict[int, float] = {}
 
     def update_producer(self) -> int:
         self.producer_index += 1
         self.futures[self.producer_index] = [Future() for _ in range(self.num_layers)]
+        if self.load_timeout_s > 0:
+            self.deadlines[self.producer_index] = (
+                time.perf_counter() + self.load_timeout_s
+            )
         return self.producer_index
+
+    def _remaining(self, index: int) -> Optional[float]:
+        deadline = self.deadlines.get(index)
+        return None if deadline is None else max(0.0, deadline - time.perf_counter())
 
     def set_consumer(self, index: int) -> None:
         self.consumer_index = index
@@ -123,13 +135,15 @@ class LayerWiseLoadCounter:
         futures = self.futures.get(index)
         if futures is None:
             return
-        # Blocks until the layer resolves; a failure is reported by finish().
+        # Blocks until the layer resolves or the batch deadline passes; a
+        # failure or timeout is reported by finish().
         future = futures[threshold]
-        if future.done():
-            future.exception()
-        else:
+        if not future.done():
             start = time.perf_counter()
-            future.exception()
+            try:
+                future.exception(timeout=self._remaining(index))
+            except FutureTimeoutError:
+                pass
             self.blocked_seconds[index] = (
                 self.blocked_seconds.get(index, 0.0) + time.perf_counter() - start
             )
@@ -139,15 +153,32 @@ class LayerWiseLoadCounter:
             self.on_layer_ready(index, threshold)
 
     def finish(self, index: int) -> bool:
-        """Wait for every layer of batch ``index``; True when all of them landed."""
+        """Wait for every layer of batch ``index`` until its deadline; True when
+        all of them landed. A batch past its deadline keeps its entry until
+        :meth:`stopped_writing` sees the load thread finish it."""
         futures = self.futures.get(index)
         if futures is None:
             return True
-        # Wait before dropping the entry: the load thread still completes the
-        # layers the forward never waited on through it.
-        landed = all(future.exception() is None for future in futures)
+        try:
+            landed = all(
+                future.exception(timeout=self._remaining(index)) is None
+                for future in futures
+            )
+        except FutureTimeoutError:
+            return False
+        self.deadlines.pop(index, None)
         del self.futures[index]
         return landed
+
+    def stopped_writing(self, index: int) -> bool:
+        futures = self.futures.get(index)
+        if futures is None:
+            return True
+        if not all(future.done() for future in futures):
+            return False
+        self.deadlines.pop(index, None)
+        del self.futures[index]
+        return True
 
     def pop_blocked_seconds(self, index: int) -> float:
         """Seconds the consumer of batch ``index`` waited on unfinished layers."""
@@ -157,6 +188,7 @@ class LayerWiseLoadCounter:
         self.producer_index = -1
         self.consumer_index = -1
         self.futures.clear()
+        self.deadlines.clear()
         self.blocked_seconds.clear()
 
 
@@ -209,6 +241,11 @@ class UnifiedCacheLinker(ABC):
     prefetch_policy = "timeout"
     prefetch_async_lookup = False
     publishes_inserted_kv = False
+    # Seconds a forward waits for a layer-wise load before giving up on it; 0 waits.
+    load_timeout_s = 0.0
+    # Seconds a failed load's destination stays allocated after its reads return,
+    # for transfers that can still land after the backend reports failure.
+    failed_load_hold_s = 0.0
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -299,6 +336,11 @@ class UnifiedCacheLinker(ABC):
     def finish_layer_wise_loading(self, counter_index: int) -> bool:
         """Wait until the batch started as ``counter_index`` stops writing to
         device memory; True when every layer landed."""
+
+    def load_stopped_writing(self, counter_index: int) -> bool:
+        """Whether a batch whose finish gave up at its deadline has stopped
+        writing to device memory."""
+        return True
 
     @abstractmethod
     def cancel_queued_load(self, rid: str) -> bool:
@@ -436,6 +478,14 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_index = -1
         # PP loads the backend refused to queue, reported as failed after the forward.
         self.rejected_pp_loads: set[str] = set()
+        # Failed loads whose slots outlive the request: rid -> counter index, then
+        # the released request, parked until its batch stops writing plus the hold.
+        self.holds_failed_loads = (
+            cache_linker.load_timeout_s > 0 or cache_linker.failed_load_hold_s > 0
+        )
+        self.held_load_rids: dict[str, int] = {}
+        self.held_load_batches: dict[int, Optional[float]] = {}
+        self.parked_load_reqs: list[tuple[Req, bool, int]] = []
         # Offloads in flight, each holding a lock on its node until it lands.
         self.pending_offloads: list[_PendingOffload] = []
         # PP: ACKs popped from the backend but not yet committed, oldest first.
@@ -1493,7 +1543,56 @@ class UnifiedCacheLinkerWrapper:
                 len(failures),
                 failures,
             )
+            if self.holds_failed_loads and index >= 0:
+                self.held_load_batches.setdefault(index, None)
+                for rid in failures:
+                    if rid in rids:
+                        self.held_load_rids[rid] = index
         return failures
+
+    def hold_failed_load(self, req: Req, *, checkpoint: bool) -> bool:
+        """Park a released request whose failed load may still write its slots."""
+        index = self.held_load_rids.pop(req.rid, None)
+        if index is None:
+            return False
+        self.parked_load_reqs.append((req, checkpoint, index))
+        return True
+
+    def has_held_loads(self) -> bool:
+        return bool(self.parked_load_reqs)
+
+    def release_held_loads(self) -> None:
+        if not self.parked_load_reqs:
+            return
+        from sglang.srt.mem_cache.common import release_kv_cache
+
+        now = time.perf_counter()
+        for index, stopped_at in self.held_load_batches.items():
+            if stopped_at is None and self.cache_linker.load_stopped_writing(index):
+                self.held_load_batches[index] = now
+        hold_s = self.cache_linker.failed_load_hold_s
+        expired = {
+            index
+            for index, stopped_at in self.held_load_batches.items()
+            if stopped_at is not None and now - stopped_at >= hold_s
+        }
+        ready = torch.tensor(
+            [index in expired for _, _, index in self.parked_load_reqs],
+            dtype=torch.int,
+        )
+        # Every rank parks the same requests; release them in the same step.
+        self.cache._all_reduce_attn_groups(ready, torch.distributed.ReduceOp.MIN)
+        parked, self.parked_load_reqs = self.parked_load_reqs, []
+        for (req, checkpoint, index), ok in zip(parked, ready.tolist()):
+            if ok:
+                release_kv_cache(req, self.cache, checkpoint=checkpoint)
+            else:
+                self.parked_load_reqs.append((req, checkpoint, index))
+        waiting = {index for _, _, index in self.parked_load_reqs}
+        waiting.update(self.held_load_rids.values())
+        for index in list(self.held_load_batches):
+            if index not in waiting:
+                del self.held_load_batches[index]
 
     # ---- lifecycle ----
 
@@ -1510,6 +1609,9 @@ class UnifiedCacheLinkerWrapper:
         self.rejected_pp_loads.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1
+        self.held_load_rids.clear()
+        self.held_load_batches.clear()
+        self.parked_load_reqs.clear()
         if self.pp_offload_store is not None:
             for seq in range(self._committed_offload_seq(), self.next_offload_seq):
                 self.pp_offload_store.pop(seq)
