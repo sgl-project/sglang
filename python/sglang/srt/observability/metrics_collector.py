@@ -2705,6 +2705,15 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
         )
 
+        self.window_eviction_num_tokens = Counter(
+            name="sglang:window_evicted_tokens_total",
+            documentation="The number of sliding-window (SWA) device KV token "
+            "slots freed by eviction, labeled by window sub-pool (e.g. "
+            "window_128). Every TP rank reports the same logical count under "
+            "its own rank labels; read one rank rather than summing ranks.",
+            labelnames=list(labels.keys()) + ["pool"],
+        )
+
         self.load_back_duration_seconds = Histogram(
             name="sglang:load_back_duration_seconds",
             documentation="GPU-stream span of a merged host-to-device load-back "
@@ -2780,6 +2789,9 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
 
     def increment_eviction_num_tokens(self, num_tokens: int) -> None:
         self.eviction_num_tokens.labels(**self.labels).inc(num_tokens)
+
+    def increment_window_eviction_num_tokens(self, num_tokens: int, pool: str) -> None:
+        self.window_eviction_num_tokens.labels(**self.labels, pool=pool).inc(num_tokens)
 
     def increment_load_back_num_tokens(self, num_tokens: int, pool: str) -> None:
         self.load_back_num_tokens.labels(**self.labels, pool=pool).inc(num_tokens)

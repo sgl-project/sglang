@@ -850,6 +850,34 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                 f"{', '.join(map(repr, allowed_a2a_backends))} for this model, got "
                 f"{cfg.moe_a2a_backend!r}."
             )
+        if not _is_npu and _target_checkpoint_bundles_dspark_draft(server_args):
+            from sglang.srt.speculative.ragged_verify import (
+                RaggedVerifyMode,
+                read_ragged_verify_mode,
+            )
+
+            if not envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.is_set() and (
+                not envs.SGLANG_RAGGED_VERIFY_MODE.is_set()
+                or read_ragged_verify_mode() is RaggedVerifyMode.STATIC
+            ):
+                envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.set(True)
+                logger.info(
+                    "Auto-enabling SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=1 for "
+                    "bundled MoE DSpark under dp attention (attn_dp_size=%d) to "
+                    "prevent multi-chunk prefill collective deadlocks.",
+                    cfg.attn_dp_size,
+                )
+            if (
+                not envs.SGLANG_RAGGED_VERIFY_MODE.is_set()
+                and envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
+            ):
+                envs.SGLANG_RAGGED_VERIFY_MODE.set("static")
+                logger.info(
+                    "Auto-enabling SGLANG_RAGGED_VERIFY_MODE=static for bundled MoE "
+                    "DSpark under dp attention (attn_dp_size=%d) with DP spec "
+                    "prefill coordination.",
+                    cfg.attn_dp_size,
+                )
         if not _is_npu and (
             cfg.moe_a2a_backend != "none"
             or envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
@@ -1022,14 +1050,64 @@ def _handle_dspark(server_args: ServerArgs) -> None:
         )
 
     if cfg.max_running_requests is None:
+        dp_size = max(1, int(cfg.attn_dp_size or 1))
+        default_spec_max_reqs = max(48, 32 * dp_size)
         declare_resolution(
             server_args,
             "_handle_dspark",
-            max_running_requests=48,
+            max_running_requests=default_spec_max_reqs,
         )
         logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
+            "Max running requests is reset to %d for DSpark speculative decoding "
+            "(attn_dp_size=%d). You can override this by explicitly setting "
+            "--max-running-requests.",
+            default_spec_max_reqs,
+            dp_size,
         )
+
+    locked_cg = getattr(server_args, "_cuda_graph_config_locked", set())
+    if (
+        cfg.device != "cpu"
+        and cfg.cuda_graph_config is not None
+        and cfg.max_running_requests is not None
+        and ("decode", "max_bs") not in locked_cg
+        and ("decode", "bs") not in locked_cg
+    ):
+        per_dp_cap = max(
+            1, int(cfg.max_running_requests) // max(1, int(cfg.attn_dp_size or 1))
+        )
+        graph_cap = (
+            min(32, per_dp_cap)
+            if (not _is_npu and get_platform().is_sm90)
+            else per_dp_cap
+        )
+        cur_decode_max_bs = cfg.cuda_graph_config.decode.max_bs
+        if cur_decode_max_bs is not None and cur_decode_max_bs > graph_cap:
+            from sglang.srt.arg_groups.cuda_graph_hook import (
+                generate_decode_cuda_graph_batch_sizes,
+            )
+            from sglang.srt.model_executor.cuda_graph_config import Phase, with_phase
+
+            new_bs = generate_decode_cuda_graph_batch_sizes(server_args, graph_cap)
+            declare_resolution(
+                server_args,
+                "_handle_dspark",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config,
+                    Phase.DECODE,
+                    max_bs=graph_cap,
+                    bs=new_bs,
+                ),
+            )
+            logger.info(
+                "Clamping DSpark decode CUDA graph max_bs from %d to %d "
+                "(max_running_requests=%d, attn_dp_size=%d) with %d tiers.",
+                cur_decode_max_bs,
+                graph_cap,
+                cfg.max_running_requests,
+                int(cfg.attn_dp_size or 1),
+                len(new_bs),
+            )
 
     from sglang.srt.speculative.ragged_verify import (
         RaggedVerifyMode,

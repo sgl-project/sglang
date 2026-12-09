@@ -999,6 +999,30 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
     this directly, so the body is not decoded and checked a second time."""
     if envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get():
         apply_header_overrides(obj, request.headers)
+    header_dp_rank = request.headers.get("x-data-parallel-rank")
+    if header_dp_rank is not None:
+        try:
+            obj.routed_dp_rank = int(header_dp_rank)
+        except ValueError:
+            return ORJSONResponse(
+                status_code=400,
+                content={
+                    "error": f"Invalid X-Data-Parallel-Rank header: must be an integer, got '{header_dp_rank}'"
+                },
+            )
+    if getattr(obj, "routing_key", None) is None:
+        from sglang.srt.entrypoints.openai.serving_base import (
+            extract_session_routing_key,
+        )
+
+        fallback_sid = (
+            obj.session_id
+            if isinstance(getattr(obj, "session_id", None), str)
+            else None
+        )
+        rk = extract_session_routing_key(request.headers, fallback_key=fallback_sid)
+        if rk is not None:
+            obj.routing_key = rk
     if obj.stream:
 
         async def stream_results() -> AsyncIterator[bytes]:

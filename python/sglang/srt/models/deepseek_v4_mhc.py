@@ -607,7 +607,7 @@ def _combine(
     hopper_fused = (
         get_platform().is_sm90
         and not quantize
-        and (0 < x.shape[0] <= 96 or 4096 <= x.shape[0] <= 65536)
+        and 0 < x.shape[0] <= 65536
         and not is_batch_invariant_mode_enabled()
     )
     if (
@@ -677,7 +677,7 @@ def post(
         return get_mhc_ops().mhc_post(x, residual, post_mix, comb)
 
     if (
-        get_platform().is_blackwell
+        (get_platform().is_blackwell or get_platform().is_sm90)
         and cfg.pre_from_prev
         and cfg.mult == 4
         and cfg.hidden == 5120
@@ -831,11 +831,23 @@ def _hip_flydsl_mega_mhc(
     return HcState(updated, pre, HcNormed(normalized), (next_pre, next_post, next_comb))
 
 
-def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
+def _can_use_decode_post_combine(
+    cfg: HcConfig,
+    rows: int,
+    *,
+    quant: bool = False,
+    has_mega_moe: bool = False,
+) -> bool:
+    platform = get_platform()
+    # SM80 runs the kernel with one CTA per row (no clusters); SM90 uses CTA clusters.
+    arch_ok = (
+        platform.is_blackwell
+        or platform.device_sm == 80
+        or (platform.is_sm90 and not quant and not has_mega_moe)
+    )
     return (
         0 < rows <= DECODE_POST_COMBINE_MAX_ROWS
-        # SM80 runs the kernel with one CTA per row (no clusters).
-        and (get_platform().is_blackwell or get_platform().device_sm == 80)
+        and arch_ok
         and cfg.pre_from_prev
         and cfg.mult == 4
         and cfg.hidden == 5120
@@ -903,7 +915,12 @@ def _post_fusion(
     if (
         next is not None
         and next.norm_fusable
-        and _can_use_decode_post_combine(cfg, y.shape[0])
+        and _can_use_decode_post_combine(
+            cfg,
+            y.shape[0],
+            quant=next.accepts_mxfp8,
+            has_mega_moe=next.mega_moe_input is not None,
+        )
     ):
         quant = next.accepts_mxfp8
         moe_input = None
@@ -931,12 +948,15 @@ def _post_fusion(
         next is not None
         and next.norm_fusable
         and cfg.pre_from_prev
-        and get_platform().is_blackwell
+        and (
+            (get_platform().is_blackwell and get_parallel().attn_dp_size == 1)
+            or get_platform().is_sm90
+        )
         and 4096 <= y.shape[0] <= 65536
         and cfg.hidden == 5120
         and cfg.mult == 4
-        and get_parallel().attn_dp_size == 1
         and not cfg.cp_prefill
+        and not is_batch_invariant_mode_enabled()
     ):
         from sglang.kernels.ops.layernorm.mhc_post_combine_norm_prefill import (
             mhc_post_combine_norm_prefill,

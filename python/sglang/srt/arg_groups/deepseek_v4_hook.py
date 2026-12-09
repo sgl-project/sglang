@@ -31,7 +31,11 @@ from sglang.srt.runtime_context import (
     derive_attn_tp_size,
     get_platform,
 )
-from sglang.srt.utils.device import is_gfx95_supported, is_npu
+from sglang.srt.utils.device import (
+    get_device_memory_capacity,
+    is_gfx95_supported,
+    is_npu,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -79,7 +83,31 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
         if raw is not None:
             raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
         return
-    config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
+    if raw is None:
+        gpu_mem = (
+            get_device_memory_capacity(cfg.device)
+            if cfg.device == "cuda" and not get_platform().is_hip
+            else None
+        )
+        world_gpus = max(1, int(cfg.tp_size or 1)) * max(1, int(cfg.pp_size or 1))
+        if (
+            get_platform().is_sm90
+            and gpu_mem is not None
+            and gpu_mem * world_gpus < 680 * 1024
+        ):
+            config = EngramConfig(placement=EngramPlacement.CPU)
+            logger.info(
+                "Auto-offloading DeepSeek-V4.1 Engram tables to host CPU DRAM on SM90 "
+                "(total GPU memory %.1f GiB across %d GPUs cannot co-host weights, "
+                "Engram tables, and 1M-context sparse indexer/KV pools; override via "
+                "--engram-config).",
+                (gpu_mem * world_gpus) / 1024.0,
+                world_gpus,
+            )
+        else:
+            config = EngramConfig()
+    else:
+        config = EngramConfig.from_dict(raw)
     if config.pool is not None and not is_npu():
         raise ValueError("--engram-config: pool requires an NPU server")
     if config.placement == EngramPlacement.CPU and is_npu():
@@ -201,7 +229,145 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
             "(uniform-FP8 KV pool, decode + sparse prefill)."
         )
 
-    if cfg.max_running_requests is None:
+    raw_input = getattr(server_args, "_raw_input", None) or {}
+    if (
+        model_config_of(server_args).hf_config.model_type == "deepseek_v41"
+        and cfg.device == "cuda"
+        and not get_platform().is_hip
+        and get_platform().is_sm90
+    ):
+        dp_size = int(cfg.attn_dp_size or 1)
+        if not envs.SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE.is_set():
+            envs.SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE.set(True)
+        if not envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.is_set():
+            envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.set(True)
+        if not envs.SGLANG_JIT_DEEPGEMM_PRECOMPILE.is_set():
+            envs.SGLANG_JIT_DEEPGEMM_PRECOMPILE.set(False)
+        if dp_size > 1 and not envs.SGLANG_SHARED_EXPERT_TP1.is_set():
+            envs.SGLANG_SHARED_EXPERT_TP1.set(True)
+
+        if (
+            raw_input.get("tokenizer_worker_num") is None
+            and cfg.tokenizer_worker_num == 1
+            and not cfg.skip_tokenizer_init
+            and cfg.disaggregation_mode == "null"
+        ):
+            declare_resolution(
+                server_args,
+                "apply_deepseek_v4_defaults",
+                tokenizer_worker_num=4,
+            )
+
+        if dp_size > 1:
+            if (
+                raw_input.get("chunked_prefill_size") is None
+                and cfg.chunked_prefill_size == 8192
+            ):
+                scaled_chunk = 8192 * dp_size
+                declare_resolution(
+                    server_args,
+                    "apply_deepseek_v4_defaults",
+                    chunked_prefill_size=scaled_chunk,
+                )
+                logger.info(
+                    "Scaling DeepSeek-V4.1 global chunked_prefill_size to %d on SM90 "
+                    "(8192 tokens per attention-DP rank across attn_dp_size=%d).",
+                    scaled_chunk,
+                    dp_size,
+                )
+            if raw_input.get(
+                "max_prefill_tokens"
+            ) is None and cfg.max_prefill_tokens in (None, 16384):
+                declare_resolution(
+                    server_args,
+                    "apply_deepseek_v4_defaults",
+                    max_prefill_tokens=8192 * dp_size,
+                )
+            if (
+                raw_input.get("load_balance_method") is None
+                and cfg.load_balance_method in ("auto", "round_robin")
+                and cfg.disaggregation_mode == "null"
+            ):
+                declare_resolution(
+                    server_args,
+                    "apply_deepseek_v4_defaults",
+                    load_balance_method="total_requests",
+                )
+        else:
+            if (
+                raw_input.get("max_prefill_tokens") is None
+                and cfg.max_prefill_tokens in (None, 16384)
+                and cfg.chunked_prefill_size is not None
+                and cfg.chunked_prefill_size <= 8192
+            ):
+                declare_resolution(
+                    server_args,
+                    "apply_deepseek_v4_defaults",
+                    max_prefill_tokens=int(cfg.chunked_prefill_size),
+                )
+            if (
+                raw_input.get("schedule_policy") is None
+                and cfg.schedule_policy == "fcfs"
+                and cfg.disaggregation_mode == "null"
+            ):
+                declare_resolution(
+                    server_args,
+                    "apply_deepseek_v4_defaults",
+                    schedule_policy="uniboost",
+                )
+
+        gpu_mem = get_device_memory_capacity(cfg.device)
+        if (
+            cfg.disaggregation_mode == "null"
+            and isinstance(cfg.engram_config, EngramConfig)
+            and cfg.engram_config.placement == EngramPlacement.CPU
+            and gpu_mem is not None
+            and gpu_mem >= 130 * 1024
+        ):
+            if raw_input.get("mem_fraction_static") is None:
+                target_mem_frac = 0.89 if dp_size > 1 else 0.90
+                declare_resolution(
+                    server_args,
+                    "apply_deepseek_v4_defaults",
+                    mem_fraction_static=target_mem_frac,
+                )
+                logger.info(
+                    "Setting mem_fraction_static=%.2f for DeepSeek-V4.1 on >=130 GiB SM90 "
+                    "with CPU-offloaded Engram tables.",
+                    target_mem_frac,
+                )
+            if not cfg.disable_radix_cache:
+                if dp_size > 1:
+                    if (
+                        raw_input.get("swa_full_tokens_ratio") is None
+                        and cfg.swa_full_tokens_ratio is None
+                    ):
+                        declare_resolution(
+                            server_args,
+                            "apply_deepseek_v4_defaults",
+                            swa_full_tokens_ratio=0.09,
+                            _swa_full_tokens_ratio_explicitly_set=True,
+                        )
+                    if (
+                        raw_input.get("swa_prefix_tails") is None
+                        and cfg.swa_prefix_tails is None
+                    ):
+                        declare_resolution(
+                            server_args,
+                            "apply_deepseek_v4_defaults",
+                            swa_prefix_tails=1024,
+                        )
+                elif (
+                    raw_input.get("swa_prefix_tails") is None
+                    and cfg.swa_prefix_tails is None
+                ):
+                    declare_resolution(
+                        server_args,
+                        "apply_deepseek_v4_defaults",
+                        swa_prefix_tails=1536,
+                    )
+
+    if cfg.max_running_requests is None and cfg.speculative_algorithm is None:
         declare_resolution(
             server_args,
             "apply_deepseek_v4_defaults",

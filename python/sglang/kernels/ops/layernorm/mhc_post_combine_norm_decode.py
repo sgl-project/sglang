@@ -58,7 +58,7 @@ def _pick_config(m: int, device: torch.device, quant: bool) -> Tuple[int, int]:
     if _has_clusters(device.index):
         if m <= SPLIT4_MAX_ROWS:
             return (128, 5) if quant else (160, 4)
-        if _num_sms(device.index) < m <= SPLIT2_MAX_ROWS:
+        if m <= SPLIT2_MAX_ROWS:
             return 160, 2
     threads = min(
         (640, 320, 160),

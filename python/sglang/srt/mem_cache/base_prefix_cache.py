@@ -526,6 +526,26 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
             )
             self.metrics_collector.increment_eviction_num_tokens(num_evicted)
 
+    def update_window_eviction_metrics(
+        self,
+        window_num_evicted: dict[str, int],
+        start_time: float,
+        full_recorded: bool = False,
+    ) -> None:
+        if self.metrics_collector is None or not window_num_evicted:
+            return
+        any_positive = False
+        for pool_name, count in window_num_evicted.items():
+            if count > 0:
+                any_positive = True
+                self.metrics_collector.increment_window_eviction_num_tokens(
+                    count, pool=pool_name
+                )
+        if any_positive and not full_recorded:
+            self.metrics_collector.observe_eviction_duration(
+                time.perf_counter() - start_time
+            )
+
     def release_host_resources(self) -> None:
         """Release pinned host buffers in userspace on graceful shutdown.
 
