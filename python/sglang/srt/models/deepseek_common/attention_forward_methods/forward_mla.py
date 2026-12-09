@@ -140,6 +140,30 @@ if _is_cuda:
     from sglang.kernels.ops.gemm import bmm_fp8
 
 
+def _megakernel_qkv_latent(
+    module: DeepseekV2AttentionMLA,
+    hidden_states: torch.Tensor,
+    forward_batch: ForwardBatch,
+) -> Optional[torch.Tensor]:
+    """A covered megakernel step's [q_lora | kv_lora + rope] latent of every row of the
+    attention, in place of the stock projection and its attention-TP gather."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.mla_qkv_latent is None:
+        return None
+    return slots.mla_qkv_latent(module, hidden_states, forward_batch)
+
+
+def _megakernel_qk_norms(
+    module: DeepseekV2AttentionMLA, q: torch.Tensor, k_nope: torch.Tensor
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """A covered megakernel step's q_a / kv_a RMSNorm outputs of the latent's q and
+    k_nope, when its projection produced them, in place of the stock norms."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.mla_qk_norms is None:
+        return None
+    return slots.mla_qk_norms(module, q, k_nope)
+
+
 def _megakernel_query_kv_write(
     module: DeepseekV2AttentionMLA,
     *,
@@ -558,18 +582,20 @@ class DeepseekMLAForwardMixin:
         q_nope_out_alt = None
         fusion_plan: Optional[MlaBmmFusionPlan] = None
         if self.q_lora_rank is not None:
-            q, latent_cache = (
-                get_attn_tp_context()
-                .fetch_qkv_latent()
-                .split(
-                    [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                    dim=-1,
-                )
+            qkv_latent = _megakernel_qkv_latent(self, hidden_states, forward_batch)
+            if qkv_latent is None:
+                qkv_latent = get_attn_tp_context().fetch_qkv_latent()
+            q, latent_cache = qkv_latent.split(
+                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+                dim=-1,
             )
             k_nope = latent_cache[..., : self.kv_lora_rank]
 
+            normed = _megakernel_qk_norms(self, q, k_nope)
+            if normed is not None:
+                q, k_nope = normed
             # overlap qk norm
-            if self.alt_stream is not None and get_is_capture_mode():
+            elif self.alt_stream is not None and get_is_capture_mode():
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
                 q = self.q_a_layernorm(q)

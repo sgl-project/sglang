@@ -1,5 +1,6 @@
-"""The MLA attention's megakernel slots: the gate and arguments of the fused query + KV
-write that replaces the plain bf16 W_UK absorb on a covered step."""
+"""The MLA attention's megakernel slots: where forward_absorb_prepare and the DSA
+indexer take a covered step's latent, q / k norms and indexer columns, and the gate and
+arguments of the fused query + KV write that replaces the plain bf16 W_UK absorb."""
 
 import unittest
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
+from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mla
 from sglang.srt.runtime_context import get_context, get_forward, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -129,6 +131,103 @@ class TestMlaQueryKvWrite(CustomTestCase):
                 self.assertIsNone(out)
                 slot.assert_not_called()
                 self.kv = SimpleNamespace(plain=True, view=self.pool, view_layer_id=0)
+
+
+class _QBProjected(Exception):
+    """Stops forward_absorb_prepare at the q_b projection, with its input."""
+
+
+def _absorb_module(*, q_lora_rank=4, kv_lora_rank=3, rope=2):
+    def q_b_proj_forward(q):
+        raise _QBProjected(q)
+
+    return SimpleNamespace(
+        q_lora_rank=q_lora_rank,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=rope,
+        use_dsa=False,
+        alt_stream=None,
+        use_deep_gemm_bmm=False,
+        w_kc_qrep=None,
+        _can_fuse_bmm_into_attention=lambda forward_batch: False,
+        is_dcp_q_replicate_phase=lambda forward_batch: False,
+        q_a_layernorm=lambda q: q + 1,
+        kv_a_layernorm=lambda k: k + 1,
+        q_b_proj_forward=q_b_proj_forward,
+    )
+
+
+class TestMlaLatentSlots(CustomTestCase):
+    """forward_absorb_prepare takes a covered step's latent instead of projecting and
+    gathering its input, and its q / k norms instead of norming; the q it hands on
+    (the q_lora downstream) is the slot's."""
+
+    def _prepare(self, slots, fetched):
+        module = _absorb_module()
+        hidden_states, forward_batch = torch.zeros(2, 8), SimpleNamespace()
+        ctx = MagicMock()
+        ctx.fetch_qkv_latent.return_value = fetched
+        with (
+            patch.object(forward_mla, "get_attn_tp_context", return_value=ctx),
+            get_forward().scoped(megakernel_slots=slots),
+            self.assertRaises(_QBProjected) as stop,
+        ):
+            forward_mla.DeepseekMLAForwardMixin.forward_absorb_prepare(
+                module, torch.zeros(2), hidden_states, forward_batch, None
+            )
+        return module, hidden_states, forward_batch, ctx, stop.exception.args[0]
+
+    def test_the_slots_replace_the_projection_and_the_norms(self):
+        latent = torch.arange(18.0).view(2, 9)
+        normed = (torch.full((2, 4), 7.0), torch.full((2, 3), 8.0))
+        latent_slot = MagicMock(return_value=latent)
+        norms_slot = MagicMock(return_value=normed)
+        module, hidden_states, forward_batch, ctx, q = self._prepare(
+            MegakernelSlots(mla_qkv_latent=latent_slot, mla_qk_norms=norms_slot),
+            fetched=None,
+        )
+        ctx.fetch_qkv_latent.assert_not_called()
+        latent_slot.assert_called_once_with(module, hidden_states, forward_batch)
+        (_, q_in, k_nope_in), _ = norms_slot.call_args
+        self.assertTrue(torch.equal(q_in, latent[:, :4]))
+        self.assertTrue(torch.equal(k_nope_in, latent[:, 4:7]))
+        self.assertIs(q, normed[0])
+
+    def test_declining_slots_leave_the_stock_projection_and_norms(self):
+        fetched = torch.arange(18.0).view(2, 9)
+        decline = MagicMock(return_value=None)
+        *_, ctx, q = self._prepare(
+            MegakernelSlots(mla_qkv_latent=decline, mla_qk_norms=decline),
+            fetched=fetched,
+        )
+        ctx.fetch_qkv_latent.assert_called_once()
+        self.assertTrue(torch.equal(q, fetched[:, :4] + 1))
+
+
+class TestIndexerKeyGateSlot(CustomTestCase):
+    def test_the_slots_columns_replace_the_merged_key_gate_gemm(self):
+        """The indexer splits a covered step's [key | head gate] columns as it splits
+        its own merged GEMM's, and runs no GEMM."""
+        indexer = SimpleNamespace(
+            head_dim=3,
+            n_heads=2,
+            use_dsa_indexer_fusion=True,
+            wk_weights_proj=MagicMock(),
+        )
+        x, kw = torch.zeros(4, 8), torch.arange(20.0).view(4, 5)
+        slot = MagicMock(return_value=kw)
+        with get_forward().scoped(
+            megakernel_slots=MegakernelSlots(indexer_key_gate=slot)
+        ):
+            key, gate = Indexer._fused_k_weights(indexer, x)
+        slot.assert_called_once_with(indexer, x)
+        indexer.wk_weights_proj.assert_not_called()
+        self.assertTrue(torch.equal(key, kw[:, :3]))
+        self.assertTrue(torch.equal(gate, kw[:, 3:]))
+
+        indexer.wk_weights_proj.return_value = (kw + 1,)
+        key, _ = Indexer._fused_k_weights(indexer, x)
+        self.assertTrue(torch.equal(key, kw[:, :3] + 1))
 
 
 if __name__ == "__main__":
