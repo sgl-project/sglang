@@ -63,6 +63,7 @@ def _case(device, logits, top_ks, *, need_top_p, seed, temperature=None):
         top_ks=torch.tensor(top_ks, dtype=torch.int32, device=device),
         top_ps=0.5 + 0.5 * torch.rand((bs,), generator=g, device=device),
         facts=SamplingFacts(need_top_k=True, need_top_p=need_top_p),
+        sampling_seeds=None,
     )
     uniform = top_ks[0] if len(set(top_ks)) == 1 else None
     return dict(
@@ -246,8 +247,8 @@ def test_eagle_dense_verify_applies_min_p():
         facts=SamplingFacts(need_min_p=True),
         min_ps=torch.tensor([0.2, 0.0]),
         temperatures=torch.ones((bs, 1)),
-        sampling_seed=None,
-        step_penalties=None,
+        sampling_seeds=None,
+        penalties=None,
         logit_bias=None,
     )
     verify_input = SimpleNamespace(
@@ -316,7 +317,7 @@ def test_dspark_accept_min_p_does_not_depend_on_the_batch():
             top_ps=torch.ones(bs, device=device),
             min_ps=torch.tensor([0.2, 0.0][:bs], device=device),
             facts=SamplingFacts(need_top_k=bs == 2, need_min_p=True),
-            sampling_seed=None,
+            sampling_seeds=None,
         )
         seen = []
 

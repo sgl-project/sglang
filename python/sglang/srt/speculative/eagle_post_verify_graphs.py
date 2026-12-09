@@ -18,6 +18,7 @@ temporaries live in the pool."""
 from __future__ import annotations
 
 import logging
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -78,6 +79,17 @@ def pool_presize_bytes(
     return nbytes
 
 
+def allocator_keeps_presize_unsplit() -> bool:
+    """Whether PYTORCH_CUDA_ALLOC_CONF / PYTORCH_ALLOC_CONF set expandable segments (the
+    pool already stays small) or max_split_size_mb (the presized block is never split)."""
+    conf = ",".join(
+        os.environ.get(var, "")
+        for var in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+    )
+    conf = conf.replace(" ", "").lower()
+    return "expandable_segments:true" in conf or "max_split_size_mb" in conf
+
+
 class EaglePostVerifyGraphs:
     """The verify's post-section in SGLang's own CUDA graphs, one set per key: batch
     size, sampling mode, forced acceptance, tracking and the verify logits buffer."""
@@ -98,8 +110,8 @@ class EaglePostVerifyGraphs:
             commit=self._commit,
             sim_rng=simulated_acc_len_rng,
         )
-        # A private pool never returns segments: the first sampled capture takes and frees
-        # the largest key's scratch, so later keys split that segment.
+        # A private pool never returns segments: the first dense sampled capture takes and
+        # frees the largest key's scratch, so later keys split that segment.
         self._graphs.presize = self._pool_presize_bytes
 
     def run(
@@ -160,11 +172,8 @@ class EaglePostVerifyGraphs:
         self._graphs.join()
 
     def _pool_presize_bytes(self, slot: SimpleNamespace) -> int:
-        settings = torch._C._accelerator_getAllocatorSettings()
-        if "expandable_segments:True" in settings or "max_split_size_mb" in settings:
-            # expandable segments already keep the pool from growing per key; under
-            # max_split_size_mb the presized block is oversize and never split
-            logger.info("The post-verify graph pool is not presized under %s", settings)
+        if allocator_keeps_presize_unsplit():
+            logger.info("The post-verify graph pool is not presized: allocator config")
             return 0
         torch.cuda.empty_cache()  # so the free reading counts cached blocks
         graph_sizes = self._target_worker.model_runner.decode_cuda_graph_capture_bs
@@ -320,15 +329,13 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
     """eagle_sample over the slot's staged inputs with the hooks' local keys."""
     staged = slot.staged
     unused = slot.unused_sampling_tensor
-    # Only the staged tensors change between replays. Keys exclude min-p,
-    # watermark and seeded rounds, and greedy keys read no sampling tensor, so the
-    # remaining fields are empty or None: a reader fails rather than seeing the
-    # capture round's values.
+    # Only the staged tensors change between replays; the rest stay empty or None
+    # so a stray read fails rather than seeing the capture round's values.
     assert slot.facts.all_greedy or "temperatures" in staged
     sampling_info = SimpleNamespace(
-        step_penalties=None,
+        penalties=None,
         logit_bias=None,
-        sampling_seed=None,
+        sampling_seeds=None,
         watermark=None,
         facts=slot.facts,
         temperatures=staged.get("temperatures", unused),
@@ -356,8 +363,6 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         req_pool_indices=staged["req_pool_indices"],
         return_logprob=slot.return_logprob,
     )
-    # Post-verify graph eligibility excludes every stage, seeded, and min-p round,
-    # so the slot's facts hold all that eagle_sample reads.
     return eagle_sample(
         verify_view,
         batch,
@@ -533,8 +538,13 @@ class _PostVerifyGraphs:
         # the eager warm-ups allocated the slot's static outputs
         assert slot.outputs is not None, "post-verify capture before a warm-up"
         presize = 0
-        if self.presize is not None and not slot.facts.all_greedy:
-            # once, at the first sampled key: a greedy body needs no sampling scratch
+        if (
+            self.presize is not None
+            and not slot.facts.all_greedy
+            and slot.max_top_k is None
+        ):
+            # once, at the first dense sampled key: greedy and compact top-k bodies
+            # need no vocab-wide sampling scratch
             presize, self.presize = self.presize(slot), None
         graph = torch.cuda.CUDAGraph()
         with graph_capture(stream=torch.cuda.current_stream()) as ctx:

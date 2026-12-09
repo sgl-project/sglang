@@ -16,6 +16,7 @@ greedy, compact top-k and dense sampled, at batch sizes up to 64, and the graphs
 still match eager sampling. A round's outputs must survive the next round's replay,
 and the async host copy must read the round it was handed."""
 
+import os
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -42,7 +43,7 @@ from sglang.srt.speculative.spec_utils import simulated_acc_len_generator
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
 
 TOKENS = 7
@@ -60,6 +61,7 @@ def _target_worker():
         model_runner=SimpleNamespace(watermark=None),
         random_seed=11,
         device="cpu",
+        sampling_barrier=None,
     )
 
 
@@ -151,9 +153,9 @@ def _round(bs, generator, vocab=VOCAB):
         req_pool_indices=torch.randperm(bs, device="cuda", generator=generator),
         sampling_info=SimpleNamespace(
             facts=SamplingFacts(all_greedy=True),
-            step_penalties=None,
+            penalties=None,
             logit_bias=None,
-            sampling_seed=None,
+            sampling_seeds=None,
             watermark=None,
             temperatures=None,
             top_ks=None,
@@ -232,22 +234,30 @@ class TestPostVerifyGraphs(CustomTestCase):
 
     def test_allocator_settings_that_do_not_split_the_presize_skip_it(self):
         """Expandable segments already keep the pool small, and under max_split_size_mb
-        the presized block would never be split: both keep main's pool."""
+        the presized block would never be split: both keep main's pool. Unset presizes."""
         graphs = _worker(switch=True)._post_verify_graphs
-        for settings in ("expandable_segments:True", "max_split_size_mb:512"):
+        unset = {"PYTORCH_CUDA_ALLOC_CONF": "", "PYTORCH_ALLOC_CONF": ""}
+        for conf in (
+            {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
+            {"PYTORCH_ALLOC_CONF": "Expandable_Segments: true"},
+            {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512"},
+        ):
             with (
-                patch.object(
-                    torch._C,
-                    "_accelerator_getAllocatorSettings",
-                    return_value=settings,
-                    create=True,
-                ),
+                patch.dict(os.environ, {**unset, **conf}),
                 patch.object(torch.cuda, "mem_get_info") as mem_get_info,
             ):
                 self.assertEqual(graphs._pool_presize_bytes(SimpleNamespace()), 0)
             mem_get_info.assert_not_called()
+        with (
+            patch.dict(os.environ, unset),
+            patch.object(torch.cuda, "empty_cache", side_effect=StopIteration),
+        ):
+            with self.assertRaises(StopIteration):  # went on to size the presize
+                graphs._pool_presize_bytes(SimpleNamespace())
 
-    def test_pool_presize_runs_once_inside_the_first_sampled_capture(self):
+    def test_pool_presize_runs_once_inside_the_first_dense_sampled_capture(self):
+        """Greedy and compact top-k keys need no vocab-wide scratch: the first dense
+        sampled key presizes, once, before its body."""
         events = []
         graphs = eagle_post_verify_graphs._PostVerifyGraphs(
             body=lambda slot: (
@@ -282,11 +292,17 @@ class TestPostVerifyGraphs(CustomTestCase):
                 "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
             ),
         ):
-            for bs, greedy in ((2, True), (4, False), (9, False)):
+            for bs, greedy, max_top_k in (
+                (2, True, None),
+                (3, False, TOP_K),
+                (4, False, None),
+                (9, False, None),
+            ):
                 graphs._capture(
                     SimpleNamespace(
                         num_requests=bs,
                         facts=SamplingFacts(all_greedy=greedy),
+                        max_top_k=max_top_k,
                         device="cpu",
                         outputs=(torch.zeros(1),),
                     )
@@ -296,6 +312,9 @@ class TestPostVerifyGraphs(CustomTestCase):
             [
                 ("capture",),
                 ("body", 2),
+                ("capture",),
+                ("capture",),
+                ("body", 3),
                 ("capture",),
                 ("size", 4),
                 ("capture",),
@@ -560,6 +579,10 @@ def _pool_bytes(pool):
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+@unittest.skipIf(
+    eagle_post_verify_graphs.allocator_keeps_presize_unsplit(),
+    "the allocator config keeps main's pool",
+)
 class TestPresizedPoolHoldsLaterKeys(CustomTestCase):
     """Presized at the first sampled capture, the graph pool takes later sampled keys of
     larger batches in that one segment; without the presize it grows with each."""
@@ -652,6 +675,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
         linear._state_ids = IdSpace(key=("mamba", None))
         linear.state_pool = SimpleNamespace(
             replayssm_is_kda=False,
+            replayssm_is_mamba2=False,
             get_speculative_mamba2_params_all_layers=lambda: caches,
         )
         linear.accept_lens_pool = None
@@ -692,7 +716,9 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                     token_to_kv_pool=SimpleNamespace(
                         layer_router=SimpleNamespace(
                             part_view=lambda part: SimpleNamespace(
-                                replayssm_spec_fold=False, replayssm_cache_base=None
+                                replayssm_spec_fold=False,
+                                replayssm_is_mamba2=False,
+                                replayssm_cache_base=None,
                             )
                         )
                     ),

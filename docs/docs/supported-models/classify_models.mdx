@@ -145,7 +145,7 @@ The classification API works with any classification model supported by SGLang, 
 - `BertForSequenceClassification` - Multi-class classification
 - `Gemma2ForSequenceClassification` - Multi-class classification
 
-**Label Mapping**: The API automatically uses the `id2label` mapping from the model's `config.json` file to provide meaningful label names instead of generic class names. If `id2label` is not available, it falls back to `LABEL_0`, `LABEL_1`, etc., or `Class_0`, `Class_1` as a last resort.
+**Label Mapping**: The API automatically uses the `id2label` mapping from the model's `config.json` file to provide meaningful label names instead of generic class names. If `id2label` is not available, it falls back to `LABEL_0`, `LABEL_1`, etc. A predicted class with no label is a `500` error.
 
 ### Token Classification Models
 - `BeamForTokenClassification` - Per-token classification, such as the multi-label `reflection/Iris-Content-Guard`
@@ -167,8 +167,10 @@ The API returns appropriate HTTP status codes and error messages:
 Error response format:
 ```json Config
 {
-  "error": "Error message",
+  "object": "error",
+  "message": "Error message",
   "type": "error_type",
+  "param": null,
   "code": 400
 }
 ```
@@ -179,11 +181,3 @@ The classification API is implemented using:
 
 1. **Python HTTP Server**: Implements the actual endpoint in `python/sglang/srt/entrypoints/http_server.py`
 2. **Classification Service**: Handles the classification logic in `python/sglang/srt/entrypoints/openai/serving_classify.py`
-
-## Testing
-
-Use the provided test script to verify the implementation:
-
-```bash Command
-python test_classify_api.py
-```
