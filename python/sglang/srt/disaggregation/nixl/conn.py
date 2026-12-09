@@ -25,6 +25,7 @@ from sglang.srt.disaggregation.common.legacy import ABORT_TAG
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AckTarget,
     ChunkReady,
     KvStatus,
     StagingReq,
@@ -457,6 +458,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     reports_transfer_latency = True
     # ABORT handler defers the ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+
+    _local_shm_pending_drains: Optional[
+        List[Tuple[TransferKVChunk, List[LocalShmTransfer]]]
+    ] = None
+
     enable_unified_memory: bool = False
 
     def __init__(
@@ -497,6 +503,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self._local_shm_lock = threading.Lock()
         self._local_shm_shutdown = threading.Event()
         self._local_shm_reaper = None
+        self._local_shm_pending_drains = []
         if self.local_shm_enabled:
             if not envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get():
                 raise ValueError("Local SHM requires deferred decode KV release")
@@ -1034,6 +1041,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             self._reap_local_shm_mappings()
 
     def _reap_local_shm_mappings(self) -> None:
+        self._reap_local_shm_drains()
+        self._retry_local_shm_abort_acks()
         for peer_name, peer in self._local_shm_peer_snapshot():
             # Busy peers are revisited next time; one slow initialization must
             # not prevent the reaper from servicing other peers.
@@ -1064,6 +1073,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self._local_shm_shutdown.set()
         if self._local_shm_reaper is not None:
             self._local_shm_reaper.join()
+        self._reap_local_shm_drains()
+        self._retry_local_shm_abort_acks()
         for peer_name, peer in self._local_shm_peer_snapshot():
             with peer.lock:
                 if peer.mapping is None:
@@ -1160,27 +1171,35 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         """
         deadline = time.time() + NIXL_ERR_SETTLE_TIMEOUT_S if failure_seen else None
         any_failed = failure_seen
+        settled = False
+        local_handles = (
+            [handle for handle in handles if isinstance(handle, LocalShmTransfer)]
+            if self.local_shm_enabled
+            else []
+        )
+        native_handles = (
+            [handle for handle in handles if not isinstance(handle, LocalShmTransfer)]
+            if local_handles
+            else handles
+        )
         try:
             while True:
                 all_settled = True
-                for handle in handles:
-                    if isinstance(handle, LocalShmTransfer):
-                        try:
-                            state = handle.poll()
-                        except Exception as exc:
-                            logger.warning(
-                                "Failed to read local SHM transfer state: %s", exc
-                            )
-                            return False, True
-                        if state == "ERR":
-                            # The event has completed: this copy failed, but no
-                            # longer writes. Drain siblings before releasing KV.
-                            any_failed = True
-                            if deadline is None:
-                                deadline = time.time() + NIXL_ERR_SETTLE_TIMEOUT_S
-                        elif state != "DONE":
-                            all_settled = False
-                        continue
+                for handle in local_handles:
+                    try:
+                        state = handle.poll()
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to read local SHM transfer state: %s", exc
+                        )
+                        return False, True
+                    if state == "ERR":
+                        any_failed = True
+                        if deadline is None:
+                            deadline = time.time() + NIXL_ERR_SETTLE_TIMEOUT_S
+                    elif state != "DONE":
+                        all_settled = False
+                for handle in native_handles:
                     result = self.transport.status(handle)
                     if result.status is Status.FAILED:
                         logger.warning(f"NIXL transfer failed: {result.reason}")
@@ -1188,6 +1207,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     if result.status is Status.PENDING:
                         all_settled = False
                 if all_settled:
+                    settled = True
                     return True, any_failed
                 if deadline is None:
                     time.sleep(0)
@@ -1199,11 +1219,119 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     return False, True
                 time.sleep(NIXL_ERR_SETTLE_POLL_S)
         finally:
-            # Any pending local copy outlives this failed barrier in its mapping.
-            # Only the reaper may retire it later; no success notification follows.
-            for handle in handles:
-                if isinstance(handle, LocalShmTransfer):
+            if not settled and local_handles:
+                for handle in local_handles:
                     handle.abandon()
+
+    def register_deferred_ack_target(self, room: int, target: AckTarget) -> None:
+        if not self.local_shm_enabled:
+            return super().register_deferred_ack_target(room, target)
+        with self._status_lock:
+            super().register_deferred_ack_target(room, target)
+
+    def poison_deferred_ack_room(self, room: int) -> None:
+        if not self.local_shm_enabled:
+            return super().poison_deferred_ack_room(room)
+        with self._status_lock:
+            super().poison_deferred_ack_room(room)
+
+    def _send_abort_ack(self, room: int, target: AckTarget) -> bool:
+        return super()._send_abort_ack(room, target, nonblocking=self.local_shm_enabled)
+
+    def _maybe_ack_drained_abort(self, room: int) -> None:
+        if not self.local_shm_enabled:
+            return super()._maybe_ack_drained_abort(room)
+        # Serialize with registration, poison and room reuse. Socket acquisition
+        # and sending are nonblocking, so the reaper never waits for a peer.
+        with self._status_lock:
+            if room in self._deferred_ack_poisoned_rooms:
+                self._deferred_ack_targets.pop(room, None)
+                return
+            if self._staging_outstanding.get(room, 0) > 0:
+                return
+            with self._local_shm_lock:
+                if any(
+                    chunk.room == room
+                    for chunk, _ in self._local_shm_pending_drains or ()
+                ):
+                    return
+            targets = self._deferred_ack_targets.get(room)
+            if not targets:
+                return
+            remaining = {
+                endpoint: target
+                for endpoint, target in targets.items()
+                if not self._send_abort_ack(room, target)
+            }
+            if remaining:
+                self._deferred_ack_targets[room] = remaining
+            else:
+                self._deferred_ack_targets.pop(room, None)
+
+    def _retry_local_shm_abort_acks(self) -> None:
+        if not self.local_shm_enabled:
+            return
+        with self._status_lock:
+            rooms = list(self._deferred_ack_targets)
+        for room in rooms:
+            self._maybe_ack_drained_abort(room)
+
+    def _defer_local_shm_drain(
+        self, chunk: TransferKVChunk, handles: List[Handle]
+    ) -> bool:
+        if not self.local_shm_enabled or not handles:
+            return False
+        local_handles = []
+        for handle in handles:
+            if isinstance(handle, LocalShmTransfer):
+                if handle.event is None:
+                    return False
+                local_handles.append(handle)
+            elif self.transport.status(handle).status is not Status.DONE:
+                return False
+        if not local_handles or chunk.room in self._deferred_ack_poisoned_rooms:
+            return False
+        for handle in local_handles:
+            handle.abandon()
+        with self._local_shm_lock:
+            if self._local_shm_shutdown.is_set():
+                return False
+            self._local_shm_pending_drains.append((chunk, local_handles))
+        return True
+
+    def _reap_local_shm_drains(self) -> None:
+        if not self._local_shm_pending_drains:
+            return
+        with self._local_shm_lock:
+            pending = list(self._local_shm_pending_drains)
+        for entry in pending:
+            chunk, handles = entry
+            try:
+                with torch.cuda.device(self.kv_args.gpu_id):
+                    if any(handle.poll() == "PROC" for handle in handles):
+                        continue
+            except Exception:
+                logger.exception(
+                    "Retaining unresolved SHM writes for room %s", chunk.room
+                )
+                continue
+            self.note_send_finished(chunk.room, chunk.send_record)
+            # Opening a reused room resets its counter and send record together.
+            with self._status_lock, self._local_shm_lock:
+                if chunk.staging_counted:
+                    chunk.staging_counted = False
+                    current = (self._send_records or {}).get(chunk.room)
+                    if (
+                        chunk.send_record is None
+                        or current is None
+                        or current is chunk.send_record
+                    ):
+                        self._add_staging_outstanding(chunk.room, -1, if_counted=True)
+                self._local_shm_pending_drains = [
+                    pending_entry
+                    for pending_entry in self._local_shm_pending_drains
+                    if pending_entry is not entry
+                ]
 
     def _remote(self, peer_name: str) -> Optional[NixlRemoteBuffers]:
         """The peer's imported buffers; "" names this side's own buffers."""
@@ -2081,10 +2209,19 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     # than telling it those pages are free.
                     self.record_failure(room, str(e))
                     self.update_status(room, KVPoll.Failed)
-                    # This chunk stays counted in _staging_outstanding, so no
-                    # drain ACK can follow; discard the target and fall back to
-                    # the timeout.
-                    self.poison_deferred_ack_room(room)
+                    # Only proven native completion can hand remaining SHM
+                    # writes to the reaper. Otherwise keep the room poisoned.
+                    try:
+                        deferred = not isinstance(
+                            e, _NixlPostError
+                        ) and self._defer_local_shm_drain(kv_chunk, handles)
+                    except Exception:
+                        logger.exception(
+                            "Cannot establish SHM drain ownership for room %s", room
+                        )
+                        deferred = False
+                    if not deferred:
+                        self.poison_deferred_ack_room(room)
                 # Settle first; NIXL 1.3.0 undoes a reload when an old handle fails.
                 # room_transfer_infos survives the sender's clear() of this room.
                 self._reload_invalidated_peers(room_transfer_infos or {})

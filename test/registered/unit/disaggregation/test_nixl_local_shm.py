@@ -122,6 +122,7 @@ class TestLocalShm(CustomTestCase):
         from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 
         manager = NixlKVManager.__new__(NixlKVManager)
+        manager.local_shm_enabled = True
         from sglang.srt.disaggregation.transport.base import Result, Status
 
         for error in (None, RuntimeError("partial copy failed")):
@@ -147,6 +148,7 @@ class TestLocalShm(CustomTestCase):
         from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 
         manager = NixlKVManager.__new__(NixlKVManager)
+        manager.local_shm_enabled = True
         handle = self.handle()
         handle.event = None
         self.assertEqual(
@@ -264,6 +266,7 @@ class TestLocalShm(CustomTestCase):
         manager._local_shm_shutdown = threading.Event()
         manager._local_shm_peers = {}
         manager._local_shm_lock = threading.Lock()
+        manager._deferred_ack_targets = {}
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
         manager.attn_tp_size = 4

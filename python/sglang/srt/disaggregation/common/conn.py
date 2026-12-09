@@ -444,7 +444,8 @@ class CommonKVManager(BaseKVManager):
         self.failure_records: Dict[int, str] = {}
         self.failure_lock = threading.Lock()
         # Change only through _add_staging_outstanding / _pop_staging_outstanding:
-        # under PP they also sync the room's held flag, under _staging_lock.
+        # under PP they also sync the room's held flag. Local SHM uses the
+        # same lock because its reaper can finish chunks concurrently.
         self._staging_outstanding: Dict[int, int] = {}
         self._staging_lock = threading.Lock()
         self._deferred_ack_targets: Dict[int, Dict[Tuple[str, int], AckTarget]] = {}
@@ -869,7 +870,11 @@ class CommonKVManager(BaseKVManager):
         finished, and return the new count. A room not counted yet starts at 0,
         or, with if_counted, stays uncounted (returns 0)."""
         pp = isinstance(self.request_status, PPConsensusStore)
-        with self._staging_lock if pp else nullcontext():
+        with (
+            self._staging_lock
+            if pp or getattr(self, "local_shm_enabled", False)
+            else nullcontext()
+        ):
             count = self._staging_outstanding.get(room)
             if count is None and if_counted:
                 return 0
@@ -881,7 +886,11 @@ class CommonKVManager(BaseKVManager):
 
     def _pop_staging_outstanding(self, room: int) -> None:
         pp = isinstance(self.request_status, PPConsensusStore)
-        with self._staging_lock if pp else nullcontext():
+        with (
+            self._staging_lock
+            if pp or getattr(self, "local_shm_enabled", False)
+            else nullcontext()
+        ):
             self._staging_outstanding.pop(room, None)
             if pp:
                 self._sync_staging_held(room)
@@ -1556,7 +1565,9 @@ class CommonKVManager(BaseKVManager):
             + self.attn_cp_rank
         )
 
-    def _send_abort_ack(self, room: int, target: AckTarget) -> None:
+    def _send_abort_ack(
+        self, room: int, target: AckTarget, *, nonblocking: bool = False
+    ) -> bool:
         """Best-effort ack that this rank's transfer for an aborted room drained."""
         try:
             na = NetworkAddress(target.ip, target.port)
@@ -1565,13 +1576,16 @@ class CommonKVManager(BaseKVManager):
                 prefill_rank=self._prefill_unique_rank(),
                 generation=target.generation,
             )
-            self._send_multipart_locked(
-                na.to_tcp(),
-                self.encode_to_decode(ack, host=target.ip, port=target.port),
-                is_ipv6=na.is_ipv6,
-            )
+            parts = self.encode_to_decode(ack, host=target.ip, port=target.port)
+            if nonblocking:
+                return self._send_multipart_locked(
+                    na.to_tcp(), parts, is_ipv6=na.is_ipv6, nonblocking=True
+                )
+            self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+            return True
         except Exception as e:
             logger.debug(f"Failed to send drained ABORT_ACK for room {room}: {e}")
+            return False
 
     def _maybe_ack_drained_abort(self, room: int) -> None:
         """Send the deferred ack once an aborted room's chunks have drained
@@ -2274,8 +2288,12 @@ class CommonKVManager(BaseKVManager):
             f"Prefill instance failed to register to bootstrap server after {max_retries} retries"
         )
 
-    def _connect(self, endpoint: str, is_ipv6: bool = False):
-        with self._socket_lock:
+    def _connect(
+        self, endpoint: str, is_ipv6: bool = False, *, nonblocking: bool = False
+    ):
+        if not self._socket_lock.acquire(blocking=not nonblocking):
+            return None
+        try:
             sock = self._socket_cache.get(endpoint)
             if sock is not None:
                 monitor = self._monitor_cache.get(endpoint)
@@ -2318,15 +2336,41 @@ class CommonKVManager(BaseKVManager):
             )
             self._socket_send_locks.setdefault(endpoint, threading.Lock())
             return sock
+        finally:
+            self._socket_lock.release()
 
     def _send_multipart_locked(
-        self, endpoint: str, parts: List[bytes], is_ipv6: bool = False
-    ):
+        self,
+        endpoint: str,
+        parts: List[bytes],
+        is_ipv6: bool = False,
+        *,
+        nonblocking: bool = False,
+    ) -> bool:
         # Cached sockets are shared across sender threads and zmq sockets are
         # not thread-safe; serialize sends per endpoint.
-        sock = self._connect(endpoint, is_ipv6=is_ipv6)
-        with self._socket_send_locks[endpoint]:
-            sock.send_multipart(parts)
+        sock = (
+            self._connect(endpoint, is_ipv6=is_ipv6, nonblocking=True)
+            if nonblocking
+            else self._connect(endpoint, is_ipv6=is_ipv6)
+        )
+        if sock is None:
+            return False
+        lock = self._socket_send_locks[endpoint]
+        if not lock.acquire(blocking=not nonblocking):
+            return False
+        try:
+            if nonblocking:
+                sock.send_multipart(parts, flags=zmq.DONTWAIT)
+            else:
+                sock.send_multipart(parts)
+            return True
+        except zmq.Again:
+            if not nonblocking:
+                raise
+            return False
+        finally:
+            lock.release()
 
     def get_mha_kv_ptrs_with_pp(
         self, src_kv_ptrs: List[int], dst_kv_ptrs: List[int]

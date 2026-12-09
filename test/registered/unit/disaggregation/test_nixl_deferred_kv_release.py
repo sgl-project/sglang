@@ -8,10 +8,12 @@ the worker can send that ACK after every handle reaches DONE.
 import threading
 import unittest
 from collections import defaultdict
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import zmq
 from test_deferred_decode_kv_release import (
     ABORT_GENERATION,
     DeferredAbortNotificationScenarios,
@@ -20,6 +22,7 @@ from test_deferred_decode_kv_release import (
 )
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.messages import AckTarget
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.nixl import conn as nixl_conn
@@ -48,9 +51,15 @@ def _manager(
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()
     manager._staging_outstanding = {}
+    manager._status_lock = threading.Lock()
     manager.request_status = {} if status is None else {ROOM: status}
     manager._sent = []
-    manager._send_abort_ack = lambda *args: manager._sent.append(args)
+
+    def send_abort_ack(*args):
+        manager._sent.append(args)
+        return True
+
+    manager._send_abort_ack = send_abort_ack
     manager.record_failure = MagicMock()
     manager.update_status = MagicMock(
         side_effect=lambda room, value: manager.request_status.__setitem__(room, value)
@@ -133,6 +142,9 @@ class TestNixlAbortNotification(
                 manager = _manager(status=KVPoll.Transferring)
                 if failure == "shm_copy_error":
                     self._prepare_worker(manager, num_peers=1)
+                    manager.local_shm_enabled = True
+                    manager._local_shm_lock = threading.Lock()
+                    manager._staging_lock = threading.Lock()
                     owner = SimpleNamespace(_lock=threading.RLock(), pending=set())
                     event = MagicMock()
                     event.query.return_value = True
@@ -217,6 +229,7 @@ class TestNixlAbortNotification(
             )
             manager.decode_kv_args_table[agent_name] = SimpleNamespace(
                 layout_error=None,
+                local_shm=None,
                 decode_tp_size=1,
                 requires_dcp_relayout=False,
                 kv_xfer_segments=None,
@@ -239,6 +252,187 @@ class TestNixlAbortNotification(
             )
         )
         manager._reload_invalidated_peers = MagicMock()
+
+    def test_unfinished_shm_copy_acks_only_after_reaper_drains(self):
+        """A failed room must ACK late DMA completion, never unknown native writes."""
+        from sglang.srt.disaggregation.transport.base import Result, Status
+
+        for native_state, reused in (
+            (Status.DONE, False),
+            (Status.FAILED, False),
+            (Status.DONE, True),
+        ):
+            with self.subTest(native_state=native_state, reused=reused):
+                manager = _manager(status=KVPoll.Transferring)
+                self._prepare_worker(manager, num_peers=2)
+                manager.local_shm_enabled = True
+                manager._local_shm_lock = threading.Lock()
+                manager._staging_lock = threading.Lock()
+                manager._local_shm_shutdown = threading.Event()
+                manager._local_shm_pending_drains = []
+                manager._local_shm_peers = {}
+                manager.kv_args.gpu_id = 0
+                owner = SimpleNamespace(_lock=threading.RLock(), pending=set())
+                event = MagicMock()
+                event.query.return_value = False
+                notify = MagicMock()
+                handle = LocalShmTransfer(owner, event, object(), notify)
+                owner.pending.add(handle)
+                manager.send_kvcache = MagicMock(
+                    side_effect=([handle, "state"], RuntimeError("next peer failed"))
+                )
+                manager.transport.status = MagicMock(return_value=Result(native_state))
+                chunk = _chunk()
+                chunk.send_record = manager.send_record(ROOM)
+                manager.note_send_enqueued(ROOM)
+                queue = SimpleNamespace(
+                    get=MagicMock(side_effect=(chunk, KeyboardInterrupt()))
+                )
+                with patch.object(nixl_conn, "NIXL_ERR_SETTLE_TIMEOUT_S", 0):
+                    with self.assertRaises(KeyboardInterrupt):
+                        manager.transfer_worker(queue)
+                if reused:
+                    manager._forget_sends(ROOM)
+                    manager.note_send_enqueued(ROOM)
+                    manager._staging_outstanding[ROOM] = 1
+                    # A new generation can drain before the old copy. More than
+                    # one index also catches accidental dataclass value equality.
+                    chunk.prefill_kv_indices = np.array([1, 2], dtype=np.int32)
+                    newer = _chunk()
+                    newer.prefill_kv_indices = np.array([3, 4], dtype=np.int32)
+                    newer.send_record = manager.send_record(ROOM)
+                    newer.staging_counted = True
+                    new_owner = SimpleNamespace(_lock=threading.RLock(), pending=set())
+                    new_event = MagicMock()
+                    new_event.query.return_value = True
+                    new_handle = LocalShmTransfer(
+                        new_owner, new_event, object(), notify
+                    )
+                    new_owner.pending.add(new_handle)
+                    self.assertTrue(manager._defer_local_shm_drain(newer, [new_handle]))
+                self._dispatch_abort(manager)
+                self.assertEqual(manager._sent, [])
+                with patch("torch.cuda.device", side_effect=lambda _: nullcontext()):
+                    manager._reap_local_shm_mappings()
+                    self.assertEqual(manager._sent, [])
+                    if reused:
+                        self.assertEqual(len(manager._local_shm_pending_drains), 1)
+                        self.assertIs(manager._local_shm_pending_drains[0][0], chunk)
+                        self.assertEqual(manager.send_counts(ROOM), (1, 1))
+                    event.query.return_value = True
+                    manager._reap_local_shm_mappings()
+                    manager._reap_local_shm_mappings()
+                if native_state is Status.DONE:
+                    self.assertEqual(
+                        manager._sent,
+                        [(ROOM, AckTarget(DECODE_IP, DECODE_PORT, ABORT_GENERATION))],
+                    )
+                    self.assertEqual(manager._staging_outstanding[ROOM], 0)
+                    self.assertFalse(owner.pending)
+                else:
+                    self.assertEqual(manager._sent, [])
+                    self.assertIn(ROOM, manager._deferred_ack_poisoned_rooms)
+                notify.assert_not_called()
+
+    def test_shm_ack_backpressure_does_not_block_other_rooms(self):
+        """Retry a backpressured ACK without stalling DMA or sending it twice."""
+        manager = _manager(status=KVPoll.Failed)
+        manager.local_shm_enabled = True
+        manager._local_shm_lock = threading.Lock()
+        manager._staging_lock = threading.Lock()
+        manager._local_shm_peers = {}
+        manager.kv_args = SimpleNamespace(gpu_id=0)
+        manager._staging_outstanding = {ROOM: 1, ROOM + 1: 1}
+        manager.attn_tp_rank = manager.pp_rank = manager.attn_cp_rank = 0
+        manager.pp_size = manager.attn_cp_size = 1
+        del manager._send_abort_ack
+        manager._socket_lock = threading.Lock()
+        manager._monitor_cache = {}
+        manager._socket_send_locks = {}
+        entered, release = threading.Event(), threading.Event()
+        received, errors = [], []
+        accepting = False
+
+        def blocked_send(parts, flags=0):
+            entered.set()
+            if not flags & zmq.DONTWAIT:
+                release.wait(5)
+            elif not accepting:
+                raise zmq.Again()
+            received.append(legacy.parse_abort_ack(parts))
+
+        manager._socket_cache = {}
+        for room, port in ((ROOM, DECODE_PORT), (ROOM + 1, DECODE_PORT + 1)):
+            endpoint = f"tcp://{DECODE_IP}:{port}"
+            manager._socket_send_locks[endpoint] = threading.Lock()
+            manager._socket_cache[endpoint] = SimpleNamespace(
+                send_multipart=blocked_send
+                if room == ROOM
+                else lambda parts, flags=0: received.append(
+                    legacy.parse_abort_ack(parts)
+                )
+            )
+            manager.register_deferred_ack_target(
+                room, AckTarget(DECODE_IP, port, ABORT_GENERATION)
+            )
+
+        def completed_chunk(room):
+            owner = SimpleNamespace(_lock=threading.RLock(), pending=set())
+            event = MagicMock()
+            event.query.return_value = True
+            handle = LocalShmTransfer(owner, event, object(), lambda: None)
+            owner.pending.add(handle)
+            handle.abandon()
+            chunk = _chunk()
+            chunk.room = room
+            chunk.staging_counted = True
+            return chunk, [handle]
+
+        manager._local_shm_pending_drains = [
+            completed_chunk(ROOM),
+            completed_chunk(ROOM + 1),
+        ]
+
+        def reap():
+            try:
+                manager._reap_local_shm_mappings()
+            except Exception as exc:
+                errors.append(exc)
+
+        with patch("torch.cuda.device", side_effect=lambda _: nullcontext()):
+            thread = threading.Thread(target=reap)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                thread.join(1)
+                self.assertFalse(thread.is_alive(), "ACK send stalled the reaper")
+            finally:
+                release.set()
+                thread.join(5)
+            self.assertEqual(errors, [])
+            self.assertEqual([ack.room for ack in received], [ROOM + 1])
+            self.assertIn(ROOM, manager._deferred_ack_targets)
+            self.assertNotIn(ROOM + 1, manager._deferred_ack_targets)
+            self.assertEqual(manager._staging_outstanding, {ROOM: 0, ROOM + 1: 0})
+            self.assertFalse(manager._local_shm_pending_drains)
+
+            endpoint = f"tcp://{DECODE_IP}:{DECODE_PORT}"
+            for lock in (manager._socket_lock, manager._socket_send_locks[endpoint]):
+                with lock:
+                    thread = threading.Thread(target=reap)
+                    thread.start()
+                    thread.join(1)
+                    waiting = thread.is_alive()
+                thread.join(5)
+                self.assertFalse(waiting, "ACK waited for a busy socket lock")
+                self.assertIn(ROOM, manager._deferred_ack_targets)
+            accepting = True
+            reap()
+            reap()
+        self.assertEqual(errors, [])
+        self.assertEqual([ack.room for ack in received], [ROOM + 1, ROOM])
+        self.assertEqual(manager._deferred_ack_targets, {})
+        self.assertEqual(manager._staging_outstanding, {ROOM: 0, ROOM + 1: 0})
 
     def test_rejected_post_never_acks(self):
         """NIXL raises when it rejects a post and does not wait for writes it
