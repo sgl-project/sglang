@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -61,6 +62,13 @@ class HostPoolGroup:
         self.device = self.anchor_entry.host_pool.device
         self.size = self.anchor_entry.host_pool.size
         self.logical_size = self.anchor_entry.host_pool.logical_size
+        # Write-staging reserve, keyed by host pool (entries may alias one):
+        # set aside tokens and the share of them in use. Empty when off.
+        self._write_staging_fraction: float | None = None
+        self._write_reserve: dict[int, int] = {}
+        self._write_used: dict[int, int] = {}
+        self._reserve_lock = threading.Lock()
+        self._staging_writes = threading.local()
         self._refresh_transfer_capabilities()
 
     def _refresh_transfer_capabilities(self) -> None:
@@ -77,7 +85,72 @@ class HostPoolGroup:
             raise ValueError("Cannot replace the anchor of an existing HostPoolGroup.")
         self.entries.append(entry)
         self.entry_map[entry.name] = entry
+        if self._write_staging_fraction is not None:
+            self._reserve_pool(entry.host_pool)
         self._refresh_transfer_capabilities()
+
+    def reserve_write_staging(self, fraction: float) -> None:
+        """Set aside ``fraction`` of every pool for write staging.
+
+        For a pool that is also allocated off the scheduler thread (PP prefetch
+        tickets): write staging then admits against its own share, whose usage
+        changes only on the scheduler thread, so every rank stages the same
+        writes no matter when the other thread allocates. Other allocations
+        may not dip into the unused share, so a write that fits it never fails.
+        """
+        with self._reserve_lock:
+            self._write_staging_fraction = fraction
+            for entry in self.entries:
+                self._reserve_pool(entry.host_pool)
+
+    def release_write_staging_reserve(self) -> None:
+        with self._reserve_lock:
+            self._write_staging_fraction = None
+            self._write_reserve.clear()
+            self._write_used.clear()
+
+    def _reserve_pool(self, host_pool) -> None:
+        key = id(host_pool)
+        if key in self._write_reserve:
+            return
+        reserve = int(self._write_staging_fraction * host_pool.size)
+        self._write_reserve[key] = reserve - reserve % host_pool.page_size
+        self._write_used[key] = 0
+
+    @contextmanager
+    def write_staging(self):
+        """Allocations and frees made inside are write staging."""
+        self._staging_writes.active = True
+        try:
+            yield
+        finally:
+            self._staging_writes.active = False
+
+    def write_staging_reserve(self, pool: HostPoolName | None = None) -> int | None:
+        """Tokens set aside for write staging in ``pool``; None when off."""
+        return self._write_reserve.get(id(self.get_entry(pool).host_pool))
+
+    def write_staging_headroom(self, pool: HostPoolName | None = None) -> int | None:
+        """Unused write-staging tokens of ``pool``; None when off."""
+        key = id(self.get_entry(pool).host_pool)
+        if key not in self._write_reserve:
+            return None
+        return self._write_reserve[key] - self._write_used[key]
+
+    def _alloc_reserved(self, host_pool, need_size: int, kwargs) -> torch.Tensor | None:
+        key = id(host_pool)
+        with self._reserve_lock:
+            unused = self._write_reserve[key] - self._write_used[key]
+            if getattr(self._staging_writes, "active", False):
+                if need_size > unused:
+                    return None
+                indices = host_pool.alloc(need_size, **kwargs)
+                if indices is not None:
+                    self._write_used[key] += len(indices)
+                return indices
+            if host_pool.available_size() - unused < need_size:
+                return None
+            return host_pool.alloc(need_size, **kwargs)
 
     def get_entry(self, name: HostPoolName | None = None) -> PoolEntry:
         return (
@@ -227,6 +300,9 @@ class HostPoolGroup:
         host_pool = self.get_entry(pool).host_pool
         # Only KV-sharded host pools take start_owner.
         kwargs = {} if start_owner is None else {"start_owner": start_owner}
+        if id(host_pool) in self._write_reserve:
+            # Buffer mode holds no host values, so there is nothing to reclaim.
+            return self._alloc_reserved(host_pool, need_size, kwargs)
         indices = host_pool.alloc(need_size, **kwargs)
         if indices is None and reclaim is not None:
             reclaim(need_size)
@@ -234,7 +310,15 @@ class HostPoolGroup:
         return indices
 
     def free(self, indices: torch.Tensor, *, pool: HostPoolName | None = None) -> int:
-        return self.get_entry(pool).host_pool.free(indices)
+        host_pool = self.get_entry(pool).host_pool
+        key = id(host_pool)
+        if key not in self._write_reserve:
+            return host_pool.free(indices)
+        with self._reserve_lock:
+            freed = host_pool.free(indices)
+            if getattr(self._staging_writes, "active", False):
+                self._write_used[key] -= len(indices)
+            return freed
 
     def resolve_host_transfers(
         self,
@@ -366,8 +450,10 @@ class HostPoolGroup:
         return self.anchor_entry.host_pool.stores_page_envelope
 
     def clear(self) -> None:
-        for entry in self.entries:
-            entry.host_pool.clear()
+        with self._reserve_lock:
+            for entry in self.entries:
+                entry.host_pool.clear()
+            self._write_used = dict.fromkeys(self._write_reserve, 0)
 
     def destroy(self) -> None:
         for entry in self.entries:
@@ -375,3 +461,13 @@ class HostPoolGroup:
 
     def available_size(self, pool: HostPoolName | None = None):
         return self.get_entry(pool).host_pool.available_size()
+
+    def prefetch_available_size(self, pool: HostPoolName | None = None) -> int:
+        """Free tokens outside the unused write-staging reserve."""
+        host_pool = self.get_entry(pool).host_pool
+        key = id(host_pool)
+        with self._reserve_lock:
+            available = host_pool.available_size()
+            if key in self._write_reserve:
+                available -= self._write_reserve[key] - self._write_used[key]
+            return max(0, available)

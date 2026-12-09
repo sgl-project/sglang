@@ -411,6 +411,12 @@ class UnifiedRadixCache(BasePrefixCache):
         # since a gloo send only completes once the next rank posts its recv.
         self.pp_sync_window = max(1, params.pp_size + params.pp_async_batch_depth)
         self.work_rounds: deque[list[torch.distributed.Work]] = deque([[]])
+        # Buffer-only PP: each stage's completion totals, collected by PP0
+        # (see _pp_stage_drain_counts); built by init_hicache.
+        self._pp_drain_store = None
+        self._pp_drain_published: list[int] = []
+        self._pp_drained_totals: list[int] = []
+        self._pp_drain_epoch = 0
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
@@ -701,6 +707,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 # span across pools; a cap binding on live content would
                 # drop-newest and punch storage holes.
                 write_backlog_cap=2 * self.token_to_kv_pool_allocator.size_full,
+            )
+        if (
+            self.host_memory_mode == "buffer_only"
+            and self.pp_size > 1
+            and self.cache_controller is not None
+        ):
+            from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+
+            self._pp_drain_store = PPConsensusStore(
+                self.pp_size, self.pp_rank, get_parallel().pp_group
             )
         # State initialization
         if self.buffer_pipeline is not None:
@@ -4855,12 +4871,58 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         if event_column and count_values[counts_end] == 0:
             self._drain_storage_kv_events()
+        counts = count_values[:counts_end]
+        if self.host_memory_mode == "buffer_only" and self.pp_size > 1:
+            counts = self._pp_stage_drain_counts(counts)
         return (
-            count_values[0],
-            count_values[1],
-            tuple(count_values[2:counts_end]),
+            counts[0],
+            counts[1],
+            tuple(counts[2:]),
             extra_pool_names,
         )
+
+    def _pp_stage_drain_counts(self, ready: list[int]) -> list[int]:
+        """Completions every stage drains this step, given this stage's
+        rank-agreed ready counts.
+
+        Buffer-only stages finish their own D2H copies, loads and storage
+        I/O. Draining a stage-local count would unlock nodes and free staging
+        at different steps per stage, so the stages could evict differently
+        and build different batches. Each stage publishes its completion
+        totals (drained plus ready); PP0 drains up to the smallest total of
+        every rank of every stage and sends the counts down the pipeline,
+        as _commit_pp_linker_offloads does for linker offloads. A stage's
+        totals only grow, so the counts never exceed what it holds.
+        """
+        store = self._pp_drain_store
+        drained = self._pp_drained_totals
+        published = self._pp_drain_published
+        if len(drained) != len(ready):
+            # Storage attach/detach changes the columns (on every stage in
+            # the same step) and replaces the storage queues: start over
+            # under keys the old totals cannot answer.
+            for column in range(len(drained)):
+                store.pop(f"{self._pp_drain_epoch}.{column}")
+            self._pp_drain_epoch += 1
+            drained[:] = [0] * len(ready)
+            published[:] = [-1] * len(ready)
+        epoch = self._pp_drain_epoch
+        for column, (done, count) in enumerate(zip(drained, ready, strict=True)):
+            if done + count != published[column]:
+                store[f"{epoch}.{column}"] = done + count
+                published[column] = done + count
+        decision = torch.zeros(len(ready), dtype=torch.int64, device="cpu")
+        if self.pp_rank == 0:
+            for column, done in enumerate(drained):
+                totals = store.collect(f"{epoch}.{column}")
+                if all(total is not None for total in totals):
+                    decision[column] = min(totals) - done
+            self._all_reduce_attn_groups(decision, torch.distributed.ReduceOp.MIN)
+        self._pp_sync(decision, tag=P2PTag.HICACHE_PP_DRAIN_SYNC)
+        counts = list(map(int, decision.tolist()))
+        for column, count in enumerate(counts):
+            drained[column] += count
+        return counts
 
     def _shm_count_exchange(self) -> Optional[ShmTagExchange]:
         # Only the single-group, single-stage layout; anything else keeps the gloo reduce.

@@ -149,7 +149,7 @@ class TestPPPrefetchTicket(CustomTestCase):
         c.prefetch_io_aux_thread = None
         c.prefetch_tokens_occupied = 0
         c.mem_pool_host = Mock(page_size=4, entry_map={PoolName.KV: Mock()})
-        c.mem_pool_host.available_size.return_value = 1 << 20
+        c.mem_pool_host.prefetch_available_size.return_value = 1 << 20
         c.mem_pool_host.layout_lease.side_effect = nullcontext
         c.mem_pool_host.alloc.side_effect = lambda size, **_: torch.arange(size)
         c.storage_backend_type = "mooncake"
@@ -537,8 +537,8 @@ class TestPPPrefetchTicket(CustomTestCase):
                         if rank:
                             c.pp_prefetch_states.clear()
                         host_pool = LogicalHostPool(4096, page_size=256)
-                        c.mem_pool_host.available_size.return_value = capacity
-                        c.mem_pool_host.available_size.reset_mock()
+                        c.mem_pool_host.prefetch_available_size.return_value = capacity
+                        c.mem_pool_host.prefetch_available_size.reset_mock()
                         c.mem_pool_host.alloc.reset_mock()
                         c.mem_pool_host.free.reset_mock()
                         c.mem_pool_host.alloc.side_effect = lambda size, **_: (
@@ -584,7 +584,7 @@ class TestPPPrefetchTicket(CustomTestCase):
                         self.assertEqual(c.prefetch_tokens_occupied, 2048)
                         self.assertEqual(host_pool.available_size(), 2048)
                         c._storage_hit_query.assert_called_once_with(operation)
-                        c.mem_pool_host.available_size.assert_called_once_with(
+                        c.mem_pool_host.prefetch_available_size.assert_called_once_with(
                             pool=PoolName.KV
                         )
                         c._all_reduce.assert_called_once()
@@ -604,7 +604,7 @@ class TestPPPrefetchTicket(CustomTestCase):
         buffers it allocated."""
         c = self.c
         stored_pages, free_pages = 8, 2
-        c.mem_pool_host.available_size.return_value = free_pages * 4
+        c.mem_pool_host.prefetch_available_size.return_value = free_pages * 4
         c.mem_pool_host.get_pool.side_effect = lambda name: Mock(
             page_size=4 if name == PoolName.KV else 1
         )

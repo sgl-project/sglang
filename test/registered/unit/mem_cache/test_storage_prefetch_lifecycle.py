@@ -679,7 +679,14 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
         )
         self.assertFalse(pipeline.has_staged(req.cache_request_handle))
         self.assertEqual(cache.cache_controller.prefetch_tokens_occupied, 0)
-        cache.cache_controller.mem_pool_host.free.assert_called_once()
+        # The KV bounce and the SWA bounce, both through the pool group.
+        self.assertEqual(
+            [
+                call.kwargs.get("pool")
+                for call in cache.cache_controller.mem_pool_host.free.call_args_list
+            ],
+            [None, PoolName.SWA],
+        )
         cache.tree_core.match_full_device_prefix.assert_called_once()
 
     def test_capacity_retry_keeps_buffers_without_a_storage_retry(self):

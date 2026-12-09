@@ -943,14 +943,20 @@ class BufferModePipeline:
             return
         cc = self._cache.cache_controller
         states = self._refresh_pending_backup_intents()
-        # Loads have priority (writes are deferrable): the write window is
-        # the pool minus prefetch occupancy minus a 10% margin, floored at
-        # the configured fraction.
-        pool_tokens = cc.mem_pool_host.size
-        live_cap = max(
-            int(HICACHE_WRITE_STAGING_POOL_FRACTION * pool_tokens),
-            pool_tokens - cc.prefetch_tokens_occupied - pool_tokens // 10,
-        )
+        write_reserve = cc.mem_pool_host.write_staging_reserve()
+        if write_reserve is not None:
+            # Prefetch buffers are allocated off this thread: stage into the
+            # fixed write share only, never into what prefetch leaves free.
+            live_cap = write_reserve
+        else:
+            # Loads have priority (writes are deferrable): the write window is
+            # the pool minus prefetch occupancy minus a 10% margin, floored at
+            # the configured fraction.
+            pool_tokens = cc.mem_pool_host.size
+            live_cap = max(
+                int(HICACHE_WRITE_STAGING_POOL_FRACTION * pool_tokens),
+                pool_tokens - cc.prefetch_tokens_occupied - pool_tokens // 10,
+            )
         while self.pending_write_queue:
             intent = self.pending_write_queue[0]
             snapshot = intent.snapshot
@@ -981,26 +987,20 @@ class BufferModePipeline:
             device_value, keys_by_pool, transfers = launch
             sizing_xfers = [t for t in transfers if t.indices_from_pool is None]
             kv_tokens = len(device_value)
-            if self._backup_oversize(kv_tokens, sizing_xfers):
+            reserve_fit = (
+                self._write_reserve_fit(kv_tokens, sizing_xfers)
+                if write_reserve is not None
+                else True
+            )
+            if reserve_fit is None or self._backup_oversize(kv_tokens, sizing_xfers):
                 # A permanently unstageable head must not block the queue.
                 self._drop_queue_head(intent_tokens, dropped=True)
                 continue
-            shared_domain = self._shared_host_domain()
-            staging_at_limit = (
-                self.write_staged_tokens_
-                + self._host_request_units(kv_tokens, sizing_xfers)
-                > live_cap
-                if shared_domain is not None
-                else self.write_staged_tokens_ >= live_cap
-                and self._host_request_units(kv_tokens, sizing_xfers) > 0
-            )
-            if staging_at_limit:
-                # Yield to live fetch demand; retry next round.
-                break
-            if self._aux_budget_blocked(kv_tokens, sizing_xfers):
-                # An aux pool lacks staging headroom: yield at the gate
-                # instead of failing the alloc inside cc.write; acks free
-                # aux staging, retry next round.
+            if write_reserve is not None:
+                if not reserve_fit:
+                    # Acks free the write share; retry next round.
+                    break
+            elif self._staging_blocked(live_cap, kv_tokens, sizing_xfers):
                 break
             if not self._stage_backup_intent(
                 intent, device_value, transfers, keys_by_pool
@@ -1014,6 +1014,48 @@ class BufferModePipeline:
         # Submit earlier successes even if a later intent ran out of staging.
         # Do not leave prepared copies deferred across scheduler admission.
         cc.start_writing()
+
+    def _staging_blocked(
+        self, live_cap: int, kv_tokens: int, sizing_xfers: list[PoolTransfer]
+    ) -> bool:
+        """True when the dynamic write window or an aux pool cannot take
+        this intent now."""
+        shared_domain = self._shared_host_domain()
+        staging_at_limit = (
+            self.write_staged_tokens_
+            + self._host_request_units(kv_tokens, sizing_xfers)
+            > live_cap
+            if shared_domain is not None
+            else self.write_staged_tokens_ >= live_cap
+            and self._host_request_units(kv_tokens, sizing_xfers) > 0
+        )
+        if staging_at_limit:
+            # Yield to live fetch demand; retry next round.
+            return True
+        # An aux pool lacking staging headroom yields at the gate instead of
+        # failing the alloc inside cc.write; acks free aux staging.
+        return self._aux_budget_blocked(kv_tokens, sizing_xfers)
+
+    def _write_reserve_fit(
+        self, kv_tokens: int, sizing_xfers: list[PoolTransfer]
+    ) -> Optional[bool]:
+        """Whether one intent's staging fits the write-staging share now;
+        None when it never can. Reads only scheduler-thread state."""
+        group = self._cache.cache_controller.mem_pool_host
+        needs: dict[int, list] = {id(group.anchor_entry.host_pool): [None, kv_tokens]}
+        for transfer in sizing_xfers:
+            entry = group.entry_map.get(transfer.name)
+            if entry is None:
+                continue
+            need = needs.setdefault(id(entry.host_pool), [transfer.name, 0])
+            need[1] += self._transfer_tokens(transfer)
+        fits = True
+        for pool, tokens in needs.values():
+            if tokens > group.write_staging_reserve(pool):
+                return None
+            if tokens > group.write_staging_headroom(pool):
+                fits = False
+        return fits
 
     def _drop_queue_head(self, intent_tokens: int, *, dropped: bool) -> None:
         """Retire the FIFO head without a D2H launch; ``dropped`` feeds the
@@ -1139,13 +1181,14 @@ class BufferModePipeline:
             shard_kwargs["start_owner"] = cache.tree_core.rotation_phase_of(
                 snapshot.node_id
             )
-        host_indices = cc.write(
-            device_value,
-            node_id=ack_id,
-            extra_pools=transfers or None,
-            flush=False,
-            **shard_kwargs,
-        )
+        with cc.mem_pool_host.write_staging():
+            host_indices = cc.write(
+                device_value,
+                node_id=ack_id,
+                extra_pools=transfers or None,
+                flush=False,
+                **shard_kwargs,
+            )
         if host_indices is None:
             self._backup_ack_seq -= 1
             return False
@@ -1291,7 +1334,8 @@ class BufferModePipeline:
             pool_beliefs = beliefs.pool(pool)
             pool_beliefs.add(keys if written_pages is None else keys[:written_pages])
             pool_beliefs.untrack_inflight(keys)
-        self._free_staging_now(entry.host_indices, entry.aux_xfers)
+        with self._cache.cache_controller.mem_pool_host.write_staging():
+            self._free_staging_now(entry.host_indices, entry.aux_xfers)
         self.write_staged_tokens_ -= entry.occupied_units
         self._finish_inflight(entry.intent.snapshot.node_id, entry.intent.pool)
 
@@ -1311,9 +1355,8 @@ class BufferModePipeline:
                 or t.indices_from_pool is not None
             ):
                 continue
-            entry = cc.mem_pool_host.entry_map.get(t.name)
-            if entry is not None:
-                entry.host_pool.free(t.host_indices)
+            if t.name in cc.mem_pool_host.entry_map:
+                cc.mem_pool_host.free(t.host_indices, pool=t.name)
 
     # ---- load back pipeline (storage -> staging -> device) ----
 

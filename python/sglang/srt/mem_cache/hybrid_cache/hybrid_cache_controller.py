@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 import torch
 
 from sglang.srt.managers.cache_controller import (
+    HICACHE_WRITE_STAGING_POOL_FRACTION,
     CacheOperation,
 )
 from sglang.srt.managers.cache_controller import (
@@ -566,6 +567,16 @@ class HybridCacheController(BaseHiCacheController):
                 torch.distributed.destroy_process_group(self.pp_prefetch_command_group)
                 self.pp_prefetch_command_group = None
             raise
+        if self.pp_prefetch_command_group is not None and not uses_shared_host_layout(
+            self.mem_pool_host.anchor_entry.host_pool
+        ):
+            # The ticket thread allocates prefetch buffers off the scheduler
+            # thread. Write staging must not see when: a rank-local staging
+            # decision changes which nodes stay locked, hence what admission
+            # may evict, and the ranks would build different batches.
+            self.mem_pool_host.reserve_write_staging(
+                HICACHE_WRITE_STAGING_POOL_FRACTION
+            )
 
         if (
             self.storage_backend.consumes_kv_hints()
@@ -585,6 +596,7 @@ class HybridCacheController(BaseHiCacheController):
     def detach_storage_backend(self):
         super().detach_storage_backend()
         if self.pp_prefetch_command_group is not None:
+            self.mem_pool_host.release_write_staging_reserve()
             torch.distributed.destroy_process_group(self.pp_prefetch_command_group)
             self.pp_prefetch_command_group = None
         with self.pp_prefetch_state_lock:
@@ -1674,7 +1686,9 @@ class HybridCacheController(BaseHiCacheController):
                         )
                         storage_hit_count = min(
                             storage_hit_count,
-                            self.mem_pool_host.available_size(pool=PoolName.KV),
+                            self.mem_pool_host.prefetch_available_size(
+                                pool=PoolName.KV
+                            ),
                         )
                         storage_hit_count -= storage_hit_count % self.page_size
                         operation.storage_hit_count = storage_hit_count
