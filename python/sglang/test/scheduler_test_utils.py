@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Iterable
 from unittest.mock import MagicMock
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
@@ -37,6 +38,10 @@ class FakeReq(SimpleNamespace):
     send_via = None
     kv_sent_on_transfer_info = False
     finished_len = None
+
+    # Req's media prefix hold, which aborts drop.
+    mm_prefix_hold = None
+    release_mm_prefix_hold = Req.release_mm_prefix_hold
 
 
 def idle_penalty_state_pool() -> PenaltyStatePool:

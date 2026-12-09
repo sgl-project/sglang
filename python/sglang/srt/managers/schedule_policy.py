@@ -2590,6 +2590,7 @@ class PrefillAdder:
                     i,
                     len(self.running_batch.reqs) - release_counter,
                     request_retirer,
+                    requeue=True,
                 )
             else:
                 keep_indices.append(i)
