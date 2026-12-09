@@ -449,7 +449,8 @@ class PrefillBootstrapQueue:
             self.draft_token_to_kv_pool, DeepSeekV4TokenToKVPool
         )
         transfer_draft_cache = (
-            not layer_shard_enabled
+            get_spec().speculative_dspark_pp_replicated_draft
+            or not layer_shard_enabled
             or not draft_shares_target_components
             or layer_shard_rank == layer_shard_size - 1
         )

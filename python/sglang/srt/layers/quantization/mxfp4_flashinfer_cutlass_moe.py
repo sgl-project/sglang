@@ -212,13 +212,42 @@ class Mxfp4FlashinferCutlassMoEMethod:
         else:
             if self._use_sm90_humming:
                 from flashinfer.fused_moe import (
-                    preprocess_moe_weights_for_sm90_mixed_gemm_humming,
+                    interleave_moe_scales_for_sm90_mixed_gemm,
+                    interleave_moe_weights_for_sm90_mixed_gemm,
+                )
+                from flashinfer.fused_moe.prepare import (
+                    _preprocess_humming_e8m0_weight_scale,
+                    _process_humming_mxfp4_w4a8_payload,
                 )
 
+                def _preprocess_humming_expert(weight, scale):
+                    offset, residual, delta = _preprocess_humming_e8m0_weight_scale(
+                        scale
+                    )
+                    processed_weight = torch.empty_like(weight)
+                    row_chunk_size = 64
+                    for start in range(0, weight.shape[1], row_chunk_size):
+                        end = min(start + row_chunk_size, weight.shape[1])
+                        processed_weight[:, start:end].copy_(
+                            _process_humming_mxfp4_w4a8_payload(
+                                weight[:, start:end].contiguous(),
+                                delta[:, start:end].contiguous(),
+                            )
+                        )
+                    return (
+                        interleave_moe_weights_for_sm90_mixed_gemm(
+                            processed_weight, "fp4_fp8"
+                        ),
+                        interleave_moe_scales_for_sm90_mixed_gemm(offset),
+                        residual,
+                    )
+
+                # Bound both expert and row expansion for replicated draft weights.
                 w13_il, w13_s_il, w13_residual = _preprocess_humming_in_expert_chunks(
                     layer.w13_weight.data.view(torch.uint8).contiguous(),
                     w13_scale_u8,
-                    preprocess_moe_weights_for_sm90_mixed_gemm_humming,
+                    _preprocess_humming_expert,
+                    chunk_size=1,
                 )
                 layer.w13_weight = Parameter(w13_il, requires_grad=False)
                 layer.w13_weight_scale_inv = Parameter(w13_s_il, requires_grad=False)
@@ -231,7 +260,8 @@ class Mxfp4FlashinferCutlassMoEMethod:
                 w2_il, w2_s_il, w2_residual = _preprocess_humming_in_expert_chunks(
                     layer.w2_weight.data.view(torch.uint8).contiguous(),
                     w2_scale_u8,
-                    preprocess_moe_weights_for_sm90_mixed_gemm_humming,
+                    _preprocess_humming_expert,
+                    chunk_size=1,
                 )
                 layer.w2_weight = Parameter(w2_il, requires_grad=False)
                 layer.w2_weight_scale_inv = Parameter(w2_s_il, requires_grad=False)
