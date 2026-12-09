@@ -90,7 +90,6 @@ class FakePool:
     """Minimal stand-in for the QSA KV pool buffers used by the indexer."""
 
     index_state_dtype = torch.bfloat16
-    qsa_ring_size = RATIO
 
     def __init__(
         self,
