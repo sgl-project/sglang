@@ -98,6 +98,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Consecutive refused host load-backs, with no device state to fall back on,
+# before a queued request matches from root and recomputes its prefix.
+LOAD_BACK_REFUSAL_LIMIT = 3
+
 
 @dataclasses.dataclass(slots=True, kw_only=True)
 class ReqLogprob:
@@ -542,6 +546,8 @@ class Req(ReqDllmMixin):
         self.swa_recompute_key = None
         # Replay owed by this request's next forward (SWARecompute), or None.
         self.swa_recompute = None
+        # See LOAD_BACK_REFUSAL_LIMIT; a load or a retraction starts it over.
+        self.load_back_refusals = 0
         # PP external linker: the prefix PP0 found restorable on every stage,
         # which later stages reuse instead of probing the store. None outside PP.
         self.external_cache_hit_length: Optional[int] = None
@@ -1175,8 +1181,12 @@ class Req(ReqDllmMixin):
         key_limit: Optional[int] = self._compute_max_prefix_len(input_len)
 
         # Disable prefix caching when embed overrides are present: same token IDs
-        # with different override vectors must not share cached KV values.
-        if self.positional_embed_overrides is not None:
+        # with different override vectors must not share cached KV values. A
+        # request whose host load-back keeps being refused recomputes instead.
+        if (
+            self.positional_embed_overrides is not None
+            or self.load_back_refusals >= LOAD_BACK_REFUSAL_LIMIT
+        ):
             token_ids_to_match = array("q")
             key_limit = None
 
@@ -1542,6 +1552,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_val = None
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
+        self.load_back_refusals = 0
         self.already_computed = 0
         self.kv.reset_for_retract()
         self.prefill_weight_versions = None
