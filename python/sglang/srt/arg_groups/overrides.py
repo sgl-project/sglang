@@ -1585,14 +1585,24 @@ def _attention_backend_fa3_fp8_fallback(view: Any) -> dict:
     return {}
 
 
-def _has_fa4_hd256_layers(view: Any) -> bool:
-    # On SM10x/11x FA4 runs head_dim 256 layers on its dedicated hd256 kernel,
-    # which asserts page_size == 128 (sm100_hd256_2cta_fmha_forward.py).
+def _fa4_needs_tma_paged_kv(view: Any) -> bool:
+    # Model head dims FA4 on SM10x/11x can read only through the TMA paged-KV
+    # path, i.e. at page_size == 128:
+    # - head_dim 256 runs on the dedicated hd256 kernel, which asserts
+    #   page_size == 128 (sm100_hd256_2cta_fmha_forward.py);
+    # - a head dim that is not a multiple of 16 (e.g. 72, 88, 104, 120) is
+    #   padded, and the cp.async path that other page sizes take rejects
+    #   padded head dims ("Paged KV does not support irregular head dim").
     config = model_config_of(view)
-    return (config.head_dim, config.v_head_dim) == (256, 256) or (
-        config.swa_head_dim,
-        config.swa_v_head_dim,
-    ) == (256, 256)
+    pairs = (
+        (config.head_dim, config.v_head_dim),
+        (config.swa_head_dim, config.swa_v_head_dim),
+    )
+    return any(
+        (qk, vo) == (256, 256)
+        or any(dim is not None and dim % 16 != 0 for dim in (qk, vo))
+        for qk, vo in pairs
+    )
 
 
 @register_post_process
@@ -1601,7 +1611,8 @@ def _fa4_page_constraint(view: Any) -> dict:
     # n-block) takes the TMA paged-KV path, other sizes the cp.async path, a
     # few percent slower. So 128 is forced only where FA4 needs it: every
     # phase runs fa4, the MXFP8 cache (interleaved scales exist only at 128),
-    # or a head_dim 256 model (the dedicated hd256 kernel). With fa4 on one
+    # or head dims only the TMA path reads (head_dim 256, or not a multiple
+    # of 16; see _fa4_needs_tma_paged_kv). With fa4 on one
     # phase only, the other phase's backend otherwise keeps its page size.
     # A PD disaggregated server runs one phase but must resolve the same page
     # size as its peer, which may name fa4 on the other phase only (prefill
@@ -1615,7 +1626,7 @@ def _fa4_page_constraint(view: Any) -> dict:
             backends == {"fa4"}
             or view.disaggregation_mode != "null"
             or view.kv_cache_dtype == "mxfp8"
-            or _has_fa4_hd256_layers(view)
+            or _fa4_needs_tma_paged_kv(view)
         )
         and not use_mla_backend(view)
         and get_platform().is_sm100

@@ -2602,6 +2602,47 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
                 self.assertEqual(resolved_view(args).page_size, 128)
 
     @override_platform(is_sm100=True)
+    def test_fa4_on_one_phase_at_irregular_head_dim_forces_page_size_128(self):
+        """Pages other than 128 take FA4's cp.async paged-KV path, which
+        rejects head dims that are not a multiple of 16 ("Paged KV does not
+        support irregular head dim"). FA4 still serves such dims (72, 88,
+        104, 120) at page 128, so fa4 on one phase must force 128 for them,
+        while a multiple of 16 keeps the other backend's page size."""
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        for head_dim, expected in ((72, 128), (88, 128), (120, 128), (96, 1)):
+            for prefill, decode in (("fa4", None), (None, "fa4")):
+                with self.subTest(head_dim=head_dim, prefill=prefill, decode=decode):
+                    args = self._make_args(
+                        attention_backend="triton",
+                        prefill=prefill,
+                        decode=decode,
+                        page_size=1,
+                        head_dim=head_dim,
+                    )
+
+                    handle_attention_backend_compatibility(args)
+
+                    self.assertEqual(resolved_view(args).page_size, expected)
+
+    @override_platform(is_sm100=True)
+    def test_fa4_on_one_phase_at_irregular_swa_head_dim_forces_page_size_128(
+        self,
+    ):
+        # Only the sliding-window layers have the irregular head dim.
+        args = self._make_args(
+            attention_backend="triton", prefill="fa4", page_size=1, head_dim=128
+        )
+        args._model_config.swa_head_dim = 72
+        args._model_config.swa_v_head_dim = 72
+
+        handle_attention_backend_compatibility(args)
+
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        self.assertEqual(resolved_view(args).page_size, 128)
+
+    @override_platform(is_sm100=True)
     def test_fa4_on_one_phase_with_mxfp8_kv_forces_page_size_128(self):
         # The MXFP8 pool's interleaved scale layout exists only at page 128.
         args = self._make_args(
