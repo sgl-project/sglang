@@ -166,3 +166,38 @@ __all__ = [
     "eplb_map_rank_invariant",
     "record_physical_counts",
 ]
+
+
+@triton.jit
+def _mask_record_ids(
+    ids,
+    live,
+    output,
+    size,
+    first: tl.constexpr,
+    count: tl.constexpr,
+    top_k: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(ids + offs, offs < size, other=-1)
+    valid = (offs // top_k < tl.load(live)) & (value >= first) & (value < first + count)
+    tl.store(output + offs, tl.where(valid, value, -1), offs < size)
+
+
+def mask_record_ids(
+    ids: torch.Tensor, live: torch.Tensor, first: int, count: int
+) -> torch.Tensor:
+    ids = ids.contiguous()
+    if not ids.is_cuda:
+        valid = (
+            (torch.arange(ids.shape[0], device=ids.device)[:, None] < live)
+            & (ids >= first)
+            & (ids < first + count)
+        )
+        return ids.masked_fill(~valid, -1)
+    output = torch.empty_like(ids)
+    _mask_record_ids[(triton.cdiv(ids.numel(), 256),)](
+        ids, live, output, ids.numel(), first, count, ids.shape[-1], BLOCK=256
+    )
+    return output

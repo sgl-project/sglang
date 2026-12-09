@@ -49,7 +49,10 @@ from sglang.kernels.ops.gemm.inkling2_nvfp4 import (
 from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
 from sglang.kernels.ops.moe import inkling2_experts_sm120 as experts_sm120
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120 as moe_lowm_sm120
-from sglang.kernels.ops.moe.eplb_map_record import eplb_map_rank_invariant
+from sglang.kernels.ops.moe.eplb_map_record import (
+    eplb_map_rank_invariant,
+    mask_record_ids,
+)
 from sglang.kernels.ops.moe.inkling2_moe import (
     routed_partial,
     routed_rows,
@@ -72,6 +75,7 @@ from sglang.kernels.ops.moe.inkling_moe import (
 from sglang.kernels.ops.quantization.inkling2_mxfp8_scales_sm120 import (
     mxfp8_weight_scales,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
@@ -86,6 +90,7 @@ from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.models.inkling_common.moe import renorm_topk_logits_scaled
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
+    get_exec,
     get_parallel,
     get_platform,
 )
@@ -374,14 +379,11 @@ class Inkling2Experts(nn.Module):
         --ep-num-redundant-experts). local_logical_experts is the logical expert in
         each local slot, None for the contiguous block of the trivial placement;
         dispatch_info maps the gate's logical ids to physical ones, None to use them
-        as they are. A placement without replicas is a permutation of the experts:
-        gate_order then holds the logical expert of every physical one, and
-        Inkling2MoE.order_gate reorders the router's rows so that the gate (and its
-        fused decode route) emits physical ids directly, at no runtime cost."""
+        as they are. Router rows stay in logical order for every placement;
+        selected IDs are mapped after top-k, preserving logical-ID tie-breaking."""
         self.num_physical_experts = self.num_global_experts
         self.local_logical_experts = None
         self.dispatch_info = None
-        self.gate_order = None
         placement = None if layer_id is None else get_global_expert_location_metadata()
         if placement is None:
             return
@@ -434,10 +436,21 @@ class Inkling2Experts(nn.Module):
                 "Inkling2 expert placement (--init-expert-location, "
                 "--ep-num-redundant-experts) needs the ROCm quantized expert path"
             )
-        if self.dispatch_info is not None and torch.equal(
-            order.sort().values, torch.arange(self.num_global_experts, device="cpu")
-        ):
-            self.gate_order, self.dispatch_info = order.clone(), None
+        if self.num_physical_experts > self.num_global_experts:
+            if (
+                not self.moe_a2a_backend.is_none()
+                or self.dispatch_info is None
+                or not self.dispatch_info.rank_invariant
+            ):
+                raise ValueError(
+                    "Inkling2 replicas require moe-a2a-backend=none and rank-invariant dispatch; MoRI replicas are unsupported"
+                )
+            if is_batch_invariant_mode_enabled():
+                raise ValueError(
+                    "Inkling2 replicas do not support batch-invariant deterministic inference"
+                )
+        # Keep router rows logical. Reordering them changes top-k tie-breaking
+        # and compounds on post-load hooks that did not load a fresh checkpoint.
 
     def _empty_weight(self, shape, dtype):
         if (
@@ -1476,11 +1489,18 @@ class Inkling2MoE(nn.Module):
         ):
             raise ValueError("Inkling2 experts support tensor or expert parallelism")
         self.layer_id = layer_id
+        self._record_distribution = (
+            get_exec().moe.expert_distribution_recorder_mode is not None
+        )
         self.gate = Inkling2Gate(config)
         checkpoint_prefix = "model." + prefix + ".experts."
         self.experts = Inkling2Experts(
             config, config.n_routed_experts, checkpoint_prefix, quant_config, layer_id
         )
+        if self._record_distribution and not self.experts.uses_hip_path():
+            raise ValueError(
+                "Inkling2 distribution recording requires the ROCm quantized expert path; SM120 and MegaMoE recording are unsupported"
+            )
 
     def local_input_rows(self, tokens, combine):
         """(start, count) of the MoE-input rows this rank needs, or None for all."""
@@ -1496,7 +1516,7 @@ class Inkling2MoE(nn.Module):
         if self.experts.uses_hip_path():
             from sglang.srt.models.inkling_common.inkling2_moe_hip import moe_forward
 
-            return moe_forward(self, x, combine)
+            return moe_forward(self, x, combine, forward_batch)
         if (
             self.experts.native_sm120
             and total_tokens is None
@@ -1529,7 +1549,7 @@ class Inkling2MoE(nn.Module):
             return self.experts._forward_mega(
                 x, weights, ids, combine, tokens=total_tokens
             )
-        self.record_experts(ids)
+        self.record_experts(ids, forward_batch)
         if not combine and get_parallel().moe_tp_size == 1:
             return self.experts(x, weights, ids, combine=False)
         out = self.experts(x, weights, ids)
@@ -1537,19 +1557,21 @@ class Inkling2MoE(nn.Module):
             out = all_reduce(out, get_parallel().moe_tp_group)
         return out
 
-    def order_gate(self):
-        """After loading: router rows in physical expert order for a permutation
-        placement (Inkling2Experts.gate_order), so the routed ids are physical."""
-        order = self.experts.gate_order
-        if order is None:
+    def record_experts(self, ids, forward_batch):
+        """Count live rows once, on the rank owning the selected physical slot."""
+        if not self._record_distribution:
             return
-        order = order.to(self.gate.weight.device)
-        for param in (self.gate.weight, self.gate.bias):
-            if param is not None:
-                param.data.copy_(param.data[order])
-
-    def record_experts(self, ids):
-        """Count the (physical) routed ids for --expert-distribution-recorder-mode."""
+        if forward_batch is None or forward_batch.num_token_non_padded is None:
+            raise ValueError(
+                "Inkling2 recording needs the live-token count from ForwardBatch"
+            )
+        num_local = self.experts.num_physical_experts // self.experts.ep_size
+        recorded = mask_record_ids(
+            ids,
+            forward_batch.num_token_non_padded,
+            self.experts.ep_rank * num_local,
+            num_local,
+        )
         recorder = get_global_expert_distribution_recorder()
         with recorder.with_current_layer(self.layer_id):
-            recorder.on_select_experts(ids)
+            recorder.on_select_experts(recorded)

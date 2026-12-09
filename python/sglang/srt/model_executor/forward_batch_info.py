@@ -2412,6 +2412,7 @@ def enable_num_token_non_padded():
     # customized A2A backend consumes the count whatever the EP size.
     if (
         get_parallel().moe_ep_size > 1
+        or get_exec().moe.expert_distribution_recorder_mode is not None
         or world_dp_gather_enabled()
         or get_moe_a2a_backend().is_customized()
     ):

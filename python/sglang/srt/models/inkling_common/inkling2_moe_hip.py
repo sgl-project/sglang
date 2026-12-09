@@ -41,17 +41,16 @@ def prepare_experts(experts):
         )
 
 
-def moe_forward(moe, x, combine):
+def moe_forward(moe, x, combine, forward_batch=None):
     """Inkling2MoE.forward on this path: gate_and_route's route and quantized x go
     straight to forward_experts."""
-    if moe.experts.dispatch_info is None:
-        weights, ids, route, quantized = gate_and_route(moe.gate, moe.experts, x)
-    else:
-        # placed experts: the fused route kernel would sort the logical ids
-        weights, ids = moe.gate(x)
+    weights, ids, route, quantized = gate_and_route(moe.gate, moe.experts, x)
+    if moe.experts.dispatch_info is not None:
         ids = logical_to_physical(ids, moe.experts.dispatch_info)
-        route = quantized = None
-    moe.record_experts(ids)
+        # Route metadata grouped logical IDs. Rebuild it for physical slots while
+        # retaining exactly the baseline projection and quantized activations.
+        route = None
+    moe.record_experts(ids, forward_batch)
     if not combine and get_parallel().moe_tp_size == 1:
         return forward_experts(moe.experts, x, weights, ids, False, route, quantized)
     out = forward_experts(moe.experts, x, weights, ids, True, route, quantized)

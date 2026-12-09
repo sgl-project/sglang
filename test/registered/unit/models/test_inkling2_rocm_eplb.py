@@ -20,7 +20,7 @@ _ON_ROCM = torch.cuda.is_available() and torch.version.hip is not None
 NUM_EXPERTS, TOP_K, EP = 8, 2, 2
 # 10 physical slots, 5 per rank: logical 3 and 6 have a replica on each rank
 PLACED = [3, 0, 5, 1, 6, 2, 7, 4, 6, 3]
-# no replicas: a permutation, which the gate absorbs (Inkling2MoE.order_gate)
+# no replicas: a permutation, mapped after logical top-k
 PERMUTED = [5, 2, 7, 0, 3, 6, 1, 4]
 
 
@@ -138,9 +138,7 @@ def test_bad_placement_is_rejected(monkeypatch, physical_to_logical, ep_size, ma
 
 
 @pytest.mark.skipif(_ON_ROCM, reason="CPU check of the placement plumbing")
-def test_redundant_experts_without_placement_warn(monkeypatch, caplog):
-    """--ep-num-redundant-experts without --init-expert-location: no dispatch, so the
-    replicas are loaded but never routed to."""
+def test_redundant_experts_without_dispatch_rejected(monkeypatch):
     from sglang.srt.models.inkling_common import inkling2_moe as moe
 
     parallel = SimpleNamespace(
@@ -150,12 +148,9 @@ def test_redundant_experts_without_placement_warn(monkeypatch, caplog):
     monkeypatch.setattr(
         moe, "ExpertLocationDispatchInfo", SimpleNamespace(init_new=lambda _: None)
     )
-    monkeypatch.setattr(moe, "_warned", set())
     monkeypatch.setattr(moe.Inkling2Experts, "uses_hip_path", lambda self: True)
-    with caplog.at_level("WARNING", logger=moe.__name__):
-        experts = moe.Inkling2Experts(_config(), NUM_EXPERTS, "p.", None, layer_id=0)
-    assert "--init-expert-location" in caplog.text
-    assert experts.dispatch_info is None and experts.num_physical_experts == 10
+    with pytest.raises(ValueError, match="rank-invariant dispatch"):
+        moe.Inkling2Experts(_config(), NUM_EXPERTS, "p.", None, layer_id=0)
 
 
 @pytest.mark.skipif(not _ON_ROCM, reason="Requires a ROCm GPU")
@@ -198,6 +193,11 @@ def test_placed_experts_sum_to_trivial(monkeypatch, precision, tokens, placement
                 )
             else:
                 checkpoint[name] = (torch.rand(value.shape) + 0.125).to(value.dtype)
+        # Compare prepared serving layouts, independently of the sharded loader.
+        for name, value in full.named_parameters():
+            value.weight_loader(value, checkpoint[name].cpu())
+        full.swizzle_nvfp4_scales()
+        moe_hip.prepare_experts(full)
         x = torch.randn(tokens, 256)
         ids = torch.randint(0, NUM_EXPERTS, (tokens, TOP_K), dtype=torch.int32)
         gammas = torch.rand(tokens, TOP_K, dtype=torch.float32)
@@ -220,14 +220,7 @@ def test_placed_experts_sum_to_trivial(monkeypatch, precision, tokens, placement
                     n = len(physical_to_logical) // EP
                     slots = physical_to_logical[rank * n : rank * n + n]
                     assert experts.local_logical_experts == slots
-                    assert torch.equal(
-                        experts.w2_weight, checkpoint["w2_weight"][slots]
-                    )
-                if physical_to_logical is PERMUTED:
-                    # the reordered gate emits physical ids; nothing maps them
-                    assert experts.dispatch_info is None
-                    assert experts.gate_order.tolist() == PERMUTED
-                    routed = torch.tensor(PERMUTED).argsort().cuda()[ids].int()
+                    assert torch.equal(experts.w2_weight, full.w2_weight[slots])
                 out = experts(x, gammas, routed, combine=False)
                 total = total + out.rows.double()
             return total
@@ -245,34 +238,188 @@ def test_placed_experts_sum_to_trivial(monkeypatch, precision, tokens, placement
 
 @pytest.mark.skipif(not _ON_ROCM, reason="Requires a ROCm GPU")
 @pytest.mark.parametrize("tokens", [1, 48, 700])
-def test_ordered_gate_routes_to_physical_experts(tokens):
-    """order_gate's router rows in physical order pick the same experts, as physical
-    ids, with the same weights."""
-    from sglang.srt.model_loader.utils import set_default_torch_dtype
+def test_logical_gate_survives_placed_state_roundtrip_and_topk_ties(tokens):
     from sglang.srt.models.inkling_common import inkling2_moe as moe
 
-    num_experts = 64
-    order = torch.randperm(num_experts, generator=torch.Generator().manual_seed(1))
     config = SimpleNamespace(
         num_experts_per_tok=8,
         route_scale=2.5,
-        n_routed_experts=num_experts,
+        n_routed_experts=64,
         hidden_size=512,
         use_gate_bias=True,
     )
-    torch.manual_seed(tokens)
-    with torch.no_grad(), torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
-        gate = moe.Inkling2Gate(config)
-        gate.weight.normal_()
-        gate.bias.normal_(std=0.1)
-        x = torch.randn(tokens, 512)
-        weights, ids = gate(x)
-        stand_in = SimpleNamespace(experts=SimpleNamespace(gate_order=order), gate=gate)
-        moe.Inkling2MoE.order_gate(stand_in)
-        physical_weights, physical_ids = gate(x)
-    assert torch.equal(order.cuda()[physical_ids.long()], ids.long())
-    assert torch.equal(physical_weights, weights)
+    gate = moe.Inkling2Gate(config).cuda()
+    with torch.no_grad():
+        gate.weight.zero_()
+        gate.bias.zero_()
+    # Exactly tied logits at the top-8 boundary must keep baseline logical IDs.
+    x = torch.zeros(tokens, 512, device="cuda")
+    weights, ids = gate(x)
+    restored = moe.Inkling2Gate(config).cuda()
+    for _ in range(2):
+        restored.load_state_dict(gate.state_dict())
+        actual_weights, actual_ids = restored(x)
+        assert torch.equal(actual_ids, ids)
+        assert torch.equal(actual_weights, weights)
+    # A non-involutive physical placement maps IDs after selection.
+    order = torch.arange(64, device="cuda").roll(3)
+    table = order.argsort()[:, None]
+    info = _dispatch_info(list(range(NUM_EXPERTS)))
+    info.partial_logical_to_all_physical_map = table
+    info.partial_logical_to_all_physical_map_num_valid = torch.ones(
+        64, dtype=torch.int64
+    )
+    mapped = moe.logical_to_physical(ids, info)
+    assert torch.equal(order[mapped.long()], ids.long())
+
+
+@pytest.mark.parametrize("invalid", ["mori", "rank-local", "deterministic"])
+def test_replica_dispatch_constraints_before_weight_allocation(monkeypatch, invalid):
+    from sglang.srt.models.inkling_common import inkling2_moe as moe
+
+    parallel = SimpleNamespace(
+        moe_tp_size=1, moe_tp_rank=0, moe_ep_size=EP, moe_ep_rank=0
+    )
+    _patch(monkeypatch, moe, parallel, PLACED)
+    monkeypatch.setattr(moe.Inkling2Experts, "uses_hip_path", lambda self: True)
+    monkeypatch.setattr(
+        moe,
+        "get_moe_a2a_backend",
+        lambda: SimpleNamespace(is_none=lambda: invalid != "mori"),
+    )
+    info = _dispatch_info(PLACED)
+    if invalid == "rank-local":
+        info.rank_invariant = False
+    monkeypatch.setattr(
+        moe, "ExpertLocationDispatchInfo", SimpleNamespace(init_new=lambda _: info)
+    )
+    monkeypatch.setattr(
+        moe, "is_batch_invariant_mode_enabled", lambda: invalid == "deterministic"
+    )
+    with pytest.raises(ValueError, match="replicas"):
+        moe.Inkling2Experts(_config(), NUM_EXPERTS, "p.", None, layer_id=0)
+
+
+def test_record_counts_mask_padded_rows_and_physical_owner():
+    from sglang.kernels.ops.moe.eplb_map_record import mask_record_ids
+
+    ids = torch.arange(8, dtype=torch.int32).repeat(4, 1)
+    live = torch.tensor(3)
+    totals = torch.zeros(8, dtype=torch.int32)
+    for rank in range(4):
+        recorded = mask_record_ids(ids, live, rank * 2, 2)
+        valid = recorded[recorded >= 0]
+        totals += torch.bincount(valid, minlength=8).int()
+    assert totals.tolist() == [3] * 8
+    assert totals.sum().item() == 24
+
+
+def test_recorder_disabled_does_not_enter_context(monkeypatch):
+    from sglang.srt.models.inkling_common import inkling2_moe as moe
+
+    monkeypatch.setattr(
+        moe,
+        "get_global_expert_distribution_recorder",
+        lambda: pytest.fail("recorder accessed while unconfigured"),
+    )
+    moe.Inkling2MoE.record_experts(
+        SimpleNamespace(_record_distribution=False), torch.zeros(1, 8), None
+    )
 
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_repeated_post_load_hooks_leave_gate_rows_logical():
+    from torch import nn
+    from sglang.srt.models.inkling2 import Inkling2ForConditionalGeneration
+    from sglang.srt.models.inkling_common import inkling2_moe as moe
+
+    block = moe.Inkling2MoE.__new__(moe.Inkling2MoE)
+    nn.Module.__init__(block)
+    block.gate = nn.Linear(4, 8, bias=True)
+    block.experts = nn.Module()
+    # Non-involutive physical placement must never reorder checkpoint router rows.
+    block.experts.gate_order = torch.arange(8).roll(3)
+    model = nn.Sequential(block)
+    checkpoint = {name: value.clone() for name, value in model.state_dict().items()}
+    for _ in range(3):
+        Inkling2ForConditionalGeneration.post_load_weights(model)
+        assert all(
+            torch.equal(value, checkpoint[name])
+            for name, value in model.state_dict().items()
+        )
+    # A bias-only checkpoint reload also preserves all untouched weight rows.
+    model.load_state_dict({"0.gate.bias": torch.ones(8)}, strict=False)
+    Inkling2ForConditionalGeneration.post_load_weights(model)
+    assert torch.equal(block.gate.weight, checkpoint["0.gate.weight"])
+    assert torch.equal(block.gate.bias, torch.ones(8))
+
+
+@pytest.mark.parametrize(
+    "mode, visits, hip, backend_none, error",
+    [
+        ("per_token", 2, True, True, "looped visits"),
+        ("stat", 1, False, True, "requires ROCm"),
+        ("stat", 1, True, False, "backend=none"),
+    ],
+)
+def test_model_rejects_unsupported_recording_before_build(
+    monkeypatch, mode, visits, hip, backend_none, error
+):
+    from sglang.srt.models import inkling2 as model
+
+    monkeypatch.setattr(
+        model,
+        "get_disagg",
+        lambda: SimpleNamespace(encoder_only=False, language_only=False),
+    )
+    monkeypatch.setattr(model, "get_parallel", lambda: SimpleNamespace(dp_size=1, pp_group=SimpleNamespace(world_size=1)))
+    monkeypatch.setattr(
+        model,
+        "get_exec",
+        lambda: SimpleNamespace(
+            comm=SimpleNamespace(enable_scattered_sconv=False),
+            moe=SimpleNamespace(expert_distribution_recorder_mode=mode),
+        ),
+    )
+    monkeypatch.setattr(model, "get_platform", lambda: SimpleNamespace(is_hip=hip))
+    monkeypatch.setattr(
+        model,
+        "get_moe_a2a_backend",
+        lambda: SimpleNamespace(is_none=lambda: backend_none),
+    )
+    with pytest.raises(ValueError, match=error):
+        model.Inkling2ForConditionalGeneration(
+            SimpleNamespace(text_config=SimpleNamespace(num_layer_visits=visits))
+        )
+
+
+@pytest.mark.skipif(not _ON_ROCM, reason="Requires a ROCm GPU")
+def test_recording_mask_updates_live_rows_under_graph_replay():
+    from sglang.kernels.ops.moe.eplb_map_record import (
+        mask_record_ids,
+        record_physical_counts,
+    )
+
+    ids = torch.arange(8, dtype=torch.int32, device="cuda").repeat(4, 1)
+    live = torch.tensor(3, dtype=torch.int32, device="cuda")
+    counts = torch.zeros(8, dtype=torch.int32, device="cuda")
+
+    def record():
+        for rank in range(4):
+            record_physical_counts(mask_record_ids(ids, live, rank * 2, 2), counts)
+
+    record()  # warm compilation outside capture
+    counts.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        record()
+    counts.zero_()
+    graph.replay()
+    assert counts.tolist() == [3] * 8
+    counts.zero_()
+    live.fill_(1)
+    graph.replay()
+    assert counts.tolist() == [1] * 8
