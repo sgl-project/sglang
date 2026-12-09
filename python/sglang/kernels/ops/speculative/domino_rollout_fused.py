@@ -1,10 +1,12 @@
 """Dense steps of the Domino transformer corrector's rollout, fused.
 
 Coverage: CUDA, BF16 streams of at most ``MAX_ROWS`` rows and a power-of-two
-width in [``MIN_WIDTH``, ``MAX_WIDTH``]. Sums accumulate in FP32 and round to BF16
-where the unfused ops store, but in another order than their GEMMs, so a result
-can differ from theirs in the last BF16 place.
+width in [``MIN_WIDTH``, ``max_width(device)``]. Sums accumulate in FP32 and round
+to BF16 where the unfused ops store, but in another order than their GEMMs, so a
+result can differ from theirs in the last BF16 place.
 """
+
+import functools
 
 import torch
 import triton
@@ -14,9 +16,20 @@ import triton.language as tl
 MAX_ROWS = 16
 # The GEMM tiles are 64 wide.
 MIN_WIDTH = 64
-# A program holds the whole [MAX_ROWS, width] residual: at 512 it overflows gfx942's 64 KB LDS.
-MAX_WIDTH = 256
 _K_TILE = 64
+# A program holds the whole [MAX_ROWS, width] residual in shared memory. At width
+# 512 the residual norm-GEMM needs 139,232 B on gfx950 and 135,168 B on sm_90 and
+# sm_120, more than gfx942's 64 KB or sm_120's 99 KB per block.
+_WIDE_WIDTH = 512
+_WIDE_SHARED_MEM = 136 * 1024
+
+
+@functools.cache
+def max_width(device_index: int) -> int:
+    """The widest streams the launches cover on a GPU."""
+    utils = triton.runtime.driver.active.utils
+    shared_mem = utils.get_device_properties(device_index)["max_shared_mem"]
+    return _WIDE_WIDTH if shared_mem >= _WIDE_SHARED_MEM else _WIDE_WIDTH // 2
 
 
 @triton.jit
@@ -174,7 +187,8 @@ def _check_streams(x: torch.Tensor) -> tuple[int, int]:
     rows, width = x.shape
     assert x.is_cuda and x.is_contiguous() and x.dtype == torch.bfloat16
     assert 0 < rows <= MAX_ROWS, rows
-    assert MIN_WIDTH <= width <= MAX_WIDTH and width & (width - 1) == 0, width
+    assert MIN_WIDTH <= width <= max_width(x.device.index), width
+    assert width & (width - 1) == 0, width
     return rows, width
 
 

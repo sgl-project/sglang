@@ -10,11 +10,11 @@ from torch import nn
 from sglang.kernels.ops.speculative import domino_rollout_fused
 from sglang.kernels.ops.speculative.domino_rollout_fused import (
     MAX_ROWS,
-    MAX_WIDTH,
     MIN_WIDTH,
     corrector_head_correction,
     corrector_norm_gemm,
     corrector_residual,
+    max_width,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
@@ -37,6 +37,10 @@ BF16_ULP = 2.0**-7
 # A GEMM also reads inputs rounded that way: one ulp off moves an output by at most
 # 2^-7 * |input * weight|, and the bound allows this many of the largest such terms.
 GEMM_INPUT_FLIPS = 4
+# This GPU's widest covered streams: 512 or 256, by its shared memory.
+MAX_WIDTH = (
+    max_width(torch.cuda.current_device()) if torch.cuda.is_available() else MIN_WIDTH
+)
 SHAPES = [(1, MIN_WIDTH), (MAX_ROWS, MAX_WIDTH)]
 
 

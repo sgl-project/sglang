@@ -127,8 +127,8 @@ def _fused_rollout(
     """Whether a slot's blocks run as domino_rollout_fused's launches."""
     from sglang.kernels.ops.speculative.domino_rollout_fused import (
         MAX_ROWS,
-        MAX_WIDTH,
         MIN_WIDTH,
+        max_width,
     )
 
     bs, _, width = hidden_query.shape
@@ -137,7 +137,7 @@ def _fused_rollout(
         and hidden_query.dtype == token_inputs.dtype == torch.bfloat16
         and token_inputs.is_contiguous()
         and 0 < 2 * bs <= MAX_ROWS
-        and MIN_WIDTH <= width <= MAX_WIDTH
+        and MIN_WIDTH <= width <= max_width(hidden_query.device.index)
         and width & (width - 1) == 0
     )
 
