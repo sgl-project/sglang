@@ -68,6 +68,9 @@ VERIFY_SP_MIN_ROWS = 128
 # ROCm push reduce-scatter with one warp group per peer (sp_collective reduce_scatter_res_unrolled), from 2 MiB of
 # input (gfx1250 TP8, graph replay): faster from 2 MiB up, slower at 1 MiB, so the per-vector kernel stays below.
 _RS_UNROLLED_MIN_BYTES = 2 << 20
+# ROCm push all-gather with one warp group per peer (sp_collective all_gather_push_unrolled): faster for verify
+# shards up to 256 KiB, slower from 512 KiB (gfx1250 TP8), so larger shards keep the per-vector kernel.
+_AG_UNROLLED_MAX_BYTES = 512 << 10
 
 
 @dataclass(frozen=True)
@@ -122,7 +125,10 @@ def sp_gather(shard: torch.Tensor, rows: int, push: bool = False) -> torch.Tenso
         out = shard.new_empty((shard.shape[0] * group.world_size, *shard.shape[1:]))
         # ROCm: one warp group per peer, the same output bits.
         gather = (
-            spc.all_gather_push_unrolled if torch.version.hip else spc.all_gather_push
+            spc.all_gather_push_unrolled
+            if torch.version.hip
+            and shard.numel() * shard.element_size() < _AG_UNROLLED_MAX_BYTES
+            else spc.all_gather_push
         )
         gather(group.world_size, shard, out, tuning=spc.Tuning(*_push_tuning()))
         return out[:rows]
