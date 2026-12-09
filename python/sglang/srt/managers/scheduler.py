@@ -420,7 +420,11 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 )
 from sglang.srt.observability.startup_time import build_scheduler_startup_time
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
-from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.parser.reasoning_parser import (
+    BaseReasoningFormatDetector,
+    ReasoningParser,
+)
+from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
 from sglang.srt.rust_server.server import (
@@ -1060,60 +1064,95 @@ class Scheduler(
                     "M-RoPE fallback will not be available."
                 )
 
-        if get_serving().reasoning_parser and self.tokenizer:
-            reasoning_parser = ReasoningParser(
-                model_type=get_serving().reasoning_parser,
-                stream_reasoning=False,
-                tokenizer=self.tokenizer,
-            )
-            think_end_ids = reasoning_parser.detector.get_think_end_token_ids(
-                self.tokenizer
-            )
-            if think_end_ids:
-                self.model_config.think_end_ids = think_end_ids
-                self.model_config.think_end_lookahead_id = (
-                    reasoning_parser.detector.get_think_end_lookahead_id(self.tokenizer)
-                )
-                self.model_config.self_opened_think_start_ids = (
-                    reasoning_parser.detector.get_self_opened_think_start_token_ids(
-                        self.tokenizer
-                    )
-                )
-            else:
-                logger.warning(
-                    "Reasoning parser think_end_token %r (tool_start_token %r) has "
-                    "no usable token ids; grammar-gated reasoning is disabled.",
-                    reasoning_parser.detector.think_end_token,
-                    reasoning_parser.detector.tool_start_token,
-                )
-
-            selectable_tokens = getattr(
-                reasoning_parser.detector,
-                "request_selectable_think_end_tokens",
-                (),
-            )
-            if selectable_tokens:
-                selectable_sequences = []
-                for end_token in selectable_tokens:
-                    token_ids = self.tokenizer.encode(
-                        end_token, add_special_tokens=False
-                    )
-                    if not token_ids:
-                        raise ValueError(
-                            f"Request-selectable reasoning terminator {end_token!r} "
-                            "could not be encoded"
-                        )
-                    selectable_sequences.append(token_ids)
-                self.model_config.request_selectable_think_end_id_sequences = [
-                    list(sequence)
-                    for sequence in dict.fromkeys(
-                        tuple(sequence) for sequence in selectable_sequences
-                    )
-                ]
+        self.init_reasoning_tokenizer()
 
         self._embedding_preserve_last_token_id = get_preserve_last_token_id(
             tokenizer=self.tokenizer, is_generation=self.is_generation
         )
+
+    def init_reasoning_tokenizer(self) -> None:
+        # The embedded Rust frontend snapshots this status before grammar init.
+        self.reasoning_preference_info = {}
+        parser_name = get_serving().reasoning_parser
+        if not parser_name or self.tokenizer is None:
+            return
+
+        prefer_reasoning_text = get_serving().prefer_reasoning_text
+        detector = ReasoningParser(
+            model_type=parser_name,
+            stream_reasoning=False,
+            tokenizer=self.tokenizer,
+            prefer_reasoning_text=prefer_reasoning_text,
+        ).detector
+        think_end_ids = detector.get_think_end_token_ids(self.tokenizer)
+        if think_end_ids:
+            self.model_config.think_end_ids = think_end_ids
+            self.model_config.think_end_lookahead_id = (
+                detector.get_think_end_lookahead_id(self.tokenizer)
+            )
+            if prefer_reasoning_text and isinstance(
+                detector,
+                (BaseReasoningFormatDetector, ResponseTemplateReasoningDetector),
+            ):
+                self.model_config.think_end_tool_sequences = (
+                    detector.get_think_end_tool_sequences(self.tokenizer)
+                )
+                if isinstance(detector, BaseReasoningFormatDetector):
+                    self.model_config.think_end_tool_at_line_start = (
+                        detector.tool_start_at_line_start
+                    )
+                    self.model_config.think_end_whitespace_tail_ids = (
+                        detector.get_think_end_whitespace_tail_ids(
+                            self.tokenizer, think_end_ids
+                        )
+                    )
+            self.model_config.self_opened_think_start_ids = (
+                detector.get_self_opened_think_start_token_ids(self.tokenizer)
+            )
+        elif prefer_reasoning_text:
+            logger.warning(
+                "--prefer-reasoning-text is inactive: reasoning parser %r returned "
+                "an empty end-token sequence. Startup will continue without this preference.",
+                parser_name,
+            )
+            self.reasoning_preference_info = {
+                "prefer_reasoning_text": False,
+                "reasoning_text_preference": {
+                    "requested": True,
+                    "effective": False,
+                    "reason": "empty_reasoning_end_token_ids",
+                    "parser": parser_name,
+                },
+            }
+            get_context().override(
+                "reasoning.empty_end_token_ids", prefer_reasoning_text=False
+            )
+        else:
+            logger.warning(
+                "Reasoning parser think_end_token %r (tool_start_token %r) has "
+                "no usable token ids; grammar-gated reasoning is disabled.",
+                detector.think_end_token,
+                detector.tool_start_token,
+            )
+
+        selectable_tokens = getattr(detector, "request_selectable_think_end_tokens", ())
+        if selectable_tokens:
+            selectable_sequences = []
+            for end_token in selectable_tokens:
+                token_ids = self.tokenizer.encode(end_token, add_special_tokens=False)
+                if not token_ids:
+                    message = (
+                        f"Request-selectable reasoning terminator {end_token!r} "
+                        "could not be encoded"
+                    )
+                    if not prefer_reasoning_text:
+                        raise ValueError(message)
+                    logger.warning("%s. This effort is unavailable.", message)
+                    continue
+                selectable_sequences.append(tuple(token_ids))
+            self.model_config.request_selectable_think_end_id_sequences = [
+                list(sequence) for sequence in dict.fromkeys(selectable_sequences)
+            ]
 
     def init_mamba_backend(self) -> None:
         if initialize_mamba_selective_state_update_backend is not None:
@@ -2319,6 +2358,7 @@ class Scheduler(
             "max_req_len": self.max_req_len,
             "max_req_input_len": self.max_req_input_len,
             "startup_time": self.startup_time,
+            **self.reasoning_preference_info,
         }
 
         if self.rust_server is not None:
@@ -3401,6 +3441,15 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
             prefill_launched_reqs=self.prefill_launched_reqs,
             still_in_batch=self.still_in_batch,
+            tool_boundary_decode=(
+                partial(
+                    self.tokenizer.decode,
+                    skip_special_tokens=False,
+                    spaces_between_special_tokens=False,
+                )
+                if getattr(self.model_config, "think_end_tool_at_line_start", False)
+                else None
+            ),
         )
 
     def init_internal_state(self) -> None:

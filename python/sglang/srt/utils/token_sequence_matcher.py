@@ -12,7 +12,16 @@
 # limitations under the License.
 # ==============================================================================
 
-from typing import Sequence
+from typing import Callable, Sequence
+
+
+def at_token_line_start(
+    history: Sequence[int], offset: int, decode: Callable[[list[int]], str]
+) -> bool:
+    if offset == 0:
+        return True
+    # Keep enough byte context to decode the final character before the marker.
+    return decode(list(history[max(0, offset - 8) : offset])).endswith("\n")
 
 
 class TokenSequenceMatcher:
@@ -41,4 +50,18 @@ class TokenSequenceMatcher:
             matched = self.prefix_lengths[matched - 1]
         if token == self.pattern[matched]:
             matched += 1
+        return matched
+
+    def advance_at_line_start(
+        self,
+        matched: int,
+        token: int,
+        history: Sequence[int],
+        decode: Callable[[list[int]], str],
+    ) -> int:
+        matched = self.advance(matched, token)
+        while matched and not at_token_line_start(
+            history, len(history) + 1 - matched, decode
+        ):
+            matched = self.prefix_lengths[matched - 1]
         return matched

@@ -1322,6 +1322,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=bool(self.tool_call_parser and tool_parsing),
+                prefer_reasoning_text=get_serving().prefer_reasoning_text,
             )
             reasoning_content, content = reasoning_parser.parse_non_stream(final_output)
             tool_parsing = tool_parsing and not self._answer_started(reasoning_parser)
@@ -2831,6 +2832,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=isinstance(tool_parser, FunctionCallParser),
+                prefer_reasoning_text=get_serving().prefer_reasoning_text,
             )
 
         current_output_index = -1

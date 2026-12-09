@@ -879,6 +879,47 @@ class OutputItemsTestCase(CustomTestCase):
         self.serving = make_serving()
         self.serving.tool_call_parser = "qwen3_coder"
 
+    def test_qwen4_preferred_reasoning_keeps_delimiter_for_responses(self):
+        """Keep the boundary from the temporary Chat request through detokenization."""
+        serving = self.serving
+        serving.reasoning_parser = "qwen4"
+        serving.tool_call_parser = None
+        serving.default_chat_template_kwargs = {}
+        serving.template_manager.chat_template_name = None
+        serving.template_manager.jinja_template_content_format = "string"
+        serving.template_manager.reasoning_config = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        )
+        serving.tokenizer_manager.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+
+        async def generate(adapted_request, *_args, **_kwargs):
+            text = (
+                "Let me add.42"
+                if adapted_request.sampling_params.get("skip_special_tokens", True)
+                else "Let me add.</think>42"
+            )
+            yield engine_chunk(text, finish=True)
+
+        serving.tokenizer_manager.generate_request = generate
+        with get_context().override_server_args(
+            enable_strict_thinking=True, prefer_reasoning_text=True
+        ):
+            for stream in (False, True):
+                with self.subTest(stream=stream):
+                    result = asyncio.run(
+                        create_response_result(
+                            serving,
+                            ResponsesRequest(
+                                model="x", input="19 + 23?", stream=stream, store=False
+                            ),
+                        )
+                    )
+
+                    self.assertEqual(
+                        [item.type for item in result.output], ["reasoning", "message"]
+                    )
+                    self.assertEqual(result.output[1].content[0].text, "42")
+
     def _function_tool_request(self):
         return ResponsesRequest(
             model="x",

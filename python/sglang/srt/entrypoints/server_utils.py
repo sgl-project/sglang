@@ -27,7 +27,7 @@ from starlette.routing import Mount
 
 from sglang.srt.environ import envs
 from sglang.srt.observability.func_timer import enable_func_timer
-from sglang.srt.runtime_context import describe_kv_events_publisher
+from sglang.srt.runtime_context import describe_kv_events_publisher, get_context
 from sglang.srt.server_args import redact_server_args_secrets
 
 logger = logging.getLogger(__name__)
@@ -199,6 +199,16 @@ def _configure_uvicorn_access_log_filter(
             loggers_cfg["uvicorn.access"]["filters"] = filters_list
         if filter_name not in filters_list:
             filters_list.append(filter_name)
+
+
+def apply_scheduler_reasoning_preference(scheduler_info: Dict[str, Any]) -> None:
+    """Use the actual scheduler's capability when parsing output in the frontend."""
+    preference = scheduler_info.get("reasoning_text_preference")
+    if preference is not None:
+        get_context().override(
+            "scheduler.reasoning_text_preference",
+            prefer_reasoning_text=preference["effective"],
+        )
 
 
 def build_server_info(server_args, scheduler_info: Dict[str, Any]) -> Dict[str, Any]:

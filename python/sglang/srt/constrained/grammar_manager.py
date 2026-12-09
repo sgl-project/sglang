@@ -225,6 +225,8 @@ class GrammarManager:
             req.grammar.set_reasoning_in_grammar()
         if get_request_reasoning_open(req.sampling_params.custom_params):
             req.grammar.continue_open_reasoning()
+        if req.grammar.reasoning_start_ids:
+            req.grammar.apply_reasoning_prompt(req.origin_input_ids)
         thinking_budget = self._get_request_thinking_budget(req)
         if thinking_budget is not None:
             req.grammar.max_think_tokens = thinking_budget

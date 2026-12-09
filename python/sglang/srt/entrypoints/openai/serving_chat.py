@@ -421,6 +421,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     model_type=self.reasoning_parser,
                     stream_reasoning=True,
                     tokenizer=self.tokenizer_manager.tokenizer,
+                    prefer_reasoning_text=get_serving().prefer_reasoning_text,
                 )
                 self._reasoning_detector = rp.detector
             except ValueError as e:
@@ -1817,9 +1818,8 @@ class OpenAIServingChat(OpenAIServingBase):
         if self.is_gpt_oss or self.is_gemma4:
             request.skip_special_tokens = False
 
-        self._patch_reasoning_skip_special_tokens(request)
-
         thinking_mode = self._get_reasoning_from_request(request)
+        self._patch_reasoning_skip_special_tokens(request, thinking_mode)
         # SGLang's ReasonerGrammarBackend owns the reasoning prefix
         # when --reasoning-parser is configured, so builtin xgrammar
         # tags must describe only the post-reasoning tool-call suffix.
@@ -3178,6 +3178,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         request=request,
                         tokenizer=self.tokenizer_manager.tokenizer,
                         tool_call_parser_active=self._tool_call_parsing_active(request),
+                        prefer_reasoning_text=get_serving().prefer_reasoning_text,
                     )
                     reasoning_text, text = parser.parse_non_stream(text)
                     answer_started = self._answer_started(parser)
@@ -3587,6 +3588,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 request,
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=self._tool_call_parsing_active(request),
+                prefer_reasoning_text=get_serving().prefer_reasoning_text,
             )
         reasoning_parser = reasoning_parser_dict[index]
         reasoning_text, normal_text = reasoning_parser.parse_stream_chunk(delta)
@@ -3619,7 +3621,7 @@ class OpenAIServingChat(OpenAIServingBase):
         return idx
 
     def _patch_reasoning_skip_special_tokens(
-        self, request: ChatCompletionRequest
+        self, request: ChatCompletionRequest, thinking_mode: bool
     ) -> None:
         """Keep parser-specific reasoning markers in the decoded text.
 
@@ -3631,6 +3633,13 @@ class OpenAIServingChat(OpenAIServingBase):
         if self.reasoning_parser == "kimi_k3" or self.chat_encoding_spec == "kimi_k3":
             request.skip_special_tokens = False
         if self.reasoning_parser == "xing4_0":
+            request.skip_special_tokens = False
+        if (
+            self.reasoning_parser == "qwen4"
+            and thinking_mode
+            and request.separate_reasoning
+            and get_serving().prefer_reasoning_text
+        ):
             request.skip_special_tokens = False
 
         if (

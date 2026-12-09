@@ -1168,6 +1168,9 @@ class ModelConfig:
         # Set by scheduler when reasoning_parser is enabled
         self.think_end_ids: Optional[List[int]] = None
         self.think_end_lookahead_id: Optional[int] = None
+        self.think_end_tool_sequences: Optional[List[List[int]]] = None
+        self.think_end_tool_at_line_start = False
+        self.think_end_whitespace_tail_ids: Optional[List[int]] = None
         self.self_opened_think_start_ids: Optional[List[int]] = None
         self.request_selectable_think_end_id_sequences: Optional[List[List[int]]] = None
 

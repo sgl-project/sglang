@@ -213,6 +213,7 @@ class SchedulerBatchResultProcessor:
     # staging.
     prefill_launched_reqs: ReqList
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    tool_boundary_decode: Optional[Callable[[List[int]], str]] = None
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert current_disaggregation_mode() == DisaggregationMode.DECODE
@@ -1967,7 +1968,19 @@ class SchedulerBatchResultProcessor:
             if not think_end_ids:
                 return
         req.update_reasoning_tokens(
-            next_token_id, think_end_ids, self.model_config.think_end_lookahead_id
+            next_token_id,
+            think_end_ids,
+            self.model_config.think_end_lookahead_id,
+            think_end_tool_sequences=getattr(
+                self.model_config, "think_end_tool_sequences", None
+            ),
+            tool_boundary_decode=self.tool_boundary_decode,
+            thinking_header_length=getattr(req.grammar, "thinking_header_length", 0),
+            think_end_whitespace_tail_ids=(
+                getattr(self.model_config, "think_end_whitespace_tail_ids", None)
+                if think_end_ids == self.model_config.think_end_ids
+                else None
+            ),
         )
 
     def _mamba_prefix_cache_update(

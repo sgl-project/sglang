@@ -63,6 +63,7 @@ from sglang.srt.entrypoints.engine_info_bootstrap_server import (
 from sglang.srt.entrypoints.engine_score_mixin import EngineScoreMixin
 from sglang.srt.entrypoints.EngineBase import EngineBase
 from sglang.srt.entrypoints.server_utils import (
+    apply_scheduler_reasoning_preference,
     launch_dummy_health_check_server,
     set_prometheus_multiproc_dir,
 )
@@ -1398,6 +1399,7 @@ class Engine(EngineScoreMixin, EngineBase):
 
             # Get back some info from scheduler to tokenizer_manager
             scheduler_info = scheduler_init_result.scheduler_infos[0]
+            apply_scheduler_reasoning_preference(scheduler_info)
             tokenizer_manager.max_req_len = scheduler_info["max_req_len"]
             tokenizer_manager.max_req_input_len = scheduler_info["max_req_input_len"]
 

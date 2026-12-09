@@ -140,6 +140,7 @@ from sglang.srt.entrypoints.openai.serving_transcription import (
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.entrypoints.server_utils import (
     add_prometheus_middleware,
+    apply_scheduler_reasoning_preference,
     build_model_info_fields,
     build_server_info,
     set_uvicorn_logging_configs,
@@ -295,6 +296,7 @@ async def init_multi_tokenizer() -> ServerArgs:
     port_args: PortArgs
 
     publish(server_args, role="tokenizer")
+    apply_scheduler_reasoning_preference(scheduler_info)
 
     # Create a new ipc name for the current process
     port_args.tokenizer_ipc_name = (
@@ -1851,6 +1853,7 @@ async def separate_reasoning_request(
             model_type=obj.reasoning_parser,
             request=request,
             tokenizer=get_global_state().tokenizer_manager.tokenizer,
+            prefer_reasoning_text=get_serving().prefer_reasoning_text,
         )
 
         # 2) Call the non-stream parsing method (non-stream)

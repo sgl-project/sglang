@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, Mock
 import torch
 
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
+from sglang.srt.function_call.kimik3_format import THINK_CLOSE, TOOLS_OPEN
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     TokenCustomizedInfo,
@@ -36,6 +37,11 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
+from sglang.srt.parser.reasoning_parser import (
+    K2V3Detector,
+    KimiK3Detector,
+    Qwen4ReasoningDetector,
+)
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import (
     REQUEST_REASONING_END_TOKEN_IDS_KEY,
@@ -343,6 +349,110 @@ class TestSpecV2GrammarTruncation(CustomTestCase):
 
 
 class TestReasoningTokenAccounting(CustomTestCase):
+    def test_harmony_header_and_contextual_tool_markers_are_excluded_from_usage(self):
+        processor = _make_processor()
+        processor.model_config.think_end_ids = [200007]
+        processor.model_config.think_end_tool_sequences = [[200012]]
+        req = _make_req(terminate_after=99)
+        req.require_reasoning = True
+        req.grammar = SimpleNamespace(thinking_header_length=3)
+        processor._maybe_update_reasoning_tokens(req, [200005, 35644])
+        self.assertEqual(req.reasoning_tokens, 0)
+        processor._maybe_update_reasoning_tokens(req, [200008, 20, 200012, 21])
+        self.assertTrue(req._is_reasoning_over)
+        self.assertEqual(req.reasoning_tokens, 1)
+
+        processor.model_config.think_end_ids = [7]
+        processor.model_config.think_end_tool_sequences = [[10, 11]]
+        processor = replace(
+            processor,
+            tool_boundary_decode=lambda ids: "".join(
+                "\n" if token == 12 else "x" for token in ids
+            ),
+        )
+        req = _make_req(terminate_after=99)
+        req.require_reasoning = True
+        processor._maybe_update_reasoning_tokens(req, [20, 10, 11, 12, 10])
+        self.assertFalse(req._is_reasoning_over)
+        self.assertEqual(req.reasoning_tokens, 4)
+        processor._maybe_update_reasoning_tokens(req, [11, 21])
+        self.assertTrue(req._is_reasoning_over)
+        self.assertEqual(req.reasoning_tokens, 4)
+
+    def test_kimi_k3_counts_body_before_the_tools_channel(self):
+        detector = KimiK3Detector()
+        ids = {THINK_CLOSE: [7, 8, 9], TOOLS_OPEN: [10, 11, 9]}
+        tokenizer = SimpleNamespace(encode=lambda text, **kwargs: ids[text])
+        processor = _make_processor()
+        processor.model_config.think_end_ids = detector.get_think_end_token_ids(
+            tokenizer
+        )
+        processor.model_config.think_end_tool_sequences = (
+            detector.get_think_end_tool_sequences(tokenizer)
+        )
+        cases = (
+            (([10, 11], [9, 21]), (0, 0)),
+            (([20, 10], [11], [9, 21]), (1, 1, 1)),
+            (([20, 10, 11], [22, 10], [11, 9, 21]), (1, 4, 4)),
+            (([20, 10, 11], [7, 8, 9, 21]), (1, 6)),
+        )
+        for chunks, counts in cases:
+            with self.subTest(chunks=chunks):
+                req = _make_req(terminate_after=99)
+                req.require_reasoning = True
+                for chunk, expected in zip(chunks, counts):
+                    processor._maybe_update_reasoning_tokens(req, chunk)
+                    self.assertEqual(req.reasoning_tokens, expected)
+                self.assertTrue(req._is_reasoning_over)
+
+    def test_k2_horizon_tool_markers_are_not_reasoning_tokens(self):
+        detector = K2V3Detector(reasoning_effort="low")
+        ids = {
+            "</ifm|think_faster>": [64053],
+            "<ifm|tool_call>": [64043],
+            "<ifm|tool_calls>": [64054],
+        }
+        tokenizer = SimpleNamespace(encode=lambda text, **kwargs: ids[text])
+        processor = _make_processor()
+        processor.model_config.think_end_ids = detector.get_think_end_token_ids(
+            tokenizer
+        )
+        processor.model_config.think_end_tool_sequences = (
+            detector.get_think_end_tool_sequences(tokenizer)
+        )
+        for marker in (64043, 64054):
+            with self.subTest(marker=marker):
+                req = _make_req(terminate_after=99)
+                req.require_reasoning = True
+                processor._maybe_update_reasoning_tokens(req, 20)
+                processor._maybe_update_reasoning_tokens(req, [21, marker, 22])
+                self.assertEqual(req.reasoning_tokens, 2)
+                self.assertTrue(req._is_reasoning_over)
+
+    def test_qwen4_counts_through_its_native_end_only(self):
+        detector = Qwen4ReasoningDetector(force_reasoning=True)
+        tokenizer = SimpleNamespace(
+            encode=lambda text, **kwargs: {"</think>": [248069]}[text]
+        )
+        processor = _make_processor()
+        processor.model_config.think_end_ids = detector.get_think_end_token_ids(
+            tokenizer
+        )
+        processor.model_config.think_end_tool_sequences = (
+            detector.get_think_end_tool_sequences(tokenizer)
+        )
+        req = _make_req(terminate_after=99)
+        req.require_reasoning = True
+        processor._maybe_update_reasoning_tokens(req, [31, 248058])
+        self.assertEqual(req.reasoning_tokens, 2)
+        self.assertFalse(req._is_reasoning_over)
+        processor._maybe_update_reasoning_tokens(req, [248069, 32])
+        self.assertEqual(req.reasoning_tokens, 3)
+        self.assertTrue(req._is_reasoning_over)
+        parsed = detector.detect_and_parse("text<tool_call></think>answer")
+        self.assertEqual(parsed.reasoning_text, "text<tool_call>")
+        self.assertEqual(parsed.normal_text, "answer")
+
     def test_reasoning_count_stops_before_lookahead(self):
         """The first tool token belongs to the call, including in batched decode."""
         processor = _make_processor()

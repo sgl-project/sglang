@@ -593,6 +593,7 @@ class ResponseTemplateReasoningDetector:
         grammar_start: str | None = None,
         tools: Sequence[Any] | None = None,
         constrained: bool = False,
+        prefer_reasoning_text: bool = False,
         **_kwargs,
     ):
         template, templates = _load_serving_templates(
@@ -600,6 +601,7 @@ class ResponseTemplateReasoningDetector:
         )
         self.response_template = template
         self.stream_reasoning = stream_reasoning
+        self._prefer_reasoning_text = prefer_reasoning_text
         self.think_excluded_tokens = None
         self._force_nonempty_content = force_nonempty_content
         self._open_reasoning = ""
@@ -659,10 +661,18 @@ class ResponseTemplateReasoningDetector:
         # A lookahead that is not one token cannot be matched by the scheduler's
         # counter, so the reasoning end is not tracked by token at all.
         if not self.think_end_token or (
-            self.tool_start_token and self.get_think_end_lookahead_id(tokenizer) is None
+            self.tool_start_token
+            and self.get_think_end_lookahead_id(tokenizer) is None
+            and not self.get_think_end_tool_sequences(tokenizer)
         ):
             return []
         return tokenizer.encode(self.think_end_token, add_special_tokens=False)
+
+    def get_think_end_tool_sequences(self, tokenizer) -> list[list[int]]:
+        if not self._prefer_reasoning_text or not self.tool_start_token:
+            return []
+        ids = tokenizer.encode(self.tool_start_token, add_special_tokens=False)
+        return [ids] if ids else []
 
     def get_think_end_lookahead_id(self, tokenizer) -> int | None:
         if self.tool_start_token is None:

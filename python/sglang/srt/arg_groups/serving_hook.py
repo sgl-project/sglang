@@ -652,6 +652,12 @@ def handle_return_hidden_states_mode(server_args: Any):
 
 def handle_tokenizer_batching(server_args: Any):
     cfg = resolving_view(server_args)
+    if cfg.skip_tokenizer_init and cfg.prefer_reasoning_text:
+        raise ValueError(
+            "--prefer-reasoning-text requires tokenizer initialization and "
+            "cannot be used with --skip-tokenizer-init."
+        )
+
     if cfg.enable_tokenizer_batch_encode and cfg.enable_dynamic_batch_tokenizer:
         raise ValueError(
             "Cannot enable both --enable-tokenizer-batch-encode and --enable-dynamic-batch-tokenizer. "
