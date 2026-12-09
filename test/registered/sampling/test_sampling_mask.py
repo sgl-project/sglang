@@ -333,15 +333,19 @@ class TestSamplingMaskCapture(CustomTestCase):
     def test_pytorch_capture_compacts_requested_rows(self):
         batch_size = 4
         requested_rows = [1, 3]
+        top_k = 2
         probs = torch.tensor([[0.4, 0.2, 0.2, 0.1, 0.1]], device="cuda").repeat(
             batch_size, 1
         )
-        sampled, capture = self._sample(probs, "pytorch", requested_rows=requested_rows)
+        sampled, capture = self._sample(
+            probs, "pytorch", top_k=top_k, requested_rows=requested_rows
+        )
 
         self.assertIsNotNone(capture)
         self.assertEqual(capture.batch_rows.cpu().tolist(), requested_rows)
-        self.assertEqual(tuple(capture.weights.shape), (len(requested_rows), 5))
-        self.assertEqual(tuple(capture.token_ids.shape), (len(requested_rows), 5))
+        # The capture is bounded by the batch-wide top_k, not by the vocabulary.
+        self.assertEqual(tuple(capture.weights.shape), (len(requested_rows), top_k))
+        self.assertEqual(tuple(capture.token_ids.shape), (len(requested_rows), top_k))
 
         output = self._materialize(sampled, capture, requested_rows)
         for batch_row in requested_rows:
