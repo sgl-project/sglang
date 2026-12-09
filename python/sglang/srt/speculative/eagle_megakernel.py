@@ -29,8 +29,10 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import get_parallel, get_spec
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.runner.base_runner import BaseRunner
     from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
         EAGLEDraftCudaGraphRunner,
     )
@@ -78,17 +80,11 @@ class EagleDraftRuntime:
         """Return the fused draft token chain, or None to use native draft."""
         return None
 
-    def owns_draft_round(
-        self, *, runner: EAGLEDraftCudaGraphRunner, forward_batch: ForwardBatch
-    ) -> bool:
-        """Whether the runtime needs the host's per-step draft loop."""
-        return False
-
-    def run_draft_step(
-        self, *, runner: Any, forward_batch: ForwardBatch, stock: Callable[[], Any]
-    ) -> Any:
-        """Run one model forward inside the host's draft loop."""
-        return stock()
+    def select_draft_step_forward(
+        self, *, runner: Optional[BaseRunner], forward_batch: ForwardBatch
+    ) -> Optional[Callable[[ForwardBatch], LogitsProcessorOutput]]:
+        """Select a forward for every step of this round, or leave routing to the host."""
+        return None
 
     def run_draft_extend(
         self,
