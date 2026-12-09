@@ -78,6 +78,7 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
+    dp_capacity_for,
     dp_slot_in,
     set_dp_buffer_len,
     set_is_extend_in_batch,
@@ -476,6 +477,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _captured_mha_companion = False
     # Full graphs of a model with an engram hasher: its staged history rows.
     _engram_history: Optional[torch.Tensor] = None
+    _elastic_recapture = False
     dllm_attention = None
 
     @property
@@ -484,7 +486,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         per-batch Python that a replay skips: prefix batches then run eagerly."""
         return self._captured_mha_companion
 
-    def __init__(self, model_runner: ModelRunner):
+    def __init__(self, model_runner: ModelRunner, *, elastic_recapture: bool = False):
+        self._elastic_recapture = elastic_recapture
         if get_schedule().enable_mixed_chunk:
             backend = get_exec().graph.cuda_graph_config.prefill.backend
             assert backend in (Backend.BREAKABLE, Backend.FULL), (
@@ -1947,8 +1950,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             fill_capture_slots_by_dcp_owner(self.model_runner, capture_seq_lens)
 
         with torch.device(self.device):
+            req_pool_indices = torch.arange(bs, device=self.device)
+            if self._elastic_recapture:
+                # Surviving requests may still own every non-padding row.
+                req_pool_indices.zero_()
             shape_inputs = {
-                "req_pool_indices": torch.arange(bs, device=self.device),
+                "req_pool_indices": req_pool_indices,
                 "seq_lens": torch.tensor(capture_seq_lens, device=self.device),
                 "orig_seq_lens": torch.tensor(capture_seq_lens, device=self.device),
                 "extend_seq_lens": torch.tensor(capture_seq_lens, device=self.device),
@@ -1963,9 +1970,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             s["extend_seq_lens"][:bs].copy_(shape_inputs["extend_seq_lens"])
             s["extend_prefix_lens"][:bs].zero_()
             s["extend_start_loc"][:bs].copy_(shape_inputs["extend_start_loc"])
-            s["req_pool_indices"][:bs].copy_(
-                torch.arange(bs, device=s["req_pool_indices"].device)
-            )
+            s["req_pool_indices"][:bs].copy_(req_pool_indices)
             s["orig_seq_lens"][:bs].copy_(shape_inputs["orig_seq_lens"])
             for name in _PREFILL_STATIC_FIELDS:
                 shape_inputs[name] = s[name][:bs]
@@ -1976,7 +1981,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return registry.get_slot(name).slice_for(bs, num_tokens)
 
         if self.require_mlp_tp_gather:
-            global_num_tokens_cpu = [num_tokens] * self.num_dp_ranks
+            global_num_tokens_cpu = [num_tokens] * dp_capacity_for(self.num_dp_ranks)
         elif self.require_attn_tp_gather:
             global_num_tokens_cpu = [num_tokens]
         else:
@@ -2101,6 +2106,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self._prime_rank_barrier_breaks()
 
     def _capture(self) -> None:
+        # Shared inputs can still contain a survivor's live KV destinations.
+        self.buffers.reset_index_buffers()
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
         self.warmup()

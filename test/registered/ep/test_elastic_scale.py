@@ -72,7 +72,13 @@ ELASTIC_CUDA_GRAPH_ARGS = [
     "--cuda-graph-backend-decode",
     "full",
     "--cuda-graph-backend-prefill",
-    "disabled",
+    "full",
+    "--elastic-ep-reuse-cuda-graph",
+    "--context-length",
+    "4096",
+    "--cuda-graph-config",
+    '{"prefill":{"bs":[32,64,128,256],"full_prefill_max_req":4,'
+    '"full_prefill_prefix_chunk_tokens":4096}}',
     "--cuda-graph-bs-decode",
     "1",
     "2",
@@ -621,7 +627,7 @@ class TestElasticScaleUp4To8CudaGraph(_ElasticScaleUpEndToEndBase):
     JOIN_NODE_RANK = 1
     TARGET_EP_SIZE = MAX_EP_SIZE
     TARGET_DP_SIZE = MAX_EP_SIZE
-    CUDA_GRAPH_ARGS = ELASTIC_CUDA_GRAPH_ARGS
+    CUDA_GRAPH_ARGS = ELASTIC_CUDA_GRAPH_ARGS + ["--elastic-ep-live-scale"]
 
 
 @unittest.skipUnless(
