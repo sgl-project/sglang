@@ -9,9 +9,11 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.gemm.sm12x_bf16_gemv import b12x_bf16_gemv
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_hip
 
 _is_hip = is_hip()
+_is_gfx95 = _is_hip and get_platform().is_gfx95
 
 
 @triton.jit
@@ -225,7 +227,7 @@ def _launch_k_group_partials(
             _k_group_partials_stages(
                 block_m, block_n, block_k, x.element_size(), x.device, num_stages
             )
-            if _is_hip
+            if _is_hip and not _is_gfx95
             else min(num_stages, 2)
             if wide
             else num_stages

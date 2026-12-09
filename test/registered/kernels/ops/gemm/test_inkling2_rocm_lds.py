@@ -135,14 +135,18 @@ def test_stage_selection_cached_by_device_tile_dtype_and_request(monkeypatch):
     assert calls == [0, 0, 0, 0, 3]
 
 
-@pytest.mark.parametrize("rows, expected", [(16, 3), (512, 2)])
-def test_cuda_launch_preserves_stages_without_hip_metadata(monkeypatch, rows, expected):
-    monkeypatch.setattr(linear, "_is_hip", False)
+@pytest.mark.parametrize("hip", [False, True], ids=["cuda", "gfx950"])
+@pytest.mark.parametrize("rows, expected", [(1, 3), (16, 3), (64, 3), (512, 2)])
+def test_unrestricted_launch_preserves_stages_without_hip_metadata(
+    monkeypatch, rows, expected, hip
+):
+    monkeypatch.setattr(linear, "_is_hip", hip)
+    monkeypatch.setattr(linear, "_is_gfx95", hip)
     monkeypatch.setattr(linear, "is_arch_support_pdl", lambda: False)
     monkeypatch.setattr(
         linear,
         "_k_group_partials_stages",
-        lambda *args: pytest.fail("HIP stage probe on CUDA"),
+        lambda *args: pytest.fail("stage probe on unrestricted target"),
     )
 
     class Input:
@@ -152,11 +156,11 @@ def test_cuda_launch_preserves_stages_without_hip_metadata(monkeypatch, rows, ex
             return self.shape[1]
 
         def element_size(self):
-            pytest.fail("dtype metadata queried on CUDA")
+            pytest.fail("dtype metadata queried on unrestricted target")
 
         @property
         def device(self):
-            pytest.fail("device metadata queried on CUDA")
+            pytest.fail("device metadata queried on unrestricted target")
 
     class Weight:
         shape = (512, 4608)
