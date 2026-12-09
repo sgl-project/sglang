@@ -106,6 +106,8 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
         layer.register_parameter("weight_scale", weight_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
+        if getattr(layer, "use_glm_mega_moe_nd", False):
+            return
         if padding := getattr(layer, "mxfp8_tp_padding", None):
             layer.weight.data = F.pad(layer.weight.data, padding)
         self.kernel.process_weights_after_loading(layer)

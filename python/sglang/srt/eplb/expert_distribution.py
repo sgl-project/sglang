@@ -162,7 +162,7 @@ class ExpertDistributionRecorder(ABC):
     def with_forward_pass(self, forward_pass_id: int, forward_batch: ForwardBatch):
         yield {}
 
-    def on_select_experts(self, topk_ids: torch.Tensor):
+    def on_select_experts(self, topk_ids: torch.Tensor, num_token_non_padded=None):
         pass
 
     def get_current_pass_count_buffer(self):
@@ -301,7 +301,12 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
                 forward_pass_id, gatherer_key, single_pass_data, outputs
             )
 
-    def on_select_experts(self, topk_ids: torch.Tensor):
+    def on_select_experts(self, topk_ids: torch.Tensor, num_token_non_padded=None):
+        if num_token_non_padded is not None:
+            if not self._hook_enabled():
+                return
+            rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
+            topk_ids = topk_ids.masked_fill((rows >= num_token_non_padded)[:, None], -1)
         self._on_hook("on_select_experts", topk_ids=topk_ids)
 
     def get_current_pass_count_buffer(self):

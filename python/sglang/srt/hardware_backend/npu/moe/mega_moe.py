@@ -85,6 +85,14 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
 
 
 def destroy_mega_moe_buffers() -> None:
+    glm_buffers = get_resources().buffers.get("glm_mega_moe")
+    if glm_buffers:
+        torch.npu.synchronize()
+        for group, buffer in glm_buffers.items():
+            torch.distributed.barrier(group=group)
+            torch.npu.synchronize()
+            buffer.destroy()
+        glm_buffers.clear()
     buffers = get_resources().buffers.get(_BUFFER_NAME)
     if buffers:
         torch.npu.synchronize()

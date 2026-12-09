@@ -33,6 +33,7 @@ def fused_topk_npu(
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional["ExpertLocationDispatchInfo"] = None,
     layer_id: Optional[int] = None,
+    mask_padded_weights: bool = True,
 ) -> "TopKOutput":
     use_grouped_topk = topk_config.use_grouped_topk
     renormalize = topk_config.renormalize
@@ -135,6 +136,7 @@ def fused_topk_npu(
         num_token_non_padded=num_token_non_padded,
         expert_location_dispatch_info=expert_location_dispatch_info,
         layer_id=layer_id,
+        mask_padded_weights=mask_padded_weights,
     )
 
 
@@ -147,6 +149,7 @@ def _finalize_topk_npu(
     num_token_non_padded,
     expert_location_dispatch_info,
     layer_id,
+    mask_padded_weights=True,
 ):
     # The gates returned routed-only columns; append shared columns here.
     num_shared = topk_config.num_shared_topk_slots
@@ -216,12 +219,11 @@ def _finalize_topk_npu(
         topk_ids = routed_ids
     # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
     # expert zero can exceed per-expert capacity in fused dispatch backends.
-    _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
-    recorder_ids = routed_ids
-    if num_token_non_padded is not None:
-        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
-        recorder_ids = routed_ids.masked_fill(
-            (rows >= num_token_non_padded)[:, None], -1
-        )
-    get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
+    if mask_padded_weights:
+        _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
+    recorder = get_global_expert_distribution_recorder()
+    if num_token_non_padded is None:
+        recorder.on_select_experts(topk_ids=routed_ids)
+    else:
+        recorder.on_select_experts(topk_ids=routed_ids, num_token_non_padded=num_token_non_padded)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)

@@ -284,6 +284,10 @@ class SchedulerProfilerManager:
                 torch.cuda.cudart().cudaProfilerStart()
             self.profile_in_progress = True
 
+        if timer_dir := os.environ.get("SGLANG_GLM_MEGA_MOE_TIMER_DIR"):
+            from sglang.srt.hardware_backend.npu.moe.glm_mega_moe_timer import begin_capture
+
+            begin_capture(timer_dir)
         self._apply_detailed_annotations(self.detailed_annotations)
         return ProfileReqOutput(success=True, message="Succeeded")
 
@@ -344,6 +348,10 @@ class SchedulerProfilerManager:
         if self.torch_profiler is not None:
             if _is_npu:
                 NPUTraceHandler.stop_capture(self.torch_profiler)
+                if os.environ.get("SGLANG_GLM_MEGA_MOE_TIMER_DIR"):
+                    from sglang.srt.hardware_backend.npu.moe.glm_mega_moe_timer import end_capture
+
+                    end_capture(get_parallel().moe_ep_rank)
             else:
                 self.torch_profiler.stop()
                 # Build filename with only non-zero ranks to maintain backward compatibility

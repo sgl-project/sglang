@@ -1074,7 +1074,12 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
         if self.is_layer_sparse:
-            self.mlp = Glm5NextMoE(
+            moe_cls = Glm5NextMoE
+            if envs.SGLANG_NPU_GLM_MEGA_MOE.get():
+                from sglang.srt.hardware_backend.npu.moe.glm_mega_moe import GlmAscendMegaMoE
+
+                moe_cls = GlmAscendMegaMoE
+            self.mlp = moe_cls(
                 config=config,
                 quant_config=moe_quant_config_override or quant_config,
                 prefix=add_prefix("mlp", prefix),
@@ -1438,6 +1443,8 @@ class Glm5NextDecoderLayer(nn.Module):
 
     def _sp_mlp_output_is_tp_partial(self) -> bool:
         if isinstance(self.mlp, Glm5NextMoE):
+            if envs.SGLANG_NPU_GLM_MEGA_MOE.get():
+                return False
             return not post_experts_output_is_complete(is_tp_path=True)
         return not is_dense_ffn_fully_dp()
 

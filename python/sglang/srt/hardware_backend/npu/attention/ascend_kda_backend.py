@@ -62,6 +62,9 @@ class _AscendKDAExtendKernel:
         scale = k.shape[-1] ** -0.5
         query_start_loc = query_start_loc.to(dtype=torch.int64).contiguous()
 
+        # nonzero resolves a dynamic size on the host. Resolve the slot list
+        # before launching KDA so its state writeback can be queued immediately.
+        valid_positions = valid_state_mask.nonzero(as_tuple=False).flatten()
         outputs = chunk_kda_fwd(
             q,
             k,
@@ -80,7 +83,6 @@ class _AscendKDAExtendKernel:
             output_h=return_intermediate_states,
         )
         out, final_state, chunk_states = outputs[0], outputs[1], outputs[10]
-        valid_positions = valid_state_mask.nonzero(as_tuple=False).flatten()
         ssm_states.index_copy_(
             0,
             source_indices.index_select(0, valid_positions),
