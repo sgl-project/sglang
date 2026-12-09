@@ -402,9 +402,7 @@ class TestPrefillReleaseAfterDrain(CustomTestCase):
         for drain in (True, False):
             with (
                 self.subTest(drain=drain),
-                envs.SGLANG_ENABLE_DISAGG_PREFILL_RELEASE_AFTER_DRAIN.override(
-                    drain
-                ),
+                envs.SGLANG_ENABLE_DISAGG_PREFILL_RELEASE_AFTER_DRAIN.override(drain),
             ):
                 manager = _manager()
                 TestMooncakeAbortNotification._prepare_worker(self, manager)
@@ -441,8 +439,8 @@ class TestPrefillReleaseAfterDrain(CustomTestCase):
                 scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
                 scheduler.request_retirer = MagicMock()
                 read_at_release = []
-                scheduler.request_retirer.release.side_effect = (
-                    lambda *args, **kwargs: read_at_release.append(read_done.is_set())
+                scheduler.request_retirer.release.side_effect = lambda *args, **kwargs: (
+                    read_at_release.append(read_done.is_set())
                 )
                 sleep = time.sleep
 
