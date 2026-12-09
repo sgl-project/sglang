@@ -203,11 +203,19 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
 
         if offload_managers:
             entries = list(weights_iter)
-            if any(shard_id is not None for _, _, shard_id in entries):
-                raise NotImplementedError(
-                    "Fused-parameter weight updates are not supported for "
-                    "layerwise-offloaded modules."
-                )
+            sharded = {name for name, _, shard_id in entries if shard_id is not None}
+            if sharded:
+                # a shard is written by its fused parameter's own loader
+                if not all(
+                    callable(getattr(model_params[name], "weight_loader", None))
+                    for name in sharded
+                ):
+                    raise NotImplementedError(
+                        "Fused-parameter weight updates are not supported for "
+                        "layerwise-offloaded modules."
+                    )
+                _update_offloaded_fused_weights(offload_managers, model_params, entries)
+                return
             weight_dict = {n: w for n, w, _ in entries}
             offloaded_names: set[str] = set()
             for manager in offload_managers:
@@ -218,6 +226,30 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
             load_weights_into_model(remaining, model_params)
         else:
             load_weights_into_model(weights_iter, model_params)
+
+
+def _update_offloaded_fused_weights(managers, model_params, entries):
+    """Apply each checkpoint shard with its parameter's own TP loader to a copy
+    of the real host buffer, then install the copy."""
+    from sglang.multimodal_gen.runtime.loader.fsdp_load import _make_param_like
+
+    by_name = {}
+    for entry in entries:
+        by_name.setdefault(entry[0], []).append(entry)
+    for manager in managers:
+        for name, host_weight in manager.iter_cpu_weights():
+            updates = by_name.pop(name, None)
+            if updates is None:
+                continue
+            # A partial QKV update preserves the other local shards. A mapped
+            # checkpoint stays read-only until the manager installs the result.
+            local = _make_param_like(model_params[name], host_weight.clone())
+            load_weights_into_model(updates, {name: local})
+            updated = manager.update_cpu_weights({name: local.detach()})
+            if name not in updated:
+                raise RuntimeError(f"Offload manager did not update {name}")
+    for updates in by_name.values():
+        load_weights_into_model(updates, model_params)
 
 
 def _build_module_weight_name_mapper(module: torch.nn.Module):

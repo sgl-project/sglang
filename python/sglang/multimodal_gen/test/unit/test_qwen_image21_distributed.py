@@ -220,8 +220,13 @@ def test_encoder_tp_shards_weights_and_preserves_conditioning(edit):
 
 @requires_ranks
 @pytest.mark.usefixtures("distributed")
+@pytest.mark.parametrize("offloaded", [False, True])
 @torch.no_grad()
-def test_live_update_of_separate_projections_matches_a_fresh_load():
+def test_live_update_of_separate_projections_matches_a_fresh_load(offloaded):
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        LayerwiseOffloadManager,
+    )
+
     config = _encoder_config()
     old = _checkpoint(_reference_encoder(config), config.arch_config.text_config)
     new = dict(old)
@@ -232,27 +237,37 @@ def test_live_update_of_separate_projections_matches_a_fresh_load():
         new[name] = torch.randn_like(old[name]) * 0.02
     live = _tp_encoder(config)
     live.load_weights(old.items())
-    before = {name: param.clone() for name, param in live.named_parameters()}
+    before = {name: param.cpu() for name, param in live.named_parameters()}
     fused = isinstance(live.model.language_model, SrtQwen3VLTextModel)
 
-    if fused:
-        # a layerwise-offloaded encoder rejects a fused update before writing
-        live.layerwise_offload_managers = [SimpleNamespace(enabled=True)]
-        with pytest.raises(NotImplementedError):
-            _load_weights_into_module(live, iter(new.items()))
-        for name, param in live.named_parameters():
-            assert torch.equal(param, before[name]), name
-        del live.layerwise_offload_managers
+    manager = None
+    if offloaded:
+        # the update lands in the host buffers that hold this rank's shards
+        manager = LayerwiseOffloadManager(
+            live,
+            layers_attr_str="model.language_model.layers",
+            num_layers=config.arch_config.text_config.num_hidden_layers,
+            enabled=True,
+            pin_cpu_memory=False,
+        )
+        live.layerwise_offload_managers = [manager]
+        torch.cuda.synchronize()
+    try:
+        _load_weights_into_module(live, iter(new.items()))
+        actual = {name: param.cpu() for name, param in live.named_parameters()}
+        if manager is not None:
+            actual.update((name, w.cpu()) for name, w in manager.iter_cpu_weights())
+    finally:
+        if manager is not None:
+            manager.release_all()
+            torch.cuda.synchronize()
 
-    _load_weights_into_module(live, iter(new.items()))
     fresh = _tp_encoder(config)
     fresh.load_weights(new.items())
     changed = set()
-    for (name, got), (_, want) in zip(
-        live.named_parameters(), fresh.named_parameters()
-    ):
-        assert torch.equal(got, want), name
-        if not torch.equal(got, before[name]):
+    for name, want in fresh.named_parameters():
+        assert torch.equal(actual[name], want.cpu()), name
+        if not torch.equal(actual[name], before[name]):
             changed.add(name.split(".")[-2])
     assert changed == (
         {"qkv_proj", "gate_up_proj"} if fused else {"q_proj", "gate_proj"}
