@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import heapq
 import logging
+import threading
+import time
+from collections import deque
 from dataclasses import dataclass, field
 
 import torch
@@ -23,6 +26,69 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_ut
 )
 
 logger = logging.getLogger(__name__)
+
+
+class GraphLaunchPacer:
+    """Bounds the graph launches in flight on a stream.
+
+    While `active`, a launch first waits until fewer than `max_inflight`
+    earlier launches on its stream are unfinished, so the launching thread
+    does not run far ahead of the GPU and then park in the driver. Host timing
+    only: the same graphs launch in the same order.
+    """
+
+    max_inflight = 6
+    poll_s = 0.0002
+
+    def __init__(self) -> None:
+        self.enabled = False
+        self.active = True
+        self._inflight: dict[int, deque] = {}
+        self._free_events: list = []
+        self._lock = threading.Lock()
+
+    def before_launch(self, stream: int) -> None:
+        pending = self._inflight.setdefault(stream, deque())
+        while len(pending) >= self.max_inflight:
+            event = pending.popleft()
+            while not self._event_done(event):
+                time.sleep(self.poll_s)
+            with self._lock:
+                self._free_events.append(event)
+
+    def after_launch(self, stream: int) -> None:
+        with self._lock:
+            event = self._free_events.pop() if self._free_events else None
+        if event is None:
+            event = checkCudaErrors(
+                cuda_rt.cudaEventCreateWithFlags(cuda_rt.cudaEventDisableTiming)
+            )
+        checkCudaErrors(cuda_rt.cudaEventRecord(event, stream))
+        self._inflight[stream].append(event)
+
+    def guarded(self, step, stream: int) -> bool:
+        """Run a pacing step. Pacing only orders host time, so a failed step
+        turns it off for this process and the launch goes on unpaced."""
+        try:
+            step(stream)
+            return True
+        except Exception as e:
+            self.enabled = False
+            logger.error("Graph launch pacing failed, disabled: %r", e)
+            return False
+
+    @staticmethod
+    def _event_done(event) -> bool:
+        err = cuda_rt.cudaEventQuery(event)[0]
+        if err == cuda_rt.cudaError_t.cudaErrorNotReady:
+            return False
+        checkCudaErrors((err,))
+        return True
+
+
+# One per process: the scheduler sets `active` per forward (see
+# --prefill-pace-min-forward-seconds).
+GRAPH_LAUNCH_PACER = GraphLaunchPacer()
 
 
 def dedup_update(graph_exec: int, raw_graph: int) -> tuple[bool, str]:
@@ -272,6 +338,9 @@ class DedupedCudaGraphRegistry:
 
     def replay(self, graph: DedupedCudaGraph, stream: int) -> None:
         assert cuda_rt is not None
+        pace = GRAPH_LAUNCH_PACER.enabled and GRAPH_LAUNCH_PACER.active
+        if pace:
+            pace = GRAPH_LAUNCH_PACER.guarded(GRAPH_LAUNCH_PACER.before_launch, stream)
         group = graph.group
         assert group is not None, (
             "captured CUDA graph does not belong to this dedup state"
@@ -290,6 +359,8 @@ class DedupedCudaGraphRegistry:
         if not group.uploaded:
             self.upload(group, stream)
         checkCudaErrors(cuda_rt.cudaGraphLaunch(graph_exec, stream))
+        if pace:
+            GRAPH_LAUNCH_PACER.guarded(GRAPH_LAUNCH_PACER.after_launch, stream)
 
     def close(self) -> None:
         self.sealed = True

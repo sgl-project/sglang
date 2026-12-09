@@ -274,6 +274,7 @@ from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     SchedulePolicy,
     mamba_prefill_chunk_grid,
+    modelled_prefill_seconds,
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     get_batch_result_processor_class,
@@ -390,6 +391,9 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.runner_backend.cuda_graph_dedup_mixin import (
+    GRAPH_LAUNCH_PACER,
+)
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -1711,6 +1715,10 @@ class Scheduler(
                 soft_age_s=get_schedule().shortest_prefill_age_cap_s,
                 hard_age_s=get_schedule().shortest_prefill_hard_age_cap_s,
             ),
+            long_chunk_seconds=get_schedule().prefill_long_chunk_seconds,
+        )
+        GRAPH_LAUNCH_PACER.enabled = (
+            get_schedule().prefill_pace_min_forward_seconds is not None
         )
         self.policy._on_bounded_state_change = lambda active: (
             self.waiting_queue.set_on_leave(
@@ -6026,6 +6034,14 @@ class Scheduler(
             batch.reqs, rows, num_prefill_rows=batch.num_prefill_rows()
         )
 
+    @staticmethod
+    def _modelled_forward_seconds(batch: ScheduleBatch) -> float:
+        extend_lens = batch.extend_lens
+        seq_lens = batch.seq_lens_cpu
+        if not extend_lens or seq_lens is None or len(extend_lens) != seq_lens.numel():
+            return 0.0
+        return modelled_prefill_seconds(extend_lens, seq_lens.tolist())
+
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
     def run_batch(
         self,
@@ -6033,6 +6049,11 @@ class Scheduler(
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
+        pace_min_s = get_schedule().prefill_pace_min_forward_seconds
+        if pace_min_s is not None:
+            GRAPH_LAUNCH_PACER.active = (
+                self._modelled_forward_seconds(batch) >= pace_min_s
+            )
         launch = self._on_step_launch(batch)
 
         if self.forward_sleep_time is not None:

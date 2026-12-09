@@ -618,5 +618,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_scheduler_async_logging",
     "hicache_load_block_quota",
     "enable_swa_tail_window_protection",
+    "prefill_long_chunk_seconds",
+    "prefill_pace_min_forward_seconds",
 )
 # fmt: on
