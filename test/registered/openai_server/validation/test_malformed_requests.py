@@ -18,7 +18,7 @@ from typing import Callable, NamedTuple
 import annotated_types
 import msgspec
 import requests
-from pydantic import AfterValidator, BaseModel, Strict
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Strict
 from pydantic.fields import FieldInfo
 
 from sglang.api.v1 import api_types
@@ -179,6 +179,9 @@ def _bound_cases(constraints) -> list[tuple[str, object]]:
         elif isinstance(c, (Strict, AfterValidator)):
             # Both only reject more: Strict narrows the kinds lax mode accepts,
             # and an after-validator runs once the type is valid.
+            continue
+        elif isinstance(c, BeforeValidator) and c.func is protocol._alias_off_effort:
+            # Only maps "off" to "none"; none of our malformed values change.
             continue
         elif getattr(c, "__dict__", None) == {"allow_inf_nan": False}:
             # JSON has no inf or nan.

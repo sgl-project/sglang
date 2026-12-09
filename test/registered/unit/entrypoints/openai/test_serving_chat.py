@@ -936,6 +936,22 @@ class ServingChatTestCase(CustomTestCase):
         self.assertFalse(adapted.sampling_params["spaces_between_special_tokens"])
         self.tm.tokenizer.decode.assert_not_called()
 
+    def test_qwen4_reasoning_keeps_think_end_token(self):
+        # Qwen4's </think> is a special token: skipping special tokens would drop
+        # it, and the whole output would read as reasoning.
+        self.chat.reasoning_parser = "qwen4"
+        self.chat._reasoning_detector = ReasoningParser.DetectorMap["qwen4"]()
+        processed_messages = MessageProcessingResult(
+            "prompt", [], None, None, [], [], None
+        )
+
+        with patch.object(
+            self.chat, "_apply_conversation_template", return_value=processed_messages
+        ):
+            _, request = self.chat._convert_to_internal_request(self.basic_req)
+
+        self.assertFalse(request.skip_special_tokens)
+
     def _use_delimited_response_template(
         self,
         reasoning_parser,
@@ -2845,6 +2861,85 @@ class ServingChatTestCase(CustomTestCase):
             if not order or part != order[-1]:
                 order.append(part)
         self.assertEqual(order, ["Sure.", "<call>", " Done."])
+
+    def test_ling3_stream_keeps_text_and_calls_in_wire_order(self):
+        self.chat.tool_call_parser = "ling3"
+        req = ChatCompletionRequest(
+            model="ling",
+            messages=[{"role": "user", "content": "test"}],
+            tools=[
+                {"type": "function", "function": {"name": "get_date"}},
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                        },
+                    },
+                },
+            ],
+            stream=True,
+        )
+        zero_arg_call = "<tool_call>get_date</tool_call>"
+        arg_call = (
+            "<tool_call>get_weather\n"
+            "<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
+        )
+
+        async def read_stream(chunks):
+            parsers, has_calls = {}, {}
+            order, arguments, completed_before_content = [], {}, set()
+            for i, chunk in enumerate(chunks):
+                async for line in self.chat._process_tool_call_stream(
+                    index=0,
+                    delta=chunk,
+                    parser_dict=parsers,
+                    content={"meta_info": {"id": "chatcmpl-test"}},
+                    request=req,
+                    has_tool_calls=has_calls,
+                    created=123,
+                    flush=i == len(chunks) - 1,
+                ):
+                    delta = json.loads(line.removeprefix("data: "))["choices"][0][
+                        "delta"
+                    ]
+                    if delta.get("content"):
+                        # Every prior call must have complete JSON arguments
+                        # before any subsequent content delta arrives.
+                        for raw in arguments.values():
+                            json.loads(raw)
+                        completed_before_content.update(arguments)
+                        order.extend(delta["content"])
+                    for item in delta.get("tool_calls") or []:
+                        index, fn = item["index"], item["function"]
+                        self.assertNotIn(index, completed_before_content)
+                        if fn.get("name"):
+                            order.append((index, fn["name"]))
+                        arguments[index] = arguments.get(index, "") + fn["arguments"]
+            return order, arguments
+
+        cases = [
+            (
+                f"A \n{arg_call}B{zero_arg_call}尾文 <tool_",
+                ["A", (0, "get_weather"), "B", (1, "get_date"), *"尾文 <tool_"],
+                {0: '{"city": "Paris"}', 1: "{}"},
+            ),
+            (
+                f"{zero_arg_call}Done.\n",
+                [(0, "get_date"), *"Done.\n"],
+                {0: "{}"},
+            ),
+        ]
+        for wire, expected_order, expected_args in cases:
+            for chunks in ([wire], list(wire)):
+                with self.subTest(wire=wire, chunks=chunks):
+                    order, arguments = get_or_create_event_loop().run_until_complete(
+                        read_stream(chunks)
+                    )
+                    self.assertEqual(order, expected_order)
+                    self.assertEqual(arguments, expected_args)
 
     def test_template_messages_thinking_replay(self):
         from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest

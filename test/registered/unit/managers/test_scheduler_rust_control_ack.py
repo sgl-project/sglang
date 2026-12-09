@@ -41,6 +41,7 @@ def _scheduler(rust_server):
     scheduler.session_controller = SimpleNamespace(maybe_reap=MagicMock())
     scheduler._request_dispatcher = MagicMock(return_value=None)
     scheduler.flush_wrapper = SimpleNamespace(check_pending=MagicMock())
+    scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())
     scheduler.external_corpus_manager = None
     scheduler.enable_unified_cache_external_linker = False
     scheduler.rust_server = rust_server

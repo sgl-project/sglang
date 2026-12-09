@@ -343,7 +343,7 @@ class TestWindowRetirement(CustomTestCase):
             ):
                 self.assertEqual(
                     window_retirement(shares_prefixes=shares),
-                    (lag, 1, 32),
+                    (lag, 1, 32, shares),
                 )
 
     def test_a_decode_step_allocates_ahead_of_its_processed_length(self):

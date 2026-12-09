@@ -294,10 +294,6 @@ class TestMegakernelRuntime(CustomTestCase):
             capture([8, 16], capture_bs=[8, 16])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class _DFlashWorker:
     """The DFLASH worker's guarded fields; like DFlashWorkerV2, an unknown name falls
     back to its target worker."""
@@ -453,10 +449,129 @@ class TestDFlashBinding(CustomTestCase):
             for node in ast.walk(worker)
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
         }
-        missing = {
-            name: member.attr
-            for name, member in kimi_k31_dflash_binding.BINDINGS.items()
-            if member.attr not in assigned
-            and not hasattr(dflash_worker_v2.DFlashWorkerV2, member.attr)
+        # and the members DFlashBinding's round methods read
+        attrs = {member.attr for member in kimi_k31_dflash_binding.BINDINGS.values()}
+        attrs |= {"_accept_block", "_simulated_acc_len_rng", "target_worker"}
+        # what the class or a base defines (methods, properties)
+        defined = {
+            name
+            for cls in dflash_worker_v2.DFlashWorkerV2.__mro__
+            for name in vars(cls)
         }
-        self.assertEqual(missing, {})
+        self.assertEqual(sorted(attrs - assigned - defined), [])
+
+
+class TestDFlashRound(CustomTestCase):
+    """DFlashBinding's round methods: a runtime reads a round's sampling, verify
+    adjustment and accept through them."""
+
+    def _info(self, top_ks=(1, 1), **facts):
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+
+        return SimpleNamespace(
+            facts=SamplingFacts(**facts),
+            sampling_mask_batch_indices=None,
+            temperatures=torch.tensor([[0.5], [1.0], [2.0]]),
+            top_ks=torch.tensor([[k] for k in top_ks] + [[1]]),
+        )
+
+    def _batch(self, info, **flags):
+        fields = dict(sampling_info=info, has_grammar=False, return_logprob=False)
+        fields.update(flags)
+        return SimpleNamespace(**fields)
+
+    def _binding(self, worker=None):
+        return kimi_k31_dflash_binding.DFlashBinding(
+            worker or SimpleNamespace(), frozenset()
+        )
+
+    def test_round_sampling_reads_the_batch_facts(self):
+        sampling = kimi_k31_dflash_binding.DFlashBinding.round_sampling
+        none = sampling(self._batch(None, has_grammar=True))
+        self.assertEqual(
+            (none.sampled, none.grammar, none.edits_logits, none.truncates),
+            (False, True, False, False),
+        )
+        greedy = sampling(self._batch(self._info(all_greedy=True)))
+        self.assertFalse(greedy.sampled or greedy.edits_logits or greedy.truncates)
+        sampled = sampling(
+            self._batch(self._info(need_min_p=True), return_logprob=True)
+        )
+        self.assertTrue(sampled.sampled and sampled.truncates and sampled.logprobs)
+        biased = sampling(self._batch(self._info(logit_bias=True)))
+        self.assertTrue(biased.edits_logits)
+        masked = self._info()
+        masked.sampling_mask_batch_indices = torch.tensor([0])
+        self.assertTrue(sampling(self._batch(masked)).edits_logits)
+
+    def test_bind_verify_binds_the_block_and_adjusts_without_a_host_tree(self):
+        calls = []
+
+        class Step:
+            def adjust(self, logits_output, *, host_tree, barrier):
+                calls.append(("adjust", logits_output, host_tree, barrier))
+                return "logits", "info"
+
+        def bind_verify(batch, rows):
+            calls.append(("bind", batch, rows))
+            return Step()
+
+        pipeline = SimpleNamespace(bind_verify=bind_verify)
+        worker = SimpleNamespace(
+            target_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(sampling_pipeline=pipeline)
+            )
+        )
+        bound = self._binding(worker)
+        tokens = torch.arange(6).view(2, 3)
+        positions = tokens + 10
+        self.assertIsNone(bound.bind_verify(self._batch(None), tokens, positions))
+        batch = self._batch(self._info())
+        verify = bound.bind_verify(batch, tokens, positions)
+        (_, bound_batch, rows) = calls[0]
+        self.assertIs(bound_batch, batch)
+        self.assertTrue(rows.is_block)
+        self.assertIs(rows.draft_tokens, tokens)
+        self.assertIs(rows.positions, positions)
+        self.assertEqual(verify.adjust("out"), ("logits", "info"))
+        self.assertEqual(calls[1], ("adjust", "out", None, None))
+
+    def test_commit_block_commits_as_the_workers_accept(self):
+        candidates = torch.tensor([[5, 6, 7], [5, 6, 7]])
+        bound = self._binding(SimpleNamespace(_simulated_acc_len_rng="rng"))
+        args = dict(
+            candidates=candidates,
+            num_correct_drafts=torch.tensor([2, 0]),
+            bonus_tokens=torch.tensor([9, 4]),
+            prefix_lens=torch.tensor([10, 20]),
+            target_predict=None,
+            next_token_logits=None,
+        )
+        got = bound.commit_block(**args)
+        self.assertEqual(got.commit_lens.tolist(), [3, 1])
+        # a block's first token is the previous bonus; its drafts follow
+        self.assertEqual(got.tokens[0].tolist(), [6, 7, 9])
+        self.assertEqual(got.tokens[1, 0].item(), 4)
+        self.assertEqual(got.new_seq_lens.tolist(), [13, 21])
+
+        simulated = []
+
+        def simulate(**kwargs):
+            simulated.append(kwargs)
+            return torch.tensor([11, 22])
+
+        with (
+            patch.object(kimi_k31_dflash_binding, "SIMULATE_ACC_LEN", 2.0),
+            patch.object(
+                kimi_k31_dflash_binding,
+                "apply_dflash_simulated_acceptance",
+                side_effect=simulate,
+            ),
+        ):
+            got = bound.commit_block(**args)
+        self.assertEqual(simulated[0]["generator"], "rng")
+        self.assertEqual(got.new_seq_lens.tolist(), [11, 22])
+
+
+if __name__ == "__main__":
+    unittest.main()

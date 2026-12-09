@@ -444,6 +444,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
         linear._state_ids = IdSpace(key=("mamba", None))
         linear.state_pool = SimpleNamespace(
             replayssm_is_kda=False,
+            replayssm_is_mamba2=False,
             get_speculative_mamba2_params_all_layers=lambda: caches,
         )
         linear.accept_lens_pool = None
@@ -484,7 +485,9 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                     token_to_kv_pool=SimpleNamespace(
                         layer_router=SimpleNamespace(
                             part_view=lambda part: SimpleNamespace(
-                                replayssm_spec_fold=False, replayssm_cache_base=None
+                                replayssm_spec_fold=False,
+                                replayssm_is_mamba2=False,
+                                replayssm_cache_base=None,
                             )
                         )
                     ),
