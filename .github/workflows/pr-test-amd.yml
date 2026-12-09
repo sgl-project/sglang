@@ -201,7 +201,8 @@ jobs:
           fi
           blob() { gh api "repos/${GITHUB_REPOSITORY}/contents/docker/rocm.Dockerfile?ref=$1" --jq .sha; }
           pr_blob=$(blob "$REF")
-          if [[ "$pr_blob" == "$(blob "$base")" ]]; then
+          base_blob=$(blob "$base")
+          if [[ "$pr_blob" == "$base_blob" ]]; then
             echo "Dockerfile unchanged: testing on the nightly image."
             exit 0
           fi
@@ -211,9 +212,13 @@ jobs:
           builds=()
           for rocm in $ROCM_VERSIONS; do
             for arch in mi30x mi35x; do
-              if curl -sf -o /dev/null "https://hub.docker.com/v2/repositories/${image%%:*}/tags/${image#*:}-${rocm}-${arch}/"; then
+              code=$(curl -s -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/${image%%:*}/tags/${image#*:}-${rocm}-${arch}/")
+              if [[ "$code" == 200 ]]; then
                 echo "Reusing ${image}-${rocm}-${arch}"
                 continue
+              elif [[ "$code" != 404 ]]; then
+                echo "::error::Docker Hub tag lookup returned HTTP ${code}; rerun this job."
+                exit 1
               fi
               # GPU_ARCH and BUILD_UTLX as in the nightly release-docker-amd-*.yml builds.
               gfx=$([[ "$arch" == mi30x ]] && echo gfx942 || echo gfx950)
@@ -223,7 +228,7 @@ jobs:
             done
           done
           if [[ "$FORK_PR" == "true" && ${#builds[@]} -gt 0 ]]; then
-            echo "::error::A fork PR cannot push the images for its Dockerfile change. A maintainer can build them by dispatching PR Test (AMD) with pr_head_sha=${{ github.event.pull_request.head.sha }}, then rerun this job."
+            echo "::error::A fork PR cannot push the images for its Dockerfile change. A maintainer can build them by dispatching PR Test (AMD) with pr_head_sha=${{ github.event.pull_request.head.sha }}, then rerun this job. If main has also changed the Dockerfile since the PR branched, merge main into the PR first, or the dispatch builds a different Dockerfile than this run tests."
             exit 1
           fi
           echo "builds=[$(IFS=,; echo "${builds[*]}")]" >> "$GITHUB_OUTPUT"

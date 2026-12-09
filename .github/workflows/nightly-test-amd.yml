@@ -115,7 +115,7 @@ on:
         type: string
         default: ''
       pr_image:
-        description: "Run on a PR's Dockerfile images: the AMD_CI_PR_IMAGE prefix PR Test (AMD) logs (dispatch on the PR branch)"
+        description: "Run on a PR's Dockerfile images: the AMD_CI_PR_IMAGE prefix PR Test (AMD) logs (dispatch on the PR branch; only the ROCm versions that run built exist)"
         required: false
         type: string
         default: ''
