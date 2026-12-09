@@ -29,7 +29,6 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import (
     eagle_post_verify_graphs,
@@ -43,7 +42,7 @@ from sglang.srt.speculative.spec_utils import simulated_acc_len_generator
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
 
 TOKENS = 7
@@ -61,6 +60,7 @@ def _target_worker():
         model_runner=SimpleNamespace(watermark=None),
         random_seed=11,
         device="cpu",
+        sampling_barrier=None,
     )
 
 
@@ -152,9 +152,9 @@ def _round(bs, generator, vocab=VOCAB):
         req_pool_indices=torch.randperm(bs, device="cuda", generator=generator),
         sampling_info=SimpleNamespace(
             facts=SamplingFacts(all_greedy=True),
-            step_penalties=None,
+            penalties=None,
             logit_bias=None,
-            sampling_seed=None,
+            sampling_seeds=None,
             watermark=None,
             temperatures=None,
             top_ks=None,
@@ -178,14 +178,14 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
             max_tree_depth=verify_input.max_tree_depth, device=logits.device
         )
     )
+    logits = logits.clone()
     predict, accept_lens, accept_index = eagle_sample(
         verify_input,
-        SamplingPipeline(sampler=None, watermark=None).plan_verify(
-            batch, watermark_full_mask=True
-        ),
-        SimpleNamespace(
-            next_token_logits=logits.clone(), next_token_logits_vocab_shard=None
-        ),
+        batch,
+        SimpleNamespace(next_token_logits=logits, next_token_logits_vocab_shard=None),
+        logits,
+        batch.sampling_info,
+        watermark=False,
         simulated_acc_len=sim_len,
         simulated_acc_len_rng=sim_rng,
     )
@@ -444,6 +444,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
         linear._state_ids = IdSpace(key=("mamba", None))
         linear.state_pool = SimpleNamespace(
             replayssm_is_kda=False,
+            replayssm_is_mamba2=False,
             get_speculative_mamba2_params_all_layers=lambda: caches,
         )
         linear.accept_lens_pool = None
@@ -484,7 +485,9 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                     token_to_kv_pool=SimpleNamespace(
                         layer_router=SimpleNamespace(
                             part_view=lambda part: SimpleNamespace(
-                                replayssm_spec_fold=False, replayssm_cache_base=None
+                                replayssm_spec_fold=False,
+                                replayssm_is_mamba2=False,
+                                replayssm_cache_base=None,
                             )
                         )
                     ),

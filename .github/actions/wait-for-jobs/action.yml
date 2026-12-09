@@ -147,8 +147,12 @@ runs:
           // `retries` used to crash the whole gate (row I1 in #42752). This
           // step only waits on other jobs, so a missed poll costs nothing:
           // log the error and try again at the next interval, failing only
-          // after several consecutive failed polls.
+          // after several consecutive failed polls. Server errors (5xx;
+          // octokit also reports network failures as 500) are on GitHub's
+          // side and have outlasted three polls, so they get a longer run;
+          // other errors, such as 401 or 404, do not clear by themselves.
           const MAX_CONSECUTIVE_FAILED_POLLS = 3;
+          const MAX_CONSECUTIVE_SERVER_ERROR_POLLS = 15;
           let consecutiveFailedPolls = 0;
 
           for (let attempt = 0; ; attempt++) {
@@ -159,14 +163,18 @@ runs:
               consecutiveFailedPolls = 0;
             } catch (err) {
               consecutiveFailedPolls++;
+              const serverError = !err.status || err.status >= 500;
+              const maxFailedPolls = serverError
+                ? MAX_CONSECUTIVE_SERVER_ERROR_POLLS
+                : MAX_CONSECUTIVE_FAILED_POLLS;
               core.warning(
                 `[${stageName}] jobs API poll #${attempt + 1} failed ` +
-                `(${consecutiveFailedPolls}/${MAX_CONSECUTIVE_FAILED_POLLS} consecutive failed polls): ${err.message}`
+                `(${consecutiveFailedPolls}/${maxFailedPolls} consecutive failed polls): ${err.message}`
               );
-              if (consecutiveFailedPolls >= MAX_CONSECUTIVE_FAILED_POLLS) {
+              if (consecutiveFailedPolls >= maxFailedPolls) {
                 core.setOutput('result', 'failure');
                 core.setFailed(
-                  `jobs-API errors persisted across ${MAX_CONSECUTIVE_FAILED_POLLS} consecutive polls ` +
+                  `jobs-API errors persisted across ${consecutiveFailedPolls} consecutive polls ` +
                   `while waiting for ${stageName} (row I1 in #42752)`
                 );
                 return;

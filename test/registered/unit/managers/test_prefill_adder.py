@@ -51,7 +51,7 @@ from sglang.test.unified_allocator_fixtures import (
     largest_take,
 )
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 # Window rows retire at once here; the scheduler's window retirement is
 # priced in test_request_demand.py.
@@ -160,6 +160,7 @@ class TestPrefillAdder(CustomTestCase):
         req.cache_request_handle = CacheRequestHandle(req.rid, 0)
         req.priority = priority
         req.prefix_len = 0
+        req.bidir_prefix_len = -1
         # A spec=Req mock gets a per-instance class; derive extend_len like Req.
         type(req).extend_len = Req.extend_len
         req.extend_end = None
@@ -643,7 +644,7 @@ class TestPrefillAdder(CustomTestCase):
 
         new_req = self.create_mock_req("new1", priority=1, max_new_tokens=49)
 
-        success = adder.preempt_to_schedule(new_req)
+        success = adder.preempt_to_schedule(new_req, MagicMock())
 
         self.assertTrue(success)
         self.assertIn(running_reqs[0], adder.preempt_list)
@@ -762,7 +763,7 @@ class TestPrefillAdder(CustomTestCase):
         )
 
         success_by_priority_check = adder.preempt_to_schedule(
-            new_req_fail_by_priority_check
+            new_req_fail_by_priority_check, MagicMock()
         )
         self.assertFalse(success_by_priority_check)
 
@@ -770,7 +771,7 @@ class TestPrefillAdder(CustomTestCase):
             "new2", priority=1, max_new_tokens=110
         )
         success_by_capacity_check = adder.preempt_to_schedule(
-            new_req_fail_by_priority_check
+            new_req_fail_by_priority_check, MagicMock()
         )
         self.assertFalse(success_by_capacity_check)
 
@@ -797,7 +798,7 @@ class TestPrefillAdder(CustomTestCase):
         first_req = self.create_mock_req(
             "new_req_prio_1", priority=1, max_new_tokens=49
         )
-        first_success = adder.preempt_to_schedule(first_req)
+        first_success = adder.preempt_to_schedule(first_req, MagicMock())
         self.assertTrue(first_success)
         self.assertIn(running_reqs[0], adder.preempt_list)
         self.assertEqual(adder.memory_budget.total_offset, 175)
@@ -808,7 +809,7 @@ class TestPrefillAdder(CustomTestCase):
         second_req = self.create_mock_req(
             "second_new_req_prio_1", priority=1, max_new_tokens=76
         )
-        second_success = adder.preempt_to_schedule(second_req)
+        second_success = adder.preempt_to_schedule(second_req, MagicMock())
 
         self.assertFalse(second_success)
         self.assertEqual(adder.memory_budget.total_offset, 175)
@@ -840,7 +841,7 @@ class TestPrefillAdder(CustomTestCase):
 
         new_req = self.create_mock_req("new1", priority=1, max_new_tokens=75)
 
-        success = adder.preempt_to_schedule(new_req)
+        success = adder.preempt_to_schedule(new_req, MagicMock())
         self.assertTrue(success)
         self.assertIn(running_reqs[2], adder.preempt_list)
         self.assertEqual(
@@ -1113,9 +1114,7 @@ class TestPrefillAdder(CustomTestCase):
         for shard_size in (1, 2, 4):
             capacity = shard_size * tokens_per_rank
             queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
-            queue.scheduler = SimpleNamespace(
-                request_retirer=SimpleNamespace(retire_unadmitted=MagicMock())
-            )
+            queue.request_retirer = SimpleNamespace(retire_unadmitted=MagicMock())
             queue.max_input_len = max_bootstrap_input_len(
                 capacity=capacity, page_size=page_size, shard_size=shard_size
             )
@@ -1258,9 +1257,7 @@ class TestPrefillAdder(CustomTestCase):
         budget = object.__new__(ChainPrefillBudget)
         budget.page_size = 16
         budget.windows = ()
-        budget.retirement = SimpleNamespace(
-            prefill_retire_lag=0, decode_retire_lag=0, eviction_interval=1
-        )
+        budget.retirement = WindowRetirement(0, 0, 1)
         budget.checkpoint_interval = 0
         budget._demands = {}
         # 48 owner tokens free; nothing else holds memory to give back.
@@ -1647,6 +1644,76 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.init_load_back.side_effect = load_back
         return adder, req
 
+    def _build_window_bound_admission(self, *, interval, window_rows):
+        """A shared pool bounded only by a ``window_rows``-row window sub-pool
+        (page 64, window 127, prefix sharing)."""
+        allocator = self.create_token_allocator()
+        allocator.pools_share_memory = True
+        allocator.mamba_allocator = None
+        allocator.request_allocators = ()
+        allocator.window_pool_names.return_value = ("swa",)
+        allocator.sub_pool_roles.return_value = ("full", ("swa",), None)
+        allocator.pricing_key.return_value = None
+        allocator.admits.side_effect = lambda demand, **kwargs: (
+            demand.window_tokens["swa"] <= window_rows
+        )
+        allocator.create_prefill_budget.side_effect = lambda tree_cache, **kwargs: (
+            ChainPrefillBudget(allocator, tree_cache, **kwargs)
+        )
+        self.mock_token_allocator = allocator
+        tree = self.mock_tree_cache
+        tree.supports_mamba.return_value = False
+        tree.supports_prefix_sharing.return_value = True
+        tree.window_retain_size.side_effect = lambda component: 127
+        tree.transfers_in_flight.return_value = False
+        retirement = patch(
+            "sglang.srt.mem_cache.prefill_budget.window_retirement",
+            return_value=WindowRetirement(0, 1, interval),
+        )
+        retirement.start()
+        self.addCleanup(retirement.stop)
+        return self.create_adder(
+            self.create_running_batch(), page_size=64, rem_chunk_tokens=16384
+        )
+
+    def _req_after_cached_prefix(self, rid):
+        # A 36-token tail after a 4224-token cached prefix, not page aligned.
+        req = self._create_delayer_req(4260, rid=rid, max_new_tokens=1024)
+        req.prefix_len = 4224
+        req.kv.cache_protected_len = 4224
+        return req
+
+    def test_reservation_prices_the_window_as_admission(self):
+        """An unaligned tail commits the window rows admission priced."""
+        for interval, expected in ((128, 256), (256, 384)):
+            with self.subTest(interval=interval):
+                adder = self._build_window_bound_admission(
+                    interval=interval, window_rows=10**6
+                )
+                budget = adder.memory_budget
+                admitted = budget.request_demand(
+                    36, 1024, chunk_limit=16384, cached_tokens=4224
+                ).window_tokens["swa"]
+                self.assertEqual(admitted, expected)
+                req = self._req_after_cached_prefix("a")
+
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+
+                self.assertEqual(adder.can_run_list, [req])
+                self.assertEqual(budget.window_offsets["swa"], admitted)
+
+    def test_a_request_that_fits_at_its_admission_price_is_admitted(self):
+        """Room for two requests at their admission price admits both."""
+        adder = self._build_window_bound_admission(interval=128, window_rows=2 * 256)
+        reqs = [self._req_after_cached_prefix(rid) for rid in ("a", "b")]
+
+        for req in reqs:
+            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+
+        self.assertEqual(adder.can_run_list, reqs)
+
     def _unreserved_state_slots(self, adder):
         """Free state slots not yet promised to admitted requests."""
         return (
@@ -1876,7 +1943,7 @@ class TestPrefillAdder(CustomTestCase):
         # BUG REGRESSION. Matching the session's next turn, before admission,
         # must not mark the row in use, or the continuation and turn deadlock.
         next_turn = SimpleNamespace(
-            session=turn.session, kv=ReqKvInfo(), to_finish=None
+            session=turn.session, kv=ReqKvInfo(), to_finish=None, shares_history=False
         )
         self.assertIsNotNone(
             session.try_match_prefix(SimpleNamespace(req=next_turn, key=list(range(4))))
@@ -2102,7 +2169,9 @@ class TestPrefillAdder(CustomTestCase):
                 adder.chunked_req_waits = waits
                 new_req = self.create_mock_req("new", priority=1, max_new_tokens=49)
                 # Without a waiting chunk the same request preempts run1.
-                self.assertEqual(adder.preempt_to_schedule(new_req), not waits)
+                self.assertEqual(
+                    adder.preempt_to_schedule(new_req, MagicMock()), not waits
+                )
                 self.assertEqual(adder.preempt_list, [] if waits else [running[0]])
 
     def test_mamba_chunk_continuation_does_not_charge_restored_state_again(self):
