@@ -850,21 +850,34 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                 f"{', '.join(map(repr, allowed_a2a_backends))} for this model, got "
                 f"{cfg.moe_a2a_backend!r}."
             )
-        if (
-            not _is_npu
-            and _target_checkpoint_bundles_dspark_draft(server_args)
-            and not envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.is_set()
-            and not envs.SGLANG_RAGGED_VERIFY_MODE.is_set()
-        ):
-            envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.set(True)
-            envs.SGLANG_RAGGED_VERIFY_MODE.set("static")
-            logger.info(
-                "Auto-enabling SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=1 and "
-                "SGLANG_RAGGED_VERIFY_MODE=static for bundled MoE DSpark under "
-                "dp attention (attn_dp_size=%d) to prevent multi-chunk prefill "
-                "collective deadlocks.",
-                cfg.attn_dp_size,
+        if not _is_npu and _target_checkpoint_bundles_dspark_draft(server_args):
+            from sglang.srt.speculative.ragged_verify import (
+                RaggedVerifyMode,
+                read_ragged_verify_mode,
             )
+
+            if not envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.is_set() and (
+                not envs.SGLANG_RAGGED_VERIFY_MODE.is_set()
+                or read_ragged_verify_mode() is RaggedVerifyMode.STATIC
+            ):
+                envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.set(True)
+                logger.info(
+                    "Auto-enabling SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=1 for "
+                    "bundled MoE DSpark under dp attention (attn_dp_size=%d) to "
+                    "prevent multi-chunk prefill collective deadlocks.",
+                    cfg.attn_dp_size,
+                )
+            if (
+                not envs.SGLANG_RAGGED_VERIFY_MODE.is_set()
+                and envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
+            ):
+                envs.SGLANG_RAGGED_VERIFY_MODE.set("static")
+                logger.info(
+                    "Auto-enabling SGLANG_RAGGED_VERIFY_MODE=static for bundled MoE "
+                    "DSpark under dp attention (attn_dp_size=%d) with DP spec "
+                    "prefill coordination.",
+                    cfg.attn_dp_size,
+                )
         if not _is_npu and (
             cfg.moe_a2a_backend != "none"
             or envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()

@@ -350,6 +350,82 @@ class TestDeepSeekV41DefaultsAndDSparkHooks(CustomTestCase):
         self.assertEqual(dep4_view.cuda_graph_config.decode.max_bs, 32)
         self.assertEqual(dep4_view.cuda_graph_config.decode.bs[-1], 32)
 
+    def test_dspark_dep4_resolves_prefill_coordination_and_ragged_verify_independently(
+        self,
+    ):
+        model_cfg = _fake_dsv41_model_config()
+        fake_draft_cfg = SimpleNamespace(resolve_gamma=lambda default=None: 5)
+        base_cg = with_phase(
+            CudaGraphConfig(),
+            Phase.DECODE,
+            max_bs=512,
+            bs=[1, 2, 4, 8, 16, 32, 64, 128, 256, 512],
+        )
+
+        def _make_dep4_args():
+            args = ServerArgs(
+                model_path="dummy-dsv41",
+                device="cuda",
+                tp_size=4,
+                ep_size=4,
+                dp_size=4,
+                attn_dp_size=4,
+                enable_dp_lm_head=True,
+                moe_a2a_backend="none",
+                speculative_algorithm="DSPARK",
+                max_running_requests=None,
+                cuda_graph_config=base_cg,
+            )
+            args._cuda_graph_config_locked = set()
+            return args
+
+        def _run(args):
+            with (
+                override_platform(is_cuda=True, is_hip=False, is_sm90=True),
+                patch.object(
+                    speculative_hook, "model_config_of", return_value=model_cfg
+                ),
+                patch.object(
+                    speculative_hook,
+                    "_target_checkpoint_bundles_dspark_draft",
+                    return_value=True,
+                ),
+                patch(
+                    "sglang.srt.speculative.dspark_components.dspark_config.read_draft_checkpoint_config",
+                    return_value=fake_draft_cfg,
+                ),
+                patch.object(speculative_hook, "_publish_dspark_mla_draft_backend"),
+            ):
+                speculative_hook._handle_dspark(args)
+
+        # 1. Deployment pins SGLANG_RAGGED_VERIFY_MODE=static only -> still enables coordination.
+        envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.clear()
+        envs.SGLANG_RAGGED_VERIFY_MODE.set("static")
+        _run(_make_dep4_args())
+        self.assertTrue(envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get())
+        self.assertEqual(envs.SGLANG_RAGGED_VERIFY_MODE.get(), "static")
+
+        # 2. Deployment pins SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=1 only -> defaults verify mode to static.
+        envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.set(True)
+        envs.SGLANG_RAGGED_VERIFY_MODE.clear()
+        _run(_make_dep4_args())
+        self.assertTrue(envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get())
+        self.assertEqual(envs.SGLANG_RAGGED_VERIFY_MODE.get(), "static")
+
+        # 3. Deployment explicitly disables SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=0 -> respected.
+        envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.set(False)
+        envs.SGLANG_RAGGED_VERIFY_MODE.set("static")
+        _run(_make_dep4_args())
+        self.assertFalse(envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get())
+        self.assertEqual(envs.SGLANG_RAGGED_VERIFY_MODE.get(), "static")
+
+        # 4. Deployment explicitly pins non-static SGLANG_RAGGED_VERIFY_MODE=compact -> respected without forcing coordination.
+        envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.clear()
+        envs.SGLANG_RAGGED_VERIFY_MODE.set("compact")
+        _run(_make_dep4_args())
+        self.assertFalse(envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get())
+        self.assertEqual(envs.SGLANG_RAGGED_VERIFY_MODE.get(), "compact")
+
 
 class TestWindowEvictionMetrics(CustomTestCase):
     def test_window_eviction_counter_is_exported_separately_from_full_evictions(self):
