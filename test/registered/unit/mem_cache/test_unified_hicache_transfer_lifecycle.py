@@ -871,7 +871,7 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
     def test_pricing_ignores_queued_and_unacknowledged_copies(self):
         self._cache(write_policy="write_through", tokens=64)
         self._insert(list(range(1, 17)), 100)
-        self.assertTrue(self.controller.write_queue)
+        self.assertTrue(self.cache.queued_backups)
         queued = chain_snapshot(self.allocator)
         self.cache.flush_pending_backups()
         self.assertTrue(self.controller.ack_write_queue)
@@ -888,7 +888,7 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         gap = self.allocator.alloc(2 * PAGE)
         tokens = list(range(1, 17))
         ids, expected = self._insert(tokens, 100)
-        self.assertTrue(self.controller.write_queue)
+        self.assertTrue(self.cache.queued_backups)
         before = self.rows.swa_rows(ids)
         self.allocator.free(gap)
         moves = []

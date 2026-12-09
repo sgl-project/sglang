@@ -58,7 +58,7 @@ register_amd_ci(est_time=12, suite="base-b-test-1-gpu-small-amd")
 
 class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
     """Write-through backups queued (locked) at insert time and backed up merged
-    by flush_pending_backups when SGLANG_ENABLE_HICACHE_BATCHED_BACKUP is set."""
+    by flush_pending_backups."""
 
     cfg = CacheConfig(page_size=2, kv_size=64, max_context_len=64)
     swa_cfg = CacheConfig(
@@ -85,7 +85,6 @@ class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
         self.addCleanup(cache.release_host_resources)
         cache.write_through_threshold = 1
         cache.load_back_threshold = 0
-        cache._batched_backup = True
         return cache, allocator
 
     def _insert(self, cache, allocator, tokens):
@@ -262,26 +261,16 @@ class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
         for node in (parent, child):
             self.assertIsNotNone(node_host_value(cache, node, ComponentType.SWA))
 
-    def test_backup_dispatch_queues_only_batched_write_through(self):
+    def test_backup_dispatch_queues_only_write_through(self):
         action = BackupKV(node_ids=[7])
-        cases = [
-            (False, None, False),
-            (True, None, False),
-            (True, object(), False),
-            (True, None, True),
-        ]
-        for batched, pipeline, write_back in cases:
-            with self.subTest(
-                batched=batched, pipeline=pipeline is not None, write_back=write_back
-            ):
+        cases = [(None, False), (object(), False), (None, True)]
+        for pipeline, write_back in cases:
+            with self.subTest(pipeline=pipeline is not None, write_back=write_back):
                 cache = mock.MagicMock(
-                    linker=None,
-                    buffer_pipeline=pipeline,
-                    is_write_back=write_back,
-                    _batched_backup=batched,
+                    linker=None, buffer_pipeline=pipeline, is_write_back=write_back
                 )
                 UnifiedRadixCache._apply_cache_action(cache, action)
-                queue = batched and pipeline is None and not write_back
+                queue = pipeline is None and not write_back
                 queued = cache._queue_write_through_backup.call_args_list
                 executed = cache._execute_and_commit_kv_backup.call_args_list
                 self.assertEqual(queued, [mock.call(action)] if queue else [])
@@ -1125,6 +1114,7 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         next_tokens = tokens + self._make_seq(9000, 1)
         cache.write_through_threshold = 1
         self._insert(cache, allocator, req_to_token_pool, next_tokens)
+        cache.flush_pending_backups()
         d = match_prefix(cache, next_tokens).last_device_node
         self.assertEqual(cache.tree_core.get_write_through_pending_id(c), c)
         self.assertEqual(cache.tree_core.get_write_through_pending_id(d), d)
@@ -1613,6 +1603,7 @@ class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTes
         # tracking another state. Its hit must still trigger the host backup.
         req = self._match_prefix_req(cache, req_to_token_pool, tokens)
         self._finish_with_one_token(cache, allocator, req_to_token_pool, req, tokens)
+        cache.flush_pending_backups()
 
         self.assertTrue(cache.tree_core.is_backuped(boundary_node))
         cache.writing_check()

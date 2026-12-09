@@ -327,51 +327,10 @@ class TestMambaPathCapWriteThroughOrdering(UnifiedRadixCacheFixtures, CustomTest
         self.assertTrue(middle.backuped)
         self.assertIsNotNone(middle.component_data[ComponentType.MAMBA].host_value)
 
-    def test_backup_retry_after_mamba_cap_skips_tombstoned_state(self):
-        """A backup that fails before the cap and retries via the leaf action
-        rebuilds its spec post-cap: KV backs up, the tombstoned mamba arm stays gone."""
-        cache, allocator, req_to_token_pool = self._build_hicache_fixture()
-        cache.write_through_threshold = 1
-        mamba_comp = cache.components[ComponentType.MAMBA]
-
-        # A failed write-through leaves the ancestor unbacked with device state.
-        with mock.patch.object(cache, "_execute_kv_backup", return_value=None):
-            self._insert(cache, allocator, req_to_token_pool, [1, 2])
-        ancestor = next(iter(cache.root_node.children.values()))
-        self.assertFalse(ancestor.backuped)
-        self.assertIsNotNone(ancestor.component_data[ComponentType.MAMBA].value)
-
-        # The walk backup fails again, the cap tombstones the unlocked
-        # ancestor's mamba state, then the leaf-action retry succeeds.
-        mamba_comp.mamba_max_states_per_path = 1
-        real_backup = cache._execute_kv_backup
-        attempts = []
-
-        def fail_once(*args, **kwargs):
-            attempts.append(args)
-            if len(attempts) == 1:
-                return None
-            return real_backup(*args, **kwargs)
-
-        with mock.patch.object(cache, "_execute_kv_backup", side_effect=fail_once):
-            self._insert(cache, allocator, req_to_token_pool, [1, 2, 3, 4])
-        leaf = next(iter(ancestor.children.values()))
-        cache.writing_check(write_back=True)
-
-        # Post-cap spec rebuild: no resurrection of the tombstoned mamba state.
-        self.assertTrue(ancestor.backuped)
-        ancestor_cd = ancestor.component_data[ComponentType.MAMBA]
-        self.assertIsNone(ancestor_cd.value)
-        self.assertIsNone(ancestor_cd.host_value)
-        self.assertTrue(leaf.backuped)
-        self.assertIsNotNone(leaf.component_data[ComponentType.MAMBA].host_value)
-        cache.sanity_check()
-
-    def test_batched_backup_retry_keeps_the_capped_mamba_state(self):
+    def test_merged_backup_retry_keeps_the_capped_mamba_state(self):
         """A retried backup is queued (locked) by the walk, so the path cap spares the
         ancestor's mamba state and the flush backs it up with the KV."""
         cache, allocator, req_to_token_pool = self._build_hicache_fixture()
-        cache._batched_backup = True
         cache.write_through_threshold = 1
         mamba_comp = cache.components[ComponentType.MAMBA]
 
@@ -413,11 +372,10 @@ class TestMambaPathCapWriteThroughOrdering(UnifiedRadixCacheFixtures, CustomTest
         self.assertIsNotNone(leaf.component_data[ComponentType.MAMBA].host_value)
         cache.sanity_check()
 
-    def _backup_ancestor_with_same_insert_restamped_mamba(self, batched):
-        """Back the ancestor up from the insert that re-stamps its tombstoned
-        mamba state; returns the ancestor's mamba component data."""
+    def test_backup_includes_same_insert_restamped_mamba(self):
+        """The walked target's backup runs at flush, after the commit hooks, so a
+        mamba value re-stamped by the same insert is backed up with it."""
         cache, allocator, req_to_token_pool = self._build_hicache_fixture()
-        cache._batched_backup = batched
         mamba_comp = cache.components[ComponentType.MAMBA]
 
         self._insert(cache, allocator, req_to_token_pool, [1, 2])
@@ -438,22 +396,6 @@ class TestMambaPathCapWriteThroughOrdering(UnifiedRadixCacheFixtures, CustomTest
         self.assertTrue(ancestor.backuped)
         ancestor_cd = ancestor.component_data[ComponentType.MAMBA]
         self.assertIsNotNone(ancestor_cd.value)
-        return ancestor_cd
-
-    def test_walk_backup_excludes_same_insert_restamped_mamba(self):
-        """The walked target's backup executes before commit hooks, so a mamba
-        value re-stamped by the same insert stays out of the host backup."""
-        ancestor_cd = self._backup_ancestor_with_same_insert_restamped_mamba(
-            batched=False
-        )
-        self.assertIsNone(ancestor_cd.host_value)
-
-    def test_batched_backup_includes_same_insert_restamped_mamba(self):
-        """The walked target's backup runs at flush, after the commit hooks, so a
-        mamba value re-stamped by the same insert is backed up with it."""
-        ancestor_cd = self._backup_ancestor_with_same_insert_restamped_mamba(
-            batched=True
-        )
         self.assertIsNotNone(ancestor_cd.host_value)
 
     def test_cap_walk_failure_still_drains_frees_and_actions(self):

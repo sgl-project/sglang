@@ -420,7 +420,6 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         self.pp_rank = params.pp_rank
         self.pp_size = params.pp_size
-        self._batched_backup = envs.SGLANG_ENABLE_HICACHE_BATCHED_BACKUP.get()
         # Rounds of PP-sync sends to keep un-waited: the PP loop's own run-ahead,
         # since a gloo send only completes once the next rank posts its recv.
         self.pp_sync_window = max(1, params.pp_size + params.pp_async_batch_depth)
@@ -2220,11 +2219,7 @@ class UnifiedRadixCache(BasePrefixCache):
         elif isinstance(action, BackupKV):
             if self.linker is not None:
                 self.linker.offload_nodes(action.node_ids)
-            elif (
-                self._batched_backup
-                and self.buffer_pipeline is None
-                and not self.is_write_back
-            ):
+            elif self.buffer_pipeline is None and not self.is_write_back:
                 # Write-through backups are queued and merged at flush; write-back
                 # backs up only its target, so it stays at insert time.
                 self._queue_write_through_backup(action)
