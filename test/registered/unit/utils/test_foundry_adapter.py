@@ -118,6 +118,7 @@ def _hook_sa(**fields):
         enable_hierarchical_cache=False,
         enable_unified_cache_external_linker=False,
         debug_cuda_graph=False,
+        enable_decoder_swa_bounded_replay=None,
     )
     return SimpleNamespace(**{**defaults, **fields})
 
@@ -271,6 +272,17 @@ class TestFoundryAdapter(CustomTestCase):
         with _installed(api):
             handle_cuda_graph_persistence(_hook_sa())
         self.assertIn("activate", [name for name, *_ in api.calls])
+
+        # Resolved only after Foundry is active: declined at the validation step.
+        api = _fake_api()
+        server_args = _hook_sa(enable_decoder_swa_bounded_replay=True)
+        with _installed(api):
+            handle_cuda_graph_persistence(server_args)
+            validate_cuda_graph_persistence(server_args)
+            self.assertFalse(get_foundry_adapter().enabled)
+        names = [name for name, *_ in api.calls]
+        self.assertIn("deactivate", names)
+        self.assertNotIn("validate_resolved_server_args", names)
 
         before_spawn = ("activate", "pin_server_args", "validate_resolved_server_args")
         in_scope = ("capture_scope", "capture_one")

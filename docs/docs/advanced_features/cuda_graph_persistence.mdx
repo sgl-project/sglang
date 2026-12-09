@@ -63,7 +63,6 @@ Run engines with and without `--cuda-graph-persistence` in separate processes.
 - Flags and environment variables that select state a restored graph cannot replay (custom all-reduce IPC buffers, NCCL symmetric memory / NVLS / buffer registration, MSCCL++, two-batch overlap, the memory saver, graph-pool borrow / precarve, the metadata glue graph, the DCP push-combine all-reduce) are pinned; each pin prints a `[Foundry] pin:` line, and an explicit contrary value is not supported.
 - The graph backends above also print a `[Foundry] pin:` line each when `--cuda-graph-persistence` changes them.
 - Speculative decoding is supported for EAGLE / EAGLE3 (target-verify, draft-decode and draft-extend graphs; not adaptive or multi-layer EAGLE) and for the verify-only algorithms DFLASH, NGRAM and DSPARK (target-verify and draft-verify graphs; DSPARK with `SGLANG_DSPARK_USE_GREEDY_DRAFT=1`, since its sampling draft allocates inside the first capture); other speculative algorithms, LoRA, elastic-EP graph recapture, post-capture KV sizing and graph variants (attention variants, sharded-verify logits variants) are not supported.
-- With unified memory (`--enable-unified-memory`), the hierarchical cache (`--enable-hierarchical-cache`, `--enable-unified-cache-external-linker`), embedding models (`--is-embedding`), `--debug-cuda-graph`, graph dedup (`SGLANG_ENABLE_CUDA_GRAPH_DEDUP`) or the PCIe IPC all-reduce (`SGLANG_ENABLE_PCIE_IPC_ALLREDUCE`), persistence is disabled with a warning and the server starts natively.
 
 ## Unsupported configurations
 
@@ -74,6 +73,18 @@ A configuration Foundry does not support still runs: Foundry logs the step and t
 ```
 
 Foundry detects this while resolving the server args, at the first capture (a MoE dispatcher without `prebuild()`, or with its state still pending) and on `save` at each capture (state created inside the graph capture). A `save` that falls back marks its archive invalid, and a `load` of it also runs natively. Once `load` starts restoring graphs, a Foundry failure is an error.
+
+The following flags and environment variables disable persistence whenever they are set or resolve to on. The decision is made from the configuration, not from what the model ends up using: setting one of them turns persistence off even for a model that never exercises the feature, so do not set them together with `--cuda-graph-persistence`.
+
+- `--enable-unified-memory`
+- `--enable-hierarchical-cache`, `--enable-unified-cache-external-linker`
+- `--is-embedding`
+- `--debug-cuda-graph`
+- `--enable-decoder-swa-bounded-replay`, including where it defaults to on (DeepSeek-V4.1)
+- `SGLANG_ENABLE_CUDA_GRAPH_DEDUP`, including model defaults that turn it on (Muse Spark)
+- `SGLANG_ENABLE_PCIE_IPC_ALLREDUCE`
+
+The server prints `--cuda-graph-persistence does not support <feature>; persistence is disabled and the server initializes natively.`, or the `[Foundry] unsupported at server args` line for a flag that is resolved late.
 
 A memory failure at startup is not a fallback either: the scheduler exits and the log names the cause.
 
