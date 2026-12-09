@@ -360,6 +360,9 @@ class Envs:
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.
     SGLANG_QSA_HIP_SPLITK_DECODE = EnvBool(True)
+    # The same split-K decode on CUDA SM80-SM89 (A100, A10, L4, L40S, RTX 30/40
+    # series), in place of packing the selection for a varlen kernel.
+    SGLANG_QSA_CUDA_SPLITK_DECODE = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
