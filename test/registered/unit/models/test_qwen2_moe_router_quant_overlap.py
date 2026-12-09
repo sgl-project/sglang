@@ -477,9 +477,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                 calls.append((hidden_states, topk_output))
                 return hidden_states
 
-        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(
-            qwen2_moe.Qwen2MoeSparseMoeBlock
-        )
+        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)
         moe.enable_shared_expert_fusion = False
         moe._tiny_router_max_tokens = 0
         moe.gate = lambda x: (x, None)
@@ -490,13 +488,10 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         self.assertIs(out, hs)
         self.assertEqual(len(calls), 1)
 
-
     def test_can_fuse_finalize_gate_guards_a2a_and_torch_compile(self):
         from sglang.srt.layers.moe.topk import TopKOutputFormat
 
-        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(
-            qwen2_moe.Qwen2MoeSparseMoeBlock
-        )
+        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)
         moe.num_experts = 256
         moe.topk = SimpleNamespace(
             topk_config=SimpleNamespace(
@@ -550,9 +545,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             )
 
     def test_gated_shared_expert_skips_folding_under_memory_saver(self):
-        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(
-            qwen2_moe.Qwen2MoeSparseMoeBlock
-        )
+        moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)
         moe._gated_gate_up_weight = None
         moe.shared_expert = SimpleNamespace(
             gate_up_proj=SimpleNamespace(weight=torch.zeros(4, 8, dtype=torch.bfloat16))
