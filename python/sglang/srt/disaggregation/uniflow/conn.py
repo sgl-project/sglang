@@ -57,14 +57,16 @@ from sglang.srt.disaggregation.base.conn import (
     KVTransferDestination,
     StateType,
 )
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
-    AckTarget,
     CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
     KVTransferError,
 )
+from sglang.srt.disaggregation.common.legacy import ABORT_ACK_TAG
+from sglang.srt.disaggregation.common.messages import AckTarget
 from sglang.srt.disaggregation.common.utils import (
     group_concurrent_contiguous,
     pack_int_lists,
@@ -282,6 +284,9 @@ class UniflowKVManager(CommonKVManager):
         # Decode aborts (room -> reason) for rooms with no status. The sender's
         # __init__ consumes early ones; ones arriving after clear() age out.
         self.pending_aborts: OrderedDict[int, str] = OrderedDict()
+        # Room whose puts the worker is issuing, under the condition. A sender
+        # abort leaves telling decode to the worker until those writes end.
+        self._put_room: int | None = None
         self.transfer_timeout_ms = transfer_timeout_ms
         # Prefill puts run on one FIFO worker so the scheduler never blocks on
         # completion. One worker keeps per-room chunk order, confines
@@ -460,7 +465,11 @@ class UniflowKVManager(CommonKVManager):
     def _handle_decode_message(self, msg: list[bytes]) -> None:
         # Common deferred-release ack, not GUARD-framed. Counted only for the
         # generation that currently holds the room's pages.
-        if self.handle_abort_ack_message(msg):
+        if msg and msg[0] == ABORT_ACK_TAG:
+            if self.enable_deferred_decode_kv_release:
+                ack = legacy.parse_abort_ack(msg)
+                if ack is not None:
+                    self.on_abort_ack(ack)
             return
         if not msg or msg[0] != GUARD:
             logger.warning(
@@ -469,16 +478,9 @@ class UniflowKVManager(CommonKVManager):
                 msg[0][:32] if msg else None,
             )
             return
-        parsed = self.parse_kv_status_message(msg)
-        if parsed is None:
-            return
-        room, status, prefill_rank, failure_reason = parsed
-        self.apply_prefill_status(
-            bootstrap_room=room,
-            status=status,
-            prefill_rank=prefill_rank,
-            failure_reason=failure_reason,
-        )
+        status = self.parse_legacy_kv_status(msg)
+        if status is not None:
+            self.apply_kv_status(status)
 
     def build_receiver_registration_message(self) -> list[bytes]:
         payload = json.dumps(
@@ -612,6 +614,17 @@ class UniflowKVManager(CommonKVManager):
                 raise KVTransferError(room, reason)
             info = self.transfer_infos[room]
             return info, self.decode_peer_infos[info.agent_id]
+
+    def _room_notify_targets(self, bootstrap_room: int) -> list[tuple[str, int]]:
+        # One-to-one routing keeps a single TransferInfo per room rather than
+        # the common per-peer dict. While the worker is writing the room, a
+        # decode without deferred release would free pages the puts still
+        # target, so the worker reports the room once its writes end.
+        with self.condition:
+            info = self.transfer_infos.get(bootstrap_room)
+            if info is None or info.is_dummy or self._put_room == bootstrap_room:
+                return []
+            return [(info.endpoint, info.dst_port)]
 
     def update_status_and_clear_transfer(self, room: int, status: KVPoll) -> None:
         with self.condition:
@@ -776,9 +789,12 @@ class UniflowKVManager(CommonKVManager):
             # re-check narrows but does not close that window; only a decode
             # transfer queue that honors
             # SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE keeps the pages
-            # until prefill acks.
-            if self._is_room_stopped(room):
-                return
+            # until prefill acks. A sender abort cannot slip in between: it
+            # either sees the room stopped here or defers its notice to us.
+            with self.condition:
+                if self._is_room_stopped(room):
+                    return
+                self._put_room = room
             dst_kv_indices = info.dst_kv_indices[index_slice]
             if len(dst_kv_indices) != len(kv_indices):
                 raise ValueError(
@@ -803,7 +819,13 @@ class UniflowKVManager(CommonKVManager):
                 is_complete = True
             else:
                 with self.condition:
+                    self._put_room = None
+                    is_stopped = self._is_room_stopped(room)
                     self.update_status(room, KVPoll.Transferring)
+                if is_stopped:
+                    # Stopped during this put; its later chunks are skipped, so
+                    # decode hears it now.
+                    self.mark_transfer_failure(info, KVTransferError(room, "aborted"))
         except UniflowPutError as e:
             # Its writes may still land (only the RDMA tier's shutdown waits for
             # them), so the room is never acked. Shut down before reporting
@@ -817,6 +839,9 @@ class UniflowKVManager(CommonKVManager):
         except Exception as e:
             self.mark_transfer_failure(info, e)
             return
+        finally:
+            with self.condition:
+                self._put_room = None
 
         if is_complete:
             self.mark_transfer_success(info)
