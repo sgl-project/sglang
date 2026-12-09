@@ -107,7 +107,8 @@ def _recv(rid, session_params=None):
 
 class TestRequestClassOverridePoints(CustomTestCase):
     def test_scheduler_builds_every_generation_request_through_the_factory(self):
-        """Plain, session, and unknown-session paths all yield the subclass."""
+        """Plain, session, and unknown-session paths all yield the subclass and
+        keep the --disable-model-stop-tokens policy."""
         enter_scope(self, published_topology())
         live = Session(capacity_of_str_len=0, session_id="live", streaming=True)
         paths = {
@@ -115,18 +116,25 @@ class TestRequestClassOverridePoints(CustomTestCase):
             "session": (SessionParams(id="live"), {"live": live}),
             "unknown-session": (SessionParams(id="gone"), {}),
         }
-        for name, (session_params, sessions) in paths.items():
-            with self.subTest(path=name):
-                queued = []
-                scheduler = _scheduler(sessions, queued)
-                recv = _recv(f"rid-{name}", session_params)
-                # An mm_input_error stops every path right after construction.
-                with get_parallel().override(tp_rank=0):
-                    scheduler.handle_generate_request(recv, mm_input_error="stop")
-                (req,) = queued
-                self.assertIsInstance(req, _TaggedReq)
-                self.assertEqual(req.source_rid, recv.rid)
-                self.assertEqual(req.rid, recv.rid)
+        for disable in (False, True):
+            for name, (session_params, sessions) in paths.items():
+                with (
+                    self.subTest(path=name, disable_model_stop_tokens=disable),
+                    get_context().override_server_args(
+                        disable_model_stop_tokens=disable
+                    ),
+                ):
+                    queued = []
+                    scheduler = _scheduler(sessions, queued)
+                    recv = _recv(f"rid-{name}", session_params)
+                    # An mm_input_error stops every path right after construction.
+                    with get_parallel().override(tp_rank=0):
+                        scheduler.handle_generate_request(recv, mm_input_error="stop")
+                    (req,) = queued
+                    self.assertIsInstance(req, _TaggedReq)
+                    self.assertEqual(req.source_rid, recv.rid)
+                    self.assertEqual(req.rid, recv.rid)
+                    self.assertIs(req.disable_model_stop_tokens, disable)
         dllm_cfg = DllmConfig(
             algorithm="NemotronFastDiffuser",
             algorithm_config={},

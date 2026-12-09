@@ -195,6 +195,7 @@ class Session:
         disagg_mode: Optional[DisaggregationMode] = None,
         req_factory: Callable[..., Req] = Req,
         dllm_config=None,
+        disable_model_stop_tokens: bool = False,
     ):
         assert req.session_params is not None
         session_params = req.session_params
@@ -232,6 +233,7 @@ class Session:
                 disagg_mode=disagg_mode,
                 req_factory=req_factory,
                 dllm_config=dllm_config,
+                disable_model_stop_tokens=disable_model_stop_tokens,
             )
         elif session_params.share_history and not self.streaming:
             abort = True
@@ -318,6 +320,7 @@ class Session:
             disagg_mode=disagg_mode,
             req_factory=req_factory,
             dllm_config=dllm_config,
+            disable_model_stop_tokens=disable_model_stop_tokens,
         )
         if not abort and dllm_config is not None and not self.streaming:
             if dllm_error := dllm_config.validate_request(new_req):
@@ -372,6 +375,7 @@ class Session:
         disagg_mode: Optional[DisaggregationMode],
         req_factory: Callable[..., Req],
         dllm_config=None,
+        disable_model_stop_tokens: bool = False,
     ) -> Req:
         return req_factory(
             rid=req.rid,
@@ -391,6 +395,7 @@ class Session:
             vocab_size=vocab_size,
             dllm_config=dllm_config,
             eos_token_ids=eos_token_ids,
+            disable_model_stop_tokens=disable_model_stop_tokens,
             require_reasoning=req.require_reasoning,
             return_hidden_states=req.return_hidden_states,
             return_routed_experts=req.return_routed_experts,
@@ -490,6 +495,7 @@ class Session:
         disagg_mode: Optional[DisaggregationMode],
         req_factory: Callable[..., Req],
         dllm_config,
+        disable_model_stop_tokens: bool,
     ) -> Req:
         """A sessionless request that continues from a finished turn
         (`_fork_point`) with a copy of the session's tokens and its own view of
@@ -525,6 +531,7 @@ class Session:
             disagg_mode=disagg_mode,
             req_factory=req_factory,
             dllm_config=dllm_config,
+            disable_model_stop_tokens=disable_model_stop_tokens,
         )
         new_req.tokenizer = tokenizer
         if abort_message is not None:

@@ -25,6 +25,8 @@ def _req(num, output_ids=(), **sampling_params):
         sampling_params=SamplingParams(**sampling_params),
         eos_token_ids=None,
         tokenizer=SimpleNamespace(eos_token_id=None, additional_stop_token_ids=None),
+        disable_model_stop_tokens=False,
+        grammar=None,
     )
 
 
@@ -83,6 +85,32 @@ class TestMinNewTokens(CustomTestCase):
             blocked[0].nonzero().flatten().tolist(), [0, 5, VOCAB_SIZE - 1]
         )
         self.assertFalse(blocked[1].any())
+
+    def test_model_stop_tokens_blocked_only_when_they_stop(self):
+        """With disable_model_stop_tokens the model's EOS ids are not blocked,
+        unless a grammar is attached: grammar completion still ends on EOS."""
+        cases = [
+            (False, None, [2, 3, 4, 5]),
+            (True, None, [5]),
+            (True, object(), [2, 3, 4, 5]),
+        ]
+        for disable, grammar, expected in cases:
+            with self.subTest(disable=disable, grammar=grammar is not None):
+                pool = _pool()
+                req = _req(1, min_new_tokens=3, stop_token_ids=[5])
+                req.eos_token_ids = {2}
+                req.tokenizer = SimpleNamespace(
+                    eos_token_id=3, additional_stop_token_ids={4}
+                )
+                req.disable_model_stop_tokens = disable
+                req.grammar = grammar
+                _admit(pool, req)
+
+                additive, _ = build_penalty_rows([req], pool).logit_penalties()
+
+                self.assertEqual(
+                    torch.isneginf(additive[0]).nonzero().flatten().tolist(), expected
+                )
 
 
 class TestHistory(CustomTestCase):
