@@ -268,7 +268,14 @@ _DEFERRED_ALLOCATION_STATE_TYPES = frozenset(
 )
 
 
-def check_deferred_allocation_state_types(state_types) -> None:
+def check_deferred_allocation_state_types(
+    state_types, prefill_pp_size: int = 1
+) -> None:
+    """Refuse pools the prefill_complete policy cannot serve.
+
+    prefill_pp_size is the pipeline-stage count of a prefill worker, and 1 for
+    a decode worker.
+    """
     unsupported = [
         str(getattr(state, "value", state))
         for state in state_types
@@ -278,6 +285,22 @@ def check_deferred_allocation_state_types(state_types) -> None:
         raise ValueError(
             "prefill_complete supports full-attention, DSA and MiniMax sparse KV "
             f"pools only; unsupported state: {', '.join(sorted(set(unsupported)))}"
+        )
+    # The decode worker this policy requires has one pipeline stage, so it
+    # registers the index-K state whenever the model has a sparse layer. A
+    # prefill stage without one registers a different state list, and the state
+    # handshake refuses the pair on the first request.
+    if (
+        prefill_pp_size > 1
+        and StateType.MINIMAX_DENSE_KV in state_types
+        and StateType.MINIMAX_INDEX_K not in state_types
+    ):
+        raise ValueError(
+            "prefill_complete cannot serve a prefill pipeline stage that holds "
+            "only dense MiniMax layers: its state pools do not match the "
+            "single-stage decode worker this policy requires. Change the layer "
+            "partition so every pipeline stage has a sparse layer, or use one "
+            "pipeline stage."
         )
 
 
@@ -476,7 +499,14 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            check_deferred_allocation_state_types(args.state_types)
+            check_deferred_allocation_state_types(
+                args.state_types,
+                prefill_pp_size=(
+                    self.pp_size
+                    if disaggregation_mode == DisaggregationMode.PREFILL
+                    else 1
+                ),
+            )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()

@@ -70,7 +70,8 @@ for transfer.
 
 The option does not support staging buffers, runtime PD role switching,
 encoder disaggregation, decoupled speculation, HiSparse, decode radix cache, decode
-HiCache, or auxiliary state pools other than DSA and MiniMax sparse. Prefill HiCache is limited to L2 with
+HiCache, or auxiliary state pools other than DSA and MiniMax sparse. With pipeline-parallel
+prefill, every stage of a MiniMax sparse model must hold a sparse layer. Prefill HiCache is limited to L2 with
 `write_back` and no storage backend. Unsupported configurations fail validation.
 
 All communicating workers must use the same revision and enable the same policy. This
