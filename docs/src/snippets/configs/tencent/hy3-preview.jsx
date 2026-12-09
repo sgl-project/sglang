@@ -78,6 +78,7 @@ export const config = {
   cells: [
     ...nvidia.map(({ hw, tp, blackwell }) => ({
       match: { hw },
+      nnodes: 1,
       verified: false,
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -91,6 +92,7 @@ export const config = {
     })),
     {
       match: { hw: "xeon" },
+      nnodes: 1,
       verified: false,
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -104,6 +106,7 @@ export const config = {
     },
     {
       match: { hw: "a3" },
+      nnodes: 1,
       verified: true,
       warn: "One Atlas 800I A3 server: 8 cards, 16 devices, 64 GB per device. Set MODEL_PATH to your local Hy3 preview directory. See [Ascend setup](#ascend-setup).",
       env: [
