@@ -1994,6 +1994,7 @@ class PreshardedModelLoader(DefaultModelLoader):
 
         from sglang.srt.layers.dp_attention import get_moe_cp_size
         from sglang.srt.layers.moe.utils import (
+            MoeRunnerBackend,
             get_moe_a2a_backend,
             get_moe_runner_backend,
         )
@@ -2022,7 +2023,8 @@ class PreshardedModelLoader(DefaultModelLoader):
             # layout revision even when Triton is selected via a backend fallback.
             shard_config["modelopt_fp8_moe_layout_version"] = 1
         a2a_backend = get_moe_a2a_backend()
-        if get_moe_runner_backend().is_flashinfer_cutedsl() and (
+        runner_backend = get_moe_runner_backend()
+        if runner_backend.is_flashinfer_cutedsl() and (
             a2a_backend.is_none() or a2a_backend.is_flashinfer()
         ):
             from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
@@ -2034,6 +2036,11 @@ class PreshardedModelLoader(DefaultModelLoader):
             shard_config["flashinfer_cutedsl_swap_ab"] = use_cutedsl_moe_swap_ab(
                 target_device or torch.device(current_platform.device_type)
             )
+        elif runner_backend == MoeRunnerBackend.LORA_CUTEDSL:
+            # Presharded files store post-processed scales; equal shapes do not
+            # distinguish raw canonical scales from in-place swizzled atoms.
+            # Name the swizzled families so adding MXFP4/MXFP8 later bumps the key.
+            shard_config["lora_cutedsl_swizzled_blockscale"] = "nvfp4"
         return shard_config
 
     @staticmethod
@@ -3396,6 +3403,16 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config, quant_config)
+
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
+
+        if get_moe_runner_backend() == MoeRunnerBackend.LORA_CUTEDSL:
+            # A receiver skips weight prep; its parameters must match the seed's.
+            from sglang.srt.lora.moe.quant_info import (
+                bind_swizzled_blockscales_on_receiver,
+            )
+
+            bind_swizzled_blockscales_on_receiver(model)
 
         if (
             load_config.remote_instance_weight_loader_backend
