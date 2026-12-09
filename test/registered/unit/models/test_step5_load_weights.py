@@ -57,6 +57,16 @@ class TestStep5LoadWeights(CustomTestCase):
                 ]
             )
 
+    def test_cold_load_of_a_stored_fused_projection_passes(self):
+        model, shards = _step5_with_fused_qkv()
+        model.model.layers[0].self_attn.qkv_proj.weight.weight_loader = (
+            lambda param, weight, shard=None: shards.append(shard)
+        )
+        model.load_weights(
+            [("model.layers.0.self_attn.qkv_proj.weight", torch.ones(3, 4))]
+        )
+        self.assertEqual(shards, [None])
+
     def test_updates_after_a_full_load_may_send_a_subset(self):
         model = _step5_with_norm_and_head()
         model.load_weights(

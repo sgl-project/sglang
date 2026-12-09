@@ -3,6 +3,7 @@
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import _register_for, resolving_view
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import get_platform
 
 
@@ -25,7 +26,7 @@ def _validate_features(cfg: Any, *, page_size: int) -> None:
         raise ValueError("Step5 does not support --enable-eplb yet")
     if cfg.moe_dense_tp_size not in (None, cfg.tp_size):
         raise ValueError("Step5 requires --moe-dense-tp-size to match --tp-size")
-    if cfg.cuda_graph_backend_prefill == "full":
+    if cfg.cuda_graph_config.prefill.backend == Backend.FULL:
         raise ValueError("Step5 does not support --cuda-graph-backend-prefill full yet")
     if cfg.page_size not in (None, page_size):
         raise ValueError(f"Step5 requires --page-size {page_size}")

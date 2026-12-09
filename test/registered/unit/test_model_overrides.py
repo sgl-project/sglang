@@ -1789,7 +1789,9 @@ class TestStep5Overrides(CustomTestCase):
                 "enable_eplb": False,
                 "tp_size": 4,
                 "moe_dense_tp_size": None,
-                "cuda_graph_backend_prefill": None,
+                "cuda_graph_config": SimpleNamespace(
+                    prefill=SimpleNamespace(backend="breakable")
+                ),
                 "language_model_only": True,
                 "page_size": None,
                 "boundary_reduction": "auto",
@@ -1825,8 +1827,11 @@ class TestStep5Overrides(CustomTestCase):
 
     def test_full_prefill_graph_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "--cuda-graph-backend-prefill"):
-            self._overrides(cuda_graph_backend_prefill="full")
-        self._overrides(cuda_graph_backend_prefill="breakable")
+            self._overrides(
+                cuda_graph_config=SimpleNamespace(
+                    prefill=SimpleNamespace(backend="full")
+                )
+            )
 
     def test_vl_checkpoint_requires_language_model_only(self):
         with self.assertRaisesRegex(ValueError, "--language-model-only"):

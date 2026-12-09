@@ -156,7 +156,7 @@ export const config = {
     },
 
     hicache: {
-      showWhen: (base) => base.parallel !== "main",
+      showWhen: (base) => base.hicache === "on",
       backends: [
         { id: null,       label: "Auto" },
         { id: "file",     label: "File" },

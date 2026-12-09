@@ -858,9 +858,10 @@ class Step5ForCausalLM(nn.Module):
             if shard is None:
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, weight)
+                loaded_shards.setdefault(target, set()).update(_required_shards(target))
             else:
                 param.weight_loader(param, weight, shard)
-            loaded_shards.setdefault(target, set()).add(shard)
+                loaded_shards.setdefault(target, set()).add(shard)
         if not self._checkpoint_loaded:
             missing = []
             for name in params_dict:
