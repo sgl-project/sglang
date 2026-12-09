@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 import time
@@ -1002,6 +1003,20 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             return None
         return normalized
 
+    def _tokenize_image_prompt(
+        self, input_text, *, image_count: int, add_special_tokens: Optional[bool]
+    ) -> Optional[list[int]]:
+        normalized_text = self._normalize_prompt_for_fast_path(
+            input_text, expected_image_count=image_count
+        )
+        if not isinstance(normalized_text, str):
+            return normalized_text
+        if add_special_tokens is None:
+            return self._tokenizer.encode(normalized_text)
+        return self._tokenizer.encode(
+            normalized_text, add_special_tokens=add_special_tokens
+        )
+
     @lru_cache(maxsize=256)
     def _cached_image_prompt_template(
         self,
@@ -1275,20 +1290,26 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             if self.mm_preprocess_cache.enabled
             else self.prepare_media_artifacts_without_cache
         )
-        artifacts = await prepare_artifacts(
-            image_data, content_hashes=getattr(request_obj, "mm_content_hashes", None)
-        )
-        composed = self.compose_image_artifacts(
+        # A multi-turn prompt takes tens of milliseconds to tokenize;
+        # do it in a thread while the images are loaded and preprocessed.
+        prompt_ids_future = self.io_executor.submit(
+            self._tokenize_image_prompt,
             input_text,
-            artifacts,
+            image_count=len(image_data),
             add_special_tokens=(
                 request_obj.embedding_add_special_tokens
                 if isinstance(request_obj, EmbeddingReqInput)
                 else None
             ),
         )
-        if composed is not None:
-            return composed
+        artifacts = await prepare_artifacts(
+            image_data, content_hashes=getattr(request_obj, "mm_content_hashes", None)
+        )
+        prompt_ids = await asyncio.wrap_future(prompt_ids_future)
+        if prompt_ids is not None:
+            composed = self.compose_image_artifacts(prompt_ids, artifacts)
+            if composed is not None:
+                return composed
         return await self._process_mm_data_uncached(
             image_data, input_text, request_obj, *args, **kwargs
         )

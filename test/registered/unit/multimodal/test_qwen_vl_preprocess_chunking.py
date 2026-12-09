@@ -1,10 +1,15 @@
-"""Unit tests for Qwen-VL image preprocessing (GPU chunking) and the pixel transport dtype."""
+"""Unit tests for Qwen-VL image preprocessing (GPU chunking), the pixel transport dtype
+and where the prompt of an image request is tokenized."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
+import asyncio
+import re
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -312,6 +317,68 @@ class TestPixelValuesTransportDtype(CustomTestCase):
         sees only cuda:0, whatever --base-gpu-id says."""
         proc = self._bind(base_gpu_id=1, device_sms=[90])
         self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
+
+
+IMAGE_TOKEN = "<|vision_start|><|image_pad|><|vision_end|>"
+
+
+class TestImagePromptTokenization(CustomTestCase):
+    def test_prompt_is_tokenized_in_a_thread_while_images_are_prepared(self):
+        """A long prompt takes tens of milliseconds to tokenize:
+        on the event loop, after the image work, every request waits that long."""
+        loop_threads = []
+        encode_threads = []
+        composed_prompts = []
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            loop_threads.append(threading.current_thread())
+            encode_started = asyncio.Event()
+
+            def encode(text):
+                encode_threads.append(threading.current_thread())
+                loop.call_soon_threadsafe(encode_started.set)
+                return [7, 8, 9]
+
+            async def prepare(image_data, *, content_hashes=None):
+                await asyncio.wait_for(encode_started.wait(), timeout=5)
+                return ["artifact"]
+
+            def compose(prompt, artifacts):
+                composed_prompts.append(prompt)
+                return "composed"
+
+            processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+            processor.mm_preprocess_cache = SimpleNamespace(enabled=False)
+            processor.uses_media_artifacts_without_cache = True
+            processor._tokenizer = SimpleNamespace(encode=encode)
+            processor.mm_tokens = SimpleNamespace(
+                image_token=IMAGE_TOKEN,
+                image_token_regex=re.compile(re.escape(IMAGE_TOKEN) + "|<image>"),
+            )
+            processor.io_executor = ThreadPoolExecutor(max_workers=1)
+            request = SimpleNamespace(
+                video_data=None, audio_data=None, mm_content_hashes=None
+            )
+            try:
+                with (
+                    patch.object(
+                        processor, "prepare_media_artifacts_without_cache", prepare
+                    ),
+                    patch.object(processor, "compose_image_artifacts", compose),
+                ):
+                    return await processor.process_mm_data_async(
+                        image_data=["image"],
+                        input_text=f"look {IMAGE_TOKEN}",
+                        request_obj=request,
+                    )
+            finally:
+                processor.io_executor.shutdown(wait=False)
+
+        self.assertEqual(asyncio.run(run()), "composed")
+        self.assertEqual(len(encode_threads), 1)
+        self.assertIsNot(encode_threads[0], loop_threads[0])
+        self.assertEqual(composed_prompts, [[7, 8, 9]])
 
 
 if __name__ == "__main__":
