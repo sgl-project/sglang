@@ -1,6 +1,7 @@
 import json
 import logging
 import math
+import re
 from typing import List, Optional
 
 from sglang.srt.entrypoints.openai.protocol import Tool
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 TOOL_CALL_START = "<|tool_call>"
 TOOL_CALL_END = "<tool_call|>"
 STRING_DELIM = '<|"|>'
+_VALUE_BOUNDARY = re.compile(r"[:{}\[\]]|" + re.escape(STRING_DELIM))
 
 
 def _skip_delimited_string(text: str, pos: int) -> int:
@@ -116,7 +118,9 @@ def _parse_gemma4_array(arr_str: str) -> list:
         # Bare value
         else:
             val_start = i
-            while i < n and arr_str[i] not in (",", "]"):
+            # The enclosing brackets are already stripped. A stray closing
+            # bracket can belong to a malformed bare element.
+            while i < n and arr_str[i] != ",":
                 i += 1
             items.append(_parse_gemma4_value(arr_str[val_start:i]))
 
@@ -210,6 +214,11 @@ def _parse_gemma4_args(args_str: str) -> dict:
             val_start = i
             while i < n and args_str[i] not in (",", "}", "]"):
                 i += 1
+            if i < n and args_str[i] == ",":
+                # A lone closing delimiter can mark a string containing commas.
+                boundary = _VALUE_BOUNDARY.search(args_str, val_start)
+                if boundary is not None and boundary.group() == STRING_DELIM:
+                    i = max(i, boundary.end())
             result[key] = _parse_gemma4_value(args_str[val_start:i])
 
     return result
