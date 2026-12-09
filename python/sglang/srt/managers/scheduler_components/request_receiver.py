@@ -25,6 +25,7 @@ from sglang.srt.managers.io_struct import (
     AbortReq,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
+    CheckpointReqInput,
     FlushCacheReqInput,
     MMInputsProcessError,
     TokenizedEmbeddingReqInput,
@@ -388,7 +389,10 @@ class SchedulerRequestReceiver:
                     BatchTokenizedEmbeddingReqInput,
                     AbortReq,
                 ),
-            ) or (isinstance(req, FlushCacheReqInput) and req.pp_probe):
+            ) or (
+                isinstance(req, (FlushCacheReqInput, CheckpointReqInput))
+                and req.pp_probe
+            ):
                 work_reqs.append(req)
             else:
                 control_reqs.append(req)

@@ -5,8 +5,9 @@ import time
 import unittest
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait
+from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
@@ -104,6 +105,7 @@ def make_linker(store, *, num_layers, layer_group, threads, pools):
     linker.pools = pools
     linker.storage = FakeStorage(store)
     linker.layer_done_counter = RecordingCounter(num_layers)
+    linker.staging = None
     return linker
 
 
@@ -403,6 +405,34 @@ class TestLoadFence(CustomTestCase):
                     self.assertEqual(events, ["indices"] + ["build"] * 3)
                     self.assertEqual(store.calls, [])
                     self.assertEqual(linker.layer_done_counter.order, [])
+
+
+class TestOffloadOrder(CustomTestCase):
+    def test_offloads_with_nothing_to_write_ack_after_earlier_offloads(self):
+        """An offload with nothing to write on this rank used to ACK before earlier
+        queued offloads, so the cross-rank count released nodes still being written."""
+        linker = object.__new__(MooncakeDirectLinker)
+        linker.offload_queue, linker.offload_results = Queue(), Queue()
+        linker.offload_pools = {PoolName.MAMBA}
+        linker.page_size, linker.stats = 1, {"offload": 0}
+        linker.freeze_gc_once = lambda: None
+        linker.record_transfer_ready = lambda: SimpleNamespace(synchronize=lambda: None)
+        linker.pool_group = SimpleNamespace(
+            resolve_transfers=lambda transfers, allow_partial: transfers
+        )
+        linker.storage = MagicMock()
+        linker.storage.batch_set_v2.return_value = {PoolName.MAMBA: [False]}
+        kv = PoolTransfer(PoolName.KV, keys=["k"])
+        mamba = PoolTransfer(PoolName.MAMBA, keys=["k"])
+        self.assertTrue(linker.offload([kv, mamba]))
+        self.assertTrue(linker.offload([kv]))
+        self.assertEqual(linker.offload_results.qsize(), 0)
+        linker.offload_queue.put(None)
+        linker.offload_thread_func()
+        self.assertEqual(
+            [linker.pop_completed_offload() for _ in range(2)], [False, True]
+        )
+        linker.storage.batch_set_v2.assert_called_once_with([mamba], None)
 
 
 class TestPPLookup(CustomTestCase):
