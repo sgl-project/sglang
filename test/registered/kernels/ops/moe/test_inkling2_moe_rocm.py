@@ -112,6 +112,103 @@ def test_expert_gemm(fmt, tokens, nexp, num_experts, n, k):
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("k", [2304, 1152])
+def test_gfx115_row_gemv_routing_and_accuracy(fmt, k):
+    """One-row schedules must preserve local-expert indexing and duplicate rows."""
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+
+    torch.manual_seed(k)
+    nexp, n, num_experts, top_k, start = 16, 2304, 64, 8, 16
+    if fmt == "nvfp4":
+        w = torch.randint(0, 256, (nexp, n, k // 2), device="cuda", dtype=torch.uint8)
+        s = (torch.rand(nexp, n, k // 16, device="cuda") * 2 + 0.25).to(
+            torch.float8_e4m3fn
+        )
+    else:
+        w = (torch.randn(nexp, n, k, device="cuda") * 8).to(torch.float8_e4m3fn)
+        s = torch.randint(
+            120, 130, (nexp, n, k // 32), device="cuda", dtype=torch.uint8
+        )
+    x = torch.randn(1, k, device="cuda", dtype=torch.bfloat16) * 2
+    xq = (
+        experts_sm90.fake_quantize(x, experts_hip.activation_dtype(w.dtype))[0]
+        if fmt == "nvfp4"
+        else experts_sm90.fake_quantize_mxfp8(x)
+    )
+    wd = _dequant(w, s)
+    cfg = experts_hip.GemmConfig(1, 64, 128, 3, 4, 1)
+    cases = [
+        [start + i for i in range(top_k)],
+        [start] * top_k,
+        [start] * 4 + [start + 1] * 2 + [start + 2, start + 3],
+    ]
+    for experts in cases:
+        ids = torch.tensor([experts], dtype=torch.int32, device="cuda")
+        flat = ids.flatten()
+        route = experts_hip.route(flat, start, nexp, num_experts, block_m=1)
+
+        def run():
+            parts = experts_hip.expert_gemm(
+                xq,
+                w,
+                s,
+                route,
+                n,
+                top_k,
+                torch.float32,
+                flat.numel(),
+                num_experts=num_experts,
+                config=cfg,
+            )
+            return _sum_splits(parts, torch.float32)
+
+        out = run()
+        ref = torch.stack([xq.double()[0] @ wd[e - start].T for e in experts])
+        assert _rel(out, ref) < (1e-7 if fmt == "nvfp4" else 1e-6)
+        assert torch.equal(run(), out)
+
+
+def test_gfx115_row_gemv_config_gate(monkeypatch):
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+
+    monkeypatch.setattr(experts_hip, "use_gfx115_kernels", lambda: True)
+    assert experts_hip.default_config(8, 64, width=2304, out_size=2304).bm == 1
+    assert experts_hip.default_config(8, 64, width=1152, out_size=2304).bm == 1
+    assert experts_hip.default_config(9, 64, width=2304, out_size=2304).bm == 16
+    assert experts_hip.default_config(8, 64, width=1024, out_size=512).bm == 16
+    monkeypatch.setattr(experts_hip, "use_gfx115_kernels", lambda: False)
+    assert experts_hip.default_config(8, 64, width=2304, out_size=2304).bm == 16
+
+
+def test_hip_model_configs_share_route_block_m(monkeypatch):
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+    from sglang.srt.models.inkling_common import inkling2_moe_hip
+
+    class FakeExperts:
+        num_global_experts = 128
+        w13_weight = torch.empty(1, 2304, 1152, dtype=torch.uint8)
+        w2_weight = torch.empty(1, 2304, 576, dtype=torch.uint8)
+        output_sizes = {"w13": 2304, "w2": 2304}
+
+        @staticmethod
+        def in_mfma_order(_name):
+            return False
+
+    monkeypatch.setattr(experts_hip, "use_gfx115_kernels", lambda: True)
+    block_m, cfg13, cfg2 = inkling2_moe_hip._expert_configs(FakeExperts(), 8)
+    assert block_m == 1 and (cfg13.bm, cfg2.bm) == (1, 1)
+
+    FakeExperts.output_sizes = {"w13": 512, "w2": 512}
+    block_m, cfg13, cfg2 = inkling2_moe_hip._expert_configs(FakeExperts(), 8)
+    assert block_m == 16 and cfg13 is None and cfg2 is None
+
+    FakeExperts.output_sizes = {"w13": 2304, "w2": 2304}
+    block_m, cfg13, cfg2 = inkling2_moe_hip._expert_configs(FakeExperts(), 24)
+    assert block_m == 16 and cfg13 is None and cfg2 is None
+
+
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 @pytest.mark.parametrize("tokens", [1, 40])
 def test_consumers_sum_split_k_partials(fmt, tokens):
     """The SwiGLU and combine kernels sum expert_gemm's split-K partials in split order:
