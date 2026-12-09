@@ -616,7 +616,8 @@ class TestMiniMaxH3CheckpointFilter(unittest.TestCase):
     def test_host_constrained_dense_language_weight_keeps_checkpoint_storage(self):
         self._check_language_checkpoint(map_text_layers=True)
 
-    def _check_language_checkpoint(self, *, map_text_layers):
+    @staticmethod
+    def _language_encoder(*, map_text_layers):
         encoder = MiniMaxH3Qwen3VLEncoder.__new__(MiniMaxH3Qwen3VLEncoder)
         torch.nn.Module.__init__(encoder)
         encoder.selected_lm_layer = 50
@@ -630,6 +631,42 @@ class TestMiniMaxH3CheckpointFilter(unittest.TestCase):
         layer.self_attn.qkv_proj = torch.nn.Module()
         layer.self_attn.qkv_proj.q_proj = torch.nn.Linear(2, 2, bias=False)
         encoder.model.language_model.layers = torch.nn.ModuleList([layer])
+        return encoder, layer
+
+    def test_live_update_hands_a_mapped_projection_the_checkpoint_tensor(self):
+        # the manager keeps the tensor it is given, so a file-mapped layer stays
+        # mapped only if the update passes the checkpoint's own tensor
+        from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+            _load_weights_into_module,
+        )
+
+        encoder, _ = self._language_encoder(map_text_layers=True)
+        target_name = "model.language_model.layers.0.self_attn.qkv_proj.q_proj.weight"
+        received = {}
+
+        def update_cpu_weights(weights):
+            received.update(weights)
+            return set(weights)
+
+        encoder.layerwise_offload_managers = [
+            SimpleNamespace(
+                enabled=True,
+                get_cpu_weight={target_name: torch.zeros(2, 2)}.get,
+                cpu_weight_is_writable=lambda name: False,
+                update_cpu_weights=update_cpu_weights,
+            )
+        ]
+        source = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+
+        _load_weights_into_module(
+            encoder, iter([("model.layers.0.self_attn.q_proj.weight", source)])
+        )
+
+        self.assertEqual(set(received), {target_name})
+        self.assertIs(received[target_name], source)
+
+    def _check_language_checkpoint(self, *, map_text_layers):
+        encoder, layer = self._language_encoder(map_text_layers=map_text_layers)
         source = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
 
         loaded = encoder.load_weights(

@@ -25,6 +25,7 @@ from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLModel
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
     SrtTextWeightLoader,
+    srt_text_param_name,
 )
 from sglang.multimodal_gen.runtime.weights.source import (
     materialize_weight,
@@ -450,6 +451,18 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
                 f"expected {expected_shape}"
             )
         return hidden
+
+    def checkpoint_parameter_name(self, name: str, params: Mapping) -> str | None:
+        """The parameter of ``params`` a checkpoint tensor fills whole, or None
+        when it is a shard of one: a live update hands such a tensor over as it
+        is, so a file-mapped text layer stays mapped as at startup."""
+        name = _map_checkpoint_name(name)
+        if not self.should_materialize_checkpoint_weight(name):
+            return None
+        if not name.startswith("model.language_model."):
+            return name
+        target, shard_id = srt_text_param_name(params, name)
+        return target if shard_id is None else None
 
     def load_weights(
         self,

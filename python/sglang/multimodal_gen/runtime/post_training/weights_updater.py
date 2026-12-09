@@ -229,8 +229,10 @@ def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
     shards, TP partitioning and derived weights such as a copied tied head match
     a fresh load.
 
-    A tensor with a parameter's own name, local shape and dtype is this rank's
-    value of it, and is copied as other modules copy it. Every tensor is checked
+    A tensor with a parameter's own name, or a checkpoint name the module's
+    ``checkpoint_parameter_name`` resolves to a parameter it fills whole, and
+    that parameter's local shape and dtype is this rank's value of it, and is
+    copied as other modules copy it. Every tensor is checked
     against shape-only parameters before anything is written; the parameters
     are then written a group at a time, a group being the parameters some
     tensors fill together, so at most one group's read-only host values are
@@ -239,12 +241,21 @@ def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
     entries = list(weights_iter)
     check = _UpdateTargets(module, shape_only=True)
     whole_only = getattr(module, "updates_need_full_tensor", frozenset())
+    param_name = getattr(module, "checkpoint_parameter_name", None)
     local: set[int] = set()
     writes: list[tuple[int, set[int]]] = []
     for index, (name, tensor) in enumerate(entries):
-        if name not in whole_only and check.is_local_value(name, tensor):
+        target = (
+            name if name in check or param_name is None else param_name(name, check)
+        )
+        if (
+            target is not None
+            and target not in whole_only
+            and check.is_local_value(target, tensor)
+        ):
             local.add(index)
-            writes.append((index, {check.param_id(name)}))
+            entries[index] = (target, tensor)
+            writes.append((index, {check.param_id(target)}))
             continue
         check.read.clear()
         try:
