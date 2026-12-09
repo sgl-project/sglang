@@ -199,6 +199,31 @@ class TestCheckpointWarmup(CustomTestCase):
         with mock.patch("sglang.srt.runtime_context.get_platform", lambda: discrete):
             self.assertTrue(_REAL_GPU_HAS_DEDICATED_MEMORY())
 
+    def test_read_buffers_are_capped_and_budgeted(self):
+        """Each reader's buffer is at most its shard's size, and live buffers count in the budget."""
+        for name in os.listdir(self.dir):
+            os.unlink(os.path.join(self.dir, name))
+        shard_bytes = 4096
+        for i in range(8):
+            with open(os.path.join(self.dir, f"{i}.safetensors"), "wb") as f:
+                f.write(b"x" * shard_bytes)
+        needed = 2 * 8 * shard_bytes
+        headroom = "sglang.srt.mem_cache.host_memory.host_memory_headroom_bytes"
+        for room, started in ((2 * needed, True), (2 * needed - 1, False)):
+            with self.subTest(room=room), mock.patch(headroom, lambda: room):
+                self.assertEqual(self._start(), started)
+
+        allocated = []
+        real_bytearray = bytearray
+
+        def spy(size):
+            allocated.append(size)
+            return real_bytearray(size)
+
+        with mock.patch.object(cw, "bytearray", spy, create=True):
+            cw._read_through(os.path.join(self.dir, "0.safetensors"), threading.Event())
+        self.assertEqual(allocated, [shard_bytes])
+
     def test_readers_are_daemon_threads(self):
         """Readers must not hold up interpreter exit after a failed start."""
         gate = threading.Event()

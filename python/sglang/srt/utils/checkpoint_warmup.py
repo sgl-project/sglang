@@ -115,9 +115,10 @@ def _read_through(path: str, cancel: threading.Event) -> None:
     # blocking the open; the fstat check then refuses anything but a regular file.
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     with os.fdopen(fd, "rb", buffering=0) as f:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
             return
-        buffer = bytearray(_BLOCK_BYTES)
+        buffer = bytearray(min(_BLOCK_BYTES, info.st_size))
         while not cancel.is_set() and f.readinto(buffer):
             pass
 
@@ -152,7 +153,9 @@ def _start_checkpoint_warmup(model_path: str) -> bool:
     mounts = _mount_table()
     if any(_is_shared_filesystem(_filesystem_type(p, mounts)) for p in shards):
         return False
-    total = sum(os.path.getsize(path) for path in shards)
+    sizes = [os.path.getsize(path) for path in shards]
+    num_readers = min(_NUM_READERS, len(shards))
+    total = sum(sizes) + _reader_buffer_bytes(sizes, num_readers)
     # TODO(yz-wqf): warm the first shards that fit (loader order) and mlock them,
     # or pin a shared workspace for copy-engine loads; today it is all or nothing.
     if total > host_memory_headroom_bytes() * _MAX_FRACTION_OF_AVAILABLE_MEMORY:
@@ -167,11 +170,17 @@ def _start_checkpoint_warmup(model_path: str) -> bool:
     atexit.register(cancel.set)
     threading.Thread(
         target=_start_readers,
-        args=(pending, cancel, min(_NUM_READERS, len(shards))),
+        args=(pending, cancel, num_readers),
         name="checkpoint-warmup-start",
         daemon=True,
     ).start()
     return True
+
+
+def _reader_buffer_bytes(sizes: list[int], num_readers: int) -> int:
+    """Most read-buffer memory live at once: the largest buffers, one per reader."""
+    buffers = sorted((min(_BLOCK_BYTES, size) for size in sizes), reverse=True)
+    return sum(buffers[:num_readers])
 
 
 def _gpu_has_dedicated_memory() -> bool:
