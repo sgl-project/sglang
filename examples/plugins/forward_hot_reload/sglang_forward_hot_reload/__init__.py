@@ -22,6 +22,7 @@ ENABLE_ENV = "SGLANG_FORWARD_HOT_RELOAD"
 RPC_METHOD_TO_HANDLER = {
     "plugin_forward_hot_reload": "hot_reload_forward",
     "plugin_restore_forward": "restore_forward",
+    "plugin_set_recapture_shapes": "set_recapture_shapes",
 }
 RPCS = tuple(RPC_METHOD_TO_HANDLER)
 HOOK_TARGET = "sglang.srt.managers.scheduler.Scheduler.handle_rpc_request"
@@ -137,3 +138,20 @@ def restore_forward(engine) -> dict:
     result's ``calls`` holds each rank's calls of the candidate while it served.
     """
     return _call(engine, "plugin_restore_forward")
+
+
+def set_recapture_shapes(engine, decode_bs: list[int] | None = None) -> dict:
+    """Capture decode graphs only at ``decode_bs`` from now on.
+
+    ``decode_bs`` must be some of the batch sizes the engine launched with; the
+    original forward is recaptured at them at once, and every later swap and
+    restore uses them, which makes each faster. A batch replays the next larger
+    captured size (or runs eager above the largest), so the sizes should cover
+    the batches being measured. ``None`` goes back to the launch configuration.
+    The result's ``decode_bs`` is what the decode runner captured.
+    """
+    return _call(
+        engine,
+        "plugin_set_recapture_shapes",
+        decode_bs=None if decode_bs is None else [int(size) for size in decode_bs],
+    )

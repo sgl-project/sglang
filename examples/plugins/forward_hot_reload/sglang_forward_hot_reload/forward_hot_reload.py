@@ -33,6 +33,10 @@ restore's teardown has run.
 
 A recapture captures custom all-reduce through its init-time input buffer (see
 ``custom_allreduce``), so an engine can recapture without a limit.
+
+``set_recapture_shapes`` limits every later recapture to some of the decode
+batch sizes the engine launched with, which shortens each swap and restore; a
+batch then replays the next larger captured size, or runs eager above them.
 """
 
 import contextlib
@@ -60,6 +64,8 @@ from .prefill_recapture import (
 from .process_state_guard import ProcessStateGuard
 
 ORIGINAL = "original"
+# The decode batch sizes a swap captures when it does not name them: the slot's.
+_SLOT_SHAPES = object()
 BUILD_TIMEOUT_ENV = "SGLANG_FORWARD_HOT_RELOAD_BUILD_TIMEOUT_S"
 DEFAULT_BUILD_TIMEOUT_S = 60.0
 CAPTURE_EXIT_TIMEOUT_ENV = "SGLANG_FORWARD_HOT_RELOAD_CAPTURE_EXIT_TIMEOUT_S"
@@ -76,6 +82,12 @@ def _parallel():
     from sglang.srt.runtime_context import get_parallel
 
     return get_parallel()
+
+
+def _graph_config():
+    from sglang.srt.runtime_context import get_exec
+
+    return get_exec().graph.cuda_graph_config
 
 
 def parameter_layout(model) -> tuple:
@@ -116,6 +128,10 @@ class ForwardSlot:
         self.original_layer_forward = None
         self.prefill_backend = None
         self.active_prefill_graphs = False
+        # The decode batch sizes every recapture captures; None keeps the
+        # engine's configuration. launch_decode_bs is that configuration.
+        self.decode_bs = None
+        self.launch_decode_bs = None
         self.calls = _no_calls()
 
 
@@ -190,17 +206,38 @@ def _has_prefill_graph(runner) -> bool:
     return graph not in (None, getattr(runner, "eager_runner", None))
 
 
-def _recapture(runner, *, prefill_backend=None) -> None:
+@contextlib.contextmanager
+def _decode_batch_sizes(decode_bs):
+    """Capture the decode graphs at ``decode_bs`` while open, by setting the
+    configuration the decode runner reads, as the PD role switch's
+    ModelRunner.ensure_decode_cuda_graphs() does; None keeps it."""
+    if decode_bs is None:
+        yield
+        return
+    config = _graph_config()
+    configured = config.decode.bs
+    config.decode.bs = list(decode_bs)
+    try:
+        yield
+    finally:
+        config.decode.bs = configured
+
+
+def _recapture(runner, *, prefill_backend=None, decode_bs=None) -> None:
     if prefill_backend is None and _has_prefill_graph(runner):
         raise NotImplementedError(
             "cannot recapture prefill graphs without prefill_graphs=True; "
             "launch with --disable-prefill-cuda-graph for decode-only reload"
         )
-    with custom_allreduce.copy_in():
+    with custom_allreduce.copy_in(), _decode_batch_sizes(decode_bs):
         if prefill_backend is not None:
             recapture_prefill_and_decode(runner, expected_backend=prefill_backend)
         else:
             runner.recapture_decode_cuda_graph()
+
+
+def _captured_decode_bs(runner) -> list:
+    return list(getattr(runner, "decode_cuda_graph_capture_bs", None) or [])
 
 
 def _all_ranks(scheduler, check, *, collective=False):
@@ -353,6 +390,7 @@ def _swap(
     layer_forward=None,
     prefill_graphs=False,
     rollback=True,
+    decode_bs=_SLOT_SHAPES,
 ) -> float:
     def drain():
         if not scheduler.flush_cache():
@@ -365,14 +403,17 @@ def _swap(
     previous_layer = slot.layer_owner.forward if prefill_graphs else None
     if prefill_graphs and (layer_forward is None or slot.layer_owner is None):
         raise RuntimeError("prefill reload requires a layer forward binding")
+    if decode_bs is _SLOT_SHAPES:
+        decode_bs = slot.decode_bs
     capture_s = None
 
-    def recapture():
+    def recapture(batch_sizes):
         nonlocal capture_s
         started = time.perf_counter()
         _recapture(
             runner,
             prefill_backend=slot.prefill_backend if prefill_graphs else None,
+            decode_bs=batch_sizes,
         )
         if prefill_graphs and (
             runner.prefill_cuda_graph_runner.layer_model is not slot.layer_owner
@@ -387,7 +428,7 @@ def _swap(
     if prefill_graphs:
         slot.layer_owner.forward = layer_forward
     try:
-        _all_ranks(scheduler, recapture, collective=True)
+        _all_ranks(scheduler, lambda: recapture(decode_bs), collective=True)
     except Exception as rejected:
         if not rollback:
             raise
@@ -398,7 +439,8 @@ def _swap(
             _unwind(scheduler, name, f"the capture was rejected ({rejected})")
             sys.modules.pop(_module_name(name), None)
         try:
-            _all_ranks(scheduler, recapture, collective=True)
+            # The previous forward goes back to the batch sizes it was captured at.
+            _all_ranks(scheduler, lambda: recapture(slot.decode_bs), collective=True)
         except Exception as failed:
             # SystemExit escapes handle_rpc_request's handler: a rank without a
             # captured graph for its forward must not return to generation.
@@ -414,6 +456,7 @@ def _swap(
     slot.broken = False
     slot.active = name
     slot.active_prefill_graphs = bool(prefill_graphs)
+    slot.decode_bs = decode_bs
     if previous_name not in (ORIGINAL, name):
         sys.modules.pop(_module_name(previous_name), None)
     return capture_s
@@ -509,6 +552,7 @@ def hot_reload_forward(
             "active": sha256,
             "capture_s": capture_s,
             "prefill_backend": slot.prefill_backend if use_prefill else None,
+            "decode_bs": _captured_decode_bs(runner),
             "custom_ar_capture": custom_allreduce.capture_mode(),
             "calls": calls,
         },
@@ -564,8 +608,51 @@ def restore_forward(scheduler, *, status_dir=None) -> str:
         {
             "active": ORIGINAL,
             "capture_s": capture_s,
+            "decode_bs": _captured_decode_bs(runner),
             "custom_ar_capture": custom_ar_capture,
             "env_moved": [] if moved is None else moved["env"],
             "calls": calls,
+        },
+    )
+
+
+def set_recapture_shapes(scheduler, *, decode_bs=None, status_dir=None) -> str:
+    """Recapture the original forward's decode graphs at ``decode_bs``, some of
+    the batch sizes the engine launched with, and every later swap, rollback and
+    restore at them; None goes back to the launch configuration. Set it before
+    measuring the original, so that both sides of a comparison replay the same
+    batch sizes."""
+    runner = scheduler.tp_worker.model_runner
+    slot = _slot(runner)
+    if decode_bs is not None:
+        decode_bs = sorted({int(size) for size in decode_bs})
+
+    def preflight():
+        if _preflight(scheduler, runner, slot) != ORIGINAL:
+            raise RuntimeError(
+                "restore the original forward before changing the recapture shapes"
+            )
+        if decode_bs is not None:
+            if slot.launch_decode_bs is None:
+                slot.launch_decode_bs = sorted(_graph_config().decode.bs)
+            if not decode_bs or not set(decode_bs) <= set(slot.launch_decode_bs):
+                raise ValueError(
+                    f"decode_bs {decode_bs} must be some of the launch batch sizes "
+                    f"{slot.launch_decode_bs}"
+                )
+        return decode_bs
+
+    _all_ranks(scheduler, preflight)
+    capture_s = _swap(
+        scheduler, runner, slot, slot.original, ORIGINAL, decode_bs=decode_bs
+    )
+    _verify_original(scheduler, slot, "original forward recaptured")
+    return _report(
+        scheduler,
+        status_dir,
+        {
+            "active": ORIGINAL,
+            "capture_s": capture_s,
+            "decode_bs": _captured_decode_bs(runner),
         },
     )

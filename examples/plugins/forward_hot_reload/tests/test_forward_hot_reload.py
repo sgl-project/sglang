@@ -99,6 +99,10 @@ CANDIDATES = {
 }
 
 
+# What a decode runner reads its batch sizes from (get_exec().graph.cuda_graph_config).
+GRAPH_CONFIG = types.SimpleNamespace(decode=types.SimpleNamespace(bs=[1, 2, 4, 8]))
+
+
 class Runner:
     def __init__(self):
         self.model = torch.nn.Linear(1, 1, bias=False)
@@ -117,6 +121,8 @@ class Runner:
         with patch("torch.cuda.is_current_stream_capturing", return_value=True):
             self.model.forward(torch.tensor([[1.0]]))
         self.replay = self.model.forward
+        # As ModelRunner.init_decode_cuda_graph() records its runner's sizes.
+        self.decode_cuda_graph_capture_bs = list(GRAPH_CONFIG.decode.bs)
 
 
 def engine():
@@ -157,6 +163,7 @@ def enter_patches(stack, **environ):
             return_value=types.SimpleNamespace(num_dp_ranks=1, pp_size=1),
         )
     )
+    stack.enter_context(patch.object(fhr, "_graph_config", return_value=GRAPH_CONFIG))
 
 
 def stuck_rank_main(rank, root):
@@ -289,6 +296,35 @@ def rank_main(rank, root):
             load(scheduler, "plain")
             assert runner.replay(x).item() == 7
             fhr.restore_forward(scheduler)
+
+            # Recapture shapes: the original forward is recaptured at them at
+            # once, and every later swap and restore at them too, until None.
+            runner, scheduler = engine()
+            out = json.loads(fhr.set_recapture_shapes(scheduler, decode_bs=[8, 1]))
+            assert out["decode_bs"] == [1, 8], out
+            assert GRAPH_CONFIG.decode.bs == [1, 2, 4, 8]
+            assert load(scheduler, "plain")["decode_bs"] == [1, 8]
+            assert runner.replay(x).item() == 7
+            back = json.loads(fhr.restore_forward(scheduler))
+            assert back["decode_bs"] == [1, 8] and runner.replay(x).item() == 6
+            with case.assertRaisesRegex(RuntimeError, "some of the launch batch sizes"):
+                fhr.set_recapture_shapes(scheduler, decode_bs=[16])
+            with case.assertRaisesRegex(RuntimeError, "ranks disagree"):
+                fhr.set_recapture_shapes(scheduler, decode_bs=[1] if rank else [8])
+            load(scheduler, "plain")
+            with case.assertRaisesRegex(RuntimeError, "restore the original forward"):
+                fhr.set_recapture_shapes(scheduler, decode_bs=[1])
+            fhr.restore_forward(scheduler)
+            # A capture rejected on one rank keeps the previous shapes.
+            runner.fail_once = rank == 1
+            with case.assertRaisesRegex(RuntimeError, "kept the previous forward"):
+                fhr.set_recapture_shapes(scheduler, decode_bs=[1])
+            assert runner.decode_cuda_graph_capture_bs == [1, 8]
+            out = json.loads(fhr.set_recapture_shapes(scheduler))
+            assert out["decode_bs"] == [1, 2, 4, 8], out
+            assert load(scheduler, "plain")["decode_bs"] == [1, 2, 4, 8]
+            fhr.restore_forward(scheduler)
+            assert GRAPH_CONFIG.decode.bs == [1, 2, 4, 8]
 
             # A candidate that turns TF32 on runs; the return to the original
             # forward stops the engine, and nothing more is accepted.
