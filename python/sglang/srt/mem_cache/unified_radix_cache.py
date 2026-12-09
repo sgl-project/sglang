@@ -5559,6 +5559,9 @@ class UnifiedRadixCache(BasePrefixCache):
     def release_session(self, session_id: str) -> None:
         self.session.release_session(session_id)
 
+    def drop_aborted_turn(self, req: Req) -> None:
+        self.session.drop_aborted_turn(req)
+
     def session_records(self) -> dict[str, ReqKvInfo]:
         return {sid: slot.kv for sid, slot in self.session.slots.items()}
 

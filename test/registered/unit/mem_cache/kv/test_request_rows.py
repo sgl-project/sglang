@@ -89,6 +89,7 @@ def _finished_turn(storage, session_id):
         finished_len=0,
         swa_branching_seqlen=None,
         lock=None,
+        finished=lambda: True,
     )
     turn.detach_kv = lambda: setattr(turn, "kv", ReqKvInfo())
     assert storage.acquire([turn]) is not None

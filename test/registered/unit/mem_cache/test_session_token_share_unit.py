@@ -100,6 +100,7 @@ class TestSessionTokenShare(CustomTestCase):
         req.output_ids.extend(output[:baked])
         req.refresh_fill_ids()
         req.output_ids.extend(output[baked:])
+        req.finished_reason = FINISH_LENGTH(length=len(output))
         self.session.finish_req(req)
 
     def test_full_media_namespace_survives_text_only_turns(self):
@@ -241,6 +242,7 @@ class TestSessionTokenShare(CustomTestCase):
         r1.output_ids.extend([1, 2, 3, 4, 5, 6])
         r1.refresh_fill_ids()
         del r1.output_ids[4:]
+        r1.finished_reason = FINISH_LENGTH(length=4)
         self.session.finish_req(r1)
         self.assertEqual(
             self.session.committed_fill_len, len(in1) + 6

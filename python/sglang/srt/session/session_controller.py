@@ -27,6 +27,8 @@ from sglang.srt.managers.io_struct import (
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.req import Req
+from sglang.srt.session.invariants import FINISH_OF_RUNNING_TURN
+from sglang.srt.utils.invariants import expect_host
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -332,6 +334,12 @@ class Session:
 
     def finish_req(self, req):
         """Update turns after a streaming request finishes successfully."""
+        if not req.finished():
+            expect_host(
+                FINISH_OF_RUNNING_TURN,
+                False,
+                msg=f"streaming turn {req.rid} recorded as finished while in flight",
+            )
         self._inflight = False
         if self.turns:
             [prev_req] = self.turns.values()

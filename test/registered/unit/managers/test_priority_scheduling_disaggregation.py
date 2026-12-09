@@ -91,7 +91,7 @@ class TestDisaggregationPriorityQueueing(unittest.TestCase):
         return scheduler
 
     def _new_req(self, priority=None):
-        req = MagicMock(owner_list=None)
+        req = MagicMock(owner_list=None, session=None)
         req.exit_via = req.send_via = None
         req.kv.holds_kv = req.kv.holds_mamba = False
         req.kv.retraction_backup = None
