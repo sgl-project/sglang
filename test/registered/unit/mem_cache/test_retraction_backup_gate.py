@@ -10,7 +10,10 @@ import torch
 from sglang.srt.managers.cache_controller import CacheOperation
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache import unified_radix_cache
-from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.swa import (
+    PureSWATokenToKVPoolAllocator,
+    SWATokenToKVPoolAllocator,
+)
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
@@ -115,13 +118,34 @@ class TestRetractionBackupGate(CustomTestCase):
         self.assertFalse(swa(True, True, cls=Subclass))
 
     def test_swa_allocator_frees_at_once_when_either_pool_does(self):
-        """The SWA allocator's frees act at once when either pool's do."""
-        for full, window in ((False, False), (True, False), (False, True)):
+        """Non-ring hybrid SWA allocators (and their subclasses) free at once;
+        ring mode and pure SWA delegate to their backing pools instead."""
+
+        class Subclass(SWATokenToKVPoolAllocator):
+            pass
+
+        def swa(full, window, ring=False, cls=SWATokenToKVPoolAllocator):
+            allocator = object.__new__(cls)
+            allocator.full_attn_allocator = SimpleNamespace(frees_act_at_once=full)
+            allocator.swa_attn_allocator = SimpleNamespace(frees_act_at_once=window)
+            allocator._swa_req_ring = ring
+            return allocator.frees_act_at_once
+
+        for full, window in (
+            (False, False),
+            (True, False),
+            (False, True),
+            (True, True),
+        ):
             with self.subTest(full=full, window=window):
-                allocator = object.__new__(SWATokenToKVPoolAllocator)
-                allocator.full_attn_allocator = SimpleNamespace(frees_act_at_once=full)
-                allocator.swa_attn_allocator = SimpleNamespace(frees_act_at_once=window)
-                self.assertEqual(allocator.frees_act_at_once, full or window)
+                self.assertTrue(swa(full, window))
+        for window in (False, True):
+            with self.subTest(cls="Pure", window=window):
+                self.assertEqual(
+                    swa(window, window, cls=PureSWATokenToKVPoolAllocator), window
+                )
+        self.assertFalse(swa(False, False, ring=True))
+        self.assertTrue(swa(False, False, cls=Subclass))
 
     def _cache(self, nonblocking, submit, frees_act_at_once=False):
         calls = []
@@ -289,6 +313,75 @@ class TestRetractionBackupGate(CustomTestCase):
         # A second call frees nothing either.
         cache.release_host_resources()
         self.assertEqual(calls[-1], ("destroy",))
+
+    def test_hisparse_allocator_reports_frees_act_at_once(self):
+        """The HiSparse allocators free at once: free() clears the
+        full-to-hisparse mapping immediately."""
+        from sglang.srt.mem_cache.allocator.hisparse import (
+            DeepSeekV4HiSparseTokenToKVPoolAllocator,
+            HiSparseAllocatorBase,
+            HiSparseTokenToKVPoolAllocator,
+        )
+
+        self.assertTrue(HiSparseAllocatorBase.frees_act_at_once)
+        self.assertTrue(HiSparseTokenToKVPoolAllocator.frees_act_at_once)
+        self.assertTrue(
+            object.__new__(DeepSeekV4HiSparseTokenToKVPoolAllocator).frees_act_at_once
+        )
+
+    def test_write_back_stream_fence_orders_freeing_stream_for_swa_and_hisparse(self):
+        """The fence write-back orders the freeing stream for allocators whose
+        frees act at once, and skips it for a pure allocator that answers no."""
+        from sglang.srt.mem_cache.allocator.hisparse import (
+            HiSparseTokenToKVPoolAllocator,
+        )
+
+        def swa(cls):
+            allocator = object.__new__(cls)
+            allocator.full_attn_allocator = SimpleNamespace(frees_act_at_once=False)
+            allocator.swa_attn_allocator = SimpleNamespace(frees_act_at_once=False)
+            allocator._swa_req_ring = False
+            return allocator
+
+        def calls_for(allocator):
+            calls = []
+            freeing_stream = SimpleNamespace(
+                wait_event=lambda event: calls.append(
+                    ("freeing stream waits", event.name)
+                )
+            )
+            fence_stream = SimpleNamespace(
+                wait_event=lambda event: calls.append(("fence waits", event.name))
+            )
+            cache = object.__new__(UnifiedRadixCache)
+            cache.token_to_kv_pool_allocator = allocator
+            cache.ongoing_write_through = []
+            cache._fenced_write_acks = []
+            cache._log_fenced_write_acks = lambda: None
+            cache.cache_controller = SimpleNamespace(
+                forward_on_fence_stream=True,
+                start_writing=lambda: None,
+                write_fence_stream=fence_stream,
+                ack_write_queue=[
+                    SimpleNamespace(
+                        finish_event=SimpleNamespace(name="write"), node_ids=[]
+                    )
+                ],
+            )
+            with mock.patch.object(
+                unified_radix_cache,
+                "device_module",
+                SimpleNamespace(current_stream=lambda: freeing_stream),
+            ):
+                cache._fence_write_back_on_streams()
+            return calls
+
+        ordered = [("freeing stream waits", "write"), ("fence waits", "write")]
+        self.assertEqual(calls_for(swa(SWATokenToKVPoolAllocator)), ordered)
+        self.assertEqual(calls_for(object.__new__(HiSparseTokenToKVPoolAllocator)), ordered)
+        self.assertEqual(
+            calls_for(swa(PureSWATokenToKVPoolAllocator)), [("fence waits", "write")]
+        )
 
 
 if __name__ == "__main__":
