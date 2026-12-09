@@ -144,7 +144,7 @@ class TestFusedKvNormRopeWriteFp8(CustomTestCase):
             ).reshape(-1),
         )
 
-    def _fused(self, x, dtype, *, scales=None, tensor_scales=False):
+    def _fused(self, x, dtype, *, scales=None, tensor_scales=False, commit=True):
         k_bufs = [
             torch.zeros(POOL, HEADS, HEAD_DIM, device=DEVICE, dtype=dtype)
             for _ in range(LAYERS)
@@ -177,8 +177,8 @@ class TestFusedKvNormRopeWriteFp8(CustomTestCase):
             KV,
             HEAD_DIM,
             EPS,
-            commit_lens=x.commit_lens,
-            locs_row_width=self.WIDTH,
+            commit_lens=x.commit_lens if commit else None,
+            locs_row_width=self.WIDTH if commit else None,
             is_neox_style=True,
             rotary_dim=64,
             **fp8,
@@ -254,6 +254,48 @@ class TestFusedKvNormRopeWriteFp8(CustomTestCase):
             saturated = self._check_against_per_layer(
                 [[1e-3, 2e-3], [5e-4, 1e-3], [1e-3, 1e-3]], tensor_scales, kv_gain=4.0
             )
+            self.assertGreater(saturated, 0)
+
+    def test_plain_store_path_saturates(self):
+        """No commit_lens: the prefill commit, whose per-layer route is the plain
+        store (set_kv_buffer: divide, then cast). The fused write must equal a
+        saturating reference of that arithmetic everywhere, and the plain store
+        wherever the plain store stays finite. Scales are exact in BF16, so the
+        tensor-scale route's BF16 rounding of the scale changes nothing."""
+        scales = [[2.0**-10, 1.5 * 2.0**-10], [0.375, 1.875], [2.0**-9, 0.046875]]
+        limit = torch.finfo(fp8_dtype).max
+        for tensor_scales in (False, True):
+            x = self._inputs(13, kv_gain=4.0)
+            bf16_k, _ = self._fused(x, torch.bfloat16, commit=False)
+            fp8_k, fp8_v = self._fused(
+                x, fp8_dtype, scales=scales, tensor_scales=tensor_scales, commit=False
+            )
+            view = x.kv.view(x.rows, LAYERS, 2, HEADS, HEAD_DIM)
+            saturated = 0
+            for layer, (k_scale, v_scale) in enumerate(scales):
+                for got, source, scale in (
+                    (fp8_k[layer][x.locs], bf16_k[layer][x.locs], k_scale),
+                    (fp8_v[layer][x.locs], view[:, layer, 1], v_scale),
+                ):
+                    divisor = (
+                        torch.tensor(scale, device=DEVICE, dtype=torch.float32)
+                        if tensor_scales
+                        else scale
+                    )
+                    divided = source.clone().div_(divisor)
+                    want = saturate_to_fp8_range(divided, fp8_dtype).to(fp8_dtype)
+                    self.assertTrue(
+                        torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+                    )
+                    plain = divided.to(fp8_dtype)
+                    finite = plain.float().isfinite()
+                    self.assertTrue(
+                        torch.equal(
+                            got.view(torch.uint8)[finite],
+                            plain.view(torch.uint8)[finite],
+                        )
+                    )
+                    saturated += int((got.float().abs() == limit).sum())
             self.assertGreater(saturated, 0)
 
     def test_no_scale_matches_eager_cast(self):

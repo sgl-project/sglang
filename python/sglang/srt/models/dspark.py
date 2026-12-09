@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from functools import lru_cache
 from typing import TYPE_CHECKING, Callable, Iterable, Optional, Tuple
 
 import msgspec
@@ -18,6 +19,7 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 )
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
+from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 from sglang.srt.layers.quantization.unquant import (
@@ -26,6 +28,7 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.mem_cache.memory_pool import (
     KVWriteLoc,
+    MHATokenToKVPoolMXFP8,
     _fp8_fused_prefix_valid_supported,
     _resolve_fused_scale,
     layer_window_locs,
@@ -171,6 +174,39 @@ def _fused_fp8_layer_scales(attn) -> Optional[tuple]:
             return None
         resolved += [value, isinstance(scale, torch.Tensor) and scale.is_cuda]
     return tuple(resolved)
+
+
+def _kv_store_is_mxfp8(store) -> bool:
+    """An MXFP8 pool or layout view. Its FP8 payload carries per-32-element scale
+    buffers that the fused write does not fill, and its dtype alone does not
+    tell it apart from a plain FP8 pool."""
+    return (
+        isinstance(store, MHATokenToKVPoolMXFP8)
+        or getattr(store, "is_mxfp8", False) is True
+    )
+
+
+def _uses_gemma_k_norm(attn) -> bool:
+    """The K norm scales by 1 + w (GemmaRMSNorm), not by its raw weight."""
+    return bool(getattr(attn, "use_gemma_norm", False)) or isinstance(
+        getattr(attn, "k_norm", None), GemmaRMSNorm
+    )
+
+
+def _has_value_multiplier(attn) -> bool:
+    """The draft attention scales V after the projection (``kv_proj_only``).
+    This is DFlash's attention value scale, not ``attn.attn.v_scale`` (the
+    RadixAttention KV cache quantization scale)."""
+    return getattr(attn, "v_scale", None) is not None
+
+
+@lru_cache(maxsize=None)
+def _log_fp8_fused_kv_write_dtype_decline(dtype: torch.dtype) -> None:
+    logger.info(
+        "DSpark draft KV commit: per-layer write (%s projected context hidden "
+        "into an FP8 pool); the fused one-launch write is not used.",
+        dtype,
+    )
 
 
 # DSpark confidence is a per-token score that must stay in [0, 1].
@@ -764,6 +800,11 @@ class DSparkDraftMixin:
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        # Both caches snapshot the projection weights (the fused write bundle
+        # concatenates them); a reload rebuilds them. False makes
+        # _stacked_ctx_kv_params decide again.
+        self._fused_kv_write_cache = None
+        self._stacked_ctx_kv_cache = False
         markov_weights = []
         confidence_weights = []
         backbone_weights = []
@@ -893,6 +934,11 @@ class DSparkDraftMixin:
         layers = list(self.layers)
         if not layers or _has_mla_layers(layers):
             return None
+        # kv_proj_only scales V after the projection; the kernel stores the
+        # projected V as is.
+        if any(_has_value_multiplier(layer.self_attn) for layer in layers):
+            self._fused_kv_write_refusal = "a draft attention value multiplier"
+            return None
         weights = []
         for layer in layers:
             attn = layer.self_attn
@@ -906,8 +952,12 @@ class DSparkDraftMixin:
         w_all = torch.cat(weights, dim=0).contiguous()
         return self._fused_kv_write_layout(pool, project=lambda x: F.linear(x, w_all))
 
-    def _fused_k_norm_weights(self) -> list[torch.Tensor]:
-        """Per-layer multipliers the K norm applies to the normalized row."""
+    def _fused_k_norm_weights(self) -> Optional[list[torch.Tensor]]:
+        """Per-layer multipliers the K norm applies to the normalized row, or
+        None when they are not the norm's raw weights (a Gemma norm scales by
+        1 + w; a subclass that folds it overrides this)."""
+        if any(_uses_gemma_k_norm(layer.self_attn) for layer in self.layers):
+            return None
         return [layer.self_attn.k_norm.weight.data for layer in self.layers]
 
     def _fused_kv_write_layout(self, pool, *, project) -> Optional[FusedKvWriteBundle]:
@@ -926,6 +976,12 @@ class DSparkDraftMixin:
         ):
             return None
         k_norm_weights = self._fused_k_norm_weights()
+        if k_norm_weights is None:
+            self._fused_kv_write_refusal = "a Gemma K norm"
+            return None
+        if _kv_store_is_mxfp8(pool):
+            self._fused_kv_write_refusal = "MXFP8 draft KV pool"
+            return None
         attn0 = layers[0].self_attn
         head_dim = attn0.head_dim
         kv_size = attn0.kv_size
@@ -957,12 +1013,19 @@ class DSparkDraftMixin:
                 return None
             if attn.k_norm.variance_epsilon != eps:
                 return None
-            k_buf = pool.layer_router.read(attn.attn.layer_id).key()
-            v_buf = pool.layer_router.read(attn.attn.layer_id).value()
+            kv_layer = pool.layer_router.read(attn.attn.layer_id)
+            # MXFP8 also stores per-32-element scales, which the kernel does not
+            # write; its payload dtype passes the FP8 check below.
+            if _kv_store_is_mxfp8(getattr(kv_layer, "view", None)):
+                self._fused_kv_write_refusal = "MXFP8 draft KV pool"
+                return None
+            k_buf = kv_layer.key()
+            v_buf = kv_layer.value()
             nh = kv_size // head_dim
             # A bf16 pool stores K/V unscaled (set_kv_buffer applies k/v scales
             # only when quantizing), so layer scales do not gate the fused write.
-            # An FP8 pool stores x / scale, quantized in the kernel.
+            # An FP8 pool stores x / scale, quantized in the kernel and saturated
+            # to the FP8 range.
             is_fp8 = _fused_kv_pool_is_fp8(pool, k_buf, v_buf)
             if is_fp8 is None:
                 self._fused_kv_write_refusal = f"{k_buf.dtype} draft KV pool"
@@ -1046,6 +1109,12 @@ class DSparkDraftMixin:
         eps = None
         for layer in self.layers:
             attn = layer.self_attn
+            # The stacked projection multiplies by the raw K norm weight and
+            # stores V unscaled: a Gemma norm or a value multiplier needs the
+            # per-layer modules.
+            if _uses_gemma_k_norm(attn) or _has_value_multiplier(attn):
+                self._stacked_ctx_kv_cache = None
+                return None
             can_slice, _ = can_dflash_slice_qkv_weight(attn.qkv_proj)
             if not can_slice or eps not in (None, attn.k_norm.variance_epsilon):
                 self._stacked_ctx_kv_cache = None
@@ -1088,6 +1157,16 @@ class DSparkDraftMixin:
         )
 
         bundle = self._fused_kv_write_bundle(pool)
+        if (
+            bundle is not None
+            and bundle.fp8_scales is not None
+            and ctx_hidden.dtype != torch.bfloat16
+        ):
+            # The kernel forms K and V in BF16 before it quantizes; another
+            # projected dtype (the stacked MXFP8 projection returns its input
+            # dtype) would round twice. The per-layer write quantizes it directly.
+            _log_fp8_fused_kv_write_dtype_decline(ctx_hidden.dtype)
+            bundle = None
         if bundle is not None:
             from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
                 fused_kv_norm_rope_write,

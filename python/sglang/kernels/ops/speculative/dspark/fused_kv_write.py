@@ -10,8 +10,11 @@ from sglang.kernels.ops.kvcache.cache_move import _saturate_to_fp8_range
 @triton.jit
 def _fp8_source(val, scale, FP8_MAX: tl.constexpr, SCALE_IS_TENSOR: tl.constexpr):
     """The BF16 value an FP8 pool's cast starts from: ``val`` over the layer's
-    scale, saturated. The arithmetic of ``set_kv_buffer_prefix_valid_tiled_fp8``,
-    which the per-layer write uses, so both store the same bits for one input."""
+    scale, saturated. The arithmetic of ``set_kv_buffer_prefix_valid_tiled_fp8``
+    (the per-layer prefix write), so both store the same bits for one input. The
+    plain per-layer store (``set_kv_buffer``) divides the same way but casts
+    without saturating: it agrees in range, and where it would overflow this
+    stores the FP8 maximum instead."""
     val = val.to(tl.float32)
     if SCALE_IS_TENSOR:
         val = tl.div_rn(val, scale.to(tl.bfloat16).to(tl.float32))
@@ -81,7 +84,8 @@ def _fused_kv_norm_rope_write_kernel(
         knw_pass = tl.load(knw_ptr + l * D + pass_ar).to(tl.float32)
 
     # An FP8 pool takes the BF16 K/V this kernel forms, quantized as it stores;
-    # fp8_ptr only carries the pool's FP8 element type.
+    # fp8_ptr only carries the pool's FP8 element type. A BF16 launch passes
+    # None for scale_ptr and fp8_ptr, used only under FP8.
     if FP8:
         k_buf = tl.load(meta_ptr + l * 4 + 0).to(
             tl.pointer_type(fp8_ptr.dtype.element_ty)
@@ -168,8 +172,10 @@ def fused_kv_norm_rope_write(
 
     BF16 pools by default. For FP8 pools pass ``fp8_scales`` (FP32 ``[num_layers,
     2]``, each layer's K and V scale) and ``fp8_pool`` (any tensor of the pools'
-    FP8 dtype): K and V are then stored as the per-layer write quantizes them,
-    ``x / scale`` saturated to the FP8 range. ``k_scale_is_tensor`` /
+    FP8 dtype): K and V are then stored as the per-layer prefix write quantizes
+    them, ``x / scale`` saturated to the FP8 range (the plain per-layer store
+    agrees in range and overflows where this saturates). ``kv`` must be BF16 for
+    an FP8 pool: another dtype would round twice. ``k_scale_is_tensor`` /
     ``v_scale_is_tensor`` select that write's arithmetic for a scale it received
     as a device tensor (the scale is rounded to BF16 and divided by) instead of a
     host number (multiplied by its FP32 reciprocal).
@@ -196,6 +202,11 @@ def fused_kv_norm_rope_write(
         commit_lens_arg = locs
     fp8 = fp8_scales is not None
     if fp8:
+        if kv.dtype != torch.bfloat16:
+            raise ValueError(
+                f"an FP8 pool write takes BF16 kv (formed in BF16, then quantized), "
+                f"got {kv.dtype}."
+            )
         if fp8_pool is None or fp8_pool.dtype.itemsize != 1:
             raise ValueError("fp8_scales needs fp8_pool, a tensor of the FP8 dtype")
         if fp8_scales.dtype != torch.float32 or tuple(fp8_scales.shape) != (
@@ -210,8 +221,8 @@ def fused_kv_norm_rope_write(
     _fused_kv_norm_rope_write_kernel[grid](
         kv,
         meta,
-        fp8_scales.contiguous() if fp8 else k_norm_weights,
-        fp8_pool if fp8 else kv,
+        fp8_scales.contiguous() if fp8 else None,
+        fp8_pool if fp8 else None,
         k_norm_weights,
         cos_sin_cache,
         positions.to(torch.int64).contiguous(),
