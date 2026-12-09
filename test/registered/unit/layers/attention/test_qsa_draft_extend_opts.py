@@ -150,9 +150,7 @@ class TestQSADraftExtendOpts(CustomTestCase):
             ),
         )
         mm_embeds = torch.arange(12, dtype=torch.float32).reshape(3, 4)
-        spec_info = EagleDraftExtendInput(
-            hidden_states=torch.ones(3, 4), kv_only=True
-        )
+        spec_info = EagleDraftExtendInput(hidden_states=torch.ones(3, 4), kv_only=True)
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             mm_input_embeds=mm_embeds.clone(),
@@ -208,9 +206,7 @@ class TestQSADraftExtendOpts(CustomTestCase):
                 return_value=SimpleNamespace(disable_this_region=lambda: nullcontext()),
             ),
         ):
-            mtp._forward_selected_rows(
-                torch.arange(5), positions_2d, batch, select_idx
-            )
+            mtp._forward_selected_rows(torch.arange(5), positions_2d, batch, select_idx)
         self.assertEqual(seen_positions[0].shape, (3, 2))
         torch.testing.assert_close(seen_positions[0], positions_2d[:, select_idx])
 
