@@ -1124,7 +1124,11 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         )
         self.realtime_spec_verify_calls_total = Counter(
             name="sglang:realtime_spec_verify_calls_total",
-            documentation="Number of request rows processed by speculative verification.",
+            documentation=(
+                "Request rows verified by speculative decoding, counted on every "
+                "decode pass (sglang:spec_verify_calls_total counts them when a "
+                "request finishes)."
+            ),
             labelnames=labels.keys(),
         )
         self.prefill_effective_tokens_total = Counter(
