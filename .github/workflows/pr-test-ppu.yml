@@ -203,8 +203,9 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
+      # v6 propagates stream timeouts so incomplete downloads are retried or fail.
       - name: Download the matching PPU wheel artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v6
         with:
           artifact-ids: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
           merge-multiple: true
