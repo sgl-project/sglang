@@ -79,6 +79,12 @@ def _activation_enabled(inputs: JitPrewarmInputs) -> bool:
     ) == "silu" and model.dtype in (torch.bfloat16, torch.float16)
 
 
+def _dsa_metadata_enabled(inputs: JitPrewarmInputs) -> bool:
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    return _eagle_enabled(inputs) and is_deepseek_dsa(inputs.model_config.hf_config)
+
+
 PROVIDERS = (
     Provider(
         "sglang.srt.mem_cache.pool_host.jit_kernels:hicache_jit_prewarm_builders",
@@ -99,6 +105,11 @@ PROVIDERS = (
         "sglang.srt.speculative.eagle_utils:eagle_tree_jit_prewarm_builders",
         weight=5,
         enabled=_eagle_enabled,
+    ),
+    Provider(
+        "sglang.srt.layers.attention.dsa.dsa_metadata_manager:dsa_metadata_copy_jit_prewarm_builders",
+        weight=15,
+        enabled=_dsa_metadata_enabled,
     ),
 )
 
