@@ -689,9 +689,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
         validate_gdn_mis_backend(backends.prefill)
         self.linear_attn_backends = backends
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
-        extend_kernel = self.kernel_dispatcher.extend_kernel
         self._extend_wants_int64_query_start_loc = (
-            extend_kernel is not None and extend_kernel.wants_int64_query_start_loc
+            self.kernel_dispatcher.extend_kernel.wants_int64_query_start_loc
         )
         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
         self.verify_intermediate_state_indices = (
@@ -1596,14 +1595,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
             verify_conv_out = None
             if self._verify_conv_cuda:
                 verify_conv_out = self._verify_conv_cuda_or_none(
-                    layer,
-                    mixed_qkv,
-                    conv_states,
-                    intermediate_conv_window_cache,
-                    cache_indices[:batch_size],
-                    intermediate_state_indices[:batch_size],
-                    draft_token_num,
-                    retrieve_next_token,
+                    layer=layer,
+                    mixed_qkv=mixed_qkv,
+                    conv_states=conv_states,
+                    intermediate_conv_window=intermediate_conv_window_cache,
+                    conv_state_indices=cache_indices[:batch_size],
+                    window_indices=intermediate_state_indices[:batch_size],
+                    draft_token_num=draft_token_num,
+                    retrieve_next_token=retrieve_next_token,
                 )
             if verify_conv_out is not None:
                 mixed_qkv = verify_conv_out
@@ -1831,6 +1830,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
     def _verify_conv_cuda_or_none(
         self,
+        *,
         layer: RadixLinearAttention,
         mixed_qkv: torch.Tensor,
         conv_states: torch.Tensor,
