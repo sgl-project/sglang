@@ -1477,11 +1477,22 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
     chunked_req = Scheduler.chunked_req
     _apply_war_barrier = Scheduler._apply_war_barrier
 
-    def __init__(self, arrivals, chunk_tokens, read_done_fastpath):
+    def __init__(
+        self,
+        arrivals,
+        chunk_tokens,
+        read_done_fastpath,
+        paused=(),
+        bootstrapped_at=None,
+    ):
         # Iteration -> (rid, input ids) of the request that arrives in it.
         self.arrivals = dict(arrivals)
         self.chunk_tokens = chunk_tokens
         self.read_done_fastpath = read_done_fastpath
+        # Iterations the engine is paused in, so that they launch nothing.
+        self.paused = paused
+        # Rid -> iteration its bootstrap completes in; the others arrive bootstrapped.
+        self.bootstrapped_at = bootstrapped_at or {}
         self.iteration = -1
         self.forward_ct = 0
         self.launched_earlier = 0
@@ -1550,10 +1561,21 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
             is_dummy_cp_rank=False,
             prepare_send_state_indices=lambda state_indices: state_indices,
             add_transfer_request=self.add_transfer_request,
+            deferred_bootstrap=None,
         )
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(
-            move_bootstrapped=lambda dst: [], kv_manager=self.kv_manager
+            queue=[],
+            pp_rank=0,
+            pp_size=1,
+            pp_poll_send_window=None,
+            admit_room_waiters=lambda: None,
+            move_bootstrapped=lambda dst, polls=None: [],
+            finalize_bootstrap=self.finalize_bootstrap,
+            kv_manager=self.kv_manager,
         )
+        self.attn_cp_cpu_group = None
+        self.attn_tp_cpu_group = None
+        self.scheduler_stage_metrics = None
         self.disagg_metadata_buffers = SimpleNamespace(set_buf=lambda req: None)
         self.disagg_prefill_transfer_queue = _sending()
         self.waiting_queue = IndexedReqList(ListKind.WAITING)
@@ -1577,7 +1599,25 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         def all_stages_vote_alike(votes, vote, group=None):
             votes[:] = [vote] * len(votes)
 
-        with patch("torch.distributed.all_gather_object", all_stages_vote_alike):
+        def consensus_polls(sections, *args):
+            return [
+                [
+                    KVPoll.WaitingForInput
+                    if self.bootstrapped_at[sender.bootstrap_room] <= self.iteration
+                    else KVPoll.Bootstrapping
+                    for sender in section
+                ]
+                for section in sections
+            ]
+
+        with (
+            patch("torch.distributed.all_gather_object", all_stages_vote_alike),
+            patch(
+                "sglang.srt.disaggregation.prefill"
+                ".poll_and_all_reduce_prefill_pp_sections",
+                consensus_polls,
+            ),
+        ):
             try:
                 self.event_loop_pp_disagg_prefill()
             except _StopLoop:
@@ -1589,6 +1629,10 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
     def ingest_requests(self, stop_at_pause=False):
         self.iteration += 1
         self.launched_earlier = self.forward_ct
+        if self.iteration in self.paused:
+            self.pause_state.pause()
+        else:
+            self.pause_state.resume()
         if not (
             self.arrivals
             or self.chunked_req is not None
@@ -1622,6 +1666,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         )
         req.lock = self.tree_cache.lock(req.last_node)
         req.metadata_buffer_index = 0
+        req.pending_bootstrap = rid in self.bootstrapped_at
         sender = req.disagg_kv_sender = object.__new__(CommonKVSender)
         sender.kv_mgr = self.kv_manager
         sender.bootstrap_room = rid
@@ -1636,14 +1681,18 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         sender._record_transfer_indices = Mock()
         return req
 
+    def finalize_bootstrap(self, req):
+        req.pending_bootstrap = False
+        return True
+
     def get_new_batch_prefill(self, running_batch):
         """One request per batch, up to chunk_tokens of it: matched against the
         real tree when it arrives, and given real slots."""
         req = self.chunked_req
         if req is not None:
             req.init_next_round_input()
-        elif self.iteration in self.arrivals:
-            req = self._admit(*self.arrivals.pop(self.iteration))
+        elif self.arrivals and min(self.arrivals) <= self.iteration:
+            req = self._admit(*self.arrivals.pop(min(self.arrivals)))
         else:
             return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
         input_len = len(req.origin_input_ids)
@@ -1702,52 +1751,71 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
 
 
 class TestPPResultSend(CustomTestCase):
-    def test_sends_follow_the_forwards_that_wrote_their_kv(self):
-        """Two requests compute the same uncached prefix in different microbatches.
-        From PP3 up the chunked one's first chunk enters the tree before the other's
-        result is processed, so that result's checkpoint rebinds its row to slots
-        that a forward launched after its own writes."""
+    def _check_shared_prefix_sends(self, pp_size, read_done_fastpath, parked=False):
+        """Run `whole` and `chunked`, which compute the same uncached prefix in
+        different microbatches. ``parked``: whole's result is processed before
+        its bootstrap completes and in an iteration that launches nothing, so
+        whole is sent an iteration later, off the result path."""
         shared = list(range(1, 9))
+        arrivals = {
+            0: ("whole", shared + list(range(100, 104))),
+            # Its first chunk is checkpointed right before whole's result.
+            max(1, pp_size - 2): ("chunked", shared + list(range(200, 216))),
+        }
+        topology = dict(
+            pp_size=pp_size,
+            page_size=1,
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+        )
+        stage_kwargs = dict(chunk_tokens=12, read_done_fastpath=read_done_fastpath)
+        if parked:
+            topology.update(disaggregation_decode_allocation_policy="prefill_complete")
+            stage_kwargs.update(
+                paused={pp_size - 1}, bootstrapped_at={"whole": pp_size}
+            )
+        with published_topology(**topology):
+            stage = _PPPrefillStage(arrivals, **stage_kwargs)
+            stage.run()
+        slots = {"whole": set(), "chunked": set()}
+        for rid, slot, *_ in stage.reads:
+            slots[rid].add(slot)
+        # One of the two rows was rebound to the other's prefix slots.
+        self.assertEqual(len(slots["whole"] & slots["chunked"]), len(shared))
+        self.assertEqual(
+            {
+                (rid, writer, ordered_after)
+                for rid, _, writer, ordered_after, _ in stage.reads
+                if writer > ordered_after
+            },
+            set(),
+            "a send reads KV of a forward it is not ordered behind: "
+            "(request, that forward, newest forward the send waits for)",
+        )
+        # No send waits for a forward launched in its own iteration.
+        self.assertTrue(
+            all(
+                ordered_after <= launched_earlier
+                for *_, ordered_after, launched_earlier in stage.reads
+            )
+        )
+
+    def test_sends_follow_the_forwards_that_wrote_their_kv(self):
+        """From PP3 up the chunked request's first chunk enters the tree before the
+        other's result is processed, so that result's checkpoint rebinds its row
+        to slots that a forward launched after its own writes."""
         for pp_size, read_done_fastpath in itertools.product((2, 3, 4), (True, False)):
-            arrivals = {
-                0: ("whole", shared + list(range(100, 104))),
-                # Its first chunk is checkpointed right before that result.
-                max(1, pp_size - 2): ("chunked", shared + list(range(200, 216))),
-            }
-            with (
-                self.subTest(pp_size=pp_size, read_done_fastpath=read_done_fastpath),
-                published_topology(
-                    pp_size=pp_size,
-                    page_size=1,
-                    disaggregation_mode="prefill",
-                    disaggregation_transfer_backend="mooncake",
-                ),
-            ):
-                stage = _PPPrefillStage(
-                    arrivals, chunk_tokens=12, read_done_fastpath=read_done_fastpath
-                )
-                stage.run()
-                slots = {"whole": set(), "chunked": set()}
-                for rid, slot, *_ in stage.reads:
-                    slots[rid].add(slot)
-                # One of the two rows was rebound to the other's prefix slots.
-                self.assertEqual(len(slots["whole"] & slots["chunked"]), len(shared))
-                self.assertEqual(
-                    {
-                        (rid, writer, ordered_after)
-                        for rid, _, writer, ordered_after, _ in stage.reads
-                        if writer > ordered_after
-                    },
-                    set(),
-                    "a send reads KV of a forward it is not ordered behind: "
-                    "(request, that forward, newest forward the send waits for)",
-                )
-                # No send waits for a forward launched in its own iteration.
-                self.assertTrue(
-                    all(
-                        ordered_after <= launched_earlier
-                        for *_, ordered_after, launched_earlier in stage.reads
-                    )
+            with self.subTest(pp_size=pp_size, read_done_fastpath=read_done_fastpath):
+                self._check_shared_prefix_sends(pp_size, read_done_fastpath)
+
+    def test_parked_send_follows_the_forwards_that_wrote_its_kv(self):
+        """A parked request is sent when its bootstrap completes, at the start of
+        an iteration: after one that launched nothing, the WAR barrier has not
+        ordered the scheduler behind the newest forward."""
+        for pp_size, read_done_fastpath in itertools.product((2, 3, 4), (True, False)):
+            with self.subTest(pp_size=pp_size, read_done_fastpath=read_done_fastpath):
+                self._check_shared_prefix_sends(
+                    pp_size, read_done_fastpath, parked=True
                 )
 
 
