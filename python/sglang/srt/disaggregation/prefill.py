@@ -952,7 +952,7 @@ class SchedulerDisaggregationPrefillMixin:
         self.disagg_prefill_release_waited += waited
         if not drained or waited >= PREFILL_SEND_DRAIN_REPORT_S:
             logger.warning(
-                "The KV release of room %s waited %.1f s for its transfer%s.",
+                "The KV release of room %s waited %.3f s for its transfer%s.",
                 room,
                 waited,
                 "" if drained else "; freeing its rows with a chunk still in flight",
