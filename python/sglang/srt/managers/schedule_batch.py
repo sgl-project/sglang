@@ -207,8 +207,7 @@ def set_mamba_track_indices_from_reqs(
         for req, position in zip(batch.reqs, track_positions)
     ]
     if all(p < 0 for p in positions):
-        # what the gather gives for no slot, without its copy and launches: the
-        # usual verify step when no request crosses a track interval
+        # the gather's result, minus its copy and launches (most verify steps)
         batch.mamba_track_indices = torch.zeros(
             len(positions), dtype=mapping.dtype, device=mapping.device
         )
