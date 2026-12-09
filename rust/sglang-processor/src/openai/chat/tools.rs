@@ -167,6 +167,18 @@ impl RequestTools {
         Ok(callable.then_some(Self { choice, tools }))
     }
 
+    /// `(name, parameters, strict)` of each declared tool.
+    pub(super) fn functions(&self) -> impl Iterator<Item = (&str, &Value, bool)> {
+        self.tools.iter().map(|tool| {
+            let function = &tool.function;
+            (
+                function.name.as_str(),
+                &function.parameters,
+                function.strict == Some(true),
+            )
+        })
+    }
+
     pub(super) fn strict(&self) -> bool {
         self.tools
             .iter()
