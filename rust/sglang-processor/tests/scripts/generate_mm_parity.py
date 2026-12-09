@@ -17,6 +17,8 @@ import asyncio
 import hashlib
 import io
 import json
+import struct
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,6 +32,7 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.hf_transformers.processor import get_processor  # noqa: E402
 from sglang.srt.managers.multimodal_processor import import_processors  # noqa: E402
 from sglang.srt.multimodal.processors.qwen_vl import (  # noqa: E402
     QwenVLImageProcessor,
@@ -37,7 +40,6 @@ from sglang.srt.multimodal.processors.qwen_vl import (  # noqa: E402
 from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
 from sglang.srt.rust_server.multimodal import RustMmProcessor  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
-from sglang.srt.utils.hf_transformers.processor import get_processor  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "mm_parity"
 IMAGES = FIXTURES / "images"
@@ -90,6 +92,38 @@ def animated_gif():
     )
 
 
+def png16(color_type, channels, *, transparency=None):
+    """Write an unfiltered 16-bit PNG; Pillow only writes grayscale at this depth."""
+    width, height = 40, 30
+    if color_type == 0:
+        gray = np.arange(width * height, dtype=np.uint16) % 1024
+        samples = gray.reshape(height, width, 1)
+    else:
+        high = gradient(width, height, 18, channels).astype(np.uint16)
+        low = gradient(width, height, 19, channels)
+        samples = (high << 8) | low
+    if transparency is not None:
+        # Use repeated samples in the last row to preserve the complete ramp.
+        # The second sample shares the key's low byte without being transparent.
+        samples[-1, :2, 0] = (transparency, transparency & 0xFF)
+
+    def chunk(tag, data):
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data))
+        )
+
+    header = struct.pack(">IIBBBBB", width, height, 16, color_type, 0, 0, 0)
+    rows = b"".join(b"\x00" + row.tobytes() for row in samples.astype(">u2"))
+    chunks = [chunk(b"IHDR", header)]
+    if transparency is not None:
+        chunks.append(chunk(b"tRNS", struct.pack(">H", transparency)))
+    chunks.extend([chunk(b"IDAT", zlib.compress(rows)), chunk(b"IEND", b"")])
+    return b"\x89PNG\r\n\x1a\n" + b"".join(chunks)
+
+
 # name -> encoded bytes. Small, deterministic, and each exercising one decode path.
 CORPUS = {
     "rgb_96x80.png": lambda: encode(Image.fromarray(gradient(96, 80)), "PNG"),
@@ -118,6 +152,10 @@ CORPUS = {
     "gray16_40x30.png": lambda: encode(
         Image.fromarray((gradient(40, 30, 11)[..., 0].astype(np.uint16) * 257)), "PNG"
     ),
+    "gray16_trns_40x30.png": lambda: png16(0, 1, transparency=0x02A7),
+    "rgb16_40x30.png": lambda: png16(2, 3),
+    "gray_alpha16_40x30.png": lambda: png16(4, 2),
+    "rgba16_40x30.png": lambda: png16(6, 4),
     "animated_48x40.gif": animated_gif,
     "lossy_90x70.webp": lambda: encode(
         Image.fromarray(gradient(90, 70, 12)), "WEBP", quality=80
@@ -137,9 +175,7 @@ CORPUS = {
 
 
 # Divergences inside Dynamo; tests/mm_parity.rs fails once one is fixed.
-KNOWN_GAPS = {
-    "gray16_40x30.png": "Dynamo rejects 16-bit samples, which PIL's convert('RGB') clips",
-}
+KNOWN_GAPS = {}
 
 
 def corpus_bytes(name):
@@ -210,6 +246,7 @@ class PythonPath:
             ServerArgs(
                 model_path=str(model_dir),
                 model_impl="sglang",
+                device="cpu",
                 mm_feature_transport="cpu",
                 mm_process_config=mm_process_config,
                 image_processor_backend=backend,
