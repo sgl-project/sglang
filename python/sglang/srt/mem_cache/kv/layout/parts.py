@@ -7,6 +7,11 @@ import torch
 
 from sglang.srt.mem_cache.kv.decl import TensorPartDecl
 
+# A row alignment that lets a kernel reach every row of a state arena through one
+# pool view whose slot stride is this many bytes: int32 slot indices then cover
+# arenas up to 2**31 granules (8 TiB).
+ADDRESS_GRANULE_BYTES = 4096
+
 
 class TensorEntryLayout:
     def __init__(

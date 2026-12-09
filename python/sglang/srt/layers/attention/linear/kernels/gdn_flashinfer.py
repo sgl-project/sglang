@@ -15,15 +15,16 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
 from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
-    flat_scratch_indices,
-    flat_scratch_pool,
+    ArenaVerifyIndices,
+    arena_state_pool,
+    arena_verify_indices,
     gather_pool_states,
     scatter_pool_states,
-    seed_flat_scratch,
 )
 from sglang.srt.layers.attention.linear.selection import (
     flashinfer_gdn_verify_supported,
 )
+from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.runtime_context import (
     mamba_cache_chunk_size,
 )
@@ -798,13 +799,17 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         cache_steps: int,
         retrieve_parent_token: torch.Tensor,
         stable_rows: bool = False,
-        flat_scratch_rows: bool = False,
+        arena_scratch_rows: bool = False,
+        arena_indices: Optional[ArenaVerifyIndices] = None,
+        address_granule: int = ADDRESS_GRANULE_BYTES,
         **kwargs,
     ) -> torch.Tensor:
-        """``flat_scratch_rows`` treats ``intermediate_state_indices`` as any
-        scratch rows (a padded request at the row-0 sink) of a scratch whose
-        row stride may hold other tensors; the kernel then writes each step to
-        its row through the flat pool instead of a batch-positional buffer."""
+        """``arena_scratch_rows`` treats ``intermediate_state_indices`` as any
+        scratch rows (a padded request at the row-0 sink) of a scratch that
+        shares one storage with ``ssm_states``; the kernel then reads each
+        committed state in place and writes each step to its row, both through
+        one :func:`arena_state_pool` view. ``arena_indices`` are this layer's
+        prebuilt slots (built here, per call, when omitted)."""
         # MTP verify using FlashInfer gated_delta_rule_mtp kernel (SM90 and SM100).
         if retrieve_parent_token is not None:
             raise RuntimeError(
@@ -826,8 +831,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 "FlashInfer GDN MTP kernel requires a, b, A_log, dt_bias."
             )
 
-        if flat_scratch_rows:
-            return self._target_verify_flat_scratch(
+        if arena_scratch_rows:
+            return self._target_verify_arena(
                 A_log=A_log,
                 dt_bias=dt_bias,
                 q=q,
@@ -842,6 +847,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 intermediate_state_indices=intermediate_state_indices,
                 cache_steps=cache_steps,
                 retrieve_parent_token=retrieve_parent_token,
+                arena_indices=arena_indices,
+                address_granule=address_granule,
                 **kwargs,
             )
 
@@ -936,7 +943,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
 
         return output_fi.view(1, seq_len, num_v_heads, head_v_dim)
 
-    def _target_verify_flat_scratch(
+    def _target_verify_arena(
         self,
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
@@ -953,6 +960,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         intermediate_state_indices: torch.Tensor,
         cache_steps: int,
         retrieve_parent_token: torch.Tensor,
+        arena_indices: Optional[ArenaVerifyIndices],
+        address_granule: int,
         **kwargs,
     ) -> torch.Tensor:
         seq_len = q.shape[1]
@@ -963,7 +972,25 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         num_v_heads = v.shape[2]
         head_v_dim = v.shape[3]
 
-        pool, pitch = flat_scratch_pool(intermediate_states_buffer)
+        if (
+            intermediate_states_buffer.untyped_storage().data_ptr()
+            != ssm_states.untyped_storage().data_ptr()
+            or intermediate_states_buffer.dtype != ssm_states.dtype
+        ):
+            raise ValueError(
+                "arena verify needs the scratch and the committed states in one "
+                "storage, with one dtype"
+            )
+        if arena_indices is None:
+            arena_indices = arena_verify_indices(
+                ssm_states.unsqueeze(0),
+                intermediate_states_buffer.unsqueeze(0),
+                cache_indices[:batch_size],
+                intermediate_state_indices[:batch_size],
+                draft_token_num,
+                address_granule,
+            ).layer(0)
+        pool = arena_state_pool(ssm_states, arena_indices.granule)
         if not self._mutable_inputs_are_aligned(
             ("ssm_states", ssm_states), ("intermediate_states_buffer", pool)
         ):
@@ -985,13 +1012,6 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 **kwargs,
             )
 
-        # Step 0 of each row holds the seed: every thread reads its part of
-        # h_0 before the kernel writes h_1 to the same slot.
-        rows = intermediate_state_indices[:batch_size]
-        slots = flat_scratch_indices(rows, pitch, draft_token_num)
-        seed_slots = rows.to(torch.int32) * pitch
-        seed_flat_scratch(pool, seed_slots, ssm_states, cache_indices[:batch_size])
-
         query_mtp = self._prepare_dynamic_input(
             "verify_q", q.view(batch_size, draft_token_num, num_heads, head_k_dim)
         )
@@ -1009,14 +1029,15 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         )
         A_log_fi, dt_bias_fi = self._prepare_gate_parameters(A_log, dt_bias)
 
-        # Per-step scatter needs T >= 2; at T == 1 the final-state writeback
-        # to the seed slot leaves h_1 at step 0.
+        # The committed state is read in place; a padded request (-1) is
+        # skipped. Per-step scatter needs T >= 2; at T == 1 the final-state
+        # writeback goes to step 0 instead of the committed slot.
         output_fi, _ = self._mtp_fn(
             q=query_mtp,
             k=key_mtp,
             v=value_mtp,
             initial_state=pool,
-            initial_state_indices=seed_slots,
+            initial_state_indices=arena_indices.committed,
             A_log=A_log_fi,
             a=a_mtp,
             dt_bias=dt_bias_fi,
@@ -1024,7 +1045,10 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             scale=None,
             output=None,
             intermediate_states_buffer=None,
-            ssm_state_indices=slots if draft_token_num > 1 else None,
+            ssm_state_indices=arena_indices.scratch if draft_token_num > 1 else None,
+            output_state_indices=(
+                arena_indices.scratch[:, 0] if draft_token_num == 1 else None
+            ),
             disable_state_update=False,
             use_qk_l2norm=True,
         )
