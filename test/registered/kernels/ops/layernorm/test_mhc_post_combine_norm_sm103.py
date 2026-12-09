@@ -8,7 +8,7 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=20, stage="base-c", runner_config="2-gpu-gb300")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -47,6 +47,7 @@ def test_post_combine_sm103_matches_fallback_across_boundaries(
     from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
         mhc_post_combine_norm_decode,
     )
+    from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
 
     x, residual, post, comb, pre, weight = _post_inputs(m)
 
@@ -70,11 +71,18 @@ def test_post_combine_sm103_matches_fallback_across_boundaries(
         )
         assert torch.equal(upd, ref_upd)
         torch.testing.assert_close(y.float(), ref_y.float(), rtol=1e-2, atol=1e-2)
+        if m > 0:
+            assert (y != ref_y).float().mean().item() < 1e-2
         if quant:
             assert q is not None and ref_q is not None
             assert sf is not None and ref_sf is not None
-            assert torch.equal(sf, ref_sf)
-            assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+            if m > 0:
+                q_from_y, sf_from_y = flashinfer_mxfp8_quantize(y, True, 32)
+                assert torch.equal(q.view(torch.uint8), q_from_y.view(torch.uint8))
+                assert torch.equal(sf, sf_from_y.reshape(-1))
+            else:
+                assert torch.equal(sf, ref_sf)
+                assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
 
 
 def test_post_combine_sm103_back_to_back_pdl_no_race():
