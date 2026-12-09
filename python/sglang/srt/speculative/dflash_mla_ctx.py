@@ -63,7 +63,7 @@ class MlaContextKV:
         self.rotary_emb = a0.rotary_emb
         # one-launch write (_fused_write_ok): decided on the first write
         self._fused_write_pool = None
-        self._fused_write_static = False
+        self._pool_takes_fused_write = False
         self._layer_buffer_ptrs: Optional[torch.Tensor] = None
         self._layer_buffer_stride = 0
 
@@ -189,11 +189,11 @@ class MlaContextKV:
                         device=first.device,
                     )
                     self._layer_buffer_stride = first.stride(0)
-            self._fused_write_static = fusable
+            self._pool_takes_fused_write = fusable
             if get_parallel().tp_rank == 0:
                 logger.info("DFLASH MLA context KV one-launch write: %s", fusable)
         return (
-            self._fused_write_static
+            self._pool_takes_fused_write
             and cache_loc_2d.is_contiguous()
             and commit_lens.dim() == 1
             and commit_lens.is_contiguous()
