@@ -4,7 +4,9 @@ import os
 import tempfile
 import time
 import unittest
+from collections import deque
 from datetime import timedelta
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -12,6 +14,8 @@ import torch.multiprocessing as mp
 
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import PPReceiveAhead, PPSyncSendWindow
+from sglang.srt.mem_cache.storage.flexkv.flexkv_comm import FlexKVComm
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -68,6 +72,47 @@ class TestPPSyncSendWindow(CustomTestCase):
         self.assertFalse(first[0].waited)
         _round(window, sends=1)
         self.assertTrue(first[0].waited)
+
+
+def _isend_opening_a_record_function(*args, **kwargs):
+    # Recorded by a running profiler only while this thread's RecordFunctions are on.
+    with torch.profiler.record_function("isend"):
+        return _FakeWork()
+
+
+class TestHostSendsOutsideProfiler(CustomTestCase):
+    def test_flexkv_and_hicache_sends_open_no_record_function(self):
+        """FlexKV's non-blocking scatters and HiCache's PP sync keep their gloo sends
+        un-waited for a while; under the profiler they must open no RecordFunction,
+        whose end in wait() would land after the profiler stopped."""
+        flexkv = object.__new__(FlexKVComm)
+        flexkv.__dict__.update(
+            world_rank=0,
+            _async_works=[],
+            _reap_high=FlexKVComm._REAP_HIGH_BASE,
+            _world_cpu_group=None,
+        )
+        hicache = object.__new__(UnifiedRadixCache)
+        hicache.__dict__.update(
+            pp_size=2, pp_rank=0, pp_group=object(), work_rounds=deque([[]])
+        )
+        with (
+            patch.object(dist, "isend", side_effect=_isend_opening_a_record_function),
+            torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU]
+            ) as profiler,
+        ):
+            for i in range(3):
+                flexkv._scatter_group(
+                    {"i": i}, [0, 1], is_leader=True, tag=FlexKVComm._TAG_SCATTER
+                )
+                hicache._pp_sync(torch.tensor([i]))
+            # The control: a plain isend under the same profiler is recorded.
+            dist.isend(torch.zeros(1), 1)
+        self.assertEqual([e.name for e in profiler.events()].count("isend"), 1)
+        self.assertEqual(
+            (len(flexkv._async_works), len(hicache.work_rounds[-1])), (6, 3)
+        )
 
 
 def _wait_until(predicate, timeout=10.0):

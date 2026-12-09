@@ -35,6 +35,7 @@ from typing import Any, Dict, List
 import torch
 import torch.distributed as dist
 
+from sglang.srt.distributed.parallel_state import isend_outside_profiler
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -374,8 +375,8 @@ class FlexKVComm:
         t_size = torch.tensor([len(serialized)], dtype=torch.long)
         t_data = torch.frombuffer(serialized, dtype=torch.uint8)
         return [
-            dist.isend(t_size, dst=dst, tag=tag, group=group),
-            dist.isend(t_data, dst=dst, tag=tag, group=group),
+            isend_outside_profiler(t_size, dst=dst, tag=tag, group=group),
+            isend_outside_profiler(t_data, dst=dst, tag=tag, group=group),
         ]
 
     def _recv(self, src: int, tag: int = 0, group=None) -> Any:
