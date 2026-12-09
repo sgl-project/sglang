@@ -125,8 +125,6 @@ def _fused_rollout(
     hidden_query: torch.Tensor, token_inputs: torch.Tensor, head_dim: int
 ) -> bool:
     """Whether a slot's blocks run as domino_rollout_fused's launches."""
-    if not envs.SGLANG_DOMINO_FUSED_ROLLOUT.get():
-        return False
     from sglang.kernels.ops.speculative.domino_rollout_fused import (
         MAX_ROWS,
         MAX_WIDTH,
@@ -242,6 +240,7 @@ class TransformerCorrector(nn.Module):
         )
         self.output_norm = nn.RMSNorm(width, eps)
         self.mlp_act = SiluAndMul()
+        self.fused_rollout = envs.SGLANG_DOMINO_FUSED_ROLLOUT.get()
         self._rollout_plans: dict = {}
 
     def project_context(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -398,7 +397,9 @@ class TransformerCorrector(nn.Module):
         ]
         previous = anchors
         picks, q_rows = [], []
-        fused = _fused_rollout(hidden_query, token_inputs, head_dim)
+        fused = self.fused_rollout and _fused_rollout(
+            hidden_query, token_inputs, head_dim
+        )
         fused_head = fused and _fused_head(embed_proj, state_t)
         for i in range(num_slots):
             if fused:
