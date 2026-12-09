@@ -351,35 +351,67 @@ class TestNvFp4MoeBackends(CustomTestCase):
             _fuses_routed_scaling_factor_in_topk,
         )
         from sglang.srt.layers.quantization.compressed_tensors.schemes import (
-            CompressedTensorsW4A4Nvfp4MoE,
+            compressed_tensors_w4a4_nvfp4_moe as nvfp4_mod,
         )
 
-        scheme = object.__new__(CompressedTensorsW4A4Nvfp4MoE)
+        scheme = object.__new__(nvfp4_mod.CompressedTensorsW4A4Nvfp4MoE)
         scheme.use_flashinfer_trtllm = backend.is_flashinfer_trtllm()
         scheme.moe_runner_config = SimpleNamespace(
-            apply_router_weight_on_input=False
+            apply_router_weight_on_input=False,
+            activation="silu",
+            gemm1_clamp_limit=None,
+            swiglu_limit=None,
         )
         fused_in_topk = _fuses_routed_scaling_factor_in_topk(scheme, backend)
 
-        z = torch.empty(0, dtype=torch.bfloat16)
-        layer = SimpleNamespace(
-            should_fuse_routed_scaling_factor_in_topk=fused_in_topk,
-            routing_method_type=0,
-            w13_weight=z,
-            w2_weight=z,
-            w13_weight_scale=z,
-            w2_weight_scale=z,
-            g1_alphas=z,
-            g2_alphas=z,
-            g1_scale_c=z,
-            w13_input_scale_quant=z,
-            w2_input_scale_quant=z,
-            _cutlass_swiglu_params=(None, None, None),
-            num_experts=E,
-            num_local_experts=E,
-            moe_ep_rank=0,
-            intermediate_size_per_partition=I,
+        layer = torch.nn.Module()
+        layer.should_fuse_routed_scaling_factor_in_topk = fused_in_topk
+        layer.routing_method_type = 0
+        layer.num_experts = E
+        layer.num_local_experts = E
+        layer.moe_ep_rank = 0
+        layer.intermediate_size_per_partition = I
+        layer.w13_weight_packed = torch.nn.Parameter(
+            torch.zeros((E, 2, 2), dtype=torch.uint8), requires_grad=False
         )
+        layer.w2_weight_packed = torch.nn.Parameter(
+            torch.zeros((E, 2, 2), dtype=torch.uint8), requires_grad=False
+        )
+        layer.w13_weight_scale = torch.nn.Parameter(
+            torch.zeros((E, 2, 2), dtype=torch.uint8), requires_grad=False
+        )
+        layer.w2_weight_scale = torch.nn.Parameter(
+            torch.zeros((E, 2, 2), dtype=torch.uint8), requires_grad=False
+        )
+        layer.w13_weight_global_scale = torch.nn.Parameter(
+            torch.ones((E, 2), dtype=torch.float32), requires_grad=False
+        )
+        layer.w2_weight_global_scale = torch.nn.Parameter(
+            torch.ones((E,), dtype=torch.float32), requires_grad=False
+        )
+        layer.w13_input_global_scale = torch.nn.Parameter(
+            torch.ones((E, 2), dtype=torch.float32), requires_grad=False
+        )
+        layer.w2_input_global_scale = torch.nn.Parameter(
+            torch.ones((E,), dtype=torch.float32), requires_grad=False
+        )
+
+        with (
+            mock.patch.object(nvfp4_mod, "swizzle_blockscale", side_effect=lambda x: x),
+            mock.patch.object(
+                nvfp4_mod,
+                "prepare_static_weights_for_trtllm_fp4_moe",
+                side_effect=lambda w13, w2, s13, s2, *_: (
+                    w13.data,
+                    s13.data,
+                    w2.data,
+                    s2.data,
+                ),
+            ),
+        ):
+            scheme.process_weights_after_loading(layer)
+
+        z = torch.empty(0, dtype=torch.bfloat16)
         captured = {}
         scheme.runner = SimpleNamespace(
             run=lambda dispatch_output, quant_info: captured.setdefault("q", quant_info)
