@@ -360,6 +360,12 @@ register_op(
     module="dsv4.wo_a",
 )
 register_op(
+    "attention.wo_a_einsum_mxfp8_sm103",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}),
+    module="dsv4.wo_a_einsum_sm103",
+)
+register_op(
     "attention.fp4_index_logits_decode",
     KernelBackend.TRITON,
     spec.CUDA_ONLY,
