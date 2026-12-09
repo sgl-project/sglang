@@ -1659,8 +1659,23 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 text_ctx = self.condition_embedder.text_embedder(source)
                 if not current_platform.is_amp_supported():
                     text_ctx = text_ctx.to(hidden_states.dtype)
+
+                def _detach_kv(tensor: torch.Tensor) -> torch.Tensor:
+                    if not tensor.is_contiguous():
+                        return tensor.contiguous()
+                    if (
+                        tensor._base is not None
+                        and tensor._base.numel() != tensor.numel()
+                    ):
+                        return tensor.clone()
+                    return tensor
+
                 kvs = tuple(
-                    block.attn2.project_context_kv(text_ctx) for block in self.blocks
+                    tuple(
+                        _detach_kv(tensor)
+                        for tensor in block.attn2.project_context_kv(text_ctx)
+                    )
+                    for block in self.blocks
                 )
             cached[key] = (source, kvs)
 
@@ -1702,7 +1717,8 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 forward_batch is not None and forward_batch.enable_spectrum
             )
 
-        self.enable_teacache = enable_teacache
+        if not compile_safe:
+            self.enable_teacache = enable_teacache
 
         orig_dtype = hidden_states.dtype
         if not isinstance(encoder_hidden_states, torch.Tensor):
@@ -1837,15 +1853,8 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
 
         if precomputed_text_kvs is None:
-            amp_supported = (
-                True if compile_safe else current_platform.is_amp_supported()
-            )
-            encoder_hidden_states = (
-                encoder_hidden_states.to(orig_dtype)
-                if not amp_supported
-                else encoder_hidden_states
-            )  # cast to orig_dtype if amp is not supported
-
+            if encoder_hidden_states.dtype != orig_dtype:
+                encoder_hidden_states = encoder_hidden_states.to(orig_dtype)
             assert encoder_hidden_states.dtype == orig_dtype
 
         # 4. Transformer blocks
@@ -1860,7 +1869,7 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             hidden_states = self.retrieve_cached_states(hidden_states)
         else:
             # if teacache is enabled, we need to cache the original hidden states
-            if self.enable_teacache:
+            if enable_teacache:
                 original_hidden_states = hidden_states.clone()
 
             # cast once for every block's fp32 add (the TI2V table stays bf16)
@@ -1938,7 +1947,7 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                         ),
                     )
             # if teacache is enabled, we need to cache the original hidden states
-            if self.enable_teacache:
+            if enable_teacache:
                 self.maybe_cache_states(hidden_states, original_hidden_states)
             if enable_spectrum:
                 self.spectrum_record_features(hidden_states)

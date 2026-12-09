@@ -8,6 +8,7 @@ import os
 import time
 import types
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import fields, is_dataclass, replace
 from typing import Any, Callable
 
@@ -21,7 +22,9 @@ from sglang.multimodal_gen.runtime.utils.torch_compile import (
 
 logger = logging.getLogger(__name__)
 _CPU_DIFFUSION_OPS_REGISTERED = False
-_IN_CPU_COMPILE_CONTEXT = False
+_IN_CPU_COMPILE_CONTEXT: ContextVar[bool] = ContextVar(
+    "_IN_CPU_COMPILE_CONTEXT", default=False
+)
 _COMPILE_WRAPPER_COUNTER = itertools.count()
 
 _CONDITIONING_SEQ_KEYS = frozenset(
@@ -55,18 +58,16 @@ _MASK_ALL_DIMS_KEYS = frozenset(
 
 def in_cpu_compile_context() -> bool:
     """Whether execution is currently inside the CPU compiled DiT runner."""
-    return _IN_CPU_COMPILE_CONTEXT
+    return _IN_CPU_COMPILE_CONTEXT.get()
 
 
 @contextmanager
 def _cpu_compile_context():
-    global _IN_CPU_COMPILE_CONTEXT
-    previous = _IN_CPU_COMPILE_CONTEXT
-    _IN_CPU_COMPILE_CONTEXT = True
+    token = _IN_CPU_COMPILE_CONTEXT.set(True)
     try:
         yield
     finally:
-        _IN_CPU_COMPILE_CONTEXT = previous
+        _IN_CPU_COMPILE_CONTEXT.reset(token)
 
 
 @contextmanager
@@ -194,6 +195,9 @@ def _mark_dynamic_value(name: str, value: Any) -> None:
     elif isinstance(value, dict):
         for item in value.values():
             _mark_dynamic_value(name, item)
+    elif is_dataclass(value) and not isinstance(value, type):
+        for field in fields(value):
+            _mark_dynamic_value(name, getattr(value, field.name))
 
 
 def _mark_dynamic_inputs(kwargs: dict[str, Any]) -> None:
@@ -470,6 +474,10 @@ class DiffusionCPUCompileRunner:
             ):
                 del weight, bias, scale, shift, norm_type, eps
                 return input.new_empty(input.shape)
+        except Exception:
+            pass
+
+        try:
 
             @torch.library.register_fake(
                 "sgl_kernel::fused_scale_residual_norm_scale_shift_cpu"
@@ -479,6 +487,10 @@ class DiffusionCPUCompileRunner:
             ):
                 del gate, weight, bias, scale, shift, norm_type, eps
                 return residual.new_empty(residual.shape), input.new_empty(input.shape)
+        except Exception:
+            pass
+
+        try:
 
             @torch.library.register_fake("sgl_kernel::flash_attn_varlen_func")
             def _flash_attn_varlen_func_fake(
@@ -593,6 +605,50 @@ class DiffusionCPUCompileRunner:
             )
             return None
 
+    def _prepare_and_sign(
+        self, kwargs: dict[str, Any]
+    ) -> tuple[dict[str, Any], tuple[Any, ...]]:
+        prepare_fn = getattr(self.transformer, "prepare_cpu_compile_kwargs", None)
+        call_kwargs = prepare_fn(kwargs) if callable(prepare_fn) else kwargs
+        call_kwargs = _normalize_compile_inputs(
+            call_kwargs, detach_sliced_views=self.dynamic
+        )
+        key = _signature_kwargs(call_kwargs, dynamic=self.dynamic)
+        return call_kwargs, key
+
+    def has_compiled_signature(self, kwargs: dict[str, Any]) -> bool:
+        """Return True if a compiled graph already exists for kwargs."""
+        _, key = self._prepare_and_sign(kwargs)
+        return key in self._compiled_graphs
+
+    def run_verified(self, **kwargs: Any) -> Any:
+        if self.compile_failed or self._disabled_reason is not None:
+            return self.transformer(**kwargs)
+
+        call_kwargs, key = self._prepare_and_sign(kwargs)
+        compiled_transformer = self._compile_for_key(key)
+        if compiled_transformer is None:
+            return self.transformer(**kwargs)
+
+        try:
+            if self.dynamic:
+                _mark_dynamic_inputs(call_kwargs)
+            with (
+                _cpu_compile_context(),
+                _disable_duck_shape(),
+                _without_request_context(),
+            ):
+                return compiled_transformer(**call_kwargs)
+        except Exception:
+            self.compile_failed = True
+            self._compiled_graphs.clear()
+            self.compiled_transformer = None
+            logger.exception(
+                "CPU diffusion compiled forward failed for %s; using eager execution",
+                type(self.transformer).__name__,
+            )
+            return self.transformer(**kwargs)
+
     def __call__(self, **kwargs: Any) -> Any:
         if self.compile_failed or self._disabled_reason is not None:
             return self.transformer(**kwargs)
@@ -611,6 +667,7 @@ class DiffusionCPUCompileRunner:
         if not eligible:
             return self.transformer(**kwargs)
 
+        return self.run_verified(**kwargs)
         prepare_fn = getattr(self.transformer, "prepare_cpu_compile_kwargs", None)
         call_kwargs = prepare_fn(kwargs) if callable(prepare_fn) else kwargs
         call_kwargs = _normalize_compile_inputs(

@@ -2682,7 +2682,7 @@ class DenoisingStage(PipelineStage):
         )
         cpu_runner = self._maybe_get_cpu_compile_runner(current_model)
         if cpu_runner is not None:
-            model_output = cpu_runner(**call_kwargs)
+            model_output = cpu_runner.run_verified(**call_kwargs)
             if (
                 in_warmup_forward()
                 and self.transformer_2 is not None
@@ -2700,9 +2700,9 @@ class DenoisingStage(PipelineStage):
                         other_runner = self._maybe_get_cpu_compile_runner(other_model)
                         if (
                             other_runner is not None
-                            and not other_runner._compiled_graphs
+                            and not other_runner.has_compiled_signature(call_kwargs)
                         ):
-                            other_runner(**call_kwargs)
+                            other_runner.run_verified(**call_kwargs)
         else:
             runner = self._maybe_get_bcg_runner(current_model)
             if runner is not None:

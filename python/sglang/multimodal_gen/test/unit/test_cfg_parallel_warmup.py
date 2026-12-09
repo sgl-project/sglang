@@ -419,9 +419,15 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         )
 
         sampling_defaults = SamplingParams(num_frames=81, num_inference_steps=50)
-        with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
-            return_value=sampling_defaults,
+        with (
+            patch(
+                "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+                return_value=sampling_defaults,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.entrypoints.diffusion_generator.current_platform.is_cpu",
+                return_value=True,
+            ),
         ):
             generator._run_client_warmup_if_needed()
 

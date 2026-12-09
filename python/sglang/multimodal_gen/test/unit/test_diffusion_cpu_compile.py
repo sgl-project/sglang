@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import torch
@@ -325,3 +326,59 @@ def test_shm_collective_fake_ops_accept_group_handle():
             out = torch.empty_like(x)
             ret = torch.ops.sgl_kernel.shm_alltoall(out, x, 3)
             assert ret is None
+
+
+def test_cpu_compile_runner_marks_dataclass_inputs_dynamic(monkeypatch):
+    @dataclass
+    class _Inputs:
+        hidden_states: torch.Tensor
+
+    class _DataclassProbeTransformer(nn.Module):
+        def forward(self, hidden_states):
+            return hidden_states.hidden_states
+
+    marked = []
+
+    monkeypatch.setattr(torch, "compile", lambda module, **kwargs: module)
+    monkeypatch.setattr(
+        torch._dynamo,
+        "maybe_mark_dynamic",
+        lambda tensor, dim, *args, **kwargs: marked.append((tuple(tensor.shape), dim)),
+    )
+    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    runner = DiffusionCPUCompileRunner(_DataclassProbeTransformer(), mode="default")
+
+    runner(
+        hidden_states=_Inputs(
+            hidden_states=torch.ones(2, 4, 3, 8, 8),
+        )
+    )
+
+    assert {(shape, dim) for shape, dim in marked} == {
+        ((2, 4, 3, 8, 8), 0),
+        ((2, 4, 3, 8, 8), 2),
+        ((2, 4, 3, 8, 8), 3),
+        ((2, 4, 3, 8, 8), 4),
+    }
+
+
+def test_cpu_compile_runner_has_compiled_signature_for_static_multi_shape(
+    monkeypatch,
+):
+    monkeypatch.setattr(torch, "compile", lambda module, **kwargs: module)
+    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "0")
+    runner = DiffusionCPUCompileRunner(_ToyTransformer(), mode="default")
+
+    warmed = {
+        "hidden_states": torch.ones(1, 2),
+        "timestep": torch.ones(1, 2),
+    }
+    unseen = {
+        "hidden_states": torch.ones(1, 3),
+        "timestep": torch.ones(1, 3),
+    }
+
+    runner(**warmed)
+
+    assert runner.has_compiled_signature(warmed)
+    assert not runner.has_compiled_signature(unseen)
