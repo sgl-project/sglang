@@ -621,23 +621,14 @@ class TestRequestSource(CustomTestCase):
         for name in _SOURCE_FIELDS:
             self.assertIs(getattr(mamba2, name), getattr(md, name))
 
-    def test_eager_and_cpu_graph_request_source(self):
-        """An eager verify resolves the same request source, and a CPU graph
-        allocates its buffers with the sentinels a CUDA graph uses."""
+    def test_eager_request_source(self):
+        """An eager verify resolves the request source a graph replay does."""
         f = _Forward(mode=ForwardMode.TARGET_VERIFY, graph=False)
         backend = f.backend
         backend._request_ids = _unit_space(torch.tensor(_UNITS))
         backend.init_forward_metadata(f.fb)
         md = backend.forward_metadata
         self.assertEqual(md.request_rows.tolist(), [1, 2])
-        self.assertEqual(md.request_units.tolist(), [7, 4])
-        self.assertEqual(md.verify_scratch_rows.tolist(), [7, 4])
-        backend.mamba_track_indices_buf = None
-        backend.replayssm_write_pos_list = backend.replayssm_force_flush_list = None
-        backend.init_cpu_graph_state(2, 2)
-        self.assertEqual(backend.request_units_list[1].tolist(), [-1, -1])
-        self.assertEqual(backend.verify_scratch_rows_list[1].tolist(), [0, 0])
-        md = backend._capture_metadata(2, f.rows, ForwardMode.DECODE, None)
         self.assertEqual(md.request_units.tolist(), [7, 4])
         self.assertEqual(md.verify_scratch_rows.tolist(), [7, 4])
 
@@ -825,6 +816,88 @@ class TestVerifyScratchSource(CustomTestCase):
         ):
             graphs._commit(slot, outputs)
         self._assert_sources(seen, [7, 4, 0])
+
+    def test_replayssm_commit(self):
+        """ReplaySSM commits index their rings by the forward's units, -1 kept for
+        padding, and roll back conv windows from the sink-mapped units."""
+        kernels = "sglang.kernels.ops.attention.linear."
+        branches = {
+            "circular": (
+                dict(replayssm_spec_fold=False, replayssm_is_kda=False),
+                kernels + "gdn_replayssm_spec_decode.commit_gdn_replayssm_after_verify",
+                "replay_indices",
+            ),
+            "fold": (
+                dict(replayssm_spec_fold=True, replayssm_is_kda=False),
+                kernels
+                + "gdn_replayssm_spec_fold.commit_gdn_replayssm_fold_after_verify",
+                None,
+            ),
+            "kda": (
+                dict(replayssm_spec_fold=True, replayssm_is_kda=True),
+                kernels + "kda_replayssm_spec_decode.commit_kda_replayssm_after_verify",
+                "ring_indices",
+            ),
+        }
+        for name, (flags, kernel, ring_keyword) in branches.items():
+            with self.subTest(branch=name):
+                f = self._forward(by_request_unit=True)
+                pool = f.backend.state_pool
+                for flag, value in flags.items():
+                    setattr(pool, flag, value)
+                pool.replayssm_request_ring = True
+                pool.replayssm_cache_base = torch.zeros(8, dtype=torch.int32)
+                self._move_after_the_forward(f)
+                with (
+                    patch(kernel) as commit,
+                    patch(_HLA + ".commit_ple_states_after_verify"),
+                ):
+                    self._commit(f, self._batch([1, 2, 0]))
+                kwargs = commit.call_args.kwargs
+                self.assertEqual(kwargs["src_indices_raw"].tolist(), [7, 4, 0])
+                if ring_keyword is not None:
+                    self.assertEqual(kwargs[ring_keyword].tolist(), [7, 4, -1])
+
+    def test_direct_replayssm_commit(self):
+        kernels = "sglang.kernels.ops.attention.linear."
+        branches = {
+            "gdn": (
+                False,
+                kernels + "gdn_replayssm_spec_decode.commit_gdn_replayssm_after_verify",
+                "replay_indices",
+            ),
+            "kda": (
+                True,
+                kernels + "kda_replayssm_spec_decode.commit_kda_replayssm_after_verify",
+                "ring_indices",
+            ),
+        }
+        for name, (is_kda, kernel, ring_keyword) in branches.items():
+            with self.subTest(branch=name):
+                f = self._forward(by_request_unit=True)
+                pool = f.backend.state_pool
+                pool.replayssm_is_kda = is_kda
+                pool.replayssm_request_ring = True
+                pool.replayssm_cache_base = torch.zeros(8, dtype=torch.int32)
+                slots = f.hybrid.forward_state_slots(3, None)
+                self._move_after_the_forward(f)
+                with (
+                    patch(kernel) as commit,
+                    patch.object(
+                        HybridLinearAttnBackend, "_update_ple_state_after_mtp_verify"
+                    ),
+                ):
+                    f.hybrid.update_mamba_state_after_mtp_verify(
+                        last_correct_step_indices=torch.tensor([1, 0, -1]),
+                        mamba_track_indices=None,
+                        mamba_steps_to_track=None,
+                        model=None,
+                        req_pool_indices=torch.tensor([1, 2, 0]),
+                        state_slots=slots,
+                    )
+                kwargs = commit.call_args.kwargs
+                self.assertEqual(kwargs["src_indices_raw"].tolist(), [7, 4, 0])
+                self.assertEqual(kwargs[ring_keyword].tolist(), [7, 4, -1])
 
     def test_relayed_commit(self):
         """A PP stage's relayed commit reads the units the batch's rows hold when

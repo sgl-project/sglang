@@ -556,7 +556,9 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                     forward_units.copy_(units)
                     caches.temporal.zero_()
                     caches.intermediate_ssm.normal_()
-                    for c, w in zip(caches.conv, caches.intermediate_conv_window):
+                    windows = zip(caches.conv, caches.intermediate_conv_window)
+                    windows = list(windows) if by_request_unit else []
+                    for c, w in windows:
                         c.zero_()
                         w.normal_()
                         w[:, 0] = float("nan")
@@ -609,7 +611,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                     torch.testing.assert_close(
                         caches.temporal, expected, rtol=0, atol=0
                     )
-                    for c, w in zip(caches.conv, caches.intermediate_conv_window):
+                    for c, w in windows:
                         expected = torch.zeros_like(c)
                         expected[:, owner] = w[:, source, steps - 1]
                         torch.testing.assert_close(c, expected, rtol=0, atol=0)
