@@ -27,7 +27,7 @@ export const LLaDA21Deployment = () => {
           subtitle: 'MoE',
           default: false,
           disabled: values.hardware === 'arc_b',
-          disabledReason: values.hardware === 'arc_b' ? 'Only LLaDA2.1-mini is validated on BMG' : ''
+          disabledReason: values.hardware === 'arc_b' ? 'LLaDA2.1-flash is not supported on BMG' : ''
         }
       ]
     }

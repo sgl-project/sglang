@@ -112,7 +112,7 @@ export const GLM47FlashDeployment = () => {
     let cmd = 'python -m sglang.launch_server \\\n ';
     cmd += `  --model ${modelName}`;
     if (isArcB) {
-      cmd += ` \\\n   --device xpu \\\n   --attention-backend intel_xpu \\\n   --page-size 128`;
+      cmd += ` \\\n   --device xpu \\\n   --attention-backend intel_xpu`;
     }
 
     // TP is mandatory

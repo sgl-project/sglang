@@ -178,7 +178,7 @@ export const GPTOSSDeployment = () => {
   --device cpu \\
   --disable-overlap-schedule`;
     } else if (hardware === 'arc_b') {
-      cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu \\\n  --page-size 64`;
+      cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu`;
     }
 
     if (hwConfig.tp > 1) {
