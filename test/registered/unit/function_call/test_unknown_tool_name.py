@@ -12,7 +12,7 @@ from sglang.srt.function_call.qwen25_detector import Qwen25Detector
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(5, "base-a-test-cpu")
+register_cpu_ci(2, "base-a-test-cpu")
 register_cpu_ci(est_time=5, suite="extra-test-cpu-intel")
 
 
