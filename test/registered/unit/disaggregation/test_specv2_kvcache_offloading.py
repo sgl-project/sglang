@@ -48,7 +48,7 @@ def _make_mock_req(
     origin_len: int = 0,
 ):
     """Create a mock Req with the KV cache state needed for testing."""
-    req = MagicMock(rid=rid, owner_list=None)
+    req = MagicMock(rid=rid, owner_list=None, kv_rotation_base=None)
     req.extra_key = None  # base traffic: storage hashes chain from tokens alone
     req.cache_salt = None
     req.origin_input_ids = list(range(origin_len))
@@ -104,8 +104,8 @@ def _make_manager(pool_size: int, page_size: int = 1):
     tree_cache.req_to_token_pool = req_to_token_pool
     tree_cache.token_to_kv_pool_allocator = allocator
     tree_cache.logical_page_size = allocator.page_size
-    tree_cache.free_kv_row = lambda owner, ranges: BasePrefixCache.free_kv_row(
-        tree_cache, owner, ranges
+    tree_cache.free_kv_row = lambda owner, ranges, **kwargs: (
+        BasePrefixCache.free_kv_row(tree_cache, owner, ranges, **kwargs)
     )
     tree_cache.claim_kv_row.return_value = False
 

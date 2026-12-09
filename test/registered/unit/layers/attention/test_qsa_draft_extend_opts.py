@@ -112,12 +112,8 @@ class TestQSADraftExtendOpts(CustomTestCase):
 
     def test_can_split_prefill_draft_extend_for_qwen4_mtp(self):
         mtp = Qwen4ExpForCausalLMMTP.__new__(Qwen4ExpForCausalLMMTP)
-        self.assertTrue(mtp.supports_forward_kv_only(kv_cache_dtype=torch.bfloat16))
-
-        backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
         worker = eagle_mod.EagleDraftWorker.__new__(eagle_mod.EagleDraftWorker)
         worker.draft_runner = SimpleNamespace(model=mtp, kv_cache_dtype=torch.bfloat16)
-        worker.draft_extend_attn_backend = backend
 
         parallel = SimpleNamespace(
             attn_dp_enabled=False, enable_prefill_cp=False, dcp_enabled=False
@@ -130,8 +126,16 @@ class TestQSADraftExtendOpts(CustomTestCase):
             patch.object(eagle_mod, "get_parallel", return_value=parallel),
             patch.object(eagle_mod, "get_exec", return_value=exec_cfg),
         ):
+            mtp.config = SimpleNamespace(
+                indexer_n_heads=4,
+                indexer_kv_heads=1,
+                indexer_head_dim=64,
+                indexer_budget=2048,
+                indexer_compress_ratio=4,
+            )
             self.assertTrue(worker._can_split_prefill_draft_extend())
-            worker.draft_extend_attn_backend = None
+            # A non-QSA draft extends through a backend without a KV-only write.
+            mtp.config = SimpleNamespace()
             self.assertFalse(worker._can_split_prefill_draft_extend())
 
     def test_forward_kv_only_preserves_multimodal_prefix_embeddings(self):

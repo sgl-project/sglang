@@ -12,6 +12,7 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import (
     LogitsMetadata,
@@ -247,7 +248,8 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
 
     def supports_forward_kv_only(self, *, kv_cache_dtype: torch.dtype) -> bool:
         del kv_cache_dtype
-        return True
+        # The KV-only pass writes through QwenSparseAttnBackend, the QSA draft-extend backend.
+        return is_qwen_qsa(self.config)
 
     @torch.no_grad()
     def forward_kv_only(
@@ -287,12 +289,11 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             or input_scattered_configured()
         ):
             return None
-        from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
         from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
             QwenSparseAttnBackend,
         )
 
-        sparse_backend = resolve_qsa_sparse_backend(get_attn_backend())
+        sparse_backend = get_attn_backend().resolve(forward_batch.forward_mode)
         if not isinstance(sparse_backend, QwenSparseAttnBackend):
             return None
         return sparse_backend.selected_draft_extend_rows(forward_batch)
