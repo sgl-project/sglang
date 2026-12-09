@@ -407,8 +407,10 @@ class LlavaBaseForCausalLM(nn.Module):
                     for j in range(n_images):
                         image_offset = image_inputs[i].image_offsets[j]
 
-                        span_len = image_inputs[i].image_pad_len[j]
-                        if span_len == 0 or (image_offset + span_len <= prefix_len):
+                        if (
+                            image_offset + image_inputs[i].image_pad_len[j]
+                            <= prefix_len
+                        ):
                             pt += 1
                             continue
                         if image_offset >= prefix_len + seq_len:
@@ -420,9 +422,6 @@ class LlavaBaseForCausalLM(nn.Module):
                         if tmp_image_feature.ndim == 3:
                             tmp_image_feature = tmp_image_feature[0]
                         pad_len = tmp_image_feature.shape[0]
-                        if span_len < pad_len:
-                            tmp_image_feature = tmp_image_feature[:span_len]
-                            pad_len = span_len
 
                         input_offset = image_offset - prefix_len
                         left_idx = start_idx + input_offset

@@ -706,11 +706,8 @@ class MultimodalInputs:
     has_causal_image_positions: bool = True
     causal_media_prefix: bool = False
 
-    # legacy LLaVA padding records one token position per image
+    # LLaVA models: the start position of each padded image
     image_offsets: Optional[List[int]] = None
-
-    # A branch can shorten media spans while retaining the full encoder features.
-    has_clipped_embedding_spans: bool = False
 
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.
@@ -861,7 +858,6 @@ class MultimodalInputs:
     def merge(self, other: MultimodalInputs):
         self.has_causal_image_positions &= other.has_causal_image_positions
         self.causal_media_prefix &= other.causal_media_prefix
-        self.has_clipped_embedding_spans |= other.has_clipped_embedding_spans
 
         if other.image_offsets is not None:
             self.image_offsets = (self.image_offsets or []) + other.image_offsets

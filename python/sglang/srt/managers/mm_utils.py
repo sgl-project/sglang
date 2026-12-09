@@ -115,6 +115,7 @@ def try_add_to_buffer(tensor: torch.Tensor) -> Optional[torch.Tensor]:
 def join_padded_mm_turn(
     prefix: array, padded_turn: array, mm_inputs: MultimodalInputs
 ) -> array:
+    """Append a padded turn to a saved prefix; encoder slots stay at position 0."""
     encoder_len = mm_inputs.num_image_tokens
     if encoder_len:
         return padded_turn[:encoder_len] + prefix + padded_turn[encoder_len:]
@@ -483,7 +484,6 @@ def embed_mm_inputs(
                 prefix_length=extend_prefix_lens,
                 extend_length=extend_seq_lens,
                 items_offset_list=items_offsets,
-                mm_inputs_list=mm_inputs_list,
             )
 
             if use_deepstack.get(modality, None) and embedding is not None:

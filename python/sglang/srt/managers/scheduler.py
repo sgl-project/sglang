@@ -3876,7 +3876,8 @@ class Scheduler(
             # TODO: set trace context
             if self.metrics_reporter.enable_metrics:
                 req.time_stats.set_metrics_collector(self.metrics_collector)
-            # A pending dLLM abort is retired directly below, before media assembly.
+            # A turn the session rejected keeps a one-token stub for its ids, so
+            # it skips media assembly. dLLM retires its pending aborts below.
             if isinstance(req.finished_reason, FINISH_ABORT) or (
                 self.dllm_config is None and isinstance(req.to_finish, FINISH_ABORT)
             ):
@@ -4098,10 +4099,9 @@ class Scheduler(
                     self._add_request_to_queue(req)
                     return
                 if req.session is not None and req.session.streaming:
-                    # New encoder slots precede the saved text, invalidating both
-                    # its parked KV and the token array saved for incremental fill.
+                    # New encoder slots precede the saved text, so its parked KV
+                    # no longer matches the prompt.
                     self.tree_cache.release_session(req.session.session_id)
-                    req.full_untruncated_fill_ids = array("q")
             if prefix_len:
                 SessionController.adjust_mm_offsets(
                     prefix_len, image_inputs, req.origin_input_ids

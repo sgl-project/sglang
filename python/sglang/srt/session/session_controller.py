@@ -17,7 +17,6 @@ import time
 import uuid
 from array import array
 from collections.abc import Callable
-from copy import copy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Optional
 
@@ -323,13 +322,16 @@ class Session:
                 kept = len(input_ids) - len(req.input_ids)
                 if kept == 0:
                     inherited = None
-                elif (
-                    inherited.num_image_tokens
-                    and kept < inherited.num_image_tokens
-                    and not abort
+                elif not abort and (
+                    kept < (inherited.num_image_tokens or 0)
+                    or any(
+                        item.offsets
+                        and item.offsets[0][0] < kept <= item.offsets[-1][1]
+                        for item in inherited.mm_items
+                    )
                 ):
                     abort = True
-                    abort_message = "A session branch cannot split an encoder block."
+                    abort_message = "A session branch cannot start inside media."
                 elif inherited.image_pad_len:
                     inherited = self._trim_llava_inputs(inherited, kept)
             new_req.multimodal_inputs = inherited
@@ -358,47 +360,22 @@ class Session:
 
     @staticmethod
     def _trim_llava_inputs(inputs, kept: int):
-        starts = inputs.image_offsets
-        lengths = inputs.image_pad_len
-        if not starts or starts[-1] + lengths[-1] <= kept:
-            return inputs
+        """The images before token ``kept``; the caller rejects a cut inside one."""
+        starts = inputs.image_offsets or []
         count = sum(start < kept for start in starts)
+        if count == len(starts):
+            return inputs
         if not count:
             return None
-        # Packed features must keep all slots for the legacy encoder, including
-        # zero-length slots after the branch point.
-        packed = len(inputs.mm_items) != len(starts)
-        if not packed:
-            starts, lengths = starts[:count], lengths[:count]
-        items = list(inputs.mm_items if packed else inputs.mm_items[:count])
-        for idx, item in enumerate(items):
-            spans = item.offsets
-            if not spans or all(end < kept for _, end in spans):
-                continue
-            child = copy(item)
-            child.model_specific_data = item.model_specific_data.copy()
-            # Vision still encodes the full feature. Preserve its original
-            # size across successive branches for splitting and cache lookup.
-            child.model_specific_data.setdefault(
-                "session_full_embedding_tokens",
-                sum(end - start + 1 for start, end in spans),
-            )
-            child.offsets = [
-                (start, min(end, kept - 1)) for start, end in spans if start < kept
-            ]
-            items[idx] = child
         return replace(
             inputs,
-            mm_items=items,
-            has_clipped_embedding_spans=any(
-                "session_full_embedding_tokens" in item.model_specific_data
-                for item in items
-            ),
-            image_offsets=[min(start, kept) for start in starts],
-            image_pad_len=[
-                max(0, min(length, kept - start))
-                for start, length in zip(starts, lengths)
+            mm_items=[
+                item
+                for item in inputs.mm_items
+                if not item.offsets or item.offsets[0][0] < kept
             ],
+            image_offsets=starts[:count],
+            image_pad_len=inputs.image_pad_len[:count],
         )
 
     def finish_req(self, req):
@@ -538,15 +515,10 @@ class SessionController:
 
     @staticmethod
     def adjust_mm_offsets(prefix_len: int, image_inputs, padded_prompt: array):
-        # Padding runs in turn-local coordinates. Publish absolute positions
-        # only after it finishes, including starts recorded by token-pair models.
+        # Padding runs in turn-local coordinates; shift to absolute positions after it.
         if image_inputs.image_offsets:
             image_inputs.image_offsets = [
                 x + prefix_len for x in image_inputs.image_offsets
-            ]
-        if getattr(image_inputs, "data_offsets", None):
-            image_inputs.data_offsets = [
-                x + prefix_len for x in image_inputs.data_offsets
             ]
         for mm_item in image_inputs.mm_items:
             if (
