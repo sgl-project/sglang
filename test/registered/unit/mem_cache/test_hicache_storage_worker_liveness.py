@@ -2,6 +2,7 @@
 ack sequence, a worker that died fails its rank loudly in the next tick, and a
 stop drains in lockstep without backend calls."""
 
+import os
 import tempfile
 import threading
 import time
@@ -197,6 +198,9 @@ def _two_rank_stop_drains_in_flight_transfers(rank, rendezvous):
     same ack sequence for W and X (no backend read after the event, the
     queued X taken and acked on rank 1), both sync threads reduce them all,
     and both stops succeed."""
+    # The read order below is the serial batch loop's; parallel L3 batches of one
+    # operation start together, so pin the serial loop.
+    os.environ["SGLANG_MSFP_L3_PARIO"] = "1"
     _init_two_ranks(rank, rendezvous)
     sync_group = torch.distributed.new_group(ranks=[0, 1], backend="gloo")
     try:

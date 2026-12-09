@@ -29,7 +29,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 from array import array
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -602,6 +602,9 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             model_config=None,
             spec_algorithm=None,
             sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
+        )
+        scheduler._decode_admission_limit = MethodType(
+            SchedulerDisaggregationDecodeMixin._decode_admission_limit, scheduler
         )
         with patch("sglang.srt.disaggregation.decode.ScheduleBatch.init_new"):
             SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch(
