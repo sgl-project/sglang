@@ -975,7 +975,8 @@ struct K3A8W4MoE {
     RuntimeCheck(
         S_.unwrap() >= n + E * (block_m - 1) && B_.unwrap() * block_m >= S_.unwrap(),
         "sorted_ids / expert_ids must hold every expert padded to whole blocks");
-    RuntimeCheck(T_.unwrap() < (1 << 24) && K_.unwrap() < 128 && n < (1LL << 31), "(slot << 24) | token must fit an int");
+    RuntimeCheck(
+        T_.unwrap() < (1 << 24) && K_.unwrap() < 128 && n < (1LL << 31), "(slot << 24) | token must fit an int");
     const auto stream = LaunchKernel::resolve_device(device_.unwrap());
     k3_a8w4::launch_sort(
         static_cast<const int*>(topk_ids.data_ptr()),
