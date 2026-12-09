@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Optional, Protocol
 import msgspec
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia.spec import FLAG, SupportsDFlashRuntime
+from sglang.kernels.plugin_kernels.megakernel.spec import SupportsDFlashRuntime
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import (
@@ -38,6 +38,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_agree,
     megakernel_enabled,
 )
+from sglang.srt.kernel_plugins.nvidia.settings import FLAG
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
