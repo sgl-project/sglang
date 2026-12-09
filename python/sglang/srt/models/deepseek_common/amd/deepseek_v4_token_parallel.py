@@ -937,7 +937,7 @@ def forward_prepare(
     if latent is None:
         raise RuntimeError(f"layer {attn.layer_id}: no gathered latent")
     q_for_wqb, kv = latent
-    q, q_lora, fuse_q_rope = _hip.compute_q_b(
+    q, q_lora, fuse_q_rope, attn._hip_q_rope_freqs = _hip.compute_q_b(
         attn,
         None,
         q_for_wqb,
@@ -945,8 +945,8 @@ def forward_prepare(
         q_out,
         False,
         False,
-        forward_batch=forward_batch,
-        attn_backend=attn_backend,
+        forward_batch,
+        attn_backend,
     )
     q_rope = (q.q_rope if isinstance(q, OpusPackedQ) else q) if fuse_q_rope else None
     get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(

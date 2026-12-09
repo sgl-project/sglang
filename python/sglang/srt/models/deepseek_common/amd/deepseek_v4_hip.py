@@ -19,6 +19,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers import mori_gemm_ar
 from sglang.srt.layers.attention.hip_flash_mla import (
     hip_attention_needs_head_pad,
+    hip_kv_layout_interleaved,
     resolve_hip_flashmla_backend,
 )
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
@@ -151,6 +152,22 @@ def wq_b_packed_for_opus(attn, q, forward_batch, attn_backend) -> Optional[OpusP
     return None if packed is None else OpusPackedQ(*packed)
 
 
+def rope_q_in_attention(num_tokens: int, forward_batch) -> bool:
+    """Whether the query RoPE the K store launch would apply moves into the attention's q
+    MXFP8 quant instead (SGLANG_HIP_DSV41_Q_ROPE_QUANT): the V4.1 interleaved aiter_sparse
+    route, which takes q_rope_freqs, from MIN_TOKENS rows (below that the K launch ropes q
+    for free). The breakable-graph extend op takes no extra arguments."""
+    return (
+        envs.SGLANG_HIP_DSV41_Q_ROPE_QUANT.get()
+        and num_tokens >= envs.SGLANG_HIP_DSV41_Q_ROPE_QUANT_MIN_TOKENS.get()
+        and hip_kv_layout_interleaved()
+        and resolve_hip_flashmla_backend() == "aiter_sparse"
+        and not (
+            forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
+        )
+    )
+
+
 def compute_q_b(
     attn,
     q_lora: torch.Tensor,
@@ -159,30 +176,30 @@ def compute_q_b(
     q_out: Optional[torch.Tensor],
     unified: bool,
     use_cp: bool,
-    forward_batch=None,
-    attn_backend=None,
+    forward_batch,
+    attn_backend,
 ):
     """attn._compute_q_b(q_for_wqb, positions, q_out) as (q, the q_lora the indexer reads,
-    whether the K norm-rope-store launch ropes q). The indexer takes the fused operand:
-    its wq_b would re-round onto the same grid. With forward_batch / attn_backend, q is an
-    OpusPackedQ where the layer's attention takes one (wq_b_packed_for_opus)."""
+    whether the K norm-rope-store launch ropes q, the (freqs_real, positions) the attention
+    ropes q with when neither did). The indexer takes the fused operand: its wq_b would
+    re-round onto the same grid. q is an OpusPackedQ where the layer's attention takes one
+    (wq_b_packed_for_opus); the K launch ropes its q_rope."""
     fuse_q_rope = _is_gfx95_supported and fuses_q_rope_into_k_store(
         attn, q_out, unified=unified, use_cp=use_cp
     )
-    if fuse_q_rope:
-        q = None
-        if forward_batch is not None:
-            q = wq_b_packed_for_opus(
-                attn=attn,
-                q=q_for_wqb,
-                forward_batch=forward_batch,
-                attn_backend=attn_backend,
-            )
-        if q is None:
-            q = wq_b_unroped(attn, q_for_wqb)
-    else:
-        q = attn._compute_q_b(q_for_wqb, positions, q_out)
-    return q, q_for_wqb, fuse_q_rope
+    if not fuse_q_rope:
+        return attn._compute_q_b(q_for_wqb, positions, q_out), q_for_wqb, False, None
+    packed = wq_b_packed_for_opus(
+        attn=attn, q=q_for_wqb, forward_batch=forward_batch, attn_backend=attn_backend
+    )
+    if packed is not None:
+        return packed, q_for_wqb, True, None
+    q = wq_b_unroped(attn, q_for_wqb)
+    # the mega attention kernel reads q directly, not through the backend
+    if not attn.use_mega_attention and rope_q_in_attention(q.shape[0], forward_batch):
+        freqs = (torch.view_as_real(attn.freqs_cis).flatten(-2), positions)
+        return q, q_for_wqb, False, freqs
+    return q, q_for_wqb, True, None
 
 
 def skip_head_pad(attn) -> bool:
