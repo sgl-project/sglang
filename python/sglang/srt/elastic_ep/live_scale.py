@@ -9,7 +9,6 @@ import uuid
 
 import torch.distributed as dist
 
-
 logger = logging.getLogger(__name__)
 
 
@@ -175,19 +174,20 @@ class LiveScaleCoordinator:
         """Capture with local TP barriers and masked peers; never use expanded WORLD."""
         from sglang.srt.layers.moe.token_dispatcher.nixl import NixlEPBuffer
         from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+            capture_elastic_cuda_graphs,
             refresh_deep_gemm_layout_memory_budget,
         )
-        from sglang.srt.platforms import current_platform
 
         mr = self.runner
         self.event("joiner_capture_start", target=target)
         started = time.monotonic()
         NixlEPBuffer.prepare_local_capture(target, mr._elastic_global_rank())
         refresh_deep_gemm_layout_memory_budget(mr)
-        mr.init_decode_cuda_graph()
-        if mr.decode_cuda_graph_runner is None:
-            raise RuntimeError("Joiner preparation did not produce decode graphs")
-        current_platform.synchronize()
+        capture = capture_elastic_cuda_graphs(model_runner=mr)
+        mr.prefill_cuda_graph_runner = capture.prefill.runner
+        mr.decode_cuda_graph_runner = capture.decode.runner
+        mr.graph_memory_usage.update(capture.memory_usage)
+        mr.graph_time_usage.update(capture.time_usage)
         self.reuse_snapshot = self.graph_storage_snapshot()
         self.event(
             "joiner_capture_end", target=target, duration=time.monotonic() - started
@@ -196,10 +196,21 @@ class LiveScaleCoordinator:
     def graph_storage_snapshot(self):
         from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
         from sglang.srt.layers.moe.token_dispatcher.nixl import NixlEPBuffer
+        from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+            validate_elastic_prefill_runner,
+        )
 
         runner = self.runner.decode_cuda_graph_runner
         if runner is None or runner is self.runner.eager_runner:
             raise RuntimeError("Live graph reuse requires captured decode graphs")
+
+        prefill = self.runner.prefill_cuda_graph_runner
+        validate_elastic_prefill_runner(prefill, self.runner.eager_runner)
+        prefill_snapshot = (
+            (id(prefill), tuple(id(g) for g in prefill.backend._graphs.values()))
+            if prefill is not None and prefill is not self.runner.eager_runner
+            else None
+        )
         metadata = get_global_expert_location_metadata()
         pointers = tuple(
             tensor.data_ptr() if tensor is not None else None
@@ -222,6 +233,7 @@ class LiveScaleCoordinator:
                     *self.runner.model.named_buffers(),
                 )
             ),
+            prefill_snapshot,
         )
 
     def validate_reused_graphs(self, target):
@@ -229,11 +241,13 @@ class LiveScaleCoordinator:
             raise RuntimeError(
                 "Graph-facing storage changed during live scale preparation"
             )
+        prefill_snapshot = self.reuse_snapshot[-1]
         self.event(
             "graphs_reused",
             target=target,
             joiner=self.preparation.rank >= self.preparation.old_size,
             graph_count=len(self.reuse_snapshot[1]),
+            prefill_graph_count=len(prefill_snapshot[1]) if prefill_snapshot else 0,
             storage_preserved=True,
         )
 

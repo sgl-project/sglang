@@ -839,9 +839,23 @@ def handle_elastic_ep(server_args: Any):
             "Elastic EP runtime scale-up supports decode CUDA graph backend "
             f"'full' or 'disabled' (got {decode_backend!r})."
         )
-        assert cfg.cuda_graph_config.prefill.backend == Backend.DISABLED, (
-            "Elastic EP runtime scale-up requires prefill CUDA graph to be disabled."
-        )
+        prefill_backend = cfg.cuda_graph_config.prefill.backend
+        if prefill_backend != Backend.DISABLED:
+            assert (
+                prefill_backend in (Backend.FULL, Backend.BREAKABLE)
+                and decode_backend == Backend.FULL
+                and cfg.elastic_ep_reuse_cuda_graph
+            ), (
+                "Elastic EP prefill graphs require graph reuse, FULL decode "
+                "and a full or breakable prefill backend."
+            )
+            assert max(cfg.cuda_graph_config.prefill.bs or [0]) <= (
+                envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+            ), (
+                "Elastic EP prefill capture buckets must fit "
+                "SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK; "
+                "configure smaller --cuda-graph-bs-prefill buckets."
+            )
         if decode_backend == Backend.FULL:
             assert cfg.device == "cuda", (
                 "Elastic EP CUDA graph recapture requires CUDA "
