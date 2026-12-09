@@ -123,8 +123,13 @@ class TestMars03MoeConfigs(unittest.TestCase):
                 shutil.copy2(os.path.join(src_dir, fname_up), os.path.join(sub, fname_up))
                 os.environ["SGLANG_MOE_CONFIG_DIR"] = tmpdir
                 fm_cfg.get_moe_configs.cache_clear()
-                self.assertIsNotNone(fm_cfg.get_moe_configs(256, 256, None, down_moe=False))
-                self.assertIsNone(fm_cfg.get_moe_configs(256, 256, None, down_moe=True))
+                up_only = fm_cfg.get_moe_configs(256, 256, None, down_moe=False)
+                fallback_down = fm_cfg.get_moe_configs(256, 256, None, down_moe=True)
+                self.assertEqual(up_only, self._load_expected_disk_dict(256, None, down_moe=False))
+                self.assertEqual(fallback_down, up_only)
+                self.assertNotEqual(
+                    fallback_down, self._load_expected_disk_dict(256, None, down_moe=True)
+                )
                 _, (down_c, _) = fm_cfg.try_get_optimal_moe_config(
                     (256, 512, 2048),
                     (256, 2048, 256),
@@ -133,7 +138,7 @@ class TestMars03MoeConfigs(unittest.TestCase):
                     32,
                     return_down_config=True,
                 )
-                self.assertIsNone(down_c)
+                self.assertEqual(down_c, dict(**up_only[32]))
                 os.environ.pop("SGLANG_MOE_CONFIG_DIR", None)
                 fm_cfg.get_moe_configs.cache_clear()
 
