@@ -82,10 +82,9 @@ def _load_fallback(kind: str, name: str) -> Callable:
 def lazy_fallback(kind: str, name: str) -> Callable:
     """Name a fallback without importing its module.
 
-    ``select_impl`` is handed every candidate at once, so a plain import here
-    would pull in *all* fallback modules on every platform.  The returned shim
-    imports ``common.fallback_<kind>`` on its
-    first call instead, which for the unselected candidates never happens.
+    Calling this at module import time does no import work. ``select_impl``
+    resolves only the selected fallback (or on first call if invoked directly),
+    so unselected candidates are never imported.
     """
     _impl_box: list[Callable | None] = [None]
 

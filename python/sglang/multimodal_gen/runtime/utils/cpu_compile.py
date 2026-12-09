@@ -406,7 +406,6 @@ class DiffusionCPUCompileRunner:
     ) -> None:
         self.transformer = transformer
         self._register_cpu_compile_ops(tp_size)
-        self.compiled_transformer: Callable[..., Any] | None = None
         self._compiled_graphs: dict[tuple[Any, ...], Callable[..., Any]] = {}
         self.compile_failed = False
         self._disabled_reason: str | None = None
@@ -536,7 +535,6 @@ class DiffusionCPUCompileRunner:
     def reset(self, *, disabled_reason: str | None = None) -> None:
         """Drop compiled callables (e.g. after LoRA weight mutation)."""
         self._compiled_graphs.clear()
-        self.compiled_transformer = None
         if disabled_reason is not None:
             self._disabled_reason = disabled_reason
 
@@ -575,7 +573,6 @@ class DiffusionCPUCompileRunner:
                 **compile_kwargs,
             )
             self._compiled_graphs[key] = compiled
-            self.compiled_transformer = compiled
             logger.info(
                 "CPU diffusion torch.compile configured for %s in %.2fs "
                 "(dynamic=%s, mode=%s, graphs=%d); first call compiles kernels",
@@ -589,7 +586,6 @@ class DiffusionCPUCompileRunner:
         except Exception:
             self.compile_failed = True
             self._compiled_graphs.clear()
-            self.compiled_transformer = None
             logger.exception(
                 "CPU diffusion torch.compile failed for %s; using eager execution",
                 type(self.transformer).__name__,
@@ -616,8 +612,8 @@ class DiffusionCPUCompileRunner:
             return self.transformer(**kwargs)
 
         call_kwargs, key = self._prepare_and_sign(kwargs)
-        compiled_transformer = self._compile_for_key(key)
-        if compiled_transformer is None:
+        compiled_callable = self._compile_for_key(key)
+        if compiled_callable is None:
             return self.transformer(**kwargs)
 
         try:
@@ -628,11 +624,10 @@ class DiffusionCPUCompileRunner:
                 _disable_duck_shape(),
                 _without_request_context(),
             ):
-                return compiled_transformer(**call_kwargs)
+                return compiled_callable(**call_kwargs)
         except Exception:
             self.compile_failed = True
             self._compiled_graphs.clear()
-            self.compiled_transformer = None
             logger.exception(
                 "CPU diffusion compiled forward failed for %s; using eager execution",
                 type(self.transformer).__name__,

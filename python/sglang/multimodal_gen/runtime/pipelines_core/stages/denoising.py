@@ -2812,10 +2812,9 @@ class DenoisingStage(PipelineStage):
         """Disable graphs whose weights changed after capture; serving never re-captures."""
         if self._cpu_compile_runners:
             for cpu_runner in self._cpu_compile_runners.values():
-                cpu_runner.reset()
-            self._cpu_compile_runners.clear()
+                cpu_runner.reset(disabled_reason=reason)
             logger.info(
-                "[Diffusion CPU Compile] %s: cleared compiled DiT cache.",
+                "[Diffusion CPU Compile] %s: disabled compiled DiT runners.",
                 reason,
             )
         dropped = sum(len(runner.entries) for runner in self._bcg_runners.values())
