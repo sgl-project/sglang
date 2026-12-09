@@ -75,11 +75,26 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
         model_config = model_config_of(server_args)
         # nvidia/DeepSeek-V4-Pro-NVFP4 uses the routed TRT-LLM runner.
         if model_config.nvfp4_moe_meta is not None:
-            overrides["moe_runner_backend"] = "flashinfer_trtllm_routed"
-            logger.info(
-                "Use flashinfer_trtllm_routed as MoE runner backend for "
-                f"{model_arch} hybrid FP8+NVFP4 checkpoint."
-            )
+            if get_platform().is_sm110 or get_platform().is_sm120:
+                # The routed TRT-LLM runner's trtllm-gen batched GEMM ships
+                # cubins for SM100/SM103/SM107 only, so on SM110 (Thor) and
+                # SM120/SM121 (RTX PRO 6000, DGX Spark) FlashInfer autotune
+                # fails with "cubin manifest contains no kernels runnable on
+                # sm12x". The NVFP4 experts run through
+                # ModelOptNvFp4FusedMoEMethod, whose CUTLASS path serves these
+                # parts, as it does for MiniMax-M2 and the Qwen3 MoE family.
+                overrides["moe_runner_backend"] = "flashinfer_cutlass"
+                logger.info(
+                    "Use flashinfer_cutlass as MoE runner backend on SM110/SM120 "
+                    f"for {model_arch} hybrid FP8+NVFP4 checkpoint "
+                    "(trtllm-gen NVFP4 MoE kernels are SM100-only)."
+                )
+            else:
+                overrides["moe_runner_backend"] = "flashinfer_trtllm_routed"
+                logger.info(
+                    "Use flashinfer_trtllm_routed as MoE runner backend for "
+                    f"{model_arch} hybrid FP8+NVFP4 checkpoint."
+                )
         elif (
             cfg.device == "cuda"
             and not get_platform().is_hip

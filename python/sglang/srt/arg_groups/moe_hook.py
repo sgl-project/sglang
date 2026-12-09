@@ -92,13 +92,20 @@ def handle_moe_kernel_config(server_args: Any):
 
     view = resolved_view(server_args)
     if view.moe_runner_backend == "flashinfer_cutlass":
-        assert view.quantization in [
-            "modelopt_fp4",
-            "modelopt_fp8",
-            "modelopt_mixed",
-            None,
-        ], (
-            f"Invalid quantization '{view.quantization}'. \nFlashInfer Cutlass MOE supports only: 'modelopt_fp4', 'modelopt_fp8', 'modelopt_mixed', or bfloat16 (None)."
+        # Hybrid FP8+NVFP4 checkpoints (e.g. nvidia/DeepSeek-V4-Flash-NVFP4)
+        # declare quant_method=fp8 but build ModelOptNvFp4FusedMoEMethod for
+        # their routed experts, which supports the CUTLASS runner.
+        assert (
+            view.quantization
+            in [
+                "modelopt_fp4",
+                "modelopt_fp8",
+                "modelopt_mixed",
+                None,
+            ]
+            or model_config_of(server_args).nvfp4_moe_meta is not None
+        ), (
+            f"Invalid quantization '{view.quantization}'. \nFlashInfer Cutlass MOE supports only: 'modelopt_fp4', 'modelopt_fp8', 'modelopt_mixed', bfloat16 (None), or hybrid NVFP4 MoE checkpoints."
         )
         assert view.ep_size in [
             1,
