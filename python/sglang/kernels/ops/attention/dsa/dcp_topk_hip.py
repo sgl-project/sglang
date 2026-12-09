@@ -154,9 +154,16 @@ def dcp_global_slots_localized_hip(
     the front, -1 after, with their int32 counts in ``local_lens``."""
     local_out = torch.empty_like(out)
     _global_localized_module(world).run(
-        gathered, positions, global_lens, page_table, out, local_out, local_lens,
-        span, rank,
-    )  # fmt: skip
+        gathered,
+        positions,
+        global_lens,
+        page_table,
+        out,
+        local_out,
+        local_lens,
+        span,
+        rank,
+    )
     return local_out
 
 
