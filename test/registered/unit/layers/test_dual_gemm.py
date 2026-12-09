@@ -761,9 +761,11 @@ class TestQuackGatedPrefillMoreMlps(CustomTestCase):
                     get_parallel().override(tp_group=object()),
                     _forward_mode(ForwardMode.EXTEND),
                 ):
-                    real_select = mlp.dual_gemm._select
+                    # select(), not _select(): a prefill-only layer returns a
+                    # short batch from select() before _select().
+                    real_select = mlp.dual_gemm.select
                     with patch.object(
-                        mlp.dual_gemm, "_select", wraps=real_select
+                        mlp.dual_gemm, "select", wraps=real_select
                     ) as counted:
                         for m in (16, 256):
                             counted.reset_mock()
