@@ -157,6 +157,13 @@ class PostLoad:
             rows_.copy_(given[name])
         return out
 
+    def create_store(self):
+        """Allocate a host store for all experts using the row layout in ``self.rows_like``.
+
+        Override this method when the backend needs its own host memory pool.
+        """
+        return HostExpertStore(self.rows_like, self.loads.num_experts)
+
     def mixing_experts(self) -> List[int]:
         """The experts ``check_mixing`` runs again: 1..K, for a repack of more than K."""
         if not self.repacks or self.loads.num_experts <= self.num_slots:
@@ -255,7 +262,7 @@ def build_store(
                 continue
             first = step.run(experts)  # also gives the paged layout
             if store is None:
-                store = HostExpertStore(step.rows_like, num_experts)
+                store = step.create_store()
             for name, rows in first.items():
                 store.host[name][: len(experts)].copy_(rows)
             first = rows = None  # the next chunk's run builds another K-slot table

@@ -59,7 +59,14 @@ _SOURCE_FILES = tuple(
 )
 _SOURCE_DIRS = ("kernels/jit/csrc/gemm/marlin",)
 _SOURCE_SUFFIXES = (".py", ".cu", ".cuh", ".h", ".hpp", ".cpp")
-_PACKAGES = ("torch", "triton", "sglang-kernel", "flashinfer-python")
+_PACKAGES = (
+    "torch",
+    "triton",
+    "sglang-kernel",
+    "flashinfer-python",
+    "torch-npu",
+    "sgl-kernel-npu",
+)
 # What the Marlin runner's post-load steps run beyond the base method's and its scheme's
 # modules: the repack helpers, the repack ops and their kernels.
 _REPACK_SOURCES = (
@@ -784,7 +791,7 @@ def fill_store(step, cache: Optional[ExpertCache], width: int) -> HostExpertStor
     restored = ran_check = False
     try:
         first = step.run(groups[0])  # also gives the paged layout
-        store = HostExpertStore(step.rows_like, loads.num_experts)
+        store = step.create_store()
         if cache.read(store.host):
             ran_check = True
             # Compared on the host: a repacking step's rows are views of the layer's whole

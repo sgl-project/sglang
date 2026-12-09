@@ -6,33 +6,36 @@ sync and can be captured in a CUDA graph. All index tensors are int32 on the GPU
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
 
-if TYPE_CHECKING:
-    from tvm_ffi.module import Module
-
 
 @cache_once
-def _jit_module() -> Module:
-    return load_jit(
-        "paged_experts",
-        cuda_files=["moe/paged_experts.cuh"],
-        cuda_wrappers=[
-            ("paged_experts_decide", "paged_experts_decide"),
-            ("paged_experts_gather", "paged_experts_gather"),
-            ("paged_experts_rows_to_slots", "paged_experts_rows_to_slots"),
-            ("paged_experts_tiered_plan", "paged_experts_tiered_plan"),
-            ("paged_experts_await_rows", "paged_experts_await_rows"),
-            ("paged_experts_precopy_plan", "paged_experts_precopy_plan"),
-            (
-                "paged_experts_host_device_pointer",
-                "paged_experts_host_device_pointer",
-            ),
-        ],
+def _backend(device_type: str):
+    if device_type == "cuda":
+        return load_jit(
+            "paged_experts",
+            cuda_files=["moe/paged_experts.cuh"],
+            cuda_wrappers=[
+                ("paged_experts_decide", "paged_experts_decide"),
+                ("paged_experts_gather", "paged_experts_gather"),
+                ("paged_experts_rows_to_slots", "paged_experts_rows_to_slots"),
+                ("paged_experts_tiered_plan", "paged_experts_tiered_plan"),
+                ("paged_experts_await_rows", "paged_experts_await_rows"),
+                ("paged_experts_precopy_plan", "paged_experts_precopy_plan"),
+                (
+                    "paged_experts_host_device_pointer",
+                    "paged_experts_host_device_pointer",
+                ),
+            ],
+        )
+    if device_type == "npu":
+        from sglang.kernels.ops.moe import paged_experts_npu
+
+        return paged_experts_npu
+    raise NotImplementedError(
+        f"Paged-experts kernels support 'cuda' and 'npu', got {device_type!r}"
     )
 
 
@@ -59,7 +62,7 @@ def paged_experts_decide(
     float32, its weight from ``topk_weights`` ``[T]`` float32; padding entries (id outside
     ``[0, E)``) get slot 0 and weight 0.
     """
-    _jit_module().paged_experts_decide(
+    _backend(topk.device.type).paged_experts_decide(
         topk,
         topk_weights,
         step,
@@ -91,7 +94,7 @@ def paged_experts_gather(
     their size allows, else in 4- or 2-byte loads, by ``blocks`` blocks of 256 threads (fewer leave
     the SMs to a kernel running beside the copy).
     """
-    _jit_module().paged_experts_gather(
+    _backend(hosts.device.type).paged_experts_gather(
         hosts, gpus, row_bytes, src, dst, count, int(blocks)
     )
 
@@ -124,7 +127,7 @@ def paged_experts_precopy_plan(
     into ``counts`` ``[4]`` int32 (planned, used, wasted, below the margin or resident) before this
     one.
     """
-    _jit_module().paged_experts_precopy_plan(
+    _backend(logits.device.type).paged_experts_precopy_plan(
         logits,
         int(top_k),
         float(margin),
@@ -153,7 +156,7 @@ def paged_experts_rows_to_slots(
     """Copy host row ``rows[i]`` into GPU slot ``slots[i]`` for ``i < count[0]``, for every
     paged tensor, one way: the row keeps its expert (inclusive host rows). Entries with a
     negative ``rows`` are skipped. Arguments as for ``paged_experts_gather``."""
-    _jit_module().paged_experts_rows_to_slots(
+    _backend(hosts.device.type).paged_experts_rows_to_slots(
         hosts, gpus, row_bytes, rows, slots, count
     )
 
@@ -182,7 +185,7 @@ def paged_experts_tiered_plan(
     With ``publish_row_address`` (pinned host memory, UVA) the same kernel then writes the
     layer's state row (``row_len`` int32 from ``doorbell``'s first entry: doorbell, maps, the
     clock last) there and the new clock to ``publish_flag_address``, after the row."""
-    _jit_module().paged_experts_tiered_plan(
+    _backend(src.device.type).paged_experts_tiered_plan(
         src,
         dst,
         count,
@@ -214,11 +217,21 @@ def paged_experts_await_rows(
     ``paged_experts_rows_to_slots``), its maps to ``maps``, clear the missing flags and write the
     ticket to ``ack_address``. Without a reply within ``timeout_ns`` the plan is empty and the
     flags stay."""
-    _jit_module().paged_experts_await_rows(
+    _backend(doorbell.device.type).paged_experts_await_rows(
         doorbell, maps, clock, reply_address, ack_address, plan, timeout_ns
     )
 
 
 def paged_experts_host_device_pointer(pinned: torch.Tensor) -> int:
-    """The address under which the GPU reads the pinned host tensor ``pinned``."""
-    return int(_jit_module().paged_experts_host_device_pointer(pinned))
+    """The address under which the GPU/NPU reads the pinned host tensor ``pinned``."""
+    accelerator = getattr(torch, "accelerator", None)
+    device = (
+        accelerator.current_accelerator(check_available=True)
+        if accelerator is not None
+        else None
+    )
+    if device is None:
+        raise RuntimeError(
+            "No available accelerator for paged_experts_host_device_pointer"
+        )
+    return int(_backend(device.type).paged_experts_host_device_pointer(pinned))
