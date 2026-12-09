@@ -132,9 +132,8 @@ class KVArgs:
     rust_http_port: Optional[int]
     # for pp prefill
     pp_rank: int
-    # This stage's first entry in a peer's KV list: its first layer, or for an SWA
-    # hybrid, whose KV list holds full-attention layers only, the count of those
-    # before it.
+    # This stage's first entry in a peer's KV list: its first layer, or where the
+    # KV list holds full-attention layers only, the count of those before it.
     prefill_start_layer: int
     # This stage's first entry in a peer's sliding-window state list, which an
     # SWA hybrid keeps apart from its full-attention KV list.
