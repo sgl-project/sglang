@@ -214,6 +214,42 @@ class TestBlockInt8Linear(_Int8LinearCheck):
             atol=2e-2,
         )
 
+    def test_fused_bias_near_cancellation(self):
+        device = torch.device("cuda")
+        torch.manual_seed(11)
+        block_size = [128, 128]
+        m, n, k = 8, 256, 256
+        w_fp = torch.randn((n, k), device=device, dtype=torch.bfloat16)
+        w_int8, w_scale, _ = _quantize_int8_block(w_fp)
+
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                x = torch.randn((m, k), device=device, dtype=dtype) * 2.0
+                xq, xs = int8_utils_mod.per_token_group_quant_int8(x, block_size[1])
+                mm_fp32 = w8a8_block_int8_matmul(
+                    xq, w_int8, xs, w_scale, block_size, output_dtype=torch.float32
+                )
+                bias = (-mm_fp32[0] + 0.05).to(dtype)
+
+                c_fused = w8a8_block_int8_matmul(
+                    xq, w_int8, xs, w_scale, block_size, output_dtype=dtype, bias=bias
+                )
+                c_unfused = (
+                    w8a8_block_int8_matmul(
+                        xq, w_int8, xs, w_scale, block_size, output_dtype=dtype
+                    )
+                    + bias
+                )
+                ref_fp32 = mm_fp32 + bias.float()[None, :]
+
+                self.assertTrue(torch.isfinite(c_fused).all())
+                torch.testing.assert_close(
+                    c_fused, ref_fp32.to(dtype), rtol=1e-2, atol=1e-3
+                )
+                err_fused = (c_fused[0].float() - ref_fp32[0]).abs().max().item()
+                err_unfused = (c_unfused[0].float() - ref_fp32[0]).abs().max().item()
+                self.assertLessEqual(err_fused, err_unfused)
+
 
 if __name__ == "__main__":
     unittest.main()
