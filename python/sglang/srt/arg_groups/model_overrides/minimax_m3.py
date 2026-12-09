@@ -8,7 +8,11 @@ from sglang.srt.arg_groups.model_override_base import (
     is_attention_backend_not_set,
     resolving_view,
 )
-from sglang.srt.configs.quant_utils import get_quantization_config
+from sglang.srt.arg_groups.model_overrides import minimax_m3_hip as _hip
+from sglang.srt.configs.quant_utils import (
+    LOADER_RESOLVED_QUANT_METHODS,
+    get_quantization_config,
+)
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 
@@ -50,12 +54,15 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
         and not server_args._quantization_explicitly_unset
         and quant_method is not None
     ):
-        overrides["quantization"] = quant_method
+        if quant_method not in LOADER_RESOLVED_QUANT_METHODS:
+            overrides["quantization"] = quant_method
         quant_resolved = quant_method
 
     if quant_resolved == "minimax_m3_nvfp4":
         if cfg.speculative_algorithm not in (None, "DSPARK", "DFLASH"):
             raise ValueError("M3.1 NVFP4 only supports DSPARK or DFLASH speculation")
+        if get_platform().is_hip:
+            _hip.validate_nvfp4(cfg)
         if cfg.speculative_algorithm in ("DSPARK", "DFLASH"):
             algorithm = cfg.speculative_algorithm
             # Only the vision-language wrapper exposes the draft's hidden-state capture.
@@ -100,6 +107,8 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
                 envs.SGLANG_SPEC_TP_SYNC.set("rng")
         if cfg.page_size not in (None, 128):
             raise ValueError("M3.1 NVFP4 requires --page-size 128")
+        if get_platform().is_hip and get_platform().is_gfx95:
+            return _hip.nvfp4_overrides(cfg, overrides)
         if not get_platform().is_blackwell:
             # MegaMoE and the packed NVFP4 KV cache are SM100-only; neither is
             # selected here, and the KV dtype stays at the model dtype.
@@ -122,6 +131,14 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             if cfg.moe_runner_backend == "auto":
                 overrides["moe_runner_backend"] = "deep_gemm"
         overrides.update(page_size=128)
+        # CUTLASS MXFP8 ships prebuilt and runs prefill faster; CuTe-DSL compiles
+        # one kernel per tuned tactic at every start but decodes large batches
+        # faster, so decode-only servers keep it.
+        if (
+            cfg.fp8_gemm_runner_backend == "auto"
+            and cfg.disaggregation_mode != "decode"
+        ):
+            overrides["fp8_gemm_runner_backend"] = "flashinfer_cutlass"
         if cfg.kv_cache_dtype == "auto":
             overrides["kv_cache_dtype"] = "fp8_e4m3"
         elif cfg.kv_cache_dtype != "fp8_e4m3":
@@ -131,6 +148,9 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
         return overrides
 
     if get_platform().is_hip:
+        keeps_custom_all_reduce = _hip.rocm_overrides(
+            cfg, hf_config, quant_resolved, overrides
+        )
         if is_attention_backend_not_set(cfg):
             overrides["attention_backend"] = "triton"
         if cfg.moe_runner_backend == "auto" and quant_resolved == "mxfp8":
@@ -151,7 +171,11 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
         # SGLANG_M3_ALLOW_CUSTOM_AR keeps custom all-reduce enabled so the
         # quick-reduce path (ROCM_QUICK_REDUCE_QUANTIZATION=INT4/INT6/INT8) can
         # accelerate the large prefill all-reduce.
-        if not aiter_fusion_resolved and not envs.SGLANG_M3_ALLOW_CUSTOM_AR.get():
+        if not (
+            aiter_fusion_resolved
+            or keeps_custom_all_reduce
+            or envs.SGLANG_M3_ALLOW_CUSTOM_AR.get()
+        ):
             overrides["disable_custom_all_reduce"] = True
     elif get_platform().is_sm100:
         if is_attention_backend_not_set(cfg):

@@ -19,7 +19,7 @@ from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
 from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeNode
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @pytest.mark.parametrize("active_request", [False, True])
@@ -43,6 +43,7 @@ def test_sidecar_restores_cache_and_request_slots(active_request, sidecar_first)
     controller.device = "cpu"
     controller.is_kv_sharded = False
     controller.mem_pool_device_allocator = SimpleNamespace()
+    controller.kv_storage = None
     controller.load_queue = []
     controller.mem_pool_host = SimpleNamespace(
         anchor_entry=SimpleNamespace(
