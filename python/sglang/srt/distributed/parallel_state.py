@@ -30,7 +30,6 @@ import logging
 import os
 import pickle
 import sys
-import threading
 import warnings
 import weakref
 from collections import namedtuple
@@ -148,67 +147,27 @@ class GraphCaptureContext:
     stream: torch.Stream
 
 
-@dataclass(eq=False)
+@dataclass
 class P2PWork:
     work: Optional[torch.distributed.Work]
     payload: Optional[torch.Tensor]
-    waited: bool = False
 
-    def wait(self, timeout: Optional[timedelta] = None) -> None:
-        """Wait once: a gloo send waited again blocks until the group's timeout."""
-        if self.work is not None and not self.waited:
-            if timeout is None:
-                self.work.wait()
-            else:
-                self.work.wait(timeout)
-        self.waited = True
+    def wait(self) -> None:
+        if self.work is not None:
+            self.work.wait()
 
 
-# Async CPU-group sends of one thread since the torch profiler started, and that thread.
-_tracked_host_sends: Optional["weakref.WeakSet[P2PWork]"] = None
-_tracking_thread: Optional[int] = None
-
-
-def host_send(work: torch.distributed.Work, payload: torch.Tensor) -> P2PWork:
-    """Wrap an async CPU-group (gloo) send; tracked for ``wait_host_sends`` while a
-    torch profiler runs."""
-    p2p_work = P2PWork(work, payload)
-    if _tracked_host_sends is not None and threading.get_ident() == _tracking_thread:
-        _tracked_host_sends.add(p2p_work)
-    return p2p_work
-
-
-def track_host_sends() -> None:
-    """Call right after the torch profiler starts, on the thread that stops it."""
-    global _tracked_host_sends, _tracking_thread
-    _tracked_host_sends = weakref.WeakSet()
-    _tracking_thread = threading.get_ident()
-
-
-def wait_host_sends(timeout: timedelta) -> None:
-    """Call right before the torch profiler stops: wait each tracked send nobody has
-    waited yet. A gloo send started under the profiler ends its RecordFunction in
-    ``wait()``, and after ``stop()`` that write lands in freed host memory.
-
-    Every receiver must be able to post its receive without this rank's further
-    progress (PP loops stop at an iteration boundary). A send its peer does not
-    receive within ``timeout`` raises; gloo then closes that connection."""
-    global _tracked_host_sends, _tracking_thread
-    tracked, _tracked_host_sends, _tracking_thread = _tracked_host_sends, None, None
-    pending = [w for w in tracked or () if not w.waited]
+def isend_outside_profiler(*args, **kwargs) -> torch.distributed.Work:
+    """``torch.distributed.isend`` with this thread's RecordFunctions off. A gloo send's
+    RecordFunction ends in ``wait()``; PP loops wait some sends rounds later, and after
+    the torch profiler stops, that write lands in freed host memory."""
+    torch.autograd._enable_record_function(False)
     try:
-        for p2p_work in pending:
-            p2p_work.wait(timeout)
-    except RuntimeError as exc:
-        raise RuntimeError(
-            f"Stopping the torch profiler: {len(pending)} async CPU-group sends of "
-            f"this PP stage were not received within {timeout}; the receiving "
-            "stage is gone or stuck"
-        ) from exc
-    if pending:
-        logger.info(
-            "Waited %d PP host sends before stopping the profiler.", len(pending)
-        )
+        return torch.distributed.isend(*args, **kwargs)
+    finally:
+        # Torch has no getter for this flag and SGLang turns it off nowhere else,
+        # so turning it back on restores the default.
+        torch.autograd._enable_record_function(True)
 
 
 def _split_tensor_dict(
@@ -1879,7 +1838,7 @@ class GroupCoordinator:
             "Invalid destination rank. Destination rank is the same "
             "as the current rank."
         )
-        send_func = torch.distributed.isend if async_send else torch.distributed.send
+        send_func = isend_outside_profiler if async_send else torch.distributed.send
 
         # Serialize object to tensor and get the size as well
         object_tensor = torch.frombuffer(pickle.dumps(obj), dtype=torch.uint8)
@@ -1896,7 +1855,7 @@ class GroupCoordinator:
             tag=tag,
         )
         if async_send:
-            p2p_work.append(host_send(size_work, size_tensor))
+            p2p_work.append(P2PWork(size_work, size_tensor))
 
         object_work = send_func(
             object_tensor,
@@ -1905,7 +1864,7 @@ class GroupCoordinator:
             tag=tag,
         )
         if async_send:
-            p2p_work.append(host_send(object_work, object_tensor))
+            p2p_work.append(P2PWork(object_work, object_tensor))
 
         return p2p_work
 
@@ -2072,6 +2031,9 @@ class GroupCoordinator:
         # Thus the net performance gain justifies this approach.
 
         send_func = torch.distributed.isend if async_send else torch.distributed.send
+        host_send_func = (
+            isend_outside_profiler if async_send else torch.distributed.send
+        )
         p2p_works = self.send_object(metadata_list, dst=dst, async_send=async_send)
 
         for tensor in tensor_list:
@@ -2084,11 +2046,11 @@ class GroupCoordinator:
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
             comm_group = metadata_group if tensor.is_cpu else group
-            work = send_func(tensor, self.ranks[dst], group=comm_group)
+            work = (host_send_func if tensor.is_cpu else send_func)(
+                tensor, self.ranks[dst], group=comm_group
+            )
             if async_send:
-                p2p_works.append(
-                    host_send(work, tensor) if tensor.is_cpu else P2PWork(work, tensor)
-                )
+                p2p_works.append(P2PWork(work, tensor))
         return p2p_works
 
     def recv_tensor_dict_host_part(

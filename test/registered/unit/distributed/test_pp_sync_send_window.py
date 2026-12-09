@@ -3,40 +3,27 @@
 import os
 import queue
 import tempfile
-import threading
 import time
 import unittest
+from collections import deque
 from datetime import timedelta
 from functools import partial
-from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from sglang.srt.distributed import parallel_state
-from sglang.srt.distributed.parallel_state import (
-    GroupCoordinator,
-    host_send,
-    track_host_sends,
-    wait_host_sends,
-)
+from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import (
     RECEIVE_AHEAD_IDLE_TIMEOUT,
     PPReceiveAhead,
     PPSyncSendWindow,
 )
-from sglang.srt.environ import envs
-from sglang.srt.managers.scheduler_components import profiler_manager
-from sglang.srt.managers.scheduler_components.profiler_manager import (
-    SchedulerProfilerManager,
-)
 from sglang.srt.mem_cache.storage.flexkv.flexkv_comm import FlexKVComm
-from sglang.srt.observability.profile_utils import ProfileManager
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 
@@ -93,149 +80,45 @@ class TestPPSyncSendWindow(CustomTestCase):
         self.assertTrue(first[0].waited)
 
 
-class _GlooSendWork:
-    """A gloo send Work: a second wait blocks until the group's timeout."""
-
-    def __init__(self, fail=False):
-        self.waits = 0
-        self.fail = fail
-
-    def wait(self, timeout=None):
-        assert self.waits == 0, "a gloo send waited twice blocks"
-        self.waits += 1
-        if self.fail:
-            raise RuntimeError("Timed out waiting for send operation to complete")
+def _isend_opening_a_record_function(*args, **kwargs):
+    # Recorded by a running profiler only while this thread's RecordFunctions are on.
+    with torch.profiler.record_function("isend"):
+        return _FakeWork()
 
 
-class TestHostSendsBeforeProfilerStop(CustomTestCase):
-    """The profiler stop waits the tracking thread's un-waited sends, each once;
-    any later wait of the same send returns at once."""
-
-    def tearDown(self):
-        parallel_state._tracked_host_sends = None
-        parallel_state._tracking_thread = None
-
-    def test_stop_waits_each_unwaited_send_once_and_the_window_skips_it_later(self):
-        untracked = host_send(_GlooSendWork(), torch.zeros(1))
-        track_host_sends()
-        window = PPSyncSendWindow(rounds=2)
-        rounds = []
-        for _ in range(3):
-            window.begin_round()
-            rounds.append(
-                [host_send(_GlooSendWork(), torch.zeros(1)) for _ in range(2)]
-            )
-            window.add(rounds[-1])
-        works = [p2p.work for sends in rounds for p2p in sends]
-        self.assertEqual([w.waits for w in works], [1, 1, 0, 0, 0, 0])
-
-        wait_host_sends(timedelta(seconds=1))
-        self.assertEqual([w.waits for w in works], [1] * 6)
-        self.assertEqual(untracked.work.waits, 0)
-        for _ in range(3):
-            window.begin_round()
-        self.assertEqual([w.waits for w in works], [1] * 6)
-
-    def test_stop_waits_flexkv_scatter_sends_and_the_reaper_skips_them_later(self):
-        """FlexKV's non-blocking scatters keep their gloo sends un-waited until the
-        reaper's backlog limit; a stop must wait them, and the reaper must not again."""
-        comm = object.__new__(FlexKVComm)
-        comm.__dict__.update(
+class TestHostSendsOutsideProfiler(CustomTestCase):
+    def test_flexkv_and_hicache_sends_open_no_record_function(self):
+        """FlexKV's non-blocking scatters and HiCache's PP sync keep their gloo sends
+        un-waited for a while; under the profiler they must open no RecordFunction,
+        whose end in wait() would land after the profiler stopped."""
+        flexkv = object.__new__(FlexKVComm)
+        flexkv.__dict__.update(
             world_rank=0,
             _async_works=[],
             _reap_high=FlexKVComm._REAP_HIGH_BASE,
-            _reap_calls=0,
-            _reap_stuck_total=0,
-            _reap_drained_total=0,
             _world_cpu_group=None,
         )
-        works = []
-
-        def isend(*args, **kwargs):
-            works.append(_GlooSendWork())
-            return works[-1]
-
-        track_host_sends()
-        with patch.object(dist, "isend", side_effect=isend):
+        hicache = object.__new__(UnifiedRadixCache)
+        hicache.__dict__.update(
+            pp_size=2, pp_rank=0, pp_group=object(), work_rounds=deque([[]])
+        )
+        with (
+            patch.object(dist, "isend", side_effect=_isend_opening_a_record_function),
+            torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU]
+            ) as profiler,
+        ):
             for i in range(3):
-                comm._scatter_group(
+                flexkv._scatter_group(
                     {"i": i}, [0, 1], is_leader=True, tag=FlexKVComm._TAG_SCATTER
                 )
-        self.assertEqual([w.waits for w in works], [0] * 6)
-
-        wait_host_sends(timedelta(seconds=1))
-        self.assertEqual([w.waits for w in works], [1] * 6)
-        comm._reap_high = 0
-        comm._reap_completed_async_works()
-        self.assertEqual(comm._async_works, [])
-        self.assertEqual([w.waits for w in works], [1] * 6)
-
-    def test_only_the_tracking_thread_sends_are_tracked(self):
-        tracked = []
-
-        def stage_thread():
-            track_host_sends()
-            tracked.append(host_send(_GlooSendWork(), torch.zeros(1)))
-
-        thread = threading.Thread(target=stage_thread)
-        thread.start()
-        thread.join()
-        other = host_send(_GlooSendWork(), torch.zeros(1))
-        wait_host_sends(timedelta(seconds=1))
-        self.assertEqual((tracked[0].work.waits, other.work.waits), (1, 0))
-
-    def test_a_peer_that_never_receives_fails_the_stop_and_leaves_no_tracking(self):
-        track_host_sends()
-        send = host_send(_GlooSendWork(fail=True), torch.zeros(1))
-        with self.assertRaisesRegex(RuntimeError, "were not received"):
-            wait_host_sends(timedelta(seconds=1))
-        self.assertFalse(send.waited)
-        self.assertIsNone(parallel_state._tracked_host_sends)
-
-        manager = object.__new__(SchedulerProfilerManager)
-        manager.__dict__.update(
-            profile_in_progress=True,
-            torch_profiler=Mock(),
-            torch_profiler_output_dir=Path(tempfile.mkdtemp()),
-            profile_prefix=None,
+                hicache._pp_sync(torch.tensor([i]))
+            # The control: a plain isend under the same profiler is recorded.
+            dist.isend(torch.zeros(1), 1)
+        self.assertEqual([e.name for e in profiler.events()].count("isend"), 1)
+        self.assertEqual(
+            (len(flexkv._async_works), len(hicache.work_rounds[-1])), (6, 3)
         )
-        profiler = manager.torch_profiler
-        with (
-            published_topology(),
-            envs.SGLANG_PROFILE_V2.override(False),
-            patch.object(
-                profiler_manager, "wait_host_sends", side_effect=RuntimeError("gone")
-            ),
-            self.assertRaises(RuntimeError),
-        ):
-            manager._stop_profile()
-        profiler.stop.assert_not_called()
-        self.assertFalse(manager.profile_in_progress)
-        self.assertIsNone(manager.torch_profiler)
-
-        # SGLANG_PROFILE_V2: a failed stop leaves no capture behind either.
-        with published_topology():
-            v2 = ProfileManager(cpu_group=None)
-        v2.profiler = Mock(stop=Mock(side_effect=RuntimeError("gone")))
-        v2.profiler_kwargs = {"output_dir": "unused"}
-        with self.assertRaises(RuntimeError):
-            v2._do_stop()
-        self.assertIsNone(v2.profiler)
-
-    def test_only_pp_loops_defer_the_step_predicate_to_the_iteration_boundary(self):
-        for at_boundary in (False, True):
-            manager = object.__new__(SchedulerProfilerManager)
-            manager.at_boundary = at_boundary
-            manager._boundary_batch = None
-            manager._run_profile_predicate = Mock()
-            batch = SimpleNamespace()
-
-            manager._profile_batch_predicate(batch)
-            self.assertEqual(
-                manager._run_profile_predicate.call_count, 0 if at_boundary else 1
-            )
-            manager.run_at_boundary()
-            manager._run_profile_predicate.assert_called_once_with(batch)
 
 
 def _wait_until(predicate, timeout=10.0):
