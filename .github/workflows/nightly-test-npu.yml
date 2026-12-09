@@ -393,14 +393,13 @@ jobs:
           #   prefill_decode_deployment: 'separation'
           # DeepSWE: the NPU pods only serve the model; the eval runs on a
           # short-lived amd64 pod (kubernetes.io/arch=amd64) with DinD, created
-          # by the router pod at test time. See deepswe-eval-plan.md.
-          - name: deepseek_v4_flash_0731_w8a8_1p1d_16p_deepswe
-            prefill_size: 1
-            decode_size: 1
-            router_size: 1
-            test_case: test/registered/npu/accuracy/deepseek_v4_flash/test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_deepswe.py
+          # by the serving pod at test time. See deepswe-eval-plan.md.
+          # Single 16-NPU node (pd-mix with node_size=1) hosting prefill+decode.
+          - name: deepseek_v4_1_flash_1017_w4a8_16p_deepswe
+            node_size: 1
+            test_case: test/registered/npu/accuracy/deepseek_v4_1_flash/test_npu_deepseek_v4_1_flash_1017_w4a8_16p_deepswe.py
             test_type: 'accuracy'
-            prefill_decode_deployment: 'separation'
+            prefill_decode_deployment: 'mix'
           # deepseek_v4_flash accuracy tests (off_cp)
           # - name: deepseek_v4_flash_0731_w8a8_1p1d_16p_gpqa_off_cp
           #   prefill_size: 1
@@ -471,9 +470,10 @@ jobs:
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_config.test_type || 'perf' }}
       test_config_name: ${{ matrix.test_config.name }}
-      prefill_size: ${{ matrix.test_config.prefill_size }}
-      decode_size: ${{ matrix.test_config.decode_size }}
-      router_size: ${{ matrix.test_config.router_size }}
+      prefill_size: ${{ matrix.test_config.prefill_size || 0 }}
+      decode_size: ${{ matrix.test_config.decode_size || 0 }}
+      router_size: ${{ matrix.test_config.router_size || 0 }}
+      node_size: ${{ matrix.test_config.node_size || 0 }}
       test_case: ${{ matrix.test_config.test_case }}
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       prefill_decode_deployment: ${{ matrix.test_config.prefill_decode_deployment }}
