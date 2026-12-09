@@ -146,7 +146,7 @@ def build_eagle_disagg_draft_input(
         cuda_graph_compatible=not (
             requires_dsa_seed_for_cuda_graph
             and dsa_topk_indices is None
-            and not envs.SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
+            and not envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
         ),
     )
     spec_info.capture_hidden_mode = CaptureHiddenMode.LAST
