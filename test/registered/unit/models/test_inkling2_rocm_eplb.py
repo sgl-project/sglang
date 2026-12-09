@@ -399,7 +399,11 @@ def test_model_rejects_unsupported_recording_before_build(
     )
     with pytest.raises(ValueError, match=error):
         model.Inkling2ForConditionalGeneration(
-            SimpleNamespace(text_config=SimpleNamespace(num_layer_visits=visits))
+            SimpleNamespace(
+                text_config=SimpleNamespace(
+                    num_layer_visits=visits, num_hidden_layers=1
+                )
+            )
         )
 
 
@@ -430,3 +434,188 @@ def test_recording_mask_updates_live_rows_under_graph_replay():
     live.fill_(1)
     graph.replay()
     assert counts.tolist() == [1] * 8
+
+
+def test_identity_detection_checks_the_full_layer_row(monkeypatch):
+    from sglang.srt.models.inkling_common import inkling2_moe as moe
+
+    parallel = SimpleNamespace(
+        moe_ep_size=EP, moe_ep_rank=0, moe_tp_size=1, moe_tp_rank=0
+    )
+    for order, identity in (
+        (list(range(NUM_EXPERTS)), True),
+        ([0, 1, 2, 3, 4, 5, 7, 6], False),
+    ):
+        _patch(monkeypatch, moe, parallel, order)
+        experts = SimpleNamespace(num_global_experts=NUM_EXPERTS, ep_size=EP, ep_rank=0)
+        moe.Inkling2Experts._init_placement(experts, 0, True)
+        assert (experts.dispatch_info is None) == identity
+
+
+def test_stopped_recorder_skips_mask_and_live_count_lookup(monkeypatch):
+    from sglang.srt.models.inkling_common import inkling2_moe as moe
+
+    monkeypatch.setattr(
+        moe,
+        "get_global_expert_distribution_recorder",
+        lambda: SimpleNamespace(_hook_enabled=lambda: False),
+    )
+    monkeypatch.setattr(
+        moe,
+        "mask_record_ids",
+        lambda *args: pytest.fail("mask allocated after recording stopped"),
+    )
+    moe.Inkling2MoE.record_experts(
+        SimpleNamespace(_record_distribution=True), torch.zeros(2, 8), None
+    )
+
+
+@pytest.mark.parametrize("consumes_count", [False, True])
+def test_ep1_recorder_only_allocates_count_for_consumers(monkeypatch, consumes_count):
+    from sglang.srt.model_executor import forward_batch_info as fb
+
+    monkeypatch.setattr(fb, "get_parallel", lambda: SimpleNamespace(moe_ep_size=1))
+    monkeypatch.setattr(
+        fb,
+        "get_exec",
+        lambda: SimpleNamespace(
+            moe=SimpleNamespace(expert_distribution_recorder_mode="stat")
+        ),
+    )
+    monkeypatch.setattr(
+        fb, "_inkling2_recorder_needs_token_count", lambda: consumes_count
+    )
+    monkeypatch.setattr(fb, "world_dp_gather_enabled", lambda: False)
+    monkeypatch.setattr(fb, "_dp_tp_moe_masks_pad_rows", lambda: False)
+    from sglang.srt.layers.moe import utils
+
+    monkeypatch.setattr(
+        utils,
+        "get_moe_a2a_backend",
+        lambda: SimpleNamespace(is_customized=lambda: False),
+    )
+    assert fb.enable_num_token_non_padded() == consumes_count
+
+
+@pytest.mark.skipif(not _ON_ROCM, reason="Requires a ROCm GPU")
+def test_replicated_input_records_global_live_rows_during_replay(monkeypatch):
+    from contextlib import nullcontext
+
+    from sglang.kernels.ops.moe.eplb_map_record import record_physical_counts
+    from sglang.srt.models.inkling_common import inkling2_moe as moe
+
+    ids = torch.tensor([[0, 2], [1, 3], [0, 3]], dtype=torch.int32, device="cuda")
+    live = torch.tensor(2, dtype=torch.int32, device="cuda")
+    batch = SimpleNamespace(
+        global_num_token_non_padded=live,
+        num_token_non_padded=torch.tensor(1, device="cuda"),
+    )
+    counts = torch.zeros(1, 4, dtype=torch.int64, device="cuda")
+    for rank in range(2):
+        recorder = SimpleNamespace(
+            _hook_enabled=lambda: True,
+            with_current_layer=lambda _: nullcontext(),
+            on_select_experts=lambda recorded: record_physical_counts(recorded, counts),
+        )
+        monkeypatch.setattr(
+            moe, "get_global_expert_distribution_recorder", lambda: recorder
+        )
+        obj = SimpleNamespace(
+            _record_distribution=True,
+            layer_id=0,
+            experts=SimpleNamespace(num_physical_experts=4, ep_size=2, ep_rank=rank),
+        )
+
+        def record():
+            moe.Inkling2MoE.record_experts(obj, ids, batch)
+
+        record()
+        counts.zero_()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            record()
+        counts.zero_()
+        graph.replay()
+        expected = torch.tensor(
+            [[1, 1, 0, 0]] if rank == 0 else [[0, 0, 1, 1]], device="cuda"
+        )
+        assert torch.equal(counts, expected)
+        live.fill_(1)
+        counts.zero_()
+        graph.replay()
+        assert int(counts.sum()) == 1
+        live.fill_(2)
+
+
+def test_small_single_pass_per_token_recording_reaches_model_build(monkeypatch):
+    from sglang.srt.models import inkling2 as model
+
+    monkeypatch.setattr(
+        model,
+        "get_disagg",
+        lambda: SimpleNamespace(encoder_only=False, language_only=False),
+    )
+    monkeypatch.setattr(
+        model,
+        "get_parallel",
+        lambda: SimpleNamespace(dp_size=1, pp_group=SimpleNamespace(world_size=1)),
+    )
+    monkeypatch.setattr(
+        model,
+        "get_exec",
+        lambda: SimpleNamespace(
+            comm=SimpleNamespace(enable_scattered_sconv=False),
+            moe=SimpleNamespace(
+                expert_distribution_recorder_mode="per_token", enable_eplb=False
+            ),
+        ),
+    )
+    monkeypatch.setattr(model, "get_platform", lambda: SimpleNamespace(is_hip=True))
+    monkeypatch.setattr(
+        model, "get_moe_a2a_backend", lambda: SimpleNamespace(is_none=lambda: True)
+    )
+
+    class ReachedModelBuild(Exception):
+        pass
+
+    def build(*args):
+        raise ReachedModelBuild()
+
+    monkeypatch.setattr(model, "Inkling2CausalLLM", build)
+    with pytest.raises(ReachedModelBuild):
+        model.Inkling2ForConditionalGeneration(
+            SimpleNamespace(
+                text_config=SimpleNamespace(num_layer_visits=48, num_hidden_layers=48)
+            )
+        )
+
+
+@pytest.mark.skipif(not _ON_ROCM, reason="Requires a ROCm GPU")
+@pytest.mark.parametrize("tokens", [1, 2, 4])
+@pytest.mark.parametrize("quant", ["nvfp4", "mxfp8"])
+def test_placed_route_skips_logical_schedule_without_changing_gate_or_quant(
+    tokens, quant
+):
+    from sglang.kernels.ops.moe.inkling2_route_hip import route_topk_metadata
+
+    torch.manual_seed(33)
+    partials = torch.randn(2, tokens, 64, device="cuda")
+    x = torch.randn(tokens, 256, device="cuda").bfloat16()
+    args = (
+        partials,
+        None,
+        2.5,
+        torch.ones(1, device="cuda"),
+        0,
+        32,
+        16,
+        x,
+        quant,
+        torch.bfloat16,
+    )
+    ref = route_topk_metadata(*args)
+    got = route_topk_metadata(*args, build_route=False)
+    assert got[2] is None and ref[2] is not None
+    assert torch.equal(ref[0], got[0]) and torch.equal(ref[1], got[1])
+    for expected, actual in zip(ref[3], got[3]):
+        assert (expected is None and actual is None) or torch.equal(expected, actual)

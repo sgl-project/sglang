@@ -73,6 +73,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     mamba_cache_chunk_size,
+    process_model_config,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
@@ -2405,6 +2406,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         return self.tbo_split_seq_index is not None
 
 
+@lru_cache(maxsize=1)
+def _inkling2_recorder_needs_token_count():
+    architectures = process_model_config().hf_config.architectures or []
+    return any(arch.startswith("Inkling2") for arch in architectures)
+
+
 def enable_num_token_non_padded():
     from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
@@ -2412,7 +2419,10 @@ def enable_num_token_non_padded():
     # customized A2A backend consumes the count whatever the EP size.
     if (
         get_parallel().moe_ep_size > 1
-        or get_exec().moe.expert_distribution_recorder_mode is not None
+        or (
+            get_exec().moe.expert_distribution_recorder_mode is not None
+            and _inkling2_recorder_needs_token_count()
+        )
         or world_dp_gather_enabled()
         or get_moe_a2a_backend().is_customized()
     ):

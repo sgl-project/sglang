@@ -134,6 +134,7 @@ def _route_topk_metadata(
     QUANT_BLOCK: tl.constexpr,
     M: tl.constexpr = 1,
     BM: tl.constexpr = 1,
+    BUILD_ROUTE: tl.constexpr = True,
 ):
     # Program 0: route_topk then route_metadata for M tokens, the same code (M > 1:
     # the rows' top-k together), the metadata reading the ids and weights the top-k
@@ -151,12 +152,13 @@ def _route_topk_metadata(
                 P, Bias, Logits, Ids, Weights, GlobalScale, route_scale, M, N,
                 GROUPS, HAS_BIAS, TOPK, BM, BLOCK_N,
             )  # fmt: skip
-        tl.debug_barrier()
-        _metadata(
-            Ids, Weights, SortedIds, Src2Dst, Dst2Src, Gammas, Counts, Offsets,
-            BlockOffsets, Schedule, M * TOPK, start, max_blocks, E, IDS_BLOCK,
-            BLOCK_E, BLOCK_S, BLOCK_M, SEARCH_N, SEARCH_E,
-        )  # fmt: skip
+        if BUILD_ROUTE:
+            tl.debug_barrier()
+            _metadata(
+                Ids, Weights, SortedIds, Src2Dst, Dst2Src, Gammas, Counts, Offsets,
+                BlockOffsets, Schedule, M * TOPK, start, max_blocks, E, IDS_BLOCK,
+                BLOCK_E, BLOCK_S, BLOCK_M, SEARCH_N, SEARCH_E,
+            )  # fmt: skip
     else:
         CHUNKS: tl.constexpr = (K + QUANT_BLOCK - 1) // QUANT_BLOCK
         row = (pid - 1) // CHUNKS
@@ -180,6 +182,7 @@ def route_topk_metadata(
     x=None,
     quant=None,
     out_dtype=torch.bfloat16,
+    build_route=True,
 ):
     """route_topk (top-8, renormalized) of up to ROUTE_FUSED_MAX_TOKENS tokens' router
     partials followed by route_metadata of their ids for experts [start, start +
@@ -211,14 +214,19 @@ def route_topk_metadata(
     logits = torch.empty((m, n), device=device, dtype=torch.float32)
     ids = torch.empty((m, topk), device=device, dtype=torch.int32)
     weights = torch.empty((m, topk), device=device, dtype=torch.float32)
-    sorted_ids, src2dst, dst2src = (
-        torch.empty(m * topk, device=device, dtype=torch.int32) for _ in range(3)
-    )
-    gammas = torch.empty(m * topk, device=device, dtype=torch.float32)
-    counts = torch.empty(num_local, device=device, dtype=torch.int32)
-    offsets = torch.empty(num_local + 1, device=device, dtype=torch.int32)
-    block_offsets = torch.empty(num_local + 1, device=device, dtype=torch.int32)
-    schedule = torch.empty(max_blocks, device=device, dtype=torch.int32)
+    if build_route:
+        sorted_ids, src2dst, dst2src = (
+            torch.empty(m * topk, device=device, dtype=torch.int32) for _ in range(3)
+        )
+        gammas = torch.empty(m * topk, device=device, dtype=torch.float32)
+        counts = torch.empty(num_local, device=device, dtype=torch.int32)
+        offsets = torch.empty(num_local + 1, device=device, dtype=torch.int32)
+        block_offsets = torch.empty(num_local + 1, device=device, dtype=torch.int32)
+        schedule = torch.empty(max_blocks, device=device, dtype=torch.int32)
+    else:
+        sorted_ids = src2dst = dst2src = gammas = counts = offsets = block_offsets = (
+            schedule
+        ) = None
     # route_metadata's block for m * topk ids.
     ids_block = max(triton.next_power_of_2(m * topk), 16)
     block_e = triton.next_power_of_2(num_local + 1)
@@ -259,6 +267,7 @@ def route_topk_metadata(
         quant_block,
         M=m,
         BM=triton.next_power_of_2(m),
+        BUILD_ROUTE=build_route,
         # Swept on MI350X: the top-k of 3-4 rows in one program wants 8 warps.
         num_warps=4 if m <= 2 else 8,
         enable_fp_fusion=False,
@@ -273,7 +282,7 @@ def route_topk_metadata(
         schedule,
         sorted_ids,
     )
-    return weights, ids, metadata, quantized
+    return weights, ids, metadata if build_route else None, quantized
 
 
 @triton.jit

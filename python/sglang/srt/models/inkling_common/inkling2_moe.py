@@ -407,6 +407,11 @@ class Inkling2Experts(nn.Module):
                 f"The expert placement of layer {layer_id} has no physical expert for "
                 f"logical experts {missing}"
             )
+        if placement.num_physical_experts == self.num_global_experts and torch.equal(
+            order,
+            torch.arange(self.num_global_experts, dtype=order.dtype, device="cpu"),
+        ):
+            return
         num_local = placement.num_local_physical_experts
         first = self.ep_rank * num_local
         local = placement.physical_to_logical_map_cpu[
@@ -1561,17 +1566,19 @@ class Inkling2MoE(nn.Module):
         """Count live rows once, on the rank owning the selected physical slot."""
         if not self._record_distribution:
             return
-        if forward_batch is None or forward_batch.num_token_non_padded is None:
+        recorder = get_global_expert_distribution_recorder()
+        if not recorder._hook_enabled():
+            return
+        if forward_batch is None or forward_batch.global_num_token_non_padded is None:
             raise ValueError(
                 "Inkling2 recording needs the live-token count from ForwardBatch"
             )
         num_local = self.experts.num_physical_experts // self.experts.ep_size
         recorded = mask_record_ids(
             ids,
-            forward_batch.num_token_non_padded,
+            forward_batch.global_num_token_non_padded,
             self.experts.ep_rank * num_local,
             num_local,
         )
-        recorder = get_global_expert_distribution_recorder()
         with recorder.with_current_layer(self.layer_id):
             recorder.on_select_experts(recorded)

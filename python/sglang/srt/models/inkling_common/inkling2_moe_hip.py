@@ -210,11 +210,10 @@ def gate_and_route(gate, experts, x):
         x,
         "nvfp4" if nvfp4 else "mxfp8",
         experts_hip.activation_dtype(experts.w13_weight.dtype),
+        build_route=experts.dispatch_info is None,
     )
-    _, dst2src, _, counts, offsets, _, schedule, _ = meta
-    return (
-        weights,
-        ids,
-        experts_hip.Route(dst2src, counts, offsets, block_m, schedule),
-        quantized,
-    )
+    route = None
+    if meta is not None:
+        _, dst2src, _, counts, offsets, _, schedule, _ = meta
+        route = experts_hip.Route(dst2src, counts, offsets, block_m, schedule)
+    return weights, ids, route, quantized

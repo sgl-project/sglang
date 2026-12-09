@@ -641,7 +641,11 @@ class Inkling2ForConditionalGeneration(nn.Module):
                 raise ValueError(
                     "Inkling2 distribution recording requires ROCm and moe-a2a-backend=none"
                 )
-            if recording == "per_token" and config.text_config.num_layer_visits > 1:
+            if (
+                recording == "per_token"
+                and config.text_config.num_layer_visits
+                > config.text_config.num_hidden_layers
+            ):
                 raise ValueError(
                     "Inkling2 looped visits do not support per_token recording; use stat"
                 )
