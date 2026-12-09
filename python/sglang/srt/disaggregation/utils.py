@@ -811,6 +811,21 @@ class CustomizedInfoError(ValueError):
     pass
 
 
+def encode_customized_info(customized_info: Optional[Dict[str, List[Any]]]) -> bytes:
+    """The bytes a request's ``customized_info`` takes in the metadata row."""
+    if customized_info is None:
+        return b""
+    try:
+        return msgspec.msgpack.encode(
+            customized_info,
+            enc_hook=lambda obj: enc_hook(
+                obj.detach().cpu() if isinstance(obj, torch.Tensor) else obj
+            ),
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CustomizedInfoError(f"Invalid customized_info: {exc}") from exc
+
+
 class MetadataBuffers:
     CUSTOMIZED_INFO_SLOTS = slice(6, 8)
     DEFAULT_TOP_LOGPROBS_NUM = 128
@@ -1066,19 +1081,7 @@ class MetadataBuffers:
                     "capacity on both prefill and decode."
                 )
             return
-        try:
-            payload = (
-                b""
-                if req.customized_info is None
-                else msgspec.msgpack.encode(
-                    req.customized_info,
-                    enc_hook=lambda obj: enc_hook(
-                        obj.detach().cpu() if isinstance(obj, torch.Tensor) else obj
-                    ),
-                )
-            )
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise CustomizedInfoError(f"Invalid customized_info: {exc}") from exc
+        payload = encode_customized_info(req.customized_info)
         if len(payload) > self.output_customized_info.shape[1]:
             raise CustomizedInfoError(
                 f"customized_info payload ({len(payload)} bytes) exceeds "
@@ -1099,9 +1102,13 @@ class MetadataBuffers:
             )
         self.output_customized_info_len[idx, 0] = len(payload)
 
-    def set_buf(self, req: Req):
+    def set_buf(self, req: Req, first_output_id: Optional[int] = None):
+        # first_output_id: the sampled first token, for a send made before the
+        # request's result appends it to output_ids.
         self._set_customized_info(req)
-        self.output_ids[req.metadata_buffer_index][0] = req.output_ids[0]
+        self.output_ids[req.metadata_buffer_index][0] = (
+            req.output_ids[0] if first_output_id is None else first_output_id
+        )
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
         # (slots 7-15 remain spare). This avoids adding new RDMA buffers.

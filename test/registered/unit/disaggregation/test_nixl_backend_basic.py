@@ -43,7 +43,7 @@ from sglang.test.test_utils import CustomTestCase
 
 DONE = Result(Status.DONE)
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class StagingFakeAgent:
@@ -272,6 +272,7 @@ class TestNixlTransferWorker(CustomTestCase):
             "agent": SimpleNamespace(
                 unified_layout_error=None,
                 decode_tp_size=1,
+                decode_tp_rank=0,
                 dst_kv_ptrs=[0],
                 dst_aux_ptrs=[0],
                 dst_aux_item_lens=None,
@@ -509,16 +510,21 @@ class TestNixlTransferWorker(CustomTestCase):
         mgr.attn_tp_size = 1
         mgr.attn_cp_size = mgr.kv_shard_size = mgr.state_tp_size = n
         mgr.kv_args.engine_rank = 1
+        # register_to_bootstrap advertises CP rank 1 as TP rank 1 of n.
+        mgr.aux_writer_tp = (n, 1)
         mgr.transfer_infos[room]["agent"].required_dst_info_num = n
         mgr.decode_kv_args_table["agent"].decode_tp_size = n
 
     def test_kv_sharded_completion_waits_for_handles(self):
-        for peer_only, decode_tp_rank, is_peer in (
-            (True, 1, True),
-            (True, 2, False),
-            (True, 5, True),
-            (True, 6, False),
-            (False, 2, True),
+        # Without peer_only every rank sends its state, and the rank-matched
+        # one alone the aux row.
+        for peer_only, decode_tp_rank, sends_state, sends_aux in (
+            (True, 1, True, True),
+            (True, 2, False, False),
+            (True, 5, True, True),
+            (True, 6, False, False),
+            (False, 1, True, True),
+            (False, 2, True, False),
         ):
             with self.subTest(peer_only=peer_only, decode_tp_rank=decode_tp_rank):
                 room = 24
@@ -555,12 +561,12 @@ class TestNixlTransferWorker(CustomTestCase):
 
                 self._run_worker_once(mgr, chunk)
 
-                # Only the rank-matched peer sends state and aux.
-                self.assertEqual(mgr.maybe_send_extra.call_count, int(is_peer))
-                self.assertEqual(mgr.send_aux.call_count, int(is_peer))
+                self.assertEqual(mgr.maybe_send_extra.call_count, int(sends_state))
+                self.assertEqual(mgr.send_aux.call_count, int(sends_aux))
+                sent = {"state_handle": sends_state, "aux_handle": sends_aux}
                 self.assertEqual(
                     set(polls),
-                    {"aux_handle", "state_handle"} if is_peer else set(),
+                    {handle for handle, was_sent in sent.items() if was_sent},
                 )
                 self.assertTrue(all(count >= 2 for count in polls.values()))
                 self.assertEqual(notification_counts_at_poll, [0] * sum(polls.values()))

@@ -27,7 +27,7 @@ from sglang.test.unified_allocator_fixtures import (
 # test takes rows for one.
 _NO_ROW_REQ = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=None))
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _build(*, state, lazy, draft_dim, device="cpu"):
@@ -201,6 +201,7 @@ class TestMultiwindowPlacement(unittest.TestCase):
                     window_evictable_size=lambda component: 0,
                     supports_prefix_sharing=lambda: True,
                     window_checkpoint_interval=lambda: 0,
+                    window_reprefill_tail_tokens=lambda req=None: 0,
                     transfers_in_flight=lambda: False,
                     supports_mamba=lambda: True,
                     mamba_evictable_size=lambda: 0,
