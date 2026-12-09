@@ -130,6 +130,7 @@ class TestDisaggregationWire(unittest.TestCase):
                         state_layer_ids=[layer_ids, layer_ids],
                         aux_data_ptrs=[0x5000],
                         aux_item_lens=[8],
+                        gpu_id=0,
                     )
                     manager.is_mla_backend = True
                     manager.is_hybrid_mla_backend = False
@@ -319,6 +320,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     manager.is_mla_backend = True
                     manager.is_hybrid_mla_backend = False
                     manager.pp_size = 1
+                    manager.enable_staging = False
                     registration_info = SimpleNamespace(
                         mooncake_session_id="decode",
                         dst_state_data_ptrs=[[0x2000], [0x4000]],
@@ -361,6 +363,7 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
         manager.pp_size = 1
+        manager.enable_staging = False
         manager.session_lock = threading.Lock()
         manager.failed_sessions = {"decode"}
         manager.session_failures = defaultdict(int, {"decode": 2})
@@ -457,6 +460,7 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
         manager.pp_size = 1
+        manager.enable_staging = False
         manager.state_tp_size = 2
         manager.attn_tp_size = 1
         registration_info = SimpleNamespace(
@@ -482,8 +486,18 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertIsNone(reason)
 
     def test_mooncake_mha_draft_kv_ring_needs_the_same_attn_tp(self):
-        for paged, dst_tp, rejected in ((True, 2, False), (True, 4, True)):
-            with self.subTest(paged=paged, dst_tp=dst_tp):
+        # 2 -> 4 is refused unless MAXT_DRAFT_KV_HEADS declares the ring's heads.
+        for paged, dst_tp, heads, rejected in (
+            (True, 2, None, False),
+            (True, 4, None, True),
+            (True, 4, "2", False),
+        ):
+            env = {} if heads is None else {"MAXT_DRAFT_KV_HEADS": heads}
+            with self.subTest(paged=paged, dst_tp=dst_tp, heads=heads), patch(
+                "sglang.srt.disaggregation.mooncake.conn._MAXT_GATHER", True
+            ), patch.dict(os.environ, env):
+                if heads is None:
+                    os.environ.pop("MAXT_DRAFT_KV_HEADS", None)
                 manager = object.__new__(MooncakeKVManager)
                 manager.kv_args = SimpleNamespace(
                     state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
@@ -498,6 +512,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.is_mla_backend = False
                 manager.is_hybrid_mla_backend = False
                 manager.pp_size = 1
+                manager.enable_staging = False
                 manager.state_tp_size = 2
                 manager.attn_tp_size = 2
                 registration_info = SimpleNamespace(
@@ -700,7 +715,9 @@ class TestDisaggregationWire(unittest.TestCase):
         """A rejected peer fails every request and stays off the probe-clearable
         transport blacklist."""
         manager = object.__new__(MooncakeKVManager)
-        manager.kv_args = SimpleNamespace(kv_data_ptrs=[], state_types=[StateType.SWA])
+        manager.kv_args = SimpleNamespace(
+            kv_data_ptrs=[], state_types=[StateType.SWA], gpu_id=0
+        )
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
         manager.attn_tp_size = manager.attn_cp_size = manager.pp_size = 1
@@ -964,6 +981,7 @@ class TestDisaggregationWire(unittest.TestCase):
             aux_data_ptrs=[0x1000] * 8,
             aux_item_lens=[64] * 6 + [4096, 64],
             kv_data_ptrs=[0x2000],
+            gpu_id=0,
         )
         manager.enable_trace = manager.enable_staging = False
         manager.enable_deferred_decode_kv_release = False
@@ -1203,6 +1221,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         prefill.kv_args.kv_data_ptrs = []
         prefill.kv_args.aux_data_ptrs = [0x5000]
         prefill.kv_args.aux_item_lens = [8]
+        prefill.kv_args.gpu_id = 0
         prefill.pp_size, prefill.pp_rank = 1, 0
         prefill.enable_deferred_decode_kv_release = False
         prefill.enable_trace = prefill.enable_staging = False
@@ -1852,6 +1871,9 @@ class _MemcpyNixlAgent:
         return "DONE"
 
 
+# These cases pin the per-token state path; the GPU-gathered TP-up path needs CUDA
+# and is covered on GPU.
+@patch("sglang.srt.disaggregation.mooncake.conn._MAXT_GATHER", False)
 class TestHeteroTpSwaStateTransfer(CustomTestCase):
     PAGE_SIZE = 2
     HEAD_BYTES = 4
@@ -1889,7 +1911,9 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         decode._resolve_rank_mapping(info)
         return info.target_tp_ranks
 
-    def _send_mooncake(self, memory, prefill, dst_rank, decode_tp, dst_ptrs, item_len):
+    def _send_mooncake(
+        self, memory, prefill, dst_rank, decode_tp, dst_ptrs, item_len, expect_rc=0
+    ):
         def copy_blocks(session_id, blocks):
             for src, dst, length in blocks:
                 memory[dst : dst + length] = memory[src : src + length]
@@ -1919,7 +1943,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             rc = prefill.maybe_send_extra(
                 req, [np.array(self.SRC_PAGES, dtype=np.int32)], executor, dst_info
             )
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, expect_rc)
 
     def _send_nixl(self, memory, prefill, dst_rank, decode_tp, dst_ptrs, item_len):
         attach_nixl_transport(
@@ -2042,6 +2066,45 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                 )
 
         np.testing.assert_array_equal(dst_pools, expected)
+
+    def test_a_failed_tp_up_gather_fails_only_its_request(self):
+        prefill_tp, decode_tp, total_heads = 2, 4, 8
+        src_shape = self._pool_shape(tp_size=prefill_tp, total_heads=total_heads)
+        dst_shape = self._pool_shape(tp_size=decode_tp, total_heads=total_heads)
+        src_bytes = int(np.prod(src_shape))
+        memory = np.zeros(src_bytes + int(np.prod(dst_shape)), dtype=np.uint8)
+        src_item_len = int(np.prod(src_shape[3:]))
+        dst_item_len = int(np.prod(dst_shape[3:]))
+        prefill = self._prefill_manager(
+            backend=MooncakeKVManager,
+            src_rank=0,
+            prefill_tp=prefill_tp,
+            total_heads=total_heads,
+            src_ptrs=[
+                e * self.NUM_PAGES * src_item_len for e in range(self.NUM_ENTRIES)
+            ],
+            item_len=src_item_len,
+        )
+        with patch(
+            "sglang.srt.disaggregation.mooncake.conn._MAXT_GATHER", True
+        ), patch.object(
+            MooncakeKVManager,
+            "_maxt_send_state_gathered",
+            side_effect=RuntimeError("gather failed"),
+        ) as gather:
+            self._send_mooncake(
+                memory,
+                prefill,
+                dst_rank=0,
+                decode_tp=decode_tp,
+                dst_ptrs=[
+                    src_bytes + e * self.NUM_PAGES * dst_item_len
+                    for e in range(self.NUM_ENTRIES)
+                ],
+                item_len=dst_item_len,
+                expect_rc=-1,
+            )
+        gather.assert_called_once()
 
     def test_decode_ranks_receive_their_heads_of_the_window(self):
         for backend, send in (

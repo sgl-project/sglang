@@ -312,6 +312,7 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         from sglang.srt.disaggregation.base.conn import KVArgs
 
         m.kv_args = SimpleNamespace(**{name: [] for name in KVArgs.__annotations__})
+        m.kv_args.gpu_id = 0  # an int field, not a ptr/len list
         for i, (q, ex) in enumerate(zip(m.transfer_queues, m.executors)):
             t = threading.Thread(
                 target=m.transfer_worker, args=(q, ex, None, i), daemon=True

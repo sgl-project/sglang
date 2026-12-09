@@ -757,7 +757,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             poison_deferred_ack_room=MagicMock(),
             decode_kv_args_table={"peer": registration},
             _get_dsa_cache_transfer_skip_flags=lambda reg: (False, False),
-            kv_args=SimpleNamespace(kv_data_ptrs=[1]),
+            kv_args=SimpleNamespace(kv_data_ptrs=[1], gpu_id=0),
             is_mla_backend=True,
             send_kvcache=MagicMock(return_value=0),
             _maybe_ack_drained_abort=MagicMock(),

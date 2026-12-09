@@ -51,7 +51,7 @@ def _run_passes(manager, until: float, step: float = 30.0) -> list:
 
 def _request_blacklisted_session(manager, now: float) -> None:
     """Send one chunk for the blacklisted session through transfer_worker."""
-    manager.kv_args = SimpleNamespace(kv_data_ptrs=[], state_types=[])
+    manager.kv_args = SimpleNamespace(kv_data_ptrs=[], state_types=[], gpu_id=0)
     manager.is_mla_backend = True
     manager.is_hybrid_mla_backend = False
     manager.attn_tp_size = manager.attn_cp_size = manager.pp_size = 1

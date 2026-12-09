@@ -177,7 +177,13 @@ def _maxt_total_heads(*, st, src_item, dst_item, tokens_per_item, src_tp, dst_tp
     if st == StateType.SWA:
         return target_total
     env = int(os.environ.get("MAXT_DRAFT_KV_HEADS", "0"))
-    cands = [env] if env else range(src_tp, 257, src_tp)
+    if not env:
+        # Item sizes alone can match a wrong head count; without the declared count the
+        # registration is refused, as for any other draft ring across attention TP sizes.
+        raise RuntimeError(
+            "MAXT: a draft KV ring needs the same attention TP size unless MAXT_DRAFT_KV_HEADS sets its heads"
+        )
+    cands = [env]
     ok = []
     for t in cands:
         sh, dh = t // src_tp, max(1, t // dst_tp)
@@ -3073,8 +3079,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         target_rank_registration_info.dst_attn_tp_size,
                     )
                 ):
-                    rc = (
-                        self._maxt_send_state_gathered(
+                    # A failed gather fails this request only, like the per-token
+                    # path's nonzero return; it must not end the transfer worker.
+                    try:
+                        gather_rc = self._maxt_send_state_gathered(
                             req=req,
                             st=st,
                             src_indices=list(indices),
@@ -3093,8 +3101,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 target_rank_registration_info.dst_attn_tp_size
                             ),
                         )
-                        or rc
-                    )
+                    except Exception:
+                        logger.exception(
+                            "TP-up %s state gather failed for room %s", st, getattr(req, "room", None)
+                        )
+                        gather_rc = -1
+                    rc = gather_rc or rc
                     continue
                 slice_kv_heads = (
                     has_heterogeneous_attn_tp

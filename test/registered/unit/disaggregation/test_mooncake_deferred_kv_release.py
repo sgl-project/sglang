@@ -7,6 +7,7 @@ Only the transfer worker can send that ACK after its write has drained.
 import threading
 import unittest
 from collections import defaultdict
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -125,6 +126,7 @@ class TestMooncakeAbortNotification(
 
     def _provoke_worker_failure(self, manager) -> None:
         manager.enable_trace = False
+        manager.kv_args = SimpleNamespace(gpu_id=0)
         manager.bootstrap_port = 8998
         manager._staging_outstanding = defaultdict(int)
         manager.check_status = MagicMock(side_effect=RuntimeError("worker error"))
@@ -155,7 +157,10 @@ class TestMooncakeAbortNotification(
         manager.state_layout_rejections = {}
         manager.req_to_decode_prefix_len = {}
         manager.kv_args = MagicMock(
-            kv_data_ptrs=[0x1000], aux_data_ptrs=[0] * 8, aux_item_lens=[64] * 8
+            kv_data_ptrs=[0x1000],
+            aux_data_ptrs=[0] * 8,
+            aux_item_lens=[64] * 8,
+            gpu_id=0,
         )
         manager._get_dsa_cache_transfer_skip_flags = lambda info: (False, False)
         manager.decode_kv_args_table = {}

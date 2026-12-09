@@ -304,6 +304,7 @@ class TestWaiterEndsWithTheProtocol(CustomTestCase):
         # missing, as a timed-out aux send raises out of the same body).
         worker = SimpleNamespace(
             enable_trace=False,
+            kv_args=SimpleNamespace(gpu_id=0),
             poison_deferred_ack_room=lambda room: None,
             record_failure=lambda room, reason: None,
             update_status=manager.update_status,
