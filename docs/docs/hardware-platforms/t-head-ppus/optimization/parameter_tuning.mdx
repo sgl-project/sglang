@@ -16,7 +16,110 @@ as the reference example. For a complete list of tested deployment configuration
   - **Performance optimizations**: These improve throughput, latency, or memory efficiency. The optimal values depend on your specific model, hardware, and workload and may require tuning. Where the optimal value is not obvious, tuning guidance is provided.
 </Note>
 
-## System-Level Optimizations
+## How to Tune
+
+<Steps>
+<Step title="Measure a baseline">
+
+Pick the target metric — TTFT, TPOT, throughput, or memory headroom — and benchmark the current configuration before
+changing anything. Record the seed, input/output lengths, and concurrency with every run.
+
+Follow one measurement protocol across runs: flush the prefix cache, keep warmup identical, repeat the same benchmark
+a few times to learn its noise floor, and treat any difference inside that spread as noise rather than a win.
+[Performance Testing](/docs/hardware-platforms/t-head-ppus/evaluation/performance_testing) has the command and how to
+read Mean TTFT/Mean TPOT; [Profiling](/docs/hardware-platforms/t-head-ppus/optimization/profiling) gives a
+kernel-level view.
+
+</Step>
+<Step title="Batch-enable the add-on switches">
+
+Add every switch from the [batch checklist](#batch-checklist) whose *Applies when* matches your model and role. If
+you started from a best-practice script, diff the list against it and add only what is missing.
+
+</Step>
+<Step title="Verify the batch in three checks, in order">
+
+1. The server starts.
+2. The [accuracy evaluation](/docs/hardware-platforms/t-head-ppus/evaluation/accuracy_evaluation) passes — mandatory
+   after speculative decoding.
+3. The benchmark improves or holds.
+
+If a check fails, remove the added switches one at a time; nearly every failure is a precondition violation stated in
+that switch's row.
+
+</Step>
+<Step title="Tune the knobs top-down, one at a time">
+
+Fix the topology first — parallelism, PD disaggregation, and the communication buffers that go with them — then the
+load-shape parameters that consume memory (`--chunked-prefill-size`, `--cuda-graph-max-bs-decode`, speculative depth),
+and size `--mem-fraction-static` last, because activation and graph buffers come out of the same budget.
+
+Choices at one level bound what the levels below can reach: graph-level tuning cannot compensate for a wrong TP/EP
+split. Re-measure after every change, keep the better configuration, record every configuration you benchmark so the
+results stay comparable, and keep the previous one so you can roll back.
+
+</Step>
+</Steps>
+
+### Batch checklist
+
+The switches to add in step 2:
+
+| Switch | Applies when |
+| --- | --- |
+| `SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1` | Speculative decoding on, no LoRA |
+| `--enable-dp-lm-head` | Attention DP on |
+| `SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1` | DeepGEMM MoE TP fused path |
+| `SYNC_TOKEN_IDS_ACROSS_TP=1` | Single-node DeepEP configurations |
+| [Host OS settings](#system-level-optimizations): governor `performance`, `vm.swappiness`, `kernel.numa_balancing` | Always (commands run as root) |
+| `SGLANG_SET_CPU_AFFINITY=1` | Always |
+| `SGLANG_DG_CACHE_DIR` on a persistent volume | Always — avoids re-running DeepGEMM JIT across restarts |
+| [Speculative decoding](#speculative-decoding) | Model ships an MTP head (`NEXTN`), or you supply an external draft model (`EAGLE3`/`DSPARK`); verify accuracy after enabling |
+
+<Tip>
+
+Speculative decoding is the single largest lever, but only while acceptance holds. Allocator and host settings are
+smaller but apply to every deployment.
+
+</Tip>
+
+To match the *Applies when* column against your model, read its `config.json`: MoE models with shared experts carry
+`n_shared_experts`, and a NextN/MTP head appears as `num_nextn_predict_layers`.
+[Supported Models](/docs/hardware-platforms/t-head-ppus/reference/support_models) lists the validated model families,
+and each model's best-practice page shows which of these switches its script sets.
+
+The remaining switches are conditional — also on/off, but the payoff depends on the workload, so they are not part of
+the batch. Enable one only when evidence from benchmarks, metrics, or the traffic shape says its condition holds.
+
+| Conditional switch | Enable when |
+| --- | --- |
+| `SGLANG_SCHEDULER_SKIP_ALL_GATHER=1` | DP load is balanced — uneven load desyncs silently |
+| `--enable-eplb` | Expert-load metrics show imbalance |
+| `--disable-radix-cache` | Requests share no prefixes, or dedicated prefill nodes in PD disaggregation |
+| `--deepep-dispatcher-output-dtype int8` | Prefill dispatch traffic dominates — typically multi-node |
+| `HCCL_OP_EXPANSION_MODE=AIV` | Follow the SAIL SDK tuning guide; verify for your workload |
+
+## Parameter Reference
+
+Every tuning parameter on T-Head PPUs, in groups. Unless a row says otherwise, the **Reference** value comes from the
+published T-Head best-practice configurations: a starting point from that validated deployment, not a flag default.
+On a single mixed node there are no roles to split — start from the raw defaults and let [Tuning by Goal](#tuning-by-goal)
+drive the changes.
+
+<Tip>
+
+Three shapes, three readings. **Range** rows give what raising and lowering buys, with the failure mode at each end.
+**Discrete** rows give the valid values and the pick. **Switch** rows give the condition to enable, and the cost of
+enabling it anyway.
+
+</Tip>
+
+**Reading the tables.** `—` means do not set the flag. A trailing parenthetical narrows when a value applies: a model
+list, or a condition, as in `on (long-context prefill)`. Raw defaults for most flags are in
+[Supported Features](/docs/hardware-platforms/t-head-ppus/reference/support_features), and most environment variables
+in [T-Head PPU Environment Variables](/docs/hardware-platforms/t-head-ppus/reference/environment_variables).
+
+### System-Level Optimizations
 
 The following system-level tuning steps reduce OS interference and improve CPU scheduling determinism:
 
@@ -51,7 +154,7 @@ The following system-level tuning steps reduce OS interference and improve CPU s
   </tbody>
 </table>
 
-## Memory & Device Configuration
+### Memory & Device Configuration
 
 <table>
   <thead>
@@ -85,7 +188,7 @@ The following system-level tuning steps reduce OS interference and improve CPU s
   </tbody>
 </table>
 
-## Communication Configuration
+### Communication Configuration
 
 <table>
   <thead>
@@ -109,7 +212,7 @@ The following system-level tuning steps reduce OS interference and improve CPU s
   </tbody>
 </table>
 
-## MoE & Expert Parallelism
+### MoE & Expert Parallelism
 
 <table>
   <thead>
@@ -153,7 +256,7 @@ The following system-level tuning steps reduce OS interference and improve CPU s
   </tbody>
 </table>
 
-## Prefill Optimizations
+### Prefill Optimizations
 
 These arguments and environment variables are critical for tuning prefill performance:
 
@@ -199,7 +302,7 @@ These arguments and environment variables are critical for tuning prefill perfor
   </tbody>
 </table>
 
-## Decode Optimizations
+### Decode Optimizations
 
 These arguments and environment variables are critical for tuning decode performance:
 
@@ -240,7 +343,7 @@ These arguments and environment variables are critical for tuning decode perform
   </tbody>
 </table>
 
-## Speculative Decoding
+### Speculative Decoding
 
 Speculative decoding reduces per-token latency by generating draft tokens that are then verified by the target model:
 
@@ -281,7 +384,7 @@ Speculative decoding reduces per-token latency by generating draft tokens that a
   </tbody>
 </table>
 
-## Quantization
+### Quantization
 
 <table>
   <thead>
@@ -300,7 +403,7 @@ Speculative decoding reduces per-token latency by generating draft tokens that a
   </tbody>
 </table>
 
-## Throughput Configuration
+### Throughput Configuration
 
 <table>
   <thead>
@@ -324,7 +427,7 @@ Speculative decoding reduces per-token latency by generating draft tokens that a
   </tbody>
 </table>
 
-## Additional T-Head PPU-Specific Parameters
+### Additional T-Head PPU-Specific Parameters
 
 The following environment variables are used in other best practice configurations and may be applicable depending on your model and deployment:
 
@@ -349,6 +452,61 @@ The following environment variables are used in other best practice configuratio
     </tr>
   </tbody>
 </table>
+
+
+## Tuning by Goal
+
+### Lower decode latency (TPOT)
+
+Reduce decode latency by cutting per-step overhead: enable [PPU Graph](#decode-optimizations) with an explicit
+batch-size list, add [speculative decoding](#speculative-decoding) while acceptance holds, and prefer
+[attention DP](#moe--expert-parallelism) over raw TP replication at small batch.
+
+### Higher throughput
+
+Serve more requests per second by filling the step: raise `--max-running-requests` until memory headroom or TPOT SLO
+runs out, size `--chunked-prefill-size` so prefill chunks keep the compute busy, and rebalance
+[TP/EP](#moe--expert-parallelism) toward more expert parallelism on MoE models.
+
+### Lower time to first token (TTFT)
+
+Attack prefill queueing first: dedicated prefill nodes in [PD disaggregation](#decode-optimizations), a larger
+`--chunked-prefill-size`, and [DeepGEMM autotune](#deepgemm-autotune) for the GEMM shapes your prompts produce.
+
+### Resolve out-of-memory errors
+
+Free device memory deterministically: lower `--mem-fraction-static` first (it bounds KV cache), then shrink graph
+buffers via `--cuda-graph-max-bs-decode`, then reduce `--max-running-requests`. Do not free the DeepGEMM JIT cache
+volume — recompilation costs minutes at the wrong moment.
+
+### Serve long contexts
+
+Long prompts stress KV cache and prefill: keep `--chunked-prefill-size` large enough to amortize chunk overhead,
+watch `max_total_num_tokens` against your target input length, and prefer PD disaggregation so decode TPOT stays
+stable under continuous prefill load.
+
+### From an observed symptom
+
+- **TTFT grows while concurrency is flat**: prefill is queueing behind decode — split roles with PD disaggregation.
+- **TPOT spikes periodically**: graph replay or JIT recompile — check that the DeepGEMM cache volume persisted across
+  restarts and that the batch sizes are captured.
+- **Throughput flat while adding concurrency**: the running-batch cap or memory budget is binding — check
+  `--max-running-requests` and `--mem-fraction-static`.
+- **Startup times out**: first-start JIT compilation — pass `--watchdog-timeout 3600 --dist-timeout 3600` and warm
+  up before measuring.
+
+### Tune a PD-disaggregated or multi-node deployment
+
+Tune the roles separately: size the prefill pool from long-input TTFT targets and the decode pool from TPOT SLO, pin
+`--mem-fraction-static` lower on the prefill side (activation buffers) and higher on decode (KV cache), and set the
+DeepEP dispatch buffer from the largest prefill batch. Re-benchmark end-to-end after every role change; per-role wins
+can cancel out at the router.
+
+## Troubleshooting
+
+When a tuning change breaks the server, revert to the last recorded configuration and re-apply switches one at a
+time; the failure usually names the precondition in the row that documented the switch. For environment and install
+errors, see the [T-Head PPU FAQ](/docs/hardware-platforms/t-head-ppus/faq).
 
 ## Feature Compatibility
 
@@ -744,3 +902,4 @@ The tuned configurations are written back to SGLang's default read path automati
 - [T-Head PPU Environment Variables](/docs/hardware-platforms/t-head-ppus/reference/environment_variables) — Reference for all T-Head PPU-related environment variables
 - [DeepGEMM Autotune](#deepgemm-autotune) — DeepGEMM INT8 kernel tuning tool for throughput improvement
 - [Expert Parallelism](/docs/advanced_features/expert_parallelism) — DeepEP configuration and tuning guide
+- [SGLang Cookbook](/cookbook/autoregressive/Qwen/Qwen4-35B-A3B) — Community deployment recipes with ZhenWu PPU sections (Qwen4-35B-A3B, Kimi-K3.1-Pro)

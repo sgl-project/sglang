@@ -165,3 +165,36 @@ The following known issues are tracked in the [SGLang-for-SAIL User Guide](https
 - **EAGLE + DP attention deadlock:** enabling `--speculative-algorithm EAGLE` together with DP attention may deadlock or time out on some models because of per-rank data mismatch. Switch to EAGLE3 (`--speculative-algorithm EAGLE3`).
 - **flashinfer version check failure:** v0.5.23 pins a high `flashinfer_python` version in pyproject.toml; if the runtime check fails, set `export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1`.
 - **AWQ/GPTQ functional issues:** PPU SGLang v0.5.23 has not optimized the Marlin kernel yet; AWQ (w4a16) and GPTQ (w4a16, w8a16) may have functional issues and poor performance. Prefer the T-Head INT8 quantization schemes.
+## 8. How to install `evalscope` in an isolated venv
+
+Accuracy evaluation uses the `evalscope` package. To avoid dependency conflicts with the serving environment, install
+it in a separate virtual environment:
+
+```bash Command
+python3 -m venv evalscope-env
+source evalscope-env/bin/activate
+pip install evalscope
+```
+
+Run the evaluation from inside the venv while the SGLang server keeps running in the main environment.
+
+## 9. How to determine `<network-interface>` for `HCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME`
+
+In multi-node and PD-disaggregated deployments, `<network-interface>` is the actual name of the host NIC used for
+inter-node communication (for example, `bond0`), not an IP address. The name depends on the host — use the method
+below to find it; on a homogeneous cluster it is usually the same on every node. For single-node deployments, these
+variables can be left unset.
+
+The simplest way is to find the NIC that owns the node IP used in your launch script:
+
+```bash Command
+# Replace with the node IP used in your multi-node launch
+ip -o -4 addr show | grep <your node ip>/ | awk '{print $2}'
+```
+
+This prints the interface name, for example `bond0`. Set it for both variables:
+
+```bash Command
+export GLOO_SOCKET_IFNAME=bond0
+export HCCL_SOCKET_IFNAME=bond0
+```

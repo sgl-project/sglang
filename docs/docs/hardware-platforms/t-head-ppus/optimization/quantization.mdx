@@ -402,7 +402,10 @@ python3 -m sglang.launch_server \
 
 **MXFP8 for LLM MoE models (e.g. Qwen3-30B-A3B / Qwen3.5 MoE):**
 
-LLM MoE W8A8 MXFP8 (FusedMoE) support builds on the dense MXFP8 path. Requires SAIL SDK v2.2.0 or newer — the fused MoE MX kernels (`ppu_grouped_matmul_swiglu_quant_v2`, `ppu_dynamic_mx_quant`) are only available on ZhenWu M890.
+LLM MoE W8A8 MXFP8 (FusedMoE) support builds on the dense MXFP8 path.
+
+> - T-Head TP and DeepEP dispatch activations as BF16; this path does not request MXFP8 dispatch. SGLang dynamically quantizes each expert input to MXFP8 immediately before grouped matmul.
+ Requires SAIL SDK v2.2.0 or newer — the fused MoE MX kernels (`ppu_grouped_matmul_swiglu_quant_v2`, `ppu_dynamic_mx_quant`) are only available on ZhenWu M890.
 
 - Online MXFP8 quantization (BF16/FP16 expert weights → MXFP8 at load time):
 
@@ -498,6 +501,9 @@ python3 -m sglang.launch_server \
 **ModelSlim W4A4 MXFP4 for LLM MoE models:**
 
 SGLang auto-detects offline ModelSlim `W4A4_MXFP4` MoE checkpoints from `quant_model_description.json`; do not pass `--quantization`. This path requires SAIL SDK v2.2.0 or newer.
+
+> - T-Head TP and DeepEP dispatch activations as BF16; this path does not request MXFP4 dispatch. SGLang dynamically quantizes each expert input to MXFP4 immediately before grouped matmul.
+
 
 ```bash Command
 MODEL_PATH=/path/to/w4a4-mxfp4-moe-model

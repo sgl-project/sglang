@@ -8,6 +8,7 @@ You can install SGLang using any of the methods below. Please go through [`Syste
 
 Each SAIL SDK version requires its own matched set of component versions — do not mix versions across sets.
 
+
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
     <col style={{width: "34%"}} />
@@ -33,11 +34,6 @@ Each SAIL SDK version requires its own matched set of component versions — do 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://www.flytiger-eco.com/download?businessType=CUDA_SDK">SDK download center</a></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Python</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>3.12</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>—</td>
-    </tr>
-    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>PyTorch-for-SAIL (torch)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>2.13.0</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Preinstalled in the SAIL base image; keep the image's Torch and do not install the community CUDA build</td>
@@ -52,40 +48,17 @@ Each SAIL SDK version requires its own matched set of component versions — do 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>0.4.10+v0.1.0.ppu2.2.1</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install sglang_kernel==0.4.10+v0.1.0.ppu2.2.1 -i ...` (same index)</td>
     </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>FlashInfer-for-SAIL</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>0.6.18+v0.2.0.ppu2.2.0</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install flashinfer_python==0.6.18+v0.2.0.ppu2.2.0 -i ...` (same index)</td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>DeepEP</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>2.2.1+v0.1.0.ppu2.2.0</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install deep_ep==2.2.1+v0.1.0.ppu2.2.0 -i ...` (same index)</td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>DeepGEMM</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.1.0+v1.1.0.ppu2.2.1</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install deep_gemm==1.1.0+v1.1.0.ppu2.2.1 -i ...` (same index)</td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Triton</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>3.7.1+v0.1.0.ppu2.2.0</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install triton==3.7.1+v0.1.0.ppu2.2.0 -i ...` (same index)</td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>acext</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.1.0+v0.2.0.ppu2.2.0</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install acext==1.1.0+v0.2.0.ppu2.2.0 -i ...` (same index)</td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>sglang-router</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>0.3.2+v0.1.0.ppu2.2.0</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install sglang_router==0.3.2+v0.1.0.ppu2.2.0 -i ...` (same index)</td>
-    </tr>
   </tbody>
 </table>
 
-{/* 版本依据：SGLang-for-SAIL v0.5.23 User Guide（SAIL SDK 2.2.1、PyTorch 2.13.0、Ubuntu 24.04、CUDA 13.0、Python 3.12）2.2 PyPI 源安装的 PPU_PACKAGES 全家桶。注意：部分包用 .ppu2.2.1 后缀、部分仍用 .ppu2.2.0，是 release Dockerfile 的固定组合，不应统一替换后缀 */}
+
+{/* Version basis: SGLang-for-SAIL v0.5.23 user guide (SAIL SDK 2.2.1, PyTorch 2.13.0, Ubuntu 24.04, CUDA 13.0, Python 3.12) — the PPU_PACKAGES wheel set from the PyPI install section. Note: some packages use the .ppu2.2.1 suffix while others still use .ppu2.2.0; this mix is fixed by the release Dockerfile and must not be unified by hand. */}
+
+<Note>
+The table lists the core components only. The full PPU wheel set (FlashInfer, DeepEP, DeepGEMM, Triton, acext,
+sglang-router, and others) is pinned by the release image and the [PyPI index install](#method-1-installing-from-source-with-prerequisites);
+the recommended way to get the matched set is the Docker image.
+</Note>
 
 Supported operating systems (from the SAIL download center matrix): Ubuntu 24.04 (recommended), Ubuntu 22.04, Alibaba Cloud Linux 3/4, AliOS 7u2; CUDA Wrapper 13.0 (recommended), 12.8, 12.9.
 
@@ -140,7 +113,7 @@ The steps in this method install the component set from the [version mapping tab
 
 #### Python Version
 
-#### The SAIL SDK v2.2.1 set requires `python==3.12`. If you don't want to break
+The SAIL SDK v2.2.1 set requires `python==3.12`. If you don't want to break
 system pre-installed python, try installing with [conda](https://github.com/conda/conda).
 
 ```bash Command
@@ -258,6 +231,17 @@ installing the prebuilt package directly from the PyPI index (`pip install sglan
 it from source (`sgl-model-gateway/bindings/python`, `maturin build --release --features vendored-openssl`) if you have
 special requirements.
 </Note>
+
+#### Additional dependencies
+
+```bash Command
+# libGL
+apt update
+apt install libgl1 libglib2.0-0
+
+# ensure setuptools contains pkg_resources module
+pip install "setuptools<80"
+```
 
 ### Method 2: Using Docker Image
 
@@ -408,6 +392,43 @@ persistent volume so subsequent launches reuse the cache. For T-Head pre-quantiz
 The example above uses `Qwen/Qwen3.8-27B`. To run another model, change the `--model-path` value and
 make sure it is listed in [Supported Models](/docs/hardware-platforms/t-head-ppus/reference/support_models).
 
+#### PD Disaggregation Scene
+
+PD disaggregation requires a prefill server, a decode server, and a router. On T-Head PPUs the KV cache transfer
+backend is `mooncake`. The example below runs all three on a single machine, each using its own port and PPU
+(via `CUDA_VISIBLE_DEVICES`); the same steps apply to a multi-node cluster.
+
+1. Launch Prefill Server
+
+```bash Command
+export CUDA_VISIBLE_DEVICES=0
+export SGLANG_SET_CPU_AFFINITY=1
+python3 -m sglang.launch_server   --model-path Qwen/Qwen3.8-27B   --disaggregation-mode prefill   --disaggregation-transfer-backend mooncake   --disaggregation-bootstrap-port 8995   --attention-backend fa3   --host 127.0.0.1   --port 30001   --tp-size 1
+```
+
+2. Launch Decode Server
+
+```bash Command
+export CUDA_VISIBLE_DEVICES=1
+export SGLANG_SET_CPU_AFFINITY=1
+python3 -m sglang.launch_server   --model-path Qwen/Qwen3.8-27B   --disaggregation-mode decode   --disaggregation-transfer-backend mooncake   --attention-backend fa3   --host 127.0.0.1   --port 30002   --tp-size 1
+```
+
+3. Launch Router
+
+The router is available as the `sglang-router` package (pre-installed in the Docker image; otherwise
+`pip install sglang-router`):
+
+```bash Command
+python3 -m sglang_router.launch_router   --pd-disaggregation   --prefill http://127.0.0.1:30001   --decode http://127.0.0.1:30002   --host 127.0.0.1   --port 30000
+```
+
+<Note>
+The `--disaggregation-bootstrap-port` value (8995 above) must match the value the prefill server was started with.
+Wait for `curl http://127.0.0.1:30000/health` to return HTTP 200 before sending traffic. For tuned per-model P/D
+configurations on ZhenWu M890 and 810E, see the per-model best-practice pages.
+</Note>
+
 ## Testing the Service
 
 Once the server prints `The server is fired up and ready to roll!` in the logs, it is ready to accept requests.
@@ -459,6 +480,11 @@ curl http://127.0.0.1:30000/v1/chat/completions \
 
 The expected output should contain "Paris".
 
+### Multimodal Chat Completions
+
+Multimodal (vision-language) models are not yet validated on T-Head PPUs. See
+[Supported Models](/docs/hardware-platforms/t-head-ppus/reference/support_models) for the validated model list.
+
 ## FAQ
 
 ### How do I provide model weights?
@@ -478,5 +504,5 @@ Face cache are visible inside the container.
 ## Next Steps
 
 For mainstream models, we provide step-by-step deployment tutorials and tuned, best-practice launch scripts — see
-[Model Tutorials](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials) and
-[Best Practices](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices).
+[Model Tutorials](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/deepseek_v4_1_flash) and
+[Best Practices](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_1_flash).

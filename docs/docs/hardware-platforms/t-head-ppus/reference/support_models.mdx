@@ -49,6 +49,13 @@ image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda1
       <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_flash_next)</td>
     </tr>
     <tr>
+      <td>Qwen/Qwen4-35B-A3B</td>
+      <td>Qwen4</td>
+      <td>BF16</td>
+      <td>BF16 / FP8</td>
+      <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen4_35b_a3b)</td>
+    </tr>
+    <tr>
       <td>T-HEAD/DeepSeek-V4-Pro-0813</td>
       <td>DeepSeek</td>
       <td>W8A8-INT8</td>
@@ -131,7 +138,9 @@ Some models require an additional speculative-decoding draft model or special pa
 Models not listed above are not validated on the T-Head PPU. For community-supported models, refer to
 [Model Deployment](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_27b) for the
 general deployment flow; for quantization options, see
-[Quantization on T-Head PPU](/docs/hardware-platforms/t-head-ppus/optimization/quantization).
+[Quantization on T-Head PPU](/docs/hardware-platforms/t-head-ppus/optimization/quantization). The
+[SGLang cookbook](/cookbook/autoregressive/Qwen/Qwen4-35B-A3B) also carries Zhenwu PPU recipes for selected models
+(Qwen4-35B-A3B, Kimi-K3.1-Pro).
 
 <Warning>
 Known limitations (from SGLang-for-SAIL v0.5.23 release notes):

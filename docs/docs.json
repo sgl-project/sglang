@@ -1327,7 +1327,8 @@
                           "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/minimax_m3",
                           "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/minimax_m3_1_flash",
                           "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_27b",
-                          "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_flash_next"
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_flash_next",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen4_35b_a3b"
                         ]
                       },
                       {
@@ -1342,7 +1343,8 @@
                           "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/minimax_m3",
                           "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/minimax_m3_1_flash",
                           "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen3_8_27b",
-                          "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen3_8_flash_next"
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen3_8_flash_next",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen4_35b_a3b"
                         ]
                       }
                     ]
