@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, 
 
 import torch
 from einops import rearrange
+from torch import nn
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.attention.dsa.fp8_fused_writer_hip import (
@@ -99,6 +100,7 @@ from sglang.srt.utils import (
     is_xpu,
     print_info_once,
 )
+from sglang.srt.utils.aiter import use_aiter, use_aiter_gfx95
 from sglang.srt.utils.custom_op import register_custom_op
 
 logger = logging.getLogger(__name__)
@@ -142,10 +144,10 @@ if _is_cuda:
 else:
     pick_dsl_expand = None
 
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _is_fp8_fnuz = is_fp8_fnuz()
 _is_gfx95_supported = is_gfx95_supported()
-_use_aiter_gfx95 = _use_aiter and _is_gfx95_supported
+_use_aiter_gfx95 = use_aiter_gfx95()
 _is_gfx1250_supported = is_gfx1250_supported()
 # Whether the aiter preshuffle paged-MQA path (page_size=64 + Preshuffle=True +
 # KVBlockSize=64) can be used. Falls back to the legacy page_size=1 / KVBlockSize=1
@@ -480,6 +482,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self._fused_fp8_cos_cache = None
             self._fused_fp8_sin_cache = None
         self.softmax_scale = self.head_dim**-0.5
+        self.ssmax_scaling_s: Optional[nn.Parameter] = None
+        self.ssmax_scaling_b: Optional[nn.Parameter] = None
+        if config is not None and getattr(config, "indexer_ssmax_scaling", False):
+            if not self.use_dsa_indexer_fusion:
+                raise NotImplementedError(
+                    "Indexer SSMax scaling is only implemented for the fused CUDA "
+                    "DSA indexer (unset SGLANG_DISABLE_DSA_INDEXER_FUSION)."
+                )
+            self.ssmax_scaling_s = nn.Parameter(
+                torch.empty(self.n_heads, dtype=torch.float32), requires_grad=False
+            )
+            self.ssmax_scaling_b = nn.Parameter(
+                torch.empty(self.n_heads, dtype=torch.float32), requires_grad=False
+            )
         # [wk | weights_proj] rows for the merged GEMM
         self._wk_gate_weight: Optional[torch.Tensor] = None
         self.num_init_tokens = self.num_local_tokens = 0
@@ -767,6 +783,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _scale_head_gates(self, weights_raw: torch.Tensor, q_scale: torch.Tensor):
         weights = weights_raw * self.n_heads**-0.5
         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
+
+    def _apply_ssmax_to_head_gates(
+        self, weights_raw: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        # SSMax scales each query head by log(pos + 1) * s + b. The factor must be
+        # positive (checked at load): relu(c * q.k) = c * relu(q.k) moves it onto the gate.
+        if self.ssmax_scaling_s is None:
+            return weights_raw
+        factor = (
+            torch.log1p(positions.to(torch.float32)).unsqueeze(-1)
+            * self.ssmax_scaling_s
+            + self.ssmax_scaling_b
+        )
+        return (weights_raw.to(torch.float32) * factor).to(weights_raw.dtype)
 
     def _fused_k_weights(
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
@@ -1137,6 +1167,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
             self._update_rope_guarded(query[..., : self.rope_head_dim], q_rope)
             self._update_rope_guarded(key[..., : self.rope_head_dim], k_rope)
+        if weights_raw is not None:
+            weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
 
         if enable_dual_stream:
             current_stream = torch.cuda.current_stream()
@@ -1302,6 +1334,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if num_tokens is not None:
                 key = key[:num_tokens]
                 weights_raw = weights_raw[:num_tokens]
+            weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
             self._fused_k_prepare_and_store(
                 key,
                 positions,
@@ -1326,6 +1359,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if num_tokens is not None:
             key = key[:num_tokens]
             weights_raw = weights_raw[:num_tokens]
+        weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
 
         # Issued after the main GEMM so the join stays on the main lane at graph replay.
         with torch.cuda.stream(self.alt_stream):
@@ -2002,15 +2036,22 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
         ):
+            row_lo, row_hi = 0, q_offset
+            shard_q_bounds = metadata.attn_metadata.shard_q_bounds
+            if shard_q_bounds is not None:
+                # ShardQ attends only this rank's rows; the other rows are never read.
+                rank = get_parallel().attn_tp_rank
+                row_lo, row_hi = shard_q_bounds[rank], shard_q_bounds[rank + 1]
             self._prefill_lite_topk(
-                q_fp8[:q_offset],
-                weights[:q_offset],
+                q_fp8[row_lo:row_hi],
+                weights[row_lo:row_hi],
                 k_fp8,
                 k_scale,
-                ks,
-                ke,
+                ks[row_lo:row_hi],
+                ke[row_lo:row_hi],
                 metadata,
-                topk_result[:q_offset],
+                topk_result[row_lo:row_hi],
+                row_lo=row_lo,
             )
             return topk_result
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
@@ -2223,11 +2264,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ke: torch.Tensor,
         metadata: DSAIndexerMetadata,
         out: torch.Tensor,
+        row_lo: int = 0,
     ) -> None:
         # The indexer always scores the ragged (gathered) index K, so rows of one request share KV tiles;
         # only the emitted indices differ: RAGGED adds the KV offsets, PAGED maps through the page table.
         # topk_indices_offset is set exactly for RAGGED.
         offsets = metadata.attn_metadata.topk_indices_offset
+        row_hi = row_lo + out.shape[0]
         fp8_indexer_topk(
             q_fp8,
             weights,
@@ -2236,7 +2279,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             ks,
             ke,
             self.index_topk,
-            out_offsets=None if offsets is None else offsets[: out.shape[0]],
+            out_offsets=None if offsets is None else offsets[row_lo:row_hi],
             out=out,
         )
         if metadata.topk_transform_method == TopkTransformMethod.PAGED:
@@ -2244,7 +2287,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             topk_page_table_transform_(
                 out,
                 metadata.get_page_table_64(),
-                metadata.get_token_to_batch_idx()[: out.shape[0]],
+                metadata.get_token_to_batch_idx()[row_lo:row_hi],
                 metadata.attn_metadata.page_size,
             )
 
@@ -2363,11 +2406,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         elif not forward_batch.out_cache_loc.is_contiguous():
             forward_batch.out_cache_loc = forward_batch.out_cache_loc.contiguous()
 
+        cp_active = self.dsa_enable_prefill_cp and is_cp_active(forward_batch)
         # Write the same K representation the decode path reads back: the CUDA
         # fused writer when fusion is on, else the unfused path. ROCm has no
         # k-only fused kernel, so it takes the branch below, where _maybe_rotate
         # skips the Hadamard to match the AITER fused writer.
-        if _is_cuda and self.use_dsa_indexer_fusion:
+        if _is_cuda and self.use_dsa_indexer_fusion and not cp_active:
             key_raw, _ = self._fused_k_weights(x)
             if num_tokens is not None:
                 assert num_tokens <= key_raw.shape[0]
@@ -2383,6 +2427,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         else:
             key = self._get_k_bf16(x, positions)
+            # Match the full Q/K path: restore global K before the cache write.
+            if cp_active:
+                key = get_cp_strategy().materialize_full_indexer_k_cache(
+                    key, forward_batch
+                )
             if num_tokens is not None:
                 assert num_tokens <= key.shape[0]
                 key = key[:num_tokens]
@@ -2645,7 +2694,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
 
         # Optimization: fast path when skipping topk computation
-        if skip_logits_computation and (not self.dsa_enable_prefill_cp):
+        if skip_logits_computation:
             topk_result = self._forward_cuda_k_only(
                 x,
                 positions,

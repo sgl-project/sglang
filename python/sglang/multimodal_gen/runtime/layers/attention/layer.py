@@ -5,7 +5,7 @@ import functools
 import os
 from collections.abc import Sequence
 from contextlib import nullcontext
-from typing import Type
+from typing import Literal, Type
 
 import torch
 import torch.nn as nn
@@ -43,6 +43,9 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
 )
+
+# a module import: it imports this package back, so its names resolve at call time
+from sglang.multimodal_gen.runtime.layers.attention import ulysses_fp8_exchange
 from sglang.multimodal_gen.runtime.layers.attention.autotune import (
     install as install_attention_backend_autotune,
 )
@@ -876,7 +879,7 @@ class USPAttention(nn.Module):
         skip_sequence_parallel: bool = False,
         enable_packed_qkv_input_a2a: bool = False,
         is_cross_attention: bool = False,
-        capture_dense_attention: bool = False,
+        capture_dense_attention: bool | Literal["cudnn"] = False,
         global_num_heads: int | None = None,
         **extra_impl_args,
     ) -> None:
@@ -1665,19 +1668,32 @@ class USPAttention(nn.Module):
         """Dense Ulysses attention exchanged in the backend's own Q/K/V format.
 
         The same bytes as the BF16 exchange (UlyssesQKVFormat's contract) with
-        fewer of them on the wire; None when the backend offers no format.
+        fewer of them on the wire. A request that opted into FP8 exchanges
+        (``ulysses_comm_quantization="fp8"``) gets them for a 16-bit backend.
+        None when neither applies.
         """
         if (
-            not envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT
-            or torch.compiler.is_compiling()
+            torch.compiler.is_compiling()
             or get_request_skip_softmax_params() is not None
         ):
             return None
+        qkv_format = None
         # duck-typed impls that are not AttentionImpl subclasses offer no format
         offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
-        if offer is None:
-            return None
-        qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
+        if envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT and offer is not None:
+            qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
+        world = get_ulysses_parallel_world_size()
+        if (
+            qkv_format is None
+            and ulysses_fp8_exchange.request_wants_fp8_exchange()
+            and ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, world)
+        ):
+            metadata = get_forward_context().attn_metadata
+            qkv_format = ulysses_fp8_exchange.Fp8ExchangeFormat(
+                lambda q, k, v: self.attn_impl.forward(q, k, v, metadata),
+                world,
+                q.shape[-1],
+            )
         if qkv_format is None:
             return None
         return ulysses_attention_in_format(qkv_format, q, k, v)
@@ -1816,7 +1832,7 @@ class USPAttention(nn.Module):
         """
         if (
             not (self.skip_sequence_parallel or get_sequence_parallel_world_size() == 1)
-            or self.capture_dense_attention
+            or self.capture_dense_attention is True
             or get_request_skip_softmax_params() is not None
         ):
             return False
@@ -2575,6 +2591,31 @@ def _new_attention_output(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return q.new_empty((*q.shape[:-1], v.shape[-1]))
 
 
+def _captures_cudnn_attention(
+    layer, q, k, v, attn_mask=None, num_replicated_prefix=0, *other_args, **options
+):
+    # FLUX.2 passes the text prefix length even on one rank. Additional USP
+    # layouts (including positional mask metadata) retain their eager break.
+    if (
+        attn_mask is not None
+        or other_args
+        or any(value is not None for value in options.values())
+        or q.dtype != torch.bfloat16
+        or get_request_skip_softmax_params() is not None
+    ):
+        return False
+    context = get_forward_context()
+    if context.quality != "lossless" or context.attn_metadata is not None:
+        return False
+    if layer.backend == AttentionBackendEnum.TORCH_CUDNN_SDPA:
+        return True
+    # Dynamic cuDNN can choose FA4 for sub-tile shapes during graph warmup.
+    return (
+        layer.backend == AttentionBackendEnum.DYNAMIC_CUDNN_SDPA
+        and layer.attn_impl._use_cudnn_sdpa(q, k, v)
+    )
+
+
 def _make_breakable_attention_forward(forward_method):
     """Wrap a DiT attention module's ``forward`` so it becomes a breakable
     CUDA graph (BCG) break point.
@@ -2600,8 +2641,9 @@ def _make_breakable_attention_forward(forward_method):
         if is_in_breakable_cuda_graph():
             # Opt-in for model paths with fixed-shape dense attention. SP,
             # varlen and other backends retain the normal eager break points.
+            mode = getattr(self, "capture_dense_attention", False)
             capture_dense = (
-                getattr(self, "capture_dense_attention", False)
+                mode
                 and get_sequence_parallel_world_size() == 1
                 and kwargs.get("seq_lens") is None
                 and kwargs.get("attn_mask_meta") is None
@@ -2611,7 +2653,18 @@ def _make_breakable_attention_forward(forward_method):
                     AttentionBackendEnum.TORCH_CUDNN_SDPA,
                     AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
                 )
+                and (mode is True or _captures_cudnn_attention(self, *args, **kwargs))
             )
+            # "local": a LocalAttention call with fixed shapes has no
+            # collectives, so it stays inside the captured segment on any
+            # backend and sequence-parallel size.
+            if (
+                not capture_dense
+                and getattr(self, "capture_dense_attention", False) == "local"
+                and kwargs.get("seq_lens") is None
+                and kwargs.get("attn_mask_meta") is None
+            ):
+                capture_dense = True
             if not capture_dense:
                 return bcg_forward(self, *args, **kwargs)
         return forward_method(self, *args, **kwargs)

@@ -795,7 +795,10 @@ def test_prepare_denoise_layout_matches_per_step_construction():
     assert torch.equal(full_attention_positions, expected_positions)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Pi0.5 compacts CUDA K/V")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Pi0.5 compacts CUDA K/V; compaction is disabled on ROCm",
+)
 def test_compacted_prefix_visibility_separates_action_graph_signatures():
     model = Pi05PolicyModel.__new__(Pi05PolicyModel)
     nn.Module.__init__(model)
@@ -939,6 +942,39 @@ def test_normalized_float_image_is_not_normalized_twice():
         preprocessed[:, (0, 3)],
         torch.full((3, 2, 4), -1.0),
     )
+
+
+def test_pi05_int8_components_reject_action_heads_and_unknown_names():
+    # FP32 action/time heads are a stability set and must never be INT8.
+    for components in (
+        ["action_heads"],
+        ["paligemma", "lm_head"],
+        ["vision", "vision"],
+    ):
+        with pytest.raises(ValueError):
+            Pi05PipelineConfig(int8_components=components)
+    assert Pi05PipelineConfig(
+        int8_components=["paligemma", "vision"]
+    ).int8_components == [
+        "paligemma",
+        "vision",
+    ]
+
+
+def test_pi05_fp8_components_validate_and_exclude_int8():
+    assert Pi05PipelineConfig(
+        fp8_components=["paligemma", "vision"]
+    ).fp8_components == [
+        "paligemma",
+        "vision",
+    ]
+    for kwargs in (
+        {"fp8_components": ["action_heads"]},
+        {"fp8_components": ["vision", "vision"]},
+        {"fp8_components": ["vision"], "int8_components": ["vision"]},
+    ):
+        with pytest.raises(ValueError):
+            Pi05PipelineConfig(**kwargs)
 
 
 class _RecordingLayer(nn.Module):
