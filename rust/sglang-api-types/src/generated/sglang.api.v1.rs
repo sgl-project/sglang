@@ -1227,6 +1227,14 @@ pub struct GenerateRequest {
     /// flat list for one request (the batch form is rejected downstream).
     #[prost(message, optional, tag = "20")]
     pub mm_hashes: ::core::option::Option<StringListOrList>,
+    /// Per-input routing labels: one string per image, video and audio input, in
+    /// that modality order and in request order within each modality. An empty
+    /// string leaves that input unlabeled. Routing metadata only: labels never
+    /// change cache identity or reuse. KV events in a format that reports them
+    /// echo each label as `mm_routing_spans` on BlockStored. A flat list for one
+    /// request; for a batch, one list per request or one label per request.
+    #[prost(message, optional, tag = "42")]
+    pub mm_routing_labels: ::core::option::Option<StringListOrList>,
     #[prost(message, optional, tag = "21")]
     pub video_data: ::core::option::Option<MediaInput>,
     #[prost(message, optional, tag = "22")]
@@ -3947,6 +3955,12 @@ pub struct GetServerInfoResponse {
     /// cluster-wide epoch, health check, or request-cleanup proof.
     #[prost(string, tag = "16")]
     pub instance_id: ::prost::alloc::string::String,
+    /// Names of the optional GenerateRequest fields this server honors, such as
+    /// "mm_routing_labels". Clients use it to detect a field their peer predates:
+    /// an unknown field is silently ignored on the wire. Empty when the peer does
+    /// not report it.
+    #[prost(string, repeated, tag = "17")]
+    pub supported_generate_fields: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeploymentInfo {
@@ -4023,4 +4037,8 @@ pub struct KvEventSource {
     pub topic: ::prost::alloc::string::String,
     #[prost(uint32, tag = "4")]
     pub block_size: u32,
+    /// The configured KV event format (`--kv-events-config` "format"), such as
+    /// "default". Empty when the peer does not report it.
+    #[prost(string, tag = "5")]
+    pub format: ::prost::alloc::string::String,
 }

@@ -2258,6 +2258,15 @@ mod tests {
                 allow_auto_truncate: true,
                 skip_tokenizer_init: true,
                 num_reserved_tokens: 4,
+                deployment_info: crate::message::config::DeploymentInfo {
+                    kv_event_sources: vec![crate::message::config::KvEventSource {
+                        endpoint: "tcp://127.0.0.1:5557".into(),
+                        block_size: 16,
+                        format: "dynamo".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
                 ..test_server_args()
             },
         );
@@ -2288,6 +2297,9 @@ mod tests {
         assert!(info.allow_auto_truncate);
         assert!(info.skip_tokenizer_init);
         assert_eq!(info.num_reserved_tokens, 4);
+        assert_eq!(info.supported_generate_fields, ["mm_routing_labels"]);
+        let sources = info.deployment_info.unwrap().kv_event_sources;
+        assert_eq!(sources[0].format, "dynamo");
     }
 
     /// gRPC `GetServerInfo` advertises the same nonempty owning-runtime id on

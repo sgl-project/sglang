@@ -1369,8 +1369,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     lora_name: Optional[str] = None
     # GenerateReqInput.mm_routing_labels split by media type ("image",
     # "video", "audio"). Carried for multimodal inputs assembled in the
-    # scheduler (encoder disaggregation). A defaulted tail field, so older
-    # IPC senders decode as None.
+    # scheduler (encoder disaggregation, the Rust server). A defaulted tail
+    # field, so older IPC senders decode as None.
     mm_routing_labels: Optional[Dict[str, List[str]]] = None
     # See GenerateReqInput.token_ids_logprob_rows.
     token_ids_logprob_rows: Optional[List[List[int]]] = None

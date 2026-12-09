@@ -355,7 +355,7 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         return server, errors
 
     @staticmethod
-    def _header(rid):
+    def _header(rid, **fields):
         """A minimal generate header, as the Rust api_server encodes it."""
         from sglang.srt.managers.io_struct import (
             TokenizedGenerateReqInput,
@@ -377,6 +377,7 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
                 top_logprobs_num=0,
                 token_ids_logprob=None,
                 stream=False,
+                **fields,
             )
         )
 
@@ -454,6 +455,71 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         self.assertEqual(errors, [])
         (obj,) = drained
         self.assertEqual(obj.mm_inputs.mm_items[0].identity, item.identity)
+
+    def test_drain_attaches_routing_labels_to_native_items(self):
+        """The header's per-modality labels reach the wrapped items, an empty
+        label leaving its item unlabeled, as the TokenizerManager attaches them."""
+        header = self._header("r3", mm_routing_labels={"image": ["U", ""]})
+        server, errors = self._server(header, self._request_buffers())
+        (obj,) = server.drain(8)
+        self.assertEqual(errors, [])
+        items = obj.mm_inputs.mm_items
+        self.assertEqual([item.routing_label for item in items], ["U", None])
+        for item in items:
+            item.feature.materialize()
+
+    def test_drain_attaches_routing_labels_to_python_fallback_items(self):
+        """The fallback's items get labels per modality too, and a modality
+        whose labels do not match its items stays unlabeled; the scheduler
+        then registers each label under its item's final pad values."""
+        import torch
+
+        from sglang.srt.managers.req_types import MultimodalInputs
+        from sglang.srt.mem_cache import events
+        from sglang.srt.rust_server.multimodal import PythonMmFallback
+
+        def output():
+            items = [
+                MultimodalDataItem(modality=modality, feature=torch.full((2, 3), i))
+                for i, modality in enumerate(
+                    (Modality.IMAGE, Modality.VIDEO, Modality.IMAGE)
+                )
+            ]
+            for item in items:
+                item.set_pad_value()
+                item.bind_processor_fingerprint("sha256:" + "ab" * 32)
+            return MultimodalProcessorOutput(mm_items=items)
+
+        for labels, expected in (
+            ({"image": ["I1", "I2"], "video": ["V1"]}, ["I1", "V1", "I2"]),
+            ({"image": ["I1"], "video": ["V1"]}, [None, "V1", None]),
+        ):
+            with self.subTest(labels=labels):
+                buffers = {
+                    "input_ids": np.arange(4, dtype=np.int64),
+                    "mm.feature.0": ring_words(PythonMmFallback.wrap(output())),
+                    "mm.meta": np.frombuffer(
+                        msgspec.msgpack.encode({}), dtype=np.uint8
+                    ),
+                }
+                header = self._header("fallback", mm_routing_labels=labels)
+                server, errors = self._server(header, buffers)
+                server.mm_spec = None
+                (obj,) = server.drain(8)
+                self.assertEqual(errors, [])
+                items = obj.mm_inputs.mm_items
+                self.assertEqual([item.routing_label for item in items], expected)
+
+                saved = events.MM_ROUTING_LABELS
+                events.MM_ROUTING_LABELS = events.MmRoutingLabels()
+                try:
+                    events.enable_mm_routing_labels()
+                    MultimodalInputs.from_processor_output(obj.mm_inputs)
+                    for item, label in zip(items, expected):
+                        for value in item.padding_values():
+                            self.assertEqual(events.MM_ROUTING_LABELS.get(value), label)
+                finally:
+                    events.MM_ROUTING_LABELS = saved
 
     def test_python_fallback_hashes_items_as_the_python_frontend_does(self):
         """An item the Python processor leaves unhashed must get the identity

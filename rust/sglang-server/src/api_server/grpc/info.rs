@@ -8,6 +8,11 @@ use sglang_api_types::api::v1 as api;
 
 use crate::message::info::{ModelInfo, ServerInfo};
 
+/// The optional `GenerateRequest` fields this server honors that a client may
+/// need to detect, since a peer that predates one ignores it silently. Append
+/// each newly added optional field a client must not send blindly.
+pub(crate) const SUPPORTED_GENERATE_FIELDS: &[&str] = &["mm_routing_labels"];
+
 pub(super) fn model_info(info: ModelInfo) -> Result<api::GetModelInfoResponse, String> {
     let ModelInfo {
         model_path,
@@ -83,6 +88,10 @@ pub(super) fn server_info(info: ServerInfo) -> Result<api::GetServerInfoResponse
         version,
         instance_id,
         internal_states,
+        supported_generate_fields: SUPPORTED_GENERATE_FIELDS
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect(),
         host,
         port: u32::from(port),
         incremental_streaming_output,
@@ -122,6 +131,7 @@ pub(super) fn server_info(info: ServerInfo) -> Result<api::GetServerInfoResponse
                     endpoint: source.endpoint,
                     topic: source.topic,
                     block_size: source.block_size,
+                    format: source.format,
                 })
                 .collect(),
             node_listeners: deployment_info
@@ -136,4 +146,28 @@ pub(super) fn server_info(info: ServerInfo) -> Result<api::GetServerInfoResponse
                 .collect(),
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A listed name must be a `GenerateRequest` field, or clients would
+    /// detect a capability no request can use.
+    #[test]
+    fn supported_generate_fields_are_generate_request_fields() {
+        for name in SUPPORTED_GENERATE_FIELDS {
+            // The decoder rejects a known key sent twice and skips unknown ones.
+            let json = format!(r#"{{"{name}": null, "{name}": null}}"#);
+            let error = serde_json::from_str::<api::GenerateRequest>(&json).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("duplicate field `{name}`")),
+                "{name}: {error}"
+            );
+        }
+        let error = serde_json::from_str::<api::GenerateRequest>(r#"{"nope": 1, "nope": 1}"#);
+        assert!(error.is_ok(), "an unknown key is skipped, even twice");
+    }
 }

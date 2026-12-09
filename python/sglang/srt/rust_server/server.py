@@ -37,6 +37,7 @@ from sglang.srt.managers.utils import (
     MsgpackDecodeError,
     msgpack_decode_explained,
 )
+from sglang.srt.mem_cache.events import attach_mm_routing_labels
 from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.request_dump import (
@@ -1046,6 +1047,8 @@ class RustServer:
             # step of the Rust pipeline (the Python fallback unpickles); a
             # text-only request on a multimodal model carries no `mm.*` buffers.
             obj.mm_inputs = self._wrap_mm_result(buffers)
+            # As TokenizerManager does after processing, on either MM path.
+            attach_mm_routing_labels(obj.mm_inputs.mm_items, obj.mm_routing_labels)
             if self._mm_cache_namespace is None:
                 raise RuntimeError("Rust multimodal cache namespace is not initialized")
             for item in obj.mm_inputs.mm_items:

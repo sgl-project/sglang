@@ -49,6 +49,13 @@ message GenerateRequest {
   // Per-item content hashes overriding the computed ones, in item order; a
   // flat list for one request (the batch form is rejected downstream).
   optional StringListOrList mm_hashes = 20;
+  // Per-input routing labels: one string per image, video and audio input, in
+  // that modality order and in request order within each modality. An empty
+  // string leaves that input unlabeled. Routing metadata only: labels never
+  // change cache identity or reuse. KV events in a format that reports them
+  // echo each label as `mm_routing_spans` on BlockStored. A flat list for one
+  // request; for a batch, one list per request or one label per request.
+  optional StringListOrList mm_routing_labels = 42;
   optional MediaInput video_data = 21;
   optional MediaInput audio_data = 22;
   // Prefix-cache namespace: requests share cached prefixes only under the same

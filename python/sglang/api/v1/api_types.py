@@ -1544,6 +1544,7 @@ class GenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
     return_sampling_mask: Optional[BoolOrList] = None
     modalities: Optional[OptionalStringList] = None
     encoder_handoff: Optional[Any] = None
+    mm_routing_labels: Optional[StringListOrList] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GenerateRequest":
@@ -4275,6 +4276,7 @@ class GetServerInfoResponse(msgspec.Struct, kw_only=True, frozen=True):
     skip_tokenizer_init: bool = False
     num_reserved_tokens: int = 0
     instance_id: str = ""
+    supported_generate_fields: List[str] = []
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GetServerInfoResponse":
@@ -4345,6 +4347,7 @@ class KvEventSource(msgspec.Struct, kw_only=True, frozen=True):
     endpoint: str = ""
     topic: str = ""
     block_size: int = 0
+    format: str = ""
 
     @classmethod
     def from_json_value(cls, value: Any) -> "KvEventSource":
@@ -7095,6 +7098,8 @@ def decode_GenerateRequest(value: Any) -> GenerateRequest:
             kw["modalities"] = None if x is None else decode_OptionalStringList(x)
         elif key == "encoder_handoff":
             kw["encoder_handoff"] = x
+        elif key == "mm_routing_labels":
+            kw["mm_routing_labels"] = None if x is None else decode_StringListOrList(x)
     return GenerateRequest(**kw)
 
 
@@ -7178,6 +7183,8 @@ def encode_GenerateRequest(v: GenerateRequest) -> Dict[str, Any]:
         d["modalities"] = encode_OptionalStringList(v.modalities)
     if v.encoder_handoff is not None:
         d["encoder_handoff"] = v.encoder_handoff
+    if v.mm_routing_labels is not None:
+        d["mm_routing_labels"] = encode_StringListOrList(v.mm_routing_labels)
     return d
 
 
@@ -12170,6 +12177,8 @@ def decode_GetServerInfoResponse(value: Any) -> GetServerInfoResponse:
             kw["num_reserved_tokens"] = _expect_uint(x, expected="u64")
         elif key == "instance_id":
             kw["instance_id"] = _expect_str(x, expected="a string")
+        elif key == "supported_generate_fields":
+            kw["supported_generate_fields"] = [] if x is None else [_expect_str(e, expected="a string") for e in _expect_seq(x, expected="a sequence")]
     return GetServerInfoResponse(**kw)
 
 
@@ -12194,6 +12203,8 @@ def encode_GetServerInfoResponse(v: GetServerInfoResponse) -> Dict[str, Any]:
     d["skip_tokenizer_init"] = v.skip_tokenizer_init
     d["num_reserved_tokens"] = v.num_reserved_tokens
     d["instance_id"] = v.instance_id
+    if v.supported_generate_fields:
+        d["supported_generate_fields"] = list(v.supported_generate_fields)
     return d
 
 
@@ -12317,6 +12328,8 @@ def decode_KvEventSource(value: Any) -> KvEventSource:
             kw["topic"] = _expect_str(x, expected="a string")
         elif key == "block_size":
             kw["block_size"] = _expect_uint(x, expected="u32")
+        elif key == "format":
+            kw["format"] = _expect_str(x, expected="a string")
     return KvEventSource(**kw)
 
 
@@ -12326,4 +12339,5 @@ def encode_KvEventSource(v: KvEventSource) -> Dict[str, Any]:
     d["endpoint"] = v.endpoint
     d["topic"] = v.topic
     d["block_size"] = v.block_size
+    d["format"] = v.format
     return d
