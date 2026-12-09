@@ -398,8 +398,7 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                 )
 
                 use_comfyui_qkv_layout_for_override(
-                    dit_config.arch_config,
-                    component_server_args.transformer_weights_path,
+                    dit_config.arch_config, safetensors_list
                 )
                 adaln_curve_shape, layer_markers = inspect_minimax_h3_safetensors(
                     safetensors_list
