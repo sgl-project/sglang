@@ -24,6 +24,7 @@ from sglang.srt.distributed.parallel_state import (
     set_torch_symm_mem_all_reduce,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attn_tp_push_comm import initialize_attn_tp_push_comm
 from sglang.srt.layers.dp_attention import (
     init_dp_gathered_buffer,
     initialize_dp_attention,
@@ -148,6 +149,8 @@ def init_parallel_runtime(
 
         reserve_runtime_memory(device=device, gpu_id=get_device().gpu_id)
     maybe_init_shared_mooncake_transfer_engine(gpu_id=get_device().gpu_id)
+    if device == "xpu":
+        _set_xpu_ccl_defaults()
 
     parallel = get_parallel()
     if device == "cpu":
@@ -278,6 +281,14 @@ def _set_all_reduce_flags() -> None:
     )
 
 
+def _set_xpu_ccl_defaults() -> None:
+    # oneCCL reads this when the first communicator is created. On Arc Pro B70 (TP4,
+    # PCIe) it cuts graph-mode decode-size all-reduces from 17-26 us to 15-16 us
+    # and leaves prefill-size ones unchanged; a user-set value wins.
+    if "Arc" in torch.xpu.get_device_name():
+        os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "1")
+
+
 def _set_shm_master_env(dist_init_method: Optional[str]) -> None:
     # setdefault so an explicit user-provided MASTER_ADDR/MASTER_PORT wins.
     prefix = "tcp://"
@@ -369,6 +380,10 @@ def init_layer_runtime(*, model_config: ModelConfig) -> None:
     """Size the DP gathered buffer and resolve layernorm SP from the model."""
     init_dp_gathered_buffer(model_config)
     initialize_layernorm_sp(model_config=model_config)
+    initialize_attn_tp_push_comm(
+        hidden_size=model_config.hidden_size,
+        uses_megamoe=get_exec().moe.moe_a2a_backend == "megamoe",
+    )
 
 
 def _prewarm_nccl() -> None:
