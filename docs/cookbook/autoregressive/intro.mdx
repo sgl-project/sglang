@@ -146,7 +146,7 @@ metatags:
   <Card
     title="InclusionAI"
     mode="card"
-    href="/cookbook/autoregressive/InclusionAI/Ling-3.2-air"
+    href="/cookbook/autoregressive/InclusionAI/Ling-3.2-flash"
     img="/cards/logos/inclusionai.png"
   />
   <Card
