@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional, Union, cast
 
 import torch
-from sgl_kernel_npu.sparsity_driven_kv_offload import unidex_copy_inplace
+from sgl_kernel_npu.operators.mem_cache import unidex_copy_inplace
 
 from sglang.kernels.ops.attention.npu_copy_sfa import (
     fused_scatter_copy_sparse_flash_attention,

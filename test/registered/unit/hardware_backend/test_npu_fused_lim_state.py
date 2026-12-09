@@ -298,7 +298,9 @@ class TestLIMState(CustomTestCase):
 
         native_package = ModuleType("sgl_kernel_npu")
         native_package.__path__ = []
-        native_api = ModuleType("sgl_kernel_npu.sparsity_driven_kv_offload")
+        native_operators = ModuleType("sgl_kernel_npu.operators")
+        native_operators.__path__ = []
+        native_api = ModuleType("sgl_kernel_npu.operators.mem_cache")
         native_api.unidex_copy_inplace = Mock()
         module_name = (
             "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_manager"
@@ -307,7 +309,8 @@ class TestLIMState(CustomTestCase):
             sys.modules,
             {
                 "sgl_kernel_npu": native_package,
-                "sgl_kernel_npu.sparsity_driven_kv_offload": native_api,
+                "sgl_kernel_npu.operators": native_operators,
+                "sgl_kernel_npu.operators.mem_cache": native_api,
             },
         ):
             fused_manager = importlib.import_module(module_name)
