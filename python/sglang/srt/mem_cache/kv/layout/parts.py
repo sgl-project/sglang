@@ -38,11 +38,15 @@ class TensorEntryLayout:
         self.offsets = {}
         self.layer_strides = {}
         self.alignment = math.lcm(
-            *(p.dtype.itemsize for p in parts), *row_alignments.values()
+            *(p.dtype.itemsize for p in parts),
+            *(p.alignment for p in parts),
+            *row_alignments.values(),
         )
         offset = 0
         for part in self.parts:
-            alignment = math.lcm(part.dtype.itemsize, row_alignments.get(part.name, 1))
+            alignment = math.lcm(
+                part.dtype.itemsize, part.alignment, row_alignments.get(part.name, 1)
+            )
             offset = -(-offset // alignment) * alignment
             self.offsets[part.name] = offset
             row_bytes = math.prod(part.shape) * part.dtype.itemsize

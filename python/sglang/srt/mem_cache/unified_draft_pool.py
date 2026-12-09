@@ -12,8 +12,10 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 import msgspec
 
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.build import plan_request_parts
 from sglang.srt.mem_cache.kv.decl import WindowLifetime
-from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
+from sglang.srt.mem_cache.kv.layout.composite import CompositeSubPoolSpec
+from sglang.srt.mem_cache.kv.layout.mha import CompositeDraftMHAView, DraftMHAView
 from sglang.srt.mem_cache.kv.layout.mla import DraftMLAView
 from sglang.srt.mem_cache.kv.layout.state import DraftStateView, MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.memory.arena import KVArena
@@ -80,6 +82,7 @@ class BindContext(msgspec.Struct, frozen=True, kw_only=True):
     model: Any
     model_config: Any
     page_size: int
+    cache_factory: Optional[Callable[..., RoutedKVCache]] = None
 
     def hosts_of(self, family: str) -> Tuple[str, ...]:
         """This runner's hosts of ``family`` that hold lanes for it."""
@@ -116,6 +119,7 @@ def bind_fused_draft(
     model_config,
     req_to_token_pool,
     page_size: int,
+    cache_factory: Optional[Callable[..., RoutedKVCache]] = None,
 ) -> FusedDraftBinding:
     """Bind draft runner ``runner`` to its fused lanes: one binder per host
     family that holds lanes for it, in registry order, each refining the
@@ -130,6 +134,7 @@ def bind_fused_draft(
         model=model,
         model_config=model_config,
         page_size=page_size,
+        cache_factory=cache_factory,
     )
     families: List[str] = []
     for host in placement.hosts():
@@ -181,12 +186,15 @@ def _bind_dense(ctx: BindContext, binding: FusedDraftBinding) -> FusedDraftBindi
         f"draft runner {ctx.runner}: layers {layers_by_host} vs placed lanes "
         f"{ {host: list(lanes) for host, lanes in lanes_by_host.items()} }"
     )
-    if hosts == (ctx.owner,) and not isinstance(
-        ctx.placement.region(ctx.owner), MLADraftRegion
+    if (
+        ctx.cache_factory is None
+        and hosts == (ctx.owner,)
+        and not isinstance(ctx.placement.region(ctx.owner), MLADraftRegion)
     ):
-        pool = DraftMHAView(
+        spec = ctx.plan.sub_pool(ctx.owner).spec
+        pool = _draft_view_type(spec)(
             arena=ctx.arena,
-            host_spec=ctx.plan.sub_pool(ctx.owner).spec,
+            host_spec=spec,
             layer_lanes=dict(zip(layers_by_host[ctx.owner], lanes_by_host[ctx.owner])),
             page_size=ctx.page_size,
         )
@@ -199,8 +207,17 @@ def _bind_dense(ctx: BindContext, binding: FusedDraftBinding) -> FusedDraftBindi
         lanes_by_host={
             host: dict(zip(layers_by_host[host], lanes_by_host[host])) for host in hosts
         },
+        cache_factory=ctx.cache_factory,
     )
     return msgspec.structs.replace(binding, token_to_kv_pool=pool)
+
+
+def _draft_view_type(spec):
+    if isinstance(spec, CompositeSubPoolSpec):
+        return CompositeDraftMHAView
+    if isinstance(spec.draft_region, MLADraftRegion):
+        return DraftMLAView
+    return DraftMHAView
 
 
 def routed_draft_pool(
@@ -210,6 +227,7 @@ def routed_draft_pool(
     owner: str,
     page_size: int,
     lanes_by_host: Mapping[str, Mapping[int, int]],
+    cache_factory: Optional[Callable[..., RoutedKVCache]] = None,
 ) -> RoutedKVCache:
     """A draft runner's pool over several host sub-pools (or one other than
     the owner): each host's draft view holds the runner's layers there, and
@@ -219,11 +237,7 @@ def routed_draft_pool(
     layer_maps = []
     for host, layer_lanes in lanes_by_host.items():
         layer_ids = sorted(layer_lanes)
-        view_type = (
-            DraftMLAView
-            if isinstance(plan.sub_pool(host).spec.draft_region, MLADraftRegion)
-            else DraftMHAView
-        )
+        view_type = _draft_view_type(plan.sub_pool(host).spec)
         view = view_type(
             arena=arena,
             host_spec=plan.sub_pool(host).spec,
@@ -250,7 +264,7 @@ def routed_draft_pool(
         )
     layer_ids = [layer_id for _, _, indices in layer_maps for layer_id in indices]
     lead = layer_maps[0][1]
-    return RoutedKVCache(
+    cache_args = dict(
         arena=arena,
         owner=owner,
         roles=roles,
@@ -263,6 +277,9 @@ def routed_draft_pool(
         head_num=lead.head_num,
         head_dim=lead.head_dim,
     )
+    if cache_factory is None:
+        return RoutedKVCache(**cache_args)
+    return cache_factory(request_parts=plan_request_parts(plan, arena), **cache_args)
 
 
 register_draft_binder("dense", _bind_dense)

@@ -26,20 +26,38 @@ def paged_view(flat: torch.Tensor, page_size: int) -> torch.Tensor:
 
 
 def paged_kv_view(
-    buf: torch.Tensor, page_size: int, head_num: int, head_dim: int
+    buf: torch.Tensor,
+    page_size: int,
+    head_num: int,
+    head_dim: int,
+    *,
+    is_hnd: bool | None = None,
 ) -> torch.Tensor:
     """An MHA pool buffer as ``[num_pages, page_size, head_num, head_dim]``.
 
     A slot-major buffer has its rows shaped and its pages split from its own
     strides; an HND buffer (``[num_pages, head_num, page_size, head_dim]``) is
-    already page-split and only has its head and token dims swapped.
+    already page-split and only has its head and token dims swapped. Callers
+    passing a 4D NHD composite page buffer must set ``is_hnd=False``.
     """
     if buf.dim() <= 3:
         return paged_view(buf.view(buf.shape[0], head_num, head_dim), page_size)
+    if is_hnd is False:
+        assert tuple(buf.shape[1:]) == (page_size, head_num, head_dim), (
+            f"expected an NHD paged buffer [pages, {page_size}, {head_num}, {head_dim}], "
+            f"got {tuple(buf.shape)}"
+        )
+        return buf
     assert tuple(buf.shape[1:]) == (head_num, page_size, head_dim), (
-        f"expected an HND buffer [pages, {head_num}, {page_size}, {head_dim}], "
-        f"got {tuple(buf.shape)}"
+        f"expected an HND buffer [pages, {head_num}, {page_size}, {head_dim}] "
+        f"(pass is_hnd=False for 4D NHD composite pages), got {tuple(buf.shape)}"
     )
+    if is_hnd is None and head_num > 1 and page_size > 1:
+        assert buf.stride(1) == page_size * buf.stride(2), (
+            f"expected an HND buffer [pages, {head_num}, {page_size}, {head_dim}] "
+            f"(pass is_hnd=False for 4D NHD composite pages), got shape={tuple(buf.shape)} "
+            f"strides={tuple(buf.stride())}"
+        )
     return buf.permute(0, 2, 1, 3)
 
 

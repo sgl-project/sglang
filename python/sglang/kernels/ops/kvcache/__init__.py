@@ -11,10 +11,19 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend, KernelSpec
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
 
 if TYPE_CHECKING:
     import torch
+
+register_kernel(
+    KernelSpec(
+        op="kvcache.store_paged_cache",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.kvcache.kvcache:store_paged_cache",
+        capabilities=frozenset({CapabilityRequirement.CUDA}),
+    )
+)
 
 register_kernel(
     KernelSpec(

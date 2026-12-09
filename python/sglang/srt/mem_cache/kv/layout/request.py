@@ -29,7 +29,15 @@ class RequestSubPoolSpec(SubPoolSpec):
     row_alignments: Tuple[Tuple[str, int], ...] = ()
 
     def __post_init__(self):
-        super().__post_init__()
+        assert self.grow_direction in self._allowed_grow_directions, (
+            f"{type(self).__name__}.grow_direction must be one of "
+            f"{self._allowed_grow_directions}; got {self.grow_direction!r}"
+        )
+        assert self.layer_num >= 0 and self.draft_region is None, (
+            "request sub-pools require non-negative layer counts and no draft region"
+        )
+        if not self.parts:
+            raise ValueError("request sub-pool requires at least one part")
         nonzero = [p.name for p in self.parts if p.reset_value != 0]
         if nonzero:
             raise ValueError(

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.mem_cache.kv.build import plan_request_parts
 from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
     StateGeometry,
@@ -72,6 +73,114 @@ class TestStateEntryAlignment(CustomTestCase):
         self.assertEqual(temporal.data_ptr() % alignment, 0)
         self.assertEqual(temporal.stride(0) * temporal.element_size() % alignment, 0)
         self.assertEqual(temporal.stride(1) * temporal.element_size() % alignment, 0)
+
+    def test_request_wide_only_parts_plan_size_and_views(self):
+        plan = plan_kv_storage(
+            kv_layer_decls(
+                full_layer_ids=(0,),
+                full_geometry=MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+                ),
+                state_layer_ids=(1,),
+                state_geometry=StateGeometry(
+                    conv_state_shapes=((3, 8),),
+                    conv_dtype=torch.bfloat16,
+                    temporal_state_shape=(1, 4, 8),
+                    temporal_dtype=torch.float32,
+                    request_parts=(
+                        TensorPartDecl(name="cursor", shape=(), dtype=torch.int32),
+                    ),
+                ),
+                checkpoint_interval=64,
+            ),
+            page_size=1,
+        )
+        self.assertEqual(len(plan.requests()), 1)
+        request = plan.requests()[0]
+        self.assertEqual(request.layer_ids, ())
+        self.assertEqual(request.spec.layer_num, 0)
+        sized = size_plan(
+            plan,
+            KVSizingInputs(
+                full_tokens=32,
+                state_slots=8,
+                max_running_requests=2,
+                context_len=16,
+                req_to_token_row_width=16,
+                alignment=1,
+            ),
+        )
+        self.assertEqual(sized.units(request.name), 2)
+        self.assertEqual(
+            sized.total_bytes,
+            32 * plan.owner().spec.entry_bytes()
+            + 8 * plan.sub_pool("mamba").spec.entry_bytes()
+            + 2 * request.spec.entry_bytes()
+            + plan.sink_bytes(),
+        )
+        arena = arena_of(
+            total_bytes=sized.total_bytes,
+            sub_pool_specs=plan.specs(),
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        num_units = arena.extent_entries(request.name)
+        cursor = request.spec.part_views(arena)["mamba.cursor"]
+        self.assertEqual(cursor.shape, (num_units,))
+        self.assertEqual(cursor.dtype, torch.int32)
+        request_cursor = plan_request_parts(plan, arena)["cursor"]
+        self.assertEqual(request_cursor.shape, (num_units,))
+        self.assertEqual(request_cursor.data_ptr(), cursor.data_ptr())
+
+    def test_declared_request_alignment_survives_a_byte_prefix(self):
+        for alignment in (0, -1):
+            with self.subTest(alignment=alignment), self.assertRaises(ValueError):
+                TensorPartDecl(
+                    name="invalid", shape=(), dtype=torch.int8, alignment=alignment
+                )
+        plan = plan_kv_storage(
+            kv_layer_decls(
+                full_layer_ids=(0,),
+                full_geometry=MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+                ),
+                state_layer_ids=(1,),
+                state_geometry=StateGeometry(
+                    conv_state_shapes=((3, 8),),
+                    conv_dtype=torch.bfloat16,
+                    temporal_state_shape=(1, 4, 8),
+                    temporal_dtype=torch.float32,
+                    request_parts=(
+                        TensorPartDecl(name="flag", shape=(), dtype=torch.int8),
+                        TensorPartDecl(
+                            name="keys",
+                            shape=(3,),
+                            dtype=torch.bfloat16,
+                            layer_ids=(0, 1),
+                            alignment=16,
+                        ),
+                    ),
+                ),
+            ),
+            page_size=1,
+        )
+        spec = plan.requests()[0].spec
+        self.assertEqual(spec.row_alignments, (("mamba.keys", 16),))
+        layout = spec.entry_layout()
+        self.assertEqual(layout.offsets["mamba.keys"], 16)
+        self.assertEqual(layout.layer_strides["mamba.keys"], 16)
+        self.assertEqual(layout.entry_bytes, 48)
+        self.assertEqual(spec.entry_bytes(), 64)
+        # torch.empty's CPU allocator need only supply the declared 16-byte base.
+        raw = torch.empty(3 * spec.entry_bytes(), dtype=torch.uint8)
+        views = spec.part_views(SimpleNamespace(raw=raw, extent_entries=lambda _: 3))
+        keys = views["mamba.keys"]
+        self.assertEqual(keys.data_ptr() % 16, 0)
+        self.assertTrue(
+            all(s * keys.element_size() % 16 == 0 for s in keys.stride()[:2])
+        )
+        keys[:, 1].fill_(7)
+        self.assertTrue(torch.all(keys[:, 1] == 7))
 
     def test_replay_pitch_is_the_sized_state_pitch(self):
         setup_allocator_context()
