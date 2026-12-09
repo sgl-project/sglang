@@ -56,8 +56,12 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
             note_send_enqueued=MagicMock(),
         )
         manager.check_status = lambda room: manager.request_status[room]
-        for name in ("_hold_until_transfer_info", "_queue_transfer_chunk"):
-            setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
+        manager._hold_until_transfer_info = partial(
+            MooncakeKVManager._hold_until_transfer_info, manager
+        )
+        manager._queue_transfer_chunk = partial(
+            MooncakeKVManager._queue_transfer_chunk, manager
+        )
         return manager, queued_rooms
 
     @staticmethod
