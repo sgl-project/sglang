@@ -114,6 +114,19 @@ class WeightRelayout(msgspec.Struct, frozen=True):
     row_pad: int = 0
 
 
+class MegakernelSlots(msgspec.Struct, frozen=True):
+    """The points where a covered step runs the megakernel's code inside SGLang's own
+    forward. A plan returns it on Step.slots, and SGLang activates it as
+    get_forward().megakernel_slots for exactly that step's forward, eager or captured.
+
+    Each field is a slot that SGLang's code calls at one named point, or an option it
+    reads there; the default leaves the point to SGLang. A slot returns None to decline
+    before it launches anything, and SGLang's own code runs instead. The table must be
+    the same on every rank and fixed per captured width: a graph replays the choice
+    made at capture.
+    """
+
+
 class Step(msgspec.Struct, frozen=True):
     """A covered step, decided from host state alike on every rank.
 
@@ -134,6 +147,8 @@ class Step(msgspec.Struct, frozen=True):
     rows: int
     # the running forward's ForwardView, set by SGLang before forward runs the step
     view: Any = None
+    # active while forward runs the step; None runs SGLang's code at every slot
+    slots: Optional[MegakernelSlots] = None
 
 
 class VocabShardView(msgspec.Struct, frozen=True):
