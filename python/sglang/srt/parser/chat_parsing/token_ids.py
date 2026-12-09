@@ -30,15 +30,18 @@ from tokenizers.decoders import DecodeStream
 # the parser's output. A noncharacter, which Unicode reserves for internal use, so model output doesn't contain it.
 MARKER = "\ufdd2"
 
+# The latest ids decoding a delta resumes from, when it must decode text the caller already decoded
+_CONTEXT_IDS = 8
+
 
 @lru_cache
-def _control_token_patterns(control_tokens: tuple[str, ...]) -> tuple[re.Pattern, frozenset[str]]:
-    """A regex that matches any of the control tokens, longest first, and every proper prefix of them, e.g. `<`,
-    `<|`, ..., `<|end|` for `<|end|>`."""
+def _control_token_patterns(control_tokens: tuple[str, ...]) -> tuple[re.Pattern, frozenset[str], str]:
+    """A regex that matches any of the control tokens, longest first, every proper prefix of them, e.g. `<`, `<|`,
+    ..., `<|end|` for `<|end|>`, and their first characters."""
     longest_first = sorted(control_tokens, key=len, reverse=True)
     control_tokens_re = re.compile("|".join(map(re.escape, longest_first)) or "(?!)")  # (?!) never matches
     prefixes = frozenset(token[:length] for token in control_tokens for length in range(1, len(token)))
-    return control_tokens_re, prefixes
+    return control_tokens_re, prefixes, "".join(sorted({token[0] for token in control_tokens}))
 
 
 @lru_cache
@@ -95,16 +98,31 @@ class TokenIdDecoder:
             for token_id, added_token in tokenizer.added_tokens_decoder.items()
             if added_token.content in control_tokens
         }
-        self._control_tokens_re, self._prefixes = _control_token_patterns(control_tokens)
+        self._control_tokens_re, self._prefixes, self._first_chars = _control_token_patterns(control_tokens)
         self._longest_prefix = max(map(len, self._prefixes), default=0)
         self._backend = tokenizer.backend_tokenizer
         self._stream = DecodeStream(skip_special_tokens=False)
         self._pending: list[int] = []  # ids `DecodeStream` holds back as an incomplete character
         self._tail = ""  # text held back as a possible control-token spelling
+        self._context: list[int] = []  # the latest ids
 
-    def feed(self, token_ids: list[int]) -> str:
+    def feed(self, token_ids: list[int], decoded: str | None = None) -> str:
         """Decode the next token ids, and return the text they add for the parser. It can be empty while text is held
-        back, either as an incomplete character or as the possible start of a spelled-out control token."""
+        back, either as an incomplete character or as the possible start of a spelled-out control token.
+
+        `decoded` is the text the caller already decoded from these ids, with special tokens. The ids then only tell
+        which control tokens were generated as ids, and are decoded again only when a delta mixes control tokens with
+        other tokens."""
+        context, self._context = self._context, (self._context + token_ids)[-_CONTEXT_IDS:]
+        if decoded is not None:
+            self._pending = []  # the caller's decoding holds back incomplete characters itself
+            generated = [spelling for token_id in token_ids if (spelling := self._control_token_ids.get(token_id))]
+            if not generated:
+                return self._defuse(decoded)
+            if len(token_ids) == 1:
+                # Decoding a control token also releases any incomplete character held back before it
+                return self._defuse(decoded.removesuffix(generated[0]), final=True) + generated[0]
+            self._stream, self._pending = DecodeStream(ids=context, skip_special_tokens=False), []
         new_text = []
         for is_control, run in groupby(token_ids, self._control_token_ids.__contains__):
             if is_control:
@@ -134,6 +152,8 @@ class TokenIdDecoder:
     def _defuse(self, text: str, final: bool = False) -> str:
         """Defuse control-token spellings in `text`, holding back a tail that could still become one unless `final`."""
         text, self._tail = self._tail + text, ""
+        if not any(character in text for character in self._first_chars):
+            return text  # no control token or part of one
         if not final:
             held = next(
                 (

@@ -35,6 +35,7 @@ import jinja2
 import meteorjson
 import msgspec
 from fastapi import HTTPException, Request
+from transformers import PreTrainedTokenizerFast
 
 try:
     from mistral_common.exceptions import MistralCommonException
@@ -2005,6 +2006,7 @@ class OpenAIServingChat(OpenAIServingBase):
         stop_token_ids: list[int] | None = None,
         tool_call_parsing_active: bool | None = None,
         inline_think_splitters: dict[int, _InlineThinkSplitter | None] | None = None,
+        token_id_offsets: dict[int, int] | None = None,
     ) -> AsyncGenerator[str, None]:
         """Generate SSE chunks for streaming content."""
         encoding_output = self._encoding_output()
@@ -2037,6 +2039,12 @@ class OpenAIServingChat(OpenAIServingBase):
         else:
             delta = content["text"][offset:]
             stream_offsets[index] = len(content["text"])
+        delta_ids = None
+        if token_id_offsets is not None:
+            delta_ids = self._delta_token_ids(
+                content, index, token_id_offsets, completion_tokens, finish_reason_type
+            )
+        reasoned = bool(self.reasoning_parser and request.separate_reasoning)
 
         # Attach logprobs to the first chunk emitted this step (reasoning,
         # tool-call, or content) so they aren't dropped when a parser is active
@@ -2046,7 +2054,7 @@ class OpenAIServingChat(OpenAIServingBase):
         finishing = finish_reason_type is not None and finish_reason_type != "abort"
         in_inline_reasoning = False
         # Handle reasoning content
-        if self.reasoning_parser and request.separate_reasoning:
+        if reasoned:
             reasoning_text, delta = self._process_reasoning_stream(
                 index,
                 delta,
@@ -2054,7 +2062,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 content,
                 request,
                 finish_reason_type,
+                token_ids=delta_ids,
             )
+            # The answer text split off reasoning has no token ids of its own.
+            delta_ids = None
             if reasoning_text:
                 usage = None
                 if continuous_usage_stats:
@@ -2102,6 +2113,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 inline_content, delta = splitter.feed(
                     delta, finishing=finish_reason_type is not None
                 )
+                delta_ids = None
                 in_inline_reasoning = splitter.in_reasoning
                 if not in_inline_reasoning:
                     inline_think_splitters[index] = None
@@ -2157,6 +2169,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 wire=wire,
                 finish_reason=finish_reason,
                 stop_token_ids=stop_token_ids,
+                token_ids=delta_ids,
             ):
                 if chunk:
                     yield chunk
@@ -3162,6 +3175,60 @@ class OpenAIServingChat(OpenAIServingBase):
             and self.tokenizer_manager.config_value("grammar_backend") == "xgrammar"
         )
 
+    def _parses_token_ids(self, request: ChatCompletionRequest) -> bool:
+        """Whether response-template parsers read the output's token ids, so
+        that control tokens spelled out with ordinary tokens stay text.
+
+        Every parser of the request must be a response-template one, since the
+        reasoning parser hands the tool parser text with markers; required and
+        named tool choices may parse calls as plain JSON instead. Stop strings,
+        stop tokens and template grammars, whose stop handling edits the text,
+        change the text but not its token ids, so those requests parse text."""
+        reasoning = self._reasoning_detector
+        tool_detector = FunctionCallParser.ToolCallParserEnum.get(self.tool_call_parser)
+        tool_parsing = self._tool_call_parsing_active(request)
+        return (
+            isinstance(self.tokenizer_manager.tokenizer, PreTrainedTokenizerFast)
+            and self._requires_response_template_detokenization(request)
+            and (
+                not (self.reasoning_parser and request.separate_reasoning)
+                or isinstance(reasoning, ResponseTemplateReasoningDetector)
+            )
+            and (
+                not tool_parsing
+                or (
+                    tool_detector is not None
+                    and issubclass(tool_detector, ResponseTemplateToolDetector)
+                    and request.tool_choice in (None, "auto")
+                )
+            )
+            and not request.stop
+            and not request.stop_token_ids
+            and not request._response_parser_tool_grammar
+            and request._response_parser_grammar_start is None
+        )
+
+    def _delta_token_ids(
+        self,
+        content: dict[str, Any],
+        index: int,
+        token_id_offsets: dict[int, int],
+        completion_tokens: dict[int, int],
+        finish_reason_type: str | None,
+    ) -> list[int]:
+        """The token ids of this chunk's text, from its streamed output ids."""
+        output_ids = content.get("output_ids") or []
+        consumed = token_id_offsets.get(index, 0)
+        if get_serving().incremental_streaming_output:
+            delta_ids = list(output_ids)
+            if finish_reason_type == "abort":
+                # The abort chunk re-sends ids; keep those not parsed yet.
+                delta_ids = delta_ids[: max(completion_tokens[index] - consumed, 0)]
+        else:
+            delta_ids = list(output_ids[consumed:])
+        token_id_offsets[index] = consumed + len(delta_ids)
+        return delta_ids
+
     def _requires_response_template_detokenization(
         self, request: ChatCompletionRequest
     ) -> bool:
@@ -4127,6 +4194,8 @@ class OpenAIServingChat(OpenAIServingBase):
         # State tracking for streaming
         is_firsts = {}
         stream_offsets = {}
+        # Output ids parsed so far, when the response parsers read token ids.
+        token_id_offsets = {} if self._parses_token_ids(request) else None
         generated_parts = {}
         n_prev_tokens = {}
         has_tool_calls = {}
@@ -4387,6 +4456,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     stop_token_ids=stop_token_ids,
                     tool_call_parsing_active=tool_call_parsing_active,
                     inline_think_splitters=inline_think_splitters,
+                    token_id_offsets=token_id_offsets,
                 ):
                     yield chunk
 
@@ -4717,6 +4787,12 @@ class OpenAIServingChat(OpenAIServingBase):
             text = self._settle_response_template_stop(
                 text, finish_reason, request, text
             )
+            choice_output_ids = (
+                list(ret_item["output_ids"])
+                if self._parses_token_ids(request)
+                else None
+            )
+            reasoned = bool(self.reasoning_parser and request.separate_reasoning)
 
             # Handle reasoning content
             reasoning_text = None
@@ -4731,7 +4807,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         finish_reason=finish_reason,
                     )
                 )
-            elif self.reasoning_parser and request.separate_reasoning:
+            elif reasoned:
                 force_reasoning = (
                     self.template_manager.force_reasoning
                     or self._get_reasoning_from_request(request)
@@ -4745,7 +4821,11 @@ class OpenAIServingChat(OpenAIServingBase):
                         tokenizer=self.tokenizer_manager.tokenizer,
                         tool_call_parser_active=self._tool_call_parsing_active(request),
                     )
-                    reasoning_text, text = parser.parse_non_stream(text)
+                    reasoning_text, text = parser.parse_non_stream(
+                        text, choice_output_ids
+                    )
+                    # The answer text split off reasoning has no token ids of its own.
+                    choice_output_ids = None
                     answer_started = self._answer_started(parser)
                 except Exception as e:
                     logger.error(f"Reasoning parsing error: {e}")
@@ -4755,6 +4835,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         status_code=500,
                     )
             elif self._starts_in_inline_reasoning(request):
+                choice_output_ids = None
                 head, sep, tail = text.partition(self._inline_think_tokens()[1])
                 if sep:
                     inline_reasoning_prefix = head + sep
@@ -4790,6 +4871,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             self.reasoning_parser == "kimi_k3"
                             and request.separate_reasoning
                         ),
+                        token_ids=choice_output_ids,
                     )
                 except ToolCallParseError as e:
                     logger.warning("Request %s: %s", ret_item["meta_info"]["id"], e)
@@ -5015,8 +5097,10 @@ class OpenAIServingChat(OpenAIServingBase):
         stop_token_ids: Sequence[int] | None = None,
         answer_or_tools: bool = False,
         strip_answer_framing: bool = True,
+        token_ids: list[int] | None = None,
     ) -> ToolCallProcessingResult:
-        """Process tool calls in the response"""
+        """Process tool calls in the response. A response-template parser
+        parses `token_ids`, the ids of `text`, when given."""
 
         is_required = tool_choice == "required" or isinstance(tool_choice, ToolChoice)
 
@@ -5036,9 +5120,11 @@ class OpenAIServingChat(OpenAIServingBase):
             )
             detector_owns_format = parser.owns_tool_format()
             should_try_parser = not is_required or detector_owns_format
-            if should_try_parser and parser.has_tool_call(text):
+            if should_try_parser and parser.has_tool_call(text, token_ids):
                 try:
-                    text, call_info_list = parser.parse_non_stream(text)
+                    text, call_info_list = parser.parse_non_stream(
+                        text, token_ids=token_ids
+                    )
                     parser.raise_for_unparsed_call(
                         finish_reason, stop_token_ids=stop_token_ids
                     )
@@ -5175,6 +5261,7 @@ class OpenAIServingChat(OpenAIServingBase):
         content: dict[str, Any],
         request: ChatCompletionRequest,
         finish_reason_type: str | None = None,
+        token_ids: list[int] | None = None,
     ) -> tuple[str | None, str]:
         """Process reasoning content in streaming response"""
         if index not in reasoning_parser_dict:
@@ -5191,7 +5278,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 tool_call_parser_active=self._tool_call_parsing_active(request),
             )
         reasoning_parser = reasoning_parser_dict[index]
-        reasoning_text, normal_text = reasoning_parser.parse_stream_chunk(delta)
+        reasoning_text, normal_text = reasoning_parser.parse_stream_chunk(
+            delta, token_ids
+        )
         if finish_reason_type is not None and finish_reason_type != "abort":
             end_reasoning_text, end_normal_text = reasoning_parser.parse_stream_end()
             if end_reasoning_text:
@@ -5536,6 +5625,7 @@ class OpenAIServingChat(OpenAIServingBase):
         ),
         finish_reason: dict[str, Any] | None = None,
         stop_token_ids: list[int] | None = None,
+        token_ids: list[int] | None = None,
     ):
         """Process tool calls in streaming response.
 
@@ -5601,6 +5691,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 finished=flush,
                 finish_reason=finish_reason,
                 stop_token_ids=stop_token_ids,
+                token_ids=token_ids,
             )
 
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
