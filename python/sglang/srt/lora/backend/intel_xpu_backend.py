@@ -286,6 +286,11 @@ class IntelXpuLoRABackend(TritonLoRABackend):
             use_cuda_graph,
             use_prefill_cuda_graph,
         )
+        # The SYCL embedding kernel reads int32 lora_ranks; the eager batch info builds int64.
+        if self.batch_info.lora_ranks.dtype != torch.int32:
+            self.batch_info = dataclasses.replace(
+                self.batch_info, lora_ranks=self.batch_info.lora_ranks.to(torch.int32)
+            )
         sgemm = self.sgemm_batch_info
         if use_cuda_graph:
             # XPU kernels size grids from seg_indptr / permutation, not bs, so the
