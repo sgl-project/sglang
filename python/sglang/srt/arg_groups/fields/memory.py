@@ -130,6 +130,12 @@ class Memory(msgspec.Struct):
             resolvable=True,
         ),
     ] = 0
+    hicache_mamba_size: A[
+        int,
+        "The size of the host Mamba/linear-attention state pool in gigabytes when --hicache-size > 0. "
+        "Defaults to 0 (proportional split with the host KV pool). "
+        "Setting this decouples host Mamba capacity from device Mamba sizing.",
+    ] = 0
     hicache_host_memory_fraction: A[
         Optional[float],
         "Fraction of the available host memory, bounded by visible cgroup memory.max/memory.high or v1 memory limits (after a 10 GiB reserve) that the HiCache host pools of all ranks on this machine may use. Applies only when neither --hicache-ratio nor --hicache-size is set: the default ratio is then reduced until the pools fit. Lower it when several engines share a memory cgroup.",

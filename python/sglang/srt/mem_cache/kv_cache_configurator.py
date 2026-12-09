@@ -4384,11 +4384,24 @@ class KVCacheConfigurator:
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
             else:
                 per_slot = per_req + extra_per_slot
+                max_mamba_cache_size = int(
+                    (mamba_budget_bytes - fixed_state_bytes - per_slot) // per_slot
+                )
+                if (
+                    host_only_mamba_checkpoint()
+                    and get_schedule().max_running_requests is not None
+                ):
+                    # Host-only checkpoints store no radix states in GPU HBM;
+                    # cap device slots to live running requests + tracking
+                    # buffers so unused GPU HBM goes to the KV cache.
+                    host_only_slots = (
+                        max(1, get_schedule().max_running_requests // self.attn_dp_size)
+                        * self._calculate_mamba_ratio()
+                    )
+                    max_mamba_cache_size = min(max_mamba_cache_size, host_only_slots)
                 get_context().override(
                     "mamba_pool.memory_budget",
-                    max_mamba_cache_size=int(
-                        (mamba_budget_bytes - fixed_state_bytes - per_slot) // per_slot
-                    ),
+                    max_mamba_cache_size=max_mamba_cache_size,
                 )
 
         # Validate: max_mamba_cache_size must be positive after memory allocation.

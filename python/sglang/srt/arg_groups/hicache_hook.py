@@ -167,6 +167,16 @@ def handle_hicache_ratio_default(server_args: Any):
     fraction = cfg.hicache_host_memory_fraction
     if fraction is not None and not 0 < fraction <= 1:
         raise ValueError("--hicache-host-memory-fraction must be in (0, 1].")
+    if cfg.hicache_mamba_size < 0:
+        raise ValueError("--hicache-mamba-size must be non-negative.")
+    if cfg.hicache_mamba_size > 0:
+        if cfg.hicache_size <= 0:
+            raise ValueError("--hicache-mamba-size requires --hicache-size > 0.")
+        if cfg.hicache_mamba_size >= cfg.hicache_size:
+            raise ValueError(
+                f"--hicache-mamba-size ({cfg.hicache_mamba_size}) must be smaller "
+                f"than --hicache-size ({cfg.hicache_size})."
+            )
     fields = {}
     if cfg.hicache_ratio is None and cfg.disaggregation_mode != "decode":
         fields["hicache_ratio"] = (

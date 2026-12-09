@@ -57,7 +57,12 @@ from sglang.srt.mem_cache.unified_cache.component_type import (
     ComponentType,
     tree_slot_ids,
 )
-from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
+from sglang.srt.runtime_context import (
+    get_memory,
+    get_parallel,
+    get_schedule,
+    get_serving,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -225,7 +230,7 @@ def build_kv_host_pool(
 
 
 def _split_hicache_size(
-    hicache_size: int, kv_pools: tuple[Any, ...]
+    hicache_size: int | float, kv_pools: tuple[Any, ...]
 ) -> tuple[float, ...]:
     device_pool_sizes = []
     for kv_pool in kv_pools:
@@ -240,6 +245,46 @@ def _split_hicache_size(
         hicache_size * size_bytes / total_device_pool_size
         for size_bytes in device_pool_sizes
     )
+
+
+def _split_mamba_hicache_size(
+    hicache_size: int,
+    kv_pools: tuple[Any, ...],
+    mamba_pool: Any,
+) -> tuple[float, ...]:
+    """Split ``hicache_size`` across ``(*kv_pools, mamba_pool)``.
+
+    Uses ``--hicache-mamba-size`` when set so host Mamba capacity is decoupled
+    from device Mamba pool sizing. Under host-only Mamba checkpoints (where GPU
+    Mamba stores no radix states and is sized tightly for live requests), falls
+    back to ``mamba_full_memory_ratio`` so reclaiming idle GPU Mamba HBM does
+    not shrink the host Mamba pool.
+    """
+    mamba_size_override = get_memory().hicache_mamba_size
+    if mamba_size_override > 0:
+        mamba_host_size = float(mamba_size_override)
+        kv_budget = float(hicache_size) - mamba_host_size
+        kv_shares = (
+            _split_hicache_size(kv_budget, kv_pools)
+            if len(kv_pools) > 1
+            else (kv_budget,)
+        )
+        return (*kv_shares, mamba_host_size)
+
+    from sglang.srt.mem_cache.kv_cache_configurator import host_only_mamba_checkpoint
+
+    if host_only_mamba_checkpoint():
+        ratio = get_schedule().mamba_full_memory_ratio
+        mamba_host_size = float(hicache_size) * ratio / (1.0 + ratio)
+        kv_budget = float(hicache_size) - mamba_host_size
+        kv_shares = (
+            _split_hicache_size(kv_budget, kv_pools)
+            if len(kv_pools) > 1
+            else (kv_budget,)
+        )
+        return (*kv_shares, mamba_host_size)
+
+    return _split_hicache_size(hicache_size, (*kv_pools, mamba_pool))
 
 
 def build_pool_entry(
@@ -1546,8 +1591,8 @@ def build_hybrid_mamba_stack(
     kv_pool = config.root
     kv_host_size, mamba_host_size = None, 0
     if get_memory().hicache_size > 0:
-        kv_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (kv_pool, mamba_pool)
+        kv_host_size, mamba_host_size = _split_mamba_hicache_size(
+            get_memory().hicache_size, (kv_pool,), mamba_pool
         )
     index_bytes = _kv_budget_index_bytes(config)
     if index_bytes and kv_host_size is not None:
@@ -1619,8 +1664,8 @@ def build_hybrid_mamba_swa_stack(
     swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
     kv_host_size, swa_host_size, mamba_host_size = None, None, 0
     if get_memory().hicache_size > 0:
-        kv_host_size, swa_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (full_kv_pool, swa_kv_pool, mamba_pool)
+        kv_host_size, swa_host_size, mamba_host_size = _split_mamba_hicache_size(
+            get_memory().hicache_size, (full_kv_pool, swa_kv_pool), mamba_pool
         )
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,
@@ -1752,15 +1797,28 @@ def build_unified_host_stack(
 
     host_sizes = {s.name: 0 if s.holds_state else None for s in sub_pools}
     if memory.hicache_size > 0 and envelope is None:
-        host_sizes = dict(
-            zip(
-                host_sizes,
-                _split_hicache_size(
-                    memory.hicache_size,
-                    tuple(storage.view(s.name) for s in sub_pools),
-                ),
+        state_subs = [s for s in sub_pools if s.holds_state]
+        kv_subs = [s for s in sub_pools if not s.holds_state]
+        if len(state_subs) == 1 and kv_subs:
+            shares = _split_mamba_hicache_size(
+                memory.hicache_size,
+                tuple(storage.view(s.name) for s in kv_subs),
+                storage.view(state_subs[0].name),
             )
-        )
+            host_sizes = {
+                **dict(zip((s.name for s in kv_subs), shares[:-1])),
+                state_subs[0].name: shares[-1],
+            }
+        else:
+            host_sizes = dict(
+                zip(
+                    host_sizes,
+                    _split_hicache_size(
+                        memory.hicache_size,
+                        tuple(storage.view(s.name) for s in sub_pools),
+                    ),
+                )
+            )
     if owner_id_drafts and host_sizes[owner]:
         host_sizes[owner] = _reserve_draft_swa_share(
             host_sizes[owner],
