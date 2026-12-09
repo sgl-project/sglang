@@ -1162,6 +1162,35 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.can_run_list, [cont, waiter])
         self.assertEqual(cont.extend_end, 64 + 64)
 
+    def test_ignore_eos_decode_headroom_charges_held_continuation_suffix(self):
+        """On a fixed pool, crediting a held continuation's full origin_input_ids
+        when it finishes must also charge its unallocated prompt suffix."""
+        self.mock_tree_cache.disable = True
+        self.mock_tree_cache.supports_mamba.return_value = False
+        # Only 256 rows free: not enough for cont's 880-token unallocated suffix
+        # plus waiter's 64 prompt tokens and decode headroom.
+        self.mock_token_allocator.available_size.return_value = 256
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=16, rem_chunk_tokens=128
+        )
+
+        cont = self.create_mock_req("cont", priority=0, max_new_tokens=10)
+        cont.origin_input_ids = list(range(1024))
+        cont.full_untruncated_fill_ids = list(range(1024))
+        cont.prefix_len = 128
+        self.assertTrue(adder.hold_chunked_req(cont))
+
+        waiter = self.create_mock_req("waiter", priority=0, max_new_tokens=64)
+        waiter.sampling_params.ignore_eos = True
+        waiter.origin_input_ids = list(range(64))
+        waiter.full_untruncated_fill_ids = list(range(64))
+
+        res = adder.add_one_req(
+            waiter, has_chunked_req=True, truncation_align_size=None
+        )
+        self.assertEqual(res, AddReqResult.NO_TOKEN)
+        self.assertEqual(adder.can_run_list, [])
+
     def create_sharded_adder(
         self,
         *,

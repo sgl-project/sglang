@@ -2191,9 +2191,18 @@ class PrefillAdder:
 
         # Window pools skip it: they admit a prompt in chunks it cannot hold whole,
         # which this check, charging the whole prompt now, would refuse forever.
+        held_unfinished = 0
+        if self._held_chunked_req is not None:
+            held_rem = (
+                len(self._held_chunked_req.full_untruncated_fill_ids)
+                - self._held_chunked_req.prefix_len
+                - self._held_chunked_min_len
+            )
+            if held_rem > 0:
+                held_unfinished = self.ceil_paged_tokens(held_rem)
         if not self.is_hybrid_swa and not self.memory_budget.ignore_eos_decode_fits(
             self.req_states,
-            paged_input=paged_input,
+            paged_input=paged_input + held_unfinished,
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
             extend_input_len=cand_extend_input_len,
             max_new_tokens=self._swa_new_tokens(req),
