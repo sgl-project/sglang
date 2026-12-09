@@ -1793,28 +1793,13 @@ class SchedulerDisaggregationPrefillMixin:
         return done_reqs
 
     def _wait_own_transfer(self: Scheduler, req: Req, deadline: float) -> None:
-        """Stage release: stage 0 released req on its own transfer, so this stage
-        frees it only once its own transfer of it ended. Past the release pass's
-        deadline the room fails here and decode is told. A room that failed on this
-        stage is still freed as the other stages free it, with a checkpoint: its
-        KV is valid here, and decode fails the request."""
+        """Stage release, stages after 0: req is freed in this pass, so wait for
+        this stage's own transfer of it; past deadline that transfer fails."""
         sender = req.disagg_kv_sender
-        start = None
-        while (poll := sender.poll()) not in (KVPoll.Success, KVPoll.Failed):
-            now = time.perf_counter()
-            if start is None:
-                start = now
-            if now >= deadline:
-                sender.kv_mgr.conclude_failure(
-                    bootstrap_room=sender.bootstrap_room,
-                    failure_reason=(
-                        "KV transfer still running at the stage release, past "
-                        "SGLANG_PP_PD_PREFILL_STAGE_RELEASE_WAIT_S"
-                    ),
-                )
-                continue
-            time.sleep(0.0002)
-        if start is not None:
+        poll = sender.poll()
+        if poll not in (KVPoll.Success, KVPoll.Failed):
+            start = time.perf_counter()
+            poll = sender.wait_transfer_end(deadline)
             logger.debug(
                 "PP PD stage release: %s waited %.1f ms for this stage's transfer.",
                 req.rid,
@@ -1822,8 +1807,8 @@ class SchedulerDisaggregationPrefillMixin:
             )
         if poll == KVPoll.Success:
             return
-        with sender.kv_mgr.failure_lock:
-            reason = sender.kv_mgr.failure_records.get(sender.bootstrap_room)
+        # Freed like on the other stages; its worker may still be reading the pages.
+        reason = sender.failure_reason()
         if is_abort_failure_reason(reason):
             return
         logger.warning(

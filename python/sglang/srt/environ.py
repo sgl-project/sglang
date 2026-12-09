@@ -907,13 +907,15 @@ class Envs:
     SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND = EnvBool(True)
     # PP PD prefill: stage 0 releases a request once its own transfer landed, not
     # every stage's; each stage frees it at that same loop iteration, after its own
-    # transfer ended. Off under the prefill_complete decode allocation policy.
+    # transfer ended or failed. Off under the prefill_complete allocation policy.
     SGLANG_ENABLE_PP_PD_PREFILL_STAGE_RELEASE = EnvBool(False)
-    # Release passes stage 0 lets go by after its own transfer landed, so the later
-    # stages have seldom to wait for theirs at the release.
+    # Release passes (loop iterations, so little time on an idle loop) stage 0 lets
+    # go by after its own transfer landed, to spare later stages a wait. A heuristic:
+    # on a 3-stage run no later stage waited at 2, and 5 of 996 releases did at 0.
     SGLANG_PP_PD_PREFILL_STAGE_RELEASE_MARGIN = EnvInt(2)
-    # Seconds a stage waits at one release pass for its own transfers to end; a
-    # request still sending then fails there (decode is told) and is freed.
+    # Seconds a later stage blocks at one release pass for its own transfers. One
+    # still sending then fails there (decode is told) and is freed while its worker
+    # may still read it. A heuristic, far above the waits seen (about 1 ms).
     SGLANG_PP_PD_PREFILL_STAGE_RELEASE_WAIT_S = EnvFloat(2.0)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)

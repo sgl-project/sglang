@@ -141,6 +141,12 @@ def _get_bootstrap_session(bootstrap_addr: str) -> requests.Session:
     return session
 
 
+# Yield between a stage's polls of its own transfer at a stage release. Same
+# heuristic as prefill.PREFILL_INPUT_POLL_INTERVAL_S: the transfer threads must
+# win the GIL; not a tuned value.
+PP_STAGE_RELEASE_POLL_INTERVAL_S = 0.0001
+
+
 def _pp_abort_key(bootstrap_room: int) -> str:
     # PPConsensusStore keys are int | str; a str key cannot collide with a room.
     return f"abort:{bootstrap_room}"
@@ -148,10 +154,6 @@ def _pp_abort_key(bootstrap_room: int) -> str:
 
 def _pp_held_key(bootstrap_room: int) -> str:
     return f"held:{bootstrap_room}"
-
-
-def _pp_landed_key(bootstrap_room: int) -> str:
-    return f"landed:{bootstrap_room}"
 
 
 class KVTransferError(Exception):
@@ -823,8 +825,6 @@ class CommonKVManager(BaseKVManager):
         statuses = self.request_status.collect(bootstrap_room)
         if any(status is None for status in statuses):
             return KVPoll.Bootstrapping
-        if self._pp_stage_release_due(bootstrap_room, statuses):
-            return KVPoll.Success
         pending = [s for s in statuses if s not in (KVPoll.Success, KVPoll.Failed)]
         if pending:
             return min(pending)
@@ -835,23 +835,6 @@ class CommonKVManager(BaseKVManager):
         ) and any(self.request_status.collect(_pp_held_key(bootstrap_room))):
             return KVPoll.Transferring
         return min(statuses)
-
-    def _pp_stage_release_due(self, bootstrap_room: int, statuses: List) -> bool:
-        """Stage release, stage 0 only: its own transfer of the room landed
-        `pp_stage_release_margin` release passes ago, and no stage failed the room.
-        Stage 0 then releases it without the later stages' Success; each of them
-        frees it at the same loop iteration, once its own transfer ended."""
-        store = self.request_status
-        if (
-            self.pp_stage_release_margin is None
-            or statuses[0] != KVPoll.Success
-            or min(statuses) < KVPoll.WaitingForInput
-            or store.get(_pp_held_key(bootstrap_room))
-        ):
-            return False
-        passes = store.get(_pp_landed_key(bootstrap_room), 0)
-        store[_pp_landed_key(bootstrap_room)] = passes + 1
-        return passes >= self.pp_stage_release_margin
 
     def _room_awaits_release(self, bootstrap_room: int) -> bool:
         # Decode recomputes into a room only after every stage's Success, and
@@ -1092,7 +1075,6 @@ class CommonKVManager(BaseKVManager):
                     if isinstance(self.request_status, PPConsensusStore):
                         self.request_status.pop(_pp_abort_key(bootstrap_room), None)
                         self.request_status.pop(_pp_held_key(bootstrap_room), None)
-                        self.request_status.pop(_pp_landed_key(bootstrap_room), None)
                     self.request_status[bootstrap_room] = status
                 return
             if status != KVPoll.Failed:
@@ -2744,6 +2726,8 @@ class CommonKVSender(BaseKVSender):
         self.aux_index = None
         self.bootstrap_server_url = bootstrap_addr
         self.conclude_state: Optional[KVPoll] = None
+        # Stage release, stage 0: release passes since its own transfer landed.
+        self._pp_landed_passes = 0
         self._transfer_metric = KVTransferMetric()
         self._transfer_num_kv_indices = 0
         self._transfer_num_state_indices = 0
@@ -2997,7 +2981,46 @@ class CommonKVSender(BaseKVSender):
             # replicates its held key ahead of its Success, so a stale view
             # reads as pending or held.
             return KVPoll.Transferring
-        return self._poll_with_status(self.kv_mgr.check_status_pp_release)
+        return self._poll_with_status(self._check_status_pp_release)
+
+    def _check_status_pp_release(self, bootstrap_room: int) -> KVPoll:
+        """check_status_pp_release; under stage release also Success once stage 0's
+        own transfer landed `pp_stage_release_margin` release passes ago."""
+        mgr = self.kv_mgr
+        status = mgr.check_status_pp_release(bootstrap_room)
+        if mgr.pp_stage_release_margin is None or status not in (
+            KVPoll.WaitingForInput,
+            KVPoll.Transferring,
+        ):
+            return status
+        statuses = mgr.request_status.collect(bootstrap_room)
+        if (
+            statuses[0] != KVPoll.Success
+            or KVPoll.Failed in statuses
+            or mgr.request_status.get(_pp_held_key(bootstrap_room))
+        ):
+            return status
+        # One release poll per pass.
+        self._pp_landed_passes += 1
+        if self._pp_landed_passes > mgr.pp_stage_release_margin:
+            return KVPoll.Success
+        return status
+
+    def wait_transfer_end(self, deadline: float) -> KVPoll:
+        """Stage release: block until this stage's own transfer of the room ended;
+        at deadline (time.perf_counter) fail the room, which tells decode."""
+        while (poll := self.poll()) not in (KVPoll.Success, KVPoll.Failed):
+            if time.perf_counter() >= deadline:
+                self.kv_mgr.conclude_failure(
+                    bootstrap_room=self.bootstrap_room,
+                    failure_reason=(
+                        "KV transfer still running at the stage release, past "
+                        "SGLANG_PP_PD_PREFILL_STAGE_RELEASE_WAIT_S"
+                    ),
+                )
+                return self.poll()
+            time.sleep(PP_STAGE_RELEASE_POLL_INTERVAL_S)
+        return poll
 
     def _poll_with_status(self, check_status) -> KVPoll:
         if self.conclude_state is not None:
@@ -3095,9 +3118,6 @@ class CommonKVSender(BaseKVSender):
                     self.kv_mgr.request_status.pop(
                         _pp_held_key(self.bootstrap_room), None
                     )
-                    self.kv_mgr.request_status.pop(
-                        _pp_landed_key(self.bootstrap_room), None
-                    )
             else:
                 self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self._retire_sends()
@@ -3134,12 +3154,14 @@ class CommonKVSender(BaseKVSender):
         worker report finds no record and is dropped."""
         self.kv_mgr._forget_sends(self.bootstrap_room)
 
+    def failure_reason(self) -> Optional[str]:
+        with self.kv_mgr.failure_lock:
+            return self.kv_mgr.failure_records.get(self.bootstrap_room)
+
     def failed_by_requested_abort(self) -> bool:
         if isinstance(self.kv_mgr.request_status, PPConsensusStore):
             return self.kv_mgr._failed_by_requested_abort_pp(self.bootstrap_room)
-        with self.kv_mgr.failure_lock:
-            reason = self.kv_mgr.failure_records.get(self.bootstrap_room)
-        return is_abort_failure_reason(reason)
+        return is_abort_failure_reason(self.failure_reason())
 
     def abort(self):
         if self.kv_mgr.deferred_bootstrap is not None and not self._owns_bootstrap_room:
