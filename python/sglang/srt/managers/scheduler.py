@@ -3487,6 +3487,7 @@ class Scheduler(
             decode_retire_lag=retirement.decode_retire_lag,
             eviction_interval=retirement.eviction_interval,
             checkpoint_interval=self.tree_cache.window_checkpoint_interval(),
+            reprefill_tail_tokens=self.tree_cache.window_reprefill_tail_tokens(),
             # Admission cuts a chunk on this alignment, so no smaller chunk runs.
             chunk_align=self.truncation_align_size,
             shares_prefixes=retirement.shares_prefixes,
