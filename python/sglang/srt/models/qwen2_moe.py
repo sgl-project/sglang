@@ -881,6 +881,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # router_logits: (num_tokens, n_experts)
         if (
             self._tiny_router_max_tokens > 0
+            # data_ptr() alignment checks do not trace under torch.compile.
+            and not torch.compiler.is_compiling()
             and 1 <= hidden_states.shape[0] <= self._tiny_router_max_tokens
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16
