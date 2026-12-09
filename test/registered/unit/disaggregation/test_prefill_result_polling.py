@@ -1500,6 +1500,10 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         # (rid, slot, forward that writes the slot, newest forward the send is
         # ordered behind, newest forward launched in an earlier iteration)
         self.reads = []
+        # (rid, forward of the event the send waits for), one per send.
+        self.waits = []
+        # Rid -> newest forward launched before the iteration of its last result.
+        self.launched_before_result = {}
 
         self.device = "cpu"
         self.device_module = order = _StreamOrder()
@@ -1733,12 +1737,15 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         return GenerationBatchResult(next_token_ids=torch.tensor([11]))
 
     def process_batch_result(self, batch, result):
+        for req in batch.reqs:
+            self.launched_before_result[req.rid] = self.launched_earlier
         self.process_batch_result_disagg_prefill(batch, result)
         batch.drop_inflight_step()
 
     def add_transfer_request(
         self, room, kv_indices, *args, wait_event, indices_event, **kwargs
     ):
+        self.waits.append((room, wait_event.after if wait_event else 0))
         # The transfer worker synchronizes on both events before it reads.
         ordered_after = max(
             self.device_module.ended, wait_event.after if wait_event else 0
@@ -1756,12 +1763,13 @@ class TestPPResultSend(CustomTestCase):
     LOOPS = ((2, 0), (3, 0), (4, 0), (2, 1))
 
     def _check_shared_prefix_sends(
-        self, pp_size, async_batch_depth, read_done_fastpath, parked=False
+        self, pp_size, async_batch_depth, read_done_fastpath, parked=None
     ):
         """Run `whole` and `chunked`, which compute the same uncached prefix in
         different microbatches. ``parked``: whole's result is processed before
-        its bootstrap completes and in an iteration that launches nothing, so
-        whole is sent an iteration later, off the result path."""
+        its bootstrap completes, so whole is sent an iteration later, off the
+        result path; "idle" pauses the result's iteration, so that it launches
+        nothing, and "busy" lets it launch."""
         loop_size = pp_size + async_batch_depth
         shared = list(range(1, 9))
         arrivals = {
@@ -1779,9 +1787,9 @@ class TestPPResultSend(CustomTestCase):
         stage_kwargs = dict(chunk_tokens=12, read_done_fastpath=read_done_fastpath)
         if parked:
             topology.update(disaggregation_decode_allocation_policy="prefill_complete")
-            stage_kwargs.update(
-                paused={loop_size - 1}, bootstrapped_at={"whole": loop_size}
-            )
+            stage_kwargs.update(bootstrapped_at={"whole": loop_size})
+        if parked == "idle":
+            stage_kwargs.update(paused={loop_size - 1})
         with published_topology(**topology):
             stage = _PPPrefillStage(arrivals, **stage_kwargs)
             stage.run()
@@ -1807,6 +1815,7 @@ class TestPPResultSend(CustomTestCase):
                 for *_, ordered_after, launched_earlier in stage.reads
             )
         )
+        return stage
 
     def test_sends_follow_the_forwards_that_wrote_their_kv(self):
         """From a loop three iterations deep up, the chunked request's first chunk
@@ -1836,7 +1845,39 @@ class TestPPResultSend(CustomTestCase):
                 read_done_fastpath=read_done_fastpath,
             ):
                 self._check_shared_prefix_sends(
-                    pp_size, depth, read_done_fastpath, parked=True
+                    pp_size, depth, read_done_fastpath, parked="idle"
+                )
+
+    def test_parked_send_waits_for_no_forward_launched_after_its_result(self):
+        """The result's checkpoint is the last to rebind a parked request's row,
+        so its send needs no forward that the loop launched from that iteration
+        on, while the request waited for its bootstrap."""
+        for (pp_size, depth), read_done_fastpath in itertools.product(
+            self.LOOPS, (True, False)
+        ):
+            with self.subTest(
+                pp_size=pp_size,
+                async_batch_depth=depth,
+                read_done_fastpath=read_done_fastpath,
+            ):
+                stage = self._check_shared_prefix_sends(
+                    pp_size, depth, read_done_fastpath, parked="busy"
+                )
+                launched = stage.launched_before_result["whole"]
+                # The loop launched a forward between whole's result and its send.
+                self.assertTrue(
+                    all(
+                        launched_earlier > launched
+                        for rid, *_, launched_earlier in stage.reads
+                        if rid == "whole"
+                    )
+                )
+                self.assertTrue(
+                    all(
+                        waited_for <= launched
+                        for rid, waited_for in stage.waits
+                        if rid == "whole"
+                    )
                 )
 
 

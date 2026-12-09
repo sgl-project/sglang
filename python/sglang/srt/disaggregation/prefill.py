@@ -851,7 +851,8 @@ class SchedulerDisaggregationPrefillMixin:
     # Results' checkpoint device frees held until their transfer ends, by request.
     disagg_prefill_deferred_frees: Mapping[Req, list] = MappingProxyType({})
     # Event of the newest forward launched before the current iteration of the PP
-    # prefill loop, which sets it; result sends and parked sends wait for it.
+    # prefill loop, which sets it; a result processed in the iteration hands it
+    # to its request's next send.
     disagg_prefill_result_wait_event: Optional[object] = None
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
@@ -1514,14 +1515,14 @@ class SchedulerDisaggregationPrefillMixin:
                     if req.pending_bootstrap and self._can_send_kv_on_transfer_info():
                         self.send_kv_on_transfer_info(req)
                     req.disagg_kv_sender.mark_prefill_complete()
+                if get_parallel().pp_size > 1:
+                    # The checkpoint may have rebound the row to the slots of a
+                    # chunk launched after this request. The request's next send
+                    # waits for that forward: this one, or a parked request's.
+                    req.disagg_kv_sender._next_send_wait_event = (
+                        self.disagg_prefill_result_wait_event
+                    )
                 if not req.pending_bootstrap:
-                    if get_parallel().pp_size > 1:
-                        # The checkpoint may have rebound the row to the slots of
-                        # a chunk launched after this request, whose forward the
-                        # wait for this result does not cover.
-                        req.disagg_kv_sender._next_send_wait_event = (
-                            self.disagg_prefill_result_wait_event
-                        )
                     # A request prefill answers by itself writes no metadata
                     # row, so its send has nothing to wait for.
                     if auxiliary_output is None or answered_by_prefill(
@@ -1993,12 +1994,7 @@ class SchedulerDisaggregationPrefillMixin:
         """
         for req, poll in zip(parked, polls, strict=True):
             if self.handle_pending_bootstrap(req, poll):
-                # The WAR barrier runs only in iterations that launch, so it may
-                # not have ordered this send behind the forward that wrote the
-                # slots a checkpoint rebound the row to.
-                req.disagg_kv_sender._next_send_wait_event = (
-                    self.disagg_prefill_result_wait_event
-                )
+                # Carries the wait event the request's result left on its sender.
                 self.send_kv(req)
 
     def process_prefill_chunk(
