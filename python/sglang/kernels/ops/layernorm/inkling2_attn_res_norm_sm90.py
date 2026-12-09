@@ -59,8 +59,11 @@ def can_use_attn_res_norm_sm90(
     pre_weight=None,
     addend=None,
 ) -> bool:
+    # Global switches first, so batch-invariant runs skip the per-block checks.
     if (
-        not normalize_values
+        not current_arch().is_sm(9, 0)
+        or is_batch_invariant_mode_enabled()
+        or not normalize_values
         or pre_weight is not None
         or norm_w is None
         or partial.ndim != 2
@@ -71,8 +74,6 @@ def can_use_attn_res_norm_sm90(
         or (addend is not None and not _rows_ok(addend, partial))
         or not _weights_ok(queries, partial, torch.float32)
         or not _weights_ok(norm_w, partial, torch.bfloat16)
-        or not current_arch().is_sm(9, 0)
-        or is_batch_invariant_mode_enabled()
     ):
         return False
     num_q = 1 if queries.ndim == 1 else queries.shape[0]

@@ -155,13 +155,13 @@ __global__ void __launch_bounds__(D / kCluster / kVec, warps_per_sm(N_Q) * 32 * 
     xp.load(partial + row);
 #pragma unroll
     for (int32_t i = 0; i < kVec; ++i)
-      last[i] = __bfloat162float(xp[i]);
+      last[i] = device::cast<fp32_t>(xp[i]);
     if constexpr (HAS_ADDEND) {
       bf16x8_t xa;
       xa.load(addend + row);
 #pragma unroll
       for (int32_t i = 0; i < kVec; ++i)
-        last[i] = __fadd_rn(last[i], __bfloat162float(xa[i]));
+        last[i] = __fadd_rn(last[i], device::cast<fp32_t>(xa[i]));
     }
   }
   auto src = [&](int32_t const n, int32_t const i) { return n < N_STACK ? unpack(xs[n], i) : last[i]; };
@@ -272,7 +272,7 @@ __global__ void __launch_bounds__(D / kCluster / kVec, warps_per_sm(N_Q) * 32 * 
     wv.load(norm_w + q * D + col);
 #pragma unroll
     for (int32_t i = 0; i < kVec; ++i)
-      y[i] = __float2bfloat16_rn(mix[q][i] * rstd * __bfloat162float(wv[i]));
+      y[i] = device::cast<bf16_t>(mix[q][i] * rstd * device::cast<fp32_t>(wv[i]));
     y.store(out + q * out_q_stride + row);
   }
 }
