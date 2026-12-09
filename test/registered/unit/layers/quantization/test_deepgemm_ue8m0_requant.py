@@ -24,6 +24,36 @@ def _make_params(n: int = 64, k: int = 128):
     return weight, weight_scale
 
 
+def _fp8_block(shape, fill=0):
+    """Allocate a float8 block without running any cast kernel."""
+    t = torch.empty(shape, dtype=torch.float8_e4m3fn)
+    t.view(torch.uint8).fill_(fill)
+    return t
+
+
+def _identity_scale(sf, mn=None, block_mn=128):
+    return sf
+
+
+def _grouped_stubs(seen):
+    """Stub the fp8 math so grouped orchestration stays observable."""
+
+    def fake_dequant(x_q_block, x_s, block_size, dtype):
+        seen.append(int(x_q_block.shape[0]))
+        marker = float(x_s.storage_offset())
+        return torch.empty(x_q_block.shape, dtype=dtype).fill_(marker)
+
+    def fake_quant(weight_dequant, weight_block_size):
+        *batch, n, k = weight_dequant.shape
+        marker = int(weight_dequant.reshape(-1)[0].item())
+        scales = torch.empty(
+            (*batch, -(-n // 128), -(-k // 128)), dtype=torch.float32
+        ).fill_(marker)
+        return _fp8_block((*batch, n, k), marker % 256), scales
+
+    return fake_dequant, fake_quant
+
+
 class TestDeepGemmUE8M0Requant(CustomTestCase):
     def _enabled_deepgemm_ue8m0(self):
         return patch.multiple(
@@ -172,6 +202,106 @@ class TestDeepGemmUE8M0Requant(CustomTestCase):
         self.assertFalse(fired)
         self.assertFalse(weight_scale.format_ue8m0)
         requant.assert_not_called()
+
+    def _grouped(self, seen):
+        fake_dequant, fake_quant = _grouped_stubs(seen)
+        return patch.multiple(
+            fp8_utils,
+            block_quant_dequant=fake_dequant,
+            quant_weight_ue8m0=fake_quant,
+            transform_scale_ue8m0=_identity_scale,
+        )
+
+    def test_grouped_requant_batches_experts_and_reuses_pointer(self):
+        n = k = 256
+        num_groups = 40
+        weight = torch.nn.Parameter(_fp8_block((num_groups, n, k)))
+        scales = torch.nn.Parameter(torch.zeros((num_groups, 2, 2)))
+        seen, step = [], max(1, min(32, (64 << 20) // (n * k * 14)))
+        before = weight.data.data_ptr()
+
+        with (
+            self._grouped(seen),
+            patch.object(fp8_utils.offloader, "update_param") as update,
+        ):
+            fp8_utils.requant_weight_ue8m0_inplace(weight, scales, BLOCK_SIZE)
+            update.assert_not_called()
+
+        self.assertEqual(weight.data.data_ptr(), before)
+        self.assertEqual(
+            seen, [min(step, num_groups - s) for s in range(0, num_groups, step)]
+        )
+        self.assertLess(len(seen), num_groups)
+        self.assertEqual(scales.data.shape, (num_groups, 2, 2))
+        for g in range(num_groups):
+            marker = 4 * (g // step) * step
+            self.assertEqual(float(scales.data[g, 0, 0]), float(marker))
+            self.assertEqual(int(weight.data.view(torch.uint8)[g, 0, 0]), marker)
+
+    def test_grouped_requant_row_padded_shard_keeps_per_expert_step(self):
+        weight = _fp8_block((8, 192, 256), 7)
+        scales = torch.zeros((8, 2, 2), dtype=torch.float32)
+        seen = []
+
+        with self._grouped(seen):
+            out_w, out_s = fp8_utils.requant_weight_ue8m0(weight, scales, BLOCK_SIZE)
+
+        self.assertEqual(seen, [1] * 8)
+        self.assertEqual(out_w.shape, (8, 192, 256))
+        self.assertEqual(out_s.shape, (8, 2, 2))
+        self.assertNotEqual(out_w.data_ptr(), weight.data_ptr())
+        self.assertTrue(bool((weight.view(torch.uint8) == 7).all()))
+
+    def test_grouped_requant_handles_empty_expert_shard(self):
+        weight = _fp8_block((0, 256, 256))
+        scales = torch.zeros((0, 2, 2), dtype=torch.float32)
+        seen = []
+
+        with self._grouped(seen):
+            out_w, out_s = fp8_utils.requant_weight_ue8m0(
+                weight, scales, BLOCK_SIZE, inplace=True
+            )
+
+        self.assertEqual(seen, [])
+        self.assertIs(out_w, weight)
+        self.assertIs(out_s, scales)
+
+    def test_grouped_requant_non_contiguous_input_copies_out(self):
+        base = _fp8_block((6, 256, 256), 9)
+        strided = base.transpose(1, 2)
+        self.assertFalse(strided.is_contiguous())
+        scales = torch.zeros((6, 2, 2), dtype=torch.float32)
+
+        with self._grouped([]):
+            out_w, out_s = fp8_utils.requant_weight_ue8m0(
+                strided, scales, BLOCK_SIZE, inplace=True
+            )
+
+        self.assertNotEqual(out_w.data_ptr(), strided.data_ptr())
+        self.assertEqual(out_w.shape, (6, 256, 256))
+        self.assertEqual(out_s.shape, (6, 2, 2))
+        self.assertTrue(bool((base.view(torch.uint8) == 9).all()))
+
+    def test_per_block_cast_padding_free_path_is_bit_identical(self):
+        x = (torch.rand((256, 256), dtype=torch.bfloat16) - 0.5) * 6.0
+        out, sf = fp8_utils.per_block_cast_to_fp8(x)
+        strided = torch.zeros((256, 512), dtype=torch.bfloat16)
+        strided[:, :256] = x
+        strided = strided[:, :256]
+        self.assertFalse(strided.is_contiguous())
+        padded, padded_sf = fp8_utils.per_block_cast_to_fp8(strided)
+
+        self.assertEqual(sf.shape, (2, 2))
+        self.assertTrue(bool(torch.equal(sf, padded_sf)))
+        self.assertTrue(bool((out.view(torch.uint8) == padded.view(torch.uint8)).all()))
+        for shape in ((192, 256), (256, 192)):
+            w = torch.zeros(shape, dtype=torch.bfloat16)
+            fp8_w, fp8_s = fp8_utils.per_block_cast_to_fp8(w)
+            self.assertEqual(fp8_w.shape, shape)
+            self.assertEqual(
+                fp8_s.shape,
+                ((shape[0] + 127) // 128, (shape[1] + 127) // 128),
+            )
 
 
 if __name__ == "__main__":

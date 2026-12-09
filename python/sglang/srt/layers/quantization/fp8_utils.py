@@ -2898,11 +2898,16 @@ def requant_weight_ue8m0_inplace(weight, weight_scale_inv, weight_block_size):
     assert isinstance(weight, torch.nn.Parameter)
     assert isinstance(weight_scale_inv, torch.nn.Parameter)
 
+    same_device = weight.device == weight_scale_inv.device
+    # `weight.to(...)` below is a private staging buffer, so requantizing either
+    # source in place never writes through to storage owned by another device.
+    src = weight.data if same_device else weight.to(weight_scale_inv.device)
     new_weight, new_weight_scale_inv = requant_weight_ue8m0(
-        weight.to(weight_scale_inv.device), weight_scale_inv, weight_block_size
+        src, weight_scale_inv, weight_block_size, inplace=True
     )
 
-    offloader.update_param(weight, new_weight)
+    if not same_device or new_weight.data_ptr() != weight.data.data_ptr():
+        offloader.update_param(weight, new_weight)
     weight_scale_inv.data = new_weight_scale_inv
 
 
@@ -2955,12 +2960,13 @@ def requant_weight_ue8m0(
     weight: torch.Tensor,
     weight_scale_inv: torch.Tensor,
     weight_block_size: List[int],
+    inplace: bool = False,
 ):
     # 3D+ weights stack multiple experts (e.g. MoE); requant each group separately.
     # 2D weights are a single matrix and fall through to the direct path below.
     if weight.dim() > 2:
         return _requant_weight_ue8m0_grouped(
-            weight, weight_scale_inv, weight_block_size
+            weight, weight_scale_inv, weight_block_size, inplace=inplace
         )
 
     *_, n, k = weight.shape
@@ -2988,18 +2994,39 @@ def _requant_weight_ue8m0_grouped(
     weight: torch.Tensor,
     weight_scale_inv: torch.Tensor,
     weight_block_size: List[int],
+    inplace: bool = False,
 ):
     *group_dims, n, k = weight.shape
     w_groups = weight.reshape(-1, n, k)
     s_groups = weight_scale_inv.reshape(-1, *weight_scale_inv.shape[-2:])
     num_groups = w_groups.shape[0]
+    if num_groups == 0:
+        # Empty expert-parallel shard: nothing to requantize, nothing to pack.
+        return weight, weight_scale_inv
 
-    out_w = None
+    # The UE8M0 packed-scale layout is a Blackwell (SM100 / SM120 / SM121)
+    # DeepGEMM path; SM90 keeps FP32 block scales. Reuse the caller's storage
+    # only for genuine C-contiguous e4m3fn weights, so ROCm's e4m3fnuz and
+    # strided views keep the allocating path.
+    reuse_inplace = (
+        inplace and w_groups.is_contiguous() and w_groups.dtype == torch.float8_e4m3fn
+    )
+
+    # `block_quant_dequant` peaks at 14 B/elem, so batching experts into a
+    # 64 MiB transient budget replaces the per-expert kernel launch storm.
+    step = max(1, min(32, (64 << 20) // max(n * k * 14, 1)))
+    if n % weight_block_size[0]:
+        # A row-padded shard pads each expert on its own, so a batched flatten
+        # would shift every block boundary after the first expert.
+        step = 1
+
+    out_w = w_groups if reuse_inplace else None
     out_s = None
-    for g in range(num_groups):
+    for start in range(0, num_groups, step):
+        stop = min(start + step, num_groups)
         weight_dequant = block_quant_dequant(
-            w_groups[g],
-            s_groups[g],
+            w_groups[start:stop],
+            s_groups[start:stop],
             weight_block_size,
             torch.bfloat16,
         )
@@ -3007,15 +3034,16 @@ def _requant_weight_ue8m0_grouped(
             weight_dequant=weight_dequant,
             weight_block_size=weight_block_size,
         )
-        if out_w is None:
-            out_w = torch.empty(
-                (num_groups, *w_g.shape), dtype=w_g.dtype, device=w_g.device
-            )
+        if out_s is None:
             out_s = torch.empty(
-                (num_groups, *s_g.shape), dtype=s_g.dtype, device=s_g.device
+                (num_groups, *s_g.shape[1:]), dtype=s_g.dtype, device=s_g.device
             )
-        out_w[g] = w_g
-        out_s[g] = s_g
+            if out_w is None:
+                out_w = torch.empty(
+                    (num_groups, *w_g.shape[1:]), dtype=w_g.dtype, device=w_g.device
+                )
+        out_w[start:stop] = w_g
+        out_s[start:stop] = s_g
 
     out_w = out_w.view(*group_dims, n, k)
     out_s = out_s.view(*group_dims, *out_s.shape[-2:])
@@ -3170,6 +3198,15 @@ def per_block_cast_to_fp8(
     assert x.dim() == 2
     m, n = x.shape
     block_m, block_n = block_size
+    if m % block_m == 0 and n % block_n == 0 and x.is_contiguous():
+        # Block-aligned C-contiguous input needs no zero padding: the block view
+        # is exactly strides `(block_m * n, n, block_n, 1)` over the same storage.
+        x_view = x.view(-1, block_m, n // block_n, block_n)
+        x_amax = x_view.abs().float().amax(dim=(1, 3), keepdim=True).clamp(1e-4)
+        sf = ceil_to_ue8m0(x_amax / 448.0)
+        x_scaled = (x_view * (1.0 / sf)).to(torch.float8_e4m3fn)
+        return x_scaled.view(m, n), sf.view(x_view.size(0), x_view.size(2))
+
     x_padded = torch.zeros(
         (ceil_align(m, block_m), ceil_align(n, block_n)),
         dtype=x.dtype,
