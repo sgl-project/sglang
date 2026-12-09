@@ -871,14 +871,14 @@ def test_map_topk_ids_to_local_experts_matches_eager_and_oob(
         )
     expected = torch.where(
         raw < 0,
-        torch.tensor(-1, dtype=dtype, device=DEVICE),
-        mapping[raw.clamp(0, num_experts - 1)].to(dtype),
+        -1,
+        mapping[raw.clamp(0, num_experts - 1)],
     )
 
     out_triton = map_topk_ids_to_local_experts(
         topk_ids=raw, local_expert_mapping=mapping
     )
-    assert out_triton.dtype == dtype
+    assert out_triton.dtype == mapping.dtype
     assert torch.equal(out_triton, expected)
 
     if m_rows > 0:
@@ -888,6 +888,7 @@ def test_map_topk_ids_to_local_experts_matches_eager_and_oob(
         out_oob = map_topk_ids_to_local_experts(
             topk_ids=oob, local_expert_mapping=mapping
         )
+        assert out_oob.dtype == mapping.dtype
         assert int(out_oob[0, 0].item()) == -1
         assert int(out_oob[0, 1].item()) == -1
 
