@@ -3469,11 +3469,15 @@ def get_moe_tensor_parallel_rank():
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     from sglang.srt.distributed.bootstrap import reset_parallel_initialised
+    from sglang.srt.distributed.device_communicators.vocab_exchange import (
+        vocab_gather_for,
+    )
     from sglang.srt.platforms import current_platform
     from sglang.srt.runtime_context import get_resources
 
     # Release platform buffers tied to the process groups before they die.
     current_platform.on_destroy_model_parallel()
+    vocab_gather_for.cache_clear()
     reset_parallel_initialised()
     get_parallel().clear_stamp()
     get_resources().attn_tp_push_comm = None

@@ -59,6 +59,7 @@ from sglang.srt.layers.dp_attention import (
     get_dp_device,
     get_dp_dtype,
     get_dp_hidden_size,
+    get_is_extend_in_batch,
     lm_head_vp_spans_replicas,
     note_dp_exchange_in_prefill_graph,
 )
@@ -720,11 +721,34 @@ class LogitsProcessor(nn.Module):
     def prebuild_logits_gatherer(self, *, shard_width: int, dtype: torch.dtype) -> bool:
         """Build the TP logits all-gather state; True when built.
         ``dtype`` is the lm_head output dtype unless _compute_lm_head forces one."""
+        return self._logits_gatherer.prebuild(
+            hidden_size=shard_width, dtype=self._logits_dtype(dtype)
+        )
+
+    def prebuild_lm_head_vp_gather(
+        self, lm_head: VocabParallelEmbedding, *, dtype: torch.dtype
+    ) -> None:
+        """Build the vocab gather the VP LM head uses, keyed as the forward keys it."""
+        if self._lm_head_vp_spans_replicas:
+            vocab_gather_for(
+                self._lm_head_vp_group,
+                local_width=lm_head.embedding_dim,
+                dtype=dtype,
+                slot_rows=self._lm_head_vp_slot_rows,
+            )
+        else:
+            vocab_gather_for(
+                self._lm_head_vp_group,
+                local_width=lm_head.num_embeddings_per_partition,
+                dtype=self._logits_dtype(dtype),
+            )
+
+    def _logits_dtype(self, dtype: torch.dtype) -> torch.dtype:
         if self.use_fp32_lm_head or self.use_fp32_lm_head_output:
-            dtype = torch.float32
-        elif self.rl_on_policy_target is not None:
-            dtype = torch.bfloat16
-        return self._logits_gatherer.prebuild(hidden_size=shard_width, dtype=dtype)
+            return torch.float32
+        if self.rl_on_policy_target is not None:
+            return torch.bfloat16
+        return dtype
 
     def forward(
         self,
@@ -1272,6 +1296,10 @@ class LogitsProcessor(nn.Module):
         max_rows = self._lm_head_vp_max_rows(local_rows, logits_metadata)
         if max_rows == 0:
             return hidden_states.new_empty((0, self.vocab_size), dtype=torch.float32)
+        if local_rows > max_rows:
+            # An idle rank padded to a dummy extend holds no real rows.
+            hidden_states = hidden_states[:max_rows]
+            local_rows = max_rows
         padded = hidden_states
         if local_rows < max_rows:
             padded = hidden_states.new_zeros((max_rows, hidden_states.shape[1]))
@@ -1311,14 +1339,14 @@ class LogitsProcessor(nn.Module):
         )
         first = parallel.attn_dp_rank // replicas_per_group * replicas_per_group
         counts = logits_metadata.global_num_tokens_for_logprob_cpu
-        # Decode rows arrive padded by prepare_mlp_sync_batch: to attn_tp_size, or all to the max.
-        return max(
-            local_rows,
-            *(
-                ceil_align(count, parallel.attn_tp_size)
-                for count in counts[first : first + replicas_per_group]
-            ),
+        group_rows = max(
+            ceil_align(count, parallel.attn_tp_size)
+            for count in counts[first : first + replicas_per_group]
         )
+        if get_is_extend_in_batch():
+            return group_rows
+        # Decode rows arrive padded by prepare_mlp_sync_batch: to attn_tp_size, or all to the max.
+        return max(local_rows, group_rows)
 
     def _get_logits(
         self,
@@ -2122,6 +2150,21 @@ def should_apply_lm_head_quant_method(lm_head, quant_method) -> bool:
         )
 
     return True
+
+
+def prebuild_lm_head_vp_gathers(model: nn.Module, *, dtype: torch.dtype) -> None:
+    """Build the VP vocab gathers, whose workspaces must exist before finalize."""
+    vp_group = lm_head_vp_group()
+    heads = [
+        module
+        for module in model.modules()
+        if isinstance(module, ParallelLMHead) and module.tp_group is vp_group
+    ]
+    if vp_group is None or not heads:
+        return
+    for module in model.modules():
+        if isinstance(module, LogitsProcessor):
+            module.prebuild_lm_head_vp_gather(heads[0], dtype=dtype)
 
 
 def prebuild_logits_gatherers(model: nn.Module, *, dtype: torch.dtype) -> int:
