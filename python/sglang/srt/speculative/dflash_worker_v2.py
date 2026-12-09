@@ -1125,6 +1125,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 pool=self.draft_model_runner.token_to_kv_pool,
                 req_pool_rows=self.model_runner.req_to_token_pool.req_to_token.shape[0],
             )
+            self.corrector_context.warm_verify_locs(
+                min(self.model_runner.req_to_token_pool.req_to_token.shape[0], 64),
+                int(self.block_size),
+            )
 
     def _init_draft_kv_ring(self) -> None:
         parallel = get_parallel()
@@ -3961,6 +3965,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             sparse_on_shard = (
                 not argmax_on_shard
                 and self._sparse_verify is not None
+                # pack_shard_topk reads FP32 shards; a half-precision one is gathered
+                and logits_output.next_token_logits.dtype == torch.float32
                 and layout is None
                 and self._selector_sample is not None
                 and self._sparse_verify.eligible(
