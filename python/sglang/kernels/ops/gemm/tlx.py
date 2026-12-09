@@ -1,6 +1,6 @@
-"""gfx950 BF16/FP16 GEMM from upstream ``tlx.ops.mm``, vendored as ``tlx_mm``.
+"""gfx950 vendored and gfx1250 installed TLX GEMM bridge.
 
-``linear`` runs ``x @ weight.T`` for an ``[N, K]`` weight and ``x`` of any leading
+The default ``linear`` path runs ``x @ weight.T`` for an ``[N, K]`` weight and any leading
 dims and strides, any M/N/K. Rejected (see ``mm_supported``): other or mixed dtypes,
 empty inputs, and BF16 single rows. Bias is not part of the contract, and the caller
 gates the architecture. Runtime requirements are in
@@ -8,6 +8,48 @@ gates the architecture. Runtime requirements are in
 """
 
 import torch
+
+_GFX1250_FLUX2_SHAPES = frozenset(
+    {
+        (4112, 55296, 6144),
+        (4112, 6144, 24576),
+        (3600, 36864, 6144),
+        (3600, 6144, 6144),
+        (3600, 6144, 18432),
+        (512, 36864, 6144),
+        (512, 6144, 18432),
+        (512, 6144, 6144),
+        (512, 6144, 15360),
+        (3600, 128, 6144),
+    }
+)
+
+
+def gfx1250_mm_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Measured FLUX.2 BF16 coverage; the caller gates gfx1250 and bias.
+
+    Keep other projections on their native route. Canonical layouts avoid
+    repacking. The public operation validates pointer alignment inside the
+    custom operator, outside torch.compile tracing.
+    """
+    if (
+        x.ndim < 2
+        or weight.ndim != 2
+        or x.dtype != torch.bfloat16
+        or weight.dtype != x.dtype
+        or x.device.type != "cuda"
+        or weight.device != x.device
+        or x.shape[-1] == 0
+        or weight.shape[1] != x.shape[-1]
+        or not x.is_contiguous()
+        or weight.stride() != (x.shape[-1], 1)
+    ):
+        return False
+    return (
+        x.numel() // x.shape[-1],
+        weight.shape[0],
+        x.shape[-1],
+    ) in _GFX1250_FLUX2_SHAPES
 
 
 def mm_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -20,17 +62,28 @@ def mm_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
     )
 
 
-def linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """``x @ weight.T`` for a ``[N, K]`` weight, over any leading dims of ``x``."""
-    from sglang.kernels.jit.utils.tlx_runtime import (
-        add_missing_hip_options,
-        add_missing_triton_knobs,
-        inline_intra_wave_pipeline_stages,
-    )
-    from sglang.kernels.ops.gemm.tlx_mm import mm
+def linear(
+    x: torch.Tensor, weight: torch.Tensor, *, use_public_mm: bool = False
+) -> torch.Tensor:
+    """``x @ weight.T``; gfx1250 callers select the installed TLX operation."""
+    if use_public_mm:
+        try:
+            from triton.tlx.ops import mm
+        except ImportError as error:
+            raise RuntimeError(
+                "gfx1250 TLX GEMM requires fbtriton with public gfx1250 mm support; "
+                "install the compatible TLX branch before enabling SGLANG_USE_TLX_GEMM"
+            ) from error
+    else:
+        from sglang.kernels.jit.utils.tlx_runtime import (
+            add_missing_hip_options,
+            add_missing_triton_knobs,
+            inline_intra_wave_pipeline_stages,
+        )
+        from sglang.kernels.ops.gemm.tlx_mm import mm
 
-    add_missing_triton_knobs()
-    add_missing_hip_options()
-    inline_intra_wave_pipeline_stages()
+        add_missing_triton_knobs()
+        add_missing_hip_options()
+        inline_intra_wave_pipeline_stages()
     out = mm(x.reshape(-1, x.shape[-1]), weight.t())
     return out.view(*x.shape[:-1], weight.shape[0])

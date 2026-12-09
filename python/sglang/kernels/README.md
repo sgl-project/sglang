@@ -207,6 +207,29 @@ the header and the import edits listed here, and update its commit.
 triton-utlx 3.9.0.post4 and post5, its `tl.where` on a `tlx.require_layout`
 tensor and a plain one fails `arith.select` verification on stock Triton.
 
+For gfx1250 diffusion, `SGLANG_USE_TLX_GEMM=1` routes the ten measured FLUX.2
+BF16 linear shapes through the existing `gemm.tlx_linear` bridge to installed
+`triton.tlx.ops.mm`. Install a compatible fbtriton build containing the gfx1250
+public `mm` operation (development is tracked in facebookexperimental/triton
+PR #5618). uTLX alone does not supply that operation library. The bridge keeps
+the kernel, schedule selection and graph-safe metadata preparation in TLX;
+SGLang handles eligibility and a Torch custom operation with fake output shape.
+Other shapes, bias, dtypes and unsupported layouts retain native dispatch.
+Targeted operands require 16-byte-aligned bases, validated by the TLX operation.
+The flag defaults to off, and the existing vendored gfx950 LLM path is preserved.
+Set the flag before starting the SGLang process; changing it requires a new
+process and fresh compilation caches for the selected policy. Kernel checks
+and request/image comparisons are separate: passing GEMM numerics does not
+establish identical diffusion outputs for every prompt and seed.
+
+The installed bridge can be used directly for supported operands:
+
+```python
+from sglang.kernels.ops.gemm import tlx
+
+out = tlx.linear(x, weight, use_public_mm=True)
+```
+
 ## How it works
 
 Each `ops.<group>` function is a thin wrapper that forwards to a chosen

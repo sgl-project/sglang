@@ -1,0 +1,177 @@
+"""Optional TLX imports, measured-shape coverage and diffusion dispatch."""
+
+import subprocess
+import sys
+import unittest
+from types import ModuleType
+from unittest.mock import patch
+
+import torch
+import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensorMode
+
+from sglang.kernels.ops.gemm import tlx
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
+from sglang.multimodal_gen.runtime.layers import linear  # noqa: E402
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+class TestTlxLinearDispatch(CustomTestCase):
+    def public_op(self):
+        op = ModuleType("triton.tlx.ops")
+        # A distinct result proves the public bridge ran rather than native F.linear.
+        op.mm = lambda a, b: a @ b + 1
+        return patch.dict(sys.modules, {"triton.tlx.ops": op})
+
+    def inputs(self):
+        torch.manual_seed(42)
+        return torch.randn(2, 3, 4), torch.randn(5, 4)
+
+    def test_bridge_import_does_not_require_tlx(self):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from sglang.kernels.ops.gemm import tlx; "
+                "assert 'triton.tlx.ops' not in sys.modules",
+            ],
+            check=True,
+        )
+
+    def test_public_bridge_preserves_weight_orientation_and_leading_dims(self):
+        x, weight = self.inputs()
+        with self.public_op():
+            out = tlx.linear(x, weight, use_public_mm=True)
+        torch.testing.assert_close(out, F.linear(x, weight) + 1)
+        self.assertEqual(out.shape, (2, 3, 5))
+
+    def test_public_bridge_reports_missing_dependency(self):
+        x, weight = self.inputs()
+        with patch.dict(sys.modules, {"triton.tlx.ops": None}):
+            with self.assertRaisesRegex(RuntimeError, "requires fbtriton"):
+                tlx.linear(x, weight, use_public_mm=True)
+
+    def test_existing_vendored_bridge_needs_no_public_op(self):
+        x, weight = self.inputs()
+        vendor = ModuleType("sglang.kernels.ops.gemm.tlx_mm")
+        vendor.mm = lambda a, b: a @ b
+        runtime = ModuleType("sglang.kernels.jit.utils.tlx_runtime")
+        for name in (
+            "add_missing_hip_options",
+            "add_missing_triton_knobs",
+            "inline_intra_wave_pipeline_stages",
+        ):
+            setattr(runtime, name, lambda: None)
+        with patch.dict(
+            sys.modules,
+            {
+                vendor.__name__: vendor,
+                runtime.__name__: runtime,
+                "triton.tlx.ops": None,
+            },
+        ):
+            torch.testing.assert_close(tlx.linear(x, weight), F.linear(x, weight))
+
+    def test_measured_shapes_and_layout_refusals(self):
+        shapes = [
+            (4112, 55296, 6144),
+            (4112, 6144, 24576),
+            (3600, 36864, 6144),
+            (3600, 6144, 6144),
+            (3600, 6144, 18432),
+            (512, 36864, 6144),
+            (512, 6144, 18432),
+            (512, 6144, 6144),
+            (512, 6144, 15360),
+            (3600, 128, 6144),
+        ]
+        with FakeTensorMode():
+            for m, n, k in shapes:
+                with self.subTest(shape=(m, n, k)):
+                    x = torch.empty((1, m, k), device="cuda", dtype=torch.bfloat16)
+                    weight = torch.empty((n, k), device="cuda", dtype=x.dtype)
+                    self.assertTrue(tlx.gfx1250_mm_supported(x, weight))
+            x = torch.empty((1, 512, 6144), device="cuda", dtype=torch.bfloat16)
+            weight = torch.empty((6144, 6144), device="cuda", dtype=x.dtype)
+            rejected = [
+                (torch.empty((1, 1, 6144), device="cuda", dtype=x.dtype), weight),
+                (
+                    torch.empty(x.shape, device="cuda", dtype=torch.float16),
+                    torch.empty(weight.shape, device="cuda", dtype=torch.float16),
+                ),
+                (x, torch.empty(weight.shape, device="cuda", dtype=torch.float16)),
+                (x, torch.empty((6144, 256), device="cuda", dtype=x.dtype)),
+                (
+                    torch.empty_strided(
+                        x.shape, (3145728, 1, 512), device="cuda", dtype=x.dtype
+                    ),
+                    weight,
+                ),
+                (
+                    x,
+                    torch.empty_strided(
+                        weight.shape, (6152, 1), device="cuda", dtype=x.dtype
+                    ),
+                ),
+                (
+                    torch.empty(x.shape, dtype=x.dtype),
+                    torch.empty(weight.shape, dtype=x.dtype),
+                ),
+            ]
+            for a, b in rejected:
+                self.assertFalse(tlx.gfx1250_mm_supported(a, b))
+
+    def test_opt_in_dispatch_and_native_fallback(self):
+        x, weight = self.inputs()
+        bias = torch.randn(5)
+        with (
+            self.public_op(),
+            patch.object(tlx, "gfx1250_mm_supported", return_value=True),
+            patch.object(
+                linear,
+                "_tlx_linear",
+                new=lambda x, w: tlx.linear(x, w, use_public_mm=True),
+            ),
+        ):
+            with patch.object(linear, "_USE_TLX_GEMM", True):
+                torch.testing.assert_close(
+                    linear.apply_unquantized_linear(x, weight), F.linear(x, weight) + 1
+                )
+                torch.testing.assert_close(
+                    linear.apply_unquantized_linear(x, weight, bias),
+                    F.linear(x, weight, bias),
+                )
+            with patch.object(linear, "_USE_TLX_GEMM", False):
+                torch.testing.assert_close(
+                    linear.apply_unquantized_linear(x, weight), F.linear(x, weight)
+                )
+        with patch.object(linear, "_USE_TLX_GEMM", True):
+            torch.testing.assert_close(
+                linear.apply_unquantized_linear(x, weight), F.linear(x, weight)
+            )
+
+    def test_custom_op_fake_shape_and_compile(self):
+        # Trace the real predicate: storage_offset() checks here previously
+        # caused a fullgraph break on the actual gfx1250 integration path.
+        with FakeTensorMode(), patch.object(linear, "_USE_TLX_GEMM", True):
+            x = torch.empty((1, 512, 6144), device="cuda", dtype=torch.bfloat16)
+            weight = torch.empty((36864, 6144), device="cuda", dtype=x.dtype)
+            graph, _ = torch._dynamo.export(linear.apply_unquantized_linear)(x, weight)
+            out = graph(x, weight)
+            self.assertEqual(out.shape, (1, 512, 36864))
+            self.assertEqual(out.dtype, x.dtype)
+            self.assertTrue(
+                any(
+                    str(n.target).startswith("sglang.tlx_gfx1250_linear")
+                    for n in graph.graph.nodes
+                )
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

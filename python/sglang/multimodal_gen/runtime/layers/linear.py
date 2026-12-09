@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.kernel_api_logging import wrap_method_with_debug_kernel_once
+from sglang.kernels.ops.gemm import tlx as tlx_gemm
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
@@ -44,13 +45,30 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 # yapf: enable
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
+from sglang.srt.environ import envs as srt_envs
 from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
 from sglang.srt.utils import cpu_has_amx_support, use_intel_amx_backend
+from sglang.srt.utils.device import is_gfx1250_supported
 
 logger = init_logger(__name__)
 
 IS_AMP_SUPPORTED = current_platform.is_amp_supported()
 USE_CPU_AMX = current_platform.is_cpu() and cpu_has_amx_support()
+_USE_TLX_GEMM = (
+    srt_envs.SGLANG_USE_TLX_GEMM.get()
+    and current_platform.is_rocm()
+    and is_gfx1250_supported()
+)
+
+
+@register_custom_op(
+    op_name="tlx_gfx1250_linear",
+    fake_impl=lambda x, weight: x.new_empty(*x.shape[:-1], weight.shape[0]),
+)
+def _tlx_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return tlx_gemm.linear(x, weight, use_public_mm=True)
+
+
 _USE_AITER_TGEMM = current_platform.is_rocm() and envs.SGLANG_USE_ROCM_AITER_TGEMM
 if _USE_AITER_TGEMM:
     from aiter.tuned_gemm import tgemm
@@ -373,6 +391,9 @@ def apply_unquantized_linear(
             weight.to(torch.float32),
             None if bias is None else bias.to(torch.float32),
         ).to(x.dtype)
+
+    if _USE_TLX_GEMM and bias is None and tlx_gemm.gfx1250_mm_supported(x, weight):
+        return _tlx_linear(x, weight)
 
     if _use_flydsl_linear(x, weight, bias):
         return _flydsl_linear(x, weight, bias)
