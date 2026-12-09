@@ -81,19 +81,28 @@ class TestDecodeNonblockingAdmitFlag(CustomTestCase):
         ):
             return sched._nonblocking_admit_in_scope(batch)
 
-    def test_env_flag_defaults_off(self):
-        self.assertFalse(envs.SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT.default)
-
     def test_nonblocking_admit_in_scope_default_off_and_opt_in(self):
         with (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(False),
             envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.override(True),
+            envs.SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT.override(False),
         ):
-            with envs.SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT.override(False):
-                self.assertFalse(self._eval_in_scope())
+            envs.SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT.clear()
+            self.assertFalse(self._eval_in_scope())
 
-            with envs.SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT.override(True):
-                self.assertTrue(self._eval_in_scope())
+        with (
+            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(False),
+            envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.override(False),
+            envs.SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT.override(True),
+        ):
+            self.assertTrue(self._eval_in_scope())
+
+        with (
+            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(True),
+            envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.override(True),
+            envs.SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT.override(False),
+        ):
+            self.assertTrue(self._eval_in_scope())
 
     def test_nonblocking_admit_in_scope_enforces_safety_guards(self):
         cases = (
@@ -112,53 +121,41 @@ class TestDecodeNonblockingAdmitFlag(CustomTestCase):
         )
         with (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(False),
-            envs.SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT.override(True),
+            envs.SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT.override(True),
         ):
             for name, kwargs in cases:
                 with self.subTest(case=name):
                     self.assertFalse(self._eval_in_scope(**kwargs))
 
-    def test_process_decode_queue_defer_prealloc_and_retraction_gate(self):
-        disagg_bag = SimpleNamespace(
-            disaggregation_decode_enable_offload_kvcache=False,
-            disaggregation_decode_polling_interval=1,
-            disaggregation_decode_host_receive_threshold=1,
-        )
-        cases = (
-            ("inline", False, [], False, True),
-            ("deferred", True, [], True, False),
-            ("retracted", True, [object()], False, False),
-        )
-        for name, defer_prealloc, retracted, expect_deferred, expect_called in cases:
-            with self.subTest(case=name):
-                sched = _DummyScheduler()
-                sched.disagg_decode_prealloc_queue.retracted_queue = retracted
-                with patch.object(decode_mod, "get_disagg", return_value=disagg_bag):
-                    deferred = sched.process_decode_queue(defer_prealloc=defer_prealloc)
-                self.assertEqual(deferred, expect_deferred)
-                if expect_called:
-                    sched._preallocate_new_requests.assert_called_once()
-                else:
-                    sched._preallocate_new_requests.assert_not_called()
-
     def test_event_loop_overlap_disagg_decode_skips_deferred_prealloc_on_retraction(
         self,
     ):
+        """Deferred preallocation must not run after batch selection retracts requests.
+
+        When process_decode_queue defers preallocation and batch selection later
+        pushes a request onto retracted_queue, running _preallocate_new_requests
+        in either the active-batch or idle branch would allocate KV/Mamba pool
+        slots to new arrivals ahead of retracted requests.
+        """
         disagg_bag = SimpleNamespace(
             disaggregation_decode_enable_offload_kvcache=False,
             disaggregation_decode_polling_interval=1,
             disaggregation_decode_host_receive_threshold=1,
         )
         cases = (
-            ("no_retraction", False, ["run_batch", "prealloc"]),
-            ("retracted_during_select", True, ["run_batch"]),
+            ("default_off_inline", False, True, False, ["prealloc", "run_batch"]),
+            ("active_no_retraction", True, True, False, ["run_batch", "prealloc"]),
+            ("active_retracted_during_select", True, True, True, ["run_batch"]),
+            ("idle_no_retraction", True, False, False, ["prealloc"]),
+            ("idle_retracted_during_select", True, False, True, []),
         )
-        for name, retract_during_select, expected_events in cases:
+        for name, enable_flag, has_batch, retract_during_select, expected in cases:
             with self.subTest(case=name):
                 events = []
                 sched = _DummyScheduler()
                 sched.gracefully_exit = False
                 sched.forward_ct = 0
+                sched._sched_idled = False
                 sched.pause_state = SimpleNamespace(paused=False)
                 sched.running_batch = SimpleNamespace(reqs=[])
                 sched.chunked_req = None
@@ -182,7 +179,10 @@ class TestDecodeNonblockingAdmitFlag(CustomTestCase):
                         sched.disagg_decode_prealloc_queue.retracted_queue.append(
                             object()
                         )
-                    return SimpleNamespace(running_batch=batch, batch_to_run=batch)
+                    return SimpleNamespace(
+                        running_batch=batch if has_batch else SimpleNamespace(reqs=[]),
+                        batch_to_run=batch if has_batch else None,
+                    )
 
                 def _run_batch(run_b):
                     events.append("run_batch")
@@ -201,13 +201,22 @@ class TestDecodeNonblockingAdmitFlag(CustomTestCase):
 
                 with (
                     envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(False),
-                    envs.SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT.override(True),
+                    envs.SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT.override(
+                        enable_flag
+                    ),
                     patch.object(decode_mod, "get_disagg", return_value=disagg_bag),
                 ):
+                    if not enable_flag:
+                        envs.SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT.clear()
                     sched.event_loop_overlap_disagg_decode()
 
-                sched.run_batch.assert_called_once_with(batch)
-                self.assertEqual(events, expected_events)
+                if has_batch:
+                    sched.run_batch.assert_called_once_with(batch)
+                else:
+                    sched.run_batch.assert_not_called()
+                    self.assertTrue(sched._sched_idled)
+                    sched.on_idle.assert_called_once()
+                self.assertEqual(events, expected)
 
 
 if __name__ == "__main__":

@@ -912,7 +912,7 @@ class Envs:
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
     # Enable deferred decode pre-allocation and non-blocking admission under
     # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
-    SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
+    SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
