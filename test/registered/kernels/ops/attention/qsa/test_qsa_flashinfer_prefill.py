@@ -473,7 +473,7 @@ class TestQSAFlashInferGvr2TopKCuda(CustomTestCase):
             _kv_shard_pool=None,
             qsa_profile=None,
             req_to_token_pool=NS(req_to_token=r2t),
-            token_to_kv_pool=NS(layer_router=router),
+            _token_to_kv_pool=NS(layer_router=router),
             forward_metadata=NS(
                 sequence_lengths=_i32([6], dev),
                 token_slot_table=torch.arange(8, dtype=I32, device=dev)[None],
