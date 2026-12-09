@@ -1,10 +1,17 @@
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
+import torch
 import xgrammar as xgr
 from xgrammar.testing import _is_grammar_accept_string
 
+from sglang.srt.constrained.reasoner_grammar_backend import (
+    ReasonerGrammarBackend,
+    ReasonerGrammarObject,
+)
+from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
 from sglang.srt.entrypoints.openai.protocol import (
     Function,
     Tool,
@@ -18,6 +25,8 @@ from sglang.srt.function_call.kimik3_format import (
     ARGUMENT_CLOSE,
     CALL_CLOSE,
     MESSAGE_CLOSE,
+    RESPONSE_CLOSE,
+    RESPONSE_OPEN,
     THINK_CLOSE,
     TOOLS_CLOSE,
     TOOLS_OPEN,
@@ -26,6 +35,7 @@ from sglang.srt.function_call.kimik3_structural_tag import (
     get_kimik3_auto_tool_call_structural_tag,
     get_kimik3_structural_tag,
 )
+from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -282,12 +292,9 @@ def test_named_tool_choice_forces_only_the_selected_tool():
 
 
 @pytest.mark.parametrize("strict", [True, False])
-def test_named_tool_choice_rejects_repeated_calls_even_when_parallel_true(strict):
-    grammar = _grammar(
-        [_tool(strict=strict), _tool("forecast", strict=strict)],
-        tool_choice=ToolChoice(function=ToolChoiceFuncName(name="forecast")),
-        parallel_tool_calls=True,
-    )
+def test_named_tool_choice_respects_parallel_tool_calls(strict):
+    tools = [_tool(strict=strict), _tool("forecast", strict=strict)]
+    choice = ToolChoice(function=ToolChoiceFuncName(name="forecast"))
     first = _call(
         "forecast",
         1,
@@ -300,14 +307,26 @@ def test_named_tool_choice_rejects_repeated_calls_even_when_parallel_true(strict
         _argument("city", "string", "Paris"),
         _argument("days", "number", "3"),
     )
+    distractor = _valid_weather_call(index=2)
 
-    assert _accepts(grammar, _tools_section(first))
-    assert _accepts(grammar, _tools_section(first) + MESSAGE_CLOSE)
-    assert not _accepts(grammar, _tools_section(first, second))
-    assert not _accepts(grammar, _tools_section(first) + _tools_section(second))
+    parallel = _grammar(tools, tool_choice=choice, parallel_tool_calls=True)
+    assert _accepts(parallel, _tools_section(first))
+    assert _accepts(parallel, _tools_section(first) + MESSAGE_CLOSE)
+    assert _accepts(parallel, _tools_section(first, second))
+    assert _accepts(parallel, _tools_section(first, second) + MESSAGE_CLOSE)
+    assert not _accepts(parallel, _tools_section(distractor))
+    assert not _accepts(parallel, _tools_section(first, distractor))
+    assert not _accepts(parallel, _tools_section(first) + _tools_section(second))
+
+    serial = _grammar(tools, tool_choice=choice, parallel_tool_calls=False)
+    assert _accepts(serial, _tools_section(first))
+    assert _accepts(serial, _tools_section(first) + MESSAGE_CLOSE)
+    assert not _accepts(serial, _tools_section(first, second))
+    assert not _accepts(serial, _tools_section(first) + _tools_section(second))
+    assert not _accepts(serial, _tools_section(distractor))
 
 
-def test_named_tool_choice_rejects_response_prefix():
+def test_named_tool_choice_allows_empty_prefilled_response_close_only():
     tools = [_tool(), _tool("forecast")]
     forecast_call = _call(
         "forecast",
@@ -320,18 +339,24 @@ def test_named_tool_choice_rejects_response_prefix():
         tool_choice=ToolChoice(function=ToolChoiceFuncName(name="forecast")),
     )
     required = _grammar(tools, tool_choice="required")
-    response = "<|open|>response<|sep|>Hi<|close|>response<|sep|>"
+    response = RESPONSE_OPEN + "Hi" + RESPONSE_CLOSE
 
+    # With thinking=False the rendered prompt ends with <|open|>response<|sep|>,
+    # so closing that empty channel before the named tools section must succeed
+    # while any response prose or opening a new response block stays rejected.
     assert _accepts(required, response + _tools_section(forecast_call))
-    assert not _accepts(named, response + _tools_section(forecast_call))
-    assert not _accepts(
-        named, "Hi<|close|>response<|sep|>" + _tools_section(forecast_call)
+    assert _accepts(named, RESPONSE_CLOSE + _tools_section(forecast_call))
+    assert _accepts(
+        named, RESPONSE_CLOSE + _tools_section(forecast_call) + MESSAGE_CLOSE
     )
+    assert not _accepts(named, response + _tools_section(forecast_call))
+    assert not _accepts(named, "Hi" + RESPONSE_CLOSE + _tools_section(forecast_call))
+    assert not _accepts(named, " " + RESPONSE_CLOSE + _tools_section(forecast_call))
     assert not _accepts(
         named,
-        "<|open|>response<|sep|><|close|>response<|sep|>"
-        + _tools_section(forecast_call),
+        RESPONSE_OPEN + RESPONSE_CLOSE + _tools_section(forecast_call),
     )
+    assert not _accepts(named, RESPONSE_CLOSE + MESSAGE_CLOSE)
 
     named_thinking = _grammar(
         tools,
@@ -345,6 +370,253 @@ def test_named_tool_choice_rejects_response_prefix():
         named_thinking,
         "plan" + THINK_CLOSE + response + _tools_section(forecast_call),
     )
+    assert not _accepts(
+        named_thinking,
+        "plan" + THINK_CLOSE + "Hi" + RESPONSE_CLOSE + _tools_section(forecast_call),
+    )
+
+
+def _make_kimi_k3_serving_reasoner(enable_strict_thinking=True):
+    special_tokens = [
+        "<|open|>",
+        "<|close|>",
+        "<|sep|>",
+        "<|end_of_msg|>",
+        "[EOS]",
+        "[EOT]",
+        "response",
+        "message",
+        "think",
+        "tools",
+    ]
+    vocab = [bytes([token_id]) for token_id in range(256)] + [
+        token.encode() for token in special_tokens
+    ]
+    token_to_id = {token: 256 + offset for offset, token in enumerate(special_tokens)}
+    eos_id = token_to_id["[EOS]"]
+    stop_ids = [
+        token_to_id["<|end_of_msg|>"],
+        eos_id,
+        token_to_id["[EOT]"],
+    ]
+    info = xgr.TokenizerInfo(vocab, stop_token_ids=stop_ids)
+
+    def encode(text, add_special_tokens=False):
+        ids = []
+        pos = 0
+        while pos < len(text):
+            matched = None
+            for token in special_tokens:
+                if text.startswith(token, pos):
+                    matched = token
+                    break
+            if matched is not None:
+                ids.append(token_to_id[matched])
+                pos += len(matched)
+            else:
+                ids.extend(text[pos].encode())
+                pos += 1
+        return ids
+
+    def decode(
+        token_ids, skip_special_tokens=False, spaces_between_special_tokens=False
+    ):
+        return b"".join(vocab[token_id] for token_id in token_ids).decode(
+            "utf-8", errors="replace"
+        )
+
+    tokenizer = SimpleNamespace(
+        encode=encode,
+        decode=decode,
+        init_xgrammar=lambda: (info, None),
+    )
+    backend = XGrammarGrammarBackend(tokenizer, len(vocab))
+    reasoner = ReasonerGrammarBackend(
+        backend,
+        ReasoningParser(model_type="kimi_k3"),
+        tokenizer,
+        enable_strict_thinking=enable_strict_thinking,
+    )
+    return reasoner, encode, decode, len(vocab), eos_id
+
+
+def _reasoner_allows_and_completes(grammar_obj, token_ids, vocab_size, eos_id):
+    def token_allowed(token_id):
+        mask = torch.full((1, (vocab_size + 31) // 32), -1, dtype=torch.int32)
+        grammar_obj.fill_vocab_mask(mask, 0)
+        return bool((int(mask[0, token_id // 32].item()) >> (token_id % 32)) & 1)
+
+    for token_id in token_ids:
+        if not token_allowed(token_id):
+            return False
+        grammar_obj.accept_token(token_id)
+    return grammar_obj._is_generation() and token_allowed(eos_id)
+
+
+def _stream_kimi_k3(chunks, tools, *, force_reasoning):
+    reasoning_parser = ReasoningParser(
+        model_type="kimi_k3",
+        stream_reasoning=True,
+        force_reasoning=force_reasoning,
+    )
+    tool_detector = KimiK3Detector()
+    reasoning_parts = []
+    normal_parts = []
+    for chunk in chunks:
+        reasoning_text, content_text = reasoning_parser.parse_stream_chunk(chunk)
+        if reasoning_text:
+            reasoning_parts.append(reasoning_text)
+        if content_text:
+            parsed = tool_detector.parse_streaming_increment(content_text, tools)
+            if parsed.normal_text:
+                normal_parts.append(parsed.normal_text)
+    finish_reasoning, finish_content = reasoning_parser.parse_stream_end()
+    if finish_reasoning:
+        reasoning_parts.append(finish_reasoning)
+    if finish_content:
+        parsed = tool_detector.parse_streaming_increment(finish_content, tools)
+        if parsed.normal_text:
+            normal_parts.append(parsed.normal_text)
+    tail = tool_detector.finish(tools)
+    if tail.normal_text:
+        normal_parts.append(tail.normal_text)
+    return (
+        "".join(reasoning_parts),
+        "".join(normal_parts),
+        tool_detector.prev_tool_call_arr,
+    )
+
+
+@pytest.mark.parametrize("enable_strict_thinking", [True, False])
+def test_named_tool_choice_through_reasoner_grammar_wrapper_and_streaming_parser(
+    enable_strict_thinking,
+):
+    tools = [_tool(), _tool("forecast")]
+    choice = ToolChoice(function=ToolChoiceFuncName(name="forecast"))
+    constraint = FunctionCallParser(tools, "kimi_k3").get_structure_constraint(
+        choice,
+        parallel_tool_calls=True,
+        thinking_mode=False,
+    )
+    assert constraint is not None
+    key = (constraint[0], constraint[1].model_dump_json())
+
+    reasoner, encode, decode, vocab_size, eos_id = _make_kimi_k3_serving_reasoner(
+        enable_strict_thinking=enable_strict_thinking
+    )
+    forecast_call = _call(
+        "forecast",
+        1,
+        _argument("city", "string", "London"),
+        _argument("days", "number", "2"),
+    )
+    second_call = _call(
+        "forecast",
+        2,
+        _argument("city", "string", "Paris"),
+        _argument("days", "number", "3"),
+    )
+    response_prose = RESPONSE_OPEN + "Hi" + RESPONSE_CLOSE
+
+    def make_wrapper(reasoning):
+        wrapper = reasoner._init_value_dispatch(key, reasoning=reasoning)
+        assert isinstance(wrapper, ReasonerGrammarObject)
+        return wrapper
+
+    # Explicit think-close transition into single or parallel named calls works,
+    # while response prose escape and unselected tools are blocked after THINK_CLOSE.
+    explicit_output = (
+        "plan"
+        + THINK_CLOSE
+        + _tools_section(forecast_call, second_call)
+        + MESSAGE_CLOSE
+    )
+    explicit_ids = encode(explicit_output)
+    assert _reasoner_allows_and_completes(
+        make_wrapper(True), explicit_ids, vocab_size, eos_id
+    )
+    assert not _reasoner_allows_and_completes(
+        make_wrapper(True),
+        encode("plan" + THINK_CLOSE + response_prose + _tools_section(forecast_call)),
+        vocab_size,
+        eos_id,
+    )
+    assert not _reasoner_allows_and_completes(
+        make_wrapper(True),
+        encode(
+            "plan" + THINK_CLOSE + "Hi" + RESPONSE_CLOSE + _tools_section(forecast_call)
+        ),
+        vocab_size,
+        eos_id,
+    )
+    assert not _reasoner_allows_and_completes(
+        make_wrapper(True),
+        encode("plan" + THINK_CLOSE + _tools_section(_valid_weather_call())),
+        vocab_size,
+        eos_id,
+    )
+    if enable_strict_thinking:
+        # Strict thinking also blocks jumping out via a bare response close before THINK_CLOSE.
+        assert not _reasoner_allows_and_completes(
+            make_wrapper(True),
+            encode("Hi" + RESPONSE_CLOSE + _tools_section(forecast_call)),
+            vocab_size,
+            eos_id,
+        )
+
+    # Implicit transition directly from thinking into <|open|>tools<|sep|> replays
+    # the tool opener into the inner grammar and still enforces the named tool.
+    implicit_output = "plan" + _tools_section(forecast_call) + MESSAGE_CLOSE
+    implicit_ids = encode(implicit_output)
+    assert _reasoner_allows_and_completes(
+        make_wrapper(True), implicit_ids, vocab_size, eos_id
+    )
+    assert not _reasoner_allows_and_completes(
+        make_wrapper(True),
+        encode("plan" + _tools_section(_valid_weather_call())),
+        vocab_size,
+        eos_id,
+    )
+
+    # Non-thinking (prefilled <|open|>response<|sep|>) closes the empty response
+    # channel cleanly before the named tool call and rejects prose escapes.
+    prefilled_output = RESPONSE_CLOSE + _tools_section(forecast_call) + MESSAGE_CLOSE
+    prefilled_ids = encode(prefilled_output)
+    assert _reasoner_allows_and_completes(
+        make_wrapper(False), prefilled_ids, vocab_size, eos_id
+    )
+    assert not _reasoner_allows_and_completes(
+        make_wrapper(False),
+        encode("Hi" + RESPONSE_CLOSE + _tools_section(forecast_call)),
+        vocab_size,
+        eos_id,
+    )
+
+    # Feed token-level decoded chunks through the real streaming Kimi K3
+    # reasoning parser and tool detector to verify end-to-end serving parsing.
+    reasoning, normal, calls = _stream_kimi_k3(
+        [decode([tid]) for tid in explicit_ids], tools, force_reasoning=True
+    )
+    assert reasoning == "plan"
+    assert normal == ""
+    assert calls == [
+        {"name": "forecast", "arguments": {"city": "London", "days": 2}},
+        {"name": "forecast", "arguments": {"city": "Paris", "days": 3}},
+    ]
+
+    reasoning, normal, calls = _stream_kimi_k3(
+        [decode([tid]) for tid in implicit_ids], tools, force_reasoning=True
+    )
+    assert reasoning == "plan"
+    assert normal == ""
+    assert calls == [{"name": "forecast", "arguments": {"city": "London", "days": 2}}]
+
+    reasoning, normal, calls = _stream_kimi_k3(
+        [decode([tid]) for tid in prefilled_ids], tools, force_reasoning=False
+    )
+    assert reasoning == ""
+    assert normal == ""
+    assert calls == [{"name": "forecast", "arguments": {"city": "London", "days": 2}}]
 
 
 def test_call_index_regex_is_bounded():

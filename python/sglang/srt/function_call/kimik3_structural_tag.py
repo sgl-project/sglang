@@ -496,6 +496,12 @@ _NONEMPTY_RESPONSE = _response(
     )
 )
 
+# Without thinking the prompt already opens the response channel, so a named
+# tool call may close that empty channel before opening the tools section.
+_OPTIONAL_RESPONSE_CLOSE = OptionalFormat(
+    content=ConstStringFormat(value=RESPONSE_CLOSE)
+)
+
 # K3 emits MESSAGE_CLOSE before EOS, and EOS is masked until the grammar
 # completes, so a grammar ending at the tools close must still admit it.
 _OPTIONAL_MESSAGE_CLOSE = OptionalFormat(content=ConstStringFormat(value=MESSAGE_CLOSE))
@@ -641,14 +647,11 @@ def get_kimik3_structural_tag(
 
     is_named = isinstance(tool_choice, ToolChoice)
     call_tags = [_tool_call_tag(tool) for tool in selected_tools]
-    # A named tool_choice forces one call to that function; leaving parallel
-    # repetition open lets the model loop on the same tool when it tries to
-    # invoke another tool.
-    tools_tag = _tool_calls_tag(
-        call_tags, parallel_tool_calls=parallel_tool_calls and not is_named
-    )
+    tools_tag = _tool_calls_tag(call_tags, parallel_tool_calls)
     if is_named:
-        suffix: Format = SequenceFormat(elements=[tools_tag, _OPTIONAL_MESSAGE_CLOSE])
+        suffix: Format = SequenceFormat(
+            elements=[_OPTIONAL_RESPONSE_CLOSE, tools_tag, _OPTIONAL_MESSAGE_CLOSE]
+        )
     elif at_least_one:
         suffix = SequenceFormat(
             elements=[
