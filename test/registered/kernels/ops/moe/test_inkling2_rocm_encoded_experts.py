@@ -140,6 +140,36 @@ def test_reload_re_encodes_and_direct_update_is_refused():
     )
 
 
+def test_unreordered_scale_direct_update_stays_safe():
+    from torch import nn
+
+    from sglang.kernels.ops.moe.inkling2_experts_hip import keep_scales
+    from sglang.srt.model_executor.model_runner_components import weight_updater
+    from sglang.srt.models.inkling_common.inkling2_moe import Inkling2Experts
+
+    experts = nn.Module()
+    experts.ep_size = experts.tp_size = 1
+    experts.ep_rank = experts.tp_rank = 0
+    param = nn.Parameter(
+        torch.empty(2, 8, 16, dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    experts.register_parameter("scale", param)
+    model = nn.Sequential(experts)
+    for value in (1.0, 2.0):
+        raw = torch.full(param.shape, value, dtype=param.dtype)
+        Inkling2Experts._load_shard(
+            experts,
+            param,
+            raw,
+            dim=None,
+            reorder=keep_scales,
+            reorder_changes_layout=False,
+        )
+        assert param.mfma_order
+        assert torch.equal(param.data.view(torch.uint8), raw.view(torch.uint8))
+        assert weight_updater._direct_weight_update_error(model, {"0.scale"}) is None
+
+
 _LDS_LIMIT = 65536  # gfx942 (MI300X / MI325X) LDS per workgroup
 
 

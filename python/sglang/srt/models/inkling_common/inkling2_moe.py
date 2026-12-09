@@ -260,7 +260,14 @@ class Inkling2Experts(nn.Module):
                         self._load_shard, dim=dim, checkpoint_shape=tuple(scale.shape)
                     )
                 if scale_reorder is not None:
-                    loader = partial(loader, reorder=scale_reorder)
+                    loader = partial(
+                        loader,
+                        reorder=scale_reorder,
+                        reorder_changes_layout=(
+                            scale_reorder
+                            is not inkling2_moe_hip.experts_hip.keep_scales
+                        ),
+                    )
                 set_weight_attrs(scale, {"weight_loader": loader})
             else:
                 self.register_buffer(name + "_scale", None, persistent=False)
@@ -349,7 +356,14 @@ class Inkling2Experts(nn.Module):
         return torch.empty(shape, dtype=dtype)
 
     def _load_shard(
-        self, param, loaded, dim, expert_axis=True, checkpoint_shape=None, reorder=None
+        self,
+        param,
+        loaded,
+        dim,
+        expert_axis=True,
+        checkpoint_shape=None,
+        reorder=None,
+        reorder_changes_layout=True,
     ):
         # Reload in place: captured CUDA graphs hold the swizzled buffer address.
         swizzled = (
@@ -383,6 +397,8 @@ class Inkling2Experts(nn.Module):
             param.mfma_order = True
             # load_weights reloads go through this hook again; load_format="direct"
             # would copy checkpoint bytes into the reordered/re-encoded buffer.
+            if not reorder_changes_layout and not swizzled:
+                return
             param._direct_weight_update_error = (
                 "Inkling2 experts are stored reordered (MFMA order or ROCm NVFP4 "
                 "re-encoding) at load; update them with load_weights "
