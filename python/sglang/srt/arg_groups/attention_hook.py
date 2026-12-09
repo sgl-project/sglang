@@ -9,6 +9,7 @@ from typing import Any, Iterable
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
+    ep_offset_joiner_of,
     mamba_extra_buffer_of,
     model_config_of,
     resolved_view,
@@ -41,7 +42,12 @@ from sglang.srt.configs.model_config import uses_kda_attention
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
-from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    Phase,
+    with_phase,
+)
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
@@ -118,9 +124,15 @@ def fa4_mla_decode_runs(
     is_mla: bool,
     disaggregation_mode: str,
     enable_pd_role_switch: bool,
+    decode_cuda_graph_disabled: bool,
 ) -> bool:
-    # A PD prefill worker never decodes unless a role switch can turn it into a decode one.
-    prefill_only = disaggregation_mode == "prefill" and not enable_pd_role_switch
+    # A PD prefill worker never decodes unless a role switch can turn it into a
+    # decode one, but it still captures the decode graph if the user kept that on.
+    prefill_only = (
+        disaggregation_mode == "prefill"
+        and not enable_pd_role_switch
+        and decode_cuda_graph_disabled
+    )
     return decode_backend == "fa4" and is_mla and not prefill_only
 
 
@@ -144,6 +156,10 @@ def _local_worker_gpu_ids(cfg: Any) -> set[int]:
     nnodes_per_pp_rank = max(cfg.nnodes // cfg.pp_size, 1)
     pp_size_per_node = max(cfg.pp_size // cfg.nnodes, 1)
     tp_size_per_node = cfg.tp_size // nnodes_per_pp_rank
+    # Offset joiners launch their full TP span on this node (data_parallel_controller);
+    # a split that leaves no rank here would check nothing, so use the full span too.
+    if ep_offset_joiner_of(cfg) or tp_size_per_node < 1:
+        tp_size_per_node = cfg.tp_size
     num_replicas = 1 if attn_dp_enabled_of(cfg) else cfg.dp_size
     replica_stride = cfg.tp_size * cfg.pp_size * cfg.gpu_id_step
     return {
@@ -160,6 +176,16 @@ def _local_worker_gpu_ids(cfg: Any) -> set[int]:
         for pp_rank in range(pp_size_per_node)
         for tp_rank in range(tp_size_per_node)
     }
+
+
+def _decode_cuda_graph_disabled(cfg: Any) -> bool:
+    # handle_cuda_graph_config runs before this hook, so a prefill worker's decode
+    # graph is disabled here unless the user locked it on. Unparsed: assume capture.
+    config = cfg.cuda_graph_config
+    return (
+        isinstance(config, CudaGraphConfig)
+        and config.decode.backend == Backend.DISABLED
+    )
 
 
 def handle_attention_backend_compatibility(server_args: Any):
@@ -300,6 +326,7 @@ def handle_attention_backend_compatibility(server_args: Any):
         is_mla=use_mla_backend(server_args),
         disaggregation_mode=cfg.disaggregation_mode,
         enable_pd_role_switch=cfg.enable_pd_role_switch,
+        decode_cuda_graph_disabled=_decode_cuda_graph_disabled(cfg),
     ):
         check_fa4_mla_decode_gpus(_local_worker_gpu_ids(cfg))
 

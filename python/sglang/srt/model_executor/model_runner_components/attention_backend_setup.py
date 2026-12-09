@@ -17,6 +17,11 @@ from sglang.srt.layers.attention.attention_registry import (
     attn_backend_wrapper,
 )
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import init_cublas
 
@@ -123,6 +128,9 @@ def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
         is_mla=model_runner.use_mla_backend,
         disaggregation_mode=get_disagg().disaggregation_mode,
         enable_pd_role_switch=get_disagg().enable_pd_role_switch,
+        decode_cuda_graph_disabled=check_cuda_graph_backend(
+            Phase.DECODE, Backend.DISABLED
+        ),
     ):
         check_fa4_mla_decode_gpus([torch.cuda.current_device()])
 

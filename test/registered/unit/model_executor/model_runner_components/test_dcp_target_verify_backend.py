@@ -21,6 +21,12 @@ from sglang.srt.layers.attention.hybrid_attn_backend import (  # noqa: E402
 from sglang.srt.layers.attention.trtllm_mla_backend import (  # noqa: E402
     TRTLLMMLABackend,
 )
+from sglang.srt.model_executor.cuda_graph_config import (  # noqa: E402
+    Backend,
+    Phase,
+    default_cuda_graph_config,
+    with_phase,
+)
 from sglang.srt.model_executor.model_runner_components import (  # noqa: E402
     attention_backend_setup as setup,
 )
@@ -87,10 +93,10 @@ class TestDcpTargetVerifyBackend(CustomTestCase):
 
 
 class TestFa4MlaDecodeRayWorker(CustomTestCase):
-    def test_ray_worker_checks_its_own_gpu(self):
-        """Server-args resolution skips the fa4 MLA decode arch check under Ray,
-        where placement is unknown; the worker must refuse its SM90 GPU before
-        it builds the backend."""
+    def _assert_refuses_gpu_3(self, *, disaggregation_mode, decode_graph_backend):
+        graph_config = with_phase(
+            default_cuda_graph_config(), Phase.DECODE, backend=decode_graph_backend
+        )
         runner = SimpleNamespace(
             device="cpu",
             model_config=SimpleNamespace(attention_arch=AttentionArch.MLA),
@@ -108,7 +114,14 @@ class TestFa4MlaDecodeRayWorker(CustomTestCase):
                 setup,
                 "get_disagg",
                 return_value=SimpleNamespace(
-                    disaggregation_mode="null", enable_pd_role_switch=False
+                    disaggregation_mode=disaggregation_mode,
+                    enable_pd_role_switch=False,
+                ),
+            ),
+            patch(
+                "sglang.srt.model_executor.cuda_graph_config.get_exec",
+                return_value=SimpleNamespace(
+                    graph=SimpleNamespace(cuda_graph_config=graph_config)
                 ),
             ),
             patch("torch.cuda.current_device", return_value=3),
@@ -119,6 +132,20 @@ class TestFa4MlaDecodeRayWorker(CustomTestCase):
             self.assertRaisesRegex(ValueError, "GPU 3 cannot run it"),
         ):
             setup.build_attention_backends(model_runner=runner)
+
+    def test_ray_worker_checks_its_own_gpu(self):
+        """Server-args resolution skips the fa4 MLA decode arch check under Ray,
+        where placement is unknown; the worker must refuse its SM90 GPU before
+        it builds the backend."""
+        self._assert_refuses_gpu_3(
+            disaggregation_mode="null", decode_graph_backend=Backend.DISABLED
+        )
+
+    def test_ray_prefill_worker_with_decode_graph_checks_its_gpu(self):
+        """A PD prefill worker whose decode graph stays on captures fa4 decode."""
+        self._assert_refuses_gpu_3(
+            disaggregation_mode="prefill", decode_graph_backend=Backend.FULL
+        )
 
 
 if __name__ == "__main__":

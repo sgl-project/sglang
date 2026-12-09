@@ -34,8 +34,10 @@ from sglang.srt.arg_groups.choices import (
 )
 from sglang.srt.arg_groups.cuda_graph_hook import (
     apply_cuda_graph_compatibility,
+    apply_cuda_graph_disaggregation_roles,
     finalize_cuda_graph_prefill_max_context,
     handle_cuda_graph_config,
+    parse_cuda_graph_config,
 )
 from sglang.srt.arg_groups.field_order import POSITIONAL_FIELD_ORDER
 from sglang.srt.arg_groups.hicache_hook import (
@@ -2574,6 +2576,9 @@ class TestFa4MlaDecodeArchGate(CustomTestCase):
 
     def _handle(self, args, device_sms):
         platform = self.SM100 if device_sms[0] // 10 == 10 else self.SM90
+        # The pipeline resolves the CUDA graph roles before the attention hook.
+        parse_cuda_graph_config(args)
+        apply_cuda_graph_disaggregation_roles(args)
         with (
             override_platform(**platform),
             patch(
@@ -2617,6 +2622,22 @@ class TestFa4MlaDecodeArchGate(CustomTestCase):
             ):
                 self._handle(self._make_args("fa4", **fields), {0: 90})
 
+    def test_pd_prefill_worker_with_user_kept_decode_graph_rejected(self):
+        """The roles hook disables a prefill worker's decode graph unless the user
+        set that backend; a kept decode graph is captured with fa4 at startup."""
+        for fields in (
+            dict(cuda_graph_backend_decode="full"),
+            dict(cuda_graph_config={"decode": {"backend": "full"}}),
+        ):
+            with (
+                self.subTest(**fields),
+                self.assertRaisesRegex(ValueError, "absorbed MLA"),
+            ):
+                self._handle(
+                    self._make_args("fa4", disaggregation_mode="prefill", **fields),
+                    {0: 90},
+                )
+
     def test_checks_the_gpus_the_ranks_are_placed_on(self):
         """base_gpu_id, gpu_id_step, TP and plain DP place ranks away from GPU 0;
         the check must read those GPUs and every one of them."""
@@ -2627,6 +2648,22 @@ class TestFa4MlaDecodeArchGate(CustomTestCase):
         for fields in (dict(tp_size=2), dict(dp_size=2), dict(base_gpu_id=1)):
             with self.subTest(**fields), self.assertRaisesRegex(ValueError, "GPU 1 "):
                 self._handle(self._make_args("fa4", **fields), sm90_gpu1)
+
+    def test_elastic_ep_offset_joiner_checks_its_full_tp_span(self):
+        """An offset joiner launches its whole TP span on this node, whatever
+        nnodes says; tp=1 over nnodes=2 must still check one GPU, not none."""
+        for fields in (
+            dict(ep_join_mode="scale"),
+            dict(ep_join_mode="recover", ep_join_rank_offset=1),
+        ):
+            with (
+                self.subTest(**fields),
+                self.assertRaisesRegex(ValueError, "GPU 0 cannot run it"),
+            ):
+                self._handle(
+                    self._make_args("fa4", tp_size=1, pp_size=1, nnodes=2, **fields),
+                    {0: 90},
+                )
 
     def test_ray_defers_to_the_worker(self):
         """Under Ray the placement is unknown at startup, so the driver's GPU 0
