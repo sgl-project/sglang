@@ -119,7 +119,7 @@ class _Kernel:
             name,
         )
 
-    def launch(self, grid: int, args, stream: int) -> None:
+    def launch(self, grid: int, args, stream: int, block: int = 256) -> None:
         size = ctypes.c_size_t(ctypes.sizeof(args))
         extra = (ctypes.c_void_p * 5)(
             1, ctypes.addressof(args), 2, ctypes.addressof(size), 3
@@ -130,7 +130,7 @@ class _Kernel:
                 grid,
                 1,
                 1,
-                256,
+                block,
                 1,
                 1,
                 0,

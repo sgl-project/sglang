@@ -45,6 +45,8 @@ ROW_MAJOR = {
     (4608, 8192, 64): (128, 128, 4, 4, 3),
     # the joint pooler + split router at 65-128 rows (SGLANG_ROCM_MUSE_JOINT_ROUTER_MAX_ROWS)
     (4608, 8192, 128): (64, 128, 4, 8, 3),
+    (8192, 4096, 16): (32, 256, 1, 4, 3),
+    (8192, 4096, 32): (32, 256, 1, 4, 3),
     (8192, 4096, 64): (32, 256, 1, 4, 3),
     (8192, 4096, 128): (64, 128, 2, 8, 3),
     (8192, 2048, 64): (32, 256, 1, 4, 3),
@@ -79,6 +81,8 @@ ROW_MAJOR = {
 # long-K launches, so concurrent workgroups stream different K tiles; 0 or absent: the canonical in-order K loop.
 # Measured per bucket over its M range: KT_PER <= 8 launches and every [8192, 7168] bucket lose with rotation.
 ROW_MAJOR_ROT = {
+    (8192, 4096, 16): 7,
+    (8192, 4096, 32): 7,
     (8192, 4096, 64): 7,
     (8192, 4096, 128): 5,
     (8192, 2048, 128): 5,
