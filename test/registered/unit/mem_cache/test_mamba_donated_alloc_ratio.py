@@ -346,6 +346,7 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
                         mamba_last_track_seqlen=8, mamba_pool_idx=owned[0]
                     ),
                     lock=None,
+                    shares_history=False,
                     bidir_prefix_len=-1,
                     mamba_branching_seqlen=None,
                     origin_input_ids=list(range(8)),
