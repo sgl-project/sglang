@@ -22,8 +22,6 @@ except ModuleNotFoundError as exc:
     raise ModuleNotFoundError(
         "Install the AISimulate SDK with: "
         "pip install -e 'tools/sglang-simulator[aisimulate]'. "
-        "For Replay or ML without automatic KV-cache memory estimation, "
-        "set --max-total-tokens explicitly."
     ) from exc
 
 from sglang_simulator.simulation.types import (
@@ -114,10 +112,9 @@ def get_perf_model(
         pp_size=sched_config.pp_size,
         tp_size=sched_config.attn_tp_size,
         moe_tp_size=sched_config.moe_tp_size,
-        moe_ep_size=sched_config.moe_ep_size,
+        moe_ep_size=sched_config.ep_size,
         attention_dp_size=sched_config.attn_dp_size,
         cp_size=sched_config.cp_size,
-        cp_style=sched_config.cp_style,
         gemm_quant_mode=MAP_DTYPE_TO_GEMMQuantMode.get(
             sched_config.data_type, GEMMQuantMode.bfloat16
         ),
