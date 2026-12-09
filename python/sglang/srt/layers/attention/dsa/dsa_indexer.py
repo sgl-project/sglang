@@ -105,6 +105,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
+    get_forward,
     get_parallel,
     get_platform,
 )
@@ -358,6 +359,17 @@ def _record_stream(stream: torch.cuda.Stream, *tensors: Optional[torch.Tensor]) 
     for tensor in tensors:
         if tensor is not None and tensor.is_cuda:
             tensor.record_stream(stream)
+
+
+def _megakernel_key_gate(
+    indexer: Indexer, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
+) -> Optional[torch.Tensor]:
+    """A covered megakernel step's [key | head gate] columns of every row, in place of
+    the indexer's merged wk / weights_proj GEMM."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.indexer_key_gate is None:
+        return None
+    return slots.indexer_key_gate(indexer, x)
 
 
 class Indexer(DSANPUIndexerMixin, BaseFusedOp):
@@ -1034,6 +1046,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # [key | head gate] output of a merged wk / weights_proj GEMM
+        kw = _megakernel_key_gate(self, x)
+        if kw is not None:
+            return kw.split([self.head_dim, self.n_heads], dim=-1)
         if self.use_dsa_indexer_fusion:
             # wk_weights_proj is a bf16 GEMM: take the bf16 passthrough of aiter's
             # (fp8, scale, bf16) activation tuple.
