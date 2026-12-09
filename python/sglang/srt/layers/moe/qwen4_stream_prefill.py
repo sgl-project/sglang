@@ -54,6 +54,7 @@ class LayerStream:
                     raise RuntimeError(f"GPU prefill weight layout mismatch: {name}")
                 weights[name] = host
         self.weights = weights
+        self._phys_to_log = list(phys_to_log)
         if LayerStream.buffers is None:
             LayerStream.num_slots = int(os.environ.get("QWEN4_STREAM_SLOTS", "2"))
             LayerStream.buffers = [
@@ -73,7 +74,23 @@ class LayerStream:
         self.method.create_moe_runner(layer, config)
         LayerStream.layers[self.layer_idx] = self
 
+    def _maybe_refresh_eplb(self):
+        from sglang.srt.eplb.expert_location_dispatch import get_global_expert_location_metadata
+
+        cur_map = get_global_expert_location_metadata().physical_to_logical_map_cpu[self.layer_idx].tolist()
+        if cur_map == self._phys_to_log:
+            return
+        old_pos = {logical: phys for phys, logical in enumerate(self._phys_to_log)}
+        perm = torch.tensor([old_pos[logical] for logical in cur_map], dtype=torch.long)
+        if LayerStream.copy_stream is not None:
+            LayerStream.copy_stream.synchronize()
+        for host in self.weights.values():
+            host.copy_(host.index_select(0, perm))
+        self._phys_to_log = cur_map
+        LayerStream.prefetched_layer = -1
+
     def _enqueue_copy(self, slot_idx):
+        self._maybe_refresh_eplb()
         cs = LayerStream.copy_stream
         cs.wait_event(LayerStream.done_events[slot_idx])
         buf = LayerStream.buffers[slot_idx]
