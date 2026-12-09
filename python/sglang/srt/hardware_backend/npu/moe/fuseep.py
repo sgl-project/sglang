@@ -46,6 +46,40 @@ def _get_fuseep_buffer(layer: FusedMoE):
     )
 
 
+def a3_megamoe_local_plan(batch):
+    """Match the DSA slice to the input layout of an eager mode-3 EP layer."""
+    from sglang.srt.layers.attention.dsa.dsa_token_shard import get_dsa_token_shard_plan
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.model_executor.runner_utils.prefill_graph import (
+        is_in_prefill_graph_scope,
+    )
+
+    if (
+        batch is None
+        or batch.forward_mode is not ForwardMode.EXTEND
+        or is_in_prefill_graph_scope()
+        or get_exec().moe.fuseep_mode != 3
+        or not get_moe_a2a_backend().is_ascend_fuseep()
+    ):
+        return None
+    parallel = get_parallel()
+    if (
+        parallel.attn_dp_size != 1
+        or parallel.attn_cp_size != 1
+        or parallel.moe_tp_size != 1
+        or not parallel.dcp_enabled
+        or parallel.dcp_size != parallel.attn_tp_size
+        or parallel.moe_ep_size != parallel.attn_tp_size
+        or parallel.moe_ep_group.ranks != parallel.attn_tp_group.ranks
+    ):
+        return None
+    plan = get_dsa_token_shard_plan(batch)
+    if plan is not None and batch.input_ids.shape[0] == plan.num_tokens_pad:
+        return plan
+    return None
+
+
 def forward_fuseep(
     layer: FusedMoE,
     hidden_states: torch.Tensor,

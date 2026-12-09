@@ -7,6 +7,24 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import dcp_packed_gather_
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 
+def local_projection_reserve_bytes(model, tokens, tp):
+    reserve = 0
+    for layer in model.modules():
+        weight = getattr(layer, "w_vc", None)
+        if weight is None or not getattr(layer, "use_dsa", False):
+            continue
+        local_width = layer.num_local_heads * layer.v_head_dim
+        full_width = local_width * tp
+        local_rows = (tokens + tp - 1) // tp
+        elements = local_rows * full_width
+        if getattr(layer, "_a3_resident_o", None) is None:
+            elements += (full_width + local_width) * layer.o_proj.output_size
+        if getattr(layer, "w_vc_full", None) is None:
+            elements += full_width * layer.kv_lora_rank
+        reserve = max(reserve, elements * weight.element_size())
+    return reserve
+
+
 def runtime_gather_reserve_bytes(
     model,
     tokens,
@@ -18,8 +36,17 @@ def runtime_gather_reserve_bytes(
 ):
     """Device bytes the DCP extend gather needs beyond the KV pool, so the
     pool sizing leaves them free. 0 unless the packed read is on."""
+    projection_bytes = 0
+    if (
+        envs.SGLANG_NPU_A3_MEGAMOE_LOCAL_ROWS.get()
+        and envs.SGLANG_NPU_A3_MEGAMOE_STREAM_LOCAL_PROJECTION.get()
+        and get_exec().moe.fuseep_mode == 3
+    ):
+        projection_bytes = local_projection_reserve_bytes(
+            model, tokens, get_parallel().attn_tp_size
+        )
     if not envs.SGLANG_NPU_ENABLE_DCP_PACKED_READ.get():
-        return 0
+        return projection_bytes
     row_bytes = 0
     prefix_row_bytes = 0
     for layer in model.modules():
@@ -49,7 +76,9 @@ def runtime_gather_reserve_bytes(
     # The generic layout holds both contiguous output and rank-major scratch.
     copies = (
         1
-        if envs.SGLANG_NPU_ENABLE_DCP_PACKED_READ.get() and prefill_requests == 1
+        if prefill_requests == 1
+        and not projection_bytes
+        and not envs.SGLANG_NPU_ENABLE_DSA_TOKEN_SHARD_NARROW_A2A.get()
         else 2
     )
     prefix_rows = context_tokens * prefill_requests
@@ -104,4 +133,11 @@ def runtime_gather_reserve_bytes(
             native_headroom,
         )
         native_headroom += communication_bytes
-    return row_bytes + prefix_bytes + local_sends + serial_scratch + native_headroom
+    return (
+        row_bytes
+        + prefix_bytes
+        + local_sends
+        + serial_scratch
+        + native_headroom
+        + projection_bytes
+    )
