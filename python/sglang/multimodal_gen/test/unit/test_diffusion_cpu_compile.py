@@ -382,3 +382,26 @@ def test_cpu_compile_runner_has_compiled_signature_for_static_multi_shape(
 
     assert runner.has_compiled_signature(warmed)
     assert not runner.has_compiled_signature(unseen)
+
+
+def test_cpu_compile_runner_real_dynamo_dynamic_smoke(monkeypatch):
+    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.utils.cpu_compile.build_torch_compile_kwargs",
+        lambda mode=None: {"backend": "eager"},
+    )
+    runner = DiffusionCPUCompileRunner(_ToyTransformer(), mode="default")
+
+    out1 = runner(
+        hidden_states=torch.ones(1, 4, 2, 4, 4),
+        timestep=torch.full((1,), 2.0),
+    )
+    out2 = runner(
+        hidden_states=torch.ones(1, 4, 3, 6, 6),
+        timestep=torch.full((1,), 3.0),
+    )
+
+    assert not runner.compile_failed
+    assert len(runner._compiled_graphs) == 1
+    assert torch.equal(out1, torch.full((1, 4, 2, 4, 4), 3.0))
+    assert torch.equal(out2, torch.full((1, 4, 3, 6, 6), 4.0))
