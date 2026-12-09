@@ -1030,7 +1030,22 @@ class LogitsProcessor(nn.Module):
             # Compute logits for both input and sampled tokens.
             beam_normalizer = None
             if self.beam_trie_output_head is None:
-                logits = self._get_logits(pruned_states, lm_head, logits_metadata)
+                logits, reduced_shard = self._logits_or_vocab_reduced(
+                    pruned_states, lm_head, logits_metadata, sample_indices
+                )
+                if reduced_shard is not None:
+                    return LogitsProcessorOutput(
+                        next_token_logits=logits,
+                        next_token_logits_layout=LogitsLayout(
+                            kind="vocab",
+                            group="tp",
+                            vocab=reduced_shard,
+                            valid_vocab_size=self.valid_vocab_size,
+                        ),
+                        hidden_states=hidden_states_to_store,
+                        last_hidden_states=last_hidden_states_to_store,
+                        mm_input_embeds=logits_metadata.mm_input_embeds,
+                    )
             else:
                 from sglang.srt.beam_search.trie_output_head import beam_trie_logits
 
@@ -1696,6 +1711,80 @@ class LogitsProcessor(nn.Module):
                 embedding_bias=embedding_bias,
                 use_logits_buffer=use_logits_buffer,
             )
+        logits, local_hidden_states = self._lm_head_shard_logits(
+            hidden_states,
+            lm_head,
+            logits_metadata,
+            embedding_bias=embedding_bias,
+            use_logits_buffer=use_logits_buffer,
+        )
+        return self._gather_vocab_logits(
+            logits,
+            local_hidden_states,
+            lm_head,
+            logits_metadata,
+            use_logits_buffer=use_logits_buffer,
+        )
+
+    def _logits_or_vocab_reduced(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+        sample_indices: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, Optional[Any]]:
+        """The gathered logits and None, or, where a covered megakernel step reduced
+        this rank's vocabulary shard itself, the shard's logits and the shard."""
+        slots = get_forward().megakernel_slots
+        reduce = None if slots is None else slots.lm_head_vocab_reduce
+        if reduce is None or not (
+            logits_metadata.forward_mode.is_decode()
+            and self.do_tensor_parallel_all_gather_dp_attn
+            and not self.use_attn_tp_group
+            and not self._is_lm_head_vp(lm_head)
+            and self.final_logit_softcapping is None
+            and self.expected_aux_hidden_states is None
+            and not get_in_autotune_dummy_run()
+        ):
+            return self._get_logits(hidden_states, lm_head, logits_metadata), None
+        logits, local_hidden_states = self._lm_head_shard_logits(
+            hidden_states,
+            lm_head,
+            logits_metadata,
+            embedding_bias=None,
+            use_logits_buffer=True,
+        )
+        shard = reduce(
+            logits,
+            scatter=functools.partial(
+                self._scatter_dp_attn_logits,
+                local_hidden_states=local_hidden_states,
+                logits_metadata=logits_metadata,
+            ),
+            sample_indices=sample_indices,
+        )
+        if shard is not None:
+            return logits, shard
+        logits = self._gather_vocab_logits(
+            logits,
+            local_hidden_states,
+            lm_head,
+            logits_metadata,
+            use_logits_buffer=True,
+        )
+        return logits, None
+
+    def _lm_head_shard_logits(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+        *,
+        embedding_bias: Optional[torch.Tensor],
+        use_logits_buffer: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The scaled LM-head logits of this rank's vocabulary shard (of every DP
+        rank's rows under DP attention), and this DP rank's hidden states."""
         hidden_states, local_hidden_states = self._gather_dp_attn_hidden_states(
             hidden_states, logits_metadata
         )
@@ -1710,12 +1799,7 @@ class LogitsProcessor(nn.Module):
             if use_logits_buffer and not self.do_tensor_parallel_all_gather
             else None
         )
-        keeps_lm_head_dtype = (
-            logits_metadata.logits_in_lm_head_dtype
-            # Softcapping writes fp32; the tensor-parallel gather is not supported.
-            and not self.final_logit_softcapping
-            and not self.do_tensor_parallel_all_gather
-        )
+        keeps_lm_head_dtype = self._keeps_lm_head_dtype(logits_metadata)
         logits = None
         if (
             self.verify_lm_head is not None
@@ -1734,7 +1818,27 @@ class LogitsProcessor(nn.Module):
                 )
 
         apply_logit_scale(logits, self.logit_scale)
+        return logits, local_hidden_states
 
+    def _keeps_lm_head_dtype(self, logits_metadata: LogitsMetadata) -> bool:
+        return (
+            logits_metadata.logits_in_lm_head_dtype
+            # Softcapping writes fp32; the tensor-parallel gather is not supported.
+            and not self.final_logit_softcapping
+            and not self.do_tensor_parallel_all_gather
+        )
+
+    def _gather_vocab_logits(
+        self,
+        logits: torch.Tensor,
+        local_hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+        *,
+        use_logits_buffer: bool,
+    ) -> torch.Tensor:
+        """_lm_head_shard_logits' logits over the whole vocabulary, on this DP rank's
+        rows."""
         if self._keeps_draft_vocab_shard(logits_metadata):
             return logits
 
@@ -1775,7 +1879,7 @@ class LogitsProcessor(nn.Module):
                 logits, local_hidden_states, logits_metadata
             )
 
-        if keeps_lm_head_dtype:
+        if self._keeps_lm_head_dtype(logits_metadata):
             return self._mask_invalid_vocab_columns(logits[:, : self.vocab_size])
         return self._finish_logits(logits, logits_metadata, use_logits_buffer)
 
