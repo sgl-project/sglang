@@ -1,8 +1,9 @@
 """Kimi-K3 routed experts on gfx950: MXFP8 activations x MXFP4 weights (A8W4), the precision of
 AITER's ``AITER_SITUV2_A8W4`` path, on AITER's preshuffled weights.
 
-Pipeline: AITER moe_sorting -> AITER per-1x32 MXFP8 quant (natural scales, no scale sort) ->
-gateup (SiTUv2 + MXFP8 requant fused) -> down (bf16 per sorted row) -> fp32 top-k reduce.
+Pipeline: route sort (AITER moe_sorting's layout, an in-tree counting sort up to 1024 experts) ->
+AITER per-1x32 MXFP8 quant (natural scales, no scale sort) -> gateup (SiTUv2 + MXFP8 requant
+fused) -> down (bf16 per sorted row) -> fp32 top-k reduce.
 Kernels: ``python/sglang/kernels/jit/csrc/moe/k3_a8w4_gfx950.cuh``.
 """
 
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
 
 # Blocks of one expert per down work item, so a hot expert's blocks spread over workgroups.
 _DOWN_SEG_BLOCKS = 8
+# sort_count_kernel's shared-memory expert histogram (kSortMaxE in the .cuh)
+_SORT_MAX_EXPERTS = 1024
 # The down's y column chunk: 8 waves x 64 columns a workgroup (DownWsCfg::BN in the .cuh).
 _Y_CHUNK_COLS = 512
 
@@ -32,6 +35,7 @@ def _module() -> Module:
             ("gateup", "K3A8W4MoE::gateup"),
             ("down", "K3A8W4MoE::down"),
             ("reduce", "K3A8W4MoE::reduce"),
+            ("sort", "K3A8W4MoE::sort"),
         ],
         extra_cuda_cflags=["-O3"],
     )
@@ -52,6 +56,29 @@ def _sort_routes(
     topk_ids, topk_weights, *, num_experts: int, hidden: int, block_m: int
 ):
     """(sorted_ids, expert_ids, num_valid) in AITER's moe_sorting format, padded per block_m."""
+    if num_experts <= _SORT_MAX_EXPERTS:
+        return _count_sort_routes(topk_ids, num_experts=num_experts, block_m=block_m)
+    return _aiter_sort_routes(
+        topk_ids, topk_weights, num_experts=num_experts, hidden=hidden, block_m=block_m
+    )
+
+
+def _count_sort_routes(topk_ids, *, num_experts: int, block_m: int):
+    # AITER's buffer sizes: every expert padded to whole blocks
+    num_routes, top_k = topk_ids.numel(), topk_ids.shape[1]
+    rows = -(-(num_routes + num_experts * block_m - top_k) // block_m) * block_m
+    dev = topk_ids.device
+    sorted_ids = torch.empty(rows, dtype=torch.int32, device=dev)
+    expert_ids = torch.empty(rows // block_m, dtype=torch.int32, device=dev)
+    num_valid = torch.empty(2, dtype=torch.int32, device=dev)
+    count = torch.zeros(num_experts, dtype=torch.int32, device=dev)
+    _module().sort(topk_ids, sorted_ids, expert_ids, num_valid, count, block_m)
+    return sorted_ids, expert_ids, num_valid
+
+
+def _aiter_sort_routes(
+    topk_ids, topk_weights, *, num_experts: int, hidden: int, block_m: int
+):
     from aiter.fused_moe import moe_sorting
 
     sorted_ids, _, expert_ids, num_valid, _ = moe_sorting(
