@@ -60,7 +60,7 @@ class TestRequestTraceLevel(unittest.TestCase):
         set_global_trace_level(1)
         self.assertEqual(
             get_request_trace_level(
-                {"traceparent": traceparent, "tracestate": "sglang=3"}
+                {"traceparent": traceparent, "tracestate": "sglang-trace-level=3"}
             ),
             3,
         )
