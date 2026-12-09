@@ -329,6 +329,27 @@ def _prefill_cuda_graph_allows_context_parallel(
     )
 
 
+def _merged_front_index_wq_b(attn, qrep: torch.Tensor):
+    """The indexer wq_b packed after a layer's replicated q_b_proj, or None: only a
+    layer that merged its Stage-1 weights (KimiK3MLAAttention, opt-in) with a bf16
+    FP8-index-K indexer."""
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    indexer = getattr(attn, "indexer", None)
+    if getattr(attn, "_merged_stage1_w", None) is None or indexer is None:
+        return None
+    wq_b = indexer.wq_b
+    if (
+        indexer.fp4_index_k
+        or not isinstance(wq_b.quant_method, UnquantizedLinearMethod)
+        or wq_b.weight.dtype != qrep.dtype
+        or qrep.dtype != torch.bfloat16
+        or wq_b.weight.shape[1] != qrep.shape[1]
+    ):
+        return None
+    return wq_b
+
+
 @dataclass
 class ModelRunnerOutput:
     logits_output: Union[LogitsProcessorOutput, PPProxyTensors]
@@ -1355,7 +1376,16 @@ class ModelRunner:
                 continue
             if isinstance(qp.quant_method, UnquantizedLinearMethod):
                 local = qp.weight.data
-                m.q_b_proj_qrep_weight = dcp_group.all_gather(local.contiguous(), dim=0)
+                qrep = dcp_group.all_gather(local.contiguous(), dim=0)
+                index_wq_b = _merged_front_index_wq_b(m, qrep)
+                if index_wq_b is not None:
+                    # Kimi-K3.1 merged MLA front: [q_b_proj_qrep | indexer.wq_b] in
+                    # one buffer, so decode computes both in one GEMM on q_lora
+                    merged = torch.cat([qrep, index_wq_b.weight.data], dim=0)
+                    m.q_b_wq_b_qrep_weight = merged
+                    qrep = merged[: qrep.shape[0]]
+                    index_wq_b.weight.data = merged[qrep.shape[0] :]
+                m.q_b_proj_qrep_weight = qrep
                 # The local q_b_proj rows are this rank's slice of the replica;
                 # alias them so the replica does not double the q_b_proj
                 # footprint.

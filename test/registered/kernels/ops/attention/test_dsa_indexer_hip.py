@@ -150,7 +150,9 @@ def _kimi_k31_indexer() -> Indexer:
     "needs SGLANG_USE_AITER=1 on gfx950",
 )
 class TestNoPEPrologueHip(CustomTestCase):
-    def _forward(self, indexer, pool, mode, x, q_lora, loc, rocm_prologue):
+    def _forward(
+        self, indexer, pool, mode, x, q_lora, loc, rocm_prologue, merged_front=None
+    ):
         captured = {}
 
         def capture_topk(forward_batch, layer_id, q_fp8, weights, metadata):
@@ -172,6 +174,11 @@ class TestNoPEPrologueHip(CustomTestCase):
         prologue = indexer.rocm_nope_prologue
         spy = patch.object(prologue, "forward", wraps=prologue.forward)
         generic = patch.object(indexer, "rocm_nope_prologue", None)
+        if rocm_prologue and merged_front is not None:
+            # what KimiK3MLAAttention's merged GEMMs hand the prologue
+            kw, index_q = merged_front
+            indexer.__dict__["_merged_stage1_kw"] = kw
+            indexer.__dict__["_merged_stage2_q"] = index_q
         with forward_context(ForwardContext(attn_backend=backend)), spy as fused:
             with (
                 patch.object(indexer, "_get_topk_paged", capture_topk),
@@ -236,7 +243,52 @@ class TestNoPEPrologueHip(CustomTestCase):
                     )
                 self.assertTrue(fused_front.called, "indexer_front did not run")
 
-    def _check_same(self, indexer, mode, x, q_lora, loc, dcp_size):
+    def test_merged_front_outputs_match_generic_path(self):
+        """The merged MLA front's strided GEMM output slices (wk / weights_proj from
+        Stage-1, wq_b from Stage-2) feed the prologue and its fused front exactly
+        as the separate projections do."""
+        num_tokens, hidden_pad, q_pad = 48, 96, 1024
+        for dcp_size in (1, 8):
+            with self.subTest(dcp_size=dcp_size):
+                gen = torch.Generator(device="cuda").manual_seed(4)
+                indexer = _kimi_k31_indexer()
+                indexer.prepare_merged_k_gate()
+                indexer.rocm_nope_prologue.mono_k_norm = True
+                indexer.k_norm.float().dtype = torch.float32
+                x = torch.randn(num_tokens, HIDDEN, device="cuda", generator=gen)
+                x = x.bfloat16()
+                q_lora = torch.randn(num_tokens, Q_LORA, device="cuda", generator=gen)
+                q_lora = q_lora.bfloat16()
+                stage1_w = torch.cat(
+                    [
+                        torch.zeros(hidden_pad, HIDDEN, device="cuda").bfloat16(),
+                        indexer.rocm_nope_prologue.k_gate_weight,
+                    ]
+                )
+                stage1 = _exact_linear(x, stage1_w)[:, hidden_pad:]
+                kw = stage1.split([HEAD_DIM, HEADS], dim=-1)
+                stage2_w = torch.cat(
+                    [
+                        torch.zeros(q_pad, Q_LORA, device="cuda").bfloat16(),
+                        indexer.wq_b.weight,
+                    ]
+                )
+                index_q = _exact_linear(q_lora, stage2_w)[:, q_pad:]
+                loc = torch.randperm(ROWS * dcp_size, device="cuda", generator=gen)
+                loc = loc[:num_tokens]
+                self._check_same(
+                    indexer,
+                    ForwardMode.TARGET_VERIFY,
+                    x,
+                    q_lora,
+                    loc,
+                    dcp_size,
+                    merged_front=(kw, index_q),
+                )
+                self.assertNotIn("_merged_stage1_kw", indexer.__dict__)
+                self.assertNotIn("_merged_stage2_q", indexer.__dict__)
+
+    def _check_same(self, indexer, mode, x, q_lora, loc, dcp_size, merged_front=None):
         rank = dcp_size - 1
         with patch.object(dcp_layout, "_dsa_shards_index_k", dcp_size > 1):
             with published_topology(tp_size=dcp_size, dcp_size=dcp_size):
@@ -246,7 +298,7 @@ class TestNoPEPrologueHip(CustomTestCase):
                         indexer, generic_pool, mode, x, q_lora, loc, False
                     )
                     prologue = self._forward(
-                        indexer, prologue_pool, mode, x, q_lora, loc, True
+                        indexer, prologue_pool, mode, x, q_lora, loc, True, merged_front
                     )
         q8, generic_q8 = prologue["q_fp8"], generic["q_fp8"]
         self.assertTrue(torch.equal(q8.view(torch.uint8), generic_q8.view(torch.uint8)))

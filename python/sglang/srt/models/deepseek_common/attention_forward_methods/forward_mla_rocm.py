@@ -884,7 +884,33 @@ class DeepseekMLARocmForwardMixin:
                 current_stream.wait_stream(self.alt_stream)
             else:
                 k_nope = k_nope.unsqueeze(1)
-                if q_replicate_active:
+                # [q_b_proj_qrep | indexer.wq_b] as one GEMM (merged MLA front)
+                merged_qb_weight = getattr(self, "q_b_wq_b_qrep_weight", None)
+                if merged_qb_weight is not None and not (
+                    q_replicate_active
+                    and q_lora is not None
+                    and self.should_run_indexer(prev_topk_indices)
+                    and self.indexer.rocm_nope_prologue.applies(
+                        hidden_states,
+                        forward_batch,
+                        False,
+                        getattr(self.indexer, "weights_proj_lora", None),
+                    )
+                ):
+                    merged_qb_weight = None
+                if merged_qb_weight is not None:
+                    qb_rows = self.q_b_proj_qrep_weight.shape[0]
+                    q_and_index_q = a16w16_linear(q, merged_qb_weight)
+                    q = q_and_index_q[..., :qb_rows].view(
+                        -1,
+                        self.num_local_heads * self.dcp_size,
+                        self.qk_head_dim,
+                    )
+                    # the NoPE prologue takes it instead of running wq_b
+                    self.indexer.__dict__["_merged_stage2_q"] = q_and_index_q[
+                        ..., qb_rows:
+                    ]
+                elif q_replicate_active:
                     q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
                         -1,
                         self.num_local_heads * self.dcp_size,
