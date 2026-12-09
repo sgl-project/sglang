@@ -418,7 +418,8 @@ class LagunaDecoderLayer(nn.Module):
             partial_rotary_factor=partial_rotary_factor,
             max_position_embeddings=config.max_position_embeddings,
             attention_bias=config.attention_bias,
-            sliding_window_size=laguna_sliding_layer_window_size(config),
+            # SGLang's window is exclusive; HF's `sliding_window` is inclusive.
+            sliding_window_size=config.sliding_window - 1,
             layer_type=layer_type,
             gating=config.gating,
             quant_config=quant_config,

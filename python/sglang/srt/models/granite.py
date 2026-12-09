@@ -58,9 +58,7 @@ SWA_MODEL_TYPES = frozenset({"granite_swa", "granitemoe_swa"})
 
 def granite_sliding_layer_window_size(config: PretrainedConfig) -> Optional[int]:
     """HF's inclusive `sliding_window` as SGLang's exclusive window."""
-    if config.model_type not in SWA_MODEL_TYPES or not config.sliding_window:
-        return None
-    return config.sliding_window - 1
+    return config.sliding_window - 1 if config.sliding_window else None
 
 
 def granite_layer_attn_params(
@@ -70,8 +68,9 @@ def granite_layer_attn_params(
     if config.model_type not in SWA_MODEL_TYPES:
         return -1, config.rope_parameters["rope_theta"], False
 
+    # SGLang's window bound is exclusive, hence `- 1` (matching gpt_oss).
     sliding_window_size = (
-        granite_sliding_layer_window_size(config)
+        config.sliding_window - 1
         if config.layer_types[layer_id] == "sliding_attention"
         else -1
     )

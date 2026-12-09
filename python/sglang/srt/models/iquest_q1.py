@@ -366,9 +366,7 @@ class IQuestQ1Attention(nn.Module):
             if layer_id not in config.no_rope_layers
             else None
         )
-        sliding_window_size = (
-            iquest_q1_sliding_layer_window_size(config) if self.is_sliding else -1
-        )
+        sliding_window_size = config.sliding_window - 1 if self.is_sliding else -1
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,
