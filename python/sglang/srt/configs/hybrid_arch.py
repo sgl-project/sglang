@@ -44,6 +44,12 @@ def _bailing_has_linear_layers(model_config: ModelConfig) -> bool:
     return result
 
 
+def tracks_exact_state_depth(model_config: ModelConfig) -> bool:
+    """Whether the linear-attention backend saves its state at an exact depth
+    (`exact_track_seqlen`): only Inkling's short-conv backend."""
+    return isinstance(model_config.hf_config, (InklingModelConfig, InklingMMConfig))
+
+
 def hybrid_lightning_config(model_config: ModelConfig):
     config = model_config.hf_config
     if (
