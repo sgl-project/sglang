@@ -5403,11 +5403,9 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             cache_k = cache_k.to(self.dtype)
 
         if self.store_dtype != self.dtype:
-            self.kv_buffer[layer_id - self.start_layer][loc] = cache_k.view(
-                self.store_dtype
-            )
+            dst[loc] = cache_k.view(self.store_dtype)
         else:
-            self.kv_buffer[layer_id - self.start_layer][loc] = cache_k
+            dst[loc] = cache_k
 
     def _write_mla_kv_buffer(
         self,
