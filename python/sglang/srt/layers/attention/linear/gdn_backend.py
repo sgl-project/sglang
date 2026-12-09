@@ -939,7 +939,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # Graph replay must not reuse an eager batch's schedule.
         self.kernel_prefill_metadata = None
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
-        self._maybe_populate_query_start_loc_i64(forward_batch)
         self._init_target_verify_qkv_routing(forward_batch)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
