@@ -447,9 +447,17 @@ def _rocm_gfx1250_configs(
     # cuts what each accelerator sends to the others from 2 * (2m - 1) / 2m of
     # the tensor (m accelerators) to 2 * (m - 1) / m. Back to back (graph,
     # bf16, median of 3) it beats ring_simple by 10-17% from 64 MB to 256 MB at
-    # TP4 and TP8, and 2shot_push from 12 MB at TP4 and 20 MB at TP8; only the
-    # `=1` rows take it so far.
-    hier_ring_from = {4: 8 * MB + 16, 8: 16 * MB + 16} if dev_kernarg else {}
+    # TP4 and TP8, and 2shot_push from 12 MB at TP4 and 20 MB at TP8. With `=0`
+    # it takes ring_simple's whole range at TP4 / TP6 / TP8. Every ring_simple
+    # hop waits out a store drain and a counter hand-off (about 9.5 us at TP8,
+    # so 134-158 us from 8 to 32 MB however large the chunks), and the hier
+    # ring's 2m - 1 steps are half of ring_simple's 2 * (2m - 1): 9-32% faster
+    # with a late rank, with and without CUDA graphs, from 12 to 64 MB.
+    hier_ring_from = (
+        {4: 8 * MB + 16, 8: 16 * MB + 16}
+        if dev_kernarg
+        else {ws: cutoffs[ws][1] + 16 for ws in (4, 6, 8)}
+    )
     configs = {
         ws: config(*cutoff, hier_ring_from.get(ws, 0)) for ws, cutoff in cutoffs.items()
     }
