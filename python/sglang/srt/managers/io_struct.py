@@ -1384,6 +1384,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Internal PP handoff: where the part of that boundary PP0 found in the
     # external store starts; None when the boundary lies on device.
     external_cache_store_start: Optional[int] = None
+    # Internal (PD decode late DP placement): set by the DP controller when it
+    # places a handed-back request; its KVReceiver skips BOOTSTRAP.
+    decode_late_placed: bool = False
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -2715,6 +2718,17 @@ class AbortReq(BaseReq, kw_only=True):
     def matches(self, rid: str) -> bool:
         """Whether this abort targets the request `rid`."""
         return self.abort_all or rid.startswith(self.rid)
+
+
+class DecodePlacementReq(BaseReq, kw_only=True):
+    """Decode DP rank to DP controller (late DP placement): the request ``rid``
+    reached prefill readiness and was released here, ready to place; or, with
+    ``failure_reason``, prefill failed the room after it was handed back."""
+
+    bootstrap_room: int
+    home_dp_rank: int
+    prefill_dp_rank: Optional[int] = None
+    failure_reason: Optional[str] = None
 
 
 class EncoderDispatchErrorReq(BaseReq, kw_only=True):

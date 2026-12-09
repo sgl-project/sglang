@@ -849,6 +849,10 @@ class PortArgs:
     # derive the /dev/shm path for load snapshots.
     instance_id: str = ""
 
+    # zmq address for decode DP ranks to hand requests back to the DP controller
+    # (--disaggregation-decode-late-dp-placement; DP attention TCP mode only).
+    decode_placement_ipc_name: str = ""
+
     @staticmethod
     def init_new(
         server_args: ServerArgs,
@@ -934,7 +938,8 @@ class PortArgs:
                 port_base = dist_init_port + 1
 
             detokenizer_port = port_base + 1
-            # port_base + 2 is unused; the slot stays so the ports below keep their offsets.
+            # Decode DP ranks to DataParallelController (late DP placement only).
+            decode_placement_port = port_base + 2
             metrics_port = port_base + 3
             load_collector_port = port_base + 5
             if dp_rank is None:
@@ -966,6 +971,10 @@ class PortArgs:
                     wait_port_available(metrics_port, "metrics_port")
                     if server_args.nnodes > 1:
                         wait_port_available(load_collector_port, "load_collector_port")
+                    if cfg.disaggregation_decode_late_dp_placement:
+                        wait_port_available(
+                            decode_placement_port, "decode_placement_port"
+                        )
                 # Check scheduler_input_port only for dp.
                 # Skip check when using worker_ports since the port is already bound by our ZMQ socket
                 if (
@@ -994,4 +1003,7 @@ class PortArgs:
                     dist_init_host, load_collector_port
                 ).to_tcp(),
                 instance_id=instance_id,
+                decode_placement_ipc_name=NetworkAddress(
+                    dist_init_host, decode_placement_port
+                ).to_tcp(),
             )

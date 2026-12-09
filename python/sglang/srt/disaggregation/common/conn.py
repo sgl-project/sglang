@@ -9,6 +9,7 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 from typing import (
+    TYPE_CHECKING,
     Dict,
     List,
     Literal,
@@ -40,6 +41,7 @@ from sglang.srt.disaggregation.base.conn import (
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
+    DecodeHandshake,
     DeferredBootstrap,
 )
 from sglang.srt.disaggregation.common.header import (
@@ -85,6 +87,7 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     check_stage_state_wires,
     check_state_wire,
+    defers_decode_allocation,
     filter_kv_indices_for_cp_rank,
     filter_kv_indices_for_shard_rank,
     get_dsv41_spec_layout,
@@ -113,6 +116,9 @@ from sglang.srt.utils.network import (
     get_local_ip_auto,
     get_zmq_socket_on_host,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.disaggregation.late_dp_placement import HandedBackRooms
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +273,9 @@ class CommonKVManager(BaseKVManager):
     _peer_wire_versions: Optional[Dict[Tuple[str, int], WireVersion]] = None
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
+    # Decode with late DP placement: rooms this rank handed back to the DP
+    # controller (see disaggregation/late_dp_placement.py).
+    handed_back_rooms: Optional[HandedBackRooms] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
 
@@ -446,14 +455,13 @@ class CommonKVManager(BaseKVManager):
         # A poisoned room has a permanently outstanding transfer whose backend
         # can no longer prove quiescent. A new room lifecycle clears this state.
         self._deferred_ack_poisoned_rooms: Set[int] = set()
-        self.defer_decode_allocation = (
-            get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
-        )
+        self.defer_decode_allocation = defers_decode_allocation()
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
             if any(state != StateType.DSA for state in args.state_types):
                 raise ValueError(
-                    "prefill_complete currently supports full-attention and DSA KV pools only"
+                    "Deferred decode allocation currently supports "
+                    "full-attention and DSA KV pools only"
                 )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
@@ -1070,6 +1078,12 @@ class CommonKVManager(BaseKVManager):
                 return
             if status != KVPoll.Failed:
                 if current != KVPoll.Failed:
+                    if (
+                        status == KVPoll.WaitingForInput
+                        and current == KVPoll.Bootstrapping
+                        and self.deferred_bootstrap is not None
+                    ):
+                        self.deferred_bootstrap.mark_destination(bootstrap_room)
                     # Failed is terminal and sorts lowest, so max() must not see it.
                     self.request_status[bootstrap_room] = max(current, status)
                 return
@@ -1433,6 +1447,16 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         """Decode-side handling of one prefill rank's bootstrap/transfer status."""
         if bootstrap_room not in self.request_status:
+            if (
+                status == KVPoll.Failed
+                and self.handed_back_rooms is not None
+                and self.handed_back_rooms.note_failure(
+                    room=bootstrap_room, reason=failure_reason
+                )
+            ):
+                # Prefill failed a room this rank handed to another DP rank; the
+                # scheduler forwards it to the rank that holds the request now.
+                return
             # The room concluded and was cleared. Recording a failure now would
             # leave an entry that a later request reusing this bootstrap_room
             # would pick up as its own root cause.
@@ -2736,7 +2760,7 @@ class CommonKVSender(BaseKVSender):
         # inner state
         self.curr_idx = 0
         self.init_time: Optional[float] = None
-        self._prefill_complete_time: Optional[float] = None
+        self._readiness_time: Optional[float] = None
         self._owns_bootstrap_room = True
         if mgr.deferred_bootstrap is not None:
             room_state = mgr.deferred_bootstrap.open(bootstrap_room, self)
@@ -2801,16 +2825,21 @@ class CommonKVSender(BaseKVSender):
             f"CommonKVSender init with num_kv_indices: {num_kv_indices} and aux_index: {aux_index}"
         )
 
-    def mark_prefill_complete(self) -> None:
+    def signal_decode_readiness(self) -> None:
         if self.kv_mgr.deferred_bootstrap is None:
             return
         # Give decode admission a fresh budget, excluding prefill queue/compute.
-        if self._prefill_complete_time is None:
-            self._prefill_complete_time = time.time()
+        if self._readiness_time is None:
+            self._readiness_time = time.time()
             self.kv_mgr._notify_bootstrap(
                 self.bootstrap_room,
                 self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
             )
+
+    def decode_handshake(self) -> Optional[DecodeHandshake]:
+        if self.kv_mgr.deferred_bootstrap is None:
+            return None
+        return self.kv_mgr.deferred_bootstrap.handshake(self.bootstrap_room, self)
 
     def pop_decode_prefix_len(self) -> int:
         decode_prefix_len = self.kv_mgr.req_to_decode_prefix_len.pop(
@@ -3018,7 +3047,7 @@ class CommonKVSender(BaseKVSender):
 
     def _check_bootstrap_timeout(self) -> Optional[KVPoll]:
         start = (
-            self._prefill_complete_time
+            self._readiness_time
             if self.kv_mgr.defer_decode_allocation
             else self.init_time
         )
@@ -3192,7 +3221,10 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.prefill_response_tracker.setdefault(self.bootstrap_room, set())
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Bootstrapping)
 
-    def init(self, prefill_dp_rank: int):
+    def init(self, prefill_dp_rank: int, *, skip_bootstrap: bool = False):
+        """``skip_bootstrap``: prefill already signaled this room's readiness to
+        another DP rank of this server, which bound the room to its endpoint (late
+        DP placement); reserve at once, as under the early policy."""
         if self.conclude_state == KVPoll.Failed:
             return
         if self.bootstrap_addr not in self.kv_mgr.prefill_info_table:
@@ -3215,14 +3247,19 @@ class CommonKVReceiver(BaseKVReceiver):
                 f"prefill={info.decode_allocation_policy}, decode={policy}. "
                 "Set --disaggregation-decode-allocation-policy identically on both roles."
             )
-        elif policy == "prefill_complete" and info.attn_cp_size != 1:
-            reason = "prefill_complete requires peer attention CP1"
-        elif policy == "prefill_complete" and info.required_prefill_response_num != (
-            len(info.target_tp_ranks) * len(info.target_pp_ranks)
+        elif self.kv_mgr.defer_decode_allocation and info.attn_cp_size != 1:
+            reason = f"{policy} requires peer attention CP1"
+        elif policy == "just_in_time" and info.attn_tp_size != 1:
+            # Each prefill attention TP rank would pace readiness on its own.
+            reason = "just_in_time requires peer attention TP1"
+        elif (
+            self.kv_mgr.defer_decode_allocation
+            and info.required_prefill_response_num
+            != (len(info.target_tp_ranks) * len(info.target_pp_ranks))
         ):
             # A recompute reuses the room only after every registered rank concludes.
             reason = (
-                "prefill_complete requires decode attention TP of at least the "
+                f"{policy} requires decode attention TP of at least the "
                 "prefill attention TP for MLA models"
             )
         if reason is not None:
@@ -3253,7 +3290,7 @@ class CommonKVReceiver(BaseKVReceiver):
         self._setup_bootstrap_infos()
         if self.conclude_state == KVPoll.Failed:
             return
-        if policy == "early":
+        if policy == "early" or skip_bootstrap:
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()

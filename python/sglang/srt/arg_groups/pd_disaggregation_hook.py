@@ -5,6 +5,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from sglang.srt.arg_groups.arg_utils import record_fields
+from sglang.srt.arg_groups.choices import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -44,8 +45,11 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "with MC_FORCE_TCP=1 (TCP transport, no RDMA)"
         )
 
-    if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
-        _validate_prefill_complete(server_args)
+    if (
+        cfg.disaggregation_decode_allocation_policy
+        in DEFERRED_DECODE_ALLOCATION_POLICIES
+    ):
+        _validate_deferred_allocation(server_args)
         if (
             cfg.disaggregation_mode == "prefill"
             and cfg.optimistic_prefill_attempts == 0
@@ -53,6 +57,9 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             declare_resolution(
                 server_args, "handle_pd_disaggregation", optimistic_prefill_attempts=1
             )
+
+    if cfg.disaggregation_decode_late_dp_placement:
+        _validate_decode_late_dp_placement(server_args)
 
     # Resolved in every mode: a server can switch to decode at runtime.
     if cfg.disaggregation_decode_first_token_stream is None:
@@ -224,7 +231,7 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 )
 
 
-def _validate_prefill_complete(server_args: ServerArgs) -> None:
+def _validate_deferred_allocation(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     unsupported = []
     if cfg.disaggregation_mode not in ("prefill", "decode"):
@@ -233,6 +240,18 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("transfer backends other than Mooncake and NIXL")
     if cfg.attn_cp_size != 1:
         unsupported.append("attention context parallelism")
+    # Each prefill attention TP rank would pace readiness on its own. Compared
+    # as a product, not divided: the validators that reject non-positive or
+    # non-dividing widths run after this hook.
+    if (
+        cfg.disaggregation_decode_allocation_policy == "just_in_time"
+        and cfg.disaggregation_mode == "prefill"
+        and cfg.tp_size != cfg.attn_dp_size * cfg.attn_cp_size
+    ):
+        unsupported.append(
+            "prefill attention tensor parallelism other than one "
+            "(tp_size must equal attn_dp_size * attn_cp_size)"
+        )
     if cfg.disaggregation_mode == "decode" and cfg.pp_size != 1:
         unsupported.append("decode pipeline parallelism")
     if cfg.disaggregation_transfer_backend == "nixl" and cfg.pp_size != 1:
@@ -266,8 +285,38 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("the Rust bootstrap registry")
     if unsupported:
         raise ValueError(
-            "--disaggregation-decode-allocation-policy prefill_complete does not "
-            "yet support " + ", ".join(unsupported)
+            "--disaggregation-decode-allocation-policy "
+            f"{cfg.disaggregation_decode_allocation_policy} does not yet support "
+            + ", ".join(unsupported)
+        )
+
+
+def _validate_decode_late_dp_placement(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    missing = []
+    if cfg.disaggregation_mode != "decode":
+        missing.append("--disaggregation-mode decode")
+    if (
+        cfg.disaggregation_decode_allocation_policy
+        not in DEFERRED_DECODE_ALLOCATION_POLICIES
+    ):
+        missing.append(
+            "--disaggregation-decode-allocation-policy just_in_time or prefill_complete"
+        )
+    if cfg.disaggregation_transfer_backend != "mooncake":
+        missing.append("--disaggregation-transfer-backend mooncake")
+    if not attn_dp_enabled_of(cfg) or num_dp_ranks_of(cfg) <= 1:
+        missing.append("DP attention with more than one DP rank")
+    # The DP controller reads per-rank loads only under these methods; "auto"
+    # resolves to round_robin on decode.
+    if cfg.load_balance_method not in ("total_requests", "total_tokens"):
+        missing.append("--load-balance-method total_requests or total_tokens")
+    # The controller's per-rank book covers the launch DP ranks only.
+    if cfg.elastic_ep_backend is not None:
+        missing.append("no --elastic-ep-backend")
+    if missing:
+        raise ValueError(
+            "--disaggregation-decode-late-dp-placement needs " + ", ".join(missing)
         )
 
 
