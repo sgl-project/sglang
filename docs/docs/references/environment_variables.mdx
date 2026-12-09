@@ -1780,17 +1780,17 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_BEAM_DECODE_GRAPH</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Replay decode batches made only of beam requests as CUDA graphs when they run the compact trie output head, shared-context attention (<code>SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1</code>) or both; without either they already replay the ordinary decode graphs. A batch that fits no captured graph runs eagerly. With shared-context attention the graphs also need <code>SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH</code> and matching sizes in <code>--cuda-graph-bs-decode</code>; the server warns at startup when it captures none. Shared-context attention gets no graph on a server with LoRA.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Replay decode batches made only of beam requests as CUDA graphs when they run the compact trie output head, shared-context attention (<code>SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1</code>) or both; without either they already replay the ordinary decode graphs. A batch that fits no captured graph runs eagerly. With shared-context attention the graphs also need <code>SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH</code> and matching sizes in <code>--cuda-graph-bs-decode</code>; the server warns at startup when it captures none. With a variable-width <code>SGLANG_BEAM_SHARED_CONTEXT_KERNEL</code> they need neither and take beam requests of any widths. Shared-context attention gets no graph on a server with LoRA.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The requests' <code>beam_width</code> for those graphs under shared-context attention; requests of another width run eagerly, and without it shared-context beam batches get no graph. Decode graph sizes (<code>--cuda-graph-bs-decode</code>) count rows, so only multiples of this width get a beam graph: list the width times each number of requests that decode together. An explicit list replaces the default sizes.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The requests' <code>beam_width</code> for those graphs under shared-context attention; requests of another width run eagerly, and without it shared-context beam batches get no graph. Decode graph sizes (<code>--cuda-graph-bs-decode</code>) count rows, so only multiples of this width get a beam graph: list the width times each number of requests that decode together. An explicit list replaces the default sizes. Not read with a variable-width <code>SGLANG_BEAM_SHARED_CONTEXT_KERNEL</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Not set</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Tokens such a graph holds per beam request when the model bundles no trie. It is a capacity, not a request limit: a longer request decodes eagerly from the next token on. Set it to the requests' <code>max_new_tokens</code>; a model with a trie uses its codebook count.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Tokens such a graph holds per beam request when the model bundles no trie. It is a capacity, not a request limit: a longer request decodes eagerly from the next token on. Set it to the requests' <code>max_new_tokens</code>; a model with a trie uses its codebook count. Not read with a variable-width <code>SGLANG_BEAM_SHARED_CONTEXT_KERNEL</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Not set</td>
     </tr>
     <tr>
@@ -1819,9 +1819,9 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_USE_BEAM_SHARED_CONTEXT_SPLIT_KV</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run shared-context beam attention (<code>SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1</code>) with the split-KV kernel, which splits each prompt across CTAs, instead of the default kernel.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_BEAM_SHARED_CONTEXT_KERNEL</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The kernel of shared-context beam attention (<code>SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1</code>). <code>default</code> and <code>split_kv</code> (splits each prompt across CTAs) launch once per beam width in a batch; their beam decode graphs replay only batches of <code>SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH</code>. <code>variable_width</code> launches once for any mix of beam widths, so with <code>SGLANG_ENABLE_BEAM_DECODE_GRAPH</code> any batch of beam requests replays, padded to the next captured size (sizes count rows, one per beam). It captures a graph at every decode graph size, so graphs take more memory (14.8 GB vs 5.5 GB measured with a trie head), and beams near a tie can differ from <code>default</code>'s. <code>variable_width_stream_k</code> shares a batch's attention work evenly over the GPU, which helps when one or two long-prompt requests decode alone; a request's beams can differ from one batch to another. Any other value stops the server at startup.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>default</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_USE_BEAM_FAST_VOCAB_SELECTION</code></td>
