@@ -234,6 +234,27 @@ impl<K: ChildKeyType> Equivalent<(KeyNamespace, K)> for ChildEdgeRef<'_, K> {
     }
 }
 
+/// Per-tier `state_cost` bookkeeping stored on each radix-tree node.
+#[derive(Clone, Copy, Debug)]
+pub struct MambaCostRecord {
+    /// Eviction watermark at this state's last use; NaN before its first.
+    pub stamp: f64,
+    /// Last computed prefill cost to rebuild this state from a shallower one.
+    pub gain: f64,
+    /// Monotonic generation bumped on every push to the tier's lazy min-heap.
+    pub heap_gen: u64,
+}
+
+impl Default for MambaCostRecord {
+    fn default() -> Self {
+        Self {
+            stamp: f64::NAN,
+            gain: 0.0,
+            heap_gen: 0,
+        }
+    }
+}
+
 /// A radix-tree node, generic over the child-key type `K` (single-token or bigram).
 pub struct Node<K: ChildKeyType> {
     /// Parent handle; `None` for the root or a not-yet-attached child.
@@ -275,10 +296,8 @@ pub struct Node<K: ChildKeyType> {
     pub load_back_pending_id: Option<NodeId>,
     /// Monotonic access tick for LRU ordering (exact; not wall-clock).
     pub last_access_counter: i64,
-    /// state_cost eviction watermark at this state's last use; NaN before its first.
-    pub cost_stamp: f64,
-    /// Last computed prefill to rebuild this state from a shallower one.
-    pub cost_gain: f64,
+    /// Per-tier (`[device, host]`) `state_cost` bookkeeping for Mamba states.
+    pub mamba_cost: [MambaCostRecord; 2],
     /// Tick stamped at construction.
     pub creation_counter: i64,
     /// Match hits accumulated for write-through and LFU decisions.
@@ -537,8 +556,7 @@ impl<K: ChildKeyType> Node<K> {
             write_back_queued: false,
             load_back_pending_id: None,
             last_access_counter: 0,
-            cost_stamp: f64::NAN,
-            cost_gain: 0.0,
+            mamba_cost: Default::default(),
             creation_counter: 0,
             hit_count: 0,
             tlru_cached_prefix_len: 0,
@@ -567,8 +585,7 @@ impl<K: ChildKeyType> Node<K> {
             write_back_queued: false,
             load_back_pending_id: None,
             last_access_counter: 0,
-            cost_stamp: f64::NAN,
-            cost_gain: 0.0,
+            mamba_cost: Default::default(),
             creation_counter: 0,
             hit_count: 0,
             tlru_cached_prefix_len: 0,

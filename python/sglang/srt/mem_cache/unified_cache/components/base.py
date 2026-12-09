@@ -481,6 +481,9 @@ class TreeComponent(ABC):
         """Whether this component has new device data missing from Host."""
         return False
 
+    def on_reset(self) -> None:
+        """Reset component-owned tree state (e.g., cost watermarks and heaps)."""
+
     def refresh_lru(
         self,
         phase: LRURefreshPhase,

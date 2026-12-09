@@ -628,6 +628,45 @@ pub struct EvictionStepResult {
     pub swa_backup_num_tokens: usize,
 }
 
+/// Residency tier tracked by Mamba `state_cost` eviction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MambaCostTier {
+    Device = 0,
+    Host = 1,
+}
+
+impl MambaCostTier {
+    #[inline]
+    pub(crate) const fn idx(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub(crate) const fn is_persistent(self) -> bool {
+        matches!(self, Self::Host)
+    }
+}
+
+/// Heap entry for `state_cost`: ordered by `(priority, node_id, heap_gen)`,
+/// lowest priority evicted first; `NodeId` is never recycled by the arena.
+pub(crate) type MambaCostHeapEntry = Reverse<(CostPriority, NodeId, u64)>;
+
+/// Per-tier `state_cost` watermark and lazy min-heap.
+#[derive(Default)]
+pub(crate) struct MambaCostState {
+    /// Highest priority evicted so far in this tier.
+    pub(crate) watermark: f64,
+    /// Min-heap of candidate checkpoints; lowest priority pops first.
+    pub(crate) heap: BinaryHeap<MambaCostHeapEntry>,
+}
+
+impl MambaCostState {
+    pub(crate) fn reset(&mut self) {
+        self.watermark = 0.0;
+        self.heap.clear();
+    }
+}
+
 /// The radix tree mechanism: owns the tree structure, per-node values, the
 /// per-component LRUs, the size/leaf bookkeeping, and the component drivers,
 /// plus `reset()`.
@@ -658,10 +697,8 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) full_evict_device_heap: BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>>,
     /// Kept across one Full device-eviction walk: no priority changes mid-walk.
     pub(crate) full_evict_host_heap: Option<BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>>>,
-    /// Mamba states of the running state_cost walk; the lowest priority is popped first.
-    pub(crate) mamba_cost_heap: BinaryHeap<Reverse<(CostPriority, NodeIdx_)>>,
-    /// The state_cost watermark: the highest priority evicted so far.
-    pub(crate) mamba_cost_watermark: f64,
+    /// Per-tier (`[device, host]`) `state_cost` watermarks and min-heaps for Mamba.
+    pub(crate) mamba_cost: [MambaCostState; 2],
     /// Eviction-priority strategy; lower priority evicts first.
     pub(crate) eviction_strategy: Box<dyn EvictionStrategy<K> + Send>,
     /// Keep path depths and branch high-water marks only for T-LRU.
@@ -1059,8 +1096,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             lru_lists: Self::new_lru_lists(),
             full_evict_device_heap: BinaryHeap::new(),
             full_evict_host_heap: None,
-            mamba_cost_heap: BinaryHeap::new(),
-            mamba_cost_watermark: 0.0,
+            mamba_cost: Default::default(),
             eviction_strategy: get_eviction_strategy(
                 &params.eviction_policy,
                 params.slru_protected_threshold,
@@ -1110,8 +1146,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.lru_lists = Self::new_lru_lists();
         self.full_evict_device_heap.clear();
         self.full_evict_host_heap = None;
-        self.mamba_cost_heap.clear();
-        self.mamba_cost_watermark = 0.0;
+        for tier in &mut self.mamba_cost {
+            tier.reset();
+        }
         self.namespaced_event_hashes.clear();
         self.ongoing_insert_walk_state = None;
         // Like the component walks above, a suspended joint walk ends here.
