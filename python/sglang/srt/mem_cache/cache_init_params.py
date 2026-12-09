@@ -63,6 +63,10 @@ class CacheInitParams:
     # paged SWA pool only a draft uses), so it must not gate prefix matching.
     swa_gates_prefix_match: bool = True
     decoder_swa_bounded_replay: bool = False
+    # --enable-swa-tail-window-protection; the cache decides whether it applies.
+    enable_swa_tail_window_protection: bool = dataclasses.field(
+        default=False, kw_only=True
+    )
 
     # The prefix tree's slots in drive order; the KV storage supplies them.
     tree_slots: Optional[tuple[TreeSlot, ...]] = None

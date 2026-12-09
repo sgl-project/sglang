@@ -165,6 +165,9 @@ class UnifiedTreeNode:
         # inserting request's host base, copied on split, read through
         # req.last_node at alloc time. None when sharding is off.
         self.rotation_base: Optional[int] = None
+        # Whether SWA eviction spares this node's window (see swa_tail_window.py).
+        # A split leaves it on the suffix, which keeps the node's end.
+        self.swa_tail_protected = False
 
     def component(self, component_type: ComponentType) -> ComponentData:
         return self.component_data[component_type]
