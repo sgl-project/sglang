@@ -433,6 +433,13 @@ def load_decision_config(model_path: str, revision: Optional[str]) -> Optional[d
     with open(path) as f:
         config = json.load(f)
     format_version = config.get("format_version")
+    inference_mode = config.get("inference_mode", "separate")
+    if inference_mode not in ("separate", "isolated"):
+        raise ValueError("decision inference_mode must be separate or isolated")
+    if inference_mode == "isolated" and format_version != DECISION_FORMAT_VERSION_JOINT:
+        raise ValueError(
+            "isolated inference requires a protocol-v4 decision checkpoint"
+        )
     if format_version not in (
         DECISION_FORMAT_VERSION_LEGACY,
         DECISION_FORMAT_VERSION_JOINT,
@@ -967,6 +974,22 @@ class ModelConfig:
                 ):
                     # Full attention sees the whole prompt, while linear attention stays causal.
                     self.hf_text_config.is_causal = False
+                if self.decision_config.get("inference_mode") == "isolated":
+                    from sglang.srt.hf_transformers import get_tokenizer
+
+                    tokenizer = get_tokenizer(self.model_path, revision=revision)
+                    ids = []
+                    for token in (DECISION_CONTEXT_SEPARATOR, DECISION_READOUT_MARKER):
+                        encoded = tokenizer.encode(token, add_special_tokens=False)
+                        if (
+                            len(encoded) != 1
+                            or tokenizer.convert_ids_to_tokens(encoded[0]) != token
+                        ):
+                            raise ValueError(
+                                f"isolated inference requires a dedicated {token} token"
+                            )
+                        ids.append(encoded[0])
+                    self.hf_text_config.pplx_isolated_token_ids = ids
         if is_embedding_nemotron3(self.hf_config):
             # A bare Ministral3 backbone configured as a mean-pooled embedder.
             self.hf_config.architectures = ["EmbeddingNemotron3Model"]

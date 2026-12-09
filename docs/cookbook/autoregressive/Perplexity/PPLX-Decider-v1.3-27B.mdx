@@ -118,16 +118,50 @@ The checkpoint ships a `Qwen3_5Model` backbone, `readout.safetensors` with 255 r
 - **Authentication.** The official checkpoint repository may require a Hugging Face token with access. Pass it through the Docker environment or log in before downloading.
 - **Images.** Send images in `images` as base64 bytes, a data URL, or an HTTP(S) URL. They precede the state in every question.
 - **Noncausal attention is automatic.** SGLang recognizes `attention_mode: noncausal_full_attention` and runs the full-attention layers as encoder layers. It also disables the radix cache and chunked prefill. Do not add those flags manually.
-- **One prompt per question.** SGLang uses the checkpoint's evaluated `separate` layout: each question gets its own sequence with the full state. Answers therefore do not depend on which other questions are in the same request.
+- **Default: one prompt per question.** Without an `inference_mode` override, SGLang uses the checkpoint's evaluated `separate` layout: each question gets its own sequence with the full state. Answers therefore do not depend on which other questions are in the same request.
 - **No prefix reuse.** The full-attention outputs depend on the whole prompt, so even repeated identical requests cannot reuse a prefix.
 - **Question limit.** There is no separate count limit beyond the context length. The checkpoint's reference implementation was trained on sequences up to 30,720 tokens and does not truncate.
 - **Score levels.** The System One API in SGLang accepts up to 10 score levels. The checkpoint readout itself supports more, but this route keeps the published API limit.
 - **H20 memory.** On a 96 GB H20, `--mem-fraction-static 0.85` leaves enough room for the noncausal attention workspace. The measured server also auto-selected FA3, Triton GDN kernels, and the Rust tree core, and allocated 253,578 KV tokens plus 95 Mamba state slots.
 
+### Experimental isolated prefill
+
+For a checkpoint trained with isolated questions, set `"inference_mode": "isolated"`
+in the exported `decision_config.json`. Keep its protocol-v4 configuration,
+tokenizer, answer-code ordering, readout weights and temperature together.
+Merge a fine-tuned adapter into the backbone before loading, including its matching
+decision readout. This path does not dynamically load LoRA adapters.
+
+The initial implementation targets unquantized NVIDIA CUDA inference on Linux.
+It packs a report and all of its question blocks into one complete prefill, then
+reads each question's marker. It rejects images, cached prefixes, quantization,
+pipeline parallelism, DP attention and speculative execution. CUDA Graph capture
+and generic text warmup are disabled for isolated checkpoints. A request with
+`"mode": "isolated"` asserts the server's mode; a mismatch returns an error.
+The response echoes the decision mode. The entire group must fit the context
+length; it is neither truncated nor split into separate questions.
+
+Full-attention report queries see the entire request, while question queries see
+the report and their own block. Each question restarts its convolution history
+and DeltaNet memory from the report. Questions therefore have no direct recurrent
+connection, but can influence one another indirectly through report representations.
+This is different from the default `separate` computation.
+
+The short convolution uses a Triton kernel with optional SiLU fusion. DeltaNet
+reuses the indexed state pool of the existing chunk kernel: report passes update
+unique slots, and question passes read those slots with updates disabled. Full
+attention uses varlen attention with gathered K/V. Host-side layout construction
+and K/V gathering are still potential optimization targets.
+
+CPU protocol/layout tests are in `test_pplx_isolated.py`; CUDA convolution parity
+tests are in `test_pplx_isolated_conv.py`. **Full-model GPU accuracy, tensor-parallel
+validation and isolated performance measurements remain pending.** The H20 numbers
+below measure the earlier separate implementation and do not establish an isolated
+speedup.
+
 ### Not yet served
 
 - **Locate.** v1.3 ships a `locate-span/` adapter and a `locate` question type in its reference package. SGLang's System One request schema does not expose `locate` questions yet.
-- **Isolated multi-question packing.** The checkpoint can place several question blocks after one shared state in its reference `isolated` mode. SGLang currently uses the default `separate` mode, which is the evaluated computation.
 - **Fast path.** The reference package's packed CUDA path is not part of the SGLang serving path.
 
 ## 3. Benchmarks
