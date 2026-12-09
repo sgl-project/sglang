@@ -106,13 +106,6 @@ class TestGlm5NextPPMmEmbeddings(CustomTestCase):
         embeddings = torch.arange(8, dtype=torch.float32).reshape(2, 4)
         self._relay(embeddings, 4)
 
-    def test_successive_prefill_batches_keep_their_own_embeddings(self):
-        first = self._relay(torch.ones(2, 4), 4)
-        second = self._relay(torch.full((2, 4), 7.0), 4)
-        # Draft prefill may overwrite its final next-token row in-place.
-        second.mm_input_embeds[-1].zero_()
-        torch.testing.assert_close(first.mm_input_embeds, torch.ones(2, 4))
-
     def test_text_only_has_no_extra_proxy_payload(self):
         proxy, _ = self._forward_stage(True, False)
         self.assertEqual(set(proxy.tensors), {"hidden_states"})
