@@ -4504,7 +4504,9 @@ class SchedulerDisaggregationDecodeMixin:
 
         curr_batch_size = running_batch.batch_size()
 
-        batch_size = min(self.req_to_token_pool.size, self.max_running_requests)
+        batch_size = min(
+            self.req_to_token_pool.size, self._decode_admission_limit(curr_batch_size)
+        )
 
         num_not_used_batch = batch_size - curr_batch_size
         if num_not_used_batch <= 0:
@@ -4567,6 +4569,37 @@ class SchedulerDisaggregationDecodeMixin:
         # Replays the prefill node's output token into the penalty history.
         self.sampling_params_pool.admit(new_batch.reqs)
         return new_batch
+
+    def _decode_admission_limit(self: Scheduler, curr_batch_size: int) -> int:
+        """Running-row limit for this admission round.
+
+        With a soft limit, admission stops there, except that up to
+        `disaggregation_decode_overflow_rows` more rows go to requests that
+        waited at least `disaggregation_decode_overflow_age_forwards` forwards
+        and found no row under it. Nothing is preempted, so overflow rows drain
+        as they finish. The age is in forwards: every TP rank runs the same
+        batches, so all ranks admit the same rows without a collective.
+        """
+        hard = self.max_running_requests
+        disagg = get_disagg()
+        soft = disagg.disaggregation_decode_soft_max_running_requests
+        if soft is None or soft >= hard:
+            return hard
+        forward_ct = self.forward_ct
+        for req in self.waiting_queue:
+            if req.decode_queued_forward is None:
+                req.decode_queued_forward = forward_ct
+        overflow = min(disagg.disaggregation_decode_overflow_rows, hard - soft)
+        if overflow <= 0:
+            return soft
+        min_age = disagg.disaggregation_decode_overflow_age_forwards
+        aged = sum(
+            1
+            for req in self.waiting_queue
+            if forward_ct - req.decode_queued_forward >= min_age
+        )
+        free = max(0, soft - curr_batch_size)
+        return soft + min(overflow, max(0, aged - free))
 
     def _start_host_restores(self: Scheduler) -> None:
         """Start the host-to-device copy of every waiting request received into

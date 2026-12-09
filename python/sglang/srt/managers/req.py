@@ -398,6 +398,9 @@ class Req(ReqDllmMixin):
 
         # For req-level memory management
         self.kv = ReqKvInfo()
+        # PD decode: the scheduler forward count when the request was first seen
+        # in the decode waiting queue (overflow admission age).
+        self.decode_queued_forward: Optional[int] = None
 
         # Full-KV-derived boundary whose SWA window should be inserted after
         # the current prefill pass.

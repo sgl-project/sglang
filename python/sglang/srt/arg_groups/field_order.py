@@ -612,5 +612,8 @@ POSITIONAL_FIELD_ORDER = (
     "shortest_prefill_small_bypass_tokens",
     "shortest_prefill_age_cap_s",
     "shortest_prefill_hard_age_cap_s",
+    "disaggregation_decode_soft_max_running_requests",
+    "disaggregation_decode_overflow_rows",
+    "disaggregation_decode_overflow_age_forwards",
 )
 # fmt: on
