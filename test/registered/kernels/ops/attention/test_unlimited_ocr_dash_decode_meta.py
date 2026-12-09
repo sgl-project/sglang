@@ -215,8 +215,12 @@ def test_cos_sin_2d_negative_page_mod_and_distinct_strides():
     positions, and differing cos/sin row strides must match the Torch reference."""
     dim, page_pairs, page_mod = 96, 16, 5
     rope = PageRope2D(dim, 10000.0, 100.0, page_pairs, "resample", page_mod)
-    tok_full = torch.tensor([3, 99, 7, 99, 11, 99, 15, 99], dtype=torch.int64, device="cuda")
-    page_full = torch.tensor([-1, 99, -6, 99, 0, 99, 2, 99], dtype=torch.int64, device="cuda")
+    tok_full = torch.tensor(
+        [3, 99, 7, 99, 11, 99, 15, 99], dtype=torch.int64, device="cuda"
+    )
+    page_full = torch.tensor(
+        [-1, 99, -6, 99, 0, 99, 2, 99], dtype=torch.int64, device="cuda"
+    )
     tok_pos = tok_full[::2]
     page_pos = page_full[::2]
     cos_backing = torch.empty((4, 128), dtype=torch.float32, device="cuda")
