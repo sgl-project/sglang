@@ -597,7 +597,7 @@ def ragged_mqa_logits(
     return _prefill_mqa_logits_fn()(q, kv, scale, weights, ks, ke, clean_logits=False)
 
 
-# Prefill extends whose rows all see at least this many keys take the filter top-k:
+# Prefill extends whose rows see this many keys on average take the filter top-k:
 # the MI355X break-even with FlyDSL logits + v2 top-k is ~16K keys at 1088 rows a chunk
 _FILTER_TOPK_MIN_KEYS = 16384
 
@@ -636,14 +636,30 @@ def filter_topk_usable(indexer, metadata, forward_batch) -> bool:
         and not torch.cuda.is_current_stream_capturing()
     ):
         return False
-    # row i of a request sees its cached prefix and the new tokens up to itself
-    cached = min(
-        int(seq_len) - int(extend_len)
-        for seq_len, extend_len in zip(
-            forward_batch.seq_lens_cpu, forward_batch.extend_seq_lens_cpu
-        )
-    )
-    return cached + 1 >= _FILTER_TOPK_MIN_KEYS
+    # Row i of a request sees its cached prefix and the new tokens up to itself, so
+    # an extend of e new tokens onto s total scores about e * (s - e / 2) keys. Take
+    # the batch's average per row, not its shortest row: a short request batched with
+    # long cached ones costs the filter little (a row of at most top-k keys appends
+    # nothing and takes all its keys), while the dense path writes and reads every
+    # long row's logits.
+    rows = keys = 0
+    for seq_len, extend_len in zip(
+        forward_batch.seq_lens_cpu, forward_batch.extend_seq_lens_cpu
+    ):
+        seq_len, extend_len = int(seq_len), int(extend_len)
+        rows += extend_len
+        keys += extend_len * (seq_len - extend_len // 2)
+    return rows > 0 and keys >= rows * _FILTER_TOPK_MIN_KEYS
+
+
+def filter_topk_max_rows(budget_bytes: int, n_kv: int, rows: int) -> int:
+    """Rows per filter_topk call within the dense logits' memory budget. The filter
+    holds no [rows, keys] logits, so its chunks are far larger than the dense path's
+    and each chunk streams the index K once."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+
+    per_row = filter_hip.workspace_bytes_per_row(n_kv)
+    return max(1, min(rows, budget_bytes // per_row))
 
 
 def filter_topk(

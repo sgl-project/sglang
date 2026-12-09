@@ -110,6 +110,13 @@ def build() -> None:
     _select_module()
 
 
+def workspace_bytes_per_row(n_kv: int) -> int:
+    """Device bytes prefill_filter_topk allocates per query row over ``n_kv`` keys:
+    its sample row, threshold, slab and count. No [rows, keys] matrix."""
+    slots = -(-n_kv // SAMPLE_STRIDE)
+    return -(-slots // _TILE) * _TILE * 4 + 4 + SLAB * 8 + 4
+
+
 def _splits(blocks: int, keys: int) -> int:
     """Shares of the key window per row group, a block each."""
     want = -(-_TARGET_BLOCKS // max(blocks, 1))

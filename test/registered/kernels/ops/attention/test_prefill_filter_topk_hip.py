@@ -194,5 +194,95 @@ def test_short_rows_keep_every_key():
     assert torch.equal(out.long().sort(dim=1).values, want.sort(dim=1).values)
 
 
+def test_short_rows_get_an_infinite_threshold():
+    """A row of at most top-k keys gets an +inf threshold, so the filter appends none
+    of its keys and the select hands it every key; longer rows get a finite one."""
+    lengths = [1, 700, TOPK, TOPK + 1, 30000]
+    rows, keys = len(lengths), 30000
+    q, weights, kv, scale = _inputs(rows, keys, seed=13)
+    ks = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    ke = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    slots = -(-keys // filter_topk.SAMPLE_STRIDE)
+    sample = torch.empty((rows, -(-slots // 32) * 32), device="cuda")
+    filter_topk._score_module(4).sample(
+        q, kv, scale, weights, ks, ke, sample, filter_topk.SAMPLE_STRIDE, 1
+    )
+    thr = torch.empty(rows, device="cuda")
+    cnt = torch.full((rows,), 9, dtype=torch.int32, device="cuda")
+    filter_topk._select_module().threshold(
+        sample, ks, ke, thr, cnt, keys, filter_topk.SAMPLE_STRIDE, TOPK,
+        filter_topk.SIGMAS,
+    )  # fmt: skip
+    short = torch.tensor(lengths, device="cuda") <= TOPK
+    assert bool((thr[short] == float("inf")).all())
+    # the 30000-key row's sample is large enough for a finite threshold
+    assert bool((thr[~short] < float("inf")).all()) and bool(thr[-1].isfinite())
+    cand = torch.empty((rows, filter_topk.SLAB), dtype=torch.int64, device="cuda")
+    filter_topk._score_module(4).filter(
+        q, kv, scale, weights, ks, ke, thr, cand, cnt, 3
+    )
+    assert bool((cnt[short] == 0).all())
+
+
+def test_workspace_bytes_per_row_is_what_a_call_allocates(monkeypatch):
+    """filter_topk_max_rows sizes a chunk by workspace_bytes_per_row: it must be the
+    bytes prefill_filter_topk allocates for each row."""
+    allocated = []
+    empty = torch.empty
+
+    def _recording_empty(*args, **kwargs):
+        t = empty(*args, **kwargs)
+        allocated.append(t.numel() * t.element_size())
+        return t
+
+    rows, keys = 37, 20011
+    q, weights, kv, scale = _inputs(rows, keys, seed=17)
+    ks, ke = _windows(rows, keys, "causal")
+    out = torch.empty((rows, TOPK), dtype=torch.int32, device="cuda")
+    filter_topk.build()
+    monkeypatch.setattr(filter_topk.torch, "empty", _recording_empty)
+    filter_topk.prefill_filter_topk(q, weights, kv, scale, ks, ke, TOPK, out)
+    monkeypatch.undo()
+    assert sum(allocated) == rows * filter_topk.workspace_bytes_per_row(keys)
+
+
+def test_mixed_batch_gate_and_chunk_rows(monkeypatch):
+    """The gate takes a batch whose rows see >= 16K keys on average, even with a
+    short request in it, and the filter's chunks cover far more rows than the dense
+    logits' chunks under the same budget."""
+    from types import SimpleNamespace
+
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    monkeypatch.setattr(envs.SGLANG_DSA_FUSE_TOPK, "get", lambda: True)
+    indexer = SimpleNamespace(_filter_topk=True)
+    metadata = SimpleNamespace(
+        topk_backend=SimpleNamespace(is_sgl_kernel=lambda: True),
+        force_unfused_topk=False,
+        topk_transform_method=TopkTransformMethod.RAGGED,
+        attn_metadata=SimpleNamespace(topk_indices_offset=torch.zeros(1)),
+    )
+
+    def usable(seq_lens, extend_lens):
+        batch = SimpleNamespace(seq_lens_cpu=seq_lens, extend_seq_lens_cpu=extend_lens)
+        return dsa_indexer_hip.filter_topk_usable(indexer, metadata, batch)
+
+    # a new 300-token request next to a 32K extend onto a 1.1M-token prefix
+    assert usable([300, 1_100_000], [300, 32_768])
+    # the shortest row alone would have kept this batch on the dense path
+    assert min(s - e for s, e in [(300, 300), (1_100_000, 32_768)]) + 1 < 16384
+    assert not usable([300, 9_000], [300, 4_096])
+    assert not usable([0], [0])
+
+    budget, n_kv, rows = 2 << 30, 1_100_000, 32_768
+    dense_rows = budget // (n_kv * 4)
+    filter_rows = dsa_indexer_hip.filter_topk_max_rows(budget, n_kv, rows)
+    assert filter_rows * filter_topk.workspace_bytes_per_row(n_kv) <= budget
+    # a 32K extend onto 1.1M keys under 2 GiB: 3 passes over the index K, not 68
+    assert -(-rows // filter_rows) == 3 and -(-rows // dense_rows) == 68
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

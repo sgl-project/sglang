@@ -2169,6 +2169,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and dst.is_contiguous()
             and dsa_indexer_hip.filter_topk_usable(self, metadata, forward_batch)
         )
+        if filter_topk and need_chunk:
+            max_rows = dsa_indexer_hip.filter_topk_max_rows(
+                int(logits_budget_bytes), kv_fp8[0].shape[0], row_hi - row_lo
+            )
         start = row_lo
         while start < row_hi:
             end = min(start + max_rows, row_hi)

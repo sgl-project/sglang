@@ -354,10 +354,12 @@ __global__ __launch_bounds__(64) void score_kernel(
 
 // thr[row] = a score at or under the j-th largest of the row's sample scores (slots
 // ceil(ks / stride) up to ceil(ke / stride)) and over every sample score below it by more
-// than 2^-16 of the row's key range; -inf when the sample is too small to set one. Zeroes
-// cnt[row]. A sample is expected to hold m = topk / stride of the row's top-k; the j-th
-// largest sample is above the k-th largest key only if fewer than m of the j land in the
-// top-k, so j is `sigmas` standard deviations over m: j - sigmas * sqrt(j) = m.
+// than 2^-16 of the row's key range; -inf when the sample is too small to set one, and +inf
+// for a row of at most topk keys, which then appends nothing and the select gives every key
+// (repair_row) without scoring them. Zeroes cnt[row]. A sample is expected to hold
+// m = topk / stride of the row's top-k; the j-th largest sample is above the k-th largest
+// key only if fewer than m of the j land in the top-k, so j is `sigmas` standard
+// deviations over m: j - sigmas * sqrt(j) = m.
 //
 // Two radix-256 rounds from the highest key bit that varies within the row: digits above
 // it would put every score in one bin (and every LDS atomic on one address).
@@ -388,7 +390,11 @@ __global__ __launch_bounds__(kThrThreads) void sample_threshold_kernel(
   const float h = 0.5f * sigmas;
   const float root = h + sqrtf(h * h + m);
   const int j = static_cast<int>(ceilf(root * root)) + 1;
-  if (len <= topk || j >= num) {
+  if (len <= topk) {
+    if (tx == 0) thr[row] = INFINITY;
+    return;
+  }
+  if (j >= num) {
     if (tx == 0) thr[row] = -INFINITY;
     return;
   }
