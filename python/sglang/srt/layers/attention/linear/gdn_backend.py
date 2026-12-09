@@ -1033,6 +1033,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
             pairs, dtype=torch.int32, device="cpu", pin_memory=is_pin_memory_available()
         ).to(self.device, non_blocking=True)
 
+    @property
+    def use_strided_target_verify_qkv(self) -> bool:
+        """Whether this batch's target verify accepts the model's strided QKV views."""
+        return self._use_strided_target_verify_qkv
+
     def _init_target_verify_qkv_routing(self, forward_batch: ForwardBatch) -> None:
         # CUDA-graph metadata leaves mode and draft count at their defaults.
         if not forward_batch.forward_mode.is_target_verify():

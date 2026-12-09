@@ -1021,7 +1021,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
                 strided_verify_qkv = (
                     isinstance(backend, GDNAttnBackend)
-                    and backend._use_strided_target_verify_qkv
+                    and backend.use_strided_target_verify_qkv
                 )
         use_fused_proj_conv = (
             _gdn_decode_fused_proj_conv

@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
 )
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -175,6 +176,24 @@ def _qsa_index_share_requested(hf_config) -> bool:
     )
 
 
+def resolve_bf16_draft_logits_processor(
+    model: torch.nn.Module,
+) -> Optional[LogitsProcessor]:
+    """The draft's logits processor that keeps greedy top-1 logits in BF16 under
+    SGLANG_OPT_SPEC_VERIFY_FUSION; None keeps the float32 logits path."""
+    if not envs.SGLANG_OPT_SPEC_VERIFY_FUSION.get():
+        return None
+    # A top-level submodule, or a wrapper's property forwarding its language model's.
+    # A standalone Gemma 3 draft has neither and keeps the float32 path.
+    processor = dict(model.named_children()).get("logits_processor")
+    if processor is None and any(
+        isinstance(vars(cls).get("logits_processor"), property)
+        for cls in type(model).__mro__
+    ):
+        processor = model.logits_processor
+    return processor if isinstance(processor, LogitsProcessor) else None
+
+
 def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
     """The largest prefill batch this runner captured a graph for; 0 for an eager
     runner, which captures none."""
@@ -189,6 +208,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
         eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
     )
+    _bf16_draft_logits_processor: Optional[LogitsProcessor] = None
 
     def __init__(
         self,
@@ -247,6 +267,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Alias for better readability
         self.draft_runner = self.draft_worker.model_runner
+        self._bf16_draft_logits_processor = resolve_bf16_draft_logits_processor(
+            self.draft_runner.model
+        )
         self._init_dsa_index_share_state()
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
@@ -925,15 +948,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Forward multiple steps
         scores = None
-        keep_bf16_logits = (
-            envs.SGLANG_OPT_SPEC_VERIFY_FUSION.get()
-            and draft_tokens_topk1 is not None
-            and fold is None
-            and (_is_cuda or _is_hip)
-        )
         draft_logits_processor = (
-            getattr(self.draft_runner.model, "logits_processor", None)
-            if keep_bf16_logits
+            self._bf16_draft_logits_processor
+            if draft_tokens_topk1 is not None and fold is None
             else None
         )
         if draft_logits_processor is not None:

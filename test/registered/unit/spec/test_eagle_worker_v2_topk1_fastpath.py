@@ -11,11 +11,17 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
-from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
+from sglang.srt.speculative.eagle_worker_v2 import (
+    EagleDraftWorker,
+    EAGLEWorkerV2,
+    resolve_bf16_draft_logits_processor,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -203,6 +209,51 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
             self.assertIs(dw.draft_runner.attn_backend, candidate_backend)
 
         self.assertIs(dw.draft_runner.attn_backend, initial_backend)
+
+
+class _OwnsProcessor(torch.nn.Module):
+    def __init__(self, processor):
+        super().__init__()
+        self.logits_processor = processor
+
+
+class _ForwardsProcessor(torch.nn.Module):
+    def __init__(self, processor):
+        super().__init__()
+        self.language_model = _OwnsProcessor(processor)
+
+    @property
+    def logits_processor(self):
+        return self.language_model.logits_processor
+
+
+class _InnerProcessorOnly(torch.nn.Module):
+    def __init__(self, processor):
+        super().__init__()
+        self.language_model = _OwnsProcessor(processor)
+
+
+class TestBf16DraftLogitsProcessor(CustomTestCase):
+    def test_resolves_only_a_draft_level_processor(self):
+        """BF16 draft logits need a draft-level processor (own or forwarded by property);
+        one only on language_model (standalone Gemma 3) keeps float32 without raising."""
+        processor = LogitsProcessor.__new__(LogitsProcessor)
+        torch.nn.Module.__init__(processor)
+        with envs.SGLANG_OPT_SPEC_VERIFY_FUSION.override(True):
+            for model_cls, expected in (
+                (_OwnsProcessor, processor),
+                (_ForwardsProcessor, processor),
+                (_InnerProcessorOnly, None),
+            ):
+                with self.subTest(model=model_cls.__name__):
+                    self.assertIs(
+                        resolve_bf16_draft_logits_processor(model_cls(processor)),
+                        expected,
+                    )
+        with envs.SGLANG_OPT_SPEC_VERIFY_FUSION.override(False):
+            self.assertIsNone(
+                resolve_bf16_draft_logits_processor(_OwnsProcessor(processor))
+            )
 
 
 if __name__ == "__main__":
