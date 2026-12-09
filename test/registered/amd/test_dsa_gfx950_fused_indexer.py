@@ -229,6 +229,109 @@ class TestGfx950FusedIndexerKernels(unittest.TestCase):
             int(ghist.abs().sum()), 0, "topk_transform left its histogram dirty"
         )
 
+    def _ghist_of(self, logits: torch.Tensor) -> torch.Tensor:
+        """The histogram node 3 pairs with its logits (fine bins of the ordered fp16 key,
+        then the 64-bin coarse summary), for logits a test writes itself."""
+        stride = self.topk_mod.hist_stride()
+        bits = logits.half().view(torch.int16).int() & 0xFFFF
+        key = torch.where(bits >= 0x8000, (~bits) & 0xFFFF, bits | 0x8000)
+        fine_bins, coarse_bins = 1 << self.loader.LOGITS_HIST_BITS, 64
+        ghist = torch.zeros(logits.shape[0], stride, dtype=torch.int32, device=self.dev)
+        for r in range(logits.shape[0]):
+            fine = torch.bincount(
+                key[r] >> (16 - self.loader.LOGITS_HIST_BITS), minlength=fine_bins
+            ).int()
+            ghist[r, :fine_bins] = fine
+            ghist[r, fine_bins : fine_bins + coarse_bins] = (
+                fine.view(coarse_bins, -1).sum(1).int()
+            )
+        return ghist
+
+    def _assert_ties_at_the_cut(self, rows: int, pt_width: int = 0):
+        """The 2048th score tied many times over, in a threshold bin refined in LDS
+        (1,500 ties) and streamed (5,000), with keys a few ulps above it in the last
+        radix round, or 256+ ulps above it (settled one round earlier, so the last
+        round holds only ties): every key above the tied score must be selected and
+        the selected scores must be the top-2048's.  The ties are interchangeable;
+        the keys above them are not.  Rows cycle through the six cases."""
+        cases = [(1500, 1), (1500, 1), (5000, 1), (5000, 1), (1500, 256), (5000, 256)]
+        ctx, n_win, n_hi = 16384, 2000, 30
+        g = torch.Generator(device=self.dev).manual_seed(7)
+        logits = torch.empty(rows, ctx, dtype=torch.float32, device=self.dev)
+        his = []
+        for r in range(rows):
+            n_tie, ulp0 = cases[r % len(cases)]
+            # filler well below the bin, distinct
+            v = 0.25 + torch.randperm(ctx, generator=g, device=self.dev).float() * 1e-7
+            perm = torch.randperm(ctx, generator=g, device=self.dev)
+            win, ties = perm[:n_win], perm[n_win : n_win + n_tie]
+            hi = perm[n_win + n_tie : n_win + n_tie + n_hi]
+            v[win] = 4.0 + torch.arange(n_win, device=self.dev).float() * 1e-3
+            v[ties] = 1.0
+            # 1.0 + k ulp, all in 1.0's fp16 bin: k < 256 shares the ties' top 24
+            # key bits (last round), k >= 256 does not (the round before)
+            k = torch.arange(ulp0, ulp0 + n_hi, device=self.dev).double()
+            v[hi] = (1.0 + k * 2.0**-23).float()
+            logits[r] = v
+            his.append(set(hi.tolist()))
+        seqlens = torch.full((rows,), ctx, dtype=torch.int32, device=self.dev)
+        pages = ctx // PAGE_SIZE
+        page_table_64 = (
+            torch.arange(rows * pages, dtype=torch.int32, device=self.dev)
+            .reshape(rows, pages)
+            .contiguous()
+        )
+        if pt_width > pages:
+            # As in a captured graph (see _fused_logits): columns past the row
+            # are never read.
+            wide = torch.zeros(rows, pt_width, dtype=torch.int32, device=self.dev)
+            wide[:, :pages] = page_table_64
+            page_table_64 = wide.contiguous()
+        # The kernel zeroes the histogram it reads, so each call gets a copy.
+        ghist = self._ghist_of(logits)
+        want = torch.topk(logits, TOPK, dim=1).values
+        for rep in range(5):
+            out = torch.empty(rows, TOPK, dtype=torch.int32, device=self.dev)
+            self.topk_mod.topk_transform(
+                logits,
+                seqlens,
+                page_table_64,
+                out,
+                ghist.clone(),
+                torch.zeros(rows, 32, dtype=torch.int32, device=self.dev),
+                torch.empty(rows, ctx, dtype=torch.int32, device=self.dev),
+                torch.empty(rows, ctx, dtype=torch.float32, device=self.dev),
+                self.loader.TOPK_G,
+                PAGE_SIZE,
+            )
+            torch.cuda.synchronize()
+            for r in range(rows):
+                slots = out[r].tolist()
+                self.assertEqual(len(set(slots) - {-1}), TOPK, f"rep {rep} row {r}")
+                sel = {s - r * ctx for s in slots}
+                self.assertEqual(
+                    his[r] - sel,
+                    set(),
+                    f"rep {rep} row {r}: keys above the ties dropped",
+                )
+                got = logits[r, sorted(sel)].sort(descending=True).values
+                self.assertTrue(
+                    torch.equal(got, want[r]), f"rep {rep} row {r}: selected scores"
+                )
+
+    def test_topk_transform_ties_at_the_cut(self):
+        for rows in (6, 48):
+            with self.subTest(rows=rows):
+                self._assert_ties_at_the_cut(rows=rows)
+
+    def test_topk_transform_ties_at_the_cut_at_graph_width(self):
+        """The served form: a page table as wide as a captured graph's (16,389
+        pages), at batch sizes the persistent-rank selector takes when its blocks
+        fit (up to 32 rows on 256 CUs), and at 48 rows, past it."""
+        for rows in (6, 32, 48):
+            with self.subTest(rows=rows):
+                self._assert_ties_at_the_cut(rows=rows, pt_width=16389)
+
 
 if __name__ == "__main__":
     unittest.main()
