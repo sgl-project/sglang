@@ -1519,7 +1519,10 @@ class KimiK3MoE(nn.Module):
         group = self._shared_experts_tp_group
         shared_on_stream = (
             self._shared_experts_stream is not None
-            # TP-split DWDP switches this off on sequence-parallel passes.
+            # Under pure TP attn_tp_group is tp_group, so TP-split DWDP enables
+            # this stream too. It must run _shared_mlp, and only on TP-sharded
+            # passes: on a non-SP pass the whole MLP's gather slots are never
+            # filled, and on an SP pass the RS would sum N whole outputs.
             and self._shared_experts_tp_comm
             and hidden_states.is_contiguous()
             and k3_sp_collective.push_covers(

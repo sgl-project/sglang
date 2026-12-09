@@ -250,7 +250,9 @@ class DwdpWeights:
                 raise ValueError(
                     f"DWDP {self.name}: TP views need the DWDP group to be the TP group"
                 )
-            self._tp_views.append((self._unit_index[layer_idx], tp_in_proj, tp_out_proj))
+            self._tp_views.append(
+                (self._unit_index[layer_idx], tp_in_proj, tp_out_proj)
+            )
 
     def _bind_entries(
         self,
