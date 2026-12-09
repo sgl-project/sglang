@@ -57,15 +57,6 @@ if TYPE_CHECKING:
 # metadata operators to accept zero-length request slots (unverified).
 MAX_PREFILL_GRAPH_REQS = 1
 
-_KERNEL_METADATA_KEYS = (
-    "c1a_metadata",
-    "c4a_metadata",
-    "c128a_metadata",
-    "li_quant_metadata",
-)
-# Arbitrary floor; the live metadata ops emit far fewer than this.
-_MIN_KERNEL_METADATA_INTS = 1024
-
 
 def compress_capacity(num_tokens: int, ratio: int, max_reqs: int) -> int:
     """Output rows the fused compressor reserves for one token bucket."""
@@ -205,13 +196,11 @@ class _Dsv4PrefillGraphMetadataBase(abc.ABC):
         _copy_1d(self.seqused, live.seqused)
         _copy_1d(self.start_pos, live.start_pos)
 
-    def _allocate_kernel_metadata(self, backend, *, seed, keys) -> None:
-        metadata_ints = _MIN_KERNEL_METADATA_INTS
-        for tensor in seed.kernel_metadata.values():
-            metadata_ints = max(metadata_ints, tensor.numel())
-        int32 = {"dtype": torch.int32, "device": backend.device}
+    def _allocate_kernel_metadata(self, backend, *, seed: ForwardMetadata) -> None:
+        # Capture must preserve each producer's ABI width independently.
         self.kernel_metadata = {
-            key: torch.zeros(metadata_ints, **int32) for key in keys
+            key: torch.zeros(tensor.numel(), dtype=torch.int32, device=backend.device)
+            for key, tensor in seed.kernel_metadata.items()
         }
 
     def _neutralize_sequence_scalars(self) -> None:
@@ -338,7 +327,7 @@ class Dsv4PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             )
             self.c128_page_table = torch.zeros((max_reqs, groups), **int32)
 
-        self._allocate_kernel_metadata(backend, seed=seed, keys=_KERNEL_METADATA_KEYS)
+        self._allocate_kernel_metadata(backend, seed=seed)
 
         for ratio in self.ratios:
             pool = backend._dsv4_state_pools_by_ratio[ratio]
@@ -531,13 +520,12 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
 
         self.cycle_state_block_table = torch.zeros(max_reqs, **int32)
 
-        keys = tuple(seed.kernel_metadata)
-        if not keys:
+        if not seed.kernel_metadata:
             raise RuntimeError(
                 "DSV4.1 prefill graph capture has no kernel metadata; the eager "
                 "V4.1 metadata builder must run before allocation"
             )
-        self._allocate_kernel_metadata(backend, seed=seed, keys=keys)
+        self._allocate_kernel_metadata(backend, seed=seed)
 
     def _fill_rows(
         self,

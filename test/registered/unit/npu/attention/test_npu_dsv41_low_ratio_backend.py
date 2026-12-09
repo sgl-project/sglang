@@ -2527,8 +2527,10 @@ class TestV41PrefillGraphMetadata(unittest.TestCase):
         self.assertIs(seed.dsv41_win_sparse_indices, state.win_sparse_indices)
         self.assertIs(seed.dsv4_prefill_graph_state, state)
         self.assertIs(seed.kernel_metadata, state.kernel_metadata)
-        self.assertEqual(set(state.kernel_metadata), set(_v41_kernel_metadata()))
-        self.assertTrue(all(t.numel() >= 1024 for t in state.kernel_metadata.values()))
+        self.assertEqual(
+            {key: tensor.shape for key, tensor in state.kernel_metadata.items()},
+            {key: tensor.shape for key, tensor in _v41_kernel_metadata().items()},
+        )
         self.assertIsNone(seed.c1_topk_indices)
         self.assertIsNone(seed.dsv41_candidate_blocks)
         # The generation contracts are exclusive: no V4 c4/c128 fields or
