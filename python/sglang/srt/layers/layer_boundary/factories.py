@@ -17,7 +17,6 @@ from sglang.srt.layers.layer_boundary.adapters.overlap import (
     resolve_exit_rows,
     tbo_exit_rows,
 )
-from sglang.srt.layers.layer_boundary.boundary import _cp_moves
 from sglang.srt.layers.layer_boundary.construction import _bind_stage
 from sglang.srt.layers.layer_boundary.contracts import (
     BatchVariant,
@@ -31,15 +30,16 @@ from sglang.srt.layers.layer_boundary.contracts import (
 )
 from sglang.srt.layers.layer_boundary.facts import facts_of
 from sglang.srt.layers.layer_boundary.layout import (
+    CpTransportPolicy,
     Layout,
     SumGroup,
     TokenAxis,
-    _cp_gathers_over_attn_cp,
     _prefill_cp_shards_tokens,
     batches_are_unpadded,
     input_scattered_configured,
     is_dense_ffn_fully_dp,
     moe_gathers_over_moe_cp,
+    resolve_cp_transport_policy,
     token_axis_sizes,
 )
 from sglang.srt.layers.layer_boundary.output import OutputTransform, SumImplementation
@@ -62,14 +62,16 @@ from sglang.srt.runtime_context import get_exec, get_parallel
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
 
 
-def _reject_unsupported_cp_moe(moe_on_local_rows: bool, cp_shards: bool) -> None:
+def _reject_unsupported_cp_moe(
+    moe_on_local_rows: bool, cp_shards: bool, cp_policy: CpTransportPolicy
+) -> None:
     """A MoE layer under attention CP whose tokens the steps cannot bring
     to it: under a prefill CP, one dispatched per DP shard under attention DP
     and GQA CP, and one on the TP group whose data-parallel groups are the CP
     ranks under DSA or MLA CP; and under attention DP, one on the TP group
     whose data-parallel groups are the CP ranks."""
     parallel = get_parallel()
-    gqa = not _cp_gathers_over_attn_cp()
+    gqa = cp_policy is CpTransportPolicy.MOE_CP_PADDED
     if moe_on_local_rows:
         if cp_shards and gqa and parallel.attn_dp_size > 1:
             raise NotImplementedError(
@@ -134,6 +136,7 @@ def _resolve_ffn(
     variant,
     *,
     sparse,
+    cp_policy,
     terminal=False,
     output_transform=None,
     read=NORM_READOUT,
@@ -183,7 +186,7 @@ def _resolve_ffn(
         sparse
         and parallel.attn_cp_size > 1
         and parallel.moe_dp_size == parallel.attn_cp_size
-        and not _cp_gathers_over_attn_cp()
+        and cp_policy is CpTransportPolicy.MOE_CP_PADDED
     )
     # Over attention TP, short of the full TP group: the FFN owes only the
     # attention-TP sum, and nothing moves over DP.
@@ -231,7 +234,7 @@ def _resolve_ffn(
             residual,
             returned,
         )
-    if cp_shards and _cp_moves().reduce_scatter is not None:
+    if cp_shards and cp_policy.return_sum is not None:
         may_leave = variant is not BatchVariant.CONTEXT_PARALLEL
         may_scatter = True
     elif cp_shards or parallel.attn_dp_size > 1:
@@ -587,7 +590,7 @@ def declare_ffn(
     )
 
 
-def _reject_unsupported(stage):
+def _reject_unsupported(stage, cp_policy):
     """Reject a stage whose declared capabilities this parallel configuration
     cannot bind, naming the combination. The rejections that depend on the
     rows of one edge are made where that edge binds (``_bind_stage``)."""
@@ -596,7 +599,7 @@ def _reject_unsupported(stage):
         # CP-TP group sharing is the MoE-CP gather MHC has been run with.
         if (
             stage.sparse
-            and moe_gathers_over_moe_cp()
+            and moe_gathers_over_moe_cp(cp_policy)
             and not parallel.enable_cp_tp_group_sharing
         ):
             raise NotImplementedError(
@@ -612,6 +615,7 @@ def _reject_unsupported(stage):
         _reject_unsupported_cp_moe(
             _ffn_on_rank_rows(stage.sparse, stage.dense_tp_size),
             _prefill_cp_shards_tokens(),
+            cp_policy,
         )
 
 
@@ -673,11 +677,14 @@ def _custom_sum(stage, variant, group):
     return stage.sum_impl if group is not None and get_parallel().tp_size > 1 else None
 
 
-def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
+def _resolve_stage(
+    stage, variant, arrival, following=None, *, cp_policy, final_read=None
+):
     """``stage``'s data flow for ``variant``, given what arrives at its entry
     and the stage after it (None when it ends the stack or a branch)."""
     axes, attention, local, full = _row_layouts(variant)
-    _reject_unsupported(stage)
+    _reject_unsupported(stage, cp_policy)
+    rows = None
     if stage.row_transport is not None:
         if (
             stage.sum_impl is not None
@@ -698,13 +705,28 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
             raise NotImplementedError(
                 "operand transport does not support this batch variant"
             ) from None
+    if rows is not None:
         if rows.group is not None and not isinstance(rows.group, SumGroup):
             raise TypeError("operand transport requires a declared SumGroup")
         if rows.decode_group is not None and not isinstance(
             rows.decode_group, SumGroup
         ):
             raise TypeError("operand transport requires a declared decode SumGroup")
-        if rows.source != arrival.produced.layout or rows.returned != rows.source:
+        # A full-TP attention leaves its CP sum on gathered rows; the entry
+        # completes it onto the source residual's CP rows before binding.
+        cp_sum_to_source = (
+            variant is BatchVariant.CONTEXT_PARALLEL
+            and arrival.produced.always_partial
+            and cp_policy.return_sum is not None
+            and arrival.produced.group is cp_policy.return_sum
+            and arrival.residual == rows.source
+            and TokenAxis.ATTN_CP in rows.source.sharded
+            and arrival.produced.layout
+            == Layout(rows.source.sharded - {TokenAxis.ATTN_CP})
+        )
+        if (
+            rows.source != arrival.produced.layout and not cp_sum_to_source
+        ) or rows.returned != rows.source:
             raise NotImplementedError("compute transport must return its source rows")
         declaration = StageContract(
             InputContract(rows.source, read=stage.read),
@@ -715,6 +737,7 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
         declaration, residual, returned = _resolve_ffn(
             variant,
             sparse=stage.sparse,
+            cp_policy=cp_policy,
             terminal=stage.terminal,
             output_transform=stage.output_transform,
             read=stage.read,
@@ -867,7 +890,7 @@ def _arrival(producer, flow, variant):
     )
 
 
-def _entry_edge(stage, flow, variant):
+def _entry_edge(stage, flow, variant, cp_policy):
     """The edge into ``stage`` as its entry binds it."""
     arrival = flow.arrival
     joins = (
@@ -884,10 +907,11 @@ def _entry_edge(stage, flow, variant):
         residual_joins_sum=joins,
         arriving_plain_add=arrival.plain_add,
         arrives_written=arrival.written,
+        cp_policy=cp_policy if variant is BatchVariant.CONTEXT_PARALLEL else None,
     )
 
 
-def _exit_edge(stage, flow, entry):
+def _exit_edge(stage, flow, entry, variant, cp_policy):
     """The edge out of ``stage`` as its exit binds it. An attention that always
     leaves its sum has no exit: its edge is its consumer's entry edge, when
     there is a consumer."""
@@ -897,7 +921,11 @@ def _exit_edge(stage, flow, entry):
     ):
         return entry
     return EdgeContract(
-        flow.contract.output, InputContract(flow.returned), flow.during, flow.returned
+        flow.contract.output,
+        InputContract(flow.returned),
+        flow.during,
+        flow.returned,
+        cp_policy=cp_policy if variant is BatchVariant.CONTEXT_PARALLEL else None,
     )
 
 
@@ -930,7 +958,10 @@ def _connect_line(
     needs_unpadded = any(
         stage is not None
         and (
-            stage.row_transport is not None
+            (
+                stage.row_transport is not None
+                and stage.row_transport.rows.get(BatchVariant.UNPADDED) is not None
+            )
             or (
                 stage.kind is StageKind.FFN
                 and _ffn_on_rank_rows(stage.sparse, stage.dense_tp_size)
@@ -944,6 +975,8 @@ def _connect_line(
         if variant is not BatchVariant.UNPADDED or needs_unpadded
     )
 
+    cp_policy = resolve_cp_transport_policy()
+
     def resolve(position, stage, arrivals, following=None):
         try:
             return {
@@ -952,6 +985,7 @@ def _connect_line(
                     v,
                     arrivals[v],
                     following,
+                    cp_policy=cp_policy,
                     final_read=final_read if stage.terminal else None,
                 )
                 for v in variants
@@ -993,7 +1027,7 @@ def _connect_line(
     if after is not None:
         flows.append(resolve(len(line) - 1, after, arrivals))
     entries = [
-        {v: _entry_edge(stage, flow[v], v) for v in variants}
+        {v: _entry_edge(stage, flow[v], v, cp_policy) for v in variants}
         for stage, flow in zip([*line, after], flows)
     ]
     connections = [StageConnection(before, line[0], {}, entries[0])]
@@ -1005,7 +1039,9 @@ def _connect_line(
                 stage,
                 consumer,
                 {
-                    v: _exit_edge(stage, flows[position][v], following.get(v))
+                    v: _exit_edge(
+                        stage, flows[position][v], following.get(v), v, cp_policy
+                    )
                     for v in variants
                 },
                 following,
@@ -1248,8 +1284,6 @@ def connect_layer_line(declarations, origins, *, previous, following, final_read
         line[-1] = _handed_off(line[-1])
     line = _return_before_trailing_attention(line)
     if following is None:
-        # Without a stage on a later rank, the last one ends the model's stack,
-        # read by the final read.
         line[-1] = _ended(replace(line[-1], terminal=True), final_read)
     producer = facts_of(_handed_off(previous))
     chained = []
