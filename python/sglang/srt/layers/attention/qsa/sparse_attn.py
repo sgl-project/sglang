@@ -1,6 +1,5 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
-import functools
 from typing import Optional
 
 import torch
@@ -24,36 +23,12 @@ _L20_CONFIGS = [
     (512, (32, 4, 2)),
     (float("inf"), (16, 1, 2)),
 ]
-# SM100+ (Blackwell): for 1-byte FP8 K/V caches on large prefill batches,
-# 3 pipeline stages fit in shared memory at high occupancy and hide HBM gather
-# latency (-12.7% on B300). Smaller buckets keep _L20_CONFIGS verbatim; 2-byte
-# BF16/FP16 K/V, pre-Blackwell GPUs, and packed decode keep their original tables.
-_SM100_FP8_PREFILL_CONFIGS = [
-    (32, (32, 8, 2)),
-    (64, (64, 8, 2)),
-    (128, (64, 4, 2)),
-    (512, (32, 4, 2)),
-    (float("inf"), (16, 1, 3)),
-]
 
 
-@functools.lru_cache(maxsize=2)
-def _prefill_config_table(is_fp8: bool = False):
-    if not torch.cuda.is_available():
-        return _L20_CONFIGS
-    if (
-        is_fp8
-        and torch.version.hip is None
-        and torch.cuda.get_device_capability(0) >= (10, 0)
-    ):
-        return _SM100_FP8_PREFILL_CONFIGS
-    return _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
-
-
-def _get_best_config(total_q: int, *, is_fp8: bool = False):
+def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
-    table = _prefill_config_table(is_fp8=is_fp8)
+    table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
     return next(cfg for limit, cfg in table if total_q <= limit)
 
 
@@ -158,7 +133,7 @@ def sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen_k, indices, cu_seqlens, 
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q, is_fp8=k.element_size() == 1)
+    block_n, warps, stages = _get_best_config(total_q)
     out = torch.empty_like(q)
     _sparse_gqa_prefill[(max_seqlen_k, (cu_seqlens.shape[0] - 1) * num_kv_heads)](
         q,
@@ -421,7 +396,7 @@ def sparse_gqa_fwd_interface_triton_ck(
         # Host sync; callers that know the longest entry pass it instead.
         max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q, is_fp8=k.element_size() == 1)
+    block_n, warps, stages = _get_best_config(total_q)
     out = torch.empty_like(q)
     _sparse_gqa_chunk_prefill[(max_q, (cu_q.shape[0] - 1) * num_kv_heads)](
         q,
@@ -514,7 +489,7 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
     return out
 
 
-@triton.jit(do_not_specialize=["slot_rows", "st_m"])
+@triton.jit
 def _resolve_prefill_slots(
     indices,
     slots,
@@ -775,12 +750,6 @@ def sparse_gqa_paged_prefill_triton(
     The slots are resolved in a pass of their own: looking them up inside the
     attention loop puts a second dependent load in front of every K/V load and
     made the kernel 1.5x slower."""
-    if k_cache.ndim != 3 or v_cache.ndim != 3:
-        raise ValueError(
-            "sparse_gqa_paged_prefill_triton requires a 3D NHD KV cache "
-            f"(slots, kv_heads, head_dim); got k={tuple(k_cache.shape)}, "
-            f"v={tuple(v_cache.shape)} (HND layout is not supported)."
-        )
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -819,9 +788,7 @@ def sparse_gqa_paged_prefill_triton(
             max_q=max_q,
         )
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(
-        total_q, is_fp8=k_cache.element_size() == 1
-    )
+    block_n, warps, stages = _get_best_config(total_q)
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
         q,
         k_cache,
@@ -861,7 +828,7 @@ def sparse_gqa_paged_prefill_triton(
 
 
 @triton.jit
-def _fa2_valid_counts(
+def _topk_valid_counts(
     seq_lens,
     indices,
     counts,
@@ -896,7 +863,7 @@ def qwen_sparse_fa2_cu_seqlens_triton(
     block_b = block_b or triton.next_power_of_2(batch)
     # One request per program: Triton caps a tile at 1M elements,
     # which [next_pow2(topk), next_pow2(batch)] exceeds at topk=2051, batch=512.
-    _fa2_valid_counts[(batch,)](
+    _topk_valid_counts[(batch,)](
         seq_lens,
         indices,
         counts,
@@ -988,7 +955,7 @@ def _compact_kv(
 
 def qwen_sparse_valid_counts_triton(seq_lens, indices, counts, batch, topk):
     """Valid-count pass alone, without the packed cu_seqlens prefix sum."""
-    _fa2_valid_counts[(batch,)](
+    _topk_valid_counts[(batch,)](
         seq_lens,
         indices,
         counts,
@@ -1056,9 +1023,87 @@ def qwen_sparse_kv_extraction_compact_triton(
     )
 
 
+@triton.jit
+def _fa3_page_table(
+    req_to_token,
+    req_indices,
+    indices,
+    seq_lens,
+    page_table,
+    cache_seqlens,
+    topk,
+    width,
+    req_stride,
+    idx_stride,
+    table_stride,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    length = tl.load(seq_lens + row)
+    req = tl.load(req_indices + row).to(tl.int64)
+    positions = tl.load(
+        indices + row.to(tl.int64) * idx_stride + cols, mask=cols < topk, other=-1
+    )
+    valid = (positions >= 0) & (positions < length)
+    valid_i32 = valid.to(tl.int32)
+    count = tl.sum(valid_i32, axis=0)
+    slots = tl.load(
+        req_to_token + req * req_stride + tl.where(valid, positions, 0),
+        mask=valid,
+        other=0,
+    )
+    table_row = page_table + row.to(tl.int64) * table_stride
+    tl.store(table_row + tl.cumsum(valid_i32, axis=0) - 1, slots, mask=valid)
+    tl.store(
+        table_row + cols, tl.zeros_like(slots), mask=(cols >= count) & (cols < width)
+    )
+    tl.store(cache_seqlens + row, count)
+
+
+def qwen_sparse_fa3_page_table_triton(
+    req_to_token: torch.Tensor,
+    req_indices: torch.Tensor,
+    indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+) -> None:
+    """Page table for FA3 paged attention with page size 1 over the KV pool.
+
+    ``indices`` int32 ``[rows, topk]`` holds request-relative positions; entry
+    ``p`` of row ``r`` is valid when ``0 <= p < seq_lens[r]``. Row ``r`` of
+    ``page_table`` (int32 ``[rows, width >= topk]``) receives the pool slots
+    ``req_to_token[req_indices[r], p]`` of its valid entries, compacted in order,
+    then zeros up to ``width``; ``cache_seqlens[r]`` (int32) receives the count.
+    Unlike the packed path, valid entries need not be contiguous.
+    """
+    rows, topk = indices.shape
+    width = page_table.shape[1]
+    assert width >= topk and page_table.stride(1) == 1 and indices.stride(1) == 1
+    if rows == 0:
+        return
+    _fa3_page_table[(rows,)](
+        req_to_token,
+        req_indices,
+        indices,
+        seq_lens,
+        page_table,
+        cache_seqlens,
+        topk,
+        width,
+        req_to_token.stride(0),
+        indices.stride(0),
+        page_table.stride(0),
+        BLOCK=triton.next_power_of_2(width),
+        num_warps=8,
+    )
+
+
 __all__ = [
     "pack_qsa_prefill_kv",
     "qwen_sparse_fa2_cu_seqlens_triton",
+    "qwen_sparse_fa3_page_table_triton",
     "qwen_sparse_valid_counts_triton",
     "qwen_sparse_kv_extraction_compact_triton",
     "sparse_gqa_fwd_interface_triton",

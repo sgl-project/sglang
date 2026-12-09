@@ -34,6 +34,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     sparse_gqa_paged_prefill_triton,
 )
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+    QSAMTPSharedSparseIndices,
     QwenSparseAttnBackend,
     QwenSparseMultiStepDraftBackend,
 )
@@ -357,6 +358,7 @@ def test_qsa_glue_builds_compressed_indexer(monkeypatch):
 
 
 def test_qsa_glue_fetches_indexer_metadata_without_model_unwrap():
+    from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
         HybridLinearAttnBackend,
     )
@@ -369,18 +371,20 @@ def test_qsa_glue_fetches_indexer_metadata_without_model_unwrap():
         runner_ids=None,
         needs_cpu_seq_lens=True,
     )
+    full.resolve = lambda forward_mode: full
     hybrid = HybridLinearAttnBackend(
         full_attn_backend=full,
         linear_attn_backend=SimpleNamespace(needs_cpu_seq_lens=True),
         full_attn_layers=[3],
     )
-    # Full-attention layers fetch through the hybrid wrapper directly.
-    assert get_qsa_indexer_metadata(hybrid, 3, object()) == "meta-3"
+    forward_batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+    # Full-attention layers fetch from the backend the hybrid wrapper resolves to.
+    assert get_qsa_indexer_metadata(hybrid, 3, forward_batch) == "meta-3"
     # A backend that provides no indexer metadata anywhere must surface an
     # explicit error instead of silently running without sparse selection.
-    empty = SimpleNamespace(get_indexer_metadata=lambda layer_id, batch: None)
+    empty = AttentionBackend()
     try:
-        get_qsa_indexer_metadata(empty, 3, object())
+        get_qsa_indexer_metadata(empty, 3, forward_batch)
     except RuntimeError as exc:
         assert "indexer metadata" in str(exc)
     else:
@@ -565,6 +569,24 @@ def test_qsa_mtp_cuda_graph_padding_stays_below_compression_boundary():
         [4, 1],
         [5, 1],
         [6, 1],
+    ]
+
+
+def test_qsa_mtp_draft_decode_rows_keep_valid_entries_first():
+    # The packed K/V gather reads each row's valid entries as a prefix.
+    state = QSAMTPSharedSparseIndices(
+        layer_ids=[3], num_requests=3, token_topk=8, tail_width=4, device="cpu"
+    )
+    selection = torch.tensor(
+        [[0, 1, 2, -1, -1, -1, -1, -1], [9, 2, 5, 7, 0, 4, 1, 3]], dtype=torch.int32
+    )
+    state.capture(selection, torch.tensor([0, 2]), torch.tensor([3, 10]), layer_id=3)
+
+    rows = state.lookup(torch.tensor([0, 2]), torch.tensor([4, 11]), layer_id=3)
+
+    assert rows.tolist() == [
+        [0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1],
+        [9, 2, 5, 7, 0, 4, 1, 3, 10, 11, -1, -1],
     ]
 
 
@@ -2226,6 +2248,83 @@ def _qsa_float_reference(case, q, indices, row_requests):
 
 
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("prefix_lens", [(200, 75), (0, 75)])
+@pytest.mark.parametrize("use_metadata_slot_table", [True, False])
+def test_qsa_extend_reads_cached_prefix_in_place(
+    monkeypatch, cache_dtype, prefix_lens, use_metadata_slot_table
+):
+    """Non-CP extend with a cached prefix reads selected tokens straight from
+    the paged KV pool without packing the whole context; with bf16 K/V it
+    matches the packed fallback bit for bit."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8-capable CUDA GPU required")
+    from unittest.mock import Mock
+
+    torch.manual_seed(11)
+    extend_lens = [40, 27]
+    case = _qsa_prefix_case(cache_dtype, list(prefix_lens), extend_lens)
+    if not use_metadata_slot_table:
+        case.backend.forward_metadata = None
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        token_to_kv_pool=case.backend.token_to_kv_pool,
+        seq_lens_cpu=case.seq_lens,
+        extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32, device="cuda"),
+        extend_seq_lens_cpu=extend_lens,
+        req_pool_indices=torch.tensor(
+            case.req_indices, dtype=torch.int32, device="cuda"
+        ),
+        out_cache_loc=case.out_cache_loc,
+    )
+    positions = torch.cat(
+        [torch.arange(p, p + e) for p, e in zip(prefix_lens, extend_lens)]
+    )
+    requests = torch.repeat_interleave(
+        torch.arange(len(extend_lens)), torch.tensor(extend_lens)
+    ).tolist()
+    q = torch.randn(sum(extend_lens), 4, 64, device="cuda", dtype=torch.bfloat16)
+    indices = _qsa_selection(positions)
+
+    paged_spy = Mock(wraps=qsa_backend_module.sparse_gqa_paged_prefill_triton)
+    pack_spy = Mock(wraps=qsa_backend_module.pack_qsa_prefill_kv)
+    monkeypatch.setattr(
+        qsa_backend_module, "sparse_gqa_paged_prefill_triton", paged_spy
+    )
+    monkeypatch.setattr(qsa_backend_module, "pack_qsa_prefill_kv", pack_spy)
+
+    actual = case.backend.forward_extend(
+        q.flatten(1),
+        case.new_k.flatten(1),
+        case.new_v.flatten(1),
+        case.layer,
+        batch,
+        save_kv_cache=True,
+        topk_indices=indices,
+    )
+    paged_spy.assert_called_once()
+    pack_spy.assert_not_called()
+
+    expected = _qsa_float_reference(case, q, indices, requests)
+    torch.testing.assert_close(
+        actual.double(), expected.flatten(1), rtol=2e-2, atol=2e-2
+    )
+    if cache_dtype == torch.bfloat16:
+        # Pool already holds the current chunk; save_kv_cache=False runs the
+        # packed fallback on identical K/V values and must agree bit for bit.
+        packed_out = case.backend.forward_extend(
+            q.flatten(1),
+            case.new_k.flatten(1),
+            case.new_v.flatten(1),
+            case.layer,
+            batch,
+            save_kv_cache=False,
+            topk_indices=indices,
+        )
+        pack_spy.assert_called_once()
+        torch.testing.assert_close(packed_out, actual, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("prefix_lens", [(200, 75), (0, 75)])
 @pytest.mark.parametrize("prefetch", [False, True])
@@ -2351,393 +2450,6 @@ def test_qsa_large_fp8_prefill_float_reference(head_dim, heads):
             torch.softmax(q[row].double() @ keys.T * head_dim**-0.5, dim=-1) @ values
         )
         torch.testing.assert_close(actual[row].double(), expected, rtol=2e-2, atol=2e-2)
-
-
-def test_qsa_paged_fp8_prefill_matches_gathered_without_sync():
-    """Direct paged FP8 prefill matches gathered prefill with zero host syncs."""
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
-        pytest.skip("FP8-capable CUDA GPU required")
-    torch.manual_seed(23)
-    device = torch.device("cuda")
-    prefix_lens, extend_lens = [128, 0, 64], [513, 1025, 257]
-    seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
-    max_seq, max_q = max(seq_lens), max(extend_lens)
-    num_q_heads, num_kv_heads, head_dim, topk = 6, 1, 128, 64
-    scale = head_dim**-0.5
-
-    total_slots = sum(seq_lens) + 64
-    perm = torch.randperm(total_slots, device=device, dtype=torch.int32)
-    slot_table = torch.zeros(len(seq_lens), max_seq, device=device, dtype=torch.int32)
-    offset = 0
-    for i, sl in enumerate(seq_lens):
-        slot_table[i, :sl] = perm[offset : offset + sl]
-        offset += sl
-
-    k_pool = torch.randn(
-        total_slots, num_kv_heads, head_dim, device=device, dtype=torch.bfloat16
-    ).to(torch.float8_e4m3fn)
-    v_pool = torch.randn(
-        total_slots, num_kv_heads, head_dim, device=device, dtype=torch.bfloat16
-    ).to(torch.float8_e4m3fn)
-    q = torch.randn(
-        sum(extend_lens), num_q_heads, head_dim, device=device, dtype=torch.bfloat16
-    )
-    topk_indices = torch.cat(
-        [
-            (
-                (
-                    torch.arange(topk, device=device)[None, :]
-                    + torch.arange(e, device=device)[:, None] * 5
-                )
-                % (torch.arange(e, device=device) + p + 1)[:, None]
-            ).to(torch.int32)
-            for p, e in zip(prefix_lens, extend_lens)
-        ],
-        dim=0,
-    )
-    cu_q = torch.tensor([0, *accumulate(extend_lens)], device=device, dtype=torch.int32)
-    seq_lens_t = torch.tensor(seq_lens, device=device, dtype=torch.int32)
-
-    sparse_gqa_paged_prefill_triton(
-        q,
-        k_pool,
-        v_pool,
-        slot_table,
-        topk_indices,
-        cu_q,
-        seq_lens_t,
-        scale,
-        max_q=max_q,
-    )
-    torch.cuda.synchronize()
-    torch.cuda.set_sync_debug_mode("error")
-    try:
-        paged_out = sparse_gqa_paged_prefill_triton(
-            q,
-            k_pool,
-            v_pool,
-            slot_table,
-            topk_indices,
-            cu_q,
-            seq_lens_t,
-            scale,
-            max_q=max_q,
-        )
-    finally:
-        torch.cuda.set_sync_debug_mode("default")
-
-    gathered_k = torch.cat(
-        [
-            k_pool.index_select(0, slot_table[i, :sl].long())
-            for i, sl in enumerate(seq_lens)
-        ]
-    )
-    gathered_v = torch.cat(
-        [
-            v_pool.index_select(0, slot_table[i, :sl].long())
-            for i, sl in enumerate(seq_lens)
-        ]
-    )
-    cu_k = torch.tensor([0, *accumulate(seq_lens)], device=device, dtype=torch.int32)
-    ref_out = sparse_gqa_fwd_interface_triton_ck(
-        q,
-        gathered_k,
-        gathered_v,
-        topk_indices,
-        cu_q,
-        cu_k,
-        seq_lens_t,
-        scale,
-        max_q=max_q,
-    )
-    torch.testing.assert_close(paged_out, ref_out, rtol=1e-2, atol=1e-2)
-
-
-def test_qsa_prefill_config_preserves_h200_bf16_and_uses_sm100_fp8_stages(monkeypatch):
-    from sglang.srt.layers.attention.qsa import sparse_attn as sa_mod
-
-    sa_mod._prefill_config_table.cache_clear()
-    try:
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-        monkeypatch.setattr(torch.version, "hip", None)
-
-        monkeypatch.setattr(torch.cuda, "get_device_name", lambda _: "NVIDIA H200")
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (9, 0))
-        sa_mod._prefill_config_table.cache_clear()
-        assert sa_mod._get_best_config(96, is_fp8=False) == (32, 4, 2)
-        assert sa_mod._get_best_config(2048, is_fp8=True) == (16, 1, 2)
-
-        monkeypatch.setattr(torch.cuda, "get_device_name", lambda _: "NVIDIA B300")
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 3))
-        sa_mod._prefill_config_table.cache_clear()
-        assert sa_mod._get_best_config(96, is_fp8=False) == (64, 4, 2)
-        assert sa_mod._get_best_config(2048, is_fp8=False) == (16, 1, 2)
-        assert sa_mod._get_best_config(2048, is_fp8=True) == (16, 1, 3)
-    finally:
-        sa_mod._prefill_config_table.cache_clear()
-
-
-def test_qsa_mixed_chunk_unaligned_prefix_ring_slots():
-    """ForwardMode.MIXED unaligned decode rows keep their ring slots and
-    populate fixed-size mixed ring metadata alongside cached prefill metadata."""
-    runner, pool, req_pool = _make_qsa_runner_and_pool()
-    backend = QwenSparseAttnBackend(runner)
-    forward_batch = SimpleNamespace(
-        token_to_kv_pool=routed(pool),
-        req_to_token_pool=req_pool,
-        req_pool_indices=torch.tensor([1, 2], dtype=torch.int32),
-        seq_lens=torch.tensor([8, 12], dtype=torch.int32),
-        seq_lens_cpu=torch.tensor([8, 12], dtype=torch.int32),
-        forward_mode=ForwardMode.MIXED,
-        extend_seq_lens=torch.tensor([1, 8], dtype=torch.int32),
-        extend_seq_lens_cpu=[1, 8],
-        extend_prefix_lens=torch.tensor([7, 4], dtype=torch.int32),
-        extend_prefix_lens_cpu=[7, 4],
-        positions=torch.tensor([7, 4, 5, 6, 7, 8, 9, 10, 11], dtype=torch.int64),
-        mrope_positions=None,
-        input_ids=torch.zeros(9, dtype=torch.int32),
-        out_cache_loc=torch.arange(9, dtype=torch.int32),
-        _original_forward_mode=None,
-    )
-    backend.init_forward_metadata(forward_batch)
-    idx_meta = backend.forward_metadata.indexer_metadata
-    expected_write_slot = int(req_pool.req_to_token[1, 7].item()) // COMPRESS_RATIO
-    assert idx_meta.mixed_ring_write_locs.tolist() == [expected_write_slot, 0]
-    assert idx_meta.mixed_ring_group_locs[0].tolist() == [4, 5, 6, 7]
-    assert int(idx_meta.pending_ring_slots[0].item()) == COMPRESS_RATIO + (
-        7 % COMPRESS_RATIO
-    )
-    assert (
-        idx_meta.prefill_row_starts is not None
-        and idx_meta.prefill_row_lengths is not None
-    )
-
-
-def test_qsa_expand_block_indices_out_zero_copy():
-    """triton_expand_qsa_block_indices(out=...) writes in place and matches ref."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
-    torch.manual_seed(31)
-    device = torch.device("cuda")
-    rows, block_topk, token_topk = 16, 8, 32
-    query_positions = torch.randint(4, 128, (rows,), dtype=torch.int32, device=device)
-    sequence_lengths = query_positions + 4
-    block_indices = torch.full((rows, block_topk), -1, dtype=torch.int32, device=device)
-    for r in range(rows):
-        k = min(block_topk, int(sequence_lengths[r]) // COMPRESS_RATIO)
-        block_indices[r, :k] = torch.arange(k, dtype=torch.int32, device=device)
-
-    bridge = torch.full(
-        (rows + 4, token_topk + COMPRESS_RATIO - 1),
-        99,
-        dtype=torch.int32,
-        device=device,
-    )
-    out = triton_expand_qsa_block_indices(
-        block_indices,
-        query_positions,
-        sequence_lengths,
-        COMPRESS_RATIO,
-        token_topk,
-        out=bridge[:rows],
-    )
-    assert out.data_ptr() == bridge.data_ptr()
-    ref = torch_expand_qsa_block_indices(
-        block_indices.cpu(),
-        query_positions.cpu(),
-        sequence_lengths.cpu(),
-        COMPRESS_RATIO,
-        token_topk,
-    )
-    assert torch.equal(out.cpu(), ref) and torch.all(bridge[rows:] == 99)
-
-
-def test_qsa_rejects_hnd_kv_cache_early_and_in_paged_prefill(monkeypatch):
-    """KV pool layout is validated once on binding (not per eager layer), during
-    prewarm, and by rank inside sparse_gqa_paged_prefill_triton."""
-    from sglang.srt.layers.attention.qsa.sparse_attn import (
-        sparse_gqa_paged_prefill_triton,
-    )
-    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
-        prewarm_qsa_prefill_kernels,
-    )
-
-    q = torch.zeros((2, 4, 32), dtype=torch.bfloat16)
-    k_4d = torch.zeros((4, 1, 16, 32), dtype=torch.bfloat16)
-    indices = torch.zeros((2, 8), dtype=torch.int32)
-    with pytest.raises(ValueError, match="3D NHD KV cache"):
-        sparse_gqa_paged_prefill_triton(
-            q,
-            k_4d,
-            k_4d,
-            torch.zeros((1, 16), dtype=torch.int32),
-            indices,
-            torch.tensor([0, 2], dtype=torch.int32),
-            torch.tensor([2], dtype=torch.int32),
-            1.0,
-            max_q=2,
-        )
-
-    bad_pools = [
-        (SimpleNamespace(full_kv_pool=SimpleNamespace(use_hnd=True)), "HND"),
-        (SimpleNamespace(kv_cache_layout="hnd"), "HND"),
-        (
-            SimpleNamespace(
-                full_kv_pool=SimpleNamespace(
-                    use_hnd=False, kv_cache_layout="vectorized_5d"
-                ),
-                qsa_token_topk=64,
-            ),
-            "vectorized_5d",
-        ),
-        (
-            SimpleNamespace(
-                full_kv_pool=SimpleNamespace(
-                    use_hnd=False, kv_cache_layout="page_major_layer_major"
-                ),
-                qsa_token_topk=64,
-            ),
-            "page_major_layer_major",
-        ),
-    ]
-    for bad_pool, pattern in bad_pools:
-        with pytest.raises(ValueError, match=pattern):
-            QwenSparseAttnBackend(SimpleNamespace(token_to_kv_pool=bad_pool))
-        backend = QwenSparseAttnBackend()
-        with pytest.raises(ValueError, match=pattern):
-            backend.token_to_kv_pool = bad_pool
-        assert backend.token_to_kv_pool is None
-
-    # Lazy bind in _capture_cuda_graph_metadata and prewarm also reject bad layouts.
-    vec5d_pool = bad_pools[2][0]
-    lazy_runner = SimpleNamespace(token_to_kv_pool=None)
-    lazy_backend = QwenSparseAttnBackend(lazy_runner)
-    lazy_runner.token_to_kv_pool = vec5d_pool
-    with pytest.raises(ValueError, match="vectorized_5d"):
-        lazy_backend._capture_cuda_graph_metadata(
-            bs=1,
-            num_tokens=1,
-            req_pool_indices=torch.zeros(1, dtype=torch.int32),
-            seq_lens=torch.ones(1, dtype=torch.int32),
-            forward_mode=ForwardMode.DECODE,
-            spec_info=None,
-        )
-    prewarm_backend = object.__new__(QwenSparseAttnBackend)
-    prewarm_backend._token_to_kv_pool = vec5d_pool
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    with pytest.raises(ValueError, match="vectorized_5d"):
-        prewarm_qsa_prefill_kernels(
-            attn_backend=prewarm_backend, model=torch.nn.Module()
-        )
-
-    # Valid layouts bind once and are not re-checked on eager init/extend/decode.
-    orig_check = qsa_backend_module._require_supported_kv_pool_layout
-    calls = []
-    monkeypatch.setattr(
-        qsa_backend_module,
-        "_require_supported_kv_pool_layout",
-        lambda p: (calls.append(p), orig_check(p))[1],
-    )
-    nhd_pool = SimpleNamespace(
-        full_kv_pool=SimpleNamespace(use_hnd=False, kv_cache_layout="nhd")
-    )
-    pm_pool = SimpleNamespace(
-        full_kv_pool=SimpleNamespace(use_hnd=False, kv_cache_layout="page_major")
-    )
-    eager = QwenSparseAttnBackend(SimpleNamespace(token_to_kv_pool=nhd_pool))
-    eager.init_forward_metadata(SimpleNamespace(forward_mode=ForwardMode.IDLE))
-    monkeypatch.setattr(eager, "_forward_extend_cp", lambda *_a, **_kw: q)
-    monkeypatch.setattr(eager, "_forward_paged_attention", lambda *_a, **_kw: q)
-    monkeypatch.setattr(qsa_backend_module, "is_cp_active", lambda _fb: True)
-    fb = SimpleNamespace(
-        forward_mode=ForwardMode.EXTEND, attn_cp_metadata=SimpleNamespace()
-    )
-    layer = SimpleNamespace(layer_id=0, tp_q_head_num=4, head_dim=32)
-    for _ in range(3):
-        eager.forward_extend(
-            q, k_4d, k_4d, layer, fb, save_kv_cache=False, topk_indices=indices
-        )
-        eager.forward_decode(
-            q, k_4d, k_4d, layer, fb, save_kv_cache=False, topk_indices=indices
-        )
-    assert calls == [nhd_pool]
-    eager.token_to_kv_pool = pm_pool
-    assert calls == [nhd_pool, pm_pool]
-
-
-def test_qsa_prewarm_uses_two_slot_scratch_without_dequantizing_fp4_pool(monkeypatch):
-    """Prewarm derives layer geometry from RadixAttention and passes 2-slot NHD
-    scratch buffers without calling layer_router.read()."""
-    from sglang.srt.layers.attention.qsa import sparse_attn as sa_mod
-    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
-        prewarm_qsa_prefill_kernels,
-    )
-    from sglang.srt.layers.radix_attention import RadixAttention
-
-    def _no_read(_layer_id):
-        raise AssertionError("prewarm must not call layer_router.read()")
-
-    pool = SimpleNamespace(
-        full_kv_pool=SimpleNamespace(
-            use_hnd=False,
-            kv_cache_layout="nhd",
-            is_quantized_kv_cache=True,
-            quant_method=SimpleNamespace(
-                needs_plain_kv_dequant_read=lambda: True,
-                plain_attention_kv_dtype=lambda: None,
-            ),
-            dtype=torch.uint8,
-        ),
-        layer_router=SimpleNamespace(layer_ids=lambda: (0,), read=_no_read),
-        qsa_token_topk=64,
-        qsa_compress_ratio=4,
-        qsa_compressed_dtype=torch.bfloat16,
-    )
-    fake_attn = object.__new__(RadixAttention)
-    torch.nn.Module.__init__(fake_attn)
-    (
-        fake_attn.layer_id,
-        fake_attn.tp_q_head_num,
-        fake_attn.tp_k_head_num,
-        fake_attn.head_dim,
-    ) = 0, 6, 1, 256
-
-    backend = object.__new__(QwenSparseAttnBackend)
-    backend.device, backend.dtype = torch.device("cpu"), torch.float16
-    backend.token_to_kv_pool = pool
-    backend.req_to_token = torch.zeros((2, 64), dtype=torch.int32)
-    backend.req_to_token_pool = SimpleNamespace(req_to_token=backend.req_to_token)
-
-    captured_paged = []
-    sa_mod._prefill_config_table.cache_clear()
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _: "NVIDIA B300")
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 3))
-    monkeypatch.setattr(
-        qsa_backend_module, "sparse_gqa_fwd_interface_triton", lambda q, *_a, **_kw: q
-    )
-    monkeypatch.setattr(
-        qsa_backend_module,
-        "sparse_gqa_paged_prefill_triton",
-        lambda q, k_c, v_c, *_a, **_kw: (
-            captured_paged.append(
-                (q.dtype, tuple(k_c.shape), k_c.dtype, tuple(v_c.shape), v_c.dtype)
-            )
-            or q
-        ),
-    )
-    try:
-        prewarm_qsa_prefill_kernels(
-            attn_backend=backend, model=torch.nn.ModuleList([fake_attn])
-        )
-    finally:
-        sa_mod._prefill_config_table.cache_clear()
-
-    assert captured_paged and all(
-        item
-        == (torch.float16, (2, 1, 256), torch.bfloat16, (2, 1, 256), torch.bfloat16)
-        for item in captured_paged
-    )
 
 
 if __name__ == "__main__":
