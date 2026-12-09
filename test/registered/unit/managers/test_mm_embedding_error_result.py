@@ -884,3 +884,34 @@ def test_mm_abort_restores_real_kv_and_mamba_pools(path, device):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize(
+    "indices,mask,expected",
+    [([3], [False, True], [0, 0, 0, 22]), ([1, 3], None, [0, 11, 0, 22])],
+)
+def test_uocr_relay_keeps_sampled_tokens_aligned(indices, mask, expected):
+    from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
+        UOCRDecodeGraphIO,
+    )
+    from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
+        UocrSchedulerRuntime,
+    )
+
+    graph_io = UOCRDecodeGraphIO(
+        num_rows=4, device="cpu", captured_ids=torch.empty(0, dtype=torch.long)
+    )
+    runtime = SimpleNamespace(_decode_graph_io=lambda: graph_io)
+    result = SimpleNamespace(
+        has_sampled_token_ids=True,
+        can_run_cuda_graph=False,
+        next_token_ids=torch.tensor([11, 22]),
+    )
+    UocrSchedulerRuntime.relay_result(
+        runtime,
+        SimpleNamespace(),
+        result,
+        torch.tensor(indices),
+        row_mask=torch.tensor(mask) if mask is not None else None,
+    )
+    assert graph_io.relay.tolist() == expected
