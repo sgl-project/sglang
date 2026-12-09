@@ -224,9 +224,13 @@ class _SharedPageEnvelopeHostBacking:
         return self._peer_write_gate is None or self._peer_write_gate()
 
     def retain(self, name: str) -> None:
-        if name in self._users:
-            raise RuntimeError(f"Unified host pool {name!r} is already attached.")
-        self._users.add(name)
+        with self._layout_condition:
+            while self._compacting:
+                self._layout_condition.wait()
+            self._ensure_attached()
+            if name in self._users:
+                raise RuntimeError(f"Unified host pool {name!r} is already attached.")
+            self._users.add(name)
 
     def release(self, name: str) -> None:
         with self.lock:
@@ -250,10 +254,12 @@ class _SharedPageEnvelopeHostBacking:
                 self._destroyed = True
 
     def page_buffer(self, name: str) -> torch.Tensor:
-        side = self.sides[name]
-        return self.raw[: side.page_num * side.page_bytes].view(
-            side.page_num, side.page_bytes
-        )
+        with self.lock:
+            self._ensure_attached()
+            side = self.sides[name]
+            return self.raw[: side.page_num * side.page_bytes].view(
+                side.page_num, side.page_bytes
+            )
 
     @staticmethod
     def _reserve_logical_pages(

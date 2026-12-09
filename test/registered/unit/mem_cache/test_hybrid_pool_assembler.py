@@ -705,6 +705,8 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
             "free_bytes": backing.free_bytes,
             "can_fit_many_then": lambda: backing.can_fit_many_then((), ()),
             "acquire_layout": backing.acquire_layout,
+            "retain": lambda: backing.retain(full.pool_label),
+            "page_buffer": lambda: backing.page_buffer(full.pool_label),
         }
         for operation, call in operations.items():
             with self.subTest(operation=operation):
