@@ -5,17 +5,11 @@ import os
 from importlib import metadata
 
 SIMULATOR_SERVER_ARG_OVERRIDES = {
-    # The simulator models the target deployment topology separately through
-    # sim_config.scheduler. Keep the SGLang runtime single-process so host-side
-    # simulator work is not multiplied by the modeled parallel world size.
-    "tp_size": 1,
-    "ep_size": 1,
-    "dp_size": 1,
-    "pp_size": 1,
-    "attn_cp_size": 1,
-    "dcp_size": 1,
-    "disable_overlap_schedule": True,
-    "disable_cuda_graph": True,
+    "disable_decode_cuda_graph": True,
+    "disable_prefill_cuda_graph": True,
+}
+
+CPU_ATTENTION_OVERRIDES = {
     "attention_backend": "torch_native",
     "prefill_attention_backend": "torch_native",
     "decode_attention_backend": "torch_native",
@@ -40,6 +34,18 @@ def _sglang_version() -> str:
         except metadata.PackageNotFoundError:
             continue
     return "source-checkout"
+
+
+def resolved_server_arg(server_args, name, default=None):
+    """Read the effective value of one native field without serializing ServerArgs."""
+    if callable(getattr(server_args, "resolved_dict", None)):
+        from sglang.srt.arg_groups.overrides import resolution_result
+
+        value = resolution_result(server_args, name)
+    else:
+        # Older releases resolve configuration in place on ServerArgs.
+        value = getattr(server_args, name, None)
+    return default if value is None else value
 
 
 def is_cpu_engine_enabled() -> bool:
@@ -86,7 +92,14 @@ def apply_simulator_server_args(target) -> None:
     mode = _disaggregation_mode(target)
     if mode in ("prefill", "decode"):
         validate_pd_simulation_mode()
-    overrides = dict(SIMULATOR_SERVER_ARG_OVERRIDES)
+    overrides = SIMULATOR_SERVER_ARG_OVERRIDES.copy()
+    device = (
+        target.get("device")
+        if isinstance(target, dict)
+        else getattr(target, "device", None)
+    )
+    if device == "cpu" or is_cpu_engine_enabled():
+        overrides.update(CPU_ATTENTION_OVERRIDES)
     if mode == "decode":
         overrides.update(SIMULATOR_DECODE_OVERRIDES)
 

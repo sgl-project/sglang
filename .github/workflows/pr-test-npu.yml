@@ -185,7 +185,9 @@ jobs:
         timeout-minutes: 10
         run: |
           cd test
-          python3 run_suite.py --hw npu --suite extra-a-test-npu
+          python3 run_suite.py --hw npu --suite extra-a-test-npu \
+            --fork-worker-batch-size 20 \
+            --fork-worker-preload transformers.models.llama.modeling_llama sglang.srt.layers.quantization sglang.test.test_utils
 
   # Coverage-mode-only counterpart of the extra-a PR gate above. Stays on
   # ubuntu-latest like the gate (its UTs mock the NPU stack and need a CPU
