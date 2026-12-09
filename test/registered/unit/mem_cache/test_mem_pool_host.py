@@ -1573,7 +1573,9 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
                     if host_axis == 1:
                         storage_pages = [buf[1] for buf in storage_buffers]
                     else:
-                        storage_pages = [layer[1] for buf in storage_buffers for layer in buf]
+                        storage_pages = [
+                            layer[1] for buf in storage_buffers for layer in buf
+                        ]
                     self.assertEqual(
                         pointers, [page.data_ptr() for page in storage_pages]
                     )
@@ -1626,7 +1628,9 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
         for layout in ("page_first_kv_split", "layer_first_kv_split"):
             with self.subTest(layout=layout):
                 with self.assertRaisesRegex(ValueError, "differs from the target"):
-                    self._pool(layout=layout, draft_indexer_pools=1, draft_index_page_size=4)
+                    self._pool(
+                        layout=layout, draft_indexer_pools=1, draft_index_page_size=4
+                    )
 
                 pool = self._pool(layout=layout, draft_indexer_pools=2)
                 self.addCleanup(pool.destroy)
@@ -1643,8 +1647,12 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
                     shared_buffers, (first_key, first_scale), (second_key, second_scale)
                 ):
                     storage_ptr = shared.untyped_storage().data_ptr()
-                    self.assertEqual(first_draft.untyped_storage().data_ptr(), storage_ptr)
-                    self.assertEqual(second_draft.untyped_storage().data_ptr(), storage_ptr)
+                    self.assertEqual(
+                        first_draft.untyped_storage().data_ptr(), storage_ptr
+                    )
+                    self.assertEqual(
+                        second_draft.untyped_storage().data_ptr(), storage_ptr
+                    )
                     self.assertNotEqual(first_draft.data_ptr(), second_draft.data_ptr())
 
     def test_kv_split_books_each_buffer_as_its_own_mapping(self):
