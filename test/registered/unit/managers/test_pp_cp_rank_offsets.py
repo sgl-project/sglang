@@ -13,6 +13,7 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.distributed.parallel_state import P2PWork  # noqa: E402
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow  # noqa: E402
 from sglang.srt.managers import scheduler_pp_mixin as pp_mixin  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
@@ -68,6 +69,8 @@ class TestReleaseVerdictRing(CustomTestCase):
 
 
 class _Send:
+    """The Work of a gloo send."""
+
     def __init__(self):
         self.waits = 0
 
@@ -92,7 +95,7 @@ class TestDecoupledHostLoopPaths(CustomTestCase):
             stage, work
         )
         sends = [_Send(), _Send()]
-        work = list(sends)
+        work = [P2PWork(send, None) for send in sends]
 
         SchedulerPPMixin._pp_commit_host_sends(stage, work)
 
@@ -108,8 +111,8 @@ class TestDecoupledHostLoopPaths(CustomTestCase):
         for _ in range(4):
             # A loop iteration: open the round, hand over the last one's sends.
             window.begin_round()
-            work = [_Send()]
-            sends += work
+            sends.append(_Send())
+            work = [P2PWork(sends[-1], None)]
             SchedulerPPMixin._pp_commit_host_sends(stage, work)
             self.assertEqual(work, [])
 
