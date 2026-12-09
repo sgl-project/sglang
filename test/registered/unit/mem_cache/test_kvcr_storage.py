@@ -679,7 +679,7 @@ class TestKVCRStorage(CustomTestCase):
         self.assertFalse(transport.storage)  # All bytes came from the other owner.
         self.assertFalse(transport.hints)  # No request authorization leaked.
 
-        # By default the hint also vouches for the Mamba state; the peer sends it.
+        # By default the hinted page's Mamba state is fetched from the peer too.
         hybrid = submit("hybrid", key, transfers(destination_pools)[1:])
         self.assertEqual(c._storage_hit_query(hybrid)[1], 8)
         hinted = HiCacheStorageExtraInfo(extra_info=hybrid.storage_read_metadata)
