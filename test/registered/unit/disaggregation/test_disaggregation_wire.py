@@ -1515,6 +1515,10 @@ class TestQwen4StateWire(unittest.TestCase):
         )
 
     def test_mori_qsa_ring_transfer_preserves_request_rows(self):
+        """Peers size the pending ring from their own speculative width (4 rows
+        without drafts, 8 with 4 draft tokens at ratio 4). MORI uses the source
+        item length as the destination stride, so a mismatch must fail before
+        any write."""
         from sglang.test.mori_stub import mori_stub
 
         stub = mori_stub()
