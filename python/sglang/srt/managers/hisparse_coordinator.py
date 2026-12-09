@@ -1616,6 +1616,9 @@ class HiSparseHiCacheBackend:
         self.forward_stream = None
         self.requests: dict[int, _RequestState] = {}
         self.pending: dict[str, _PrefillReservation] = {}
+        # Union of pending prefixes, and the part outside the active radix paths.
+        self._pending_prefix_tokens = 0
+        self._unclaimed_pending_tokens: int | None = 0
         self._admit_count = 0
 
     def attach_tree(self, tree_cache) -> None:
@@ -1663,16 +1666,53 @@ class HiSparseHiCacheBackend:
             <= self.cache.pool.size
         )
 
-    def _incremental_prefix_tokens(self, key, *, claimed, pending) -> int:
-        reused = 0
-        for node, offset, length in self.tree_cache.tree_core._walk_span(key, len(key)):
+    def _claimed_spans(self, key: RadixKey, claimed):
+        if not claimed:
+            return
+        for node, _, length in self.tree_cache.tree_core._walk_span(key, len(key)):
             if node.id not in claimed:
                 break
-            reused = offset + length
-        for other in pending:
-            if other.extra_key == key.extra_key and other.cache_salt == key.cache_salt:
-                reused = max(reused, key.match(other, page_size=self.cache.page_size))
-        return len(key) - reused
+            yield node.id, length
+
+    def _pending_match(self, key: RadixKey) -> int:
+        reused = 0
+        for reservation in self.pending.values():
+            other = reservation.key
+            if other is None or (other.extra_key, other.cache_salt) != (
+                key.extra_key,
+                key.cache_salt,
+            ):
+                continue
+            reused = max(reused, key.match(other, page_size=self.cache.page_size))
+            if reused == len(key):
+                break
+        return reused
+
+    def _pending_tokens_outside_active(self, claimed) -> int:
+        if not claimed:
+            return self._pending_prefix_tokens
+        if self._unclaimed_pending_tokens is None:
+            # Multiple pending keys can cover different lengths of one active node.
+            covered = {}
+            for reservation in self.pending.values():
+                if reservation.key is not None:
+                    for node_id, length in self._claimed_spans(
+                        reservation.key, claimed
+                    ):
+                        covered[node_id] = max(covered.get(node_id, 0), length)
+            self._unclaimed_pending_tokens = self._pending_prefix_tokens - sum(
+                covered.values()
+            )
+        return self._unclaimed_pending_tokens
+
+    def _pop_prefill(self, rid: str) -> Optional[_PrefillReservation]:
+        reservation = self.pending.pop(rid, None)
+        if reservation is not None and reservation.key is not None:
+            key = reservation.key
+            # Only the suffix unshared with all remaining reservations disappears.
+            self._pending_prefix_tokens -= len(key) - self._pending_match(key)
+            self._unclaimed_pending_tokens = None
+        return reservation
 
     def reserve_prefill(
         self, req, *, max_new_tokens: int, allow_resident=False, force_resident=False
@@ -1699,17 +1739,10 @@ class HiSparseHiCacheBackend:
             for state in self.requests.values()
             for node in state.nodes
         }
-        pending = []
-        pending_tokens = 0
-        for reservation in self.pending.values():
-            if reservation.key is not None:
-                pending_tokens += self._incremental_prefix_tokens(
-                    reservation.key, claimed=claimed, pending=pending
-                )
-                pending.append(reservation.key)
-        new_tokens = self._incremental_prefix_tokens(
-            key, claimed=claimed, pending=pending
-        )
+        pending_tokens = self._pending_tokens_outside_active(claimed)
+        pending_match = self._pending_match(key)
+        active_match = sum(length for _, length in self._claimed_spans(key, claimed))
+        new_tokens = len(key) - max(active_match, pending_match)
         # Keep room for decode growth and fragmentation while allowing each
         # active prefix one home across the device and host tiers.
         capacity = self.cache.host_pool.size + int(self.cache.pool.size * 0.95)
@@ -1721,6 +1754,8 @@ class HiSparseHiCacheBackend:
             temp = self.allocator.alloc(needed)
             if temp is not None:
                 self.pending[req.rid] = _PrefillReservation(temp, key)
+                self._pending_prefix_tokens += len(key) - pending_match
+                self._unclaimed_pending_tokens = pending_tokens + new_tokens
                 return True
         if allow_resident and self.fits_gpu_resident(
             req, max_new_tokens=max_new_tokens
@@ -1730,7 +1765,7 @@ class HiSparseHiCacheBackend:
         return False
 
     def release_prefill(self, rid: str) -> None:
-        reservation = self.pending.pop(rid, None)
+        reservation = self._pop_prefill(rid)
         if reservation is not None and reservation.temp is not None:
             self.allocator.free(reservation.temp)
 
@@ -1739,7 +1774,7 @@ class HiSparseHiCacheBackend:
         if req_id in self.requests:
             raise RuntimeError("HiSparse HiCache backend request admitted twice")
         prefix_len = req.kv.cache_protected_len
-        reservation = self.pending.pop(req.rid, None)
+        reservation = self._pop_prefill(req.rid)
         if reservation is not None and reservation.temp is None:
             return False
         if prefix_len < self.cache.reserved_buffer_tokens:
@@ -1767,6 +1802,7 @@ class HiSparseHiCacheBackend:
         self.requests[req_id] = _RequestState(
             prefix_len=prefix_len, temp=temp, nodes=self._prefix_nodes(req)
         )
+        self._unclaimed_pending_tokens = None
         req.hisparse_hicache_active = True
         self.tree_cache.unlock(req.lock)
         req.lock = None
@@ -1845,6 +1881,7 @@ class HiSparseHiCacheBackend:
         state = self.requests.pop(req.kv.req_pool_idx, None)
         if state is None:
             return
+        self._unclaimed_pending_tokens = None
         self._wait_for_forward()
         for node_id, receipt in state.host_locks.items():
             self.tree_cache.dec_host_lock_ref(node_id, receipt)

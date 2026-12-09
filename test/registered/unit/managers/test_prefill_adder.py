@@ -35,7 +35,7 @@ from sglang.srt.mem_cache.prefill_budget import (
     PrefillBudget,
     SWAPrefillBudget,
 )
-from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -448,6 +448,57 @@ class TestPrefillAdder(CustomTestCase):
                 else:
                     self.assertEqual(verdict, AddReqResult.UNSCHEDULABLE)
                     self.assertEqual(adder.can_run_list, [])
+
+    def test_hicache_pending_overlap_is_incremental(self):
+        from sglang.srt.managers.hisparse_coordinator import HiSparseHiCacheBackend
+
+        backend = HiSparseHiCacheBackend(
+            cache=SimpleNamespace(
+                pool=SimpleNamespace(size=80),
+                host_pool=SimpleNamespace(size=16),
+                page_size=4,
+                reserved_buffer_tokens=4,
+            ),
+            allocator=self.mock_token_allocator,
+        )
+        backend.tree_cache = self.mock_tree_cache
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+
+        def request(rid, suffix, salt=None):
+            return SimpleNamespace(
+                rid=str(rid),
+                full_untruncated_fill_ids=array("q", [0] * 28 + [suffix] * 4),
+                extra_key=None,
+                cache_salt=salt,
+            )
+
+        def reserve(req, **kwargs):
+            return backend.reserve_prefill(req, max_new_tokens=1, **kwargs)
+
+        original_match = RadixKey.match
+        with patch.object(
+            RadixKey, "match", autospec=True, side_effect=original_match
+        ) as match:
+            for i in range(8):
+                self.assertTrue(reserve(request(i, i)))
+            # Each pair is compared at most once during an uninterrupted admission pass.
+            self.assertLessEqual(match.call_count, 8 * 7 // 2)
+
+        backend.release_prefill("0")
+        candidate = request(8, 8)
+        # Seven reservations own 28 shared + 28 unique tokens and 28 hot slots.
+        # Four new tokens and four more hot slots fit exactly at 92 tokens.
+        backend.cache.host_pool.size = 15
+        self.assertFalse(reserve(candidate))
+        self.assertTrue(reserve(request(9, 9), force_resident=True))
+        backend.release_prefill("9")
+        backend.cache.host_pool.size = 16
+        self.assertFalse(reserve(request(10, 8, salt="other")))
+        self.mock_token_allocator.alloc.return_value = None
+        self.assertFalse(reserve(candidate))
+        self.mock_token_allocator.alloc.return_value = range(4)
+        self.assertTrue(reserve(candidate))
+        self.assertTrue(reserve(candidate))
 
     def test_shortest_prefill_reserves_encoder_replay_rows_of_hits(self):
         # Admission charges a hit's replay rows to the chunk. A reservation

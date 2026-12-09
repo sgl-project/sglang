@@ -369,6 +369,37 @@ class TestHiSparseHiCache(CustomTestCase):
                     )
                 self.coordinator.release_prefill(second.rid)
 
+    def test_pending_charge_tracks_active_prefix_ownership(self):
+        self._build()
+        first = self._prefill("first")
+        tokens = [*range(192), *range(2048, 2176)]
+        second = self._request("second", tokens)
+        self.assertTrue(self.coordinator.reserve_prefill(second, max_new_tokens=16))
+        self.assertTrue(self.coordinator.admit_request(first))
+
+        def reserve_at(req, capacity):
+            with (
+                patch.object(self.pool, "size", 512),
+                patch.object(self.cache.host_pool, "size", capacity - int(512 * 0.95)),
+            ):
+                return self.coordinator.reserve_prefill(req, max_new_tokens=16)
+
+        # The two prefixes cover 384 unique tokens. All three hot buffers cost 192.
+        duplicate = self._request("duplicate", tokens)
+        self.assertFalse(reserve_at(duplicate, 575))
+        self.assertTrue(reserve_at(duplicate, 576))
+        self.coordinator.release_prefill(duplicate.rid)
+        self.assertFalse(reserve_at(duplicate, 575))
+
+        self._finish(first)
+        # The surviving reservation now owns the shared 192 tokens itself.
+        third = self._request("third", range(256))
+        self.assertFalse(reserve_at(third, 511))
+        self.assertTrue(reserve_at(third, 512))
+        self.coordinator.release_prefill(second.rid)
+        self.coordinator.release_prefill(third.rid)
+        self.assertEqual(self.coordinator.reserved_temp_tokens(), 0)
+
     def test_evict_shared_tail_updates_only_its_token_range(self):
         self._build()
         anchor = self._prefill("anchor", length=128)
