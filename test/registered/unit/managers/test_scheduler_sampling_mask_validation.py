@@ -40,6 +40,7 @@ def _handle_pd_request(
 ):
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.enable_session_radix_cache = False
+    scheduler.enable_unified_cache_external_linker = False
     scheduler.model_config = SimpleNamespace(
         hf_eos_token_id={1}, vocab_size=128, token_id_vocab_size=120
     )
