@@ -171,12 +171,13 @@ def mark_quack_w4a16_model(
     be updated. The result is shared across ``pp_group``, so a pipeline stage that
     holds no AWQ layer rejects together with the stages that do.
     """
-    # Gate the collective on the model's quantization method, which comes from the
-    # model config and is the same on every pipeline rank. Neither the GPU
+    # Gate the collective on whether the model is quantized at all, which comes from
+    # the model config and is the same on every pipeline rank. Neither the GPU
     # (quack_w4a16_enabled() checks it) nor the env flag is: a mixed pipeline, or
     # nodes launched with different environments, would leave one rank in the
-    # all-reduce while its peer returned early.
-    if quantization not in ("awq", "awq_marlin"):
+    # all-reduce while its peer returned early. Any quantized label may route to
+    # the AWQ kernel (awq, awq_marlin, auto-round, ...), so none is listed.
+    if quantization is None:
         return
     # Each rank contributes whether it actually repacked (False off SM90 or with
     # the flag unset).

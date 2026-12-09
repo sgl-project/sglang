@@ -246,6 +246,18 @@ class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
         self.assertIn("SGLANG_USE_QUACK_W4A16", self._error(target))
         self.assertIsNone(self._error(draft))
 
+    def test_auto_round_checkpoint_is_marked(self):
+        """AutoRound checkpoints can load through the same AWQ repack."""
+        from sglang.srt.hardware_backend.gpu.quantization.awq_kernels import (
+            mark_quack_w4a16_model,
+        )
+
+        layer = torch.nn.Linear(8, 8)
+        layer.quack_w4 = True
+        model = torch.nn.Sequential(layer)
+        mark_quack_w4a16_model(model=model, pp_group=None, quantization="auto-round")
+        self.assertIn("SGLANG_USE_QUACK_W4A16", self._error(model))
+
     def test_pp_stage_without_awq_layers_rejects_with_its_peers(self):
         pp_group = SimpleNamespace(world_size=2, cpu_group=None)
 
@@ -281,7 +293,7 @@ class TestQuackW4A16UpdateGuardPerRunner(CustomTestCase):
             mark_quack_w4a16_model,
         )
 
-        # A non-AWQ model never enters the PP reduce, flag set or not.
+        # An unquantized model never enters the PP reduce, flag set or not.
         model = torch.nn.Sequential(torch.nn.Linear(8, 8))
         pp_group = SimpleNamespace(world_size=2, cpu_group=None)
         with (
