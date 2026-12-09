@@ -6,7 +6,8 @@
   turn that aborted before finishing (mid-turn and first-turn aborts);
 - max_new_tokens overshoot falls back to a fill_ids rebuild instead of
   carrying an inconsistent array;
-- which turns of a streaming session share its history (`SessionParams.share_history`).
+- which turns of a streaming session share its history (`SessionParams.share_history`);
+- what a fork of a streaming session reads (a negative `SessionParams.offset`).
 
 And for non-streaming sessions, that a close (explicit or by the timeout
 reaper) does not free media a request still reads: one unfinished, or one a
@@ -41,7 +42,9 @@ from sglang.test.test_utils import CustomTestCase
 VOCAB = 1 << 20
 
 
-def _recv(rid, input_ids, max_new_tokens=8, parent=None, share_history=None):
+def _recv(
+    rid, input_ids, max_new_tokens=8, parent=None, share_history=None, offset=None
+):
     return SimpleNamespace(
         rid=rid,
         input_ids=array("q", input_ids),
@@ -49,7 +52,7 @@ def _recv(rid, input_ids, max_new_tokens=8, parent=None, share_history=None):
         session_params=SimpleNamespace(
             id="s",
             rid=parent,
-            offset=None,
+            offset=offset,
             replace=False,
             drop_previous_output=False,
             share_history=share_history,
@@ -474,6 +477,173 @@ class TestSessionShareHistory(CustomTestCase):
                 (req,) = self._turns(session, share_history=True, count=1)
             self.assertIsNotNone(req.to_finish, (streaming, supported))
             self.assertFalse(req.shares_history)
+
+
+class TestSessionFork(CustomTestCase):
+    def setUp(self):
+        self.session = Session(capacity_of_str_len=0, session_id="s", streaming=True)
+
+    def _turn(self, rid, input_ids, output, finish=True):
+        req = self.session.create_req(
+            _recv(rid, input_ids), tokenizer=None, vocab_size=VOCAB
+        )
+        req.output_ids.extend(output)
+        if finish:
+            self.session.finish_req(req)
+        return req
+
+    def _fork(self, input_ids, at=None, offset=-1):
+        recv = _recv("fork", input_ids, parent=at, offset=offset)
+        fork = self.session.create_req(recv, tokenizer=None, vocab_size=VOCAB)
+        self.assertIsNone(fork.session)
+        return fork
+
+    def test_fork_continues_from_any_finished_turn(self):
+        # Drop the turn's last two output tokens (3, 4).
+        self._turn("r1", [10, 11], [1, 2, 3, 4])
+        self.session.last_active_time = 0.0
+        fork = self._fork([99], offset=-2)
+        self.assertEqual(list(fork.origin_input_ids), [10, 11, 1, 2, 99])
+        self.assertGreater(self.session.last_active_time, 0.0)
+        # The session goes on, and the fork's ids stay as they were.
+        self._turn("r2", [12], [5, 6])
+        r3 = self._turn("r3", [13], [7])
+        self.assertEqual(list(r3.origin_input_ids), [10, 11, 1, 2, 3, 4, 12, 5, 6, 13])
+        self.assertEqual(list(fork.origin_input_ids), [10, 11, 1, 2, 99])
+        # Earlier turns, after the session moved on.
+        self.assertEqual(
+            list(self._fork([99], at="r1", offset=-2).origin_input_ids),
+            [10, 11, 1, 2, 99],
+        )
+        self.assertEqual(
+            list(self._fork([99], at="r2").origin_input_ids),
+            [10, 11, 1, 2, 3, 4, 12, 5, 99],
+        )
+
+    def test_fork_in_a_session_whose_turns_carry_media(self):
+        # Padding gives a media turn new ids, so its unpadded ids are a separate
+        # array that does not line up with them.
+        r1 = self._turn("r1", [10, 11, 12, 13, 14, 15], [1, 2, 3, 4], finish=False)
+        r1.origin_input_ids_unpadded = array("q", [10, 11])
+        self.session.finish_req(r1)
+        r2 = self._turn("r2", [20], [5], finish=False)
+        r2.origin_input_ids_unpadded = array("q", [20])
+        self.session.finish_req(r2)
+        fork = self._fork([99], at="r1", offset=-2)
+        self.assertEqual(
+            list(fork.origin_input_ids), [10, 11, 12, 13, 14, 15, 1, 2, 99]
+        )
+        self.assertEqual(list(fork.origin_input_ids_unpadded), [99])
+
+    def test_fork_while_the_next_turn_is_running(self):
+        self._turn("r1", [10, 11], [1, 2])
+        # r2 has extended the shared arrays with r1's output and its own input.
+        self._turn("r2", [12], [3], finish=False)
+        fork = self._fork([99], at="r1")
+        self.assertEqual(list(fork.origin_input_ids), [10, 11, 1, 99])
+        self.assertTrue(self.session._inflight)
+
+    def test_fork_owns_its_view_of_the_media_before_its_turn(self):
+        def image(start, end):
+            return MultimodalDataItem(
+                modality=Modality.IMAGE, offsets=[(start, end)], feature=torch.ones(1)
+            )
+
+        r1 = self._turn("r1", list(range(10, 20)), [1, 2])
+        before, after = image(2, 5), image(14, 17)
+        r1.multimodal_inputs = MultimodalInputs(
+            mm_items=[before, after], image_offsets=[2, 14], image_pad_len=[4, 4]
+        )
+        self._turn("r2", [30], [3])
+
+        fork = self._fork([99], at="r1")
+        (kept,) = fork.multimodal_inputs.mm_items
+        self.assertEqual(kept.offsets, [(2, 5)])
+        self.assertEqual(fork.multimodal_inputs.image_offsets, [2])
+        self.assertIs(kept.feature, before.feature)
+        # The fork releases its media when it finishes; the session keeps its own.
+        fork.multimodal_inputs.release_features()
+        self.assertIsNotNone(before.feature)
+
+        inside = MultimodalInputs(mm_items=[image(4, 6)])
+        with self.assertRaises(ValueError):
+            Session._fork_media(inside, end=5, fork_len=6)
+
+    def test_fork_media_metadata_covers_the_fork_and_nothing_past_it(self):
+        # The session's position table runs past the fork point (an image at 12
+        # in a later turn) and stops short of the fork's own token at 11.
+        positions = torch.tensor([0, 1, 2, 2, 2, 3, 4, 5, 6, 7, 8, 9, 20, 21])
+        self._turn("r1", list(range(10, 20)), [1, 2])
+        session_mm = MultimodalInputs(
+            mm_items=[
+                MultimodalDataItem(
+                    modality=Modality.IMAGE, offsets=[(2, 5)], feature=torch.ones(1)
+                )
+            ],
+            mrope_positions=positions.expand(3, -1),
+            mrope_position_delta=torch.tensor([[8]]),
+        )
+        self.session.turns["r1"].multimodal_inputs = session_mm
+        fork = self._fork([99], offset=-1)
+        mm = fork.multimodal_inputs
+        self.assertEqual(len(fork.origin_input_ids), 12)
+        self.assertEqual(
+            mm.mrope_positions[0].tolist(), [0, 1, 2, 2, 2, 3, 4, 5, 6, 7, 8, 9]
+        )
+        self.assertEqual(mm.mrope_position_delta.tolist(), [[-2]])
+
+    def test_an_image_the_fork_brings_continues_the_context_positions(self):
+        session_image = MultimodalInputs(
+            mm_items=[
+                MultimodalDataItem(
+                    modality=Modality.IMAGE, offsets=[(2, 5)], feature=torch.ones(1)
+                )
+            ],
+            mrope_positions=torch.tensor([0, 1, 2, 2, 2, 3, 4, 5, 6, 7, 8, 9]).expand(
+                3, -1
+            ),
+            mrope_position_delta=torch.tensor([[-2]]),
+        )
+        # The cut keeps 11 tokens; the fork adds a 2-token image and a text token.
+        for label, session_mm, context in (
+            ("session with an image", session_image, [0, 1, 2, 2, 2, 3, 4, 5, 6, 7, 8]),
+            ("text-only session", None, list(range(11))),
+        ):
+            with self.subTest(label):
+                self.setUp()
+                self._turn("r1", list(range(10, 20)), [1, 2])
+                self.session.turns["r1"].multimodal_inputs = session_mm
+                recv = _recv("fork", [7, 7, 99], offset=-1)
+                recv.mm_inputs = MagicMock()
+                fork = self.session.create_req(recv, tokenizer=None, vocab_size=VOCAB)
+                fork.extend_image_inputs(
+                    MultimodalInputs(
+                        mm_items=[
+                            MultimodalDataItem(
+                                modality=Modality.IMAGE,
+                                offsets=[(11, 13)],
+                                feature=torch.ones(1),
+                            )
+                        ],
+                        mrope_positions=torch.tensor([0, 0, 1]).expand(3, -1),
+                        mrope_position_delta=torch.tensor([[-1]]),
+                    )
+                )
+                mm = fork.multimodal_inputs
+                next_position = context[-1] + 1
+                self.assertEqual(
+                    mm.mrope_positions[0].tolist(),
+                    context + [next_position, next_position, next_position + 1],
+                )
+                self.assertEqual(
+                    mm.mrope_position_delta.tolist(), [[next_position + 2 - 14]]
+                )
+
+    def test_fork_offset_reaches_back_only_through_its_turn_output(self):
+        self._turn("r1", [10], [1, 2])
+        with get_parallel().override(tp_rank=0):
+            self.assertIsNone(self._fork([99], at="r1", offset=-2).to_finish)
+            self.assertIsNotNone(self._fork([99], at="r1", offset=-3).to_finish)
 
 
 if __name__ == "__main__":
