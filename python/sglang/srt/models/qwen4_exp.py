@@ -124,8 +124,6 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aiter import use_aiter
 
-from sglang.srt.utils.aiter import use_aiter
-
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 _use_aiter = use_aiter()
