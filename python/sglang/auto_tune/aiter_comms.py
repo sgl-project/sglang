@@ -1,15 +1,19 @@
 """Read communicator classes out of the AITER and SGLang source trees.
 
 The scans are the competitor list. A class is timed when the tuner can
-construct it. QuickReduce and FlyDSL join that set only when the requested
-quant is declared in AITER.
+construct it. A class that offers quantization regimes (QuickReduce, FlyDSL)
+runs the requested quant if it is one of its own regimes. Otherwise it runs
+its lossless default FP, or it is left out when it has none.
 """
 
 from __future__ import annotations
 
+import argparse
 import ast
+import csv
 import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Literal, Optional, Sequence, Tuple, TypedDict
@@ -73,6 +77,9 @@ _COMM_METHODS = {
 }
 _COMM_NAME = re.compile(r"(AllReduce|Allreduce|Communicator|All2AllManager)$")
 _QUANT_CLASS = re.compile(r"QuickAllReduce(Int4|INT4|INT8|INT6|INT3|FP8|FP)$")
+# The environment variable a QuickReduce module reads to pick its regime
+# (``AITER_QUICK_REDUCE_QUANTIZATION`` in AITER, ``ROCM_...`` in SGLang).
+_QR_ENV = re.compile(r"[A-Z_]*QUICK_REDUCE_QUANTIZATION")
 # Class names the scan may find and this tuner must not time. Empty: a class
 # stays in the competition unless a run passes it to ``--skip``. That flag is
 # how a class is left out when it is obsolete on the AITER pin under test, or
@@ -88,6 +95,11 @@ class FoundComm:
     qualname: str
     methods: Tuple[str, ...]
     quant: str = ""
+    # HIP QuickReduce classes only: the ``QuickReduceRegime`` members declared in the
+    # class's own module (AITER and SGLang declare different sets) and the environment
+    # variable that module reads to pick one.
+    regimes: Tuple[str, ...] = ()
+    env: str = ""
 
 
 @dataclass(frozen=True)
@@ -176,6 +188,36 @@ def _scanned(scan: AiterScan, sglang: SglangScan) -> Tuple[FoundComm, ...]:
     return tuple(found)
 
 
+def class_regimes(item: FoundComm) -> Tuple[str, ...]:
+    """The quantization regimes the class itself offers; empty for a plain all-reduce.
+
+    HIP QuickReduce offers the regimes its module declares. A class with a quant suffix
+    (``QuickAllReduceInt4``) offers that quant. ``FlyQuickAllReduce`` has no suffix but is
+    the FlyDSL INT4 two-shot, so it offers INT4.
+    """
+    if item.regimes:
+        return item.regimes
+    if item.quant:
+        return (item.quant,)
+    if short_name(item.qualname) == "FlyQuickAllReduce":
+        return ("INT4",)
+    return ()
+
+
+def run_regime(item: FoundComm, quant: str) -> Optional[str]:
+    """The regime ``item`` runs when the sweep asks for ``quant``, or None if it does not run.
+
+    ``quant`` where the class offers it, and for a class that offers no regimes (it has
+    nothing to select). Otherwise the class's default regime, ``FP``, which is lossless, when
+    it declares one. A class whose only regimes are lossy (FlyDSL's INT4) does not run at any
+    other quant, so the sweep stays lossless.
+    """
+    regimes = class_regimes(item)
+    if not regimes or quant in regimes:
+        return quant
+    return "FP" if "FP" in regimes else None
+
+
 def _call_methods(item: FoundComm) -> bool:
     """Whether the class body defines a collective this tuner can call."""
     return bool(item.quant or set(item.methods) & _COMM_METHODS)
@@ -242,12 +284,15 @@ def backend_plan(
     that name and the methods the scan saw. It does not include the process
     group or the device. The second item is classes that are not opened:
     no collective to call, or a name in ``_SKIP`` or ``skip``. The third item
-    is classes left out because ``quant`` is not declared for them.
+    is classes that offer regimes but not ``quant`` and run their lossless
+    default ``FP``. The fourth item is classes that offer regimes but not
+    ``quant`` and whose only regimes are lossy, so they are left out.
+    ``params["quant"]`` is the regime the class runs (``run_regime``).
     """
-    hip, fly = qr_fly_competing(scan, quant)
     aiter_names = set(scan.comms)
     plan: Dict[str, OpenerSpec] = {}
-    quant_left_out: List[str] = []
+    defaulted: List[str] = []
+    left_out: List[str] = []
     skipped: List[str] = []
     for item in _scanned(scan, sglang):
         if _is_skipped(item.qualname, skip):
@@ -256,17 +301,19 @@ def backend_plan(
         if not _call_methods(item):
             skipped.append(item.qualname)
             continue
-        if item.quant:
-            if item.quant != quant or not fly:
-                quant_left_out.append(
-                    f"{item.qualname} ({quant} is not its scanned quant {item.quant})"
-                )
-                continue
-        elif "quick_all_reduce" in item.methods and not hip:
-            quant_left_out.append(
-                f"{item.qualname} ({quant} is not a QuickReduce regime)"
+        regimes = class_regimes(item)
+        regime = run_regime(item, quant)
+        if regime is None:
+            left_out.append(
+                f"{item.qualname} ({quant} is not one of its regimes: {', '.join(regimes)}; "
+                "no lossless default)"
             )
             continue
+        if regimes and regime != quant:
+            defaulted.append(
+                f"{item.qualname} ({quant} is not one of its regimes: {', '.join(regimes)}; "
+                f"runs its default {regime})"
+            )
         lift_cap = (
             ignore_acr_max_size
             if item.qualname in aiter_names
@@ -278,30 +325,12 @@ def backend_plan(
                 "qualname": item.qualname,
                 "methods": item.methods,
                 "quant_suffix": item.quant,
-                "quant": quant,
+                "quant": regime,
                 "lift_cap": bool(lift_cap),
                 "cast_bf16_to_fp16": bool(qr_cast_bf16_to_fp16),
             },
         }
-    return plan, tuple(skipped), tuple(quant_left_out)
-
-
-def qr_fly_competing(scan: AiterScan, quant: str) -> Tuple[bool, bool]:
-    """Whether HIP QuickReduce and FlyDSL at ``quant`` join the timed set.
-
-    HIP QuickReduce joins when ``quant`` is a ``QuickReduceRegime``. FlyDSL
-    INT4 is ``FlyQuickAllReduce``. That class has no quant suffix, so it
-    competes at INT4 whether or not ``QuickAllReduceInt4`` is still in the
-    tree. A missing tree keeps HIP QuickReduce and keeps
-    FlyDSL only for INT4.
-    """
-    if scan.root is None or scan.error:
-        return True, quant == "INT4"
-    names = {item.qualname.rsplit(".", 1)[-1] for item in scan.found}
-    fly = quant == "INT4" and (
-        "FlyQuickAllReduce" in names or quant in scan.fly_quants
-    )
-    return quant in scan.qr_regimes, fly
+    return plan, tuple(skipped), tuple(defaulted), tuple(left_out)
 
 
 def short_name(qualname: str) -> str:
@@ -315,7 +344,7 @@ def source_name(qualname: str) -> str:
 
 
 def format_scan(scan: AiterScan, sglang: SglangScan, quant: str) -> str:
-    """The log block: both communicator lists, then whether the quant competes."""
+    """The log block: both communicator lists, then who runs ``quant`` and who runs a default."""
     lines: List[str] = []
     lines.extend(_list_block("Aiter", scan.root, scan.comms, scan.error))
     if scan.root and not scan.error:
@@ -326,11 +355,10 @@ def format_scan(scan: AiterScan, sglang: SglangScan, quant: str) -> str:
             "FlyDSL quantizations: " + (", ".join(scan.fly_quants) or "(none)")
         )
     lines.extend(_list_block("SGLang", sglang.root, sglang.comms, sglang.error))
-    hip, fly = qr_fly_competing(scan, quant)
     lines.append(
-        f"Quant {quant}: HIP QuickReduce "
-        f"{'competes' if hip else 'left out'}, FlyDSL "
-        f"{'competes' if fly else 'left out'}"
+        f"Quant {quant}: a class that offers {quant} runs it, a class that offers regimes "
+        "but not this one runs FP if it has it and is left out otherwise, and any other "
+        "class runs its plain all-reduce."
     )
     return "\n".join(lines)
 
@@ -393,20 +421,39 @@ def _read_source(
     except (OSError, SyntaxError):
         return
     module = _module_name(root, source)
+    module_regimes = tuple(
+        member
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "QuickReduceRegime"
+        for member in _enum_members(node)
+    )
+    env = next(
+        (
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _QR_ENV.fullmatch(node.value)
+        ),
+        "",
+    )
+    regimes.extend(module_regimes)
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
-            if node.name == "QuickReduceRegime":
-                regimes.extend(_enum_members(node))
             matched = _QUANT_CLASS.search(node.name)
             quant = matched.group(1).upper() if matched else ""
             if quant:
                 fly.append(quant)
             if _is_communicator(node):
+                methods = _comm_methods(node)
+                hip = "quick_all_reduce" in methods
                 found.append(
                     FoundComm(
                         f"{module}.{node.name}",
-                        _comm_methods(node),
+                        methods,
                         quant,
+                        regimes=module_regimes if hip else (),
+                        env=env if hip else "",
                     )
                 )
         elif isinstance(node, ast.Assign):
@@ -471,3 +518,148 @@ def _fly_quantizations(node: ast.Assign) -> Sequence[str]:
         if isinstance(key, ast.Constant) and isinstance(key.value, str):
             found.append(key.value)
     return found
+
+
+CSV_COLUMNS = (
+    "source", "class", "qualname", "methods", "quant_suffix", "status", "regime", "invoked_by", "reason"
+)
+# The printed table leaves out ``qualname``: the CSV keeps it, the screen does not need it.
+TABLE_COLUMNS = ("source", "class", "status", "regime", "invoked_by", "quant_suffix", "methods", "reason")
+
+
+def _regime_of(item: FoundComm, quant: str) -> Tuple[str, str]:
+    """The regime a planned class runs when the sweep asks for ``quant``, and how it is invoked.
+
+    A class that offers ``quant`` runs it, and one that offers regimes but not ``quant`` runs
+    ``FP`` (``run_regime``). HIP QuickReduce selects it through the environment
+    variable its module reads, a FlyDSL class through its built-in codec. A class with no
+    regimes runs its plain all-reduce (``default``), so it has nothing to invoke.
+    """
+    if not class_regimes(item):
+        return "default", ""
+    regime = run_regime(item, quant)
+    if item.env:
+        return regime, f"quick_all_reduce() with {item.env}={regime}"
+    return regime, f"allreduce() of the built-in {regime} codec"
+
+
+def format_table(rows: Sequence[Dict[str, str]]) -> str:
+    """The rows as an aligned table, one class per line."""
+    widths = {
+        column: max([len(column)] + [len(row[column]) for row in rows])
+        for column in TABLE_COLUMNS
+    }
+    lines = ["  ".join(column.ljust(widths[column]) for column in TABLE_COLUMNS).rstrip()]
+    lines.append("  ".join("-" * widths[column] for column in TABLE_COLUMNS))
+    for row in rows:
+        lines.append(
+            "  ".join(row[column].ljust(widths[column]) for column in TABLE_COLUMNS).rstrip()
+        )
+    return "\n".join(lines)
+
+
+def classification_rows(
+    scan: AiterScan, sglang: SglangScan, quant: str, skip: Sequence[str] = ()
+) -> List[Dict[str, str]]:
+    """One row per scanned class: whether the tuner plans to open it at ``quant``, and at which regime.
+
+    ``status`` is ``planned`` (the class has a collective method to call; the scan reads source
+    only, so it does not know the class can be constructed), ``skipped`` (named in ``skip``) or
+    ``not opened`` (no collective method to call). ``regime`` is filled for planned classes:
+    ``quant`` where the class offers it, ``FP`` where it offers regimes but not ``quant`` and has
+    ``FP`` (``reason`` says so), ``default`` for a plain all-reduce. A class with regimes but no
+    ``FP`` is ``left out``. ``invoked_by`` says how the regime is selected.
+    """
+    plan, skipped, defaulted, left_out = backend_plan(scan, sglang, quant, skip=skip)
+    defaulted_why = dict(entry[:-1].split(" (", 1) for entry in defaulted)
+    left_out_why = dict(entry[:-1].split(" (", 1) for entry in left_out)
+    rows: List[Dict[str, str]] = []
+    for item in _scanned(scan, sglang):
+        qualname = item.qualname
+        regime, invoked_by = "", ""
+        if qualname in plan:
+            status, reason = "planned", defaulted_why.get(qualname, "")
+            regime, invoked_by = _regime_of(item, quant)
+        elif f"{qualname} (skipped)" in skipped:
+            status, reason = "skipped", "named in --skip"
+        elif qualname in left_out_why:
+            status, reason = "left out", left_out_why[qualname]
+        else:
+            status, reason = "not opened", "no collective method to call"
+        rows.append(
+            {
+                "source": source_name(qualname),
+                "class": short_name(qualname),
+                "qualname": qualname,
+                "methods": ";".join(item.methods),
+                "quant_suffix": item.quant,
+                "status": status,
+                "regime": regime,
+                "invoked_by": invoked_by,
+                "reason": reason,
+            }
+        )
+    return rows
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Scan the AITER and SGLang trees and write the communicator classes to a CSV file.
+
+    Reads source files only: no GPU, no torch, no import of ``sglang``. The file runs by
+    path, ``python3 aiter_comms.py``, or as ``python3 -m sglang.auto_tune.aiter_comms``.
+    """
+    parser = argparse.ArgumentParser(
+        description="List the communicator classes found in the AITER and SGLang source trees as CSV."
+    )
+    parser.add_argument("--aiter-dir", default=DEFAULT_AITER_DIR, help="AITER tree. Default %(default)s.")
+    parser.add_argument(
+        "--sglang-dir",
+        default=DEFAULT_SGLANG_DIR,
+        help="Directory that contains the sglang package. Default %(default)s.",
+    )
+    parser.add_argument(
+        "--scandir",
+        nargs="+",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Directories or files to parse; replaces the defaults: " + ", ".join(DEFAULT_SCAN_DIRS) + ".",
+    )
+    parser.add_argument(
+        "--qr-quant",
+        default="FP",
+        help="Quant to classify the classes at, as in the tuner. Default %(default)s.",
+    )
+    parser.add_argument(
+        "--skip",
+        nargs="+",
+        action="append",
+        default=[],
+        metavar="CLASS",
+        help="Class names to mark as skipped, as in the tuner.",
+    )
+    parser.add_argument("--output", default="aiter_comms.csv", help="CSV file to write. Default %(default)s.")
+    args = parser.parse_args(argv)
+
+    scandirs = [path for group in args.scandir for path in group]
+    skip = [name for group in args.skip for name in group]
+    scan = scan_aiter(args.aiter_dir, scandirs)
+    sglang = scan_sglang(args.sglang_dir, scandirs)
+    print(format_scan(scan, sglang, args.qr_quant))
+
+    rows = classification_rows(scan, sglang, args.qr_quant, skip)
+    with open(args.output, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+    print(format_table(rows))
+    planned = sum(row["status"] == "planned" for row in rows)
+    print(f"{len(rows)} classes ({planned} planned at {args.qr_quant}) written to {args.output}")
+    unknown = unmatched_skips([row["qualname"] for row in rows], skip)
+    if unknown:
+        print("Skip names matched no scanned class: " + ", ".join(unknown), file=sys.stderr)
+    return 0 if rows else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
