@@ -397,6 +397,9 @@ class Req(ReqDllmMixin):
         self.dllm_initialized: bool = False
 
         self.session = session
+        # SessionParams.share_history, unless the turn left its session's key
+        # namespace (settled at match).
+        self.shares_history = False
         # media added by this turn, excluding the session's borrowed history
         self._session_mm_items: List[MultimodalDataItem] = []
         self.session_id = session_id

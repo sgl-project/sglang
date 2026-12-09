@@ -990,8 +990,13 @@ class MambaComponent(TreeComponent):
         """Below checkpoint level 3 a running request publishes a state only at
         its branching point or, on a PD prefill worker, once its prompt is complete.
         A sliding-window tree keeps every chunk: prefill frees window rows only
-        behind a checkpoint the tree takes."""
-        if self.checkpoints_level >= 3 or self.cache.is_swa_enabled:
+        behind a checkpoint the tree takes. A streaming turn that publishes its
+        KV keeps every checkpoint: its finish inserts nothing."""
+        if (
+            self.checkpoints_level >= 3
+            or self.cache.is_swa_enabled
+            or req.shares_history
+        ):
             return False
         # TODO: Publish streaming sessions' first-prompt FULL KV when KV-only
         # checkpoints are supported. Session handoff bypasses final insertion,
