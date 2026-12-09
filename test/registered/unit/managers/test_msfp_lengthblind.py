@@ -107,6 +107,111 @@ class TestLengthBlindEnabled(CustomTestCase):
                     min(4096, CLIP_MAX_NEW_TOKEN) + 50 - 10,
                 )
 
+    def test_decode_prealloc_window_demand_reads_the_stand_in(self):
+        # Drive move_preallocated to the SWA tail admission check with one queued request; the
+        # window demand it prices is captured, then the check refuses so the loop breaks.
+        disagg = SimpleNamespace(
+            disaggregation_decode_host_receive_threshold=1.0,
+            disaggregation_decode_enable_radix_cache=False,
+        )
+        for m in (8, 100000):
+            with self.subTest(max_new_tokens=m):
+                req = _req(m, 0, input_len=1000)
+                req.finished_reason = None
+                decode_req = SimpleNamespace(
+                    req=req, waiting_for_input=True, is_rebootstrap=False
+                )
+                captured = {}
+
+                def fits(demand, **kwargs):
+                    captured["window_tokens"] = demand
+                    return False
+
+                queue = SimpleNamespace(
+                    pp_size=1,
+                    _resolve_pending_reqs=lambda: None,
+                    _update_handshake_waiters=lambda *args: None,
+                    queue=SimpleNamespace(items=lambda: [decode_req]),
+                    scheduler=SimpleNamespace(
+                        running_batch=SimpleNamespace(reqs=[]),
+                        enable_priority_scheduling=False,
+                        enable_hisparse=False,
+                        enable_lora=False,
+                    ),
+                    _uses_swa_tail_prealloc=lambda: True,
+                    _uses_swa_reservation=lambda: True,
+                    _running_window_retractable_tokens=lambda: {"swa": 30},
+                    _window_aware_allocatable_token_budgets=lambda **kw: (
+                        10**9,
+                        {"swa": 10**9},
+                    ),
+                    _hicache_pending_restore_tokens=lambda: 0,
+                    req_to_metadata_buffer_idx_allocator=SimpleNamespace(
+                        available_size=lambda: 1
+                    ),
+                    req_to_token_pool=SimpleNamespace(
+                        available_size=lambda: 1, holds_state_slots=False
+                    ),
+                    token_to_kv_pool_allocator=SimpleNamespace(state=None),
+                    tree_cache=None,
+                    _required_alloc_tokens=lambda *, fill_len, prefix_len: fill_len,
+                    _required_admission_tokens=lambda *args: 0,
+                    # Window "swa" keeps a 128-token tail; its prealloc floor is 64.
+                    _prealloc_required=lambda r: (0, {"swa": 64}),
+                    _window_tails=lambda n: {"swa": min(n, 128)},
+                    _pending_state_slots=lambda r: 0,
+                    _prealloc_demand=lambda r, full, **kw: kw["window_tokens"],
+                    _prealloc_reservation_fits=fits,
+                    note_destinations_queued=lambda count: None,
+                )
+                with patch(
+                    "sglang.srt.disaggregation.decode.get_disagg", return_value=disagg
+                ):
+                    self.assertEqual(
+                        DecodePreallocQueue.move_preallocated(queue, []), ([], [])
+                    )
+                self.assertEqual(
+                    captured["window_tokens"],
+                    # tail + stand-in decode growth - retractable window tokens, over the floor.
+                    {"swa": max(64, 128 + min(4096, CLIP_MAX_NEW_TOKEN) - 30)},
+                )
+
+    def test_decode_window_budget_reads_the_stand_in(self):
+        for m in (8, 100000):
+            with self.subTest(max_new_tokens=m):
+                queue = SimpleNamespace(
+                    token_to_kv_pool_allocator=SimpleNamespace(
+                        window_pool_names=lambda: ["swa"],
+                        window_capacity_and_available=lambda name: (100000, 50000),
+                    ),
+                    _storage=lambda: SimpleNamespace(
+                        retained_window_lengths=lambda: {"swa": 128}
+                    ),
+                    scheduler=SimpleNamespace(
+                        running_batch=SimpleNamespace(reqs=[_req(m, 0, input_len=1000)]),
+                        last_batch=None,
+                    ),
+                    _host_staged_admission_stats=None,
+                    _window_tails=lambda n: {"swa": min(n, 128)},
+                    _budgets_count_from_zero=lambda: False,
+                    _need_space_for_single_req=lambda retractable: 0,
+                    tree_cache=SimpleNamespace(window_evictable_size=lambda name: 0),
+                    num_reserved_decode_tokens=0,
+                )
+                budgets = DecodePreallocQueue._window_allocatable_token_budgets(
+                    queue,
+                    retractable_tokens=0,
+                    retractable_window_tokens={"swa": 30},
+                    count_retracted=False,
+                    n_active=1,
+                    reserved_tokens=0,
+                )
+                # 50000 free, nothing evictable, no growth headroom left (1 * 128 < 50000 held):
+                # the budget is free minus the running request's window demand net of retraction.
+                self.assertEqual(
+                    budgets, {"swa": 50000 - (128 + min(4096, CLIP_MAX_NEW_TOKEN) - 30)}
+                )
+
 
 @patch.object(msfp_lengthblind, "ENABLED", False)
 class TestLengthBlindDisabled(CustomTestCase):
