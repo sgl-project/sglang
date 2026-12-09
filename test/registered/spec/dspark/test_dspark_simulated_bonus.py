@@ -3,6 +3,7 @@ import unittest
 
 import torch
 
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     sample_simulated_bonus,
 )
@@ -12,11 +13,10 @@ register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd")
 
 
-def _info(temps, need_top_p_sampling=False):
+def _info(temps, need_top_p=False):
     return types.SimpleNamespace(
         temperatures=torch.tensor(temps, device="cuda"),
-        need_top_k_sampling=False,
-        need_top_p_sampling=need_top_p_sampling,
+        facts=SamplingFacts(need_top_p=need_top_p),
     )
 
 
@@ -93,7 +93,7 @@ class TestSimulatedBonus(unittest.TestCase):
             target_logits=torch.randn(bs * rows, vocab, device="cuda"),
             correct_len=correct_len,
             greedy_bonus=torch.zeros(bs, dtype=torch.int64, device="cuda"),
-            sampling_info=_info([1.0] * bs, need_top_p_sampling=True),
+            sampling_info=_info([1.0] * bs, need_top_p=True),
             bs=bs,
             verify_num_draft_tokens=rows,
             seed=0,
@@ -112,7 +112,7 @@ class TestSimulatedBonus(unittest.TestCase):
             target_logits=torch.zeros(n, vocab, device="cuda"),
             correct_len=torch.zeros(n, dtype=torch.int32, device="cuda"),
             greedy_bonus=torch.zeros(n, dtype=torch.int64, device="cuda"),
-            sampling_info=_info([1.0] * n, need_top_p_sampling=True),
+            sampling_info=_info([1.0] * n, need_top_p=True),
             bs=n,
             verify_num_draft_tokens=1,
             seed=3,
