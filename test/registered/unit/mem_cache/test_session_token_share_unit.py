@@ -5,7 +5,8 @@
 - committed_* lengths recorded at finish_req trim away tokens appended by a
   turn that aborted before finishing (mid-turn and first-turn aborts);
 - max_new_tokens overshoot falls back to a fill_ids rebuild instead of
-  carrying an inconsistent array.
+  carrying an inconsistent array;
+- which turns of a streaming session share its history (`SessionParams.share_history`).
 
 And for non-streaming sessions, that a close (explicit or by the timeout
 reaper) does not free media a request still reads: one unfinished, or one a
@@ -30,6 +31,7 @@ from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
 )
+from sglang.srt.model_executor.forward_batch_info import _build_forward_token_modalities
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -39,7 +41,7 @@ from sglang.test.test_utils import CustomTestCase
 VOCAB = 1 << 20
 
 
-def _recv(rid, input_ids, max_new_tokens=8, parent=None):
+def _recv(rid, input_ids, max_new_tokens=8, parent=None, share_history=None):
     return SimpleNamespace(
         rid=rid,
         input_ids=array("q", input_ids),
@@ -50,6 +52,7 @@ def _recv(rid, input_ids, max_new_tokens=8, parent=None):
             offset=None,
             replace=False,
             drop_previous_output=False,
+            share_history=share_history,
         ),
         sampling_params=SamplingParams(max_new_tokens=max_new_tokens),
         lora_id=None,
@@ -198,6 +201,55 @@ class TestSessionTokenShare(CustomTestCase):
         self.assertEqual(third.cache_salt, original_salt)
         self.assertFalse(third.media_prefix_identity.boundaries)
         self.assertEqual(len(third.multimodal_inputs.mm_items), 1)
+
+    def test_forward_modalities_cover_the_session_context(self):
+        """Regression: per-token modalities were a stored list each turn had to
+        splice; it missed the reply tokens and text-only turns, so the forward
+        read labels at the wrong positions or ran out of them."""
+        I = Modality.IMAGE.value
+
+        def image_inputs(offset):
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE, offsets=[(offset, offset + 1)]
+            )
+            item.set_identity(bytes([offset]) * 32)
+            return MultimodalInputs(mm_items=[item])
+
+        def labels(*spans):
+            # spans: (req, prefix_len, extend_len) rows of one forward batch.
+            out = _build_forward_token_modalities(
+                [req.multimodal_inputs for req, _, _ in spans],
+                [prefix for _, prefix, _ in spans],
+                [extend for _, _, extend in spans],
+                sum(extend for _, _, extend in spans),
+                torch.device("cpu"),
+            )
+            return None if out is None else out.tolist()
+
+        for label, first_image, history in (
+            ("image history", True, [0, I, I, 0]),
+            ("text-only history", False, [0] * 4),
+        ):
+            with self.subTest(label):
+                self.setUp()
+                first = self._create("first", [1, 2, 2, 3])
+                if first_image:
+                    first.extend_image_inputs(image_inputs(1))
+                self._decode_and_finish(first, [4, 5])
+
+                # The context is 4 prompt and 2 reply tokens; the image follows.
+                second = self._create("second", [6, 7, 7])
+                second.extend_image_inputs(image_inputs(7))
+                self.assertEqual(labels((second, 0, 9)), history + [0, 0] + [0, I, I])
+                # A chunk starting inside the image, batched after another row.
+                self.assertEqual(labels((first, 0, 1), (second, 8, 1)), [0, I])
+                self.session.abort_req()
+
+                # A text-only turn after the aborted image turn.
+                third = self._create("third", [8])
+                expected = history + [0, 0, 0] if first_image else None
+                self.assertEqual(labels((third, 0, 7)), expected)
+                self.assertIsNone(labels((third, 6, 1)))
 
     def test_normal_multi_turn_share_and_carry(self):
         in1, out1 = list(range(100, 110)), [1, 2, 3]
@@ -379,6 +431,49 @@ class TestSessionTeardown(CustomTestCase):
         self._reap()
         self.assertNotIn("s", self.controller)
         self.assertIsNone(item.feature)
+
+
+class TestSessionShareHistory(CustomTestCase):
+    def _turns(self, session, share_history, count):
+        reqs = []
+        for k in range(count):
+            req = session.create_req(
+                _recv(f"r{k}", [10 + k], share_history=share_history),
+                tokenizer=None,
+                vocab_size=VOCAB,
+            )
+            reqs.append(req)
+            if req.to_finish is None:
+                req.output_ids.append(1)
+                session.finish_req(req)
+        return reqs
+
+    def test_every_turn_shares_only_when_asked(self):
+        for share_history in (None, False, True):
+            session = Session(
+                capacity_of_str_len=0,
+                session_id="s",
+                streaming=True,
+                share_history_supported=True,
+            )
+            reqs = self._turns(session, share_history=share_history, count=3)
+            self.assertEqual(
+                [r.shares_history for r in reqs], [bool(share_history)] * 3
+            )
+
+    def test_rejected_where_it_cannot_work(self):
+        for streaming, supported in [(False, True), (True, False)]:
+            session = Session(
+                capacity_of_str_len=0,
+                session_id="s",
+                streaming=streaming,
+                share_history_supported=supported,
+            )
+            # An abort logs on rank 0 only.
+            with get_parallel().override(tp_rank=0):
+                (req,) = self._turns(session, share_history=True, count=1)
+            self.assertIsNotNone(req.to_finish, (streaming, supported))
+            self.assertFalse(req.shares_history)
 
 
 if __name__ == "__main__":
