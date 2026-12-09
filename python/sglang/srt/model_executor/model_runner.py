@@ -1080,6 +1080,12 @@ class ModelRunner:
                 gathered_buffer_required=any(self.decode_graph_gather_requirements()),
             )
             max_rows = max(max_rows, max(capture_bs) * num_tokens_per_req)
+        if self.spec_algorithm.is_eagle():
+            # EAGLEDraftCudaGraphRunner captures max(draft_capture_bs) * topk
+            # rows using get_batch_sizes_to_capture(self).
+            eagle_topk = int(spec.speculative_eagle_topk or 1)
+            draft_capture_bs, _ = get_batch_sizes_to_capture(self)
+            max_rows = max(max_rows, max(draft_capture_bs) * eagle_topk)
         return max_rows
 
     @property

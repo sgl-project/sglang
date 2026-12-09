@@ -288,6 +288,29 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             else None
         )
 
+        # Reuse the process-wide GraphSharedOutput for the draft's full-vocab
+        # logits instead of letting LogitsProcessor allocate a private
+        # (bs * topk, draft_vocab_size) FP32 buffer inside the graph pool.
+        hot_token_id = getattr(self.eagle_worker, "hot_token_id", None)
+        hf_cfg = self.model_runner.model_config.hf_config
+        if getattr(hf_cfg, "draft_vocab_size", None) is not None:  # llama_eagle
+            draft_vocab_size = hf_cfg.draft_vocab_size
+        elif getattr(hf_cfg, "hot_vocab_size", None) is not None:  # llama_eagle3
+            draft_vocab_size = hf_cfg.hot_vocab_size
+        elif hot_token_id is not None:
+            # FR-Spec: reduced vocab is injected via a late json_model_override_args,
+            # so hf_config lacks it; size from the head.
+            draft_vocab_size = len(hot_token_id)
+        else:
+            draft_vocab_size = self.model_runner.model_config.vocab_size
+        shared_output = self.model_runner.graph_shared_output
+        self._next_token_logits_buffer = (
+            shared_output.get_logits_buffer(draft_vocab_size, rows=self.max_num_token)
+            if shared_output is not None
+            and self.max_num_token <= shared_output.max_rows
+            else None
+        )
+
         self.buffers = EagleDraftInputBuffers(
             input_ids=input_ids,
             req_pool_indices=req_pool_indices,
@@ -557,6 +580,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             spec_algorithm=self.model_runner.spec_algorithm,
             spec_info=spec_info,
             sampling_info=sampling_info,
+            next_token_logits_buffer=(
+                self._next_token_logits_buffer[:num_tokens]
+                if self._next_token_logits_buffer is not None
+                else None
+            ),
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,
             capture_hidden_mode=(

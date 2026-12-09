@@ -1012,18 +1012,26 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         needs_draft_probs,
                     )
                     topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
+                    # Drop this step's full-vocab FP32 buffer before the next
+                    # draft_runner.forward so two copies are never alive inside
+                    # the CUDA-graph capture.
+                    del probs
                     forward_batch.positions.add_(1)
+                vocab_limit = logits_output.next_token_logits.shape[-1]
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    vocab_limit,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={vocab_limit}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
                 hidden_states = logits_output.hidden_states
+                # Release this step's logits view before the next step's
+                # forward so the graph pool can reuse the block.
+                del logits_output
         forward_batch.draft_step_fold = captured_fold
 
         # Organize the results
