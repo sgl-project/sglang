@@ -385,18 +385,14 @@ class _KdaFp8LinearMethod(Fp8LinearMethod):
 
 @torch.compile(disable=is_npu())
 def swiglu_clamped(y: torch.Tensor, limit: float):
-    if (
-        y.device.type == "npu"
-        and y.dtype in (torch.bfloat16, torch.float16)
-        and hasattr(torch.ops.npu, "npu_clipped_swiglu")
-    ):
-        return torch.ops.npu.npu_clipped_swiglu(
-            y,
-            alpha=1.0,
-            limit=float(limit),
-            bias=0.0,
-            interleaved=False,
+    if y.device.type == "npu":
+        from sglang.srt.hardware_backend.npu.moe.activation import (
+            try_npu_clipped_swiglu,
         )
+
+        fused = try_npu_clipped_swiglu(y, limit)
+        if fused is not None:
+            return fused
     gate, up = torch.chunk(y, 2, dim=-1)
     gate = torch.clamp(gate, max=limit)
     up = torch.clamp(up, min=-limit, max=limit)

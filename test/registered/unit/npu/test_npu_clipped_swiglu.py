@@ -8,9 +8,14 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.hardware_backend.npu.moe.activation import (
+    _NPU_CLIPPED_SWIGLU_SUPPORT,
     AllGatherActivationWrapper,
+    NPUSwiglu,
+    NPUSwigluDeepEPKernel,
+    NPUSwigluStepAndMul,
     NPUSwigluWithLimit,
 )
+import sglang.srt.layers.quantization.unquant  # noqa: F401
 from sglang.srt.layers.moe.moe_runner.ascend import AscendRunnerCore
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -24,6 +29,13 @@ def _ref_clipped_swiglu(x: torch.Tensor, limit: float) -> torch.Tensor:
     return (F.silu(gate) * up).to(x.dtype)
 
 
+def _ref_vit_swiglu_clamped(y: torch.Tensor, limit: float) -> torch.Tensor:
+    gate, up = torch.chunk(y, 2, dim=-1)
+    gate = torch.clamp(gate, max=limit)
+    up = torch.clamp(up, min=-limit, max=limit)
+    return F.silu(gate) * up
+
+
 class _FakeNpuTensor(torch.Tensor):
     """Minimal CPU-backed tensor subclass reporting device.type == 'npu'."""
 
@@ -33,10 +45,16 @@ class _FakeNpuTensor(torch.Tensor):
 
     @property
     def device(self):
-        return SimpleNamespace(type="npu")
+        return SimpleNamespace(type="npu", index=0)
 
 
 class TestNPUClippedSwiGLU(unittest.TestCase):
+    def setUp(self):
+        _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
+
+    def tearDown(self):
+        _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
+
     def test_fallback_matches_fp32_clip_before_silu(self):
         x = torch.tensor(
             [[15.0, -20.0, 12.0, -12.0], [1.5, -0.5, 2.0, -3.0]],
@@ -89,6 +107,58 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
         self.assertFalse(called)
         self.assertTrue(torch.allclose(out, _ref_clipped_swiglu(raw, limit=7.0)))
 
+    def test_registered_op_runtime_unsupported_caches_and_falls_back(self):
+        from sglang.srt.models.glm5_next import swiglu_clamped
+
+        call_count = 0
+
+        def failing_clipped_swiglu(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            raise RuntimeError("aclnnClippedSwiGlu unsupported on this CANN/SoC")
+
+        raw = torch.randn((4, 16), dtype=torch.bfloat16) * 5.0
+        x_npu = _FakeNpuTensor(raw)
+        fake_ops = SimpleNamespace(npu_clipped_swiglu=failing_clipped_swiglu)
+
+        with patch.object(torch.ops, "npu", fake_ops, create=True):
+            act = NPUSwigluWithLimit(limit=7.0)
+            out1, scale1 = act._apply_activation(x_npu)
+            # Second call (and ViT call) should hit cached False without re-invoking op.
+            out2, scale2 = act._apply_activation(x_npu)
+            vit_out = swiglu_clamped(x_npu, 7.0)
+
+        self.assertEqual(call_count, 1)
+        self.assertIsNone(scale1)
+        self.assertIsNone(scale2)
+        self.assertTrue(torch.equal(out1, _ref_clipped_swiglu(raw, limit=7.0)))
+        self.assertTrue(torch.equal(out2, _ref_clipped_swiglu(raw, limit=7.0)))
+        self.assertTrue(
+            torch.equal(vit_out.as_subclass(torch.Tensor), _ref_vit_swiglu_clamped(raw, 7.0))
+        )
+
+    def test_noncontiguous_layout_error_falls_back_without_disabling_op(self):
+        def layout_strict_op(x, *, alpha=1.0, limit=7.0, bias=0.0, interleaved=False):
+            if not x.is_contiguous():
+                raise RuntimeError("non-contiguous layout not supported")
+            return _ref_clipped_swiglu(x.as_subclass(torch.Tensor), limit=limit)
+
+        raw_noncontig = torch.randn((16, 4), dtype=torch.bfloat16).t()
+        self.assertFalse(raw_noncontig.is_contiguous())
+        raw_contig = raw_noncontig.contiguous()
+        fake_ops = SimpleNamespace(npu_clipped_swiglu=layout_strict_op)
+
+        with patch.object(torch.ops, "npu", fake_ops, create=True):
+            act = NPUSwigluWithLimit(limit=7.0)
+            out_nc, _ = act._apply_activation(_FakeNpuTensor(raw_noncontig))
+            # Contiguous call should still use the fused op (not permanently disabled).
+            self.assertNotEqual(_NPU_CLIPPED_SWIGLU_SUPPORT.get((0, torch.bfloat16)), False)
+            out_c, _ = act._apply_activation(_FakeNpuTensor(raw_contig))
+            self.assertTrue(_NPU_CLIPPED_SWIGLU_SUPPORT.get((0, torch.bfloat16)))
+
+        self.assertTrue(torch.equal(out_nc, _ref_clipped_swiglu(raw_noncontig, limit=7.0)))
+        self.assertTrue(torch.equal(out_c, _ref_clipped_swiglu(raw_contig, limit=7.0)))
+
     def test_ascend_runner_selects_clipped_swiglu_for_unquant_moe(self):
         import sglang.srt.layers.quantization.unquant  # noqa: F401
         from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
@@ -103,6 +173,7 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
                 cfg = SimpleNamespace(
                     layer=layer,
                     activation="silu",
+                    is_gated=True,
                     swiglu_limit=10.0,
                     gemm1_alpha=None,
                     gemm1_clamp_limit=None,
@@ -127,6 +198,148 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
                 else:
                     self.assertIsInstance(runner.activation, NPUSwigluWithLimit)
                     self.assertEqual(runner.activation.limit, 10.0)
+
+    def test_ascend_runner_unquant_without_positive_limit_keeps_default_path(self):
+        import sglang.srt.layers.quantization.unquant  # noqa: F401
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUUnquantMoEMethod,
+        )
+
+        unquant_kernel = object.__new__(NPUUnquantMoEMethod)
+        layer = SimpleNamespace(w2_kernel=unquant_kernel, w13_kernel=unquant_kernel)
+        no_a2a = SimpleNamespace(is_deepep=lambda: False, is_ascend_ops=lambda: False)
+
+        for swiglu_limit in (None, 0.0):
+            with self.subTest(swiglu_limit=swiglu_limit):
+                cfg = SimpleNamespace(
+                    layer=layer,
+                    activation="silu",
+                    is_gated=True,
+                    swiglu_limit=swiglu_limit,
+                    gemm1_alpha=None,
+                    gemm1_clamp_limit=None,
+                    use_tp_all_gather_activation=False,
+                )
+                with (
+                    patch(
+                        "sglang.srt.layers.moe.moe_runner.ascend._uses_fused_gmm1",
+                        return_value=False,
+                    ),
+                    patch(
+                        "sglang.srt.layers.moe.moe_runner.ascend.is_npu_arch35",
+                        return_value=True,
+                    ),
+                    patch(
+                        "sglang.srt.layers.moe.moe_runner.ascend.get_moe_a2a_backend",
+                        return_value=no_a2a,
+                    ),
+                ):
+                    runner = AscendRunnerCore(cfg)
+
+                self.assertIsInstance(runner.activation, NPUSwiglu)
+                self.assertNotIsInstance(runner.activation, NPUSwigluWithLimit)
+
+    def test_ascend_runner_special_activation_params_take_priority(self):
+        import sglang.srt.layers.quantization.unquant  # noqa: F401
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUUnquantMoEMethod,
+        )
+
+        unquant_kernel = object.__new__(NPUUnquantMoEMethod)
+        layer = SimpleNamespace(w2_kernel=unquant_kernel, w13_kernel=unquant_kernel)
+        cfg = SimpleNamespace(
+            layer=layer,
+            activation="silu",
+            is_gated=True,
+            swiglu_limit=10.0,
+            gemm1_alpha=1.702,
+            gemm1_clamp_limit=7.0,
+            use_tp_all_gather_activation=False,
+        )
+        deepep_backend = SimpleNamespace(
+            is_deepep=lambda: True, is_ascend_ops=lambda: False
+        )
+        no_a2a_backend = SimpleNamespace(
+            is_deepep=lambda: False, is_ascend_ops=lambda: False
+        )
+        fake_act_mod = SimpleNamespace(
+            swiglu_oai_quant=lambda *a, **kw: None,
+            swiglu_oai=lambda *a, **kw: None,
+        )
+
+        with (
+            patch(
+                "sglang.srt.layers.moe.moe_runner.ascend._uses_fused_gmm1",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.moe.moe_runner.ascend.is_npu_arch35",
+                return_value=True,
+            ),
+            patch.dict(
+                "sys.modules",
+                {"sgl_kernel_npu.operators.activation": fake_act_mod},
+            ),
+        ):
+            with patch(
+                "sglang.srt.layers.moe.moe_runner.ascend.get_moe_a2a_backend",
+                return_value=deepep_backend,
+            ):
+                runner_deepep = AscendRunnerCore(cfg)
+            self.assertIsInstance(runner_deepep.activation, NPUSwigluDeepEPKernel)
+            self.assertEqual(runner_deepep.activation.alpha, 1.702)
+            self.assertEqual(runner_deepep.activation.limit, 7.0)
+
+            with patch(
+                "sglang.srt.layers.moe.moe_runner.ascend.get_moe_a2a_backend",
+                return_value=no_a2a_backend,
+            ):
+                runner_no_a2a = AscendRunnerCore(cfg)
+            self.assertIsInstance(runner_no_a2a.activation, NPUSwigluStepAndMul)
+            self.assertEqual(runner_no_a2a.activation._clamp_limit, 7.0)
+
+    def test_ascend_runner_block_fp8_selects_clipped_swiglu_with_fallback(self):
+        from sglang.srt.hardware_backend.npu.quantization.block_fp8_moe import (
+            _NPUBlockFp8MoEKernel,
+        )
+
+        block_fp8_kernel = object.__new__(_NPUBlockFp8MoEKernel)
+        layer = SimpleNamespace(w2_kernel=block_fp8_kernel, w13_kernel=block_fp8_kernel)
+        cfg = SimpleNamespace(
+            layer=layer,
+            activation="silu",
+            is_gated=True,
+            swiglu_limit=7.0,
+            gemm1_alpha=None,
+            gemm1_clamp_limit=None,
+            use_tp_all_gather_activation=False,
+        )
+        with (
+            patch(
+                "sglang.srt.layers.moe.moe_runner.ascend._uses_fused_gmm1",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.moe.moe_runner.ascend.is_npu_arch35",
+                return_value=True,
+            ),
+        ):
+            runner = AscendRunnerCore(cfg)
+
+        self.assertIsInstance(runner.activation, NPUSwigluWithLimit)
+        self.assertEqual(runner.activation.limit, 7.0)
+
+        # Verify Block-FP8 activation falls back cleanly if fused op is unsupported.
+        raw = torch.randn((4, 16), dtype=torch.bfloat16) * 5.0
+        fake_ops = SimpleNamespace(
+            npu_clipped_swiglu=lambda *a, **kw: (_ for _ in ()).throw(
+                RuntimeError("unsupported")
+            )
+        )
+        with patch.object(torch.ops, "npu", fake_ops, create=True):
+            out, scale = runner.activation._apply_activation(_FakeNpuTensor(raw))
+        self.assertIsNone(scale)
+        self.assertTrue(torch.equal(out, _ref_clipped_swiglu(raw, limit=7.0)))
 
     def test_glm5_vit_swiglu_clamped_npu_dispatch(self):
         from sglang.srt.models.glm5_next import swiglu_clamped

@@ -223,6 +223,9 @@ class AscendRunnerCore(MoeRunnerCore):
         elif (
             isinstance(kernel, NPUUnquantMoEMethod)
             and config.activation == "silu"
+            and config.is_gated
+            and config.gemm1_alpha is None
+            and config.gemm1_clamp_limit is None
             and config.swiglu_limit is not None
             and config.swiglu_limit > 0
         ):

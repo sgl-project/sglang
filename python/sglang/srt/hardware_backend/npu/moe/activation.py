@@ -32,6 +32,69 @@ class NPUSwiglu(BaseActivation):
         return npu_activation_ops.swiglu(hidden_states), None
 
 
+_NPU_CLIPPED_SWIGLU_SUPPORT: dict[tuple[Optional[int], torch.dtype], bool] = {}
+
+
+def try_npu_clipped_swiglu(
+    hidden_states: torch.Tensor, limit: float
+) -> Optional[torch.Tensor]:
+    """Run fused ``npu_clipped_swiglu`` when supported at runtime, else return None.
+
+    A registered ``torch.ops.npu.npu_clipped_swiglu`` binding can still be
+    unsupported by the underlying CANN build, Ascend SoC, or an unusual tensor
+    layout. This helper caches per-(device, dtype) runtime availability and
+    falls back cleanly on ``(RuntimeError, NotImplementedError)``.
+    """
+    if (
+        hidden_states.device.type != "npu"
+        or hidden_states.dtype not in (torch.bfloat16, torch.float16)
+        or hidden_states.ndim == 0
+        or hidden_states.shape[-1] % 2 != 0
+    ):
+        return None
+    npu_ops = getattr(torch.ops, "npu", None)
+    clipped_op = (
+        getattr(npu_ops, "npu_clipped_swiglu", None) if npu_ops is not None else None
+    )
+    if clipped_op is None:
+        return None
+
+    cache_key = (getattr(hidden_states.device, "index", None), hidden_states.dtype)
+    if _NPU_CLIPPED_SWIGLU_SUPPORT.get(cache_key) is False:
+        return None
+
+    try:
+        out = clipped_op(
+            hidden_states,
+            alpha=1.0,
+            limit=float(limit),
+            bias=0.0,
+            interleaved=False,
+        )
+    except (RuntimeError, NotImplementedError):
+        # Distinguish SoC/CANN-level unavailability from a call-specific layout
+        # failure: if a standard contiguous 2D/3D input fails, or a minimal
+        # contiguous (1, 2) probe also fails, disable for this (device, dtype).
+        if hidden_states.is_contiguous() and hidden_states.ndim in (2, 3):
+            _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = False
+        else:
+            try:
+                probe = hidden_states.new_zeros((1, 2))
+                clipped_op(
+                    probe,
+                    alpha=1.0,
+                    limit=float(limit),
+                    bias=0.0,
+                    interleaved=False,
+                )
+            except (RuntimeError, NotImplementedError):
+                _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = False
+        return None
+
+    _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = True
+    return out
+
+
 class NPUSwigluWithLimit(BaseActivation):
     """Clip gate/up before SiLU, keeping the floating output dtype."""
 
@@ -39,21 +102,9 @@ class NPUSwigluWithLimit(BaseActivation):
         self.limit = float(limit)
 
     def _apply_activation(self, hidden_states: torch.Tensor):
-        if (
-            hidden_states.device.type == "npu"
-            and hidden_states.dtype in (torch.bfloat16, torch.float16)
-            and hasattr(torch.ops.npu, "npu_clipped_swiglu")
-        ):
-            return (
-                torch.ops.npu.npu_clipped_swiglu(
-                    hidden_states,
-                    alpha=1.0,
-                    limit=self.limit,
-                    bias=0.0,
-                    interleaved=False,
-                ),
-                None,
-            )
+        fused = try_npu_clipped_swiglu(hidden_states, self.limit)
+        if fused is not None:
+            return fused, None
         gate, up = hidden_states.float().chunk(2, dim=-1)
         gate = gate.clamp(max=self.limit)
         up = up.clamp(min=-self.limit, max=self.limit)
