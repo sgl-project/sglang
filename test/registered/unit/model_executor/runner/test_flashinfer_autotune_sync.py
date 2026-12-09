@@ -223,10 +223,11 @@ class TestAutotuneCachePhases(CustomTestCase):
                     self.assertNotIn("draft_decode", tuner._file_configs)
 
 
-class TestAutotuneDecodeProfileReplays(CustomTestCase):
-    """SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS applies to decode passes only."""
+@unittest.skipUnless(torch.cuda.is_available(), "FlashInfer requires CUDA")
+class TestAutotuneProfileReplays(CustomTestCase):
+    """SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS is forwarded uniformly to autotune."""
 
-    def test_replays_passed_for_decode_and_skipped_for_prefill(self):
+    def test_replays_forwarded_to_autotune(self):
         import contextlib
 
         import flashinfer.autotuner as fi_autotuner
@@ -269,15 +270,20 @@ class TestAutotuneDecodeProfileReplays(CustomTestCase):
                 ),
                 patch.object(fi_autotuner, "autotune", side_effect=fake_autotune),
                 autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False),
-                autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.override(20),
                 get_parallel().override(tp_group=SimpleNamespace(world_size=1)),
             ):
-                with autotune.flashinfer_autotune_context(
-                    runner, run_lm_head=False, prefill_shapes=False
+                with (
+                    autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.override(
+                        20
+                    ),
+                    autotune.flashinfer_autotune_context(runner, run_lm_head=False),
                 ):
                     pass
-                with autotune.flashinfer_autotune_context(
-                    runner, run_lm_head=False, prefill_shapes=True
+                with (
+                    autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.override(
+                        None
+                    ),
+                    autotune.flashinfer_autotune_context(runner, run_lm_head=False),
                 ):
                     pass
         self.assertEqual(seen, [20, None])

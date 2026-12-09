@@ -526,16 +526,14 @@ def _profile_captures_on_current_stream():
 
 
 @contextlib.contextmanager
-def flashinfer_autotune_context(
-    model_runner: ModelRunner, *, run_lm_head: bool, prefill_shapes: bool = False
-):
+def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool):
     from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
 
     mr = model_runner
     if uses_flashinfer_managed_autotune_cache():
         tuning = _managed_cache_autotune()
     else:
-        tuning = _json_cache_autotune(mr, prefill_shapes=prefill_shapes)
+        tuning = _json_cache_autotune(mr)
 
     # Run warmup on the non-default stream to avoid NCCL 2.29+ cudaMemcpyBatchAsync
     # calls on default stream (unsupported by CUDA) when --enable-symm-mem is used.
@@ -578,7 +576,7 @@ def _managed_cache_autotune():
 
 
 @contextlib.contextmanager
-def _json_cache_autotune(model_runner: ModelRunner, *, prefill_shapes: bool):
+def _json_cache_autotune(model_runner: ModelRunner):
     """Tune with this rank's JSON cache, loading it before and saving it after."""
     from flashinfer import autotune_v2
 
@@ -644,12 +642,8 @@ def _json_cache_autotune(model_runner: ModelRunner, *, prefill_shapes: bool):
             True,
             cache=None if reuse_cache else str(autotune_cache),
             skip_ops=skip_ops,
-            # Decode-sized kernels only: prefill-sized ones run long enough for one
-            # sample, and more samples there multiply the prefill tuning time.
             cuda_graph_profile_replays=(
-                None
-                if prefill_shapes
-                else envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.get()
+                envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.get()
             ),
         ),
         autotune_v2(mode="tune", persistent_cache=False),
@@ -689,16 +683,10 @@ def autotune_dummy_run_ctx(model_runner: ModelRunner, buffers):
 
 
 def run_flashinfer_autotune_forward(
-    model_runner: ModelRunner,
-    forward_fn: Callable[[], None],
-    *,
-    run_lm_head: bool,
-    prefill_shapes: bool = False,
+    model_runner: ModelRunner, forward_fn: Callable[[], None], *, run_lm_head: bool
 ) -> None:
     """Run flashinfer autotune forward."""
-    with flashinfer_autotune_context(
-        model_runner, run_lm_head=run_lm_head, prefill_shapes=prefill_shapes
-    ):
+    with flashinfer_autotune_context(model_runner, run_lm_head=run_lm_head):
         forward_fn()
 
 
@@ -770,7 +758,7 @@ def maybe_flashinfer_autotune_extend(
         # ranks, so a model that has nothing to tune must decline before it.
         prefill_autotune = None
     if prefill_autotune is not None and mr.is_generation and not mr.is_draft_worker:
-        with flashinfer_autotune_context(mr, run_lm_head=False, prefill_shapes=True):
+        with flashinfer_autotune_context(mr, run_lm_head=False):
             tuned = prefill_autotune(
                 max(num_tokens, decode_num_tokens or 0), dtype=mr.dtype
             )
@@ -823,9 +811,7 @@ def maybe_flashinfer_autotune_extend(
         f"({batch_size} seqs x {per_req} tokens).",
     )
     try:
-        run_flashinfer_autotune_forward(
-            mr, forward_fn, run_lm_head=False, prefill_shapes=True
-        )
+        run_flashinfer_autotune_forward(mr, forward_fn, run_lm_head=False)
     except torch.OutOfMemoryError:
         if _autotune_tactic_sync_group(get_parallel().tp_group) is not None:
             # Tuning is collective: this rank has stopped reducing while its
