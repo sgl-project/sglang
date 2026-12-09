@@ -138,6 +138,15 @@ submits those layers' misses, and each consuming layer finishes its own reads
 before attention uses the original slot table. Newly decoded rows and failed
 reads use the host replica. This mode retains the host pool.
 
+For the ROCm CCO host proxy, set `"umbp_refill": {"backend": "cco-proxy",
+"directory": "/mnt/kv", "io": "io_uring"}`. The GPU sends read descriptors to
+the storage worker through a CCO queue on gfx942/gfx950. Use `"io": "posix"`
+for synchronous host reads or `"backend": "io_uring"` to submit host reads
+directly. These file readers accept `"direct": true` for aligned O_DIRECT I/O.
+A provisioned UMBP SPDK daemon accepts `{"backend": "spdk", "shm_name":
+"/umbp_spdk_proxy", "tenant_id": 0}` inside `umbp_refill`. Supply the SHM
+name and tenant ID assigned to the decode worker.
+
 ## Deployment
 
 HiSparse currently requires **PD disaggregation mode** and is enabled only on the **decode instance**.

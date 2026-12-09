@@ -1420,6 +1420,8 @@ class HiSparseCoordinator:
             req.kv.req_pool_idx,
             self.req_to_host_pool_allocated_len[req.kv.req_pool_idx],
         )
+        if self._umbp_refill is not None:
+            self._umbp_refill.release(req.kv.req_pool_idx, host_indices)
         if host_indices.numel() > 0:
             self.mem_pool_host.free(host_indices)
         self.req_to_host_pool[req.kv.req_pool_idx, :] = -1
@@ -1430,8 +1432,6 @@ class HiSparseCoordinator:
 
     def release_request(self, req: Req):
         """Free what a request holds here, whether finished, aborted or retracted."""
-        if self._umbp_refill is not None:
-            self._umbp_refill.release(req.kv.req_pool_idx)
         if req.hisparse_staging:
             self._release_staging(req)
             return
@@ -1486,6 +1486,8 @@ class HiSparseCoordinator:
             req.kv.req_pool_idx,
             self.req_to_host_pool_allocated_len[req.kv.req_pool_idx],
         )
+        if self._umbp_refill is not None:
+            self._umbp_refill.release(req.kv.req_pool_idx, host_indices)
         if host_indices.numel() > 0:
             self.mem_pool_host.free(host_indices)
 
