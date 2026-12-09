@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
+
 from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
     Q_MODE_NONE,
     Q_MODE_STRIDED,
@@ -52,7 +53,6 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 )
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv.layout.mha import MHAView
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
 from sglang.srt.mem_cache.memory_pool import (
     KVWriteLoc,
@@ -670,11 +670,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         pool = model_runner.token_to_kv_pool
         if (
             self.is_nvfp4_kvcache
-            or not isinstance(pool, (MHATokenToKVPool, MHAView))
+            # Translated page tables express IDs in allocator-page units.
+            or self.runner_ids.is_translating
+            or not isinstance(pool, MHATokenToKVPool)
             or pool.use_hnd
         ):
             raise ValueError(
-                "trtllm_mha needs a plain slot-major, non-NVFP4 MHA KV cache to read "
+                "trtllm_mha needs a plain slot-major, non-NVFP4 MHA KV cache with "
+                "untranslated page IDs to read "
                 f"{page_size}-token draft pages as 64-token pages."
             )
         return 64
