@@ -595,6 +595,12 @@ register_op(
 )
 register_op("gemm.router_gemv", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 register_op(
+    "gemm.inkling_gemv_gfx1151",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.gemm.inkling_gemv_gfx1151:gemv",
+)
+register_op(
     "gemm.router_gemm_bf16x3_cublas",
     KernelBackend.TORCH,
     spec.CUDA_ONLY,

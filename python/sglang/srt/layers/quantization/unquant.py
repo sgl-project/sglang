@@ -46,6 +46,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_lora,
     get_platform,
@@ -1112,7 +1113,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and _is_gfx115
             and not torch.compiler.is_compiling()
             and not is_batch_invariant_mode_enabled()
-            and not get_exec().deterministic.enable_deterministic_inference
+            and not (
+                get_context().is_config_namespace_published("exec")
+                and get_exec().deterministic.enable_deterministic_inference
+            )
             and get_bf16_gemm_backend().is_auto()
             and type(layer.weight.data) is torch.Tensor
         ):
