@@ -398,6 +398,23 @@ def handle_linear_attn_backend(server_args: Any):
             f"got an SSM state dtype of {state_dtype!r}"
         )
 
+    from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+
+    if (
+        decode == "cutedsl"
+        and cfg.speculative_algorithm is not None
+        and hybrid_gdn_config(model_config_of(server_args)) is not None
+        and (state_dtype := ssm_state_dtype(server_args)) != "float32"
+    ):
+        raise ValueError(
+            "--linear-attn-decode-backend cutedsl with speculative decoding "
+            "requires --mamba-ssm-dtype float32, "
+            f"got an SSM state dtype of {state_dtype!r}. "
+            "Triton GDN target_verify retains FP32 state across candidate "
+            "steps whereas low-precision CuTe DSL decode rounds state after "
+            "every token."
+        )
+
     verify = cfg.linear_attn_verify_backend
     if verify is None and decode == "flashinfer":
         verify = "flashinfer"

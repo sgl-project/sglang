@@ -622,5 +622,94 @@ def test_cutedsl_gdn_single_batch_parity(state_dtype: torch.dtype):
     torch.testing.assert_close(state_cutedsl[1:], untouched_ref, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
+def test_cutedsl_gdn_two_step_decode_matches_triton_verify():
+    """Two single-step FP32 CuTe DSL decodes match one 2-step Triton target_verify."""
+    torch.manual_seed(2029)
+    B, T, H, HV, K, V = 2, 2, 16, 32, 128, 128
+    scale = K**-0.5
+
+    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn(HV, dtype=torch.float32, device="cuda")
+    q = torch.randn(1, B * T, H, K, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(1, B * T, H, K, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn(1, B * T, HV, V, dtype=torch.bfloat16, device="cuda")
+    a = torch.randn(B * T, HV, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(B * T, HV, dtype=torch.bfloat16, device="cuda")
+
+    num_slots = B + 2
+    init_state = torch.randn(num_slots, HV, V, K, dtype=torch.float32, device="cuda")
+    indices = torch.arange(B, dtype=torch.int32, device="cuda")
+
+    # Two single-step CuTe DSL decodes (token t of request i sits at row i * T + t).
+    state_decode = init_state.clone()
+    decode_cu_seqlens = torch.arange(B + 1, dtype=torch.int32, device="cuda")
+    decode_outs = []
+    for t in range(T):
+        rows = [i * T + t for i in range(B)]
+        decode_outs.append(
+            cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+                A_log=A_log,
+                dt_bias=dt_bias,
+                q=q[:, rows].contiguous(),
+                k=k[:, rows].contiguous(),
+                v=v[:, rows].contiguous(),
+                a=a[rows].contiguous(),
+                b=b[rows].contiguous(),
+                initial_state_source=state_decode,
+                initial_state_indices=indices,
+                cu_seqlens=decode_cu_seqlens,
+                scale=scale,
+                use_qk_l2norm_in_kernel=True,
+                softplus_beta=1.0,
+                softplus_threshold=20.0,
+            )
+        )
+
+    # One two-step Triton target_verify over the same initial state.
+    state_verify_pool = init_state.clone()
+    intermediate_states = torch.zeros(
+        num_slots, T, HV, V, K, dtype=torch.float32, device="cuda"
+    )
+    verify_cu_seqlens = torch.arange(0, B * T + 1, T, dtype=torch.int32, device="cuda")
+    verify_out = fused_sigmoid_gating_delta_rule_update(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        initial_state_source=state_verify_pool,
+        initial_state_indices=indices,
+        cu_seqlens=verify_cu_seqlens,
+        scale=scale,
+        use_qk_l2norm_in_kernel=True,
+        softplus_beta=1.0,
+        softplus_threshold=20.0,
+        is_kda=False,
+        disable_state_update=True,
+        intermediate_states_buffer=intermediate_states,
+        intermediate_state_indices=indices,
+        cache_steps=T,
+        retrieve_parent_token=None,
+    )
+
+    step2_rows = [i * T + 1 for i in range(B)]
+    torch.testing.assert_close(
+        decode_outs[1].float(),
+        verify_out[:, step2_rows].float(),
+        atol=1e-3,
+        rtol=1e-2,
+    )
+    torch.testing.assert_close(
+        state_decode[indices],
+        intermediate_states[indices, 1],
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
