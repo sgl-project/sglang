@@ -134,6 +134,9 @@ def test_sampling_params_validation():
     assert Alpamayo2SamplingParams(temperature=0.0).temperature == 0.0
     with pytest.raises(ValueError, match="top_p"):
         Alpamayo2SamplingParams(top_p=0.0)
+    for temperature in (float("nan"), float("inf"), -1.0):
+        with pytest.raises(ValueError, match="temperature"):
+            Alpamayo2SamplingParams(temperature=temperature)
     with pytest.raises(ValueError, match="num_traj_samples"):
         Alpamayo2SamplingParams(num_traj_samples=0)
     options = Alpamayo2SamplingParams(

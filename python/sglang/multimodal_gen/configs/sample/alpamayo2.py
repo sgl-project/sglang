@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -87,9 +88,10 @@ class Alpamayo2SamplingParams(ActionSamplingParams):
         if self.temperature is not None and (
             isinstance(self.temperature, bool)
             or not isinstance(self.temperature, (int, float))
+            or not math.isfinite(self.temperature)
             or self.temperature < 0
         ):
-            raise ValueError("temperature must be a non-negative number")
+            raise ValueError("temperature must be a finite non-negative number")
         if self.top_p is not None and (
             isinstance(self.top_p, bool)
             or not isinstance(self.top_p, (int, float))
