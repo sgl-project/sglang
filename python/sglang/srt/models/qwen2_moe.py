@@ -1103,13 +1103,19 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         if self._can_overlap_router_quant(hidden_states):
             pre_quant = self._pre_quant_routed_input(hidden_states)
             pre_quant = pre_quant._replace(ready=current_stream.record_event())
-        shared_output = (
-            self._forward_shared_experts(
-                hidden_states.clone(), apply_gate=not use_fused_gate
+        if self.shared_expert is not None:
+            shared_input = (
+                hidden_states.clone()
+                if getattr(
+                    getattr(self.experts, "moe_runner_config", None), "inplace", True
+                )
+                else hidden_states
             )
-            if self.shared_expert is not None
-            else None
-        )
+            shared_output = self._forward_shared_experts(
+                shared_input, apply_gate=not use_fused_gate
+            )
+        else:
+            shared_output = None
 
         # ===== TO BE REFACTORED ====
         # Shared-add overlap (SGLANG_OPT_LORA_SHARED_ADD_OVERLAP): hand the add to the LoRA
