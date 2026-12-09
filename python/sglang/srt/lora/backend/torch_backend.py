@@ -33,6 +33,10 @@ class TorchNativeLoRABatchInfo(LoRABatchInfo):
 
 class TorchNativeLoRABackend(BaseLoRABackend):
     name = "torch_native"
+    # Decode CUDA graph ops contract over full max_lora_rank and slice stacked
+    # intermediates at slice_idx * max_rank, so pool slots must be spaced and
+    # zero-tailed at max_lora_rank.
+    uses_max_rank_spaced_lora_layout = True
 
     def __init__(
         self,
