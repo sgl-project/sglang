@@ -117,17 +117,16 @@ from sglang.srt.runtime_context import (
     linear_attn_parallel_group,
 )
 from sglang.srt.utils import (
-    get_bool_env_var,
     is_cuda,
     is_gfx95_supported,
-    is_hip,
     is_npu,
     logger,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
+_use_aiter = use_aiter()
 
 if _is_npu:
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
