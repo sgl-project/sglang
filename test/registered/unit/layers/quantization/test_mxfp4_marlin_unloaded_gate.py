@@ -1,6 +1,7 @@
 """A dummy load validates the padded expert width; a real per-expert load
 does not."""
 
+import itertools
 import types
 import unittest
 from unittest import mock
@@ -8,6 +9,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.layers.quantization import marlin_utils_fp4
@@ -90,16 +92,14 @@ class TestMxfp4MarlinUnloadedGate(CustomTestCase):
                 self.assertEqual(layer.w13_weight.shape[1], 2 * padded)
 
     def test_dummy_model_loader_requests_the_padded_width(self):
-        # The entry point DummyModelLoader.load_model itself: the model is
-        # built by the loader (construction patched), its weights randomized,
-        # and the post-load hook called with the dummy flag.
-        for tp_size in (4, 8, 16):
-            with self.subTest(tp_size=tp_size):
+        for cpu_quantization, tp_size in itertools.product((False, True), (4, 8, 16)):
+            with self.subTest(cpu_quantization=cpu_quantization, tp_size=tp_size):
                 method, layer = self._marlin_layer(tp_size)
                 layer.quant_method = method
                 model = torch.nn.Module()
                 model.add_module("experts", layer)
                 with (
+                    envs.SGLANG_CPU_QUANTIZATION.override(cpu_quantization),
                     override_platform(is_sm90=True, is_sm100=False),
                     mock.patch.object(
                         loader_module, "_initialize_model", return_value=model
