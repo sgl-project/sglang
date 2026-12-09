@@ -17,6 +17,7 @@ unquantized one keeps srt's fused layers.
 from __future__ import annotations
 
 import copy
+import functools
 from collections.abc import Mapping
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -47,6 +48,7 @@ from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
 from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.common import add_prefix
+from sglang.srt.layers.activation import SiluAndMul as SrtSiluAndMul
 from sglang.srt.layers.layernorm import RMSNorm as SrtRMSNorm
 from sglang.srt.layers.linear import LinearBase as SrtLinearBase
 from sglang.srt.layers.linear import QKVParallelLinear as SrtQKVParallelLinear
@@ -68,7 +70,7 @@ from sglang.srt.model_executor.prefill_only import (
 )
 from sglang.srt.models.qwen3_vl import Qwen3LLMModel
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import cpu_has_amx_support, is_cpu
+from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_cuda
 
 # An encoder runs its whole layer stack on every rank of its TP group.
 _SINGLE_PIPELINE_STAGE = SimpleNamespace(
@@ -597,14 +599,27 @@ class SrtTextWeightLoader:
 
 
 def _run_fp32_natively(model: nn.Module) -> None:
-    """srt's RMSNorm kernels, and its rotary kernels on AMX CPUs, take half
-    precision only: an FP32 encoder runs their reference implementations."""
-    amx = is_cpu() and cpu_has_amx_support()
+    """An FP32 encoder runs the reference implementation of each srt op whose
+    kernel takes half precision only: on CUDA the residual-free RMSNorm (the
+    fused residual one takes FP32); on AMX CPUs every RMSNorm, rotary and
+    SiluAndMul; elsewhere every RMSNorm."""
+    cuda = is_cuda()
+    amx = not cuda and is_cpu() and cpu_has_amx_support()
     for module in model.modules():
-        if isinstance(module, SrtRMSNorm) or (
-            amx and isinstance(module, SrtRotaryEmbedding)
-        ):
+        if isinstance(module, SrtRMSNorm):
+            module._forward_method = (
+                functools.partial(_fp32_cuda_rms_norm, module)
+                if cuda
+                else module.forward_native
+            )
+        elif amx and isinstance(module, (SrtRotaryEmbedding, SrtSiluAndMul)):
             module._forward_method = module.forward_native
+
+
+def _fp32_cuda_rms_norm(norm, x, residual=None, post_residual_addition=None, **kw):
+    if residual is None:
+        return norm.forward_native(x, residual, post_residual_addition)
+    return norm.forward_cuda(x, residual, post_residual_addition, **kw)
 
 
 def _interleave_mrope(config) -> None:

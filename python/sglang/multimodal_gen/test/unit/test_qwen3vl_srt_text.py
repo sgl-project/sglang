@@ -287,28 +287,71 @@ def test_fp32_matches_reference():
 
 @single_rank
 @pytest.mark.usefixtures("srt_runtime")
-def test_fp32_encoder_runs_reference_norms_and_rotary(monkeypatch):
-    # srt's norm kernels, and its rotary kernels on AMX CPUs, take half precision
+def test_fp32_encoder_keeps_the_fused_residual_norm_on_cuda():
+    with set_default_torch_dtype(torch.float32):
+        model = Qwen3VLTextModel(_text_config(1)).cuda()
+    norm = model.layers[0].post_attention_layernorm
+    x, residual = torch.randn(2, 5, 128, device="cuda").unbind()
+    with torch.no_grad():
+        # srt's residual-free CUDA kernel takes half precision only
+        assert torch.equal(norm(x.clone()), norm.forward_native(x.clone()))
+        # its fused residual kernel takes FP32
+        got = norm(x.clone(), residual.clone())
+        want = norm.forward_cuda(x.clone(), residual.clone())
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+    with set_default_torch_dtype(torch.bfloat16):
+        model = Qwen3VLTextModel(_text_config(1))
+    assert all(
+        m._forward_method is None for m in model.modules() if isinstance(m, SrtRMSNorm)
+    )
+
+
+@single_rank
+@pytest.mark.usefixtures("srt_runtime")
+def test_fp32_encoder_on_an_amx_cpu_reaches_no_half_precision_kernel(monkeypatch):
+    from sglang.kernels import fused_op
+    from sglang.srt.layers.activation import SiluAndMul
+
+    # dispatch as on an AMX CPU, whose norm, rotary and activation kernels take
+    # half precision only
+    monkeypatch.setattr(qwen3vl_text, "is_cuda", lambda: False)
     monkeypatch.setattr(qwen3vl_text, "is_cpu", lambda: True)
     monkeypatch.setattr(qwen3vl_text, "cpu_has_amx_support", lambda: True)
+    monkeypatch.setattr(fused_op, "_platform_key", lambda: "cpu")
 
-    def ops(dtype):
-        with set_default_torch_dtype(dtype):
-            model = Qwen3VLTextModel(_text_config(1))
-        norms = [m for m in model.modules() if isinstance(m, SrtRMSNorm)]
-        rotary = [m for m in model.modules() if isinstance(m, SrtRotaryEmbedding)]
-        assert norms and rotary
-        return norms, rotary
+    def half_precision_kernel(op, *args, **kwargs):
+        raise AssertionError(f"{type(op).__name__} reached its AMX kernel")
 
-    norms, _ = ops(torch.bfloat16)
-    assert all(m._forward_method != m.forward_native for m in norms)
-    norms, rotary = ops(torch.float32)
+    for op in (SrtRMSNorm, SrtRotaryEmbedding, SiluAndMul):
+        monkeypatch.setattr(op, "forward_cpu", half_precision_kernel)
+    config = _text_config(1)
+    # srt shares a rotary per config; other tests moved theirs to the GPU
+    config.max_position_embeddings = 512
+    with set_default_torch_dtype(torch.float32):
+        model = Qwen3VLTextModel(config)
+    layer, tokens = model.layers[0], 6
+    attn = layer.self_attn
+    hidden = torch.randn(tokens, config.hidden_size)
+    positions = torch.arange(tokens).expand(3, -1)
     try:
-        assert all(m._forward_method == m.forward_native for m in norms + rotary)
+        with torch.no_grad():
+            # each srt op of a decoder layer, in FP32 on the host
+            x = layer.input_layernorm(hidden)
+            q, k, _ = attn.qkv_proj(x)[0].split(
+                [attn.q_size, attn.kv_size, attn.kv_size], dim=-1
+            )
+            q = attn.q_norm(q.reshape(-1, config.head_dim)).view_as(q)
+            k = attn.k_norm(k.reshape(-1, config.head_dim)).view_as(k)
+            attn.rotary_emb(positions, q, k)
+            x, residual = layer.post_attention_layernorm(x, hidden)
+            x = layer.mlp(x)
+            out, _ = model.norm(x, residual)
+        assert out.dtype == torch.float32 and out.isfinite().all()
     finally:
         # srt caches rotary instances per config; leave its dispatch unresolved
-        for m in rotary:
-            m._forward_method = None
+        for m in model.modules():
+            if isinstance(m, SrtRotaryEmbedding):
+                m._forward_method = None
 
 
 @single_rank
