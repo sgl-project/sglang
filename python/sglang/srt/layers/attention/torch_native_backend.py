@@ -215,6 +215,17 @@ class TorchNativeAttnBackend(AttentionBackend):
         # [num_tokens, num_heads, head_size] -> [num_heads, num_tokens, head_size]
         query = query.movedim(0, query.dim() - 2)
 
+        has_window = sliding_window_size is not None and sliding_window_size >= 0
+        # In single-token decode, the last query sees the entire KV suffix.
+        slice_window = (
+            has_window
+            and encoder_lens is None
+            and not self.use_sliding_window_kv_pool
+            and query.device.type == "cpu"
+        )
+        use_window_mask = has_window and not slice_window
+        is_causal = causal and not has_window
+
         start_q, start_kv = 0, 0
         for seq_idx in range(seq_lens.shape[0]):
             # TODO: this loop process a sequence per iter, this is inefficient.
@@ -230,6 +241,9 @@ class TorchNativeAttnBackend(AttentionBackend):
                 else:
                     start_kv = encoder_lens[seq_idx]
                     end_kv = start_kv + seq_len_kv
+            elif slice_window:
+                end_kv = int(seq_len_kv)
+                start_kv = max(0, end_kv - sliding_window_size - 1)
             else:
                 start_kv = 0
                 end_kv = start_kv + seq_len_kv
@@ -250,8 +264,7 @@ class TorchNativeAttnBackend(AttentionBackend):
                 per_req_value = per_req_value.to(per_req_query.dtype)
 
             attn_mask = None
-            is_causal = causal
-            if sliding_window_size is not None and sliding_window_size > -1:
+            if use_window_mask:
                 attn_mask = self._make_sliding_window_mask(
                     q_len=seq_len_q,
                     kv_len=seq_len_kv,
@@ -259,7 +272,6 @@ class TorchNativeAttnBackend(AttentionBackend):
                     device=per_req_query.device,
                     query_offset=seq_len_kv - seq_len_q,
                 )
-                is_causal = False
 
             per_req_out = (
                 scaled_dot_product_attention(
