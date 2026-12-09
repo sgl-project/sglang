@@ -6815,6 +6815,11 @@ class Scheduler(
                 self.load_publisher.publish_load_stat(
                     self.load_inquirer.get_loads, force=True, snapshot=snapshot
                 )
+                self.metrics_reporter.refresh_waiting_uncached_tokens(
+                    snapshot.num_waiting_uncached_tokens
+                    if snapshot is not None
+                    else None
+                )
             if (
                 self.enable_hicache_storage
                 or self.disaggregation_mode != DisaggregationMode.NULL

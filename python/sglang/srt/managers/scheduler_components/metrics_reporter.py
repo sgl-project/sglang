@@ -1448,6 +1448,11 @@ class SchedulerMetricsReporter:
         self.stats.num_queue_reqs = QueueCount.from_reqs(
             lists[ListKind.WAITING], priority_enabled
         )
+        load_inquirer = getattr(self.scheduler, "load_inquirer", None)
+        if load_inquirer is not None:
+            self.stats.num_waiting_uncached_tokens = (
+                load_inquirer.get_num_waiting_uncached_tokens()
+            )
         self.stats.num_grammar_queue_reqs = len(lists[ListKind.GRAMMAR])
         if self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
             self.stats.num_prefill_bootstrap_queue_reqs = QueueCount.from_reqs(
@@ -1505,6 +1510,24 @@ class SchedulerMetricsReporter:
             else self.stats.prealloc_window_token_usage[target.name]
         )
 
+    def refresh_waiting_uncached_tokens(
+        self, num_waiting_uncached_tokens: Optional[int] = None
+    ) -> None:
+        """Refresh the waiting-uncached-tokens gauge during stalled no-batch ticks."""
+        if not self.current_scheduler_metrics_enabled:
+            return
+        if num_waiting_uncached_tokens is None:
+            load_inquirer = getattr(self.scheduler, "load_inquirer", None)
+            if load_inquirer is None:
+                return
+            num_waiting_uncached_tokens = (
+                load_inquirer.get_num_waiting_uncached_tokens()
+            )
+        self.stats.num_waiting_uncached_tokens = num_waiting_uncached_tokens
+        self.metrics_collector.log_num_waiting_uncached_tokens(
+            num_waiting_uncached_tokens
+        )
+
     def _maybe_log_idle_metrics(self):
         """Reset forward timing and publish idle metrics when needed."""
         if self.scheduler.enable_fpm:
@@ -1524,8 +1547,9 @@ class SchedulerMetricsReporter:
         # one (on PD prefill that is the last forward-batch snapshot, which
         # no later report zeroes). If it disagrees with running_batch -- the
         # true idle value -- publish now instead of waiting out the window.
-        gauge_stale = self.stats.num_running_reqs.total != len(
-            self.scheduler.running_batch.reqs
+        gauge_stale = (
+            self.stats.num_running_reqs.total != len(self.scheduler.running_batch.reqs)
+            or getattr(self.stats, "num_waiting_uncached_tokens", 0) != 0
         )
         if (
             not gauge_stale
