@@ -2034,10 +2034,10 @@ class GroupCoordinator:
             if all_gather_group is not None and tensor.numel() % all_gather_size == 0:
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
-            comm_group = metadata_group if tensor.is_cpu else group
-            work = (host_send_func if tensor.is_cpu else send_func)(
-                tensor, self.ranks[dst], group=comm_group
-            )
+            if tensor.is_cpu:
+                work = host_send_func(tensor, self.ranks[dst], group=metadata_group)
+            else:
+                work = send_func(tensor, self.ranks[dst], group=group)
             if async_send:
                 p2p_works.append(P2PWork(work, tensor))
         return p2p_works

@@ -12,14 +12,17 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from sglang.srt.disaggregation.utils import pp_sync_polls
+from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import PPReceiveAhead, PPSyncSendWindow
 from sglang.srt.mem_cache.storage.flexkv.flexkv_comm import FlexKVComm
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.utils.process_group import point_to_point_pyobj
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 
 class _FakeWork:
@@ -81,10 +84,19 @@ def _isend_opening_a_record_function(*args, **kwargs):
 
 
 class TestHostSendsOutsideProfiler(CustomTestCase):
-    def test_flexkv_and_hicache_sends_open_no_record_function(self):
-        """FlexKV's non-blocking scatters and HiCache's PP sync keep their gloo sends
-        un-waited for a while; under the profiler they must open no RecordFunction,
-        whose end in wait() would land after the profiler stopped."""
+    def test_async_host_sends_open_no_record_function(self):
+        """The PP relays, FlexKV's non-blocking scatters and HiCache's PP sync keep
+        their gloo sends un-waited for a while; under the profiler they must open no
+        RecordFunction, whose end in wait() would land after the profiler stopped."""
+        group = object.__new__(GroupCoordinator)
+        group.__dict__.update(
+            rank=0,
+            rank_in_group=0,
+            ranks=[0, 1],
+            world_size=2,
+            cpu_group=None,
+            device_group=None,
+        )
         flexkv = object.__new__(FlexKVComm)
         flexkv.__dict__.update(
             world_rank=0,
@@ -107,12 +119,74 @@ class TestHostSendsOutsideProfiler(CustomTestCase):
                     {"i": i}, [0, 1], is_leader=True, tag=FlexKVComm._TAG_SCATTER
                 )
                 hicache._pp_sync(torch.tensor([i]))
+            # send_object (the metadata), a CPU tensor of send_tensor_dict, and
+            # point_to_point_pyobj.
+            works = group.send_tensor_dict(
+                {"seq_lens": torch.zeros(2), "seq": 1}, dst=1, async_send=True
+            )
+            works += point_to_point_pyobj([1, 2], 0, None, 0, 1, async_send=True)
             # The control: a plain isend under the same profiler is recorded.
             dist.isend(torch.zeros(1), 1)
         self.assertEqual([e.name for e in profiler.events()].count("isend"), 1)
         self.assertEqual(
-            (len(flexkv._async_works), len(hicache.work_rounds[-1])), (6, 3)
+            (len(works), len(flexkv._async_works), len(hicache.work_rounds[-1])),
+            (5, 6, 3),
         )
+
+
+def _poll_relay_worker(rank, store_path):
+    """Rank 0 profiles the PD poll relay and stops the profiler with 63 rounds of
+    sends un-waited; the relay then keeps going on both ranks."""
+    store = dist.FileStore(store_path, 2)
+    dist.init_process_group(
+        "gloo", store=store, rank=rank, world_size=2, timeout=timedelta(seconds=60)
+    )
+    group = object.__new__(GroupCoordinator)
+    group.__dict__.update(
+        rank=rank,
+        rank_in_group=rank,
+        ranks=[0, 1],
+        world_size=2,
+        cpu_group=dist.group.WORLD,
+        device_group=dist.group.WORLD,
+    )
+    window = PPSyncSendWindow(rounds=64)
+    if rank == 0:
+        profiler = torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        )
+        profiler.start()
+    for i in range(160):
+        polls = [i % 5] * 16 if rank == 0 else None
+        tag = P2PTag.DISAGG_BOOTSTRAP_PP_SYNC
+        assert pp_sync_polls(polls, group, rank, 2, window, tag) == [i % 5] * 16
+        if i == 80 and rank == 0:
+            # The control: a plain gloo send under the profiler is recorded.
+            dist.isend(torch.zeros(1), 1, tag=1).wait()
+            profiler.stop()
+            # 81 rounds of relay sends ran under the profiler, 63 un-waited.
+            sends = [e.name for e in profiler.events()].count("gloo:send")
+            assert sends == 1, sends
+        elif i == 80:
+            dist.recv(torch.zeros(1), 0, tag=1)
+    for _ in range(64):
+        window.begin_round()
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+class TestHostSendsOutsideProfilerOnGloo(CustomTestCase):
+    def test_poll_relay_sends_open_no_record_function(self):
+        """The poll relay keeps pp_size + depth rounds of gloo sends un-waited. None
+        of them may open a RecordFunction under the profiler, or its end lands after
+        the stop; a plain gloo send under the same profiler is recorded."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mp.spawn(
+                _poll_relay_worker,
+                args=(os.path.join(tmp, "store"),),
+                nprocs=2,
+                join=True,
+            )
 
 
 def _wait_until(predicate, timeout=10.0):
