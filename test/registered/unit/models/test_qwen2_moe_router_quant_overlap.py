@@ -488,12 +488,10 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         self.assertIs(out, hs)
         self.assertEqual(len(calls), 1)
 
-    def test_can_fuse_finalize_gate_guards_opt_in_a2a_and_torch_compile(self):
-        from sglang.srt.environ import QwenMoeFinalizeGateMode
+    def test_can_fuse_finalize_gate_guards_a2a_and_torch_compile(self):
         from sglang.srt.layers.moe.topk import TopKOutputFormat
 
         moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)
-        moe._finalize_gate_mode = QwenMoeFinalizeGateMode.TRITON
         moe.num_experts = 256
         moe.topk = SimpleNamespace(
             topk_config=SimpleNamespace(
@@ -521,14 +519,6 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                     hs, use_fused_gate=True, defer_finalize=False
                 )
             )
-            # Without the opt-in the layer keeps inline finalize.
-            moe._finalize_gate_mode = QwenMoeFinalizeGateMode.OFF
-            self.assertFalse(
-                moe._can_fuse_finalize_gate(
-                    hs, use_fused_gate=True, defer_finalize=False
-                )
-            )
-            moe._finalize_gate_mode = QwenMoeFinalizeGateMode.TRITON
             moe.moe_a2a_backend = SimpleNamespace(is_none=lambda: False)
             self.assertFalse(
                 moe._can_fuse_finalize_gate(
@@ -553,6 +543,46 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                     hs, use_fused_gate=True, defer_finalize=False
                 )
             )
+
+    def test_forward_checks_finalize_gate_mode_before_eligibility(self):
+        from sglang.srt.environ import QwenMoeFinalizeGateMode
+
+        class _Stop(Exception):
+            pass
+
+        def stop(*args, **kwargs):
+            raise _Stop
+
+        eligibility = []
+        moe = SimpleNamespace(
+            _use_mega_moe=False,
+            moe_a2a_backend=SimpleNamespace(
+                **{
+                    name: (lambda: False)
+                    for name in (
+                        "is_deepep",
+                        "is_ascend_ops",
+                        "is_deepep_v2",
+                        "is_mori",
+                        "is_ascend_fuseep",
+                    )
+                }
+            ),
+            shared_expert_gate=SimpleNamespace(),
+            alt_stream=None,
+            _can_fuse_finalize_gate=lambda *a, **k: eligibility.append(1) or False,
+            _forward_shared_experts=stop,
+        )
+        hs = torch.zeros(2, 2048, dtype=torch.bfloat16)
+        for mode, calls in (
+            (QwenMoeFinalizeGateMode.OFF, 0),
+            (QwenMoeFinalizeGateMode.TRITON, 1),
+        ):
+            eligibility.clear()
+            moe._finalize_gate_mode = mode
+            with self.assertRaises(_Stop):
+                qwen2_moe.Qwen2MoeSparseMoeBlock.forward(moe, hs)
+            self.assertEqual(len(eligibility), calls)
 
     def test_gated_shared_expert_skips_folding_under_memory_saver(self):
         moe = qwen2_moe.Qwen2MoeSparseMoeBlock.__new__(qwen2_moe.Qwen2MoeSparseMoeBlock)

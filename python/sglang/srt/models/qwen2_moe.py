@@ -994,8 +994,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     ) -> bool:
         num_tokens, hidden_dim = hidden_states.shape
         return (
-            self._finalize_gate_mode != QwenMoeFinalizeGateMode.OFF
-            and use_fused_gate
+            use_fused_gate
             and _is_cuda
             and hidden_states.dtype == torch.bfloat16
             and (
@@ -1169,10 +1168,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not use_intel_amx_backend(self.shared_expert_gate)
             and not is_npu()
         )
-        fused_finalize_gate = self._can_fuse_finalize_gate(
-            hidden_states,
-            use_fused_gate=use_fused_gate,
-            defer_finalize=defer_finalize,
+        fused_finalize_gate = (
+            self._finalize_gate_mode != QwenMoeFinalizeGateMode.OFF
+            and self._can_fuse_finalize_gate(
+                hidden_states,
+                use_fused_gate=use_fused_gate,
+                defer_finalize=defer_finalize,
+            )
         )
         finalize_gated_shared = (
             fused_finalize_gate
