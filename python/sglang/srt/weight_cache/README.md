@@ -1,16 +1,23 @@
 # `weight_cache/`
 
 A weight cache daemon loads a model once per GPU and shares its device tensors
-with the engines that start on that GPU. An engine attaches only when it and the
-daemon compute an equal `LoadSpec` (`schema.py`), built by `build_load_spec`
-(`config.py`). This file lists the rules that keep that check honest, for anyone
-who adds a model, a launch flag or a load-time step.
+with the engines that start on that GPU. This file lists the rules that keep the
+cache correct, for anyone who adds a model, a launch flag or a load-time step.
 
-## The contract
+Each part of the cache has its own section with the same layout: the contract
+that part keeps, the rules that follow from it, examples of breaking them, and
+the tests that check them. Rule numbers are local to their section. Add a new
+part as a new section in the same shape.
 
-`LoadSpec` holds everything that decides the weights one rank loads. Equal specs
-must mean equal weights, and the engine and the daemon must compute the spec
-from the same state. When either fails:
+## Identifying the weights (`LoadSpec`)
+
+### Contract
+
+An engine attaches only when it and the daemon compute an equal `LoadSpec`
+(`schema.py`), built by `build_load_spec` (`config.py`). `LoadSpec` holds
+everything that decides the weights one rank loads. Equal specs must mean equal
+weights, and the engine and the daemon must compute the spec from the same
+state. When either fails:
 
 | What went wrong | Result |
 |---|---|
@@ -21,7 +28,7 @@ from the same state. When either fails:
 A miss only costs startup time. The other two are silent correctness bugs, so
 when in doubt, put the input in the spec.
 
-## Rules
+### Rules
 
 1. **Change the model config the same way on both sides.** If you write to
    `model_config`, `hf_config` or `hf_text_config` before the model is built
@@ -39,10 +46,9 @@ when in doubt, put the input in the spec.
    `path_checkpoint_id` does.
 
 3. **The cache carries device tensors only.** If the model keeps load-time
-   state outside its parameters and buffers (host or pinned memory, a file
-   on disk), the daemon must refuse that
-   configuration at startup with an error that names the flag to change. See
-   `_builds_host_ple_table` in `daemon.py`.
+   state outside its parameters and buffers (host or pinned memory, a file on
+   disk), the daemon must refuse that configuration at startup with an error
+   that names the flag to change. See `_builds_host_ple_table` in `daemon.py`.
 
 4. **Compute the spec before the model is built.** Construction and
    `process_weights_after_loading` rewrite the HF and quantization configs.
@@ -50,7 +56,7 @@ when in doubt, put the input in the spec.
    backends and the expert placement are set up, and before loading. Keep it
    there.
 
-## Examples
+### Examples
 
 - Qwen4-Exp PLE offload (rule 1): the engine wrote `--ple-offload-*` into
   `hf_text_config` before building the model and the daemon did not, so their
@@ -62,7 +68,7 @@ when in doubt, put the input in the spec.
   for BF16 Qwen4-Exp on CUDA), the PLE table lives in host memory. The daemon
   refuses; launch it with `--no-ple-offload-embedding`.
 
-## Tests
+### Tests
 
 CPU unit tests live in
 `test/registered/unit/model_loader/test_weight_cache_protocol.py`.
