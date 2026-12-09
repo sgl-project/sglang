@@ -121,6 +121,11 @@ class TestSlidingLayerWindowConvention(CustomTestCase):
                 self._check(
                     cls, SimpleNamespace(model_type=model_type, sliding_window=512)
                 )
+                self._check(
+                    cls,
+                    SimpleNamespace(model_type=model_type, sliding_window=None),
+                    expected=None,
+                )
 
     def test_iquest_q1(self):
         from sglang.srt.models.iquest_q1 import IQuestQ1ForCausalLM
