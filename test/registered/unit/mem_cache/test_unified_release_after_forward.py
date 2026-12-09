@@ -54,8 +54,8 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-small")
 
 
 def _physical(band, token_ids):
@@ -850,6 +850,7 @@ class TestATakeOfPendingPagesWaitsForTheForward(CustomTestCase):
         return stream, (
             mock.patch.object(torch.cuda, "current_stream", return_value=stream),
             mock.patch.object(owner, "device", "cuda"),
+            mock.patch.object(owner, "device_module", torch.cuda),
         )
 
     def test_a_take_queues_one_wait_per_event_and_reads_only_before(self):
@@ -863,6 +864,7 @@ class TestATakeOfPendingPagesWaitsForTheForward(CustomTestCase):
         with (
             patches[0],
             patches[1],
+            patches[2],
             mock.patch.object(
                 torch.Tensor, "tolist", lambda t: order.append("read") or real_tolist(t)
             ),
