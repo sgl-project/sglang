@@ -200,7 +200,7 @@ def fp8_prefill():
             npu_kv_quant_sparse_flash_attention=quant_attention
         ),
         "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager": SimpleNamespace(
-            _copy_fp8_kv_rows=copy_fp8_kv_rows
+            copy_fp8_kv_rows=copy_fp8_kv_rows
         ),
         "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget": SimpleNamespace(
             FP8_KV_ROW_BYTES=656

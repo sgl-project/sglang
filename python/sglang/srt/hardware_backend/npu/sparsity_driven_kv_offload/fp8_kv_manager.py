@@ -22,7 +22,7 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.host_pool import
 from sglang.srt.runtime_context import get_parallel
 
 
-def _copy_fp8_kv_rows(source, destination, src, dst, valid):
+def copy_fp8_kv_rows(source, destination, src, dst, valid):
     """Copy opaque 656-byte FP8 KV records without interpreting their fields."""
     unidex_copy_inplace(
         source.view(-1, FP8_KV_ROW_BYTES),
@@ -36,13 +36,6 @@ def _copy_fp8_kv_rows(source, destination, src, dst, valid):
         src_ptr=source.data_ptr() if source.is_cpu else None,
         dst_ptr=destination.data_ptr() if destination.is_cpu else None,
     )
-
-
-class FP8MemFabricKVPool(HostKVPool):
-    def copy_rows(self, sources, destinations, source_rows, destination_rows, valid):
-        (source,), (destination,) = sources, destinations
-        if source_rows.numel():
-            _copy_fp8_kv_rows(source, destination, source_rows, destination_rows, valid)
 
 
 class FP8DecodeAdapter(LIMDecodeAdapter):
@@ -89,7 +82,7 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
     _load_copy_sfa_operator = staticmethod(load_fp8_copy_sfa_operator)
 
     def _init_host_pool(self) -> None:
-        self.host_pool = FP8MemFabricKVPool(
+        self.host_pool = HostKVPool(
             tokens=self.host_token_capacity,
             layers=self.layer_num,
             page_size=self.page_size,
@@ -124,9 +117,7 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
             offload_rows = self.prepare_offload_rows(k.shape[0], forward_batch)
         src, dst, positions, valid = offload_rows
         if self.host_pool.rank == 0:
-            _copy_fp8_kv_rows(
-                current, self.host_kv_buffer[layer_index], src, dst, valid
-            )
+            copy_fp8_kv_rows(current, self.host_kv_buffer[layer_index], src, dst, valid)
         self.host_pool.publish()
 
         if forward_batch.forward_mode.is_extend_without_speculative():

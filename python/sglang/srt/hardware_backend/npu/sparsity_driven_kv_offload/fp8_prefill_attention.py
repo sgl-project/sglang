@@ -8,7 +8,7 @@ import torch
 import torch_npu
 
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
-    _copy_fp8_kv_rows,
+    copy_fp8_kv_rows,
 )
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
     FP8_KV_ROW_BYTES,
@@ -75,7 +75,7 @@ def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices
         device=q.device,
     )
     if plan.total_pages:
-        _copy_fp8_kv_rows(
+        copy_fp8_kv_rows(
             manager.host_kv_buffer[layer.layer_id - manager.start_layer],
             packed,
             plan.source,
