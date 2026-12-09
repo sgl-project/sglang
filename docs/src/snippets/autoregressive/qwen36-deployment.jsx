@@ -46,7 +46,10 @@ export const Qwen36Deployment = () => {
           return [{ id: 'bf16', label: 'BF16', default: true }];
         }
         if (values.hardware === 'arc_b') {
-          return [{ id: 'bf16', label: 'BF16', default: true }];
+          return [
+            { id: 'bf16', label: 'BF16', default: true },
+            { id: 'fp8', label: 'FP8', default: false },
+          ];
         }
         if (values.hardware === 'rtx-spark') {
           return [{ id: 'nvfp4', label: 'NVFP4', default: true }];
@@ -137,7 +140,7 @@ export const Qwen36Deployment = () => {
       b200: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       b300: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       xeon: { bf16: { tp: 3 },           fp8: { tp: 3 } },
-      arc_b: { bf16: { tp: 4, mem: 0.8 } },
+      arc_b: { bf16: { tp: 4, mem: 0.8 }, fp8: { tp: 2, mem: 0.8 } },
       'rtx-spark': { nvfp4: { tp: 1, mem: 0.8 } },
     },
     '27b': {
@@ -147,7 +150,7 @@ export const Qwen36Deployment = () => {
       b200: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       b300: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       xeon: { bf16: { tp: 6 },           fp8: { tp: 6 } },
-      arc_b: { bf16: { tp: 4, mem: 0.8 } },
+      arc_b: { bf16: { tp: 4, mem: 0.8 }, fp8: { tp: 2, mem: 0.8 } },
     },
   };
 
