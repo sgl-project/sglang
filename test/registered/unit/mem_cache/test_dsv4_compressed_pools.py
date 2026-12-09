@@ -97,6 +97,44 @@ class TestDSV4CompressedPools(CustomTestCase):
                 for actual, native in zip(info.buffers, pool.kv_buffer):
                     self.assertIs(actual, native)
 
+    def test_cake_nvfp4_page_places_scales_in_footer(self):
+        layout = KVLayout.V4_NVFP4
+        self.assertEqual(layout.bytes_per_token, 384)
+        self.assertEqual(layout.tile_size, 16)
+        for page_size in (32, 64):
+            with self.subTest(page_size=page_size):
+                self.assertEqual(
+                    layout.row_addressing(page_size), (352, 352 * page_size, 32)
+                )
+                self.assertEqual(layout.page_bytes(page_size), 384 * page_size)
+        with self.assertRaisesRegex(ValueError, "handled by FlashInfer"):
+            _ = layout.cpp_name
+
+    def test_cake_nvfp4_writer_preserves_native_pages_and_skips_dummy_slot(self):
+        layout = KVLayout.V4_NVFP4
+        pool = DeepSeekV4SingleKVPool.__new__(DeepSeekV4SingleKVPool)
+        pool.kv_layout = layout
+        pool.page_size = 32
+        pool.kv_cache_total_dim = layout.bytes_per_token
+        pool.kv_buffer = [torch.zeros((2, layout.page_bytes(32)), dtype=torch.uint8)]
+        latent = torch.ones((3, 1024), dtype=torch.bfloat16)[:, ::2]
+        slots = torch.tensor([0, 9, 0, 32, 7, 9], dtype=torch.int64)[::2]
+        writer = MagicMock()
+        mla = SimpleNamespace(nvfp4_quantize_append_sparse_mla_cache=writer)
+        with patch.dict("sys.modules", {"flashinfer.mla": mla}):
+            pool.set_key_buffer_fused(0, slots, latent)
+
+        writer.assert_called_once()
+        values, physical_slots, pages = writer.call_args.args
+        torch.testing.assert_close(values, latent, rtol=0, atol=0)
+        self.assertTrue(values.is_contiguous())
+        self.assertTrue(physical_slots.is_contiguous())
+        self.assertEqual(physical_slots.tolist(), [-1, -1, 7])
+        self.assertEqual(slots.tolist(), [0, 0, 7])
+        self.assertEqual(pages.shape, (2, 32, 384))
+        self.assertEqual(pages.dtype, torch.uint8)
+        self.assertEqual(pages.data_ptr(), pool.kv_buffer[0].data_ptr())
+
     def test_uniform_fp8_rows_are_labeled_page_aligned(self):
         """The trtllm pool keeps kv_layout V4 but stores 512-byte uniform FP8 rows;
         a V4 label would route partial pages through the 576+8 byte V4 copy."""

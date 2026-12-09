@@ -134,6 +134,12 @@ The RTX PRO 6000 cell serves the 1017 checkpoint on eight 96 GB cards with TP8 a
 
 `--tp 8 --ep-size 8` with no other flags also starts on this image, at the default 1M context, but it decodes a single request at about 34 tokens/s, against 160 to 303 with this cell. `--tp 8` alone does not load: the MXFP4 MoE runner needs the per-partition intermediate size to be a multiple of 128, and at TP8 without EP it is 288.
 
+### CAKE NVFP4 sparse MLA (SM120)
+
+Use `--dsv4-attn-backend cake` to opt into FlashInfer CAKE with packed NVFP4 SWA and compressed KV pools. Use `--dtype bfloat16 --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode disabled` and leave `--kv-cache-dtype` on `auto`. CAKE selects the KV page encoding for both pools.
+
+Run prefill and decode in one server instance with speculative decoding, HiCache, context parallelism, and SWA bounded replay disabled.
+
 ## 3. Advanced Usage
 
 ### 3.1 Reasoning

@@ -449,8 +449,10 @@ class ExecKernel(msgspec.Struct):
             "through the flashinfer trtllm-gen sparse MLA kernel. "
             "'flashmla_mega' (DeepSeek-V4.1 on SM100/SM103) runs the fused "
             "Q-RoPE + sparse attention + inverse-RoPE + MXFP8 FlashMLA kernel. "
+            "'cake' (DeepSeek-V4.1 on SM120) uses FlashInfer CAKE attention "
+            "with packed NVFP4 SWA and compressed KV pools. "
             "The backend choice is shared by prefill and decode.",
-            choices=["auto", "flashmla", "flashmla_mega", "trtllm"],
+            choices=["auto", "flashmla", "flashmla_mega", "trtllm", "cake"],
             resolvable=True,
         ),
     ] = "auto"

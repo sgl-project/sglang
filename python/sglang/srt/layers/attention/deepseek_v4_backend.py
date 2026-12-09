@@ -71,6 +71,7 @@ from sglang.srt.layers.attention.dsv4.compressor_v2 import (
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     _rope_fq4,
     fused_low_ratio_compress_supported,
+    rope_tail,
     token_req_indices,
 )
 from sglang.srt.layers.attention.dsv4.indexer import C4IndexerBackendMixin
@@ -1331,6 +1332,7 @@ class DeepseekV4AttnBackend(
     needs_cpu_seq_lens: bool = False
     trtllm_attn: bool = False
     mega_attn: bool = False
+    _cake_attention = None
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Breakable-graph verify rereads shared state across segments.
@@ -1421,6 +1423,15 @@ class DeepseekV4AttnBackend(
         assert isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
 
         kernel = get_exec().kernel
+        if kernel.dsv4_attn_backend == "cake":
+            from sglang.kernels.ops.attention.flash_mla_sm120 import (
+                CakeSparseMLASm120Attention,
+            )
+
+            assert self.token_to_kv_pool.get_swa_key_layout() is KVLayout.V4_NVFP4
+            self._cake_attention = CakeSparseMLASm120Attention(
+                self.device, self.head_dim_v
+            )
         self.enable_deepseek_v4_fp4_indexer = kernel.enable_deepseek_v4_fp4_indexer
         self.enable_decoder_swa_bounded_replay: bool = (
             get_exec().features.enable_decoder_swa_bounded_replay
@@ -3790,7 +3801,11 @@ class DeepseekV4AttnBackend(
             )
 
     def _low_ratio_compress(self, layer, x, req, pos, forward_batch) -> None:
-        if forward_batch.forward_mode.is_decode():
+        if self._cake_attention is not None:
+            # The fused low-ratio kernels write other page formats directly.
+            # Keep their loaded projection weights and use the shared group writer.
+            self._low_ratio_compress_torch(layer, x, req, pos)
+        elif forward_batch.forward_mode.is_decode():
             self._low_ratio_compress_decode(layer, x, req, pos)
         elif (
             forward_batch.forward_mode.is_target_verify()
@@ -4131,15 +4146,19 @@ class DeepseekV4AttnBackend(
                     loc=slots,
                     cache_k=layer.indexer.index_keys(latent, freqs),
                 )
-        if pool.get_extra_key_layout(layer.layer_id).is_fp4:
+        kv_layout = pool.get_extra_key_layout(layer.layer_id)
+        if kv_layout is KVLayout.V4_NVFP4:
+            latent = rope_tail(latent, freqs, layer.rope_head_dim)
+        elif kv_layout.is_fp4:
             # The fp4 cache stores e2m1 codes: the kernel rotates the tail and
             # rounds once, with no fake quantization in between.
             pool.set_extra_key_buffer_fused(
                 layer_id=layer.layer_id, loc=slots, cache_k=latent, freqs_cis=freqs
             )
             return
-        # The fp8 FlashMLA caches requantize the FP4/E4M3 latent into their layout.
-        latent = _rope_fq4(latent, freqs, layer.rope_head_dim, compressed_kv=True)
+        else:
+            # The fp8 FlashMLA caches requantize the FP4/E4M3 latent into their layout.
+            latent = _rope_fq4(latent, freqs, layer.rope_head_dim, compressed_kv=True)
         pool.set_extra_key_buffer_fused(
             layer_id=layer.layer_id, loc=slots, cache_k=latent
         )
@@ -4484,7 +4503,7 @@ class DeepseekV4AttnBackend(
             swa_kv_page_size = token_to_kv_pool.get_swa_key_page_size()
             assert swa_k_cache.ndim == 2
             # The kernel detects each cache's format from the last dim of this
-            # view: 584 (V4), 528 (V4.1 fp8) or 288 (V4.1 fp4, extra cache only).
+            # view: 584 (V4), 528 (V4.1 fp8), 288 (V4.1 fp4) or 384 (CAKE NVFP4).
             k_cache_total_dim = token_to_kv_pool.get_swa_key_bytes_per_token()
             swa_k_cache = swa_k_cache[:, : swa_kv_page_size * k_cache_total_dim].view(
                 swa_k_cache.shape[0], swa_kv_page_size, 1, k_cache_total_dim
@@ -4513,10 +4532,31 @@ class DeepseekV4AttnBackend(
                     return x[: q.shape[0]]
                 return _pad_tensor_to_size(x, q.shape[0], value=value)
 
-            swa_page_indices = match_num_queries(swa_page_indices, value=0)
-            swa_topk_lengths = match_num_queries(swa_topk_lengths, value=1)
+            cake_attention = self._cake_attention
+            use_cake = cake_attention is not None
+            swa_page_indices = match_num_queries(
+                swa_page_indices, value=-1 if use_cake else 0
+            )
+            swa_topk_lengths = match_num_queries(
+                swa_topk_lengths, value=0 if use_cake else 1
+            )
             extra_indices = match_num_queries(extra_indices, value=-1)
-            extra_topk_lengths = match_num_queries(extra_topk_lengths, value=1)
+            extra_topk_lengths = match_num_queries(
+                extra_topk_lengths, value=0 if use_cake else 1
+            )
+
+            if cake_attention is not None:
+                return cake_attention.run(
+                    q,
+                    swa_k_cache,
+                    swa_page_indices,
+                    self.softmax_scale,
+                    attn_sink=attn_sink,
+                    topk_length=swa_topk_lengths,
+                    extra_k_cache=extra_k_cache,
+                    extra_indices=extra_indices,
+                    extra_topk_length=extra_topk_lengths,
+                )
 
             if self.trtllm_attn:
                 # The uniform-FP8 pool is readable only by trtllm-gen.

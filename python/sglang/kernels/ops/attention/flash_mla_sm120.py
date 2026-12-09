@@ -214,6 +214,49 @@ _sm120_default_backend = envs.SGLANG_SM120_FLASHMLA_BACKEND.get()
 SM120_DECODE_MAX_TOKENS = 64
 
 
+class CakeSparseMLASm120Attention:
+    """SM120 sparse MLA over the persistent packed NVFP4 KV pools."""
+
+    def __init__(self, device: torch.device, head_dim_v: int):
+        from flashinfer.mla import SparseMLASm120Wrapper
+
+        self._wrapper = SparseMLASm120Wrapper(
+            device=device, d_v=head_dim_v, backend="cake", kv_cache_format="nvfp4"
+        )
+
+    def run(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        indices: torch.Tensor,
+        softmax_scale: float,
+        *,
+        attn_sink: Optional[torch.Tensor],
+        topk_length: torch.Tensor,
+        extra_k_cache: Optional[torch.Tensor],
+        extra_indices: Optional[torch.Tensor],
+        extra_topk_length: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        if q.ndim == 4:
+            q = q.squeeze(1)
+        q = q.contiguous()
+        output = torch.empty_like(q)
+        if q.shape[0] != 0:
+            self._wrapper.run(
+                q,
+                k_cache,
+                indices,
+                output,
+                softmax_scale,
+                topk_length=topk_length,
+                attn_sink=attn_sink,
+                extra_kv_cache=extra_k_cache,
+                extra_indices=extra_indices,
+                extra_topk_length=extra_topk_length,
+            )
+        return output
+
+
 def _flash_mla_sm120_prefill(
     q,
     k_cache,

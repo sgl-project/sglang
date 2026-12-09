@@ -1257,6 +1257,10 @@ class MqaAttentionBase(nn.Module):
         return ok and not use_flashinfer_bi_quantizers(self.wo_b.weight.device)
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
+        if get_exec().kernel.dsv4_attn_backend == "cake":
+            # CAKE serves 8 heads or a multiple of 16 with the same padding
+            # and output slicing already used elsewhere in this layer.
+            return 8 if self.n_local_heads <= 8 else ceil_align(self.n_local_heads, 16)
         if self.attn_tp_size == 1:
             return self.n_local_heads
 

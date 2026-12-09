@@ -318,6 +318,8 @@ def handle_model_specific_adjustments(server_args: Any):
         )
 
         apply_deepseek_v4_defaults(server_args, model_arch)
+    elif cfg.dsv4_attn_backend == "cake":
+        raise ValueError("--dsv4-attn-backend cake requires DeepSeek-V4.1 on SM120.")
 
     dsa_config = get_dsa_config(hf_config)
     if (

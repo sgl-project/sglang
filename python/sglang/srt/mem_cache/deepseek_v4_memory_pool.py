@@ -20,6 +20,7 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.dsv4 import (
     fused_k_norm_rope_flashmla,
+    fused_norm_rope_inplace,
     fused_store_cache,
 )
 from sglang.kernels.ops.attention.dsv4.kv_layout import (
@@ -200,7 +201,12 @@ def resolve_compressed_kv_layout(
 ) -> KVLayout:
     """Layout of one compress ratio's cache next to a ``kv_layout`` main cache.
     The ratio-1/2 latents are already e2m1 with per-16 e4m3 scales, so ``V41_FP4``
-    is lossless for them; ratios 4 / 128 are not fp4-rounded and stay fp8."""
+    is lossless for them; ratios 4 / 128 are not fp4-rounded and stay fp8.
+    CAKE uses the same NVFP4 encoding for both caches."""
+    if kv_layout is KVLayout.V4_NVFP4:
+        if option not in (None, "auto"):
+            raise ValueError("CAKE NVFP4 requires the automatic compressed KV layout")
+        return KVLayout.V4_NVFP4
     if option is not None:
         option = option.lower()
         assert option in (
@@ -223,11 +229,24 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
     family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
     AITER attention."""
-    mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
+    layout_env = envs.SGLANG_DSV4_KV_LAYOUT
+    mode = layout_env.get().lower()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
-    if get_exec().kernel.dsv4_attn_backend == "flashmla_mega" and mode != "v41_new":
+    backend = get_exec().kernel.dsv4_attn_backend
+    if backend == "cake":
+        if get_platform().device_capability != (12, 0):
+            raise ValueError("--dsv4-attn-backend cake requires SM120")
+        if (
+            layout_env.is_set() and mode not in ("auto", "v4_nvfp4")
+        ) or option != "auto":
+            raise ValueError(
+                "--dsv4-attn-backend cake requires SGLANG_DSV4_KV_LAYOUT=auto or "
+                "v4_nvfp4 and SGLANG_DSV4_COMPRESSED_KV_LAYOUT=auto"
+            )
+        return KVLayout.V4_NVFP4, None
+    if backend == "flashmla_mega" and mode != "v41_new":
         mode = "v41"
-    if get_exec().kernel.dsv4_attn_backend == "trtllm":
+    if backend == "trtllm":
         assert mode in ("auto", "v4") and option in ("auto", "fp8"), (
             "trtllm uses uniform FP8 pools, not the packed V4.1 KV layouts"
         )
@@ -297,9 +316,13 @@ class DeepSeekV4SingleKVPool(KVCache):
 
         # Paged FlashMLA layout of this pool's pages; see KVLayout.
         self.kv_layout = KVLayout.parse(kv_layout)
+        if self.kv_layout is KVLayout.V4_NVFP4 and (
+            qk_nope_head_dim != 448 or qk_rope_head_dim != 64
+        ):
+            raise ValueError("CAKE NVFP4 requires 448 NoPE and 64 RoPE dimensions")
         self.scale_pad = 1
         self.quantize_block_size = self.kv_layout.tile_size
-        # V4 keeps its 64 RoPE dims in bf16; the V4.1 layouts quantize them too.
+        # V4 and CAKE NVFP4 keep their 64 RoPE dims in bf16.
         self.rope_storage_dtype = torch.bfloat16
         self.k_with_scale_buffer_dtype = torch.int8
         self._create_buffers()
@@ -387,6 +410,16 @@ class DeepSeekV4SingleKVPool(KVCache):
         """Quantize ``cache_k`` ``[n, 512]`` bf16 into this pool's layout at ``loc``.
         ``freqs_cis`` (V4.1 only) rotates the RoPE tail in-kernel, so the input is
         the un-rotated latent and the fp4 / fp8 rounding happens once."""
+        if self.kv_layout is KVLayout.V4_NVFP4:
+            from flashinfer.mla import nvfp4_quantize_append_sparse_mla_cache
+
+            assert freqs_cis is None, "the CAKE NVFP4 writer takes already-rotated KV"
+            cache = self.kv_buffer[layer_id]
+            pages = cache.view(cache.shape[0], self.page_size, self.kv_cache_total_dim)
+            # Slot zero is SGLang's dummy slot. FlashInfer skips negative slots.
+            slots = loc.masked_fill(loc == 0, -1).contiguous()
+            nvfp4_quantize_append_sparse_mla_cache(cache_k.contiguous(), slots, pages)
+            return
         return fused_store_cache(
             input=cache_k,
             cache=self.kv_buffer[layer_id],
@@ -398,6 +431,8 @@ class DeepSeekV4SingleKVPool(KVCache):
         )
 
     def get_key_buffer(self, layer_id: int):
+        if self.kv_layout is KVLayout.V4_NVFP4:
+            return self.kv_buffer[layer_id - self.start_layer]
         if self.store_dtype != self.dtype:
             return self.kv_buffer[layer_id - self.start_layer].view(self.dtype)
 
@@ -1091,6 +1126,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             KVLayout.V4,
             KVLayout.V41,
             KVLayout.V41_NEW,
+            KVLayout.V4_NVFP4,
         ), f"{self.kv_layout} is only valid for a compressed (extra) cache"
         self.compressed_kv_layout_option = compressed_kv_layout
         c4_logical_size = c128_size * 32
@@ -1111,6 +1147,17 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         # Resolve the unified-kv gate before any sizing so the two cannot drift.
         self._unified_kv = is_unified_kv_triton()
         self._unified_kv_fp8 = resolve_unified_kv_fp8(unified_fp8)
+        if self.kv_layout is KVLayout.V4_NVFP4:
+            if set(compression_ratios) - {0, 1, 2}:
+                raise ValueError("CAKE NVFP4 supports compression ratios 0, 1 and 2")
+            if (
+                self._unified_kv
+                or enable_hisparse
+                or get_exec().features.enable_encoder_swa_bounded_replay
+            ):
+                raise ValueError(
+                    "CAKE NVFP4 requires paged KV without HiSparse or bounded SWA replay"
+                )
         logger.info(
             "Initialize DeepSeekV4TokenToKVPool with "
             f"{max_num_reqs=} {swa_size=} {c4_size=} "
@@ -2399,6 +2446,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         swa_loc: torch.Tensor,
         cache_k: torch.Tensor,
     ) -> None:
+        if self.kv_layout is KVLayout.V4_NVFP4:
+            return self.swa_kv_pool.set_key_buffer_fused(
+                self._swa_local_layer_id(layer_id), swa_loc, cache_k
+            )
         return fused_store_cache(
             input=cache_k,
             cache=self.get_swa_raw_buffer(layer_id),
@@ -2420,6 +2471,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         q: Optional[torch.Tensor] = None,
     ) -> None:
         """q ([B, H, head_dim]): rope its query heads in the same launch."""
+        if self.kv_layout is KVLayout.V4_NVFP4:
+            assert q is None, "CAKE NVFP4 does not fuse query RoPE into the KV write"
+            kv = kv.contiguous()
+            fused_norm_rope_inplace(kv, kv_weight, eps, freqs_cis, positions)
+            return self.set_swa_key_buffer_radix_fused(layer_id, swa_loc, kv)
         if self.uniform_fp8:
             assert q is None, "uniform FP8 store does not fuse query RoPE"
             fused_k_norm_rope_uniform_fp8(
@@ -2457,7 +2513,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     ) -> None:
         """unified_kv counterpart of set_swa_key_buffer_radix_fused_norm_rope; rows
         with swa_loc < 0 (uncommitted verify tokens) are skipped by the scatter."""
-        from sglang.kernels.ops.attention.dsv4 import fused_norm_rope_inplace
         from sglang.kernels.ops.kvcache.dsv4_unified_kv_store import (
             scatter_bf16_into_unified,
         )
