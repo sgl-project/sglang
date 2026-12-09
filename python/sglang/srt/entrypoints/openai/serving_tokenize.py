@@ -20,9 +20,33 @@ from sglang.srt.hf_transformers.mistral_utils import (
 logger = logging.getLogger(__name__)
 
 
-# Generous upper bound on text characters per token (byte-level BPE needs
-# >=1 byte/token; realistic encoders stay well under this).
-MAX_CHARS_PER_TOKEN = 4
+def _max_token_len(tokenizer) -> int:
+    """Length of the tokenizer's longest vocabulary entry, in characters.
+
+    Each token consumes between 1 and this many characters, so a prompt of
+    C characters can never produce more than C tokens but also never fewer
+    than C / max_token_len. Deriving the pre-encode cap from the tokenizer's
+    own vocabulary (instead of a fixed chars-per-token ratio) keeps the CPU
+    cost bounded while never rejecting a prompt that would have tokenized
+    within the model context.
+    """
+    cached = getattr(tokenizer, "_fo_max_token_len", None)
+    if isinstance(cached, int) and cached > 0:
+        return cached
+    try:
+        vocab = tokenizer.get_vocab()
+        longest = max((len(entry) for entry in vocab), default=0)
+    except Exception:
+        longest = 0
+    if longest <= 0:
+        # Conservative fallback when the vocabulary is unavailable.
+        longest = 128
+    try:
+        tokenizer._fo_max_token_len = longest
+    except Exception:
+        pass
+    return longest
+
 
 class OpenAIServingTokenize(OpenAIServingBase):
     """Handler for /v1/tokenize requests"""
@@ -60,10 +84,12 @@ class OpenAIServingTokenize(OpenAIServingBase):
 
             # Bound the work and response size: refuse inputs that would
             # tokenize beyond the model context (same class as vLLM
-            # GHSA-8gqf-xp94-xwp3). The pre-encode character cap keeps the CPU
-            # cost bounded; the post-encode checks make the limit exact.
+            # GHSA-8gqf-xp94-xwp3). The pre-encode character cap, derived from
+            # the tokenizer's own longest vocabulary entry, keeps the CPU cost
+            # bounded without rejecting prompts that would have fit; the
+            # post-encode checks make the limit exact.
             context_len = self.tokenizer_manager.model_config.context_len
-            max_chars = context_len * MAX_CHARS_PER_TOKEN
+            max_chars = context_len * _max_token_len(tokenizer)
 
             if request.messages is not None:
                 token_ids = await self._tokenize_chat_request(request)
