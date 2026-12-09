@@ -310,6 +310,18 @@ def ssm_state_dtype(server_args: Any) -> str:
     }[dtype]
 
 
+def _uses_kda_backend(server_args: Any) -> bool:
+    """Whether the model builds ``KDAAttnBackend`` (Kimi-Linear, Bailing KDA,
+    GLM-5-Next), using the same classification as backend construction."""
+    from sglang.srt.configs.hybrid_arch import glm5_next_config, kimi_linear_config
+
+    model_config = model_config_of(server_args)
+    return (
+        kimi_linear_config(model_config) is not None
+        or glm5_next_config(model_config) is not None
+    )
+
+
 def handle_linear_attn_backend(server_args: Any):
     cfg = resolving_view(server_args)
     import torch
@@ -341,10 +353,7 @@ def handle_linear_attn_backend(server_args: Any):
         and cfg.mamba_ssm_dtype == "bfloat16"
         # FlashInfer's recurrent_kda computes slot offsets in 32 bits, which a
         # unified-memory state view (strided by the whole entry) can overflow.
-        and not (
-            cfg.enable_unified_memory
-            and uses_kda_attention(model_config_of(server_args).hf_config)
-        )
+        and not (cfg.enable_unified_memory and _uses_kda_backend(server_args))
     ):
         declare_resolution(
             server_args,
