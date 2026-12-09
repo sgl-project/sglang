@@ -6,7 +6,7 @@ import hashlib
 import logging
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
 import fastapi
 
@@ -20,18 +20,24 @@ from sglang.srt.managers.io_struct import (
     AttachHiCacheStorageReqOutput,
     BeginWeightUpdateReqInput,
     BeginWeightUpdateReqOutput,
+    CheckpointReqInput,
+    CheckpointReqOutput,
+    CheckpointReqType,
+    CheckpointState,
     ChecksumInfo,
     CheckWeightsReqInput,
     CheckWeightsReqOutput,
     ClearHiCacheReqInput,
     ClearHiCacheReqOutput,
     CloseSessionReqInput,
+    ContinueGenerationReqInput,
     DestroyWeightsUpdateGroupReqInput,
     DestroyWeightsUpdateGroupReqOutput,
     DetachHiCacheStorageReqInput,
     DetachHiCacheStorageReqOutput,
     DumperControlReqInput,
     DumperControlReqOutput,
+    ElasticControlOutput,
     EndWeightUpdateReqInput,
     EndWeightUpdateReqOutput,
     ExpertDistributionReq,
@@ -57,6 +63,7 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterReqOutput,
     LoRAUpdateOutput,
     OpenSessionReqInput,
+    PauseGenerationReqInput,
     PdRoleSwitchReqInput,
     PdRoleSwitchReqOutput,
     PluginWeightUpdateReqInput,
@@ -82,6 +89,8 @@ from sglang.srt.managers.io_struct import (
     SlowDownReqOutput,
     UnloadLoRAAdapterReqInput,
     UnloadLoRAAdapterReqOutput,
+    UpdateCacheLinkerReqInput,
+    UpdateCacheLinkerReqOutput,
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromDistributedReqOutput,
     UpdateWeightsFromIPCReqInput,
@@ -90,11 +99,13 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqOutput,
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
+    unwrap_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_exec,
     get_lora,
     get_parallel,
     get_serving,
@@ -135,10 +146,12 @@ _COMMUNICATOR_SPECS = [
     ("slow_down", SlowDownReqOutput),
     ("pd_role_switch", PdRoleSwitchReqOutput),
     ("flush_cache", FlushCacheReqOutput),
+    ("checkpoint", CheckpointReqOutput),
     ("add_external_corpus", AddExternalCorpusReqOutput),
     ("remove_external_corpus", RemoveExternalCorpusReqOutput),
     ("list_external_corpora", ListExternalCorporaReqOutput),
     ("clear_hicache_storage", ClearHiCacheReqOutput),
+    ("update_cache_linker", UpdateCacheLinkerReqOutput),
     ("attach_hicache_storage", AttachHiCacheStorageReqOutput),
     ("detach_hicache_storage", DetachHiCacheStorageReqOutput),
     ("profile", ProfileReqOutput),
@@ -186,6 +199,16 @@ def _lora_load_needs_cleanup(results: List[LoRAUpdateOutput], lora_name: str) ->
     )
 
 
+def check_one_payload_per_engine_rank(payloads: List[bytes]) -> None:
+    parallel = get_parallel()
+    expected = parallel.tp_size * parallel.pp_size
+    if len(payloads) != expected:
+        raise ValueError(
+            "serialized_named_tensors must hold one payload per engine rank "
+            f"(tp_size * pp_size = {expected}), got {len(payloads)}"
+        )
+
+
 class TokenizerControlMixin:
     """Mixin for TokenizerManager's control-plane operations (weights, cache, lora,
     profile, internal state, etc.) -- everything that talks to the scheduler via
@@ -194,6 +217,7 @@ class TokenizerControlMixin:
 
     def init_communicators(self: TokenizerManager):
         dispatch_pairs = []
+        self._control_communicator_by_type = {}
         for spec in _COMMUNICATOR_SPECS:
             name, resp_type = spec[0], spec[1]
             mode = spec[2] if len(spec) > 2 else "queueing"
@@ -204,9 +228,27 @@ class TokenizerControlMixin:
             )
             setattr(self, f"{name}_communicator", comm)
             dispatch_pairs.append((resp_type, comm.handle_recv))
+            self._control_communicator_by_type[resp_type] = comm
+        dispatch_pairs.append(
+            (ElasticControlOutput, self._handle_elastic_control_reply)
+        )
         self._result_dispatcher += TypeBasedDispatcher(dispatch_pairs)
 
-    def update_control_communicator_fan_out(self: TokenizerManager, worker_count: int):
+    def _handle_elastic_control_reply(
+        self: TokenizerManager, reply: ElasticControlOutput
+    ):
+        payload = unwrap_from_pickle(reply.payload)
+        comm = self._control_communicator_by_type.get(type(payload))
+        if comm is None:
+            self._result_dispatcher(payload)
+        else:
+            comm.handle_recv(payload, sender=reply.sender_dp_rank)
+
+    def update_control_communicator_fan_out(
+        self: TokenizerManager, worker_count: int, *, keep_scale_fan_out: bool = False
+    ):
+        """``keep_scale_fan_out``: leave scale_elastic_ep wide, as it still needs the
+        retirees' acks while every other control call stops waiting on them."""
         primary_group_control = (
             get_parallel().attn_dp_enabled and not is_control_broadcast_local()
         )
@@ -218,9 +260,15 @@ class TokenizerControlMixin:
             control_fan_out = worker_count
 
         for spec in _COMMUNICATOR_SPECS:
-            getattr(self, f"{spec[0]}_communicator").set_fan_out(worker_count)
+            if keep_scale_fan_out and spec[0] == "scale_elastic_ep":
+                continue
+            getattr(self, f"{spec[0]}_communicator").set_fan_out(
+                worker_count, live_senders=worker_count
+            )
 
-        self.get_internal_state_communicator.set_fan_out(control_fan_out)
+        self.get_internal_state_communicator.set_fan_out(
+            control_fan_out, live_senders=worker_count
+        )
 
     async def add_external_corpus(
         self: TokenizerManager, obj: AddExternalCorpusReqInput
@@ -234,8 +282,6 @@ class TokenizerControlMixin:
         truncated = False
         try:
             if not obj.corpus_id:
-                import uuid
-
                 obj.corpus_id = uuid.uuid4().hex
             if obj.file_path is not None:
                 from sglang.srt.speculative.cpp_ngram.external_corpus import (
@@ -334,9 +380,10 @@ class TokenizerControlMixin:
         self: TokenizerManager, timeout_s: Optional[float] = None
     ) -> FlushCacheReqOutput:
         self.auto_create_handle_loop()
-        result = (
-            await self.flush_cache_communicator(FlushCacheReqInput(timeout_s=timeout_s))
-        )[0]
+        results = await self.flush_cache_communicator(
+            FlushCacheReqInput(timeout_s=timeout_s)
+        )
+        result = next((reply for reply in results if not reply.success), results[0])
         if result.success and self.mm_processor is not None:
             self.mm_processor.clear_preprocess_cache()
         return result
@@ -405,6 +452,16 @@ class TokenizerControlMixin:
                 hicache_storage_backend_extra_config=None,
             )
         return out
+
+    async def update_cache_linker(
+        self: TokenizerManager, attach: bool
+    ) -> UpdateCacheLinkerReqOutput:
+        self.auto_create_handle_loop()
+        results = await self.update_cache_linker_communicator(
+            UpdateCacheLinkerReqInput(attach=attach)
+        )
+        success, message = FanOutCommunicator.merge_results(results)
+        return UpdateCacheLinkerReqOutput(success=success, message=message)
 
     async def start_profile(
         self: TokenizerManager,
@@ -607,6 +664,10 @@ class TokenizerControlMixin:
         obj.serialized_named_tensors = normalize_serialized_named_tensor_payloads(
             obj.serialized_named_tensors
         )
+        try:
+            check_one_payload_per_engine_rank(obj.serialized_named_tensors)
+        except ValueError as e:
+            return False, str(e)
 
         async with self.is_pause_cond:
             is_paused = self.is_pause
@@ -687,6 +748,69 @@ class TokenizerControlMixin:
             self.pending_lora_unloads.pop(obj.lora_name)
         return result
 
+    async def _load_lora_adapter_locked(
+        self: TokenizerManager,
+        obj: LoadLoRAAdapterReqInput | LoadLoRAAdapterFromTensorsReqInput,
+        *,
+        lora_path: str,
+    ) -> LoRAUpdateOutput:
+        """Load one adapter on every rank and evict LRU adapters over the limit;
+        the caller holds lora_update_lock."""
+        if obj.lora_name in self.pending_lora_unloads:
+            raise ValueError(
+                f"LoRA adapter '{obj.lora_name}' has an incomplete unload. "
+                "Retry the unload before loading it again."
+            )
+
+        # Generate new uniquely identifiable LoRARef object.
+        new_adapter = LoRARef(
+            lora_name=obj.lora_name,
+            lora_path=lora_path,
+            pinned=obj.pinned,
+        )
+
+        # Trigger the actual loading operation at the backend processes.
+        obj.lora_id = new_adapter.lora_id
+        rank_results = await self.update_lora_adapter_communicator(obj)
+        result = _merge_lora_update_results(rank_results)
+        if result.success:
+            await self.lora_registry.register(new_adapter)
+            self.lora_ref_cache[obj.lora_name] = new_adapter
+        elif (
+            obj.lora_name not in self.lora_registry.get_all_adapters()
+            and _lora_load_needs_cleanup(rank_results, obj.lora_name)
+        ):
+            self.pending_lora_unloads[obj.lora_name] = new_adapter.lora_id
+
+        if get_lora().max_loaded_loras is not None:
+            while self.lora_registry.num_registered_loras > get_lora().max_loaded_loras:
+                lru_lora_name = await self.lora_registry.lru_lora_name(
+                    exclude_pinned=True
+                )
+                if lru_lora_name is None:
+                    raise ValueError(
+                        "Didn't find any LoRA adapters when trying to evict LRU LoRA adapter. "
+                        f"LoRA registry is: {self.lora_registry._registry}"
+                    )
+
+                logger.info(
+                    f"Unloading least recently used LoRA adapter '{lru_lora_name}' "
+                    f"(current number of adapters: {self.lora_registry.num_registered_loras}, "
+                    f"max allowed: {get_lora().max_loaded_loras})"
+                )
+
+                unload_result = await self._unload_lora_adapter_locked(
+                    UnloadLoRAAdapterReqInput(lora_name=lru_lora_name)
+                )
+                if not unload_result.success:
+                    raise ValueError(
+                        f"Error while unloading LRU LoRA adapter '{lru_lora_name}': "
+                        f"{unload_result.error_message}"
+                    )
+                del result.loaded_adapters[lru_lora_name]
+
+        return result
+
     async def load_lora_adapter(
         self: TokenizerManager,
         obj: LoadLoRAAdapterReqInput,
@@ -710,63 +834,9 @@ class TokenizerControlMixin:
             )
 
             async with self.lora_update_lock:
-                if obj.lora_name in self.pending_lora_unloads:
-                    raise ValueError(
-                        f"LoRA adapter '{obj.lora_name}' has an incomplete unload. "
-                        "Retry the unload before loading it again."
-                    )
-
-                # Generate new uniquely identifiable LoRARef object.
-                new_adapter = LoRARef(
-                    lora_name=obj.lora_name,
-                    lora_path=obj.lora_path,
-                    pinned=obj.pinned,
+                return await self._load_lora_adapter_locked(
+                    obj, lora_path=obj.lora_path
                 )
-
-                # Trigger the actual loading operation at the backend processes.
-                obj.lora_id = new_adapter.lora_id
-                rank_results = await self.update_lora_adapter_communicator(obj)
-                result = _merge_lora_update_results(rank_results)
-                if result.success:
-                    await self.lora_registry.register(new_adapter)
-                    self.lora_ref_cache[obj.lora_name] = new_adapter
-                elif (
-                    obj.lora_name not in self.lora_registry.get_all_adapters()
-                    and _lora_load_needs_cleanup(rank_results, obj.lora_name)
-                ):
-                    self.pending_lora_unloads[obj.lora_name] = new_adapter.lora_id
-
-                if get_lora().max_loaded_loras is not None:
-                    while (
-                        self.lora_registry.num_registered_loras
-                        > get_lora().max_loaded_loras
-                    ):
-                        lru_lora_name = await self.lora_registry.lru_lora_name(
-                            exclude_pinned=True
-                        )
-                        if lru_lora_name is None:
-                            raise ValueError(
-                                "Didn't find any LoRA adapters when trying to evict LRU LoRA adapter. "
-                                f"LoRA registry is: {self.lora_registry._registry}"
-                            )
-
-                        logger.info(
-                            f"Unloading least recently used LoRA adapter '{lru_lora_name}' "
-                            f"(current number of adapters: {self.lora_registry.num_registered_loras}, "
-                            f"max allowed: {get_lora().max_loaded_loras})"
-                        )
-
-                        unload_result = await self._unload_lora_adapter_locked(
-                            UnloadLoRAAdapterReqInput(lora_name=lru_lora_name)
-                        )
-                        if not unload_result.success:
-                            raise ValueError(
-                                f"Error while unloading LRU LoRA adapter '{lru_lora_name}': "
-                                f"{unload_result.error_message}"
-                            )
-                        del result.loaded_adapters[lru_lora_name]
-
-                return result
         except ValueError as e:
             return LoadLoRAAdapterReqOutput(
                 success=False,
@@ -797,62 +867,10 @@ class TokenizerControlMixin:
             obj.serialized_named_tensors = normalize_serialized_named_tensor_payloads(
                 obj.serialized_named_tensors
             )
+            check_one_payload_per_engine_rank(obj.serialized_named_tensors)
 
             async with self.lora_update_lock:
-                if obj.lora_name in self.pending_lora_unloads:
-                    raise ValueError(
-                        f"LoRA adapter '{obj.lora_name}' has an incomplete unload. "
-                        "Retry the unload before loading it again."
-                    )
-
-                new_adapter = LoRARef(
-                    lora_name=obj.lora_name,
-                    lora_path="__tensor__",
-                    pinned=obj.pinned,
-                )
-                obj.lora_id = new_adapter.lora_id
-                rank_results = await self.update_lora_adapter_communicator(obj)
-                result = _merge_lora_update_results(rank_results)
-                if result.success:
-                    await self.lora_registry.register(new_adapter)
-                    self.lora_ref_cache[obj.lora_name] = new_adapter
-                elif (
-                    obj.lora_name not in self.lora_registry.get_all_adapters()
-                    and _lora_load_needs_cleanup(rank_results, obj.lora_name)
-                ):
-                    self.pending_lora_unloads[obj.lora_name] = new_adapter.lora_id
-
-                if get_lora().max_loaded_loras is not None:
-                    while (
-                        self.lora_registry.num_registered_loras
-                        > get_lora().max_loaded_loras
-                    ):
-                        lru_lora_name = await self.lora_registry.lru_lora_name(
-                            exclude_pinned=True
-                        )
-                        if lru_lora_name is None:
-                            raise ValueError(
-                                "Didn't find any LoRA adapters when trying to evict LRU LoRA adapter. "
-                                f"LoRA registry is: {self.lora_registry._registry}"
-                            )
-
-                        logger.info(
-                            f"Unloading least recently used LoRA adapter '{lru_lora_name}' "
-                            f"(current number of adapters: {self.lora_registry.num_registered_loras}, "
-                            f"max allowed: {get_lora().max_loaded_loras})"
-                        )
-
-                        unload_result = await self._unload_lora_adapter_locked(
-                            UnloadLoRAAdapterReqInput(lora_name=lru_lora_name)
-                        )
-                        if not unload_result.success:
-                            raise ValueError(
-                                f"Error while unloading LRU LoRA adapter '{lru_lora_name}': "
-                                f"{unload_result.error_message}"
-                            )
-                        del result.loaded_adapters[lru_lora_name]
-
-                return result
+                return await self._load_lora_adapter_locked(obj, lora_path="__tensor__")
         except ValueError as e:
             return LoadLoRAAdapterFromTensorsReqOutput(
                 success=False,
@@ -926,6 +944,74 @@ class TokenizerControlMixin:
         results = await self.rpc_communicator(obj)
         errors = dict.fromkeys(r.message for r in results if not r.success)
         return RpcReqOutput(success=not errors, message="; ".join(errors))
+
+    async def checkpoint_state(self: TokenizerManager) -> CheckpointReqOutput:
+        """The process checkpoint state of every DP rank, and whether prepare
+        would be refused. See scheduler_components/checkpoint_manager.py."""
+        self.auto_create_handle_loop()
+        return await self._call_checkpoint(CheckpointReqType.STATE)
+
+    async def checkpoint_prepare(
+        self: TokenizerManager, mode: Literal["abort", "retract"]
+    ) -> CheckpointReqOutput:
+        """Pause generation as /pause_generation does, then release the KV
+        cache once the scheduler drains. Clients see a paused server."""
+        self.auto_create_handle_loop()
+        async with self.checkpoint_lock:
+            out = await self._call_checkpoint(CheckpointReqType.STATE)
+            if not out.success or out.state != CheckpointState.RUNNING:
+                return out
+            if self.is_pause:
+                return CheckpointReqOutput(
+                    success=False,
+                    message="Preparing for a checkpoint requires unpaused generation",
+                    state=out.state,
+                )
+            await self.pause_generation(PauseGenerationReqInput(mode=mode))
+            # Check again while every DP rank is still running: a retract pause
+            # may leave a rank unable to drain.
+            out = await self._call_checkpoint(CheckpointReqType.STATE)
+            if out.success:
+                out = await self._call_checkpoint(CheckpointReqType.PREPARE)
+            if not out.success and out.state == CheckpointState.RUNNING:
+                await self.continue_generation(ContinueGenerationReqInput())
+            return out
+
+    async def checkpoint_restore(self: TokenizerManager) -> CheckpointReqOutput:
+        """Bring the KV cache back and continue generation."""
+        self.auto_create_handle_loop()
+        async with self.checkpoint_lock:
+            before = await self._call_checkpoint(CheckpointReqType.STATE)
+            out = await self._call_checkpoint(CheckpointReqType.RESTORE)
+            # Continue only the pause this cycle started, not a later user pause.
+            # With DP ranks restored by an earlier call, `before` is mixed.
+            if (
+                before.state != CheckpointState.RUNNING
+                and out.state == CheckpointState.RUNNING
+            ):
+                await self.continue_generation(ContinueGenerationReqInput())
+            return out
+
+    async def _call_checkpoint(
+        self: TokenizerManager, req_type: CheckpointReqType
+    ) -> CheckpointReqOutput:
+        results = await self.checkpoint_communicator(
+            CheckpointReqInput(req_type=req_type)
+        )
+        # DP ranks move independently.
+        out = CheckpointReqOutput.merge(results)
+        self.checkpoint_active = out.state != CheckpointState.RUNNING
+        return out
+
+    async def _refuse_continue_during_checkpoint(self: TokenizerManager) -> None:
+        # Continuing while the KV cache is released would schedule requests
+        # without one. A prepare issued through another tokenizer worker is
+        # not seen here.
+        if not self.checkpoint_active:
+            return
+        out = await self._call_checkpoint(CheckpointReqType.STATE)
+        if out.state != CheckpointState.RUNNING:
+            raise ValueError("Cannot continue generation during a process checkpoint")
 
     async def check_weights(
         self: TokenizerManager,
@@ -1066,7 +1152,12 @@ class TokenizerControlMixin:
         else:
             results = reader.read_all()
 
-        return results
+        # Each snapshot plus what was sent to its rank that it has not taken
+        # in: the requests that sit in the scheduler's input while it is busy.
+        pushed = self.all_pushed_to_ranks
+        if pushed is None:
+            return results
+        return [pushed.fill(load) for load in results]
 
     async def open_session(
         self: TokenizerManager,
@@ -1075,6 +1166,12 @@ class TokenizerControlMixin:
     ):
         self.auto_create_handle_loop()
         if obj.streaming:
+            if get_exec().dllm.dllm_algorithm == "NemotronFastDiffuser":
+                from sglang.srt.dllm.algorithm.nemotron_fast_diffuser import (
+                    NemotronFastDiffuser,
+                )
+
+                raise ValueError(NemotronFastDiffuser.STREAMING_SESSION_UNSUPPORTED_MSG)
             if not get_serving().enable_streaming_session:
                 raise ValueError(
                     "Streaming sessions are disabled. "

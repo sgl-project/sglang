@@ -36,6 +36,10 @@ on:
         required: false
         type: string
         default: ''
+      prefetch_suite_models:
+        description: 'Prefetch the model inventory overrides for an unpartitioned suite.'
+        type: boolean
+        default: false
       pre_suite_commands:
         description: 'Commands run from the repo root after install, before the suite.'
         required: false
@@ -57,7 +61,7 @@ env:
   SGLANG_IS_IN_CI: true
   NCCL_NVLS_ENABLE: "0"
   SGLANG_CUDA_COREDUMP: "1"
-  PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
+  PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.event_name != 'pull_request_target' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
   SKIP_PR_TEST_HEALTH_CHECK: ${{ fromJson(inputs.caller_inputs).skip_pr_test_health_check == 'true' }}
 
 jobs:
@@ -80,7 +84,46 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ fromJson(inputs.caller_inputs).git_ref || github.sha }}
+          persist-credentials: false
+          ref: ${{ fromJson(inputs.caller_inputs).git_ref || (github.event_name == 'pull_request_target' && github.event.pull_request.head.sha) || github.sha }}
+          # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
+          # commit first and the checkout keeps no credentials (persist-credentials: false).
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
+
+      # Under pull_request_target, HF_TOKEN reaches only the prefetch action, run
+      # from this checkout of the workflow's own commit before any step runs PR code.
+      - name: Check out the prefetch scripts
+        id: prefetch_scripts
+        if: inputs.partition_plan != '' || inputs.prefetch_suite_models
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .ci-prefetch
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .github/actions/prefetch-hf-models/
+            scripts/ci/stage_models_overrides.json
+            scripts/ci/utils/prefetch_hf_models.py
+            scripts/ci/utils/prefetch_policy.json
+            scripts/ci/utils/prefetch_requirements.txt
+
+      - name: Read models for the unpartitioned suite
+        id: suite_models
+        if: inputs.prefetch_suite_models && steps.prefetch_scripts.outcome == 'success'
+        run: |
+          repos=$(jq -er --arg suite "$SUITE" '.by_suite[$suite] | join(" ")' .ci-prefetch/scripts/ci/stage_models_overrides.json)
+          echo "repo_ids=$repos" >> "$GITHUB_OUTPUT"
+
+      - name: Prefetch Hugging Face models
+        if: steps.prefetch_scripts.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 30
+        uses: ./.ci-prefetch/.github/actions/prefetch-hf-models
+        with:
+          hf-token: ${{ secrets.HF_TOKEN }}
+          repo-ids: ${{ inputs.partition_plan != '' && join(fromJson(inputs.partition_plan).partitions[matrix.part].repo_ids, ' ') || steps.suite_models.outputs.repo_ids }}
 
       - name: Resolve runner_config
         id: rc
@@ -92,6 +135,7 @@ jobs:
       - uses: ./.github/actions/check-pr-test-health
         with:
           independent-test-job-prefix: 'call-multimodal-gen-tests /'
+          max-quota-wait-minutes: '12'
 
       - uses: ./.github/actions/check-maintenance
 
@@ -124,8 +168,9 @@ jobs:
       - name: Run diffusion suite
         timeout-minutes: ${{ inputs.run_timeout_minutes }}
         env:
-          HF_TOKEN: ${{ secrets.SGLANG_DIFFUSION_CI_HF_TOKEN || secrets.HF_TOKEN }}
-          HUGGING_FACE_HUB_TOKEN: ${{ secrets.SGLANG_DIFFUSION_CI_HF_TOKEN || secrets.HF_TOKEN }}
+          # Never to pull_request_target runs: they carry PR code.
+          HF_TOKEN: ${{ github.event_name != 'pull_request_target' && secrets.HF_TOKEN || '' }}
+          HUGGING_FACE_HUB_TOKEN: ${{ github.event_name != 'pull_request_target' && secrets.HF_TOKEN || '' }}
           RUNAI_STREAMER_MEMORY_LIMIT: 0
           # Finish independent files sharing a shard. The suite returns the first failure.
           DIFFUSION_CONTINUE_ON_ERROR: ${{ inputs.partition_plan != '' && 'true' || fromJson(inputs.caller_inputs).continue_on_error }}
@@ -134,6 +179,7 @@ jobs:
           DIFFUSION_PARTITION_ID: ${{ inputs.partition_plan != '' && format('{0}', matrix.part) || '' }}
           DIFFUSION_TOTAL_PARTITIONS: ${{ inputs.partition_plan != '' && format('{0}', fromJson(inputs.partition_plan).partition_count) || '' }}
           DIFFUSION_PARTITION_PLAN_JSON: ${{ inputs.partition_plan }}
+          GITHUB_JOB_URL: ${{ job.check_run_id && format('{0}/{1}/actions/runs/{2}/job/{3}', github.server_url, github.repository, github.run_id, job.check_run_id) || '' }}
           SGLANG_DIFFUSION_ARTIFACT_DIR: ${{ github.workspace }}/diffusion-failures
         run: |
           python3 test/run_suite.py \
@@ -153,6 +199,7 @@ jobs:
           retention-days: 7
 
       - name: Upload diffusion failure artifacts
+        id: failure_artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -160,6 +207,12 @@ jobs:
           path: diffusion-failures/
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Link diffusion diagnostics
+        if: always() && steps.failure_artifacts.outputs.artifact-url != ''
+        env:
+          ARTIFACT_URL: ${{ steps.failure_artifacts.outputs.artifact-url }}
+        run: echo "[Download diffusion diagnostics]($ARTIFACT_URL)" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: ./.github/actions/upload-cuda-coredumps
         if: failure()

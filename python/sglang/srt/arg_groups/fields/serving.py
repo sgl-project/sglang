@@ -34,8 +34,10 @@ class Serving(msgspec.Struct):
         str,
         Arg(
             help="Tokenizer mode. 'auto' will use the fast tokenizer if available, "
-            "and 'slow' will always use the slow tokenizer.",
-            choices=["auto", "slow"],
+            "'slow' will always use the slow tokenizer, and 'mistral' will always "
+            "use the mistral-common tokenizer (tekken.json). 'auto' also selects "
+            "mistral-common when a checkpoint ships tekken.json without tokenizer.json.",
+            choices=["auto", "slow", "mistral"],
         ),
     ] = "auto"
     tokenizer_backend: A[
@@ -79,25 +81,26 @@ class Serving(msgspec.Struct):
     ] = False
     grpc_port: A[
         Optional[int],
-        "Port for the native gRPC server, started alongside HTTP. Setting this "
-        "(or SGLANG_GRPC_PORT) enables the native gRPC server; it is off by "
-        "default. Follower nodes expose GetServerInfo only.",
+        "Port for the native gRPC server (sglang.api.v1), served by the Rust "
+        "server alongside HTTP; requires SGLANG_RUST_SERVER=1. Setting this "
+        "(or SGLANG_GRPC_PORT) enables it; it is off by default.",
     ] = None
     grpc_response_timeout_secs: A[
         int,
         "Timeout in seconds waiting for each native gRPC response chunk, "
         "including the first. Must be positive. Defaults to 300.",
     ] = 300
-    # Env-only (SGLANG_GRPC_WORKER_THREADS); a field so the projection sees it.
+    # Deprecated and ignored: the Python gRPC bridge it sized was removed. Kept
+    # so the positional constructor signature does not shift.
     grpc_worker_threads: A[Optional[int], Arg(no_cli=True)] = None
     sidecar: A[
         Optional[str],
         "Start a locally managed sidecar against the native gRPC server. "
         "The selected module must expose main(argv) and read the resolved "
         "native gRPC endpoint from SGLANG_GRPC_ENDPOINT. Requires --grpc-port "
-        "or SGLANG_GRPC_PORT. With SGLANG_RUST_SERVER, every node that hosts a "
-        "Rust listener runs one sidecar, with SGLANG_GRPC_ENDPOINT set to that "
-        "node's first listener (--grpc-port).",
+        "or SGLANG_GRPC_PORT. Every node that hosts a Rust listener runs one "
+        "sidecar, with SGLANG_GRPC_ENDPOINT set to that node's first listener "
+        "(--grpc-port).",
     ] = None
     sidecar_args: A[
         Optional[List[str]],
@@ -113,6 +116,12 @@ class Serving(msgspec.Struct):
         Optional[str],
         "Specify custom warmup functions (csv) to run before server starts eg. --warmups=warmup_name1,warmup_name2 will run the functions `warmup_name1` and `warmup_name2` specified in warmup.py before the server starts listening for requests",
     ] = None
+    checkpoint_prepare_on_startup: A[
+        bool,
+        "After warmup and before serving, prepare for an external process "
+        "checkpoint as /checkpoint/prepare does. The server serves only after "
+        "/checkpoint/restore. Requires --enable-memory-saver and --admin-api-key.",
+    ] = False
     enable_http2: A[
         bool,
         "Serve HTTP/2 alongside HTTP/1.1 on the same port: clients may use h2c (cleartext HTTP/2) or plain HTTP/1.1. The Python frontend switches from Uvicorn to Granian and requires 'pip install sglang[http2]'; the Rust frontend (SGLANG_RUST_SERVER=1) serves it natively.",

@@ -17,7 +17,7 @@ import copy
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from transformers import PretrainedConfig
+from transformers import PretrainedConfig, Qwen3Config
 from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 
 from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
@@ -29,6 +29,14 @@ from sglang.srt.configs.model_config_parser_registry import (
     ModelConfigParserBase,
     get_model_config_parser,
     register_model_config_parser,
+)
+from sglang.srt.configs.qwen4_exp import (
+    QWEN4_MODEL_TYPES,
+    Qwen4ExpConfig,
+    normalize_qwen4_config_dict,
+)
+from sglang.srt.configs.speculators import (
+    normalize_speculators_qwen3_dense_dspark_config,
 )
 from sglang.srt.connector import create_remote_connector
 from sglang.srt.utils import is_remote_url, lru_cache_frozenset
@@ -65,6 +73,7 @@ def _apply_deepseek_ocr_overrides(config, model):
 
 _GEMMA4_MODEL_TYPES = (
     "gemma4",
+    "gemma4_text",
     "gemma4_assistant",
     "gemma4_unified",
     "gemma4_unified_assistant",
@@ -115,7 +124,7 @@ def _gemma4_attention_shapes(text_config) -> dict[str, tuple[int, int]]:
 def _apply_gemma4_attention_overrides(config):
     # Gemma4 states its shapes SWA-first: base attributes are the sliding-window
     # values and full-attention overrides them; SGLang's base is full attention.
-    text_config = config.text_config
+    text_config = config.get_text_config()
 
     if text_config.is_heterogeneous:
         # transformers states that split as a `per_layer_config`, and
@@ -158,10 +167,30 @@ _LONGCAT_ARCHS = {
 }
 
 
-def _try_load_longcat_config(model, revision: Optional[str], **kwargs):
-    config_dict, _ = PretrainedConfig.get_config_dict(
-        model, revision=revision, **kwargs
-    )
+def _try_load_speculators_qwen3_dense_config(model, config_dict, unused_kwargs):
+    normalized = normalize_speculators_qwen3_dense_dspark_config(config_dict)
+    if normalized is None:
+        return None
+
+    # The export's auto_map is not an HF AutoConfig entry. Construct the
+    # supported decoder locally while preserving the DSpark architecture.
+    config = Qwen3Config.from_dict(normalized, **unused_kwargs)
+    config._name_or_path = str(model)
+    return config
+
+
+def _try_load_qwen4_config(model, config_dict, unused_kwargs):
+    normalized = normalize_qwen4_config_dict(config_dict)
+    if normalized is None:
+        return None
+    config = Qwen4ExpConfig.from_dict(normalized, **unused_kwargs)
+    config._name_or_path = str(model)
+    return config
+
+
+def _try_load_longcat_config(
+    model, revision: Optional[str], config_dict: dict, **kwargs
+):
     architectures = config_dict.get("architectures") or []
     if not any(arch in _LONGCAT_ARCHS for arch in architectures):
         return None
@@ -221,7 +250,18 @@ class HfModelConfigParser(ModelConfigParserBase):
         revision: Optional[str] = None,
         **kwargs,
     ):
-        config = _try_load_longcat_config(model, revision, **kwargs)
+        config_dict, unused_kwargs = PretrainedConfig.get_config_dict(
+            model, revision=revision, **kwargs
+        )
+        config = _try_load_speculators_qwen3_dense_config(
+            model, config_dict, unused_kwargs
+        )
+        if config is None:
+            config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
+        if config is None:
+            config = _try_load_longcat_config(
+                model, revision, config_dict=config_dict, **kwargs
+            )
         if config is None:
             config = _try_load_raw_mamba_config(model, revision, **kwargs)
         if config is None:
@@ -231,6 +271,18 @@ class HfModelConfigParser(ModelConfigParserBase):
                 revision=revision,
                 **kwargs,
             )
+
+        if config.model_type == "gemma4_text" and "gguf_file" in kwargs:
+            from gguf import GGUFReader
+
+            # Transformers omits these fields when converting Gemma4 GGUF configs.
+            fields = GGUFReader(kwargs["gguf_file"]).fields
+            shared_kv = fields.get("gemma4.attention.shared_kv_layers")
+            if shared_kv is not None:
+                config.num_kv_shared_layers = int(shared_kv.contents())
+            softcap = fields.get("gemma4.final_logit_softcapping")
+            if softcap is not None:
+                config.final_logit_softcapping = float(softcap.contents())
 
         if (
             config.architectures is not None
@@ -257,7 +309,11 @@ class HfModelConfigParser(ModelConfigParserBase):
 
         text_config = get_hf_text_config(config=config)
 
-        if isinstance(model, str) and text_config is not None:
+        if (
+            isinstance(model, str)
+            and text_config is not None
+            and text_config is not config
+        ):
             items = (
                 text_config.items()
                 if hasattr(text_config, "items")
@@ -271,9 +327,6 @@ class HfModelConfigParser(ModelConfigParserBase):
         is_ocr2 = _is_deepseek_ocr2_model(config)
 
         if is_ocr2:
-            _override_v_head_dim_if_zero(config)
-            config.model_type = "deepseek-ocr"
-            _set_architectures(config, "DeepseekOCRForCausalLM")
             config = DeepseekVLV2Config.from_pretrained(model, revision=revision)
             _apply_deepseek_ocr_overrides(config, model)
         elif isinstance(config, DeepseekV41Config):
@@ -302,7 +355,9 @@ class HfModelConfigParser(ModelConfigParserBase):
             from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
             from sglang.srt.configs.mamba2 import Mamba2Config
 
-            if not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
+            if config_dict.get("model_type") in QWEN4_MODEL_TYPES:
+                config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
+            elif not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
                 config = _CONFIG_REGISTRY[model_type].from_pretrained(
                     model, revision=revision
                 )
@@ -385,7 +440,9 @@ def get_config(
 
     if model_config_parser == "auto":
         # `model` is post-rewrite (gguf parent / runai uri / remote pull).
-        model_config_parser = "mistral" if is_mistral_model(model) else "hf"
+        model_config_parser = (
+            "mistral" if is_mistral_model(model, revision=revision) else "hf"
+        )
 
     parser = get_model_config_parser(model_config_parser)
     try:
