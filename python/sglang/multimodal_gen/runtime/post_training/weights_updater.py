@@ -203,6 +203,11 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
 
         if offload_managers:
             entries = list(weights_iter)
+            if hasattr(module, "map_checkpoint_weight_for_update") and any(
+                shard is not None for _, _, shard in entries
+            ):
+                _update_offloaded_text_weights(offload_managers, model_params, entries)
+                return
             if any(shard_id is not None for _, _, shard_id in entries):
                 raise NotImplementedError(
                     "Fused-parameter weight updates are not supported for "
@@ -218,6 +223,29 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
             load_weights_into_model(remaining, model_params)
         else:
             load_weights_into_model(weights_iter, model_params)
+
+
+def _update_offloaded_text_weights(managers, model_params, entries):
+    """Apply each checkpoint shard with its normal TP loader on the real host buffer."""
+    from sglang.multimodal_gen.runtime.loader.fsdp_load import _make_param_like
+
+    by_name = {}
+    for entry in entries:
+        by_name.setdefault(entry[0], []).append(entry)
+    for manager in managers:
+        for name, host_weight in manager.iter_cpu_weights():
+            updates = by_name.pop(name, None)
+            if updates is None:
+                continue
+            # A partial QKV update preserves the other local shards. A mapped
+            # checkpoint stays read-only until the manager installs the result.
+            local = _make_param_like(model_params[name], host_weight.clone())
+            load_weights_into_model(updates, {name: local})
+            updated = manager.update_cpu_weights({name: local.detach()})
+            if name not in updated:
+                raise RuntimeError(f"Offload manager did not update {name}")
+    for updates in by_name.values():
+        load_weights_into_model(updates, model_params)
 
 
 def _build_module_weight_name_mapper(module: torch.nn.Module):
@@ -286,6 +314,7 @@ def _iter_module_weight_updates(
     """
     map_name = _build_module_weight_name_mapper(module)
     module_name = type(module).__name__
+    map_checkpoint = getattr(module, "map_checkpoint_weight_for_update", None)
 
     for name, loaded_weight in weights_iter:
         if name in model_params:
@@ -295,6 +324,8 @@ def _iter_module_weight_updates(
         mapped_name, merge_index = (
             map_name(name) if map_name is not None else (name, None)
         )
+        if mapped_name not in model_params and map_checkpoint is not None:
+            mapped_name, merge_index = map_checkpoint(model_params, mapped_name)
         if mapped_name in model_params:
             yield mapped_name, loaded_weight, merge_index
             continue

@@ -189,8 +189,16 @@ def _reference(ref, embeds, position_ids, mask, deepstack):
     return last, layer_outputs
 
 
-def _check(output_hidden_states=True, tolerance=1e-2, dtype=torch.bfloat16, **kwargs):
+def _check(
+    output_hidden_states=True,
+    tolerance=1e-2,
+    dtype=torch.bfloat16,
+    implicit_mrope=False,
+    **kwargs,
+):
     config = _text_config()
+    if implicit_mrope:
+        config.rope_parameters.pop("mrope_interleaved")
     ref, model = _models(config, deepstack_layers=2, dtype=dtype, **kwargs)
     embeds, position_ids, mask, deepstack = _inputs(config, dtype=dtype)
     with torch.no_grad(), set_forward_context(current_timestep=0, attn_metadata=None):
@@ -228,7 +236,7 @@ _PROJECTION_CASES = {
 @pytest.mark.usefixtures("srt_runtime")
 @pytest.mark.parametrize("output_hidden_states", [False, True])
 def test_srt_text_model_matches_reference(output_hidden_states):
-    _check(output_hidden_states)
+    _check(output_hidden_states, implicit_mrope=True)
 
 
 @single_rank
@@ -333,3 +341,89 @@ def test_whole_embedding_matches_the_sharded_table():
         model.load_weight("embed_tokens.weight", table)
         with torch.no_grad():
             assert torch.equal(model.embed_tokens(ids), table.cuda()[ids])
+
+
+@pytest.mark.usefixtures("srt_runtime")
+@single_rank
+def test_incomplete_fused_checkpoint():
+    from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
+        load_srt_text_weight,
+        validate_text_projection_shards,
+    )
+
+    config = _text_config(1)
+    ref, model = _models(config, deepstack_layers=0)
+    params = dict(model.named_parameters())
+    checkpoint = ref.state_dict()
+    loaded = {}
+    for part in ("q", "v"):
+        name = f"layers.0.self_attn.{part}_proj.weight"
+        load_srt_text_weight(params, name, checkpoint[name], loaded_shards=loaded)
+    with pytest.raises(ValueError, match=r"qkv_proj.*'k'"):
+        validate_text_projection_shards(loaded)
+    name = "layers.0.self_attn.k_proj.weight"
+    load_srt_text_weight(params, name, checkpoint[name], loaded_shards=loaded)
+    validate_text_projection_shards(loaded)
+    name = "layers.0.mlp.up_proj.weight"
+    load_srt_text_weight(params, name, checkpoint[name], loaded_shards=loaded)
+    with pytest.raises(ValueError, match=r"gate_up_proj.*0"):
+        validate_text_projection_shards(loaded)
+
+
+@single_rank
+@pytest.mark.usefixtures("srt_runtime")
+@pytest.mark.parametrize("offloaded", [False, True])
+def test_partial_text_refit_matches_fresh_load(offloaded):
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        LayerwiseOffloadManager,
+    )
+    from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import (
+        Qwen3VLForConditionalGeneration,
+    )
+    from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+        _load_weights_into_module,
+    )
+
+    config = _text_config(1)
+    ref, text = _models(config, deepstack_layers=0)
+    _, freshly_loaded = _models(config, deepstack_layers=0)
+    wrapper = Qwen3VLForConditionalGeneration.__new__(Qwen3VLForConditionalGeneration)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.model = torch.nn.Module()
+    wrapper.model.language_model = text
+    prefix = "model.language_model."
+    changes = []
+    for name, original in ref.state_dict().items():
+        if name.endswith((".q_proj.weight", ".gate_proj.weight")):
+            weight = original.cpu() + 0.125
+            changes.append((prefix + name, weight))
+        else:
+            weight = original
+        if "rotary_emb.inv_freq" not in name:
+            freshly_loaded.load_weight(name, weight)
+
+    manager = None
+    if offloaded:
+        manager = LayerwiseOffloadManager(
+            wrapper,
+            layers_attr_str=prefix + "layers",
+            num_layers=1,
+            enabled=True,
+            pin_cpu_memory=False,
+        )
+        wrapper.layerwise_offload_managers = [manager]
+        torch.cuda.synchronize()
+    try:
+        _load_weights_into_module(wrapper, iter(changes))
+        actual = dict(
+            manager.iter_cpu_weights() if manager else wrapper.named_parameters()
+        )
+        for name, weight in freshly_loaded.named_parameters():
+            if name.endswith((".qkv_proj.weight", ".gate_up_proj.weight")):
+                torch.testing.assert_close(
+                    actual[prefix + name].cpu(), weight.cpu(), rtol=0, atol=0
+                )
+    finally:
+        if manager:
+            manager.release_all()
+            torch.cuda.synchronize()

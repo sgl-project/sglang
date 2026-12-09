@@ -540,6 +540,14 @@ class RMSNorm(BaseFusedOp):
         The projection stays out of this module's children."""
         self.__dict__["_quant_linear"] = linear
 
+    def forward_cuda_fp32(
+        self, x, residual=None, post_residual_addition=None, quant_linear=None
+    ):
+        """FP32-only caller: the deterministic kernel accepts FP32; the eager CUDA kernel requires half precision."""
+        if is_batch_invariant_mode_enabled():
+            return self.forward_cuda(x, residual, post_residual_addition, quant_linear)
+        return self.forward_native(x, residual, post_residual_addition)
+
     def forward_cuda(
         self,
         x: torch.Tensor,
@@ -555,8 +563,7 @@ class RMSNorm(BaseFusedOp):
                     residual = residual + post_residual_addition
                 return x, residual
             return x
-        # A partial variance width, or FP32: the CUDA kernels take half precision
-        if self.variance_size_override is not None or x.dtype == torch.float32:
+        if self.variance_size_override is not None:
             return self.forward_native(x, residual, post_residual_addition)
         if is_batch_invariant_mode_enabled():
             if residual is not None:

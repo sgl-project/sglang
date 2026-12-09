@@ -747,7 +747,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                 and keep_mapping
                 and quant_config is None
                 and encoder_tp_group.world_size == 1
-                and current_platform.is_cuda()
+                and (current_platform.is_cuda() or current_platform.is_mps())
             ):
                 init_params["map_text_layers"] = True
             model = initialize_model(model_cls, init_params, param_dtype, model_device)

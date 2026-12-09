@@ -30,6 +30,8 @@ from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
     Qwen3VLTextModel,
     load_srt_text_weight,
+    srt_text_param_name,
+    validate_text_projection_shards,
 )
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_vision import (
     Qwen3VLVisionTransformer,
@@ -568,8 +570,14 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
             rope_deltas=outputs.rope_deltas,
         )
 
+    def map_checkpoint_weight_for_update(self, params: dict, name: str):
+        if name.startswith("model.language_model."):
+            return srt_text_param_name(params, name)
+        return name, None
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         loaded_params: set[str] = set()
+        loaded_shards = {}
 
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         for name, loaded_weight in weights:
@@ -579,7 +587,9 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
                 name = name.replace(".attn.qkv.", ".attn.qkv_proj.")
             if name.startswith("model.language_model."):
                 loaded_params.add(
-                    load_srt_text_weight(params_dict, name, loaded_weight)
+                    load_srt_text_weight(
+                        params_dict, name, loaded_weight, loaded_shards=loaded_shards
+                    )
                 )
                 if (
                     self._lm_head_from_embedding
@@ -600,6 +610,7 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
             loaded_weight = loaded_weight.to(param.dtype)
             weight_loader(param, loaded_weight)
             loaded_params.add(name)
+        validate_text_projection_shards(loaded_shards)
         return loaded_params
 
 

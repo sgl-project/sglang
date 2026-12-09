@@ -25,6 +25,8 @@ from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLModel
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
     load_srt_text_weight,
+    srt_text_param_name,
+    validate_text_projection_shards,
 )
 from sglang.multimodal_gen.runtime.weights.source import (
     materialize_weight,
@@ -446,12 +448,19 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
             )
         return hidden
 
+    def map_checkpoint_weight_for_update(self, params: dict, name: str):
+        name = _map_checkpoint_name(name)
+        if name.startswith("model.language_model."):
+            return srt_text_param_name(params, name)
+        return name, None
+
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
         params = dict(self.named_parameters(remove_duplicate=False))
         loaded: set[str] = set()
+        loaded_shards = {}
         for name, loaded_weight in weights:
             name = _map_checkpoint_name(name)
             if not self.should_materialize_checkpoint_weight(name):
@@ -462,8 +471,19 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
                         params,
                         name,
                         loaded_weight,
-                        keep_mapping=self.map_text_layers
-                        and name.startswith("model.language_model.layers."),
+                        loaded_shards=loaded_shards,
+                        keep_mapping=(
+                            self.map_text_layers
+                            and name.startswith("model.language_model.layers.")
+                        )
+                        or (
+                            getattr(self, "_keep_checkpoint_mapping", False)
+                            and name == "model.language_model.embed_tokens.weight"
+                            and getattr(
+                                self.model.language_model.embed_tokens, "tp_size", None
+                            )
+                            == 1
+                        ),
                     )
                 )
                 continue
@@ -503,6 +523,7 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
                     f"parameter={tuple(param.shape)}"
                 ) from exc
             loaded.add(param_name)
+        validate_text_projection_shards(loaded_shards)
         return loaded
 
 

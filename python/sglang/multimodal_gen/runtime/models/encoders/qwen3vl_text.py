@@ -44,8 +44,13 @@ from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 from sglang.multimodal_gen.runtime.utils.common import add_prefix
+from sglang.srt.hf_transformers.common import get_rope_config
+from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import LinearBase as SrtLinearBase
 from sglang.srt.layers.linear import QKVParallelLinear as SrtQKVParallelLinear
 from sglang.srt.layers.linear import RowParallelLinear as SrtRowParallelLinear
@@ -336,6 +341,15 @@ class Qwen3VLTextModel(Qwen3LLMModel):
         replicate_projections: bool = False,
     ):
         srt_config = copy.copy(config)
+        # Qwen3-VL interleaves temporal, height and width frequencies. Older
+        # checkpoints specify the sections without spelling out this default.
+        theta, rope = get_rope_config(config)
+        if rope and "mrope_section" in rope:
+            srt_config.rope_parameters = {
+                "mrope_interleaved": True,
+                **rope,
+                "rope_theta": theta,
+            }
         srt_config.vision_config = SimpleNamespace(
             deepstack_visual_indexes=list(deepstack_visual_indexes)
         )
@@ -374,6 +388,17 @@ class Qwen3VLTextModel(Qwen3LLMModel):
                     prefix=embedding_prefix,
                 )
             self.attn = causal_text_attention(config, get_parallel().attn_tp_size)
+        if torch.get_default_dtype() == torch.float32 and (
+            current_platform.is_cpu() or current_platform.is_cuda()
+        ):
+            # Only this FP32 encoder needs to avoid the half-only AMX/CUDA kernels.
+            for module in self.modules():
+                if isinstance(module, RMSNorm):
+                    module._forward_method = (
+                        module.forward_native
+                        if current_platform.is_cpu()
+                        else module.forward_cuda_fp32
+                    )
         self.replicated = replicate_projections
 
     def drop_final_norm(self) -> None:
@@ -537,8 +562,23 @@ def srt_text_param_name(params: dict, name: str) -> tuple[str, object]:
     return f"{module}.{projection}.{leaf}", None
 
 
+def validate_text_projection_shards(loaded_shards: dict) -> None:
+    """A fused parameter is usable only after all of its projections load."""
+    for name, shards in loaded_shards.items():
+        required = {"q", "k", "v"} if ".qkv_proj." in name else {0, 1}
+        if missing := required - shards:
+            raise ValueError(
+                f"Incomplete checkpoint for {name}: missing shards {sorted(missing)}"
+            )
+
+
 def load_srt_text_weight(
-    params: dict, name: str, loaded_weight: torch.Tensor, *, keep_mapping: bool = False
+    params: dict,
+    name: str,
+    loaded_weight: torch.Tensor,
+    *,
+    keep_mapping: bool = False,
+    loaded_shards: Optional[dict] = None,
 ) -> str:
     """Load a checkpoint tensor of the language model into srt's fused
     projections (or the diffusion layers inside a quantized one); return the
@@ -562,4 +602,6 @@ def load_srt_text_weight(
         weight_loader(param, loaded_weight)
     else:
         weight_loader(param, loaded_weight, shard_id)
+        if loaded_shards is not None:
+            loaded_shards.setdefault(target, set()).add(shard_id)
     return target
