@@ -4,6 +4,8 @@ description: "Deploy Qwen-Image-Edit-2511 with SGLang - 20B image editing model 
 metatags:
     description: "Deploy Qwen-Image-Edit-2511 with SGLang - 20B image editing model with text rendering, character consistency, and geometric reasoning."
 modalities: [image]
+use_cases: [image-generation]
+capabilities: [i2i]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

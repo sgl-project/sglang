@@ -4,7 +4,8 @@ description: "Serve NVIDIA Cosmos3 image, video, sound, and action generation wi
 metatags:
     description: "Serve NVIDIA Cosmos3 image, video, sound, and action generation with SGLang Diffusion."
 modalities: [image, video, audio, action]
-use_cases: [robotics]
+use_cases: [robotics, image-generation, video-generation]
+capabilities: [world-model, t2i, t2v, i2v]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

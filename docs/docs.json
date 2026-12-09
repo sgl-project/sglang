@@ -1301,8 +1301,7 @@
         "tab": "Cookbook",
         "groups": [
           {
-            "group": "Cookbook",
-            "icon": "book",
+            "group": "Overview",
             "pages": [
               "cookbook/intro",
               {
@@ -1819,28 +1818,28 @@
                     ]
                   }
                 ]
-              },
-              {
-                "group": "Browse",
-                "pages": [
-                  "cookbook/browse/by-modality",
-                  "cookbook/browse/by-use-case"
-                ]
-              },
-              {
-                "group": "SpecBundle",
-                "pages": [
-                  "cookbook/specbundle/supported_models",
-                  "cookbook/specbundle/specbundle_usage"
-                ]
-              },
-              {
-                "group": "Benchmarks",
-                "pages": [
-                  "cookbook/base/benchmarks/autoregressive_model_benchmark",
-                  "cookbook/base/benchmarks/diffusion_model_benchmark"
-                ]
               }
+            ]
+          },
+          {
+            "group": "SpecBundle",
+            "pages": [
+              "cookbook/specbundle/supported_models",
+              "cookbook/specbundle/specbundle_usage"
+            ]
+          },
+          {
+            "group": "Benchmarks",
+            "pages": [
+              "cookbook/base/benchmarks/autoregressive_model_benchmark",
+              "cookbook/base/benchmarks/diffusion_model_benchmark"
+            ]
+          },
+          {
+            "group": "Browse Models",
+            "pages": [
+              "cookbook/browse/by-modality",
+              "cookbook/browse/by-use-case"
             ]
           }
         ]

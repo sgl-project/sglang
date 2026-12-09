@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Writes docs/src/snippets/cookbook/model-index.jsx, the list of Cookbook model pages
-// that the browse pages (By Modality, By Use Case) filter with <ModelsByTag>.
+// that the Model Directory pages (By Modality, By Use Case) filter with <ModelDirectory>.
 //
 //   node docs/scripts/gen_cookbook_model_index.mjs           # rewrite, exit 1 if it changed
 //   node docs/scripts/gen_cookbook_model_index.mjs --check   # report only
@@ -13,6 +13,9 @@
 //
 //   modalities: [video, audio]   # required: what the model outputs
 //   use_cases: [robotics]        # optional
+//   capabilities: [world-model]  # optional searchable tags within a use case
+// Tag the served interface, not its internal encoders. The VLM / MLLM preset
+// includes recipes declaring either family; neither implies VQA or video input.
 //
 // Mintlify cannot read another page's frontmatter at runtime, hence a committed index.
 
@@ -36,11 +39,44 @@ export const VOCABULARY = {
     action: "Action",
   },
   use_cases: {
+    "vlm-mllm": "VLM / MLLM",
     robotics: "Robotics & Physical AI",
+    ocr: "OCR & Document Parsing",
+    embeddings: "Embeddings",
+    reranking: "Reranking",
+    "decision-making": "Decision Scoring",
+    "image-generation": "Image Generation & Editing",
+    "video-generation": "Video Generation & Upscaling",
   },
 };
-// <ModelsByTag> prop -> frontmatter field.
-const FILTER_PROPS = { modality: "modalities", useCase: "use_cases" };
+// Display name first, then search aliases. The existing sidebar badges already
+// identify dVLA and WAM policies; those pages do not need another tag.
+const CAPABILITIES = {
+  vlm: ["VLM", "vision-language model", "vision-language models"],
+  mllm: ["MLLM", "multimodal LLM", "multimodal LLMs", "multimodal large language model", "multimodal large language models"],
+  vqa: ["VQA", "visual question answering"],
+  "video-understanding": ["Video Understanding"],
+  t2i: ["T2I", "text-to-image"],
+  i2i: ["I2I", "image-to-image"],
+  "image-editing": ["Image Editing", "reference-image editing"],
+  t2v: ["T2V", "text-to-video"],
+  i2v: ["I2V", "image-to-video"],
+  vla: ["VLA", "vision-language-action"],
+  wam: ["WAM", "world action model"],
+  "world-model": ["World Model", "world simulation"],
+  upscaling: ["Upscaling", "super-resolution", "SR"],
+  "text-recognition": ["OCR", "optical character recognition", "text extraction"],
+  "document-parsing": ["Document Parsing", "document parser"],
+};
+const BADGE_CAPABILITIES = { dVLA: "vla", WAM: "wam" };
+// <ModelDirectory> mode prop -> frontmatter field.
+const DIRECTORY_MODES = { modalities: "modalities", "use-cases": "use_cases" };
+const ROLE_SECTIONS = {
+  robotics: [
+    { id: "action-policies", modality: "action" },
+    { id: "world-models-and-simulation", modality: "video" },
+  ],
+};
 
 // ------------------------------------------------------------------- frontmatter
 // Enough YAML for Cookbook frontmatter: top-level scalars, one level of nested maps
@@ -264,7 +300,7 @@ export const parseFrontmatter = (source) => {
 };
 
 // --------------------------------------------------------------------- sidebar
-// Cookbook tab -> sections (Autoregressive Models, ...) -> vendor groups -> pages.
+// Cookbook tab -> Overview -> model families -> vendor groups -> pages.
 // A section whose pages include a nested group is a model family; the pages in its
 // nested groups (at any depth) are model pages.
 const modelPagesFromSidebar = (docsJson) => {
@@ -327,6 +363,24 @@ const stripNonRenderedMdx = (source) => {
 };
 
 // ------------------------------------------------------------------------ build
+// Read only literal recipe badges, not model names, prose or code examples.
+// Dynamic JSX badges can declare capabilities in frontmatter instead.
+const mediaTerms = new Map(["t2i", "i2i", "image-editing", "t2v", "i2v"].flatMap(
+  (tag) => CAPABILITIES[tag].map((term) => [term.toLowerCase().replaceAll("-", " "), tag]),
+));
+const mediaCapabilities = (source) => {
+  const badges = /<DiffusionModelTags\s+tags=\{(\[[^\]]*\])\}\s*\/>/.exec(stripNonRenderedMdx(source));
+  if (!badges) return [];
+  let labels;
+  try {
+    labels = JSON.parse(badges[1]);
+  } catch {
+    return [];
+  }
+  return labels.filter((s) => typeof s === "string").flatMap((s) => s.split(" / "))
+    .map((s) => mediaTerms.get(s.toLowerCase().replaceAll("-", " "))).filter(Boolean);
+};
+
 export const buildIndex = (docsDir = DOCS) => {
   const failures = [];
   const fail = (where, message) => failures.push(`${where}: ${message}`);
@@ -334,18 +388,18 @@ export const buildIndex = (docsDir = DOCS) => {
   const sidebar = modelPagesFromSidebar(docsJson);
   const modelPages = new Set(sidebar.map(({ page }) => page));
 
-  const tagList = (where, data, field, required) => {
+  const tagList = (where, data, field, required, vocabulary = VOCABULARY[field]) => {
     const value = data[field];
     if (value === undefined || value === null) {
       if (required) fail(where, `missing \`${field}\`; add e.g. \`${field}: [text]\` to the frontmatter`);
       return [];
     }
     if (!Array.isArray(value)) {
-      fail(where, `\`${field}\` must be a list, e.g. \`${field}: [${Object.keys(VOCABULARY[field])[0]}]\``);
+      fail(where, `\`${field}\` must be a list, e.g. \`${field}: [${Object.keys(vocabulary)[0]}]\``);
       return [];
     }
     if (required && !value.length) fail(where, `\`${field}\` needs at least one value`);
-    const known = Object.keys(VOCABULARY[field]);
+    const known = Object.keys(vocabulary);
     for (const tag of value) {
       if (!known.includes(tag)) fail(where, `unknown ${field} tag "${tag}"; expected one of ${known.join(", ")}`);
     }
@@ -362,12 +416,19 @@ export const buildIndex = (docsDir = DOCS) => {
       fail(where, "listed in docs.json but the file does not exist");
       continue;
     }
-    const data = parseFrontmatter(readFileSync(path, "utf8"));
+    const source = readFileSync(path, "utf8");
+    const data = parseFrontmatter(source);
     if (!data) {
       fail(where, "no frontmatter");
       continue;
     }
     const description = data.description || data.metatags?.description || "";
+    const capabilities = tagList(where, data, "capabilities", false, CAPABILITIES);
+    if (Object.hasOwn(BADGE_CAPABILITIES, data.tag)) capabilities.push(BADGE_CAPABILITIES[data.tag]);
+    if (source.includes("<DiffusionModelTags")) capabilities.push(...mediaCapabilities(source));
+    const useCases = new Set(tagList(where, data, "use_cases", false));
+    // This preset is a union. An audio-language recipe need not support vision.
+    if (capabilities.includes("vlm") || capabilities.includes("mllm")) useCases.add("vlm-mllm");
     if (!data.title) fail(where, "missing `title`");
     models.push({
       title: data.title || page,
@@ -375,77 +436,80 @@ export const buildIndex = (docsDir = DOCS) => {
       section,
       vendor,
       modalities: tagList(where, data, "modalities", true),
-      use_cases: tagList(where, data, "use_cases", false),
+      use_cases: [...useCases],
+      ...(capabilities.length ? { capabilities: [...new Set(capabilities)] } : {}),
       description: typeof description === "string" ? description : "",
     });
   }
 
-  // Tags on a page the browse pages never list would silently do nothing.
+  // Tags on a page the directory pages never list would silently do nothing.
   const cookbookDir = join(docsDir, "cookbook");
-  const usages = [];
+  const directories = [];
   for (const path of walkMdx(cookbookDir)) {
     const page = relative(docsDir, path).replaceAll("\\", "/").replace(/\.mdx$/, "");
     const where = `${page}.mdx`;
     const source = readFileSync(path, "utf8");
     const data = parseFrontmatter(source) || {};
     if (!modelPages.has(page)) {
-      for (const field of Object.keys(VOCABULARY)) {
+      for (const field of [...Object.keys(VOCABULARY), "capabilities"]) {
         if (field in data) fail(where, `declares \`${field}\` but is not a model page in the Cookbook sidebar`);
       }
     }
-    for (const tag of stripNonRenderedMdx(source).matchAll(/<ModelsByTag\b([^>]*?)\/?>/g)) {
-      const props = Object.fromEntries(
-        [
-          ...tag[1].matchAll(
-            /(\w+)\s*=\s*(?:\{\s*(?:\x22([^\x22]*)\x22|\x27([^\x27]*)\x27)\s*\}|\x22([^\x22]*)\x22|\x27([^\x27]*)\x27)/g,
-          ),
-        ].map((m) => [m[1], m[2] ?? m[3] ?? m[4] ?? m[5]]),
+    const rendered = stripNonRenderedMdx(source);
+    const anchors = new Set(
+      [...rendered.matchAll(/(?<![\w-])id\s*=\s*(?:\x22([^\x22]+)\x22|\x27([^\x27]+)\x27)/g)].map((m) => m[1] || m[2]),
+    );
+    for (const dirTag of rendered.matchAll(/<ModelDirectory\b([^>]*?)\/?>/g)) {
+      const attrs = dirTag[1];
+      const hasIndex = /(?:^|\s)index\s*=\s*\{\s*cookbookModelIndex\s*\}/.test(attrs);
+      const hasModeAttr = /(?:^|\s)mode\s*=/.test(attrs);
+      const modeMatch = /(?:^|\s)mode\s*=\s*(?:\{\s*(?:\x22([^\x22]*)\x22|\x27([^\x27]*)\x27)\s*\}|\x22([^\x22]*)\x22|\x27([^\x27]*)\x27)/.exec(
+        attrs,
       );
-      usages.push({ where, props });
+      const mode = modeMatch ? modeMatch[1] ?? modeMatch[2] ?? modeMatch[3] ?? modeMatch[4] : hasModeAttr ? "" : "modalities";
+      if (!hasIndex) fail(where, "<ModelDirectory> needs `index={cookbookModelIndex}`");
+      if (!Object.hasOwn(DIRECTORY_MODES, mode)) {
+        fail(where, `<ModelDirectory mode="${mode}"> must be ${Object.keys(DIRECTORY_MODES).join(" or ")}`);
+      }
+      if (hasIndex && Object.hasOwn(DIRECTORY_MODES, mode)) {
+        directories.push({ where, field: DIRECTORY_MODES[mode], anchors });
+      }
     }
   }
 
-  // Every filter must name a known tag and match a page, every tag must have a section,
-  // and every tag on a page must put the page in a section filtering on that tag (a
-  // robotics model outputting only images would otherwise fall between the role sections).
-  const filters = usages.map(({ where, props }) => {
-    const active = Object.entries(FILTER_PROPS)
-      .filter(([prop]) => prop in props)
-      .map(([prop, field]) => ({ prop, field, tag: props[prop] }));
-    const label = active.map(({ prop, tag }) => `${prop}="${tag}"`).join(" ");
-    const matches = (model) => active.every(({ field, tag }) => model[field].includes(tag));
-    if (!active.length) fail(where, `<ModelsByTag> needs ${Object.keys(FILTER_PROPS).join(" or ")}`);
-    for (const { prop, field, tag } of active) {
-      if (!(tag in VOCABULARY[field])) fail(where, `<ModelsByTag ${prop}="${tag}"> is not a ${field} tag`);
-    }
-    if (active.length && !models.some(matches)) fail(where, `<ModelsByTag ${label}> matches no model page`);
-    return { where, active, matches };
-  });
-  const byModality = existsSync(join(docsDir, "cookbook", "browse", "by-modality.mdx"))
-    ? "cookbook/browse/by-modality.mdx"
-    : null;
-  const listedAny = (field, tag) => filters.filter(({ active }) => active.some((f) => f.field === field && f.tag === tag));
-  const listedBy = (field, tag) =>
-    field === "modalities"
-      ? filters.filter(
-          ({ where, active }) =>
-            active.length === 1 &&
-            active[0].field === field &&
-            active[0].tag === tag &&
-            (byModality ? where === byModality : where.startsWith("cookbook/browse/")),
-        )
-      : listedAny(field, tag);
+  // Every vocabulary field needs a directory page, every tag needs a matching model page
+  // and static anchor id so fragment links stay valid.
+  const canonicalBrowse = {
+    modalities: existsSync(join(docsDir, "cookbook", "browse", "by-modality.mdx"))
+      ? "cookbook/browse/by-modality.mdx"
+      : null,
+    use_cases: existsSync(join(docsDir, "cookbook", "browse", "by-use-case.mdx"))
+      ? "cookbook/browse/by-use-case.mdx"
+      : null,
+  };
   for (const [field, vocabulary] of Object.entries(VOCABULARY)) {
-    for (const tag of Object.keys(vocabulary)) {
-      if (!listedBy(field, tag).length) fail(OUTPUT, `no <ModelsByTag> lists ${field} tag "${tag}"; add a section for it to a browse page`);
+    const fieldDirs = directories.filter(
+      (d) => d.field === field && (canonicalBrowse[field] ? d.where === canonicalBrowse[field] : true),
+    );
+    if (!fieldDirs.length) {
+      fail(OUTPUT, `no <ModelDirectory> lists ${field} - add it to a browse page`);
+      continue;
     }
-  }
-  for (const model of models) {
-    for (const field of Object.keys(VOCABULARY)) {
-      for (const tag of model[field]) {
-        const sections = listedAny(field, tag);
-        if (sections.length && !sections.some(({ matches }) => matches(model))) {
-          fail(`${model.href.slice(1)}.mdx`, `tagged ${field} "${tag}", but no <ModelsByTag> for that tag lists the page`);
+    for (const tag of Object.keys(vocabulary)) {
+      if (!models.some((model) => model[field].includes(tag))) {
+        fail(OUTPUT, `vocabulary ${field} tag "${tag}" matches no model page`);
+      }
+      if (!fieldDirs.some(({ anchors }) => anchors.has(tag))) {
+        fail(fieldDirs[0].where, `missing static anchor id="${tag}" for ${field} tag "${tag}"`);
+      }
+      if (field === "use_cases" && Object.hasOwn(ROLE_SECTIONS, tag)) {
+        for (const role of ROLE_SECTIONS[tag]) {
+          if (!models.some((m) => m.use_cases.includes(tag) && m.modalities.includes(role.modality))) {
+            fail(OUTPUT, `use_cases "${tag}" role "${role.id}" matches no model page`);
+          }
+          if (!fieldDirs.some(({ anchors }) => anchors.has(role.id))) {
+            fail(fieldDirs[0].where, `missing static anchor id="${role.id}" for ${field} tag "${tag}"`);
+          }
         }
       }
     }
@@ -458,7 +522,7 @@ export const buildIndex = (docsDir = DOCS) => {
     "// Single `export const` literal: Mintlify re-evaluates it at hydration.",
     "",
     "export const cookbookModelIndex = {",
-    `  vocabulary: ${JSON.stringify(VOCABULARY)},`,
+    `  vocabulary: ${JSON.stringify({ ...VOCABULARY, capabilities: CAPABILITIES })},`,
     "  models: [",
     ...models.map((model) => `    ${JSON.stringify(model)},`),
     "  ],",

@@ -3,6 +3,8 @@ title: DeepSeek-OCR
 metatags:
     description: "Deploy DeepSeek-OCR with SGLang - high-accuracy text extraction from images and documents for OCR tasks."
 modalities: [text]
+use_cases: [ocr]
+capabilities: [vlm, mllm, text-recognition, document-parsing]
 ---
 
 ## 1. Model Introduction

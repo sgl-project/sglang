@@ -3,6 +3,7 @@ title: Ling-3.2-flash
 description: "Deploy Ling-3.2-flash with SGLang — FP8 hybrid KDA + MLA MoE vision-language model with image and video input, built-in MTP, and a separate DSpark draft, on NVIDIA H200 and GB300 GPUs."
 tag: NEW
 modalities: [text]
+capabilities: [vlm, mllm, video-understanding]
 ---
 
 ## Deployment

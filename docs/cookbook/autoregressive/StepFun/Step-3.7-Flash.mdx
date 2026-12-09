@@ -3,6 +3,7 @@ title: Step-3.7-Flash
 metatags:
     description: "Deploy Step-3.7-Flash multimodal reasoning engine with SGLang."
 modalities: [text]
+capabilities: [vlm, mllm, vqa]
 ---
 
 import { Step37FlashDeployment } from '/src/snippets/autoregressive/step-37-flash-deployment.jsx';

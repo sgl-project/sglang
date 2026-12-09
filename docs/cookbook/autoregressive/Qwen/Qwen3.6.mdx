@@ -3,6 +3,7 @@ title: Qwen3.6
 metatags:
     description: "Deploy Qwen3.6 with SGLang - open-weight multimodal series with a 35B MoE (3B active) variant and a 27B dense variant, hybrid reasoning, tool calling, MTP, and long-context support."
 modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding]
 ---
 
 import { Qwen36Deployment } from '/src/snippets/autoregressive/qwen36-deployment.jsx';

@@ -5,6 +5,8 @@ metatags:
     description: "Serve MAGI-2-preview with SGLang Diffusion for text-to-video-and-audio and image+text-to-video-and-audio, with expert parallelism over its multi-head MoE DiT and a two-stage 1080p refiner."
 tag: NEW
 modalities: [video, audio]
+use_cases: [video-generation]
+capabilities: [t2v, i2v]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
