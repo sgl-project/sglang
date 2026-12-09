@@ -795,7 +795,10 @@ def test_prepare_denoise_layout_matches_per_step_construction():
     assert torch.equal(full_attention_positions, expected_positions)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Pi0.5 compacts CUDA K/V")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Pi0.5 compacts CUDA K/V; compaction is disabled on ROCm",
+)
 def test_compacted_prefix_visibility_separates_action_graph_signatures():
     model = Pi05PolicyModel.__new__(Pi05PolicyModel)
     nn.Module.__init__(model)
