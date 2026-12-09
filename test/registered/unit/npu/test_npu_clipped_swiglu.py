@@ -150,6 +150,9 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
             RuntimeError("NPU out of memory while allocating workspace"),
             RuntimeError("AICore execution error: 507015"),
             RuntimeError("stream not found"),
+            RuntimeError("aclnnClippedSwiglu: stream not found"),
+            RuntimeError("aclnnClippedSwiglu failed, error code 161001"),
+            RuntimeError("aclnnClippedSwiglu failed, error code 161002"),
         ):
             with self.subTest(err=repr(err)):
                 _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
@@ -200,30 +203,45 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
         self.assertTrue(torch.equal(out3, _ref_clipped_swiglu(raw_ok2, limit=7.0)))
 
     def test_cold_start_shape_failure_does_not_poison_subsequent_supported_shape(self):
-        invoked_shapes = []
-
-        def shape_strict_op(x, *, alpha=1.0, limit=7.0, bias=0.0, interleaved=False):
-            invoked_shapes.append(tuple(x.shape))
-            if tuple(x.shape) in ((4, 32), (1, 2)):
-                raise RuntimeError("aclnnClippedSwiGlu unsupported shape")
-            return _ref_clipped_swiglu(x.as_subclass(torch.Tensor), limit=limit)
-
         raw_bad = torch.randn((4, 32), dtype=torch.bfloat16) * 4.0
         raw_ok = torch.randn((4, 16), dtype=torch.bfloat16) * 4.0
-        fake_ops = SimpleNamespace(npu_clipped_swiglu=shape_strict_op)
 
-        with patch.object(torch.ops, "npu", fake_ops, create=True):
-            act = NPUSwigluWithLimit(limit=7.0)
-            # Cold start hits unsupported shape (4, 32) first: must fall back
-            # without caching False, so subsequent (4, 16) still uses fused op.
-            out_bad, _ = act._apply_activation(_FakeNpuTensor(raw_bad))
-            self.assertNotIn((0, torch.bfloat16), _NPU_CLIPPED_SWIGLU_SUPPORT)
-            out_ok, _ = act._apply_activation(_FakeNpuTensor(raw_ok))
-            self.assertIs(_NPU_CLIPPED_SWIGLU_SUPPORT.get((0, torch.bfloat16)), True)
+        for shape_err in (
+            RuntimeError("aclnnClippedSwiGlu unsupported shape"),
+            NotImplementedError("unsupported shape"),
+            RuntimeError("aclnnClippedSwiGlu dim out of range, error code 161002"),
+        ):
+            with self.subTest(shape_err=repr(shape_err)):
+                _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
+                invoked_shapes = []
 
-        self.assertEqual(invoked_shapes, [(4, 32), (4, 16)])
-        self.assertTrue(torch.equal(out_bad, _ref_clipped_swiglu(raw_bad, limit=7.0)))
-        self.assertTrue(torch.equal(out_ok, _ref_clipped_swiglu(raw_ok, limit=7.0)))
+                def shape_strict_op(
+                    x, *, alpha=1.0, limit=7.0, bias=0.0, interleaved=False
+                ):
+                    invoked_shapes.append(tuple(x.shape))
+                    if tuple(x.shape) in ((4, 32), (1, 2)):
+                        raise shape_err
+                    return _ref_clipped_swiglu(
+                        x.as_subclass(torch.Tensor), limit=limit
+                    )
+
+                fake_ops = SimpleNamespace(npu_clipped_swiglu=shape_strict_op)
+                with patch.object(torch.ops, "npu", fake_ops, create=True):
+                    act = NPUSwigluWithLimit(limit=7.0)
+                    out_bad, _ = act._apply_activation(_FakeNpuTensor(raw_bad))
+                    self.assertNotIn((0, torch.bfloat16), _NPU_CLIPPED_SWIGLU_SUPPORT)
+                    out_ok, _ = act._apply_activation(_FakeNpuTensor(raw_ok))
+                    self.assertIs(
+                        _NPU_CLIPPED_SWIGLU_SUPPORT.get((0, torch.bfloat16)), True
+                    )
+
+                self.assertEqual(invoked_shapes, [(4, 32), (4, 16)])
+                self.assertTrue(
+                    torch.equal(out_bad, _ref_clipped_swiglu(raw_bad, limit=7.0))
+                )
+                self.assertTrue(
+                    torch.equal(out_ok, _ref_clipped_swiglu(raw_ok, limit=7.0))
+                )
 
     def test_noncontiguous_layout_error_falls_back_without_disabling_op(self):
         def layout_strict_op(x, *, alpha=1.0, limit=7.0, bias=0.0, interleaved=False):

@@ -34,7 +34,15 @@ class NPUSwiglu(BaseActivation):
 
 _NPU_CLIPPED_SWIGLU_SUPPORT: dict[tuple[Optional[int], torch.dtype], bool] = {}
 
-_INPUT_ATTR_MARKERS = ("shape", "layout", "contiguous", "stride", "dim", "dtype")
+_INPUT_ATTR_MARKERS = (
+    "shape",
+    "layout",
+    "contiguous",
+    "stride",
+    "dim",
+    "rank",
+    "dtype",
+)
 _UNSUPPORTED_VERBS = (
     "unsupported",
     "not support",
@@ -42,21 +50,21 @@ _UNSUPPORTED_VERBS = (
     "not implemented",
     "unimplemented",
 )
-_OP_UNAVAILABLE_EXACT_MARKERS = (
+_OP_UNAVAILABLE_MARKERS = (
+    "could not run",
     "not implemented",
     "unimplemented",
     "no kernel",
-    "161001",
-    "161002",
-)
-_OP_SCOPE_MARKERS = (
-    "clippedswiglu",
-    "clipped_swiglu",
-    "aclnn",
-    "cann",
-    "soc",
-    "operator",
-    "kernel",
+    "op not found",
+    "operator not found",
+    "symbol not found",
+    "aclnnclippedswiglu not found",
+    "npu_clipped_swiglu not found",
+    "unsupported on",
+    "not supported on",
+    "unsupported soc",
+    "unsupported cann",
+    "does not support this soc",
 )
 
 
@@ -64,33 +72,35 @@ def _classify_clipped_swiglu_error(exc: Exception) -> Optional[str]:
     """Classify a ``npu_clipped_swiglu`` exception into fallback tiers.
 
     Returns:
-        ``"input_unsupported"``: shape/layout/dtype-specific unsupported error
-            (single-call fallback only; do not negative-cache the device).
-        ``"op_unavailable"``: op/runtime/SoC lacks support
+        ``"input_unsupported"``: shape/layout/rank/dim/dtype-specific
+            unsupported error (single-call fallback only; do not negative-cache).
+        ``"op_unavailable"``: backend/CANN/SoC lacks the operator itself
             (safe to negative-cache ``(device, dtype) = False``).
-        ``None``: OOM, device execution fault, or unrelated runtime error
-            (must be re-raised verbatim).
+        ``None``: OOM, null-pointer (CANN 161001), unattributed 161002,
+            stream/device execution faults, or other errors (re-raise verbatim).
     """
     if isinstance(exc, torch.OutOfMemoryError):
         return None
-    if isinstance(exc, NotImplementedError):
-        return "op_unavailable"
     msg = str(exc).lower()
     if "out of memory" in msg or "oom" in msg:
         return None
+    # Check input-specific restrictions first (including NotImplementedError
+    # mentioning shape/layout/rank/dim/dtype) so they never poison device cache.
     if any(attr in msg for attr in _INPUT_ATTR_MARKERS) and (
         any(verb in msg for verb in _UNSUPPORTED_VERBS)
+        or "161002" in msg
         or "ez1001" in msg
         or "561002" in msg
     ):
         return "input_unsupported"
-    if any(marker in msg for marker in _OP_UNAVAILABLE_EXACT_MARKERS):
+    if isinstance(exc, NotImplementedError):
         return "op_unavailable"
-    if any(scope in msg for scope in _OP_SCOPE_MARKERS) and (
-        any(verb in msg for verb in _UNSUPPORTED_VERBS)
-        or "not found" in msg
-        or "cannot find" in msg
-    ):
+    # CANN 161001 (nullptr) and unattributed 161002 (invalid param) must not be
+    # treated as op-missing; only explicit backend/op-unavailability markers
+    # trigger device-level negative caching.
+    if "161001" in msg or "161002" in msg:
+        return None
+    if any(marker in msg for marker in _OP_UNAVAILABLE_MARKERS):
         return "op_unavailable"
     return None
 
