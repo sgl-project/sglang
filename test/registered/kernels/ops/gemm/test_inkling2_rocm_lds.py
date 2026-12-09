@@ -133,3 +133,46 @@ def test_stage_selection_cached_by_device_tile_dtype_and_request(monkeypatch):
     choose(64, 32, 256, 2, DEVICE, 2)
     choose(64, 32, 256, 2, torch.device("cuda", 3), 3)
     assert calls == [0, 0, 0, 0, 3]
+
+
+@pytest.mark.parametrize("rows, expected", [(16, 3), (512, 2)])
+def test_cuda_launch_preserves_stages_without_hip_metadata(monkeypatch, rows, expected):
+    monkeypatch.setattr(linear, "_is_hip", False)
+    monkeypatch.setattr(linear, "is_arch_support_pdl", lambda: False)
+    monkeypatch.setattr(
+        linear,
+        "_k_group_partials_stages",
+        lambda *args: pytest.fail("HIP stage probe on CUDA"),
+    )
+
+    class Input:
+        shape = (rows, 4608)
+
+        def stride(self, axis):
+            return self.shape[1]
+
+        def element_size(self):
+            pytest.fail("dtype metadata queried on CUDA")
+
+        @property
+        def device(self):
+            pytest.fail("device metadata queried on CUDA")
+
+    class Weight:
+        shape = (512, 4608)
+
+        def stride(self, axis):
+            return self.shape[1]
+
+    stages = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                stages.append(kwargs["num_stages"])
+
+            return launch
+
+    monkeypatch.setattr(linear, "_linear_k_group_partials", Kernel())
+    linear._launch_k_group_partials(Input(), Weight(), None, 5)
+    assert stages == [expected]
