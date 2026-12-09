@@ -83,12 +83,18 @@ def create_offloader():
     return NoopOffloader()
 
 
-def _get_offloaded_device_state(module: torch.nn.Module, device: torch.device):
+def _unmapped_state_items(items):
+    return (
+        (name, value)
+        for name, value in items
+        if not getattr(value, "_sglang_host_mapped", False)
+    )
+
+
+def _get_offloaded_device_state(items, device: torch.device):
     transferred = {}
     device_state = {}
-    for name, value in module.state_dict(keep_vars=True).items():
-        if getattr(value, "_sglang_host_mapped", False):
-            continue
+    for name, value in items:
         key = id(value)
         if key not in transferred:
             transferred[key] = value.detach().to(device, non_blocking=True)
@@ -194,10 +200,19 @@ class OffloaderV1(BaseOffloader):
 
         if offloaded_parameters:
             original_forward = module.forward
+            select_items = (
+                _unmapped_state_items
+                if any(
+                    getattr(value, "_sglang_host_mapped", False)
+                    for value in module.state_dict(keep_vars=True).values()
+                )
+                else iter
+            )
 
             def forward(*args, **kwargs):
                 module.forward = original_forward
-                device_state = _get_offloaded_device_state(module, device)
+                items = module.state_dict(keep_vars=True).items()
+                device_state = _get_offloaded_device_state(select_items(items), device)
                 output = functional_call(module, device_state, args=args, kwargs=kwargs)
                 module.forward = forward
                 return output

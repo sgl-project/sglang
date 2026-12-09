@@ -79,6 +79,15 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
             raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
         return
     config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
+    if config.host_uva and (
+        cfg.load_format == "remote_instance"
+        or (
+            cfg.speculative_algorithm
+            and cfg.speculative_draft_load_format == "remote_instance"
+        )
+        or cfg.remote_instance_weight_loader_start_seed_via_transfer_engine
+    ):
+        raise ValueError("Engram host_uva cannot use --load-format remote_instance.")
     if config.pool is not None and not is_npu():
         raise ValueError("--engram-config: pool requires an NPU server")
     if config.replication == EngramReplication.PER_NODE and is_npu():

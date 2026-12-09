@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import init_custom_process_group
 from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
@@ -47,6 +48,9 @@ class WeightExporter:
         group_name,
         backend="nccl",
     ):
+        engram = get_exec().offload.engram_config
+        if engram is not None and engram.host_uva:
+            return False, "Engram host_uva cannot seed a remote instance."
         reason = self._weight_export_unsupported_reason()
         if reason is not None:
             logger.error(reason)
