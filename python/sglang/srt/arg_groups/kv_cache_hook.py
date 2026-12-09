@@ -851,9 +851,11 @@ def handle_unified_memory_pool(server_args: Any) -> None:
         )
 
         full_cg_backends = {"fa3", "fa4"} | FULL_PREFILL_CUDA_GRAPH_BACKENDS
-        backends = set(attention_backends_of(resolved_view(server_args)))
-        backends.discard(None)
-        if not backends <= full_cg_backends:
+        # Only EXTEND is captured, which HybridAttnBackend routes to prefill.
+        prefill_attention_backend, _ = attention_backends_of(
+            resolved_view(server_args)
+        )
+        if prefill_attention_backend not in full_cg_backends:
             declare_resolution(
                 server_args,
                 "handle_unified_memory_pool",
@@ -865,10 +867,10 @@ def handle_unified_memory_pool(server_args: Any) -> None:
                 "--enable-unified-memory: disabling the FULL prefill "
                 "cuda-graph backend. It builds its block table in "
                 "_init_full_cg_prefill_metadata, which only %s implement; the "
-                "resolved attention backends are %s. Decode capture and the "
-                "other prefill backends are unaffected.",
+                "resolved prefill attention backend is %s. Decode capture and "
+                "the other prefill backends are unaffected.",
                 sorted(full_cg_backends),
-                sorted(backends),
+                prefill_attention_backend,
             )
 
 
