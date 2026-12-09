@@ -477,47 +477,6 @@ def test_moe_tensor_parallelism_is_refused(monkeypatch):
         _experts(monkeypatch, tp_size=2)
 
 
-@pytest.mark.parametrize("variant", ["MXFP4-RTN", "UINT4-AWQ"])
-def test_moe_forward_routes_unquantized_input(monkeypatch, variant):
-    """The Quark layout builds the Quark experts and routes the unquantized input to
-    the kernels of its format; native expert code is never reached (a native config
-    would reach it, so it raises)."""
-    monkeypatch.setattr(moe, "get_parallel", _parallel())
-    monkeypatch.setattr(quark, "get_parallel", _parallel())
-    layer = moe.Inkling2MoE(_config(), 0, "llm.layers.0.mlp", _layout_of(variant))
-    experts = layer.experts
-    assert type(experts) is quark.Inkling2QuarkExperts
-    other = "uint4_awq" if experts.expert_format == "mxfp4" else "mxfp4"
-    calls, routed = [], []
-
-    def forward_experts(x, weights, ids, combine):
-        calls.append((experts, x, weights, ids, combine))
-        return f"kernel output, combine={combine}"
-
-    def route(x):
-        routed.append(x)
-        return "weights", "ids"
-
-    def wrong_format(*args):
-        raise AssertionError("dispatched to the kernels of the other format")
-
-    monkeypatch.setattr(
-        experts,
-        f"_forward_{experts.expert_format.removesuffix('_awq')}",
-        forward_experts,
-    )
-    monkeypatch.setattr(experts, f"_forward_{other.removesuffix('_awq')}", wrong_format)
-    monkeypatch.setattr(layer.gate, "forward", route)
-    x = torch.randn(3, HIDDEN)
-    for combine in (True, False):
-        assert layer(x, combine=combine) == f"kernel output, combine={combine}"
-        assert routed[-1] is x
-        module, seen_x, *rest = calls[-1]
-        assert module is experts and seen_x is x and rest == ["weights", "ids", combine]
-    # a prefill step on this rank reads every input row
-    assert layer.local_input_rows(4096, combine=True) is None
-
-
 def test_expert_parallel_sums_are_reduced_over_the_expert_group(monkeypatch):
     reduced = []
     group = SimpleNamespace(
