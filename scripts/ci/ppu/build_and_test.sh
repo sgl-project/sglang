@@ -101,7 +101,7 @@ if [[ -f "$PPU_CI_EVAL_CACHE/mmlu/test.jsonl.sha256" ]]; then
 fi
 
 # Record name==version even for direct-URL platform wheels and SAIL aliases.
-PLATFORM_REGEX='^(torch|torchvision|torchaudio|torchao|torch[-_]memory[-_]saver|triton|deep[-_]gemm|deep[-_]ep|flash[-_]attn|flash[-_]attn[-_]3|flash[-_]attn[-_]4|flash[-_]mla|flashinfer[-_]python|nvidia[-_].*|.*[-_]for[-_]sail)=='
+PLATFORM_REGEX='^(torch|torchvision|torchaudio|torchao|torch[-_]memory[-_]saver|triton|deep[-_]gemm|deep[-_]ep|flash[-_]attn|flash[-_]attn[-_]3|flash[-_]attn[-_]4|flash[-_]mla|flashinfer[-_]python|nvidia[-_].*|cuda[-_].*|.*[-_]for[-_]sail)=='
 python3 -m pip list --format=freeze | grep -iE "$PLATFORM_REGEX" | sort > "$HOME/platform-pins.txt"
 grep -iq '^torch==' "$HOME/platform-pins.txt"
 python3 -m pip uninstall -y sgl-kernel sglang-kernel sglang || true

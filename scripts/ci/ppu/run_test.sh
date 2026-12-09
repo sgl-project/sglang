@@ -86,12 +86,14 @@ while IFS= read -r -d '' link; do
 done < <(find "$hf_hub" -maxdepth 3 -path '*/snapshots/*' -type l -print0 2>/dev/null)
 
 extra_envs=()
+jit_mount=()
+jit_chown_targets=()
 if [[ -n "${PPU_CI_JIT_CACHE_ROOT:-}" ]]; then
     img_hash=${image_id#sha256:}
-    jit_tree=$(git -C "$repo" rev-parse HEAD:python/sglang/kernels/jit 2>/dev/null || printf '%s' "$PPU_CI_SOURCE_SHA")
-    jit_dir="$PPU_CI_JIT_CACHE_ROOT/${img_hash:0:12}-${jit_tree:0:12}"
+    jit_dir="$PPU_CI_JIT_CACHE_ROOT/${img_hash:0:12}-${PPU_CI_SOURCE_SHA:0:12}"
     mkdir -p "$jit_dir"
-    mounts+=(--mount "type=bind,source=$jit_dir,target=/jit-cache")
+    jit_mount=(--mount "type=bind,source=$jit_dir,target=/jit-cache")
+    jit_chown_targets=(/jit-cache)
     extra_envs+=(--env PPU_CI_JIT_CACHE_CONTAINER_DIR=/jit-cache)
 fi
 for key in PPU_CI_SUITE PPU_CI_TIMEOUT_PER_FILE PPU_CI_NIGHTLY PPU_CI_CONTINUE_ON_ERROR; do
@@ -114,6 +116,13 @@ cleanup() {
         printf 'PPU CI: Failed to remove container\n' >&2
         (( rc )) || rc=1
     fi
+    if [[ -n ${image_id:-} ]] && ! docker run --rm --name "$container-chown" --runtime=runc --network=none \
+        --env NVIDIA_VISIBLE_DEVICES=void --user 0:0 --mount "type=bind,source=$artifacts,target=/artifacts" \
+        ${jit_mount[@]+"${jit_mount[@]}"} --entrypoint chown "$image_id" -hR -- "$(id -u):$(id -g)" \
+        /artifacts ${jit_chown_targets[@]+"${jit_chown_targets[@]}"} 9>&- >/dev/null 2>&1; then
+        printf 'PPU CI: Failed to restore mount ownership\n' >&2
+        (( rc )) || rc=1
+    fi
     exec 9>&- 2>/dev/null || true
     exit "$rc"
 }
@@ -127,7 +136,7 @@ docker create --name "$container" --runtime=runc --shm-size=16g \
     --env PPU_CI_EVAL_CACHE=/eval-cache \
     --env "HOST_UID=$(id -u)" --env "HOST_GID=$(id -g)" \
     --env SGLANG_IS_IN_CI=1 \
-    "${mounts[@]}" "${extra_envs[@]}" \
+    "${mounts[@]}" ${jit_mount[@]+"${jit_mount[@]}"} ${extra_envs[@]+"${extra_envs[@]}"} \
     --entrypoint bash "$image_id" /source/scripts/ci/ppu/build_and_test.sh test 9>&- >/dev/null
 docker start --attach "$container" 9>&- &
 run_pid=$!

@@ -116,7 +116,16 @@ class TestPPUShellScripts(unittest.TestCase):
         )
         self.assertIn('[[ "$changed" == "true" || "$changed" == "false" ]]', workflow)
 
-    def test_platform_regex_covers_sail_aliases_and_nvidia(self):
+    def test_jit_cache_key_and_ownership_recovery_before_unlock(self):
+        script = Path(__file__).with_name("run_test.sh").read_text()
+        key = "${img_hash:0:12}-${PPU_CI_SOURCE_SHA:0:12}"
+        self.assertIn(f'jit_dir="$PPU_CI_JIT_CACHE_ROOT/{key}"', script)
+        cleanup = script.split("cleanup() {", 1)[1]
+        chown = cleanup.index("--entrypoint chown")
+        self.assertLess(cleanup.index("docker container inspect"), chown)
+        self.assertLess(chown, cleanup.index("exec 9>&-"))
+
+    def test_platform_regex(self):
         source = Path(__file__).with_name("build_and_test.sh").read_text()
         match = re.search(r"^PLATFORM_REGEX='([^']+)'$", source, re.MULTILINE)
         self.assertIsNotNone(match)
@@ -125,6 +134,8 @@ class TestPPUShellScripts(unittest.TestCase):
             "torch==2.13.0+ppu",
             "flashinfer-for-sail==0.1",
             "nvidia-cublas-cu13==13.0",
+            "cuda-python==13.0.0",
+            "cuda-bindings==13.0.0",
         ):
             self.assertRegex(pin, pattern)
         self.assertNotRegex("sgl-eval==0.1.2", pattern)
