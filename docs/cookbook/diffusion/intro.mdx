@@ -194,6 +194,12 @@ Video models denoise a bounded latent video sequence for each request. Use these
     mode="card"
     href="/cookbook/diffusion/Kandinsky/Kandinsky6"
   />
+  <Card
+    title="Vidu S3"
+    icon="video"
+    mode="card"
+    href="/cookbook/diffusion/GensPI/Vidu-S3"
+  />
 </CardGroup>
 
 ## Realtime / World Models
