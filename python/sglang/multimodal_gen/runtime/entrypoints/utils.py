@@ -4,17 +4,14 @@
 """Shared entrypoint helpers: build a Req from SamplingParams and materialize/save generated images, videos and actions."""
 
 import atexit
-import io
 import json
 import mmap
 import os
 import queue
-import struct
 import subprocess
 import tempfile
 import threading
 import uuid
-import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -35,16 +32,11 @@ from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.postprocess import ffmpeg_video_encoder as x264
+from sglang.multimodal_gen.runtime.postprocess.png_encoder import encode_png
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     init_logger,
     log_saved_output,
-)
-from sglang.multimodal_gen.runtime.utils.png_encoder import (
-    PARALLEL_PNG_MIN_BYTES,
-    encode_png_parallel,
-    parallel_png_strip_count,
-    png_encoder_executor,
 )
 from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
 from sglang.multimodal_gen.runtime.utils.profiler import maybe_record_function
@@ -343,6 +335,22 @@ class CudaVideoEncoder:
     """
 
     @classmethod
+    def can_open(
+        cls,
+        save_file_path: str,
+        *,
+        device: torch.device,
+        output_compression: Optional[int] = None,
+    ) -> bool:
+        """Whether this output target is eligible for CUDA video encoding."""
+        if "memfd_create" not in vars(os) or device.type != "cuda":
+            return False
+        if os.path.splitext(save_file_path)[1].lower() != ".mp4":
+            return False
+        quality = output_compression / 10 if output_compression is not None else 5
+        return 1 <= quality <= 10
+
+    @classmethod
     def open(
         cls,
         save_file_path: str,
@@ -365,13 +373,13 @@ class CudaVideoEncoder:
         elsewhere: the writer thread then calls it and starts ffmpeg once it
         returns, and the frames written until then wait in the queue.
         """
-        if not hasattr(os, "memfd_create") or device.type != "cuda":
-            return None
-        if os.path.splitext(save_file_path)[1].lower() != ".mp4":
+        if not cls.can_open(
+            save_file_path,
+            device=device,
+            output_compression=output_compression,
+        ):
             return None
         quality = output_compression / 10 if output_compression is not None else 5
-        if not 1 <= quality <= 10:
-            return None
         crf = int((1 - quality / 10.0) * 51)
         deferred_audio = audio if callable(audio) else None
         audio_np = None if deferred_audio else _normalize_audio_to_numpy(audio)
@@ -576,6 +584,9 @@ class CudaVideoEncoder:
                 memoryview(array).cast("B") as staged,
             ):
                 copy_stream = torch.cuda.Stream()
+                # A blocking event lets this thread sleep until the producer
+                # reaches the recorded point.
+                copied = torch.cuda.Event(blocking=True)
                 while (item := self._queue.get()) is not None:
                     chunk, ready = item
                     del item
@@ -583,7 +594,8 @@ class CudaVideoEncoder:
                     copy_stream.wait_event(ready)
                     with torch.cuda.stream(copy_stream):
                         frames[:count].copy_(chunk, non_blocking=True)
-                    copy_stream.synchronize()
+                    copied.record(copy_stream)
+                    copied.synchronize()
                     # the copy is done, so the allocator may hand this block out again
                     del chunk, ready
                     # write() copies into the pipe; sendfile would only lend it these
@@ -1199,67 +1211,13 @@ def save_materialized_output(
     return image_bytes
 
 
-# PNG color type by channel count: gray, gray + alpha, RGB, RGBA
-_PNG_COLOR_TYPES = {1: 0, 2: 4, 3: 2, 4: 6}
-
-
-def _png_chunk(tag: bytes, data) -> bytes:
-    crc = zlib.crc32(data, zlib.crc32(tag))
-    return b"".join((struct.pack(">I", len(data)), tag, data, struct.pack(">I", crc)))
-
-
-def _encode_png_stored(frame: np.ndarray) -> bytes:
-    """an 8-bit PNG of frame with unfiltered rows in stored (uncompressed) deflate blocks
-
-    PIL still filters every row at compress_level 0, which cannot shrink stored
-    blocks; skipping the filter writes the same pixels over ten times faster
-    """
-    height, width = frame.shape[:2]
-    channels = 1 if frame.ndim == 2 else frame.shape[2]
-    rows = np.zeros((height, 1 + width * channels), np.uint8)
-    rows[:, 1:] = frame.reshape(height, width * channels)
-    header = struct.pack(
-        ">IIBBBBB", width, height, 8, _PNG_COLOR_TYPES[channels], 0, 0, 0
-    )
-    return b"".join(
-        (
-            b"\x89PNG\r\n\x1a\n",
-            _png_chunk(b"IHDR", header),
-            _png_chunk(b"IDAT", zlib.compress(rows, 0)),
-            _png_chunk(b"IEND", b""),
-        )
-    )
-
-
 def _encode_image_frame(
     frame: np.ndarray, path: str, output_compression: int | None
 ) -> bytes:
     """encode a frame in the image format named by path's extension"""
     ext = os.path.splitext(path)[1].lower()
     if ext == ".png":
-        # zlib level 0 skips compression: several times faster, ~3x the bytes, same pixels
-        compress_level = 0
-        if output_compression is not None and output_compression != 75:
-            compress_level = max(0, min(9, round(output_compression / 100 * 9)))
-        if frame.ndim == 3 and frame.shape[-1] == 1:
-            frame = frame[..., 0]
-        if compress_level == 0 and frame.dtype == np.uint8:
-            return _encode_png_stored(frame)
-        if (
-            frame.dtype == np.uint8
-            and (frame.ndim == 2 or (frame.ndim == 3 and frame.shape[-1] in (3, 4)))
-            and frame.nbytes >= PARALLEL_PNG_MIN_BYTES
-            and not envs.SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG
-        ):
-            return encode_png_parallel(
-                frame,
-                compress_level=compress_level,
-                num_strips=parallel_png_strip_count(frame),
-                executor=png_encoder_executor(),
-            )
-        buffer = io.BytesIO()
-        Image.fromarray(frame).save(buffer, format="PNG", compress_level=compress_level)
-        return buffer.getvalue()
+        return encode_png(frame, output_compression)
     if ext in (".jpg", ".jpeg") and frame.ndim == 3 and frame.shape[-1] == 4:
         # Models such as Qwen-Image 2.1 produce RGBA even for opaque scenes.
         # JPEG needs RGB; composite on white instead of dropping alpha and

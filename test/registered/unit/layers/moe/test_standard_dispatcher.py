@@ -22,7 +22,7 @@ from sglang.srt.runtime_context import get_context, get_flags, get_model, get_pa
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 
 def _ep_dispatcher(*, moe_ep_rank: int, num_shared: int = 0):
@@ -35,6 +35,7 @@ def _ep_dispatcher(*, moe_ep_rank: int, num_shared: int = 0):
     dispatcher.num_local_experts = 4 + num_shared
     dispatcher.skip_local_expert_mapping = False
     dispatcher.use_aiter_moe_runner = False
+    dispatcher.fp4_allgather = False
     dispatcher.local_expert_mapping = None
     dispatcher.expert_mask_gpu = None
     return dispatcher
