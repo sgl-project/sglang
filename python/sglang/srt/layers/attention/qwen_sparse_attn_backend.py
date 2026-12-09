@@ -2572,22 +2572,18 @@ class QwenSparseAttnBackend(AttentionBackend):
         else:
             cache_seqlens = torch.empty(num_rows, dtype=torch.int32, device=q.device)
         page_table = self._get_fa3_page_table(num_rows, topk, q.device)
-        row_requests = (
-            metadata.row_req_pool_indices
-            if metadata.row_req_pool_indices is not None
-            else forward_batch.req_pool_indices
-        )
-        seq_lens = metadata.sequence_lengths
-        if rows is not None:
-            row_requests = row_requests[rows]
-            seq_lens = seq_lens[rows]
         qwen_sparse_fa3_page_table_triton(
             req_to_token=self.req_to_token_pool.req_to_token,
-            req_indices=row_requests,
+            req_indices=(
+                metadata.row_req_pool_indices
+                if metadata.row_req_pool_indices is not None
+                else forward_batch.req_pool_indices
+            ),
             indices=topk_indices,
-            seq_lens=seq_lens,
+            seq_lens=metadata.sequence_lengths,
             page_table=page_table,
             cache_seqlens=cache_seqlens,
+            meta_rows=rows,
         )
         num_kv_heads = k_buffer.shape[1]
         output = fa3_decode(

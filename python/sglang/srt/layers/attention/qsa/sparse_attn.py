@@ -803,17 +803,20 @@ def _fa3_page_table(
     seq_lens,
     page_table,
     cache_seqlens,
+    meta_rows,
     topk,
     width,
     req_stride,
     idx_stride,
     table_stride,
+    HAS_META_ROWS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK)
-    length = tl.load(seq_lens + row)
-    req = tl.load(req_indices + row).to(tl.int64)
+    meta_row = tl.load(meta_rows + row) if HAS_META_ROWS else row
+    length = tl.load(seq_lens + meta_row)
+    req = tl.load(req_indices + meta_row).to(tl.int64)
     positions = tl.load(
         indices + row.to(tl.int64) * idx_stride + cols, mask=cols < topk, other=-1
     )
@@ -840,15 +843,18 @@ def qwen_sparse_fa3_page_table_triton(
     seq_lens: torch.Tensor,
     page_table: torch.Tensor,
     cache_seqlens: torch.Tensor,
+    meta_rows: Optional[torch.Tensor] = None,
 ) -> None:
     """Page table for FA3 paged attention with page size 1 over the KV pool.
 
     ``indices`` int32 ``[rows, topk]`` holds request-relative positions; entry
-    ``p`` of row ``r`` is valid when ``0 <= p < seq_lens[r]``. Row ``r`` of
-    ``page_table`` (int32 ``[rows, width >= topk]``) receives the pool slots
-    ``req_to_token[req_indices[r], p]`` of its valid entries, compacted in order,
-    then zeros up to ``width``; ``cache_seqlens[r]`` (int32) receives the count.
-    Unlike the packed path, valid entries need not be contiguous.
+    ``p`` of row ``r`` is valid when ``0 <= p < seq_lens[m]``, where ``m`` is
+    ``meta_rows[r]`` when given (rows of ``req_indices`` and ``seq_lens``) and ``r``
+    otherwise. Row ``r`` of ``page_table`` (int32 ``[rows, width >= topk]``)
+    receives the pool slots ``req_to_token[req_indices[m], p]`` of its valid
+    entries, compacted in order, then zeros up to ``width``; ``cache_seqlens[r]``
+    (int32) receives the count. Unlike the packed path, valid entries need not be
+    contiguous.
     """
     rows, topk = indices.shape
     width = page_table.shape[1]
@@ -862,11 +868,13 @@ def qwen_sparse_fa3_page_table_triton(
         seq_lens,
         page_table,
         cache_seqlens,
+        meta_rows if meta_rows is not None else seq_lens,
         topk,
         width,
         req_to_token.stride(0),
         indices.stride(0),
         page_table.stride(0),
+        HAS_META_ROWS=meta_rows is not None,
         BLOCK=triton.next_power_of_2(width),
         num_warps=8,
     )

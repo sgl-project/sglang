@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
     qwen_sparse_fa2_cu_seqlens_triton,
+    qwen_sparse_fa3_page_table_triton,
     qwen_sparse_kv_extraction_compact_triton,
     sparse_gqa_fwd_interface_triton_ck,
     sparse_gqa_paged_prefill_triton,
@@ -489,6 +490,35 @@ def test_qsa_cuda_graph_target_verify_ignores_capture_bucket_requests():
     assert row_lengths.tolist() == [10, 11, 12, 13, 1, 1, 1, 1]
     assert row_req_pool_indices.tolist() == [3] * 8
     assert row_prefix_lengths.tolist() == [9, 9, 9, 9, 0, 0, 0, 0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_qsa_fa3_page_table_reads_selected_rows_metadata():
+    # Selected draft-extend rows read their request and length at meta_rows.
+    req_to_token = (
+        torch.arange(4 * 16, dtype=torch.int32, device="cuda").view(4, 16) + 100
+    )
+    req_indices = torch.tensor([0, 1, 2, 3, 0, 1], dtype=torch.int32, device="cuda")
+    seq_lens = torch.tensor([16, 3, 16, 5, 16, 2], dtype=torch.int32, device="cuda")
+    indices = torch.tensor(
+        [[0, 2, 4, -1], [4, 1, 6, 0]], dtype=torch.int32, device="cuda"
+    )
+    page_table = torch.full((2, 8), -7, dtype=torch.int32, device="cuda")
+    cache_seqlens = torch.full((2,), -7, dtype=torch.int32, device="cuda")
+    qwen_sparse_fa3_page_table_triton(
+        req_to_token=req_to_token,
+        req_indices=req_indices,
+        indices=indices,
+        seq_lens=seq_lens,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        meta_rows=torch.tensor([1, 3], dtype=torch.int64, device="cuda"),
+    )
+    assert cache_seqlens.tolist() == [2, 3]
+    assert page_table.tolist() == [
+        [116, 118, 0, 0, 0, 0, 0, 0],
+        [152, 149, 148, 0, 0, 0, 0, 0],
+    ]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
