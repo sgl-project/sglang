@@ -159,5 +159,8 @@ class DetachedHiCachePrefill:
         self.pending_handle = req.cache_request_handle
         req.hicache_split_once = True
         req.hicache_prefetched_span = (req.prefix_len, req.prefix_len + loaded)
-        index = self.cache.ready_to_load_host_cache()
-        assert index >= 0
+        if self.cache.ready_to_load_host_cache() < 0:
+            raise RuntimeError(
+                "Detached HiCache restore queued no host-to-device copy: "
+                f"req={req.rid} loaded={loaded}"
+            )
