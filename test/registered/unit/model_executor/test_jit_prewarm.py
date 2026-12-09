@@ -155,6 +155,24 @@ class TestJitPrewarm(unittest.TestCase):
                 jit_prewarm.collect_builders(_INPUTS, (fast, slow)), [first, second]
             )
 
+    def test_disabled_provider_is_not_imported(self):
+        with (
+            mock.patch(
+                "sglang.srt.runtime_context.get_memory",
+                return_value=SimpleNamespace(
+                    enable_hierarchical_cache=True,
+                    hicache_io_backend="direct",
+                    enable_hisparse=False,
+                ),
+            ),
+            mock.patch(
+                "sglang.srt.configs.model_config.is_deepseek_dsa", return_value=False
+            ),
+            mock.patch.object(jit_prewarm.importlib, "import_module") as load,
+        ):
+            self.assertEqual(jit_prewarm.collect_builders(_INPUTS), [])
+        load.assert_not_called()
+
     def test_wait_blocks_until_builds_end(self):
         release, done = threading.Event(), []
         _BUILDERS.append(lambda: (release.wait(5), done.append(True)))

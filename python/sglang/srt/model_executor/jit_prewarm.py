@@ -45,16 +45,36 @@ Builder = Callable[[], object]
 class Provider:
     path: str
     weight: int
+    enabled: Callable[[JitPrewarmInputs], bool] = lambda _: True
+
+
+def _hicache_enabled(_: JitPrewarmInputs) -> bool:
+    from sglang.srt.runtime_context import get_memory
+
+    memory = get_memory()
+    return memory.enable_hierarchical_cache and (
+        memory.hicache_io_backend == "kernel" or memory.enable_hisparse
+    )
+
+
+def _dsa_topk_enabled(inputs: JitPrewarmInputs) -> bool:
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    return envs.SGLANG_OPT_USE_TOPK_V2.get() and is_deepseek_dsa(
+        inputs.model_config.hf_config
+    )
 
 
 PROVIDERS = (
     Provider(
         "sglang.srt.mem_cache.pool_host.jit_kernels:hicache_jit_prewarm_builders",
         weight=10,
+        enabled=_hicache_enabled,
     ),
     Provider(
         "sglang.srt.layers.attention.dsa.dsa_topk_backend:dsa_topk_jit_prewarm_builders",
         weight=40,
+        enabled=_dsa_topk_enabled,
     ),
 )
 
@@ -125,6 +145,8 @@ def collect_builders(
         path = entry.path
         module_name, _, attr = path.partition(":")
         try:
+            if not entry.enabled(inputs):
+                continue
             provider = getattr(importlib.import_module(module_name), attr)
             builders += list(provider(inputs))
         except Exception:
