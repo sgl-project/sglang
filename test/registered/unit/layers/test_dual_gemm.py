@@ -285,6 +285,92 @@ class TestDualGemm(CustomTestCase):
                         mlp.dual_gemm._select(x, mlp.gate_up_proj) == "prefill"
                     )
 
+    def test_quack_prefill_skips_dp_padded_decode(self):
+        """DP attention may relabel a decode batch as an extend padded to a peer's
+        token count; its logical mode is still decode, so it keeps the decode path."""
+        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+            mlp, generator = _make_llama_mlp()
+        x = torch.randn(
+            (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        padded = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, logical_forward_mode=ForwardMode.DECODE
+        )
+        with (
+            torch.inference_mode(),
+            get_parallel().override(tp_group=object()),
+            get_forward().scoped(forward_batch=padded),
+        ):
+            self.assertNotEqual(mlp.dual_gemm._select(x, mlp.gate_up_proj), "prefill")
+
+    def test_cpu_input_keeps_unfused_path(self):
+        """A CPU tensor (the CPU engine on a host with a CUDA GPU) never takes a
+        CUDA kernel, above or below the token gate."""
+        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+            mlp, _ = _make_llama_mlp()
+        with (
+            torch.inference_mode(),
+            get_parallel().override(tp_group=object()),
+            _forward_mode(ForwardMode.EXTEND),
+        ):
+            for tokens in (16, 64):
+                x = torch.empty((tokens, _HIDDEN_SIZE), dtype=torch.bfloat16)
+                self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+
+    def test_forward_hooks_keep_unfused_path(self):
+        """The fused kernels skip gate_up_proj and act_fn, so a forward hook on either
+        keeps the unfused path and still fires, below and above the token gate."""
+        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+            mlp, generator = _make_llama_mlp()
+        calls = []
+        for module in (mlp.act_fn, mlp.gate_up_proj):
+            handle = module.register_forward_hook(lambda *args: calls.append(1))
+            try:
+                with (
+                    torch.inference_mode(),
+                    get_parallel().override(tp_group=object()),
+                    _forward_mode(ForwardMode.EXTEND),
+                ):
+                    for tokens in (16, 64):
+                        x = torch.randn(
+                            (tokens, _HIDDEN_SIZE),
+                            device="cuda",
+                            dtype=torch.bfloat16,
+                            generator=generator,
+                        )
+                        self.assertFalse(
+                            mlp.dual_gemm.can_run(x, mlp.gate_up_proj, mlp.act_fn)
+                        )
+                        before = len(calls)
+                        mlp(x)
+                        self.assertEqual(len(calls), before + 1)
+            finally:
+                handle.remove()
+        # Without hooks the fused paths come back.
+        x = torch.empty((16, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16)
+        with torch.inference_mode(), get_parallel().override(tp_group=object()):
+            self.assertTrue(mlp.dual_gemm.can_run(x, mlp.gate_up_proj, mlp.act_fn))
+
+    def test_decode_choice_keeps_nothing(self):
+        """With a QuACK prefill path, only a prefill choice is handed to __call__;
+        a decode-sized call stores nothing."""
+        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+            mlp, generator = _make_llama_mlp()
+        x = torch.randn(
+            (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        with (
+            torch.inference_mode(),
+            get_parallel().override(tp_group=object()),
+            _forward_mode(ForwardMode.EXTEND),
+        ):
+            self.assertTrue(mlp.dual_gemm.can_run(x[:16], mlp.gate_up_proj))
+            self.assertIsNone(mlp.dual_gemm._choice)
+            self.assertTrue(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+            self.assertIs(mlp.dual_gemm._choice, x)
+            mlp.dual_gemm(x, mlp.gate_up_proj)
+            self.assertIsNone(mlp.dual_gemm._choice)
+
     def test_disable_turns_off_quack_prefill(self):
         """disable() (Inkling's interleaved gate/up) also keeps prefill off QuACK."""
         with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):

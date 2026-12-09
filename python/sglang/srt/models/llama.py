@@ -132,7 +132,7 @@ class LlamaMLP(nn.Module):
         x,
         forward_batch=None,
     ):
-        if self.dual_gemm.can_run(x, self.gate_up_proj):
+        if self.dual_gemm.can_run(x, self.gate_up_proj, self.act_fn):
             x = self.dual_gemm(x, self.gate_up_proj)
         else:
             gate_up, _ = self.gate_up_proj(x)

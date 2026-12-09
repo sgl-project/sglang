@@ -42,9 +42,29 @@ def _is_prefill_forward() -> bool:
     )
 
     forward_batch = peek_forward_batch() or get_forward().forward_batch
-    return forward_batch is not None and forward_batch.forward_mode in (
+    # logical_forward_mode: DP attention may relabel a decode batch as an extend
+    # padded to the peers' token count; those rows are still decode.
+    if forward_batch is None:
+        return False
+    mode = getattr(forward_batch, "logical_forward_mode", forward_batch.forward_mode)
+    return mode in (
         ForwardMode.EXTEND,
         ForwardMode.MIXED,
+    )
+
+
+def _has_forward_hooks(*modules) -> bool:
+    """Whether a forward hook is registered on any of ``modules`` (or globally).
+
+    The fused path skips those modules' forward calls, so their hooks
+    (``--forward-hooks``, tensor dumps) would stop firing above the token gate.
+    """
+    from torch.nn.modules import module as nn_module
+
+    if nn_module._global_forward_hooks or nn_module._global_forward_pre_hooks:
+        return True
+    return any(
+        m is not None and (m._forward_hooks or m._forward_pre_hooks) for m in modules
     )
 
 
@@ -73,8 +93,9 @@ class DualGemm:
             if self._quack_prefill_eligible(gate_up_proj)
             else None
         )
-        # (input, kernel) picked by the last can_run, for the __call__ that follows it.
-        self._choice: Optional[tuple] = None
+        # The input the last can_run chose the prefill kernel for, for the
+        # __call__ that follows it.
+        self._choice: Optional[torch.Tensor] = None
 
     def disable(self) -> None:
         """Turn every path off, for MLPs whose gate_up layout or activation differs."""
@@ -185,17 +206,25 @@ class DualGemm:
             return mode
         return None
 
-    def _select(self, x, gate_up_proj: "MergedColumnParallelLinear") -> Optional[str]:
+    def _select(
+        self, x, gate_up_proj: "MergedColumnParallelLinear", act_fn=None
+    ) -> Optional[str]:
         """The kernel this call takes ("prefill", "mode"), or None for the caller's path."""
-        if self.mode is None and not self._may_take_quack_prefill(x):
+        may_take_prefill = self._may_take_quack_prefill(x)
+        if self.mode is None and not may_take_prefill:
             # Prefill-only layers (e.g. SM90): reject short batches before the checks below.
+            return None
+        input_tensor = x[0] if isinstance(x, tuple) else x
+        if not input_tensor.is_cuda:
+            # e.g. the CPU engine on a host that also has a CUDA GPU.
             return None
         if hasattr(gate_up_proj, "base_layer") or (
             self.tp_size > 1 and get_forward().sp_active
         ):
             return None
-        input_tensor = x[0] if isinstance(x, tuple) else x
-        if self._may_take_quack_prefill(x) and _is_prefill_forward():
+        if _has_forward_hooks(gate_up_proj, act_fn):
+            return None
+        if may_take_prefill and _is_prefill_forward():
             from sglang.kernels.ops.gemm.quack_swiglu_gemm import (
                 quack_swiglu_gemm_supported,
             )
@@ -225,13 +254,22 @@ class DualGemm:
             and x.shape[0] >= self.quack_prefill_min_tokens
         )
 
-    def can_run(self, x, gate_up_proj: "MergedColumnParallelLinear") -> bool:
+    def can_run(
+        self, x, gate_up_proj: "MergedColumnParallelLinear", act_fn=None
+    ) -> bool:
+        """``act_fn``: the caller's activation module, so a forward hook on it keeps
+        the unfused path (the fused kernels never call it)."""
         if self.quack_prefill_min_tokens is None:
             # No QuACK prefill path: the choice is always self.mode, nothing to hand over.
-            return self.mode is not None and self._select(x, gate_up_proj) is not None
-        choice = self._select(x, gate_up_proj)
-        # Held only until the __call__ that follows; a False keeps no reference to x.
-        self._choice = (x, choice) if choice is not None else None
+            return (
+                self.mode is not None
+                and self._select(x, gate_up_proj, act_fn) is not None
+            )
+        choice = self._select(x, gate_up_proj, act_fn)
+        # Only a prefill choice is handed to __call__ (held until then); any other
+        # call can take only self.mode, so it allocates and stores nothing.
+        if choice == "prefill":
+            self._choice = x
         return choice is not None
 
     def __call__(self, x, gate_up_proj: "MergedColumnParallelLinear"):
@@ -239,11 +277,13 @@ class DualGemm:
             choice = "mode"
         else:
             cached, self._choice = self._choice, None
-            choice = (
-                cached[1]
-                if cached is not None and cached[0] is x
-                else self._select(x, gate_up_proj)
-            )
+            if cached is x:
+                choice = "prefill"
+            elif self._may_take_quack_prefill(x):
+                # Called without can_run: decide here.
+                choice = self._select(x, gate_up_proj)
+            else:
+                choice = "mode"
         if choice == "prefill":
             from sglang.kernels.ops.gemm import dual_gemm_swiglu_quack_prefill
 
