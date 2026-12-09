@@ -100,15 +100,22 @@ def _vit_norm_input(module, hidden_states):
     return hidden_states.to(weight.dtype if weight is not None else hidden_states.dtype)
 
 
-def _apply_qk_norm(module, hidden_states, npu_norm=None):
-    if npu_norm is not None:
+class _NpuQKRMSNorm(RMSNormNoWeight):
+    def __init__(self, eps):
+        super().__init__()
+        self.eps = eps
+        self.register_parameter("weight", None)
+
+
+def _apply_qk_norm(module, hidden_states):
+    if isinstance(module, _NpuQKRMSNorm):
         value = _vit_norm_input(module, hidden_states)
         eps = module.eps
         if eps is None:
             eps = torch.finfo(value.dtype).eps
         shape = value.shape
         value = value.reshape(shape[0], -1, shape[-1]).contiguous()
-        return npu_norm(value, eps=eps).reshape(shape).to(hidden_states.dtype)
+        return module(value, eps=eps).reshape(shape).to(hidden_states.dtype)
     if (
         envs.MINIMAX_H3_VAE_DECODER_VIT_FP32_NORM
         and isinstance(module, (nn.LayerNorm, nn.RMSNorm))
@@ -221,24 +228,21 @@ class Attention(nn.Module):
                 dim_head, eps=eps, elementwise_affine=qk_norm_affine
             )
         elif qk_norm_type == "rms_norm":
-            self.norm_q = nn.RMSNorm(
-                dim_head, eps=eps, elementwise_affine=qk_norm_affine
-            )
-            self.norm_k = nn.RMSNorm(
-                dim_head, eps=eps, elementwise_affine=qk_norm_affine
-            )
+            if current_platform.is_npu() and not qk_norm_affine:
+                self.norm_q = _NpuQKRMSNorm(eps)
+                self.norm_k = _NpuQKRMSNorm(eps)
+            else:
+                self.norm_q = nn.RMSNorm(
+                    dim_head, eps=eps, elementwise_affine=qk_norm_affine
+                )
+                self.norm_k = nn.RMSNorm(
+                    dim_head, eps=eps, elementwise_affine=qk_norm_affine
+                )
         else:
             raise ValueError(
                 f"unknown qk_norm_type: {qk_norm_type}. Should be None,'layer_norm','rms_norm'"
             )
 
-        self._npu_qk_rms_norm = (
-            RMSNormNoWeight()
-            if current_platform.is_npu()
-            and qk_norm_type == "rms_norm"
-            and not qk_norm_affine
-            else None
-        )
         self.rotary_embedding = (
             RotaryEmbedding(
                 head_size=dim_head,
@@ -288,11 +292,9 @@ class Attention(nn.Module):
             query, key = fused
         else:
             if self.norm_q is not None:
-                query = _apply_qk_norm(
-                    self.norm_q, query, npu_norm=self._npu_qk_rms_norm
-                )
+                query = _apply_qk_norm(self.norm_q, query)
             if self.norm_k is not None:
-                key = _apply_qk_norm(self.norm_k, key, npu_norm=self._npu_qk_rms_norm)
+                key = _apply_qk_norm(self.norm_k, key)
             if rotary_pos_emb is not None:
                 query, key = apply_rotary_pos_emb_qk(
                     query,
