@@ -20,6 +20,7 @@ Serial capture passes also share one stream to reuse allocator scratch.
 from __future__ import annotations
 
 import logging
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
@@ -29,7 +30,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_resources, get_stream
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_cuda_alike
 from sglang.srt.utils.cuda_vmm_utils import BumpArenaStub
 
 logger = logging.getLogger(__name__)
@@ -103,16 +104,55 @@ def get_global_graph_memory_pool() -> Optional[Any]:
 
 
 def set_global_graph_memory_pool(val: Any) -> None:
-    get_resources().graph_memory_pool = val
-
-
-def get_or_create_global_graph_memory_pool(device_module: Any) -> Any:
-    """Return the shared graph memory pool, creating it on first use so
-    later backends reuse the same handle."""
     resources = get_resources()
-    if resources.graph_memory_pool is None:
-        resources.graph_memory_pool = device_module.graph_pool_handle()
+    resources.graph_memory_pool = val
+    resources.graph_memory_pool_holders = None
+
+
+class _PermanentHolder:
+    """Holds the shared pool for the callers that never release it."""
+
+
+_PERMANENT_HOLDER = _PermanentHolder()
+
+
+def _graph_memory_pool_holders() -> weakref.WeakSet:
+    resources = get_resources()
+    if resources.graph_memory_pool_holders is None:
+        # Weak: a backend collected without cleanup() took its graphs with it.
+        resources.graph_memory_pool_holders = weakref.WeakSet()
+    return resources.graph_memory_pool_holders
+
+
+def get_or_create_global_graph_memory_pool(
+    device_module: Any, *, holder: Optional[object] = None
+) -> Any:
+    """Return the shared graph memory pool, creating it on first use so
+    later backends reuse the same handle. On CUDA-like devices ``holder``
+    counts as having graphs in the pool until it calls
+    ``release_global_graph_memory_pool``; without one, and on other devices,
+    the pool is never released."""
+    resources = get_resources()
+    holders = resources.graph_memory_pool_holders
+    # Holders all collected without cleanup() can have left the pool drained.
+    if resources.graph_memory_pool is None or (holders is not None and not holders):
+        set_global_graph_memory_pool(device_module.graph_pool_handle())
+    if holder is None or not is_cuda_alike():
+        holder = _PERMANENT_HOLDER
+    _graph_memory_pool_holders().add(holder)
     return resources.graph_memory_pool
+
+
+def release_global_graph_memory_pool(pool: Any, *, holder: object) -> None:
+    """Stop counting ``holder`` in ``pool``. Once the shared pool has no holder
+    left, the next capture mints a fresh one: torch asserts on capturing into a
+    pool whose graphs were all reset while a block allocated from it is alive."""
+    if pool is None or pool != get_global_graph_memory_pool():
+        return
+    holders = _graph_memory_pool_holders()
+    holders.discard(holder)
+    if not holders:
+        set_global_graph_memory_pool(None)
 
 
 def get_or_create_global_graph_capture_stream() -> Any:

@@ -42,7 +42,15 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.capture
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
     checkCudaErrors,
 )
-from sglang.srt.utils import get_device_module, is_hip, is_mlu, is_musa, is_npu, is_xpu
+from sglang.srt.utils import (
+    get_device_module,
+    is_cuda_alike,
+    is_hip,
+    is_mlu,
+    is_musa,
+    is_npu,
+    is_xpu,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
@@ -408,18 +416,17 @@ class BreakableCUDAGraph:
             )
 
     def reset(self) -> None:
+        """Release every segment's graph now rather than through the cyclic GC,
+        which never frees them once the heap is frozen."""
         for seg in self._segments:
-            if hasattr(seg, "reset"):
-                seg.reset()
-            elif (
-                hasattr(seg, "original_graph")
-                and getattr(seg, "original_graph", None) is not None
-            ):
-                orig = seg.original_graph
-                if hasattr(orig, "reset"):
-                    orig.reset()
+            # The dedup registry resets a deduped segment's graph when the
+            # backend closes it, leaving original_graph None.
+            graph = seg if self._deduped_cuda_graph is None else seg.original_graph
+            if graph is not None:
+                graph.reset()
         self._segments.clear()
         self._break_fns.clear()
+        self._hicache_wait_nodes.clear()
 
 
 class BreakableCUDAGraphCapture:
@@ -463,9 +470,10 @@ class BreakableCUDAGraphCapture:
 
     def __enter__(self):
         device_module = get_device_module()
-        if hasattr(device_module, "empty_cache"):
+        if is_cuda_alike():
+            # As torch.cuda.graph does: a pool whose graphs were all reset takes
+            # captures again only once empty_cache erases it, on device and host.
             device_module.empty_cache()
-        if hasattr(torch._C, "_host_emptyCache"):
             torch._C._host_emptyCache()
         _install_wait_stream_hook()
         if self._stream is not None:

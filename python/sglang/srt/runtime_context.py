@@ -659,8 +659,10 @@ class Resources(_FlagGroupBase):
     over these slots)."""
 
     # CUDA graph memory pool shared across the prefill and decode graph
-    # backends (created lazily by model_executor.runner_utils.pool).
+    # backends, and the backends with graphs in it (both created lazily by
+    # model_executor.runner_utils.pool).
     graph_memory_pool: Any = None
+    graph_memory_pool_holders: Any = None
     graph_pool_borrow: GraphPoolBorrowState | None = None
     # EPLB: per-process recorder and the publish-once location metadata
     # (owning accessors live in sglang.srt.eplb).

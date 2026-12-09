@@ -422,6 +422,96 @@ class TestBreakGraphHelper(CustomTestCase):
         self.assertTrue(torch.allclose(y, torch.full((4,), 13.0, device=self.device)))
 
 
+class TestBreakableCudaGraphRecapture(CustomTestCase):
+    """Graphs recapture after their backend's cleanup(), instead of tripping
+    torch's assert on a graph pool whose graphs were all reset."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest("CUDA not available")
+        cls.device = torch.device("cuda:0")
+
+    def test_reset_graph_recaptures_into_its_drained_pool(self):
+        """A graph whose segments were all reset captures into the same pool."""
+        x = torch.zeros(4, device=self.device)
+        y = torch.zeros(4, device=self.device)
+        pool = torch.cuda.graph_pool_handle()
+        graph = bcg.BreakableCUDAGraph()
+        for n in (2, 5):
+            with bcg.BreakableCUDAGraphCapture(
+                graph, pool=pool, stream=torch.cuda.Stream(self.device)
+            ):
+                t = x + 1.0
+                bcg.break_graph()
+                y.copy_(t * 2.0)
+                del t
+            x.fill_(n)
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(y, torch.full_like(y, 2.0 * (n + 1)))
+            graph.reset()
+
+    def test_backend_recaptures_after_cleanup_with_a_live_pool_tensor(self):
+        """A buffer the forward allocates from the pool during capture, as an
+        attention backend does on first use, outlives cleanup(); the next
+        backend still captures and replays."""
+        from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
+            BreakableCudaGraphBackend,
+        )
+
+        self._recapture_after_cleanup_with_a_live_pool_tensor(
+            backend_cls=BreakableCudaGraphBackend, break_graph=True
+        )
+
+    def test_full_backend_recaptures_after_cleanup_with_a_live_pool_tensor(self):
+        """The same for full graphs, whose torch.cuda.graph() empties the caches
+        but cannot erase a pool that a live buffer still uses."""
+        from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+            FullCudaGraphBackend,
+        )
+
+        self._recapture_after_cleanup_with_a_live_pool_tensor(
+            backend_cls=FullCudaGraphBackend, break_graph=False
+        )
+
+    def _recapture_after_cleanup_with_a_live_pool_tensor(
+        self, *, backend_cls, break_graph
+    ):
+        from sglang.srt.model_executor.runner.shape_key import ShapeKey
+        from sglang.srt.runtime_context import get_parallel
+
+        x = torch.zeros(4, device=self.device)
+        workspace = []
+
+        def forward():
+            if torch.cuda.is_current_stream_capturing() and not workspace:
+                workspace.append(torch.empty(1024, device=self.device))
+            t = x + 1.0
+            if break_graph:
+                bcg.break_graph()
+            return t * 2.0
+
+        runner = SimpleNamespace(
+            model_runner=SimpleNamespace(),
+            device_module=torch.cuda,
+            cuda_graph_output_capacity_rows=lambda output: None,
+            cuda_graph_output_rows=lambda output: None,
+        )
+        shape = ShapeKey(size=4)
+        with get_parallel().override(tp_group=SimpleNamespace(barrier=lambda: None)):
+            for n in (2, 5):
+                backend = backend_cls(runner)
+                with backend.capture_session(torch.cuda.Stream(self.device)):
+                    backend.capture_one(shape, forward)
+                x.fill_(n)
+                out = backend.replay(shape, None)
+                torch.cuda.synchronize()
+                torch.testing.assert_close(out, torch.full_like(out, 2.0 * (n + 1)))
+                backend.cleanup()
+        self.assertEqual(len(workspace), 1)
+
+
 class TestBreakableCudaGraph(CustomTestCase):
     """Integration: Qwen3-8B with --cuda-graph-backend-prefill=breakable on mgsm_en."""
 
