@@ -106,17 +106,18 @@ The maintained tests define the supported first-version scope:
 
 - [`test/test_simulation_sglang_runner.py`](test/test_simulation_sglang_runner.py):
   direct Python use of the repository-level
-  [`SGLangBenchmarkRunner`](../../benchmark/simulator/bench_runner.py);
+  [`SGLangBenchmarkRunner`](../../benchmark/simulator/bench_runner.py), including
+  paged decode and device, host, and storage cache hits;
 - [`test/test_simulation_sglang_serving.py`](test/test_simulation_sglang_serving.py):
-  server plus benchmark-client use through the HTTP serving path with the
-  installed estimator SDK, ML, and replay predictors and ShareGPT or
-  timestamped traffic;
+  BLOCKING HTTP serving with Replay for independent DP and multi-node attention DP;
 - [`test/test_simulation_offline_blocking.py`](test/test_simulation_offline_blocking.py):
   request pacing and token counts in `OFFLINE` and `BLOCKING` modes;
 - [`test/test_simulation_cache_hit_ratio.py`](test/test_simulation_cache_hit_ratio.py):
-  reusable-prefix accounting and cache-tier hit metrics across repeated runs;
+  single-instance HTTP serving with a timestamped trace and prefix-cache reuse
+  across repeated ShareGPT runs;
 - [`test/test_aisimulate_predictor.py`](test/test_aisimulate_predictor.py):
-  real-SDK prefill/decode prediction and prefix reuse in SOL and SILICON modes.
+  batch and attention-DP step latency with Replay, ML, and the AISimulate SDK
+  in SOL and SILICON modes, including uneven and idle ranks.
 - [`test/test_simulation_pd_e2e.py`](test/test_simulation_pd_e2e.py):
   1P1D, 2P1D, 1P2D, 2P2D and 1P3D runs through the repository-level
   [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py).

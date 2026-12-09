@@ -16,12 +16,7 @@ BENCH_SERVING = SGLANG_ROOT / "benchmark" / "simulator" / "bench_serving.py"
 EXAMPLES = Path(__file__).parent.parent / "examples"
 ADMIN_API_KEY = "sk-admin-for-test"
 
-SIM_CONFIGS = {
-    "aisimulate_sol": EXAMPLES / "sim_configs" / "aisimulate_sol.json",
-    "aisimulate_silicon": EXAMPLES / "sim_configs" / "aisimulate_silicon.json",
-    "ml": EXAMPLES / "sim_configs" / "ml.json",
-    "replay": EXAMPLES / "sim_configs" / "replay.json",
-}
+REPLAY_CONFIG = EXAMPLES / "sim_configs" / "replay.json"
 
 
 class SGLangServingRunner:
@@ -144,11 +139,11 @@ class SGLangServingRunner:
             "--num-prompts=3",
             "--disable-tqdm",
             "--warmup-requests=0",
+            f"--admin-api-key={ADMIN_API_KEY}",
             f"--output-file={output_file}",
         ]
         env = os.environ.copy()
         if self.mode == "offline":
-            cmd.append(f"--admin-api-key={ADMIN_API_KEY}")
             env["SGLANG_SIMULATOR_OUTPUT_DIR"] = str(self.output_dir)
         if request_rate is not None:
             cmd.extend([f"--request-rate={request_rate}", f"--seed={seed}"])
@@ -215,26 +210,9 @@ def assert_decode_metrics(metrics, *, total_output_tokens=12):
     assert metrics["input_throughput"] > 0
 
 
-@pytest.mark.parametrize("config_name", [*SIM_CONFIGS, "ml_blocking", "replay_dp"])
-def test_benchmark(config_name, tmp_path, monkeypatch):
-    config_path = SIM_CONFIGS[config_name.removesuffix("_blocking").removesuffix("_dp")]
-    decode_latency = 0.125
-    if config_name.startswith("ml"):
-        import joblib
-        from sklearn.dummy import DummyRegressor
-
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-        bundle = joblib.load(config_path.parent / config["predictor"]["database_path"])
-        decode = DummyRegressor(strategy="constant", constant=decode_latency)
-        decode.fit([[0.0] * len(bundle["features"])], [decode_latency])
-        bundle["decode_model"] = decode
-        database_path = tmp_path / "phase-predictor.pkl"
-        joblib.dump(bundle, database_path)
-        config["predictor"]["database_path"] = str(database_path)
-        config_path = tmp_path / "sim-config.json"
-        config_path.write_text(json.dumps(config), encoding="utf-8")
-    engine_args = ("--disable-overlap-schedule",)
-    if config_name == "replay":
+@pytest.mark.parametrize("topology", ["dp", "attention_dp"])
+def test_blocking_dp_benchmark(topology, tmp_path, monkeypatch):
+    if topology == "attention_dp":
         engine_args = (
             "--tp-size",
             "4",
@@ -242,26 +220,22 @@ def test_benchmark(config_name, tmp_path, monkeypatch):
             "2",
             "--enable-dp-attention-local-control-broadcast",
         )
-    elif config_name == "replay_dp":
+        workers, nnodes = 4, 2
+    else:
         engine_args = ("--dp-size", "2")
-    if config_name.startswith("replay"):
-        cpus = sorted(os.sched_getaffinity(0))
-        workers = 4 if config_name == "replay" else 2
-        monkeypatch.setenv(
-            "SGLANG_CPU_OMP_THREADS_BIND",
-            "|".join(str(cpus[i % len(cpus)]) for i in range(workers)),
-        )
-    mode = (
-        "blocking"
-        if config_name in ("ml_blocking", "replay", "replay_dp")
-        else "offline"
+        workers, nnodes = 2, 1
+
+    cpus = sorted(os.sched_getaffinity(0))
+    monkeypatch.setenv(
+        "SGLANG_CPU_OMP_THREADS_BIND",
+        "|".join(str(cpus[i % len(cpus)]) for i in range(workers)),
     )
     runner = SGLangServingRunner(
-        config_path,
+        REPLAY_CONFIG,
         tmp_path,
-        mode=mode,
+        mode="blocking",
         engine_args=engine_args,
-        nnodes=2 if config_name == "replay" else 1,
+        nnodes=nnodes,
     )
     try:
         metrics = runner.benchmark(tmp_path / "benchmark.json")
@@ -269,22 +243,6 @@ def test_benchmark(config_name, tmp_path, monkeypatch):
         runner.shutdown()
 
     assert_decode_metrics(metrics)
-    if config_name == "ml_blocking":
-        assert metrics["mean_tpot_ms"] >= decode_latency * 1000 * 0.9
-    if config_name == "ml":
-        decode_steps = []
-        prefill_steps = []
-        with (runner.output_dir / "iteration.jsonl").open() as steps:
-            for row in map(json.loads, steps):
-                if row["requests"]:
-                    pure_decode = all(extend == 1 for extend, _ in row["requests"])
-                    steps_by_phase = decode_steps if pure_decode else prefill_steps
-                    steps_by_phase.append(row["forward_latency"])
-        assert decode_steps and prefill_steps
-        assert decode_steps == pytest.approx([decode_latency] * len(decode_steps))
-        assert all(
-            latency != pytest.approx(decode_latency) for latency in prefill_steps
-        )
 
 
 @pytest.mark.parametrize(
@@ -354,18 +312,6 @@ def test_reject_parallel_options(
         all(fragment in line for fragment in expected)
         for line in result.stderr.splitlines()
     )
-
-
-def test_timestamp_trace(tmp_path):
-    runner = SGLangServingRunner(SIM_CONFIGS["replay"], tmp_path)
-    try:
-        metrics = runner.benchmark(
-            tmp_path / "benchmark.json", workload="timestamp_trace"
-        )
-    finally:
-        runner.shutdown()
-
-    assert_decode_metrics(metrics)
 
 
 @pytest.mark.parametrize(

@@ -2,7 +2,7 @@ import json
 
 import pytest
 from test_simulation_sglang_serving import (
-    SIM_CONFIGS,
+    REPLAY_CONFIG,
     SGLangServingRunner,
     assert_decode_metrics,
 )
@@ -24,10 +24,10 @@ RELATIVE_TOLERANCES = {
 }
 
 
-def _run_mode(mode, tmp_path):
+def _run_mode(mode, tmp_path, config_path):
     case_dir = tmp_path / mode
     case_dir.mkdir()
-    runner = SGLangServingRunner(SIM_CONFIGS["aisimulate_sol"], case_dir, mode=mode)
+    runner = SGLangServingRunner(config_path, case_dir, mode=mode)
     try:
         metrics = runner.benchmark(
             case_dir / "benchmark.json",
@@ -47,8 +47,17 @@ def _run_mode(mode, tmp_path):
 
 
 def test_request_rate_offline_matches_blocking(tmp_path):
-    offline_metrics, offline_arrivals = _run_mode("offline", tmp_path)
-    blocking_metrics, _ = _run_mode("blocking", tmp_path)
+    # Give both clocks the same batch latencies. Requests should overlap, with
+    # enough time per token to measure scheduling independently of HTTP overhead.
+    table_path = tmp_path / "replay-table.json"
+    table_path.write_text(json.dumps({"[[4096, 0]]": 0.25, "[[1, 4096]]": 0.012}))
+    config = json.loads(REPLAY_CONFIG.read_text())
+    config["predictor"]["database_path"] = str(table_path)
+    config_path = tmp_path / "sim-config.json"
+    config_path.write_text(json.dumps(config))
+
+    offline_metrics, offline_arrivals = _run_mode("offline", tmp_path, config_path)
+    blocking_metrics, _ = _run_mode("blocking", tmp_path, config_path)
 
     for metrics in (offline_metrics, blocking_metrics):
         assert_decode_metrics(metrics, total_output_tokens=3 * 32)

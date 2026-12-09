@@ -93,10 +93,37 @@ def make_sglang_runner(tmp_path: Path, attention_dp_size: int = 1, *, runner_cls
     return runner
 
 
+def _assert_cache_tier_hits(runner, benchmark_config):
+    cached_ds = make_fixed_dataset(1000, 3)
+    evict_l1_ds = make_fixed_dataset(2000, 5)
+    evict_l2_ds = make_fixed_dataset(3000, 10)
+
+    metrics = runner.benchmark(benchmark_config, dataset=cached_ds)
+    assert metrics["completed"] == len(cached_ds)
+    assert metrics["prefix_cache_reused_ratio"] == 0
+
+    metrics = runner.benchmark(benchmark_config, dataset=cached_ds)
+    assert metrics["kv_cache_device_hit_ratio"] > 0.95
+
+    runner.benchmark(benchmark_config, dataset=evict_l1_ds)
+    metrics = runner.benchmark(benchmark_config, dataset=cached_ds)
+    assert metrics["kv_cache_host_hit_ratio"] > 0.95
+    assert metrics["kv_cache_storage_hit_ratio"] == 0
+    restored = [
+        step for step in runner.get_iteration_stats() if step["h2d_load_bytes"] > 0
+    ]
+    assert restored
+    assert all(step["l2_load_latency"] > 0 and step["requests"] for step in restored)
+
+    runner.benchmark(benchmark_config, dataset=evict_l2_ds)
+    metrics = runner.benchmark(benchmark_config, dataset=cached_ds)
+    assert metrics["kv_cache_storage_hit_ratio"] > 0.95
+
+
 @pytest.mark.parametrize(
     "attention_dp_size,explicit_blocking",
     [(1, False), (2, False), (2, True)],
-    ids=["offline", "blocking-from-env", "blocking-runner"],
+    ids=["offline-cache-tiers", "blocking-from-env", "blocking-runner"],
 )
 def test_benchmark_sglang_runs_paged_decode(
     tmp_path, attention_dp_size, explicit_blocking, monkeypatch
@@ -116,17 +143,17 @@ def test_benchmark_sglang_runs_paged_decode(
         runner_cls=SGLangBlockingBenchmarkRunner if explicit_blocking else None,
     )
     dataset = make_fixed_dataset(
-        1000,
+        4000,
         2,
         input_length=1024,
         output_length=2,
     )
 
+    benchmark_config = BenchmarkConfig(request_rate=10, ignore_request_timestamp=False)
     try:
-        metrics = runner.benchmark(
-            BenchmarkConfig(request_rate=10, ignore_request_timestamp=False),
-            dataset=dataset,
-        )
+        if attention_dp_size == 1:
+            _assert_cache_tier_hits(runner, benchmark_config)
+        metrics = runner.benchmark(benchmark_config, dataset=dataset)
         request_stats = runner.get_request_stats()
         if attention_dp_size > 1:
             assert runner.get_iteration_stats() == []
