@@ -81,6 +81,7 @@ pub(super) fn server_info(info: ServerInfo) -> Result<api::GetServerInfoResponse
         max_total_num_tokens: Some(max_total_num_tokens),
         num_reserved_tokens,
         version,
+        proto_version: sglang_api_types::VERSION.to_string(),
         instance_id,
         internal_states,
         host,
