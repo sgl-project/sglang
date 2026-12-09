@@ -27,6 +27,7 @@ from sglang.srt.managers.scheduler_components import profiler_manager
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
 )
+from sglang.srt.mem_cache.storage.flexkv.flexkv_comm import FlexKVComm
 from sglang.srt.observability.profile_utils import ProfileManager
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -127,6 +128,40 @@ class TestHostSendsBeforeProfilerStop(CustomTestCase):
         self.assertEqual(untracked.work.waits, 0)
         for _ in range(3):
             window.begin_round()
+        self.assertEqual([w.waits for w in works], [1] * 6)
+
+    def test_stop_waits_flexkv_scatter_sends_and_the_reaper_skips_them_later(self):
+        """FlexKV's non-blocking scatters keep their gloo sends un-waited until the
+        reaper's backlog limit; a stop must wait them, and the reaper must not again."""
+        comm = object.__new__(FlexKVComm)
+        comm.__dict__.update(
+            world_rank=0,
+            _async_works=[],
+            _reap_high=FlexKVComm._REAP_HIGH_BASE,
+            _reap_calls=0,
+            _reap_stuck_total=0,
+            _reap_drained_total=0,
+            _world_cpu_group=None,
+        )
+        works = []
+
+        def isend(*args, **kwargs):
+            works.append(_GlooSendWork())
+            return works[-1]
+
+        track_host_sends()
+        with patch.object(dist, "isend", side_effect=isend):
+            for i in range(3):
+                comm._scatter_group(
+                    {"i": i}, [0, 1], is_leader=True, tag=FlexKVComm._TAG_SCATTER
+                )
+        self.assertEqual([w.waits for w in works], [0] * 6)
+
+        wait_host_sends(timedelta(seconds=1))
+        self.assertEqual([w.waits for w in works], [1] * 6)
+        comm._reap_high = 0
+        comm._reap_completed_async_works()
+        self.assertEqual(comm._async_works, [])
         self.assertEqual([w.waits for w in works], [1] * 6)
 
     def test_only_the_tracking_thread_sends_are_tracked(self):

@@ -35,6 +35,7 @@ from typing import Any, Dict, List
 import torch
 import torch.distributed as dist
 
+from sglang.srt.distributed.parallel_state import P2PWork, host_send
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -96,7 +97,7 @@ class FlexKVComm:
     ):
         model_config = rank_info.model_config
         self.world_rank = world_rank
-        self._async_works: List = []
+        self._async_works: List[P2PWork] = []
         self._reap_high: int = self._REAP_HIGH_BASE
         self._reap_calls: int = 0
         self._reap_stuck_total: int = 0
@@ -325,6 +326,7 @@ class FlexKVComm:
                 break
             w = self._async_works[0]
             try:
+                # Returns at once for a send the profiler stop already waited.
                 w.wait(self._REAP_PROBE)
             except RuntimeError:
                 stuck = True
@@ -369,13 +371,13 @@ class FlexKVComm:
     # Low-level send / recv on the world cpu group
     # ------------------------------------------------------------------
 
-    def _isend(self, dst: int, data: Any, tag: int = 0, group=None) -> list:
+    def _isend(self, dst: int, data: Any, tag: int = 0, group=None) -> List[P2PWork]:
         serialized = bytearray(pickle.dumps(data))
         t_size = torch.tensor([len(serialized)], dtype=torch.long)
         t_data = torch.frombuffer(serialized, dtype=torch.uint8)
         return [
-            dist.isend(t_size, dst=dst, tag=tag, group=group),
-            dist.isend(t_data, dst=dst, tag=tag, group=group),
+            host_send(dist.isend(t_size, dst=dst, tag=tag, group=group), t_size),
+            host_send(dist.isend(t_data, dst=dst, tag=tag, group=group), t_data),
         ]
 
     def _recv(self, src: int, tag: int = 0, group=None) -> Any:
