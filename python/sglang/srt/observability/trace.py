@@ -101,7 +101,7 @@ def get_request_trace_level(external_trace_header: Optional[Dict[str, str]]) -> 
             _trace_context_propagator.extract(external_trace_header)
         ).get_span_context()
         level = caller.trace_state.get("sglang-trace-level")
-    return int(level) if level is not None else get_global_trace_level()
+    return int(level) if level and level.isdecimal() else get_global_trace_level()
 
 
 @dataclass

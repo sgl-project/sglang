@@ -66,6 +66,10 @@ class TestRequestTraceLevel(unittest.TestCase):
         )
         self.assertEqual(get_request_trace_level({"traceparent": traceparent}), 1)
         self.assertEqual(get_request_trace_level(None), 1)
+        for value in ("abc", "1.5", "-1"):
+            tracestate = f"sglang-trace-level={value}"
+            header = {"traceparent": traceparent, "tracestate": tracestate}
+            self.assertEqual(get_request_trace_level(header), 1)
 
 
 @unittest.skipUnless(_has_otel, "opentelemetry not installed")
