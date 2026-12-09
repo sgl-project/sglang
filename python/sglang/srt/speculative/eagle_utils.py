@@ -941,7 +941,11 @@ def _tree_accept(
     mask_rows = (
         getattr(batch.sampling_info, "sampling_mask_batch_indices", None)
         if getattr(verify_input, "spec_input_type", None)
-        in (SpecInputType.NGRAM_VERIFY, SpecInputType.EAGLE_VERIFY)
+        in (
+            SpecInputType.NGRAM_VERIFY,
+            SpecInputType.EAGLE_VERIFY,
+            SpecInputType.FROZEN_KV_MTP_VERIFY,
+        )
         else None
     )
     mask_target_probs = None
