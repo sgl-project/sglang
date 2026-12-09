@@ -18,7 +18,7 @@ export const config = {
     "mi300x", "mi325x", "mi350x", "mi355x", "arc_b",
   ],
   hardware: [
-    { id: "arc_b", label: "BMG", vram: "24GB", vendor: "intel" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
 
   variants: [
