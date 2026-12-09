@@ -1,0 +1,476 @@
+//! A request's tools and `tool_choice` as `serving_chat` reads them, and the
+//! JSON-schema constraint `get_json_schema_constraint` builds for a forced call
+//! without a tool parser.
+
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value, json};
+
+use super::{Unsupported, schema_is_standard};
+
+const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
+
+#[derive(Debug, Deserialize)]
+struct Tool {
+    #[allow(dead_code)]
+    #[serde(rename = "type", default = "function_type")]
+    kind: String,
+    #[serde(deserialize_with = "from_object")]
+    function: Function,
+    defer_loading: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Function {
+    name: String,
+    #[allow(dead_code)]
+    description: Option<String>,
+    #[serde(default)]
+    parameters: Value,
+    strict: Option<bool>,
+    defer_loading: Option<bool>,
+}
+
+fn function_type() -> String {
+    "function".into()
+}
+
+/// Pydantic rejects the arrays serde would read positionally into a struct.
+fn from_object<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    let object = Map::deserialize(deserializer)?;
+    serde_json::from_value(Value::Object(object)).map_err(D::Error::custom)
+}
+
+impl Tool {
+    fn parse(tool: &Value) -> Option<Self> {
+        tool.as_object()?;
+        serde_json::from_value(tool.clone()).ok()
+    }
+
+    fn reproduced(&self, forced: bool) -> bool {
+        let parameters = &self.function.parameters;
+        self.defer_loading.is_none()
+            && self.function.defer_loading.is_none()
+            && (parameters.is_null() || schema_is_standard(parameters))
+            && !(forced && has_nested_definitions(parameters))
+    }
+
+    fn is_named(&self, name: &str) -> bool {
+        self.function.name == name
+    }
+
+    fn call_schema(&self) -> Value {
+        let parameters = match &self.function.parameters {
+            parameters if is_python_truthy(parameters) => parameters.clone(),
+            _ => json!({"type": "object", "properties": {}}),
+        };
+        json!({
+            "properties": {
+                "name": {"type": "string", "enum": [self.function.name]},
+                "parameters": parameters,
+            },
+            "required": ["name", "parameters"],
+        })
+    }
+
+    fn definitions(&self, key: &str) -> Option<&Map<String, Value>> {
+        self.function.parameters.get(key)?.as_object()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+impl ToolChoice {
+    /// A missing or null choice is `auto`.
+    fn parse(choice: Option<&Value>) -> Result<Self, Unsupported> {
+        match choice {
+            None | Some(Value::Null) => Ok(Self::Auto),
+            Some(Value::String(choice)) => match choice.as_str() {
+                "auto" => Ok(Self::Auto),
+                "none" => Ok(Self::None),
+                "required" => Ok(Self::Required),
+                _ => Err(Unsupported("tool_choice")),
+            },
+            Some(named) => Self::named(named).ok_or(Unsupported("tool_choice")),
+        }
+    }
+
+    fn named(choice: &Value) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Named {
+            #[serde(rename = "type", default = "function_type")]
+            kind: String,
+            #[serde(deserialize_with = "from_object")]
+            function: NamedFunction,
+        }
+        #[derive(Deserialize)]
+        struct NamedFunction {
+            name: String,
+        }
+        choice.as_object()?;
+        let named: Named = serde_json::from_value(choice.clone()).ok()?;
+        (named.kind == "function").then_some(Self::Named(named.function.name))
+    }
+
+    pub(super) fn forces_call(&self) -> bool {
+        matches!(self, Self::Required | Self::Named(_))
+    }
+
+    fn validate(&self, tools: &[Tool]) -> Result<(), Unsupported> {
+        let callable = match self {
+            Self::Required => !tools.is_empty(),
+            Self::Named(name) => tools.iter().any(|tool| tool.is_named(name)),
+            Self::Auto | Self::None => true,
+        };
+        callable.then_some(()).ok_or(Unsupported("invalid_request"))
+    }
+}
+
+pub(super) struct RequestTools {
+    pub(super) choice: ToolChoice,
+    tools: Vec<Tool>,
+}
+
+impl RequestTools {
+    /// `None` when the request has no tools or `tool_choice` turns them off.
+    pub(super) fn parse(raw: &Map<String, Value>) -> Result<Option<Self>, Unsupported> {
+        let choice = ToolChoice::parse(raw.get("tool_choice"))?;
+        if raw
+            .get("parallel_tool_calls")
+            .is_some_and(|p| !p.is_boolean())
+        {
+            return Err(Unsupported("tool_choice"));
+        }
+        let tools: Vec<Tool> = match raw.get("tools") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(tools)) => tools
+                .iter()
+                .map(Tool::parse)
+                .collect::<Option<_>>()
+                .ok_or(Unsupported("tool_definition"))?,
+            Some(_) => return Err(Unsupported("invalid_request")),
+        };
+        choice.validate(&tools)?;
+        let forced = choice.forces_call();
+        if !tools.iter().all(|tool| tool.reproduced(forced)) {
+            return Err(Unsupported("tool_definition"));
+        }
+        let callable = !tools.is_empty() && choice != ToolChoice::None;
+        Ok(callable.then_some(Self { choice, tools }))
+    }
+
+    pub(super) fn strict(&self) -> bool {
+        self.tools
+            .iter()
+            .any(|tool| tool.function.strict == Some(true))
+    }
+
+    pub(super) fn json_schema_constraint(
+        &self,
+        parallel_tool_calls: bool,
+    ) -> Result<Option<Value>, Unsupported> {
+        let (items, chosen, definition_keys): (_, Vec<&Tool>, _) = match &self.choice {
+            ToolChoice::Named(name) => {
+                let tool = self
+                    .tools
+                    .iter()
+                    .find(|tool| tool.is_named(name))
+                    .ok_or(Unsupported("invalid_request"))?;
+                (tool.call_schema(), vec![tool], &DEFINITION_KEYS[..])
+            }
+            ToolChoice::Required => {
+                let any_of: Vec<Value> = self.tools.iter().map(Tool::call_schema).collect();
+                let items = json!({"type": "object", "anyOf": any_of});
+                (items, self.tools.iter().collect(), &DEFINITION_KEYS[..1])
+            }
+            ToolChoice::Auto | ToolChoice::None => return Ok(None),
+        };
+        let mut schema = json!({"type": "array", "minItems": 1, "items": items});
+        if !parallel_tool_calls {
+            schema["maxItems"] = json!(1);
+        }
+        for key in definition_keys {
+            let definitions = merged_definitions(&chosen, key)?;
+            if !definitions.is_empty() {
+                schema[*key] = Value::Object(definitions);
+            }
+        }
+        Ok(Some(schema))
+    }
+}
+
+fn merged_definitions(tools: &[&Tool], key: &str) -> Result<Map<String, Value>, Unsupported> {
+    let mut merged = Map::new();
+    let definitions = tools
+        .iter()
+        .filter_map(|tool| tool.definitions(key))
+        .flatten();
+    for (name, definition) in definitions {
+        match merged.get(name) {
+            Some(existing) if existing != definition => return Err(Unsupported("invalid_request")),
+            Some(_) => {}
+            None => {
+                merged.insert(name.clone(), definition.clone());
+            }
+        }
+    }
+    Ok(merged)
+}
+
+fn has_nested_definitions(schema: &Value) -> bool {
+    schema
+        .as_object()
+        .is_some_and(|root| root.values().any(contains_definitions))
+}
+
+fn contains_definitions(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            DEFINITION_KEYS.iter().any(|key| map.contains_key(*key))
+                || map.values().any(contains_definitions)
+        }
+        Value::Array(items) => items.iter().any(contains_definitions),
+        _ => false,
+    }
+}
+
+fn is_python_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::slice;
+
+    use super::*;
+
+    fn tool(name: &str, parameters: Value) -> Value {
+        json!({"type": "function", "function": {"name": name, "parameters": parameters}})
+    }
+
+    fn request(tools: &[Value], choice: Value) -> Result<Option<RequestTools>, Unsupported> {
+        let raw = json!({"tools": tools, "tool_choice": choice});
+        RequestTools::parse(raw.as_object().unwrap())
+    }
+
+    fn constraint(
+        tools: &[Value],
+        choice: Value,
+        parallel: bool,
+    ) -> Result<Option<Value>, Unsupported> {
+        request(tools, choice)?
+            .unwrap()
+            .json_schema_constraint(parallel)
+    }
+
+    #[test]
+    fn choices_parse_as_pydantic_validates_them() {
+        let parse = |choice: Value| ToolChoice::parse(Some(&choice));
+        assert_eq!(ToolChoice::parse(None), Ok(ToolChoice::Auto));
+        assert_eq!(parse(Value::Null), Ok(ToolChoice::Auto));
+        assert_eq!(parse(json!("required")), Ok(ToolChoice::Required));
+        assert_eq!(
+            parse(json!({"type": "function", "function": {"name": "f"}})),
+            Ok(ToolChoice::Named("f".into()))
+        );
+        assert_eq!(
+            parse(json!({"function": {"name": "f"}})),
+            Ok(ToolChoice::Named("f".into()))
+        );
+        for invalid in [
+            json!("Required"),
+            json!({"type": "custom", "function": {"name": "f"}}),
+            json!({"type": null, "function": {"name": "f"}}),
+            json!({"function": {}}),
+            json!({"function": ["f"]}),
+            json!(["function", {"name": "f"}]),
+            json!(1),
+        ] {
+            assert_eq!(
+                parse(invalid.clone()),
+                Err(Unsupported("tool_choice")),
+                "{invalid}"
+            );
+        }
+    }
+
+    /// The fields Pydantic types, and what this port does not reproduce.
+    #[test]
+    fn tools_parse_as_pydantic_validates_them() {
+        let reason = |tool: Value| request(&[tool], json!("auto")).err();
+        assert_eq!(reason(tool("f", Value::Null)), None);
+        assert_eq!(
+            reason(json!({"function": {"name": "f", "strict": true, "description": null}})),
+            None
+        );
+        for invalid in [
+            json!({"type": null, "function": {"name": "f"}}),
+            json!({"type": 1, "function": {"name": "f"}}),
+            json!({"function": {"name": 1}}),
+            json!({"function": ["f"]}),
+            json!(["function", {"name": "f"}]),
+            json!({"function": {"name": "f", "strict": "true"}}),
+            json!({"function": {"name": "f", "description": 1}}),
+            json!({"function": {"name": "f"}, "defer_loading": true}),
+            json!({"function": {"name": "f", "defer_loading": false}}),
+            json!({"function": {"name": "f", "parameters": {"type": "varchar"}}}),
+        ] {
+            assert_eq!(
+                reason(invalid.clone()),
+                Some(Unsupported("tool_definition")),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forced_call_needs_a_declared_tool() {
+        let tools = [tool("f", Value::Null)];
+        assert!(request(&tools, json!("required")).is_ok());
+        assert_eq!(
+            request(&[], json!("required")).err(),
+            Some(Unsupported("invalid_request"))
+        );
+        let named = |name: &str| json!({"type": "function", "function": {"name": name}});
+        assert!(request(&tools, named("f")).is_ok());
+        assert_eq!(
+            request(&tools, named("g")).err(),
+            Some(Unsupported("invalid_request"))
+        );
+        assert!(request(&[], json!("auto")).unwrap().is_none());
+        assert!(request(&tools, json!("none")).unwrap().is_none());
+    }
+
+    /// Expected values from `get_json_schema_constraint` in Python.
+    #[test]
+    fn constraints_match_get_json_schema_constraint() {
+        let city = json!({"type": "object", "properties": {"city": {"type": "string"}}});
+        let tools = [tool("weather", city.clone()), tool("time", json!({}))];
+        assert_eq!(
+            constraint(&tools, json!("required"), false).unwrap(),
+            Some(
+                json!({"type": "array", "minItems": 1, "items": {"type": "object", "anyOf": [
+                {"properties": {"name": {"type": "string", "enum": ["weather"]}, "parameters": city},
+                    "required": ["name", "parameters"]},
+                {"properties": {"name": {"type": "string", "enum": ["time"]},
+                    "parameters": {"type": "object", "properties": {}}},
+                    "required": ["name", "parameters"]},
+            ]}, "maxItems": 1})
+            )
+        );
+        let time = json!({"type": "function", "function": {"name": "time"}});
+        assert_eq!(
+            constraint(&tools, time, true).unwrap(),
+            Some(json!({"type": "array", "minItems": 1, "items": {
+                "properties": {"name": {"type": "string", "enum": ["time"]},
+                    "parameters": {"type": "object", "properties": {}}},
+                "required": ["name", "parameters"]}}))
+        );
+        assert_eq!(constraint(&tools, json!("auto"), true), Ok(None));
+    }
+
+    #[test]
+    fn falsy_parameters_take_the_empty_object_schema() {
+        let empty_object = json!({"type": "object", "properties": {}});
+        let city = json!({"type": "object", "properties": {"city": {"type": "string"}}});
+        for (tool, parameters) in [
+            (json!({"function": {"name": "f"}}), &empty_object),
+            (tool("f", Value::Null), &empty_object),
+            (tool("f", json!({})), &empty_object),
+            (tool("f", json!(false)), &empty_object),
+            (tool("f", json!(true)), &json!(true)),
+            (tool("f", city.clone()), &city),
+        ] {
+            let schema = constraint(slice::from_ref(&tool), json!("required"), true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                &schema["items"]["anyOf"][0]["properties"]["parameters"], parameters,
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn truthiness_follows_python() {
+        for falsy in [
+            json!(null),
+            json!(false),
+            json!(0),
+            json!(-0.0),
+            json!(""),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(!is_python_truthy(&falsy), "{falsy}");
+        }
+        for truthy in [
+            json!(true),
+            json!(1),
+            json!(0.5),
+            json!(" "),
+            json!([0]),
+            json!({"a": null}),
+        ] {
+            assert!(is_python_truthy(&truthy), "{truthy}");
+        }
+    }
+
+    /// A required choice merges only `$defs`; a named one keeps both keys of its tool.
+    #[test]
+    fn definitions_are_merged_as_python_merges_them() {
+        let with_defs = |name: &str, unit: &str| {
+            tool(
+                name,
+                json!({"type": "object", "$defs": {"unit": {"enum": [unit]}},
+                    "definitions": {"legacy": {"type": "string"}}}),
+            )
+        };
+        let same = [with_defs("a", "c"), with_defs("b", "c")];
+        let required = constraint(&same, json!("required"), true).unwrap().unwrap();
+        assert_eq!(required["$defs"], json!({"unit": {"enum": ["c"]}}));
+        assert!(required.get("definitions").is_none());
+        let named = json!({"type": "function", "function": {"name": "a"}});
+        let named = constraint(&same, named, true).unwrap().unwrap();
+        assert_eq!(named["definitions"], json!({"legacy": {"type": "string"}}));
+
+        let conflicting = [with_defs("a", "c"), with_defs("b", "f")];
+        assert_eq!(
+            constraint(&conflicting, json!("required"), true),
+            Err(Unsupported("invalid_request"))
+        );
+    }
+
+    #[test]
+    fn a_forced_call_refuses_definitions_to_hoist() {
+        let root = tool(
+            "f",
+            json!({"type": "object", "$defs": {"a": {"type": "string"}}}),
+        );
+        let nested = tool(
+            "f",
+            json!({"type": "object", "properties": {"x": {"$defs": {}}}}),
+        );
+        assert!(request(&[root], json!("required")).is_ok());
+        assert!(request(slice::from_ref(&nested), json!("auto")).is_ok());
+        assert_eq!(
+            request(&[nested], json!("required")).err(),
+            Some(Unsupported("tool_definition"))
+        );
+    }
+}
