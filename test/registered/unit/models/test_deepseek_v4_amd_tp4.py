@@ -89,6 +89,7 @@ def _layer(group):
     norm_weight = torch.ones(5120, device="cuda", dtype=torch.bfloat16)
     layer = SimpleNamespace(
         config=SimpleNamespace(model_type="deepseek_v41"),
+        boundary_reduction="rsv",
         dsa_enable_prefill_cp=False,
         hc_pre_from_prev_sublayer=False,
         hc_cfg=mhc.HcConfig(
