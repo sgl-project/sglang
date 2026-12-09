@@ -3,6 +3,10 @@ pages pending on it), so the host must have seen that forward end by then: a
 pipeline stage's received or skipped output, whose completion must be ordered
 after the local forward's done event (neither the scheduler's current stream nor
 the received outputs follow it), and a prebuilt step's inner idle forward.
+
+A skipped output carries nothing, so a linker load verdict that must reach every
+stage before that step is processed travels as a host message instead
+(SGLANG_ENABLE_PP_LINKER_HOST_VERDICT).
 """
 
 import contextlib
@@ -11,11 +15,15 @@ from collections import deque
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.managers import scheduler_pp_mixin
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_pp_mixin import PPBatchMetadata, SchedulerPPMixin
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -169,6 +177,250 @@ class TestReceivedOutputRetirement(CustomTestCase):
         self.assertIs(completion.stream, copy_stream)
         self.assertEqual(completion.after, [forward_done])
         self.assertEqual(stage.device_module.current.waited, [])
+
+
+class _Row:
+    """A request whose forward covers its linker boundary."""
+
+    def __init__(self, rid):
+        self.rid = rid
+        self.pp_linker_verdict_end = 4
+        self.extend_end = 8
+        self.pp_linker_verdict_pending = False
+        self.skip_radix_cache_insert = False
+        self.discard_output_reason = None
+
+    def request_discard(self, reason):
+        self.discard_output_reason = reason
+
+
+def _verdict_stage(pp_rank, pp_size, host_verdict=True):
+    stage = _Stage()
+    stage.enable_unified_cache_external_linker = True
+    stage.pp_group = SimpleNamespace(
+        is_first_rank=pp_rank == 0, is_last_rank=pp_rank == pp_size - 1
+    )
+    stage.topology = SimpleNamespace(pp_rank=pp_rank, pp_size=pp_size)
+    stage.tree_cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    stage.chunked_req = None
+    stage.future_map = SimpleNamespace(stash=lambda *args: None)
+    stage._pp_verdict_send_work = []
+    if host_verdict:
+        stage._pp_linker_host_verdict = True
+        stage._pp_linker_failed_rids = set()
+        stage._pp_linker_verdict_send_work = deque()
+    stage.sent, stage.inbox, stage.committed = [], deque(), []
+
+    def send(data, async_send=False, tag=0):
+        stage.sent.append((data, async_send, tag))
+        return [f"send{len(stage.sent)}"]
+
+    stage._pp_send_pyobj_to_next_stage = send
+    stage._pp_recv_pyobj_from_prev_stage = lambda tag=0: stage.inbox.popleft()[tag]
+    stage._pp_commit_comm_work = lambda work: stage.committed.append(list(work))
+    return stage
+
+
+def _launch_verdict_batch(stage, rows, failed_here=(), failed_earlier=()):
+    """Launch a batch whose rows all cover their boundary; the stages before
+    this one reported ``failed_earlier`` and this one's loads ``failed_here``."""
+    stage.forward_stream_ctx = stage.device_module.stream(_Stream("forward"))
+    stage._pp_wait_forward_dependencies = lambda: None
+    result = GenerationBatchResult(
+        next_token_ids=torch.zeros(len(rows), dtype=torch.int64),
+        pp_failed_load_rids=tuple(failed_here),
+        pp_hidden_states_proxy_tensors=PPProxyTensors({}),
+    )
+    stage.run_batch = lambda batch, pp_proxy_tensors: result
+    batch = SimpleNamespace(
+        reqs=rows,
+        forward_mode=ForwardMode.EXTEND,
+        chunked_req=None,
+        prefix_lens=[0] * len(rows),
+        extend_lens=[8] * len(rows),
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+        return_logprob=False,
+        req_pool_indices=None,
+    )
+    proxy = None
+    if not stage.pp_group.is_first_rank:
+        layout = scheduler_pp_mixin._pp_batch_layout(
+            batch, stage._pp_layout_launch_seq + 1
+        )
+        proxy = PPProxyTensors(
+            {
+                scheduler_pp_mixin._PP_BATCH_LAYOUT_KEY: layout,
+                scheduler_pp_mixin._PP_FAILED_LOAD_KEY: tuple(failed_earlier),
+            }
+        )
+    mb_metadata, outputs = [None], deque()
+    with mock.patch.object(scheduler_pp_mixin, "set_time_batch"):
+        stage._pp_launch_batch(0, batch, proxy, mb_metadata, outputs)
+    return batch, mb_metadata[0], result, outputs
+
+
+def _unchanged(rows):
+    return all(
+        row.discard_output_reason is None and not row.skip_radix_cache_insert
+        for row in rows
+    )
+
+
+class TestLinkerHostVerdict(CustomTestCase):
+    def _recv(self, stage, meta):
+        with mock.patch.object(
+            scheduler_pp_mixin, "get_parallel", return_value=stage.topology
+        ):
+            stage._pp_recv_linker_host_verdict(meta)
+
+    def test_last_stage_sends_every_stages_failures_when_it_launches(self):
+        stage = _verdict_stage(pp_rank=2, pp_size=3)
+        rows = [_Row("a"), _Row("b"), _Row("c")]
+        _, meta, _, outputs = _launch_verdict_batch(
+            stage, rows, failed_here=["b"], failed_earlier=["a"]
+        )
+        tag = scheduler_pp_mixin._LINKER_VERDICT_TAG
+        self.assertEqual(stage.sent, [([1, ("a", "b")], True, tag)])
+        self.assertEqual(
+            (meta.linker_verdict_seq, meta.linker_failed_rids), (1, ("a", "b"))
+        )
+        # The send is waited for only once the first stage has received it.
+        self.assertEqual(list(stage._pp_linker_verdict_send_work), [["send1"]])
+        self.assertEqual(stage.committed, [])
+        # The output no longer carries the verdict.
+        ((_, output),) = outputs
+        self.assertNotIn(scheduler_pp_mixin._PP_FAILED_LOAD_KEY, output.tensors)
+        # Known failures only hold back sends; the verdict is applied later.
+        self.assertEqual(stage._pp_linker_failed_rids, {"a", "b"})
+        self.assertTrue(_unchanged(rows))
+        # The next verdict batch takes the next number.
+        _, meta, _, _ = _launch_verdict_batch(stage, [_Row("d")])
+        self.assertEqual(stage.sent[-1], ([2, ()], True, tag))
+        self.assertEqual(meta.linker_verdict_seq, 2)
+
+    def test_earlier_stage_numbers_the_batch_and_passes_failures_forward(self):
+        stage = _verdict_stage(pp_rank=1, pp_size=3)
+        rows = [_Row("a"), _Row("b")]
+        _, meta, result, _ = _launch_verdict_batch(
+            stage, rows, failed_here=["b"], failed_earlier=["a"]
+        )
+        self.assertEqual(stage.sent, [])
+        # Not the verdict yet: later stages may fail more rows.
+        self.assertEqual((meta.linker_verdict_seq, meta.linker_failed_rids), (1, ()))
+        self.assertEqual(stage._pp_linker_failed_rids, {"a", "b"})
+        self.assertEqual(
+            result.pp_hidden_states_proxy_tensors.tensors[
+                scheduler_pp_mixin._PP_FAILED_LOAD_KEY
+            ],
+            ("a", "b"),
+        )
+        self.assertTrue(_unchanged(rows))
+
+    def test_switch_off_keeps_the_verdict_on_the_output(self):
+        stage = _verdict_stage(pp_rank=1, pp_size=2, host_verdict=False)
+        rows = [_Row("a"), _Row("b")]
+        batch, meta, _, outputs = _launch_verdict_batch(stage, rows, failed_here=["b"])
+        self.assertEqual(stage.sent, [])
+        self.assertEqual((meta.linker_verdict_seq, meta.linker_failed_rids), (0, ()))
+        ((_, output),) = outputs
+        self.assertEqual(output.tensors[scheduler_pp_mixin._PP_FAILED_LOAD_KEY], ("b",))
+        # Preparing the received output applies it.
+        rows[0].pp_linker_verdict_pending = True
+        stage._pp_prep_batch_result(batch, meta, output)
+        self.assertIsNotNone(rows[1].discard_output_reason)
+        self.assertIsNone(rows[0].discard_output_reason)
+        self.assertFalse(rows[0].pp_linker_verdict_pending)
+
+    def test_verdict_is_passed_on_to_every_stage_but_the_last(self):
+        tag = scheduler_pp_mixin._LINKER_VERDICT_TAG
+        for pp_rank, relays in ((0, True), (1, True), (2, False)):
+            with self.subTest(pp_rank=pp_rank):
+                stage = _verdict_stage(pp_rank, pp_size=4)
+                meta = PPBatchMetadata(
+                    can_run_cuda_graph=False, linker_load_reqs=(), linker_verdict_seq=3
+                )
+                stage.inbox.append({tag: [3, ("a",)]})
+                self._recv(stage, meta)
+                self.assertEqual(meta.linker_failed_rids, ("a",))
+                self.assertEqual(
+                    stage.sent, [([3, ("a",)], True, tag)] if relays else []
+                )
+                # Waited for with this iteration's requests.
+                self.assertEqual(
+                    stage._pp_verdict_send_work, ["send1"] if relays else []
+                )
+
+    def test_verdict_for_another_launch_fails_loudly(self):
+        stage = _verdict_stage(pp_rank=0, pp_size=2)
+        meta = PPBatchMetadata(
+            can_run_cuda_graph=False, linker_load_reqs=(), linker_verdict_seq=3
+        )
+        stage.inbox.append({scheduler_pp_mixin._LINKER_VERDICT_TAG: [4, ()]})
+        with self.assertRaisesRegex(RuntimeError, "received #4.*expects #3"):
+            self._recv(stage, meta)
+
+    def test_each_stage_takes_the_verdict_where_it_cannot_stall_another(self):
+        tag = scheduler_pp_mixin._LINKER_VERDICT_TAG
+        row = _Row("a")
+        row.pp_linker_verdict_pending = True
+
+        def stage_with_a_launched_verdict_batch(pp_rank):
+            stage = _verdict_stage(pp_rank, pp_size=3)
+            meta = PPBatchMetadata(
+                can_run_cuda_graph=False, linker_load_reqs=(row,), linker_verdict_seq=1
+            )
+            stage.mbs = [SimpleNamespace(reqs=[row]), None]
+            stage.mb_metadata = [meta, None]
+            return stage, meta
+
+        # A middle stage: at the start of the iteration, behind the requests.
+        stage, meta = stage_with_a_launched_verdict_batch(1)
+        stage.inbox.append({tag: [1, ("a",)]})
+        with mock.patch.object(
+            scheduler_pp_mixin, "get_parallel", return_value=stage.topology
+        ):
+            self.assertIs(stage._pp_take_linker_host_verdict(0), meta)
+        self.assertEqual(meta.linker_failed_rids, ("a",))
+        self.assertFalse(stage.inbox)
+        # No batch in the slot, or one without a verdict: nothing to take.
+        self.assertIsNone(stage._pp_take_linker_host_verdict(1))
+        meta.linker_load_reqs = None
+        self.assertIsNone(stage._pp_take_linker_host_verdict(0))
+
+        # The last stage has it already; by now the first stage received its
+        # send, which is only then waited for.
+        stage, meta = stage_with_a_launched_verdict_batch(2)
+        meta.linker_failed_rids = ("a",)
+        stage._pp_linker_verdict_send_work.append(["send1"])
+        self.assertIs(stage._pp_take_linker_host_verdict(0), meta)
+        self.assertEqual(stage.committed, [["send1"]])
+
+        # The first stage: not before the result, the only wait on the last stage.
+        stage, meta = stage_with_a_launched_verdict_batch(0)
+        stage.inbox.append({tag: [1, ("a",)]})
+        self.assertIs(stage._pp_take_linker_host_verdict(0), meta)
+        self.assertEqual(len(stage.inbox), 1)
+        stage._pp_linker_failed_rids = {"a", "other"}
+        with mock.patch.object(
+            scheduler_pp_mixin, "get_parallel", return_value=stage.topology
+        ):
+            stage._pp_apply_linker_host_verdict(stage.mbs[0], meta)
+        self.assertFalse(stage.inbox)
+        self.assertEqual(row.discard_output_reason.status_code, 503)
+        self.assertTrue(row.skip_radix_cache_insert)
+        self.assertFalse(row.pp_linker_verdict_pending)
+        # Applied: the request's own state stops its sends from here on.
+        self.assertEqual(stage._pp_linker_failed_rids, {"other"})
+
+    def test_received_output_does_not_apply_a_host_verdict(self):
+        stage = _verdict_stage(pp_rank=1, pp_size=2)
+        row = _Row("a")
+        batch, meta, _, outputs = _launch_verdict_batch(stage, [row], failed_here=["a"])
+        row.pp_linker_verdict_pending = True
+        stage._pp_prep_batch_result(batch, meta, outputs[0][1])
+        # The loop applies it right before it processes the result.
+        self.assertTrue(row.pp_linker_verdict_pending)
+        self.assertTrue(_unchanged([row]))
 
 
 class TestPrebuiltInnerForward(CustomTestCase):

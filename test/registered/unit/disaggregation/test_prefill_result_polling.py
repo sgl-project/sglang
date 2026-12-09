@@ -1321,6 +1321,87 @@ class TestPPPrefillEarlySend(CustomTestCase):
                     state_type in _PP_PD_EARLY_SEND_STATE_TYPES,
                 )
 
+    def test_gate_admits_the_external_linker_only_with_host_verdicts(self):
+        """A linker load's verdict rides the output unless the stages agreed to
+        send it as a host message; only then may a last chunk leave early."""
+        self.enterContext(
+            published_topology(
+                pp_size=2,
+                disaggregation_transfer_backend="mooncake",
+                disaggregation_decode_allocation_policy="early",
+            )
+        )
+        for linker, host_verdict in (
+            (False, False),
+            (True, False),
+            (True, True),
+        ):
+            with self.subTest(linker=linker, host_verdict=host_verdict):
+                stage = _PPEarlySendScheduler(is_last_rank=False)
+                stage.tree_cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+                stage.disagg_prefill_bootstrap_queue = SimpleNamespace(
+                    kv_manager=SimpleNamespace(
+                        is_mla_backend=False, kv_args=SimpleNamespace(state_types=[])
+                    )
+                )
+                stage.kv_checksum_computer = None
+                stage.enable_staging = False
+                stage.enable_unified_cache_external_linker = linker
+                stage._pp_linker_host_verdict = host_verdict
+                stage.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
+                self.assertEqual(
+                    stage._pp_pd_early_send_enabled(), not linker or host_verdict
+                )
+
+    def test_row_this_stage_knows_failed_its_linker_load_is_not_sent_early(self):
+        """A stage holds back the last chunk of a row whose load failed on it or
+        an earlier stage, before the verdict is applied; the last stage knows
+        every failure, so decode never completes such a row. The other rows of
+        the batch, and the row's own state, are untouched."""
+        self.enterContext(published_topology(pp_size=3))
+        for is_last_rank in (False, True):
+            with self.subTest(is_last_rank=is_last_rank):
+                stage = _PPEarlySendScheduler(is_last_rank=is_last_rank)
+                stage._pp_linker_failed_rids = {"failed"}
+                failed, landed = _early_req("failed", 1), _early_req("landed", 2)
+                stage._pp_pd_early_send_last_chunks(
+                    _launched([failed, landed], 5), _sampled(3, 4), _ForwardEvent()
+                )
+                stage._pp_pd_flush_early_sends(block_upto_forward_iter=5)
+                self.assertEqual([sent[0] for sent in stage.sent], ["landed"])
+                self.assertEqual(stage.disagg_prefill_early_sent_rids, {"landed"})
+                self.assertIsNone(failed.discard_output_reason)
+                self.assertIsNone(failed.to_finish)
+
+    def test_failed_verdict_chunk_holds_back_a_later_last_chunk(self):
+        """A chunked request's next chunk may run ahead of its verdict. If that
+        is its last chunk, the failure the stage saw at the verdict chunk still
+        holds it back, though this batch carries no verdict of its own."""
+        self.enterContext(published_topology(pp_size=2))
+        last = _PPEarlySendScheduler(is_last_rank=True)
+        last._pp_linker_failed_rids = set()
+        req = _early_req("chunked", 1, extend_end=4)
+        # The verdict chunk: launched, its load failed, not the last chunk.
+        last._pp_linker_failed_rids.update(["chunked"])
+        last._pp_pd_early_send_last_chunks(
+            _launched([req], 5, chunked_req=req), _sampled(3), _ForwardEvent()
+        )
+        # Its last chunk, launched before the verdict is applied.
+        req.extend_end = 8
+        last._pp_pd_early_send_last_chunks(
+            _launched([req], 6), _sampled(3), _ForwardEvent()
+        )
+        last._pp_pd_flush_early_sends(block_upto_forward_iter=6)
+        self.assertEqual(last.sent, [])
+        # Once the verdict is applied the rid leaves the set; a row that loaded
+        # goes out with its first token.
+        last._pp_linker_failed_rids.discard("chunked")
+        last._pp_pd_early_send_last_chunks(
+            _launched([req], 7), _sampled(3), _ForwardEvent()
+        )
+        last._pp_pd_flush_early_sends(block_upto_forward_iter=7)
+        self.assertEqual([sent[0] for sent in last.sent], ["chunked"])
+
     def test_flush_before_a_result_waits_only_for_that_results_forward(self):
         # The result of forward 5 is next: its sends must go out first, while the
         # later forward 6 stays queued on the GPU instead of being waited for.

@@ -157,5 +157,75 @@ class TestPPOutputSkipWhileCapturingRoutedExperts(CustomTestCase):
                     )
 
 
+class TestPPOutputSkipWithLinkerVerdict(CustomTestCase):
+    def setUp(self):
+        self.enterContext(envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.override(True))
+        features = SimpleNamespace(enable_return_routed_experts=False)
+        self.enterContext(
+            mock.patch.object(
+                pp_mod, "get_exec", return_value=SimpleNamespace(features=features)
+            )
+        )
+        self.verdict_chunk = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            reqs=[object()],
+            pp_linker_load=True,
+            contains_last_prefill_chunk=False,
+            return_logprob=False,
+        )
+
+    def test_verdict_chunk_keeps_its_output_message_unless_a_host_message_has_it(self):
+        """The output message carries a linker load verdict to every stage; a
+        verdict sent as a host message leaves a middle chunk nothing to carry."""
+        self.assertFalse(pp_mod._pp_can_skip_output_comm(self.verdict_chunk))
+        self.assertFalse(pp_mod._pp_can_skip_output_comm(self.verdict_chunk, False))
+        self.assertTrue(pp_mod._pp_can_skip_output_comm(self.verdict_chunk, True))
+
+    def test_both_ends_of_the_exchange_decide_from_the_stages_agreement(self):
+        """The last stage sends, and every stage receives, a verdict chunk's
+        output exactly when the stages did not agree on host verdicts."""
+        for host_verdict in (False, True):
+            with self.subTest(host_verdict=host_verdict):
+                stage = SchedulerPPMixin()
+                stage._pp_linker_host_verdict = host_verdict
+                stage.pp_group = SimpleNamespace(is_last_rank=True)
+                sent = []
+                stage._pp_send_dict_to_next_stage = lambda tensors, **kwargs: (
+                    sent.append(tensors) or []
+                )
+                stage._pp_send_output_to_next_stage(
+                    0,
+                    [self.verdict_chunk],
+                    deque([(None, SimpleNamespace(tensors={}))]),
+                    None,
+                )
+                self.assertEqual(len(sent), 0 if host_verdict else 1)
+
+                received, skipped = [], []
+                stage.copy_stream = SimpleNamespace(wait_stream=lambda stream: None)
+                stage.copy_stream_ctx = nullcontext()
+                stage.schedule_stream = None
+                stage._pp_recv_dict_from_prev_stage = lambda: (
+                    received.append(1) or ({}, None)
+                )
+                stage._pp_prep_batch_result = lambda *args: SimpleNamespace(
+                    logits_output=None
+                )
+                stage._pp_result_done_event = lambda meta: None
+                stage._pp_make_skip_output_result = lambda *args: (
+                    skipped.append(1) or (None, None, None)
+                )
+                stage._pp_send_output_to_next_stage = lambda *args: []
+                with published_topology(
+                    role="scheduler", ranks={"world_rank": 0}, pp_size=2
+                ):
+                    stage._pp_send_recv_and_preprocess_output_tensors(
+                        0, 0, [self.verdict_chunk], [None], deque(), None
+                    )
+                self.assertEqual(
+                    (len(received), len(skipped)), (0, 1) if host_verdict else (1, 0)
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

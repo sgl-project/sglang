@@ -310,6 +310,7 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
                     sched.init_pp_loop_state = Mock()
                     sched.pp_loop_size = 1
                     sched.pp_group = SimpleNamespace(cpu_group=object())
+                    sched.enable_unified_cache_external_linker = False
                     sched.increment_scheduler_iterations = Mock(
                         side_effect=StopIteration
                     )
@@ -336,6 +337,53 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
 
                     all_gather.assert_called_once()
                     self.assertEqual(sched.disagg_prefill_early_send_on, all(votes))
+
+    def test_linker_host_verdict_needs_every_stages_vote(self):
+        """With the external linker every stage votes, switch on or off, before
+        the early-send vote; one stage against keeps the verdict on the output."""
+        for votes in ((False, True), (True, True), (False, False)):
+            for local_vote in votes:
+                with self.subTest(votes=votes, local_vote=local_vote):
+                    sched = Scheduler.__new__(Scheduler)
+                    sched.init_pp_loop_state = Mock()
+                    sched.pp_loop_size = 1
+                    sched.pp_group = SimpleNamespace(cpu_group=object())
+                    sched.enable_unified_cache_external_linker = True
+                    sched.increment_scheduler_iterations = Mock(
+                        side_effect=StopIteration
+                    )
+                    agreed_at_early_send_vote = []
+
+                    def early_send_enabled():
+                        agreed_at_early_send_vote.append(sched._pp_linker_host_verdict)
+                        return False
+
+                    sched._pp_pd_early_send_enabled = early_send_enabled
+                    gathered_votes = []
+
+                    def gather(gathered, vote, *, group):
+                        self.assertIs(group, sched.pp_group.cpu_group)
+                        gathered_votes.append(vote)
+                        # The linker vote comes first.
+                        gathered[:] = (
+                            votes if len(gathered_votes) == 1 else (False,) * 2
+                        )
+
+                    with (
+                        envs.SGLANG_ENABLE_PP_LINKER_HOST_VERDICT.override(local_vote),
+                        patch(
+                            "torch.distributed.all_gather_object", side_effect=gather
+                        ),
+                        self.assertRaises(StopIteration),
+                    ):
+                        sched.event_loop_pp_disagg_prefill()
+
+                    self.assertEqual(gathered_votes, [local_vote, False])
+                    self.assertEqual(sched._pp_linker_host_verdict, all(votes))
+                    self.assertEqual(agreed_at_early_send_vote, [all(votes)])
+                    self.assertIsInstance(
+                        sched._pp_linker_failed_rids, set if all(votes) else frozenset
+                    )
 
 
 class _SendBookkeeping(CommonKVManager):
