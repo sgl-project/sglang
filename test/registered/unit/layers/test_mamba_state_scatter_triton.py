@@ -12,12 +12,10 @@ register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 import unittest
-from unittest import mock
 
 import torch
 
 try:
-    import sglang.kernels.ops.mamba.mamba_state_scatter_triton as scatter_module
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         _conv_multi_eligible,
         _require_entry_contiguous_dst,
@@ -29,7 +27,6 @@ try:
 
     _FUSED_IMPORT_ERROR = None
 except Exception as e:  # pragma: no cover
-    scatter_module = None
     _require_entry_contiguous_dst = None
     fused_conv_window_scatter_multi = None
     fused_conv_window_scatter_with_mask = None
@@ -37,7 +34,6 @@ except Exception as e:  # pragma: no cover
     scatter_mamba_states_after_mtp_verify = None
     _FUSED_IMPORT_ERROR = e
 
-from sglang.srt.environ import envs
 from sglang.srt.mem_cache.layout.token_major import (
     build_mamba_entry_views,
     mamba_entry_bytes,
@@ -282,15 +278,9 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
                 results = []
                 for raw in (False, True):
                     dst = before.clone()
-                    with (
-                        mock.patch.object(scatter_module, "_RAW_INDICES", raw),
-                        envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.override(
-                            True
-                        ),
-                    ):
-                        fused_conv_window_scatter_with_mask(
-                            dst, src, dst_idx.to(dst_dtype), step, src_rows
-                        )
+                    fused_conv_window_scatter_with_mask(
+                        dst, src, dst_idx.to(dst_dtype), step, src_rows, raw_indices=raw
+                    )
                     results.append(dst)
                 self.assertFalse(torch.equal(results[0], before))
                 self.assertTrue(torch.equal(results[0], results[1]))
