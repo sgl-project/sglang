@@ -325,13 +325,13 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         backend = object.__new__(GDNAttnBackend)
         backend.device = "cpu"
         backend.kernel_dispatcher = SimpleNamespace(
-            extend_uses_state_checkpoints=True,
-            extend_kernel=SimpleNamespace(wants_int64_query_start_loc=False),
+            extend_uses_state_checkpoints=True, extend_kernel=None
         )
         metadata = SimpleNamespace(has_mamba_track_mask=True, track_ssm_h_src=None)
         forward_batch = SimpleNamespace(
-            forward_mode=ForwardMode.DECODE,
-            logical_forward_mode=ForwardMode.DECODE,
+            forward_mode=SimpleNamespace(
+                is_target_verify=lambda: False, is_extend=lambda: False
+            ),
             multi_item_delimiter_indices=None,
             mamba_track_mask=torch.tensor([True]),
             mamba_track_indices=torch.tensor([7]),
@@ -347,9 +347,7 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
 
     def test_mixed_dp_relabeled_decode_skips_query_start_loc_i64(self):
         backend = object.__new__(GDNAttnBackend)
-        backend.kernel_dispatcher = SimpleNamespace(
-            extend_kernel=SimpleNamespace(wants_int64_query_start_loc=True)
-        )
+        backend._extend_wants_int64_query_start_loc = True
         backend.forward_metadata = SimpleNamespace(
             query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
             query_start_loc_i64=None,
@@ -374,9 +372,7 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         """Out-of-graph metadata init must accept the decode-graph replay view,
         which carries no logical_forward_mode."""
         backend = object.__new__(GDNAttnBackend)
-        backend.kernel_dispatcher = SimpleNamespace(
-            extend_kernel=SimpleNamespace(wants_int64_query_start_loc=True)
-        )
+        backend._extend_wants_int64_query_start_loc = True
         forward_batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             seq_lens_sum=5,

@@ -646,6 +646,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     requires_contiguous_prefill_state: bool = True
     kernel_prefill_metadata = None
     _verify_conv_cuda: bool = False
+    _extend_wants_int64_query_start_loc: bool = False
 
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
     # forward_extend then runs the graph-safe chain on these static tables.
@@ -688,6 +689,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
         validate_gdn_mis_backend(backends.prefill)
         self.linear_attn_backends = backends
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        extend_kernel = self.kernel_dispatcher.extend_kernel
+        self._extend_wants_int64_query_start_loc = (
+            extend_kernel is not None and extend_kernel.wants_int64_query_start_loc
+        )
         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -921,10 +926,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
         )
 
     def _maybe_populate_query_start_loc_i64(self, forward_batch: ForwardBatch) -> None:
-        extend_kernel = self.kernel_dispatcher.extend_kernel
         if (
-            extend_kernel is not None
-            and extend_kernel.wants_int64_query_start_loc
+            self._extend_wants_int64_query_start_loc
             and forward_batch.logical_forward_mode.is_extend_without_speculative()
         ):
             self.forward_metadata.query_start_loc_i64 = (
@@ -1590,16 +1593,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
-            verify_conv_out = self._verify_conv_cuda_or_none(
-                layer,
-                mixed_qkv,
-                conv_states,
-                intermediate_conv_window_cache,
-                cache_indices[:batch_size],
-                intermediate_state_indices[:batch_size],
-                draft_token_num,
-                retrieve_next_token,
-            )
+            verify_conv_out = None
+            if self._verify_conv_cuda:
+                verify_conv_out = self._verify_conv_cuda_or_none(
+                    layer,
+                    mixed_qkv,
+                    conv_states,
+                    intermediate_conv_window_cache,
+                    cache_indices[:batch_size],
+                    intermediate_state_indices[:batch_size],
+                    draft_token_num,
+                    retrieve_next_token,
+                )
             if verify_conv_out is not None:
                 mixed_qkv = verify_conv_out
             else:
@@ -1836,8 +1841,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
         retrieve_next_token: Optional[torch.Tensor],
     ) -> Optional[torch.Tensor]:
         """The target-verify conv by the CUDA kernel, or None where it does not apply."""
-        if not self._verify_conv_cuda:
-            return None
         from sglang.kernels.ops.mamba.gdn_verify_conv import (
             gdn_verify_conv,
             gdn_verify_conv_supported,

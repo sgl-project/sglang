@@ -1009,14 +1009,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         packed_verify = False
         strided_verify_qkv = False
         if forward_batch.forward_mode.is_target_verify():
-            from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
             from sglang.srt.model_executor.forward_context import get_attn_backend
 
             backend = get_attn_backend()
             backend = getattr(backend, "linear_attn_backend", backend)
             packed_verify = getattr(backend, "supports_packed_verify", False)
-            if isinstance(backend, GDNAttnBackend):
-                strided_verify_qkv = backend._use_strided_target_verify_qkv
+            if self._gdn_verify_proj_views:
+                from sglang.srt.layers.attention.linear.gdn_backend import (
+                    GDNAttnBackend,
+                )
+
+                strided_verify_qkv = (
+                    isinstance(backend, GDNAttnBackend)
+                    and backend._use_strided_target_verify_qkv
+                )
         use_fused_proj_conv = (
             _gdn_decode_fused_proj_conv
             and (forward_batch.forward_mode.is_decode() or packed_verify)
@@ -1044,11 +1050,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # when the backend accepts strided QKV (DP-relabeled decode runs decode).
             use_strided_prefill_z = (_is_cuda or _is_hip) and (
                 forward_batch.logical_forward_mode.is_extend_without_speculative()
-                or (
-                    self._gdn_verify_proj_views
-                    and forward_batch.forward_mode.is_target_verify()
-                    and strided_verify_qkv
-                )
+                or strided_verify_qkv
             )
             split_fn = (
                 qwen3_5_gdn_prefill_projection_views
