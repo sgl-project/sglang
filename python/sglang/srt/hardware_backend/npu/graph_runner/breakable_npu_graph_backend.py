@@ -30,7 +30,7 @@ from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_ascend_ops_config
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
 )
-from sglang.srt.runtime_context import get_flags
+from sglang.srt.runtime_context import get_flags, get_forward
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
@@ -70,4 +70,21 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
                 "breakable NPU prefill graph requires ascend_ops prefill=allgather; "
                 "alltoallv reads live expert counts from the host, which capture "
                 "cannot do"
+            )
+
+    def capture_one(
+        self,
+        shape_key: ShapeKey,
+        forward_fn: Callable[[], Any],
+        capture_inputs: Optional[Any] = None,
+        post_warmup_hook: Optional[Callable[[], None]] = None,
+    ) -> None:
+        # Every TP rank runs the same capture bucket; publish that layout so
+        # ascend_ops skips the host row-count exchange a captured graph cannot hold.
+        with get_forward().scoped(ascend_allgather_capture_uniform=True):
+            super().capture_one(
+                shape_key,
+                forward_fn,
+                capture_inputs=capture_inputs,
+                post_warmup_hook=post_warmup_hook,
             )

@@ -57,6 +57,7 @@ def _fake_batch(prefix_lens, extend_lens):
         extend_prefix_lens_cpu=list(prefix_lens),
         extend_seq_lens_cpu=list(extend_lens),
         forward_mode=ForwardMode.EXTEND,
+        input_ids=torch.zeros(sum(extend_lens), dtype=torch.int64),
         seq_lens=torch.tensor(
             [p + e for p, e in zip(prefix_lens, extend_lens)], dtype=torch.int32
         ),

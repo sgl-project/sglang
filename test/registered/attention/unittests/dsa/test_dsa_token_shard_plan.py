@@ -277,10 +277,11 @@ class TestTokenShardRefusesScatteredInput(CustomTestCase):
         self.assertIsNone(self._plan(input_scattered=True))
 
 
-class TestTokenShardRefusesDpMaxLenPadding(CustomTestCase):
-    """Attention-DP MAX_LEN pads a rank to the widest DP rank. The plan is cut
-    from real extend lengths, so a wider batch would trip the redistribute's
-    width assert after the indexer had already kept only its local top-k."""
+class TestTokenShardCoversDpMaxLenPadding(CustomTestCase):
+    """Attention-DP MAX_LEN pads a rank to the widest DP rank, past the real
+    extend lengths. ``total_rows_floor`` cuts the plan's rows to cover the
+    padded width, so the plan stays ON and the redistribute's width assert
+    holds: ``num_tokens_pad`` is never below the batch's row count."""
 
     def _plan(self, num_rows):
         batch = types.SimpleNamespace(
@@ -299,8 +300,10 @@ class TestTokenShardRefusesDpMaxLenPadding(CustomTestCase):
         # SUM_LEN pads only to a multiple of attn_tp_size: 1000 -> 1008.
         self.assertIsNotNone(self._plan(num_rows=1008))
 
-    def test_max_len_padding_is_refused(self):
-        self.assertIsNone(self._plan(num_rows=2000))
+    def test_max_len_padding_is_planned(self):
+        plan = self._plan(num_rows=2000)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.num_tokens_pad, 2000)
 
 
 class _ScriptedAllToAllGroup:

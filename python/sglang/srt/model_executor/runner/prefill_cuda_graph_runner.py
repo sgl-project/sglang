@@ -1811,12 +1811,25 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if self.max_context_size is not None or self.max_seq_len is not None
             else None
         )
+        # PP transfer drops extend_prefix_lens_cpu; derive the total prefix so
+        # the MHA-companion guard below still routes prefix batches to eager.
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        if (
+            not prefix_lens
+            and self._captured_mha_companion
+            and not forward_batch.forward_mode.is_target_verify()
+        ):
+            prefix_total = sum(forward_batch.seq_lens_cpu) - sum(
+                forward_batch.extend_seq_lens_cpu
+            )
+            if prefix_total > 0:
+                prefix_lens = [prefix_total]
         if not self.can_replay_locally(
             batch_size=forward_batch.batch_size,
             num_tokens=len(forward_batch.input_ids),
             input_embeds=forward_batch.input_embeds,
             replace_embeds=forward_batch.replace_embeds,
-            prefix_lens=forward_batch.extend_prefix_lens_cpu,
+            prefix_lens=prefix_lens,
             is_target_verify=forward_batch.forward_mode.is_target_verify(),
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             return_logprob=forward_batch.return_logprob,

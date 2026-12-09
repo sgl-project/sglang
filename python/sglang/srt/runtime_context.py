@@ -795,6 +795,9 @@ class ForwardFlags:
         # One-shot NPU router contract: TopK emits valid, distinct expert ids on
         # every row (including zero-weight padded rows). Consumed by ascend_ops.
         "npu_moe_valid_topk_ids": False,
+        # Capture-time uniform-bucket layout: the breakable NPU graph backend
+        # sets it around capture; the dispatcher derives rows from live input.
+        "ascend_allgather_capture_uniform": False,
         # The batch of the current model forward, published by ModelRunner so
         # the EP dispatcher can derive an Ascend allgather row layout lazily.
         "forward_batch": None,
