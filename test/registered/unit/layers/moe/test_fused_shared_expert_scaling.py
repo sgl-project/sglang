@@ -474,11 +474,8 @@ class TestFusedSharedExpertScaling(CustomTestCase):
 
 
 class TestKtRoutedScaling(CustomTestCase):
-    """KTEPWrapperMethod runs the wrapped method on the GPU experts and adds the
-    kt_kernel CPU experts' sum. On CUDA the GPU runner applies the routed scale
-    (or top-k folds it into the weights); the CPU experts never do. Models then
-    multiplied the combined output again under KT, so the GPU experts carried the
-    scale twice. The wrapper now scales its CPU part to match the GPU runner."""
+    """KTEPWrapperMethod scales the CPU experts' sum the way the wrapped GPU
+    method scales its own output, so models need no KT special case."""
 
     ROUTED_SCALING_FACTOR = 2.5
     NUM_GPU_EXPERTS = 4
@@ -560,8 +557,7 @@ class TestKtRoutedScaling(CustomTestCase):
         )
 
     def test_ct_nvfp4_cutlass_applies_the_scale_unless_topk_fused(self):
-        """The wrapper assumes the GPU runner scales; this CUTLASS path never
-        did, so compressed-tensors NVFP4 routed experts were left unscaled."""
+        """The CUTLASS runner scales exactly when top-k did not fold the factor."""
         from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4_moe import (
             CompressedTensorsW4A4Nvfp4MoE,
         )
@@ -597,9 +593,8 @@ class TestKtRoutedScaling(CustomTestCase):
                 self.assertIs(quant_info.apply_routed_scaling_factor, not fused_in_topk)
 
     def test_ct_nvfp4_cutlass_folds_the_scale_into_topk(self):
-        """Like ModelOpt NVFP4 on the same CUTLASS kernel, compressed-tensors
-        NVFP4 scales the top-k weights. A2A model epilogues read that from the
-        top-k config, so a runner-side multiply would be applied twice."""
+        """On CUTLASS, compressed-tensors NVFP4 folds the factor into top-k, as
+        ModelOpt NVFP4 does, so A2A model epilogues do not apply it again."""
         from sglang.srt.layers.moe.fused_moe_triton.layer import (
             _fuses_routed_scaling_factor_in_topk,
         )
@@ -624,8 +619,7 @@ class TestKtRoutedScaling(CustomTestCase):
         self.assertTrue(_fuses_routed_scaling_factor_in_topk(wrapped, backend))
 
     def test_cutlass_runner_honors_the_flag_for_every_quant_type(self):
-        """The runner used to apply the hook for bf16 and fp8 only, so an fp4
-        caller's apply_routed_scaling_factor=True had no effect."""
+        """The CUTLASS runner scales fp4 output exactly when the flag is set."""
         from sglang.srt.layers.moe.moe_runner import flashinfer_cutlass
 
         kernel_out = torch.full((2, 4), 3.0)
@@ -682,6 +676,71 @@ class TestKtRoutedScaling(CustomTestCase):
                     )
                     scale = self.ROUTED_SCALING_FACTOR if apply_scale else 1.0
                     torch.testing.assert_close(output, kernel_out * scale)
+
+    def test_mxfp4_marlin_folds_the_scale_into_topk(self):
+        """The MXFP4 Marlin kernel never applies the factor, so top-k must."""
+        from sglang.srt.layers.moe.fused_moe_triton.layer import (
+            _fuses_routed_scaling_factor_in_topk,
+        )
+        from sglang.srt.layers.quantization import mxfp4
+
+        cases = [
+            (MoeRunnerBackend.MARLIN, MoeA2ABackend.NONE, True),
+            (MoeRunnerBackend.MARLIN, MoeA2ABackend.MEGAMOE, False),
+            (MoeRunnerBackend.TRITON, MoeA2ABackend.NONE, False),
+        ]
+        for runner_backend, a2a_backend, expected in cases:
+            with (
+                self.subTest(runner=runner_backend, a2a=a2a_backend),
+                self._cpu_tp1(),
+                patch.object(
+                    mxfp4, "get_moe_runner_backend", return_value=runner_backend
+                ),
+                patch.object(mxfp4, "get_moe_a2a_backend", return_value=a2a_backend),
+            ):
+                method = mxfp4.Mxfp4MoEMethod(prefix="")
+                wrapped = self._wrap(method)
+            for quant_method in (method, wrapped):
+                self.assertIs(
+                    _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend),
+                    expected,
+                )
+
+    def test_gguf_gpu_experts_get_the_scale_from_the_wrapper(self):
+        """GGUF MoE never applies the factor, so the wrapper scales both parts."""
+        from sglang.srt.layers.quantization.gguf import GGUFMoEMethod
+
+        torch.manual_seed(0)
+        gpu_out = torch.randn(3, 8)
+        cpu_out = torch.randn(3, 8)
+        dispatch_output = StandardDispatchOutput(
+            hidden_states=torch.randn(3, 8),
+            hidden_states_scale=None,
+            topk_output=StandardTopKOutput(
+                topk_weights=torch.rand(3, 2),
+                topk_ids=torch.tensor([[0, 5], [1, 2], [6, 7]], dtype=torch.int32),
+                router_logits=torch.randn(3, 8),
+            ),
+        )
+        for fused_in_topk in (False, True):
+            with self.subTest(fused_in_topk=fused_in_topk), self._cpu_tp1():
+                gpu = object.__new__(GGUFMoEMethod)
+                gpu.apply = lambda layer, d: StandardCombineInput(gpu_out.clone())
+                method = self._wrap(gpu)
+                method.moe_runner_config = MoeRunnerConfig(
+                    routed_scaling_factor=self.ROUTED_SCALING_FACTOR
+                )
+                layer = SimpleNamespace(
+                    should_fuse_routed_scaling_factor_in_topk=fused_in_topk
+                )
+                with (
+                    patch.object(method, "submit"),
+                    patch.object(method, "sync", return_value=cpu_out),
+                ):
+                    output = method.apply(layer, dispatch_output).hidden_states
+
+                scale = 1.0 if fused_in_topk else self.ROUTED_SCALING_FACTOR
+                torch.testing.assert_close(output, scale * (gpu_out + cpu_out))
 
     def test_models_leave_kt_scaling_to_the_wrapper(self):
         """A model-side KT multiply scales the GPU experts a second time."""
