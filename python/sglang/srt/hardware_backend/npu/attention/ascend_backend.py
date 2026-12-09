@@ -720,7 +720,6 @@ class AscendAttnBackend(AttentionBackend):
             and not dense_mla_dcp_partial
             and not self.use_quant_flash_attn
         ):
-            seq_lens_max = forward_batch.seq_lens.max()
             if forward_batch.forward_mode.is_target_verify():
                 if (
                     forward_batch.spec_algorithm is not None
@@ -739,14 +738,17 @@ class AscendAttnBackend(AttentionBackend):
                     seq_lens_max = (
                         forward_batch.seq_lens_cpu.max().item() + spec_tokens_per_req
                     )
-            elif (
-                forward_batch.forward_mode.is_decode_or_idle()
-                and forward_batch.spec_info is not None
-            ):
-                seq_lens_max = forward_batch.seq_lens.max()
-                seq_lens_max += self.speculative_step_id + 1
+            elif forward_batch.forward_mode == ForwardMode.EXTEND:
+                # Prefill publishes the sequence lengths on both devices.
+                # A device scalar used as a slice bound would synchronize.
+                seq_lens_max = forward_batch.seq_lens_cpu.max().item()
             else:
                 seq_lens_max = forward_batch.seq_lens.max()
+                if (
+                    forward_batch.forward_mode.is_decode_or_idle()
+                    and forward_batch.spec_info is not None
+                ):
+                    seq_lens_max += self.speculative_step_id + 1
             self.forward_metadata.block_tables = (
                 self.req_to_token_pool.req_to_token[
                     forward_batch.req_pool_indices, :seq_lens_max
@@ -795,8 +797,11 @@ class AscendAttnBackend(AttentionBackend):
             return
         if forward_batch.extend_seq_lens is not None:
             self.forward_metadata.extend_seq_lens = forward_batch.extend_seq_lens
+            extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
             self.forward_metadata.extend_seq_lens_cpu_int = (
-                forward_batch.extend_seq_lens.cpu().int()
+                torch.tensor(extend_seq_lens_cpu, dtype=torch.int32, device="cpu")
+                if extend_seq_lens_cpu is not None
+                else forward_batch.extend_seq_lens.cpu().int()
             )
         if not dense_mla_dcp_partial:
             if forward_batch.seq_lens is not None:
