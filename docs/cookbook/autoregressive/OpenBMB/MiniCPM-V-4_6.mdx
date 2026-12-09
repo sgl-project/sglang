@@ -2,6 +2,7 @@
 title: MiniCPM-V 4.6
 metatags:
     description: "Deploy OpenBMB MiniCPM-V 4.6 (Qwen3.5-style hybrid GDN backbone + NaViT vision encoder) on NVIDIA GPUs with SGLang — multimodal text + image + video, slicing for high-resolution images."
+modalities: [text]
 ---
 
 ## 1. Model Introduction
