@@ -253,6 +253,21 @@ class GatedResidual(nn.Module):
         self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
 
+    def _supports_sm120_prefill(self, x: torch.Tensor, *others: torch.Tensor) -> bool:
+        return (
+            self.hc_count == 4
+            and self.hidden_size == 2048
+            and self.params_dtype == torch.bfloat16
+            and not torch.compiler.is_compiling()
+            and x.is_cuda
+            and torch.version.cuda is not None
+            and torch.cuda.get_device_capability(x.device) == (12, 0)
+            and all(
+                t.device == x.device and t.dtype == torch.bfloat16 and t.is_contiguous()
+                for t in (x, *others)
+            )
+        )
+
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
             self._mix_flydsl_ok = flydsl_hc_mix_weights_supported(
@@ -397,6 +412,22 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
+        elif (
+            hyper_input_normed.shape == (8192, 8192)
+            and self.config.hc_lowrank == 256
+            and self._supports_sm120_prefill(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+            )
+        ):
+            from sglang.kernels.ops.gemm.hc_mix_sm120_prefill import hc_mix_prefill
+
+            mixed_input = hc_mix_prefill(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+            )
         else:
             mixed_input = self._mix_compute(
                 hyper_input_normed,
@@ -432,11 +463,11 @@ class GatedResidual(nn.Module):
         """Return the combined residual and the next ``mix``'s ``prepared_norm``.
 
         That is the [M, HC * NP] FP32 partial sums of squares on the fused path,
-        ``next_norm`` of the BF16-rounded residual on the decode combine-norm path,
+        ``next_norm`` of the BF16-rounded residual on the combine-norm paths,
         and None otherwise or when ``next_norm`` is None.
         Pass ``next_norm`` only when no PLE or other update touches the residual first.
         """
-        hyper_input, _, partials = residuals
+        hyper_input, normed, partials = residuals
         # Fused mix: partials are [M, HC] inject logits; SM100: [M, 8, 4] gate partials.
         # This check tells them apart only because ROCm never sets _gate_stream.
         if self._fused_hc_ok and partials is not None:
@@ -467,6 +498,32 @@ class GatedResidual(nn.Module):
                 next_norm.weight,
                 next_norm.variance_epsilon,
             )
+        if (
+            partials is None
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and block_output.ndim == 2
+            and block_output.shape[0] in (4096, 8192)
+            and hyper_input.ndim == normed.ndim == 2
+        ):
+            inject = self.block_inject_weight.weight
+            inputs = (block_output, hyper_input, normed, inject, next_norm.weight)
+            # The fused epilogue uses aligned 16-element BF16 loads.
+            if self._supports_sm120_prefill(*inputs) and all(
+                t.data_ptr() % 32 == 0 for t in inputs
+            ):
+                from sglang.kernels.ops.elementwise.hc_combine import (
+                    hc_combine_norm_prefill,
+                )
+
+                return hc_combine_norm_prefill(
+                    block_output,
+                    hyper_input,
+                    normed,
+                    inject,
+                    next_norm.weight,
+                    next_norm.variance_epsilon,
+                )
         return self.combine(block_output, residuals), None
 
     def combine(

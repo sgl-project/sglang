@@ -18,7 +18,76 @@ struct HcCombineParams {
   const void* normed_residual;  // [M, HC * H]
   const void* inject_weight;    // [HC, HC * H]
   void* output;                 // [M, HC * H]
+  const void* norm_weight = nullptr;
+  void* normalized = nullptr;
+  float eps = 0.f;
 };
+
+// Blackwell: two independent groups of 128 threads process two branches
+// each, matching the 16-element layout in grouped_gemma_rmsnorm_kernel.
+template <typename Float>
+__device__ __forceinline__ void hc_write_norm(const HcCombineParams& params, const float* gates, uint32_t m) {
+  using namespace device;
+  using Float2 = packed_t<Float>;
+  using Vec = AlignedVector<Float2, 8>;
+  constexpr int groups = 2;
+  constexpr int rounds = 4 / groups;
+  const int tid = threadIdx.x;
+  const int thread = tid % 128;
+  const int sub = tid / 128;
+  const int lane = tid % 32;
+  const int warp = tid / 32;
+  Vec y;
+  y.load(static_cast<const Float*>(params.block_output) + m * 2048, thread);
+  Vec residual[rounds], weight[rounds];
+  __shared__ float sums[rounds][groups * 4];
+  __shared__ float inv[rounds][groups];
+#pragma unroll
+  for (int j = 0; j < rounds; ++j) {
+    const int c = sub + j * groups;
+    const int col = c * 128 + thread;
+    const int vec = m * 512 + col;
+    Vec r;
+    r.load(static_cast<const Float*>(params.residual), vec);
+    weight[j].load(static_cast<const Float*>(params.norm_weight), col);
+    const float a = gates[c];
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const auto [rx, ry] = cast<fp32x2_t>(r[i]);
+      const auto [yx, yy] = cast<fp32x2_t>(y[i]);
+      // Match the BF16 store/load boundary before accumulating the RMS.
+      residual[j][i] = cast<Float2>(fp32x2_t{rx + a * yx, ry + a * yy});
+      const auto [x0, x1] = cast<fp32x2_t>(residual[j][i]);
+      sum += x0 * x0 + x1 * x1;
+    }
+    residual[j].store(static_cast<Float*>(params.output), vec);
+    sum = warp::reduce_sum(sum);
+    if (lane == 0) sums[j][warp] = sum;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < rounds; ++j) {
+    if (thread / 32 == j) {
+      float value = lane < 4 ? sums[j][sub * 4 + lane] : 0.f;
+      value = warp::reduce_sum(value);
+      if (lane == 0) inv[j][sub] = math::rsqrt(value / 2048 + params.eps);
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < rounds; ++j) {
+    const float norm = inv[j][sub];
+    Vec out;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const auto [ix, iy] = cast<fp32x2_t>(residual[j][i]);
+      const auto [wx, wy] = cast<fp32x2_t>(weight[j][i]);
+      out[i] = cast<Float2>(fp32x2_t{ix * norm * (1.0f + wx), iy * norm * (1.0f + wy)});
+    }
+    out.store(static_cast<Float*>(params.normalized), m * 512 + (sub + j * groups) * 128 + thread);
+  }
+}
 
 /**
  * \brief Fused HyperConnection (gated residual) combine:
@@ -36,8 +105,9 @@ struct HcCombineParams {
  *                     kNumThreads * kVecLen so the row maps exactly onto the CTA.
  * \tparam kUsePDL     Whether to emit the PDL wait/trigger pair.
  * \tparam Float       Element type: bf16_t | fp16_t.
+ * \tparam kNormalize  Also produce the next per-branch Gemma RMSNorm.
  */
-template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename Float>
+template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename Float, bool kNormalize = false>
 __global__ __launch_bounds__(256) void hc_combine_kernel(const HcCombineParams __grid_constant__ params) {
   using namespace device;
   using Float2 = packed_t<Float>;
@@ -107,6 +177,13 @@ __global__ __launch_bounds__(256) void hc_combine_kernel(const HcCombineParams _
   }
   __syncthreads();
 
+  if constexpr (kNormalize) {
+    static_assert(kHcCount == 4 && kHiddenSize == 2048);
+    hc_write_norm<Float>(params, a_shared, m);
+    PDLTriggerSecondary<kUsePDL>();
+    return;
+  }
+
   // Phase 2: stream the output row. Vector `vec_idx` lies entirely inside
   // branch `vec_idx / kVecsPerBranch` (H is a multiple of kVecLen).
 #pragma unroll
@@ -138,7 +215,6 @@ struct HcCombineKernel {
   static_assert(kHcCount > 0, "kHcCount must be positive");
   static_assert(kHiddenSize > 0 && kHiddenSize % 8 == 0, "kHiddenSize must be a multiple of 8");
   static_assert((kHcCount * kHiddenSize) % (256 * 8) == 0, "kHcCount * kHiddenSize must be a multiple of 2048");
-  static constexpr auto kernel = hc_combine_kernel<kHcCount, kHiddenSize, kUsePDL, DType>;
   static constexpr uint32_t kBlockSize = 256;
 
   /**
@@ -155,6 +231,32 @@ struct HcCombineKernel {
       const tvm::ffi::TensorView normed_residual,
       const tvm::ffi::TensorView inject_weight,
       const tvm::ffi::TensorView output) {
+    launch<false>(block_output, residual, normed_residual, inject_weight, output, nullptr, nullptr, 0.f);
+  }
+
+  static void run_with_norm(
+      const tvm::ffi::TensorView block_output,
+      const tvm::ffi::TensorView residual,
+      const tvm::ffi::TensorView normed_residual,
+      const tvm::ffi::TensorView inject_weight,
+      const tvm::ffi::TensorView output,
+      const tvm::ffi::TensorView norm_weight,
+      const tvm::ffi::TensorView normalized,
+      float eps) {
+    launch<true>(block_output, residual, normed_residual, inject_weight, output, &norm_weight, &normalized, eps);
+  }
+
+ private:
+  template <bool kNormalize>
+  static void launch(
+      const tvm::ffi::TensorView block_output,
+      const tvm::ffi::TensorView residual,
+      const tvm::ffi::TensorView normed_residual,
+      const tvm::ffi::TensorView inject_weight,
+      const tvm::ffi::TensorView output,
+      const tvm::ffi::TensorView* norm_weight,
+      const tvm::ffi::TensorView* normalized,
+      float eps) {
     using namespace host;
     auto M = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
@@ -175,12 +277,20 @@ struct HcCombineKernel {
         .with_device(device)
         .verify(inject_weight);
 
+    if constexpr (kNormalize) {
+      TensorMatcher({kHcCount * kHiddenSize}).with_dtype<DType>().with_device(device).verify(*norm_weight);
+      TensorMatcher({M, kHcCount * kHiddenSize}).with_dtype<DType>().with_device(device).verify(*normalized);
+    }
+    constexpr auto kernel = hc_combine_kernel<kHcCount, kHiddenSize, kUsePDL, DType, kNormalize>;
     const auto params = HcCombineParams{
         .block_output = block_output.data_ptr(),
         .residual = residual.data_ptr(),
         .normed_residual = normed_residual.data_ptr(),
         .inject_weight = inject_weight.data_ptr(),
         .output = output.data_ptr(),
+        .norm_weight = kNormalize ? norm_weight->data_ptr() : nullptr,
+        .normalized = kNormalize ? normalized->data_ptr() : nullptr,
+        .eps = eps,
     };
 
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
