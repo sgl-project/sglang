@@ -1019,6 +1019,32 @@ class TestNativeToolLoading(CustomTestCase):
         anth_tool = next(t for t in converted.tools if t.function.name == "submit_tree")
         assert_preserved(anth_tool.function.parameters)
 
+    def _token_engine(self, token_ids, finish_reason, *, chunk_tokens=None):
+        step = chunk_tokens or len(token_ids)
+        ends = [*range(step, len(token_ids), step), len(token_ids)]
+
+        def engine(adapted_request, raw_request):
+            async def generate():
+                for end in ends:
+                    yield {
+                        "text": "",
+                        "output_ids": token_ids[:end],
+                        "meta_info": {
+                            "id": "rid-dsv41-trunc",
+                            "prompt_tokens": len(adapted_request.input_ids),
+                            "completion_tokens": end,
+                            "cached_tokens": 0,
+                            "weight_version": "default",
+                            "finish_reason": (
+                                finish_reason if end == len(token_ids) else None
+                            ),
+                        },
+                    }
+
+            return generate()
+
+        return engine
+
     def test_dsv41_natural_stop_truncated_call_never_returns_completed_or_tool_calls(
         self,
     ):
@@ -1028,7 +1054,10 @@ class TestNativeToolLoading(CustomTestCase):
         truncation stays finish_reason='length' / status='incomplete'."""
         from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
         from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
-        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.entrypoints.openai.protocol import (
+            ChatCompletionRequest,
+            ResponsesRequest,
+        )
         from sglang.srt.entrypoints.openai.serving_responses import (
             OpenAIServingResponses,
         )
@@ -1039,33 +1068,9 @@ class TestNativeToolLoading(CustomTestCase):
             '<｜DSML｜ parameter name="city" string="true">alpha ZZSTOPZZ'
         )
         token_ids = self.tokenizer.encode(truncated, add_special_tokens=False)
-
-        def make_engine(finish_reason, *, chunk_tokens=None):
-            step = chunk_tokens or len(token_ids)
-            ends = [*range(step, len(token_ids), step), len(token_ids)]
-
-            def engine(adapted_request, raw_request):
-                async def generate():
-                    for end in ends:
-                        yield {
-                            "text": "",
-                            "output_ids": token_ids[:end],
-                            "meta_info": {
-                                "id": "rid-dsv41-trunc",
-                                "prompt_tokens": len(adapted_request.input_ids),
-                                "completion_tokens": end,
-                                "cached_tokens": 0,
-                                "weight_version": "default",
-                                "finish_reason": (
-                                    finish_reason if end == len(token_ids) else None
-                                ),
-                            },
-                        }
-
-                return generate()
-
-            return engine
-
+        make_engine = lambda fr, *, chunk_tokens=None: self._token_engine(
+            token_ids, fr, chunk_tokens=chunk_tokens
+        )
         stop_fr = {"type": "stop", "matched": "ZZSTOPZZ"}
         length_fr = {"type": "length", "length": len(token_ids)}
         chat_tool = {
@@ -1080,7 +1085,6 @@ class TestNativeToolLoading(CustomTestCase):
         }
 
         # 1. Chat non-stream: stop -> HTTP 500 tool_call_parse_error; length -> finish_reason="length".
-        chat_stop = _serving(self, self.tokenizer, engine=make_engine(stop_fr))
         req = ChatCompletionRequest(
             model="dummy",
             messages=[{"role": "user", "content": "weather?"}],
@@ -1088,38 +1092,41 @@ class TestNativeToolLoading(CustomTestCase):
             stop=["ZZSTOPZZ"],
             stream=False,
         )
-        resp = asyncio.run(chat_stop.handle_request(req, None))
+        resp = asyncio.run(
+            _serving(self, self.tokenizer, engine=make_engine(stop_fr)).handle_request(
+                req, None
+            )
+        )
         self.assertEqual(resp.status_code, 500)
-        body = json.loads(bytes(resp.body))
-        self.assertEqual(body["code"], "tool_call_parse_error")
+        self.assertEqual(json.loads(bytes(resp.body))["code"], "tool_call_parse_error")
 
-        chat_len = _serving(self, self.tokenizer, engine=make_engine(length_fr))
-        len_resp = asyncio.run(chat_len.handle_request(req, None))
+        len_resp = asyncio.run(
+            _serving(
+                self, self.tokenizer, engine=make_engine(length_fr)
+            ).handle_request(req, None)
+        )
         self.assertEqual(len_resp.choices[0].finish_reason, "length")
         self.assertIsNone(len_resp.choices[0].message.tool_calls)
 
-        async def _stream_chat_chunks(handler, request):
-            stream_resp = await handler.handle_request(request, None)
-            return [chunk async for chunk in stream_resp.body_iterator]
+        def _chat_stream_payloads(finish_reason):
+            handler = _serving(
+                self, self.tokenizer, engine=make_engine(finish_reason, chunk_tokens=2)
+            )
+            req_stream = req.model_copy(update={"stream": True})
+
+            async def _run():
+                stream_resp = await handler.handle_request(req_stream, None)
+                return [chunk async for chunk in stream_resp.body_iterator]
+
+            return [
+                json.loads(line.removeprefix("data: "))
+                for chunk in asyncio.run(_run())
+                for line in chunk.splitlines()
+                if line.startswith("data: ") and line.strip() != "data: [DONE]"
+            ]
 
         # 2. Chat stream: stop -> typed SSE error frame; length -> finish_reason="length".
-        chat_stream_stop = _serving(
-            self, self.tokenizer, engine=make_engine(stop_fr, chunk_tokens=2)
-        )
-        req_stream = ChatCompletionRequest(
-            model="dummy",
-            messages=[{"role": "user", "content": "weather?"}],
-            tools=[chat_tool],
-            stop=["ZZSTOPZZ"],
-            stream=True,
-        )
-        raw_chunks = asyncio.run(_stream_chat_chunks(chat_stream_stop, req_stream))
-        payloads = [
-            json.loads(line.removeprefix("data: "))
-            for chunk in raw_chunks
-            for line in chunk.splitlines()
-            if line.startswith("data: ") and line.strip() != "data: [DONE]"
-        ]
+        payloads = _chat_stream_payloads(stop_fr)
         errors = [p["error"] for p in payloads if "error" in p]
         self.assertEqual(len(errors), 1)
         self.assertEqual(errors[0]["code"], "tool_call_parse_error")
@@ -1131,16 +1138,7 @@ class TestNativeToolLoading(CustomTestCase):
         ]
         self.assertEqual(finishes, [])
 
-        chat_stream_len = _serving(
-            self, self.tokenizer, engine=make_engine(length_fr, chunk_tokens=2)
-        )
-        len_chunks = asyncio.run(_stream_chat_chunks(chat_stream_len, req_stream))
-        len_payloads = [
-            json.loads(line.removeprefix("data: "))
-            for chunk in len_chunks
-            for line in chunk.splitlines()
-            if line.startswith("data: ") and line.strip() != "data: [DONE]"
-        ]
+        len_payloads = _chat_stream_payloads(length_fr)
         self.assertFalse(any("error" in p for p in len_payloads))
         len_finishes = [
             c["finish_reason"]
@@ -1168,8 +1166,6 @@ class TestNativeToolLoading(CustomTestCase):
                         ),
                         enable_response_store=True,
                     )
-                    from sglang.srt.entrypoints.openai.protocol import ResponsesRequest
-
                     r_req = ResponsesRequest(
                         model="dummy",
                         input="weather?",
@@ -1184,11 +1180,10 @@ class TestNativeToolLoading(CustomTestCase):
 
                     result = asyncio.run(_run_responses())
                     if stream:
-                        events = result
                         self.assertEqual(
-                            events[-1]["type"], f"response.{expected_status}"
+                            result[-1]["type"], f"response.{expected_status}"
                         )
-                        final = events[-1]["response"]
+                        final = result[-1]["response"]
                     else:
                         final = result.model_dump()
                     self.assertEqual(final["status"], expected_status)
@@ -1207,18 +1202,20 @@ class TestNativeToolLoading(CustomTestCase):
                 "properties": {"city": {"type": "string"}},
             },
         }
-        anth_non_stream = AnthropicServing(
-            _serving(self, self.tokenizer, engine=make_engine(stop_fr))
-        )
-        anth_req = AnthropicMessagesRequest(
+        anth_kwargs = dict(
             model="dummy",
             max_tokens=64,
             messages=[{"role": "user", "content": "weather?"}],
             tools=[anth_tool],
             stop_sequences=["ZZSTOPZZ"],
-            stream=False,
         )
-        anth_resp = asyncio.run(anth_non_stream.handle_messages(anth_req, None))
+        anth_resp = asyncio.run(
+            AnthropicServing(
+                _serving(self, self.tokenizer, engine=make_engine(stop_fr))
+            ).handle_messages(
+                AnthropicMessagesRequest(**anth_kwargs, stream=False), None
+            )
+        )
         self.assertEqual(anth_resp.status_code, 500)
         anth_body = json.loads(bytes(anth_resp.body))
         self.assertEqual(anth_body["type"], "error")
@@ -1228,21 +1225,14 @@ class TestNativeToolLoading(CustomTestCase):
         anth_stream = AnthropicServing(
             _serving(self, self.tokenizer, engine=make_engine(stop_fr, chunk_tokens=2))
         )
-        anth_stream_req = AnthropicMessagesRequest(
-            model="dummy",
-            max_tokens=64,
-            messages=[{"role": "user", "content": "weather?"}],
-            tools=[anth_tool],
-            stop_sequences=["ZZSTOPZZ"],
-            stream=True,
-        )
 
         async def _run_anth_stream():
-            resp = await anth_stream.handle_messages(anth_stream_req, None)
+            resp = await anth_stream.handle_messages(
+                AnthropicMessagesRequest(**anth_kwargs, stream=True), None
+            )
             return await _sse_payloads(resp.body_iterator)
 
-        anth_events = asyncio.run(_run_anth_stream())
-        anth_types = [ev["type"] for ev in anth_events]
+        anth_types = [ev["type"] for ev in asyncio.run(_run_anth_stream())]
         self.assertIn("error", anth_types)
         self.assertNotIn("message_delta", anth_types)
         self.assertEqual(anth_types[-1], "message_stop")
@@ -1257,54 +1247,31 @@ class TestNativeToolLoading(CustomTestCase):
             OpenAIServingResponses,
         )
 
-        two_calls = (
+        first = (
             "<｜DSML｜ calls>\n"
             '<｜DSML｜ invoke name="get_weather">\n'
             '<｜DSML｜ parameter name="city" string="true">Tokyo</｜DSML｜ parameter>\n'
             "</｜DSML｜ invoke>\n"
-            '<｜DSML｜ invoke name="get_weather">\n'
-            '<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>\n'
-            "</｜DSML｜ invoke>\n"
-            "</｜DSML｜ calls>"
+        )
+        two_calls = (
+            first
+            + '<｜DSML｜ invoke name="get_weather">\n'
+            + '<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>\n'
+            + "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
         )
         mixed_calls = (
-            "<｜DSML｜ calls>\n"
-            '<｜DSML｜ invoke name="get_weather">\n'
-            '<｜DSML｜ parameter name="city" string="true">Tokyo</｜DSML｜ parameter>\n'
-            "</｜DSML｜ invoke>\n"
-            '<｜DSML｜ invoke name="get_weather">\n'
-            '<｜DSML｜ parameter name="city" string="true">Par ZZSTOPZZ'
+            first
+            + '<｜DSML｜ invoke name="get_weather">\n'
+            + '<｜DSML｜ parameter name="city" string="true">Par ZZSTOPZZ'
         )
 
-        def run_stream(text, finish_reason, *, chunk_tokens=3):
+        def run_stream(text, finish_reason):
             token_ids = self.tokenizer.encode(text, add_special_tokens=False)
-            ends = [*range(chunk_tokens, len(token_ids), chunk_tokens), len(token_ids)]
-
-            def engine(adapted_request, raw_request):
-                async def generate():
-                    for end in ends:
-                        yield {
-                            "text": "",
-                            "output_ids": token_ids[:end],
-                            "meta_info": {
-                                "id": "rid-dsv41-two-calls",
-                                "prompt_tokens": len(adapted_request.input_ids),
-                                "completion_tokens": end,
-                                "cached_tokens": 0,
-                                "weight_version": "default",
-                                "finish_reason": (
-                                    finish_reason if end == len(token_ids) else None
-                                ),
-                            },
-                        }
-
-                return generate()
-
             serving = _serving(
                 self,
                 self.tokenizer,
                 handler=OpenAIServingResponses,
-                engine=engine,
+                engine=self._token_engine(token_ids, finish_reason, chunk_tokens=3),
                 enable_response_store=True,
             )
             req = ResponsesRequest(
@@ -1316,8 +1283,7 @@ class TestNativeToolLoading(CustomTestCase):
             )
 
             async def _run():
-                res = await serving.create_responses(req)
-                return await _sse_payloads(res)
+                return await _sse_payloads(await serving.create_responses(req))
 
             return asyncio.run(_run())
 
@@ -1334,9 +1300,9 @@ class TestNativeToolLoading(CustomTestCase):
             [{"city": "Tokyo"}, {"city": "Paris"}],
         )
         self.assertEqual(events[-1]["type"], "response.completed")
-        final_output = events[-1]["response"]["output"]
         self.assertEqual(
-            [item["status"] for item in final_output], ["completed", "completed"]
+            [item["status"] for item in events[-1]["response"]["output"]],
+            ["completed", "completed"],
         )
 
         mixed_events = run_stream(mixed_calls, {"type": "stop", "matched": "ZZSTOPZZ"})
