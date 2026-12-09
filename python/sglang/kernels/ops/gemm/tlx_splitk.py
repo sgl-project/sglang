@@ -5,11 +5,12 @@ bits).
 One program's split-K partial of a ``BM x BN`` tile of ``X [M, K] @ W[N, K].T``: the A rows and the K-contiguous
 ``nn.Linear`` weight stream through ``NB`` padded, swizzled LDS buffers with direct-to-LDS buffer loads
 (``tlx.buffer_load_to_local``) and async commit / wait groups, ``NB - 2`` groups in flight while the MFMA consumes the
-oldest buffer (the pipeline of the vendored ``tlx.ops`` mm ``_row_major_direct_kernel``). The MFMA accumulates the K
+oldest buffer (adapted from the vendored ``tlx.ops`` mm ``_row_major_direct_kernel``). The MFMA accumulates the K
 tiles in order, so the partial has the bits of ``_dense_partial``'s ``tl.dot`` loop.
 
-Weight streaming gains nothing from the LDS round trip, so this loop trails the Triton one; track the gap with
-``test/manual/kernels/bench_muse_spark_fused_splitk.py``.
+Each program has little MFMA work per K tile, so the loop is unrolled and refills lag one tile to need a single
+barrier per K tile. On MI355X it matches the Triton loop for the QKV projection and trails it by a few percent for the
+joint router / pooler GEMM; track the gap with ``test/manual/kernels/bench_muse_spark_fused_splitk.py``.
 """
 
 import triton
@@ -71,7 +72,9 @@ def tlx_splitk_partial(
     rk = tl.arange(0, BK)
     a_off = (rows % M)[:, None] * K + k0 + rk[None, :]
     b_off = cols[None, :] * K + k0 + rk[:, None]
-    for stage in tl.range(0, NB, loop_unroll_factor=NB):
+    # Tile t lives in buffer t % NB; iteration kt refills tile kt - 1's buffer, whose local_load preceded the previous
+    # wait barrier, so that barrier orders the refill after every read and no write-after-read barrier is needed.
+    for stage in tl.static_range(0, NB - 1):
         tlx.buffer_load_to_local(tlx.local_view(a_local, stage), X, a_off + stage * BK)
         tlx.buffer_load_to_local(
             tlx.local_view(b_local, stage), W, b_off + stage * BK, cache_modifier=CACHE
@@ -81,26 +84,18 @@ def tlx_splitk_partial(
     a = tlx.local_load(tlx.local_view(a_local, 0))
     b = tlx.local_load(tlx.local_view(b_local, 0))
     acc = tl.zeros((BM, BN), dtype=tl.float32)
-    for kt in tl.range(0, KT - NB):
-        nxt = (kt + 1) % NB
-        refill = kt % NB
-        refill_k = (kt + NB) * BK
+    for kt in tl.static_range(0, KT):
+        if kt + NB - 1 < KT:
+            t = kt + NB - 1
+            tlx.buffer_load_to_local(tlx.local_view(a_local, t % NB), X, a_off + t * BK)
+            tlx.buffer_load_to_local(
+                tlx.local_view(b_local, t % NB), W, b_off + t * BK, cache_modifier=CACHE
+            )
+            tlx.async_load_commit_group()
         acc = tl.dot(a, b, acc)
-        tlx.buffer_load_to_local(tlx.local_view(a_local, refill), X, a_off + refill_k)
-        tlx.buffer_load_to_local(
-            tlx.local_view(b_local, refill), W, b_off + refill_k, cache_modifier=CACHE
-        )
-        tlx.async_load_commit_group()
-        tlx.async_load_wait_group(NB - 2)
-        a = tlx.local_load(tlx.local_view(a_local, nxt))
-        b = tlx.local_load(tlx.local_view(b_local, nxt))
-    acc = tl.dot(a, b, acc)
-    tlx.async_load_wait_group(0)
-    for tail in tl.range(0, NB - 1, loop_unroll_factor=NB - 1):
-        stage = (KT - (NB - 1) + tail) % NB
-        acc = tl.dot(
-            tlx.local_load(tlx.local_view(a_local, stage)),
-            tlx.local_load(tlx.local_view(b_local, stage)),
-            acc,
-        )
+        if kt + 1 < KT:
+            # outstanding groups: tiles kt+1 .. min(kt+NB-1, KT-1); wait until tile kt+1 has landed
+            tlx.async_load_wait_group(min(NB - 2, KT - 2 - kt))
+            a = tlx.local_load(tlx.local_view(a_local, (kt + 1) % NB))
+            b = tlx.local_load(tlx.local_view(b_local, (kt + 1) % NB))
     return acc
