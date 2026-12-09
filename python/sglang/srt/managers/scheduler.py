@@ -84,6 +84,7 @@ import traceback
 
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
+from sglang.srt.configs.hybrid_arch import tracks_exact_state_depth
 from sglang.srt.configs.model_config import (
     ModelConfig,
     ModelImpl,
@@ -244,7 +245,7 @@ from sglang.srt.managers.min_free_slots_delayer import (
     resolve_min_free_slots,
 )
 from sglang.srt.managers.mm_schedule import clear_mm_embedding_cache
-from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids
+from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids, join_padded_mm_turn
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
     RelayPayload,
@@ -673,6 +674,8 @@ class Scheduler(
         if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
             time.sleep(t)
 
+        self.maybe_init_hccl_dp_prewarm()
+
         # Init cache and memory pool
         self.init_kv_event_lora_names()
         result = kv_cache_builder.build_kv_cache(
@@ -737,7 +740,6 @@ class Scheduler(
                 )
         self.maybe_init_retraction_backup_fence()
         self.emit_metrics_constants()
-        self.maybe_init_hccl_dp_prewarm()
 
         if (c := self.tp_worker.model_runner.canary_manager) is not None:
             c.attach_radix_cache(self.tree_cache)
@@ -906,6 +908,16 @@ class Scheduler(
             device_module=tp_group.device_module,
         )
         logger.info("HCCL DP prewarm done: rank=%s", rank)
+        if self.server_args.hicache_storage_backend == "mooncake":
+            from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
+                prewarm_dsv4_aicpu,
+            )
+
+            logger.info("DSV4 AiCPU prewarm start: rank=%s", rank)
+            prewarm_dsv4_aicpu(
+                self.tp_worker.model_runner.attn_backend, tp_group.device
+            )
+            logger.info("DSV4 AiCPU prewarm done: rank=%s", rank)
 
     def init_zbal_on_npu(self):
         if _is_npu:
@@ -1548,7 +1560,13 @@ class Scheduler(
             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
         )
         self._last_logged_elastic_radix_namespace: Optional[str] = None
-        self.session_controller = SessionController(self.tree_cache)
+        self.session_controller = SessionController(
+            self.tree_cache,
+            # Publishing a streaming turn needs the recurrent state saved at an
+            # exact depth off the page grid.
+            share_history_supported=not self.is_hybrid_ssm
+            or tracks_exact_state_depth(self.model_config),
+        )
         self.forward_sleep_time = None
 
     def init_pause_state(self):
@@ -3642,7 +3660,9 @@ class Scheduler(
         if prefix_len == 0:
             req.origin_input_ids = padded_input_ids
         else:
-            req.origin_input_ids = req.origin_input_ids[:prefix_len] + padded_input_ids
+            req.origin_input_ids = join_padded_mm_turn(
+                req.origin_input_ids[:prefix_len], padded_input_ids, image_inputs
+            )
         return True
 
     def _maybe_compute_mrope_positions(self, req) -> None:
@@ -3874,7 +3894,11 @@ class Scheduler(
             # TODO: set trace context
             if self.metrics_reporter.enable_metrics:
                 req.time_stats.set_metrics_collector(self.metrics_collector)
-            if isinstance(req.finished_reason, FINISH_ABORT):
+            # A turn the session rejected keeps a one-token stub for its ids, so
+            # it skips media assembly. dLLM retires its pending aborts below.
+            if isinstance(req.finished_reason, FINISH_ABORT) or (
+                self.dllm_config is None and isinstance(req.to_finish, FINISH_ABORT)
+            ):
                 self.init_req_max_new_tokens(req)
                 self._add_request_to_queue(req)
                 return
@@ -4055,7 +4079,11 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
-            SessionController.adjust_mm_offsets(recv_req, req, image_inputs)
+            prefix_len = (
+                len(req.origin_input_ids) - len(recv_req.input_ids)
+                if recv_req.session_params is not None
+                else 0
+            )
             req.media_prefix_enabled = (
                 self.tree_cache.supports_media_prefix
                 and self.disaggregation_mode == DisaggregationMode.NULL
@@ -4070,7 +4098,31 @@ class Scheduler(
                 and self.pad_input_ids_func
             ):
                 req.origin_input_ids = duplicate_pad_mm_input_ids(
-                    req.origin_input_ids, image_inputs, self.pad_input_ids_func
+                    req.origin_input_ids,
+                    image_inputs,
+                    self.pad_input_ids_func,
+                    prefix_len=prefix_len,
+                )
+            if prefix_len and image_inputs.num_image_tokens:
+                if (
+                    req.multimodal_inputs is not None
+                    and req.multimodal_inputs.num_image_tokens
+                ):
+                    req.set_finish_with_abort(
+                        "Appending another encoder block to an encoder-decoder session "
+                        "is not supported. Include the media together in a new request.",
+                        status_code=HTTPStatus.BAD_REQUEST,
+                    )
+                    self.init_req_max_new_tokens(req)
+                    self._add_request_to_queue(req)
+                    return
+                if req.session is not None and req.session.streaming:
+                    # New encoder slots precede the saved text, so its parked KV
+                    # no longer matches the prompt.
+                    self.tree_cache.release_session(req.session.session_id)
+            if prefix_len:
+                SessionController.adjust_mm_offsets(
+                    prefix_len, image_inputs, req.origin_input_ids
                 )
             req.extend_image_inputs(
                 image_inputs,
@@ -5169,7 +5221,7 @@ class Scheduler(
         for req in self.waiting_queue:
             if pending >= budget:
                 break
-            pending += SchedulePolicy._shortest_prefill_work(req)
+            pending += self.policy._shortest_prefill_work(req)
         return min(pending, budget)
 
     def _get_new_batch_prefill_raw(
