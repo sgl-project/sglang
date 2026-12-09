@@ -625,6 +625,46 @@ class TestHiCacheHostRegister(unittest.TestCase):
         # CUDA and ROCm ("cuda") keep the cudaHostRegister default.
         self.assertIs(ALLOC_MEMORY_FUNCS.default_factory(), alloc_with_host_register)
 
+    def test_gfx950_ttm_pages_limit_zero_does_not_clamp_the_host_budget(self):
+        """A ttm module that is loaded but bound to no device (amdgpu built against
+        amdttm) reports pages_limit 0. Read as a limit, it left each rank the
+        negative pinned reserve: "only have -4.29 GB free" on every HiCache start.
+        A real limit must still clamp."""
+        from sglang.srt.mem_cache.pool_host import rocm_budget
+
+        gib = 1024**3
+
+        def preflight(pages_limit):
+            with (
+                mock.patch.object(base, "is_gfx95_supported", return_value=True),
+                mock.patch.object(rocm_budget, "is_gfx95_supported", return_value=True),
+                mock.patch.object(base, "ranks_per_host", return_value=8),
+                mock.patch.object(
+                    base, "available_host_memory_bytes", return_value=2048 * gib
+                ),
+                mock.patch.object(
+                    rocm_budget,
+                    "open",
+                    mock.mock_open(read_data=str(pages_limit)),
+                    create=True,
+                ),
+                mock.patch.object(
+                    rocm_budget.resource, "getpagesize", return_value=4096
+                ),
+            ):
+                return base.host_memory_preflight([75 * gib])
+
+        allocation, available = preflight(0)
+        self.assertEqual(
+            available, (2048 * gib - base.HICACHE_HOST_MEMORY_RESERVE_BYTES) // 8
+        )
+        self.assertLess(allocation, available)
+
+        _, available = preflight(512 * gib // 4096)
+        self.assertEqual(
+            available, (512 * gib - rocm_budget.ROCM_PINNED_RESERVE_BYTES * 8) // 8
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

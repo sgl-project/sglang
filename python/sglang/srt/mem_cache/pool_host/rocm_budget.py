@@ -35,6 +35,10 @@ def rocm_pinnable_share_bytes() -> Optional[int]:
             limit = int(f.read()) * resource.getpagesize()
     except (OSError, ValueError):
         return None
+    # ttm sets its default limit only when a device binds it; a loaded but unused
+    # ttm (amdgpu built against its own amdttm) reads 0, which is no limit.
+    if limit <= 0:
+        return None
     ranks = base.ranks_per_host()
     return (limit - ROCM_PINNED_RESERVE_BYTES * ranks) // ranks
 
