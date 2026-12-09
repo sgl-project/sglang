@@ -957,25 +957,32 @@ def test_call_to_an_undeclared_function_is_forwarded():
     assert _stream(text, list(range(1, len(text)))) == _non_stream(text)
 
 
-def test_call_name_and_arguments_stream_once_a_parameter_closes():
-    """A call is announced once one of its parameters has closed: from then on
-    the name and the string argument stream, while the completed call still
-    reaches serving as one JSON value ending in the buffered suffix."""
+def test_call_name_and_arguments_stream_when_a_value_starts():
+    """A call is announced once its arguments start streaming: from then on the
+    name and the string argument stream, while the completed call still reaches
+    serving as one JSON value ending in the buffered suffix."""
     parser = FunctionCallParser(TOOLS, "qwen4")
     text = _call("test_fn", s="hello", i="12")
     seen = []
-    cut = text.index("</parameter>\n") + len("</parameter>")
+    cut = text.index("hello")
     for char in text[:cut]:
         normal_text, calls = parser.parse_stream_chunk(char)
         assert normal_text == ""
         assert calls == []
     assert parser.detector.prev_tool_call_arr == []
-    for char in text[cut:-1]:
+    normal_text, calls = parser.parse_stream_chunk(text[cut])
+    assert normal_text == ""
+    # The name arrived with the first character of the value; the index is
+    # reserved, not completed.
+    assert [(call.tool_index, call.name, call.parameters) for call in calls] == [
+        (0, "test_fn", ""),
+        (0, None, '{"s": "h'),
+    ]
+    seen.extend(calls)
+    for char in text[cut + 1 : -1]:
         normal_text, calls = parser.parse_stream_chunk(char)
         assert normal_text == ""
         seen.extend(calls)
-    # The name arrived with the first close; the index is reserved, not completed.
-    assert [call.name for call in seen if call.name] == ["test_fn"]
     assert parser.detector.prev_tool_call_arr == [{}]
     normal_text, calls = parser.parse_stream_chunk(text[-1])
     assert normal_text == ""
@@ -986,10 +993,10 @@ def test_call_name_and_arguments_stream_once_a_parameter_closes():
     }
 
 
-def test_string_argument_streams_once_a_parameter_closes():
+def test_string_argument_streams_from_the_value_start():
     """The name and a string argument reach a client while the XML block is
-    still open, but only after a parameter has closed; the rest arrives with
-    the block's closing lines."""
+    still open: the name is announced with the value's first text, and the rest
+    follows the text and the closing lines."""
     parser = FunctionCallParser(TOOLS, "qwen4")
 
     _, calls = parser.parse_stream_chunk("<tool_call>\n<function=write_file>\n")
@@ -999,12 +1006,14 @@ def test_string_argument_streams_once_a_parameter_closes():
     assert calls == []
 
     _, calls = parser.parse_stream_chunk("src/")
-    assert calls == []
+    assert [(call.tool_index, call.name, call.parameters) for call in calls] == [
+        (0, "write_file", ""),
+        (0, None, '{"path": "src/'),
+    ]
 
     _, calls = parser.parse_stream_chunk("\n</parameter>\n</function>\n</tool_call>")
     assert [(call.name, call.parameters) for call in calls] == [
-        ("write_file", ""),
-        (None, '{"path": "src/"'),
+        (None, '"'),
         (None, "}"),
     ]
     assert parser.detector.streamed_args_for_tool == ['{"path": "src/"}']

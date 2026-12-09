@@ -548,9 +548,9 @@ class _ArgumentStreamer:
             start = newline + 1
 
     @property
-    def closed_count(self) -> int:
-        """How many parameters have closed."""
-        return len(self._seen)
+    def started(self) -> bool:
+        """Whether some of the arguments JSON has been produced."""
+        return self._open_key is not None or bool(self._seen)
 
     def take(self) -> str:
         """The arguments JSON text not sent yet."""
@@ -1189,7 +1189,7 @@ class Qwen4Detector(BaseFormatDetector):
         </function>
         </tool_call>
 
-    A function name is emitted once one of its parameters closes, and string
+    A function name is emitted when its arguments start streaming, and string
     arguments stream as escaped JSON fragments as their text arrives. A block
     that does not become a complete call (the output ends inside it, or its
     body is not a list of parameters) is dropped, and ``parse_error``
@@ -1209,6 +1209,9 @@ class Qwen4Detector(BaseFormatDetector):
         self._scanner = _CallScanner()
         # Reads the call's arguments as their text arrives; None between calls.
         self._streamer: Optional[_ArgumentStreamer] = None
+        # Arguments JSON already passed to the client for the streaming call,
+        # as pieces; joined when the call ends rather than per chunk.
+        self._sent: list[str] = []
         # Text after a block is dropped while it is only whitespace.
         self._after_block = False
         self._held_space: list[str] = []
@@ -1257,12 +1260,16 @@ class Qwen4Detector(BaseFormatDetector):
         self._streamer = None
         announced = self.current_tool_name_sent
         tool_index = self.current_tool_id if announced else self.current_tool_id + 1
+        sent = "".join(self._sent)
+        self._sent = []
         if block.body is None:
             error = ToolCallParseError(
                 "Incomplete Qwen4 tool call: the output ended inside a "
                 f"{TOOL_CALL_OPEN} block",
                 error_type="incomplete_tool_call",
             )
+            if announced:
+                self.streamed_args_for_tool[tool_index] = sent
             self.incomplete_tool_call_indices.add(tool_index)
         else:
             try:
@@ -1271,6 +1278,7 @@ class Qwen4Detector(BaseFormatDetector):
                 error = exc
                 if announced:
                     # The client holds this call's name and arguments prefix.
+                    self.streamed_args_for_tool[tool_index] = sent
                     self.incomplete_tool_call_indices.add(tool_index)
             else:
                 self.current_tool_id = tool_index
@@ -1278,7 +1286,6 @@ class Qwen4Detector(BaseFormatDetector):
                 self.repaired_tool_call_count += repaired
                 self._reserve(tool_index)
                 parameters = json.dumps(call["arguments"], ensure_ascii=False)
-                sent = self.streamed_args_for_tool[tool_index]
                 if parameters.startswith(sent):
                     parameters = parameters[len(sent) :]
                 self.streamed_args_for_tool[tool_index] = json.dumps(
@@ -1321,8 +1328,8 @@ class Qwen4Detector(BaseFormatDetector):
             self._streamer = _ArgumentStreamer(name, tools)
         self._streamer.feed(event.body)
         calls: list[ToolCallItem] = []
-        if not self.current_tool_name_sent and self._streamer.closed_count:
-            # A call is announced once one of its parameters closed: a call cut
+        if not self.current_tool_name_sent and self._streamer.started:
+            # A call is announced once its arguments start streaming: a call cut
             # before that leaves nothing behind for the client.
             self.current_tool_id += 1
             self.current_tool_name_sent = True
@@ -1337,7 +1344,7 @@ class Qwen4Detector(BaseFormatDetector):
         if self.current_tool_name_sent:
             arguments = self._streamer.take()
             if arguments:
-                self.streamed_args_for_tool[self.current_tool_id] += arguments
+                self._sent.append(arguments)
                 calls.append(
                     ToolCallItem(
                         tool_index=self.current_tool_id,
