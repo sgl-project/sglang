@@ -7,7 +7,9 @@ from typing import Optional, Tuple
 
 import torch
 
-from sglang.srt.models.deepseek_common.utils import _use_aiter
+from sglang.srt.utils.aiter import use_aiter
+
+_use_aiter = use_aiter()
 
 if _use_aiter:
     from sglang.kernels.ops.moe.rocm_router_gate import rocm_router_max_tokens
