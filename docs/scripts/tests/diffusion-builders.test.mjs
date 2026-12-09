@@ -71,9 +71,14 @@ test("migrated recipes retain unverified status, valid scopes and editable ports
     for (const recipe of config.commandBuilder.resource.verifiedRecipes) {
       const result = resolve(config, { ...recipe, topology_mode: "manual" });
       assert.deepEqual(result.builder.errors, [], config.modelName + " " + recipe.hw);
-      assert.equal(recipe.unverified, true);
-      assert.equal(result.verified, false);
-      assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+      if (recipe.id.endsWith("-documented")) {
+        assert.equal(recipe.unverified, true);
+        assert.equal(result.verified, false);
+        assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+      } else {
+        assert.equal(result.verified, true);
+        assert.deepEqual(result.builder.verification, { serve: "verified", request: "verified" });
+      }
       assert.equal(result.flags.filter((flag) => flag.startsWith("--port ")).length, 1);
       assert.ok(result.flags.includes("--port {{PORT}}"));
       assert.equal(config.placeholders.PORT.default, config.placeholders.CURL_PORT.default);
@@ -581,6 +586,11 @@ test("structured prompts and realtime protocols remain model-specific", () => {
   assert.ok(JSON.parse(fal.prompt).compositional_deconstruction.elements.length);
   assert.equal(fal.preset, undefined);
   assert.equal(body(ideogram).preset, "V4_QUALITY_48");
+  for (const [checkpoint, suffix] of [["dev46", ""], ["dev46fp8", "-fp8"], ["dev46nf4", "-nf4"]]) {
+    const request = body(ideogram, { checkpoint });
+    assert.equal(request.model, "ideogram-ai/Ideogram-4.6-dev" + suffix);
+    assert.equal(request.preset, undefined);
+  }
   const lingbot = JSON.parse(body(get("/LingBot-Video/LingBot-Video-MoE.mdx")).prompt);
   assert.ok(lingbot.prominent_elements[0].actions.length);
   for (const suffix of ["/LingBot-World/LingBot-World.mdx", "/LingBot-World/LingBot-World-2.0.mdx"])

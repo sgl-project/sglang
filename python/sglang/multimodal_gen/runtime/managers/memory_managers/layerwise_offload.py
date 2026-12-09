@@ -3707,6 +3707,7 @@ def configure_layerwise_offload_modules(
                     model_path,
                     backend=getattr(server_args, "backend", None),
                     model_id=getattr(server_args, "model_id", None),
+                    revision=getattr(server_args, "revision", None),
                 )
                 if model_info is not None:
                     sampling_cls = model_info.sampling_param_cls

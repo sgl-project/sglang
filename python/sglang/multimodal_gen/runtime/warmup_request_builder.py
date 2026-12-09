@@ -78,6 +78,7 @@ def get_model_sampling_defaults(server_args: ServerArgs) -> SamplingParams:
         server_args.model_path,
         backend=server_args.backend,
         model_id=server_args.model_id,
+        revision=getattr(server_args, "revision", None),
     )
     return _apply_warmup_sampling_overrides(server_args, defaults)
 

@@ -1774,6 +1774,7 @@ STANDALONE_FILES = {
     "1-gpu": [
         "../single_test_file/test_lingbot_vla_v2.py",
         "../single_test_file/test_diffusion_bcg_zimage_turbo.py",
+        "../single_test_file/test_ideogram4_nf4_http.py",
         "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py",
         "../single_test_file/test_generate_zimage_turbo_cli.py",
         "../single_test_file/test_nomas_offline.py",

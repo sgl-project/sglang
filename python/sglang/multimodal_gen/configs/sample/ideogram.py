@@ -69,9 +69,22 @@ IDEOGRAM4_PRESETS: dict[str, dict[str, object]] = {
 }
 
 
+IDEOGRAM46_PRESETS = {
+    "V4_6_TURBO_12": {
+        "num_steps": 12,
+        "guidance_schedule": (1.0,) * 12,
+        "mu": 1.25,
+        "std": 2.25,
+        "alpha": 0.25,
+        "skip_unconditional": True,
+    }
+}
+
+
 @dataclass
 class Ideogram4SamplingParams(SamplingParams):
     data_type: DataType = DataType.IMAGE
+    presets = IDEOGRAM4_PRESETS
     prompt: str = " "
     negative_prompt: str = " "
     height: int = 1024
@@ -86,12 +99,12 @@ class Ideogram4SamplingParams(SamplingParams):
         return frozenset({"preset"})
 
     def __post_init__(self) -> None:
-        if self.preset not in IDEOGRAM4_PRESETS:
+        if self.preset not in self.presets:
             raise ValueError(
                 f"Unknown Ideogram 4 preset {self.preset!r}; "
-                f"expected one of {sorted(IDEOGRAM4_PRESETS)}"
+                f"expected one of {sorted(self.presets)}"
             )
-        preset_cfg = IDEOGRAM4_PRESETS[self.preset]
+        preset_cfg = self.presets[self.preset]
         preset_steps = int(preset_cfg["num_steps"])
         explicit_fields = getattr(self, "_explicit_fields", None)
         num_steps_is_explicit = (
@@ -154,6 +167,21 @@ class Ideogram4SamplingParams(SamplingParams):
                 self.width,
                 self.height,
             )
+
+
+@dataclass
+class Ideogram46SamplingParams(Ideogram4SamplingParams):
+    presets = IDEOGRAM46_PRESETS
+    preset: str = "V4_6_TURBO_12"
+    snapback: bool = True
+
+    @classmethod
+    def image_request_extra_fields(cls):
+        return super().image_request_extra_fields() | {"snapback"}
+
+    def _align_resolution(self, pipeline_config):
+        if self.height is not None and self.width is not None:
+            pipeline_config.validate_canvas(self.width, self.height)
 
 
 @dataclass
