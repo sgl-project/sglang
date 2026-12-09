@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
     hugepage_mode,
     hugepage_size_requested,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cuda, is_hip, is_xpu
 
@@ -214,6 +215,59 @@ def _host_memory_allocation_bytes(
     return plain, 0
 
 
+def pp_weighted_host_budget_enabled() -> bool:
+    return envs.SGLANG_HICACHE_PP_WEIGHTED_HOST_BUDGET.get()
+
+
+def pp_weighted_budget_split(
+    plain: int, pool: int, local_weight: int, total_weight: int
+) -> tuple[int, int]:
+    """Split host (plain, hugetlb) budgets by ``local_weight / total_weight``."""
+    if local_weight <= 0 or total_weight <= 0 or local_weight > total_weight:
+        raise ValueError(
+            f"Invalid PP host budget weights: local={local_weight}, total={total_weight}"
+        )
+    return (plain * local_weight) // total_weight, (pool * local_weight) // total_weight
+
+
+def compute_pp_weighted_budget_fraction(
+    local_size_per_token: Optional[int],
+    *,
+    ranks: int,
+) -> Optional[tuple[int, int]]:
+    """Return ``(local_size_per_token, pp_sum)`` when PP-weighted host budgeting applies.
+
+    Enabled only when ``SGLANG_HICACHE_PP_WEIGHTED_HOST_BUDGET=1``,
+    ``local_size_per_token > 0``, ``torch.distributed`` is initialized,
+    ``pp_size > 1``, and all PP stages share a single host (``ranks == pp_size``).
+    Executes one ``all_reduce(SUM)`` on ``pp_group.cpu_group`` before sampling
+    ``MemAvailable`` and pinning. Returns ``None`` to fall back to uniform split.
+    """
+    if not pp_weighted_host_budget_enabled():
+        return None
+    if local_size_per_token is None or local_size_per_token <= 0:
+        return None
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return None
+    try:
+        pp_group = get_parallel().pp_group
+    except (RuntimeError, ValueError):
+        return None
+    pp_size = getattr(pp_group, "world_size", 1)
+    if pp_size <= 1 or ranks != pp_size:
+        return None
+    tensor = torch.tensor(int(local_size_per_token), dtype=torch.int64)
+    torch.distributed.all_reduce(
+        tensor,
+        op=torch.distributed.ReduceOp.SUM,
+        group=pp_group.cpu_group,
+    )
+    pp_sum = int(tensor.item())
+    if pp_sum <= 0 or local_size_per_token > pp_sum:
+        return None
+    return int(local_size_per_token), pp_sum
+
+
 def host_memory_budget_plain_hugetlb(
     allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]] = None,
     device: Optional[Union[str, torch.device]] = None,
@@ -221,6 +275,7 @@ def host_memory_budget_plain_hugetlb(
     auto_size: bool = False,
     free_hugetlb_bytes: Optional[int] = None,
     page_size_and_mode: Optional[tuple[int, str]] = None,
+    local_size_per_token: Optional[int] = None,
 ) -> tuple[int, int]:
     """The (plain RAM, hugetlb pool) bytes this rank may claim for HiCache.
 
@@ -233,6 +288,10 @@ def host_memory_budget_plain_hugetlb(
     before the pools are built) maps MAP_HUGETLB for ``device``; the reserve
     stays on plain RAM.
     """
+    ranks = ranks_per_host()
+    weight_pair = compute_pp_weighted_budget_fraction(
+        local_size_per_token, ranks=ranks
+    )
     plain = (
         available_host_memory_bytes(allow_cgroup_fallback=not auto_size)
         - HICACHE_HOST_MEMORY_RESERVE_BYTES
@@ -247,14 +306,30 @@ def host_memory_budget_plain_hugetlb(
             if free_hugetlb_bytes is None
             else free_hugetlb_bytes
         )
-    ranks = ranks_per_host()
+    if weight_pair is not None:
+        local_w, pp_sum = weight_pair
+        plain_share, pool_share = pp_weighted_budget_split(
+            plain, pool, local_w, pp_sum
+        )
+        logger.info(
+            "HiCache PP-weighted host memory budget: weight=%d/%d (%.4f), "
+            "plain_share=%.2f GiB / %.2f GiB total (ranks=%d).",
+            local_w,
+            pp_sum,
+            local_w / pp_sum,
+            plain_share / (1024**3),
+            plain / (1024**3),
+            ranks,
+        )
+    else:
+        plain_share, pool_share = plain // ranks, pool // ranks
     # ROCm pins host memory only up to the amdgpu TTM page limit and free GTT
     if is_hip():
         from sglang.srt.mem_cache.pool_host.rocm_budget import clamp_plain_budget
 
-        plain_share = clamp_plain_budget(plain=plain // ranks, allocator=allocator)
-        return plain_share, pool // ranks
-    return plain // ranks, pool // ranks
+        plain_share = clamp_plain_budget(plain=plain_share, allocator=allocator)
+        return plain_share, pool_share
+    return plain_share, pool_share
 
 
 def host_memory_budget_from_plain_hugetlb(
@@ -296,6 +371,7 @@ def host_memory_preflight(
     *,
     auto_size: bool = False,
     book: bool = True,
+    local_size_per_token: Optional[int] = None,
 ) -> HostMemoryPreflight:
     """Charge mapping_lengths against this rank's HiCache host-memory budget.
 
@@ -356,6 +432,7 @@ def host_memory_preflight(
         auto_size=auto_size,
         free_hugetlb_bytes=free_hugetlb,
         page_size_and_mode=page_size_and_mode,
+        local_size_per_token=local_size_per_token,
     )
     plain_part, pool_part = _host_memory_allocation_bytes(
         mapping_lengths,
@@ -522,7 +599,10 @@ class HostKVCache(abc.ABC):
         # Verify there is enough available host memory.
         budget_device = self._transfer_device
         allocation_bytes, available_bytes = host_memory_preflight(
-            self.get_mapping_lengths(), self.allocator, budget_device
+            self.get_mapping_lengths(),
+            self.allocator,
+            budget_device,
+            local_size_per_token=self.size_per_token,
         )
         if allocation_bytes > available_bytes:
             raise ValueError(

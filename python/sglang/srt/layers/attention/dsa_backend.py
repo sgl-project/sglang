@@ -1250,6 +1250,13 @@ class DeepseekSparseAttnBackend(
         # the gather kernel fuses that in.  Same single-stream reuse
         # argument as `_q8kv8_qpad_buf`.
         self._q8kv8_kv_buf: Optional[torch.Tensor] = None
+        # Optional SM100/SM103 2-token 128-row 2-CTA union sparse MLA prefill
+        # (gated by SGLANG_DSA_PREFILL_UNION_2CTA=1, default False).
+        from sglang.srt.layers.attention.dsa.smla_prefill_union import (
+            prepare_for_backend as _smla_prefill_union_prepare_for_backend,
+        )
+
+        _smla_prefill_union_prepare_for_backend(self, model_runner)
         # Per-row valid-topk early-exit: rows whose topk indices end in a -1
         # pad run skip whole topk blocks in-kernel.
         self._q8kv8_topk_length_enabled: bool = True
@@ -5212,6 +5219,42 @@ class DeepseekSparseAttnBackend(
             else 1.0
         )
         bmm1_scale = q_scale * k_scale * layer.scaling
+
+        # Optional SM100/SM103 2-token 128-row 2-CTA union sparse MLA prefill
+        # (gated by SGLANG_DSA_PREFILL_UNION_2CTA=1, default False).
+        if (
+            is_prefill
+            and getattr(self, "_smla_prefill_union_enabled", False)
+            and not (replicated_dcp or dcp_partial)
+            and q_all.dtype == torch.float8_e4m3fn
+            and q_all.shape[1] == 64
+        ):
+            from sglang.srt.layers.attention.dsa.smla_prefill_union import (
+                try_smla_prefill_union_forward,
+            )
+
+            union_out = try_smla_prefill_union_forward(
+                backend=self,
+                q_all=q_all,
+                kv_cache=kv_cache,
+                page_table_1=page_table_1,
+                seq_lens=seq_lens,
+                metadata=metadata,
+                forward_batch=forward_batch,
+                layer=layer,
+                k_scale=k_scale,
+                bmm1_scale=bmm1_scale,
+                sparse_mla_top_k=sparse_mla_top_k,
+                sparse_mla_top_k_lens=sparse_mla_top_k_lens,
+                shared_topk_indices=shared_topk_indices,
+                is_prefill=is_prefill,
+                dcp_active=bool(replicated_dcp or dcp_partial),
+                use_prims_ts=use_prims_ts,
+                row_plan=row_plan,
+                restore_live_rows=_restore_live_rows,
+            )
+            if union_out is not None:
+                return union_out
 
         batch_size, num_heads, head_dim = q_all.shape
 
