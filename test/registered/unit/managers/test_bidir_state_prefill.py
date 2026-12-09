@@ -301,16 +301,10 @@ class TestBidirStatePrefill(CustomTestCase):
         move([causal, question], s.waiting_queue)
         self.assertEqual(s.waiting_queue.tracked(), ())
 
-        with (
-            patch.object(
-                IndexedReqList,
-                "__iter__",
-                side_effect=AssertionError("waiting_queue should not be scanned"),
-            ),
-            patch(
-                "sglang.srt.managers.scheduler.current_disaggregation_mode",
-                side_effect=AssertionError("should exit before mode check"),
-            ),
+        with patch.object(
+            IndexedReqList,
+            "__iter__",
+            side_effect=AssertionError("waiting_queue should not be scanned"),
         ):
             s._finish_cached_bidir_state_prefills()
         self.assertEqual(cache.calls, [])
@@ -329,14 +323,17 @@ class TestBidirStatePrefill(CustomTestCase):
         self.assertEqual(cache.calls, [])
 
     def test_scheduler_skips_under_pd_or_pp(self):
-        for name, disagg, pp_size in (
-            ("pd_prefill", DisaggregationMode.PREFILL, 1),
-            ("pd_decode", DisaggregationMode.DECODE, 1),
-            ("pp", DisaggregationMode.NULL, 2),
+        for name, disagg, pp_size, disable in (
+            ("pd_prefill", DisaggregationMode.PREFILL, 1, False),
+            ("pd_decode", DisaggregationMode.DECODE, 1, False),
+            ("pp", DisaggregationMode.NULL, 2, False),
+            ("disabled_cache", DisaggregationMode.NULL, 1, True),
         ):
             with self.subTest(name):
                 req = _req(STATE, len(STATE), rid=name)
-                cache = _StubTreeCache({req.extra_key: (len(STATE), 0)})
+                cache = _StubTreeCache(
+                    {req.extra_key: (len(STATE), 0)}, disable=disable
+                )
                 s = self._scheduler(cache)
                 move([req], s.waiting_queue)
                 with (
@@ -347,6 +344,13 @@ class TestBidirStatePrefill(CustomTestCase):
                     patch(
                         "sglang.srt.managers.scheduler.get_parallel",
                         return_value=SimpleNamespace(pp_size=pp_size),
+                    ),
+                    patch.object(
+                        IndexedReqList,
+                        "tracked",
+                        side_effect=AssertionError(
+                            "should exit before reading tracked()"
+                        ),
                     ),
                 ):
                     s._finish_cached_bidir_state_prefills()

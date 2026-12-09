@@ -5151,14 +5151,14 @@ class Scheduler(
 
     def _finish_cached_bidir_state_prefills(self) -> None:
         """Finish queued state-only prefills whose whole state block is cached on device."""
-        candidates = self.waiting_queue.tracked()
-        if not candidates:
-            return
         if (
             self.disaggregation_mode != DisaggregationMode.NULL
             or get_parallel().pp_size > 1
             or getattr(self.tree_cache, "disable", False)
         ):
+            return
+        candidates = self.waiting_queue.tracked()
+        if not candidates:
             return
         finished: List[Req] = []
         now = time.perf_counter()
