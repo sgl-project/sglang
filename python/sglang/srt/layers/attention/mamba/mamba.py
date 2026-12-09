@@ -4,6 +4,9 @@ from typing import Callable, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+    verify_mamba2_replayssm_spec,
+)
 from sglang.kernels.ops.mamba.triton_ops import (
     mamba_chunk_scan_combined,
     selective_state_update,
@@ -710,7 +713,25 @@ class MambaMixer2(torch.nn.Module):
             C_d = C_d.view(-1, n_groups, C_d.shape[1] // n_groups)
             hidden_states_d = hidden_states_d.view(-1, local_num_heads, self.head_dim)
 
-            if is_target_verify:
+            if is_target_verify and layer_cache.replayssm_cursor is not None:
+                verify_shape = (num_decodes, draft_token_num, local_num_heads, -1)
+                verify_mamba2_replayssm_spec(
+                    state=ssm_state,
+                    x_ring=layer_cache.replayssm_rawv,
+                    b_ring=layer_cache.replayssm_rawk,
+                    dt_ring=layer_cache.replayssm_g,
+                    cursor=layer_cache.replayssm_cursor,
+                    x=hidden_states_d.view(verify_shape),
+                    dt=dt_d.view(verify_shape),
+                    A=A_d,
+                    B=B_d.view(num_decodes, draft_token_num, n_groups, -1),
+                    C=C_d.view(num_decodes, draft_token_num, n_groups, -1),
+                    out=preallocated_ssm_out_d.view(verify_shape),
+                    D=D_d,
+                    dt_bias=dt_bias,
+                    state_batch_indices=state_indices_tensor_d[:num_decodes],
+                )
+            elif is_target_verify:
                 selective_state_update(
                     ssm_state,
                     hidden_states_d.view(
@@ -772,3 +793,19 @@ class MambaMixer2(torch.nn.Module):
             output[:padded_num_tokens].copy_(mixer_out)
 
         return mixer_out, intermediate_states, track_states
+
+
+def mamba2_A_by_layer(model: nn.Module, layer_ids: List[int]) -> List[torch.Tensor]:
+    """The ``A`` of each layer in ``layer_ids``, read from its Mamba2 mixer."""
+    cache = model.__dict__.setdefault("_mamba2_A_by_layer", {})
+    key = tuple(layer_ids)
+    params = cache.get(key)
+    if params is None:
+        by_id = {
+            m.layer_id: m.mixer.A
+            for m in model.modules()
+            if isinstance(getattr(m, "mixer", None), MambaMixer2)
+        }
+        params = [by_id[i] for i in layer_ids]
+        cache[key] = params
+    return params
