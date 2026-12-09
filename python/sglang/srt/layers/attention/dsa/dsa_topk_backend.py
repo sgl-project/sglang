@@ -114,6 +114,10 @@ class DSATopKBackend(Enum):
         row_starts: Optional[torch.Tensor] = None,
         batch_idx_list: Optional[List[int]] = None,
         force_unfused_topk: bool = False,
+        # Run on the decode-shaped PAGED route in place of topk_transform_paged_v2,
+        # with its signature; only for scores nothing reads after this call, and not
+        # in batch-invariant mode, which needs the stock kernel's raw indices.
+        paged_v2_kernel: Optional[Callable[..., None]] = None,
     ) -> torch.Tensor:
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
@@ -163,7 +167,9 @@ class DSATopKBackend(Enum):
             == logits.shape[0]
             == attn_metadata.real_page_table.shape[0]
         ):
-            return _topk_transform_v2_paged(logits, lengths, topk, attn_metadata)
+            return _topk_transform_v2_paged(
+                logits, lengths, topk, attn_metadata, kernel=paged_v2_kernel
+            )
 
         # Extend-shaped RAGGED top-k for the SGL backend routes to the same v2
         # kernel through its ragged entry point: no page table (the columns are
@@ -399,6 +405,7 @@ def _topk_transform_v2_paged(
     lengths: torch.Tensor,
     topk: int,
     attn_metadata,
+    kernel: Optional[Callable[..., None]] = None,
 ) -> torch.Tensor:
     """Fused top-k + page-table transform via the DeepSeek-V4 v2 JIT kernel.
 
@@ -466,16 +473,19 @@ def _topk_transform_v2_paged(
         if is_batch_invariant_mode_enabled()
         else None
     )
-    topk_transform_paged_v2(
-        logits,
-        lengths,
-        page_table,
-        out,
-        page_size,
-        plan,
-        out_raw_indices=raw,
-        deterministic=is_batch_invariant_mode_enabled(),
-    )
+    if kernel is not None and raw is None:
+        kernel(logits, lengths, page_table, out, page_size, plan)
+    else:
+        topk_transform_paged_v2(
+            logits,
+            lengths,
+            page_table,
+            out,
+            page_size,
+            plan,
+            out_raw_indices=raw,
+            deterministic=is_batch_invariant_mode_enabled(),
+        )
     if raw is not None:
         order = raw.masked_fill(raw < 0, torch.iinfo(raw.dtype).max).argsort(dim=-1)
         return out.gather(-1, order)

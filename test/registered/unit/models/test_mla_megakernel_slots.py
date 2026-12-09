@@ -9,7 +9,12 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+    DSATopKBackend,
+    TopkTransformMethod,
+)
 from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mla
 from sglang.srt.runtime_context import get_context, get_forward, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -228,6 +233,39 @@ class TestIndexerKeyGateSlot(CustomTestCase):
         indexer.wk_weights_proj.return_value = (kw + 1,)
         key, _ = Indexer._fused_k_weights(indexer, x)
         self.assertTrue(torch.equal(key, kw[:, :3] + 1))
+
+
+class TestTopkV2PagedKernel(CustomTestCase):
+    def test_a_given_kernel_runs_the_v2_paged_route_with_sglangs_operands(self):
+        """The indexer's paged top-k hands a megakernel's kernel exactly what the v2
+        route hands its own: the scores, lengths, compact page table, output, page
+        size and per-forward plan."""
+        metadata = SimpleNamespace(
+            real_page_table=torch.zeros((2, 1), dtype=torch.int32),
+            topk_v2_plan=torch.zeros(3, dtype=torch.int32),
+            page_size=64,
+        )
+        logits, lengths = torch.zeros((2, 8)), torch.tensor([5, 6], dtype=torch.int32)
+        kernel = MagicMock()
+        with (
+            envs.SGLANG_DSA_FUSE_TOPK.override(True),
+            envs.SGLANG_OPT_USE_TOPK_V2.override(True),
+        ):
+            out = DSATopKBackend.SGL_KERNEL.topk_transform(
+                logits=logits,
+                lengths=lengths,
+                topk=4,
+                topk_transform_method=TopkTransformMethod.PAGED,
+                attn_metadata=metadata,
+                paged_v2_kernel=kernel,
+            )
+        args = kernel.call_args.args
+        self.assertIs(args[0], logits)
+        self.assertIs(args[1], lengths)
+        self.assertIs(args[2], metadata.real_page_table)
+        self.assertIs(args[3], out)
+        self.assertEqual(out.shape, (2, 4))
+        self.assertEqual(args[4:], (64, metadata.topk_v2_plan))
 
 
 if __name__ == "__main__":
