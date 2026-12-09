@@ -1457,6 +1457,8 @@ class TestSanaWMRefinerStage(_GlobalStageArgsMixin, unittest.TestCase):
                     trajectory_timesteps=None,
                     trajectory_latents=None,
                     rollout_trajectory_data=None,
+                    audio=None,
+                    audio_sample_rate=None,
                     metrics=None,
                     usage=None,
                 )
@@ -1471,7 +1473,7 @@ class TestSanaWMRefinerStage(_GlobalStageArgsMixin, unittest.TestCase):
                         return_value=torch.bfloat16,
                     ),
                     patch(
-                        f"{decoding_module}.use_vae_fast_path",
+                        f"{decoding_module}.use_vae_decode_quality",
                         return_value=nullcontext(),
                     ),
                     patch.object(DecodingStage, "decode", return_value=decoded),

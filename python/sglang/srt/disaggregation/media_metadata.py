@@ -23,19 +23,39 @@ def media_mode() -> str:
     return mode
 
 
-def validate_server_args(args) -> None:
+def validate_server_args(config, disagg, parallel, *, speculative: bool) -> int | None:
+    """Return the image merge size when transferring metadata is enabled."""
     if media_mode() == "original":
-        return
-    if args.disaggregation_mode not in ("prefill", "decode"):
+        return None
+    if disagg.disaggregation_mode not in ("prefill", "decode"):
         raise ValueError("P/D media metadata requires a prefill or decode worker")
-    if args.disaggregation_mode == "decode" and not args.disable_radix_cache:
-        raise ValueError(
-            "P/D media metadata currently requires --disable-radix-cache on decode"
-        )
-    if args.speculative_algorithm is not None:
+    if disagg.disaggregation_decode_enable_radix_cache:
+        raise ValueError("P/D media metadata does not support Decode radix caching")
+    if speculative or disagg.decoupled_spec_role != "null":
         raise ValueError(
             "P/D media metadata currently requires non-speculative decoding"
         )
+    if disagg.disaggregation_transfer_backend != "mooncake":
+        raise ValueError("P/D media metadata currently requires Mooncake")
+    if disagg.enable_pd_role_switch:
+        raise ValueError(
+            "P/D media metadata does not support runtime P/D role switching"
+        )
+    # Import errors must retire the request consistently on every model rank.
+    # The initial path has no cross-rank agreement for metadata validation.
+    if (parallel.tp_size, parallel.pp_size, parallel.dcp_size) != (1, 1, 1):
+        raise ValueError("P/D media metadata currently requires TP=PP=DCP=1")
+    merge_size = getattr(
+        getattr(config, "vision_config", None), "spatial_merge_size", None
+    )
+    if (
+        config.model_type not in ("qwen2_vl", "qwen2_5_vl", "qwen3_vl")
+        or not isinstance(merge_size, int)
+        or merge_size <= 0
+        or not isinstance(getattr(config, "image_token_id", None), int)
+    ):
+        raise ValueError("P/D media metadata requires an image-capable Qwen-VL model")
+    return merge_size
 
 
 def grid_row(value, *, merge_size: int) -> tuple[int, int, int]:
@@ -106,10 +126,28 @@ def canonical_digest(ids, spans, image_token_id):
     return hashlib.sha256(struct.pack(f"<{len(canonical)}q", *canonical)).digest()
 
 
+def image_token_count(images, *, length: int, merge_size: int) -> int:
+    """Validate sorted, non-overlapping spans and their exact image token counts."""
+    count = cursor = 0
+    for image in images:
+        start, end = image.span
+        t, h, w = grid_row(image.grid, merge_size=merge_size)
+        tokens = t * (h // merge_size) * (w // merge_size)
+        if not cursor <= start <= end < length or end - start + 1 != tokens:
+            raise ValueError("Image span is inconsistent with its grid or prompt")
+        count += tokens
+        cursor = end + 1
+    return count
+
+
 def export_metadata(req, *, merge_size: int, capacity: int) -> bytes:
     mm = req.multimodal_inputs
     if mm is None or not mm.mm_items:
         return b""
+    if req.session_id is not None:
+        raise ValueError("P/D media metadata does not support image token sessions")
+    if not isinstance(mm.im_token_id, int):
+        raise ValueError("Prefill is missing the image placeholder token ID")
     images = []
     for item in mm.mm_items:
         if not item.is_image() or not item.offsets or len(item.offsets) != 1:
@@ -122,25 +160,15 @@ def export_metadata(req, *, merge_size: int, capacity: int) -> bytes:
         if item.identity is None or len(item.identity) != 32:
             raise ValueError("Prefill must compute each image's full content identity")
         images.append(ImageMetadata(grid, tuple(item.offsets[0]), item.identity))
-    spans = [x.span for x in images]
-    cursor = 0
-    for image in images:
-        start, end = image.span
-        t, h, w = image.grid
-        if (
-            not cursor <= start <= end < len(req.origin_input_ids)
-            or end - start + 1 != t * h * w // merge_size**2
-        ):
-            raise ValueError(
-                "Prefill image span is inconsistent with its grid or prompt"
-            )
-        cursor = end + 1
+    ids = req.origin_input_ids
+    image_token_count(images, length=len(ids), merge_size=merge_size)
+    spans = [image.span for image in images]
     meta = MediaMetadata(
         1,
-        len(req.origin_input_ids),
+        len(ids),
         mm.im_token_id,
         merge_size,
-        canonical_digest(req.origin_input_ids, spans, mm.im_token_id),
+        canonical_digest(ids, spans, mm.im_token_id),
         images,
     )
     payload = msgspec.msgpack.encode(meta)
@@ -151,17 +179,33 @@ def export_metadata(req, *, merge_size: int, capacity: int) -> bytes:
     return payload
 
 
-def import_metadata(payload: bytes, req, *, merge_size: int, image_token_id: int):
+def import_metadata(
+    payload: bytes,
+    req,
+    *,
+    merge_size: int,
+    image_token_id: int,
+    expected_image_tokens: int,
+) -> None:
     """Validate before mutating the request; KV has already been allocated."""
     from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
     from sglang.srt.multimodal.modality import Modality
 
-    ids = list(req.origin_input_ids)
+    if req.multimodal_inputs is not None:
+        raise ValueError(
+            "Decode must send token IDs without media in P/D transfer mode"
+        )
+    ids = req.origin_input_ids
     if not payload:
-        if image_token_id in ids:
+        if expected_image_tokens or image_token_id in ids:
             raise ValueError("Prefill did not send metadata for decode's image prompt")
         return
-    meta = msgspec.msgpack.decode(payload, type=MediaMetadata)
+    if req.session_id is not None:
+        raise ValueError("P/D media metadata does not support image token sessions")
+    try:
+        meta = msgspec.msgpack.decode(payload, type=MediaMetadata)
+    except msgspec.DecodeError as exc:
+        raise ValueError("Malformed P/D image metadata") from exc
     if (meta.version, meta.length, meta.image_token_id, meta.merge_size) != (
         1,
         len(ids),
@@ -171,11 +215,16 @@ def import_metadata(payload: bytes, req, *, merge_size: int, image_token_id: int
         raise ValueError(
             "P/D media metadata version, prompt length or model geometry differs"
         )
-    spans = [image.span for image in meta.images]
-    grids = [image.grid for image in meta.images]
-    positions, delta = image_mrope(len(ids), grids, spans, merge_size)
+    covered_tokens = image_token_count(
+        meta.images, length=len(ids), merge_size=merge_size
+    )
+    if not covered_tokens or covered_tokens != expected_image_tokens:
+        raise ValueError("Image spans do not match Prefill's image token count")
+    if ids.count(image_token_id) != covered_tokens:
+        raise ValueError("Decode must supply all expanded image placeholders")
     if canonical_digest(ids, [], image_token_id) != meta.prompt_digest:
         raise ValueError("Decode's expanded prompt does not match prefill")
+    padded_ids = array("q", ids)
     items = []
     for image in meta.images:
         if len(image.identity) != 32:
@@ -189,14 +238,17 @@ def import_metadata(payload: bytes, req, *, merge_size: int, image_token_id: int
             model_specific_data={"image_grid_thw": [list(image.grid)]},
         )
         item.set_identity(image.identity)
-        ids[start : end + 1] = item.padding_sequence(end - start + 1)
+        padded_ids[start : end + 1] = array("q", item.padding_sequence(end - start + 1))
         items.append(item)
+    spans = [image.span for image in meta.images]
+    grids = [image.grid for image in meta.images]
+    positions, delta = image_mrope(len(ids), grids, spans, merge_size)
     mm = MultimodalInputs(
         mm_items=items,
         im_token_id=image_token_id,
         mrope_positions=positions,
         mrope_position_delta=delta,
     )
-    req.origin_input_ids = array("q", ids)
+    req.origin_input_ids = padded_ids
     req.extend_image_inputs(mm)
     req.full_untruncated_fill_ids = req.origin_input_ids + array("q", req.output_ids)
