@@ -988,7 +988,26 @@ def load_token_map(token_map_path: str) -> List[int]:
 
         token_map_path = os.path.join(cache_dir, file_name)
     hot_token_id = torch.load(token_map_path, weights_only=True)
-    return torch.tensor(hot_token_id, dtype=torch.int64)
+    return token_ids_from_map(hot_token_id, token_map_path)
+
+
+def token_ids_from_map(value: Any, source: str) -> torch.Tensor:
+    """Token ids of a loaded --speculative-token-map, checked before the int64 cast.
+
+    A cast alone would truncate fractional values (0.9 -> 0) into valid-looking ids.
+    Float maps are accepted only when every value is a whole number.
+    """
+    ids = torch.as_tensor(value)
+    integral = not (ids.dtype == torch.bool or ids.is_complex()) and (
+        not ids.is_floating_point()
+        or bool((torch.isfinite(ids) & (ids == ids.trunc())).all())
+    )
+    if not integral:
+        raise ValueError(
+            f"--speculative-token-map {source}: token ids must be integers, "
+            f"got {ids.dtype} values that are not whole numbers"
+        )
+    return ids.to(torch.int64)
 
 
 @contextmanager

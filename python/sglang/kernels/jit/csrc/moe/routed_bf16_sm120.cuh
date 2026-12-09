@@ -431,6 +431,8 @@ __global__ void gate_up_act_verify_kernel(
   load_verify_routes(ids, tokens, num_experts, lane, r);
 
   int const total = r.units * kBlocks;
+  // Every route dropped: nothing to compute; down_combine writes the zero output.
+  if (total == 0) return;
   int const passes = (total + warp_limit - 1) / warp_limit;
   int const active = (total + passes - 1) / passes;
   int const cta = blockIdx.x;

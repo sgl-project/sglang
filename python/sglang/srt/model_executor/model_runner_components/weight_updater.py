@@ -19,7 +19,7 @@ from sglang.srt.model_loader.weight_utils import (
     get_pp_stage_load_group,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_context, get_model, get_parallel, get_spec
 from sglang.srt.utils import (
     MultiprocessingSerializer,
     dynamic_import,
@@ -66,6 +66,10 @@ def _unsupported_derived_weight_cache_error(
             "online weight updates."
         )
 
+    error = _dflash_token_map_update_error()
+    if error is not None:
+        return error
+
     if model is not None:
         # Model-owned caches can publish the same rank-uniform constraint
         # without importing individual model implementations in the updater.
@@ -80,6 +84,24 @@ def _unsupported_derived_weight_cache_error(
             "Online weight updates are not supported while the HPC-Ops "
             "bf16xfp32 GEMM optimization is enabled: the cached weight "
             "split would keep serving the old weights."
+        )
+    return None
+
+
+def _dflash_token_map_update_error() -> Optional[str]:
+    """DFLASH with --speculative-token-map keeps a copy of the target lm_head rows
+    in the draft. Decided from the server arguments, so every pipeline stage rejects
+    the update before any of them writes weights, not only the stage that hosts
+    the draft."""
+    if not get_context().is_config_namespace_published("spec"):
+        return None
+    spec = get_spec()
+    if spec.speculative_algorithm == "DFLASH" and spec.speculative_token_map:
+        return (
+            "Online weight updates are not supported while DFLASH restricts draft "
+            "candidates with --speculative-token-map: the draft keeps a copy of the "
+            "target lm_head rows. Restart without --speculative-token-map to use "
+            "online weight updates."
         )
     return None
 

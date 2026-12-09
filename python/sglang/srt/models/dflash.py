@@ -1981,14 +1981,9 @@ class DFlash2DraftModel(DFlashDraftModel):
         weight = head.weight
         ids = token_ids.to(device=weight.device, dtype=torch.long)
         self.hot_token_ids = ids
+        # The copied rows would keep serving the old head after an in-place update;
+        # weight_updater rejects updates on every stage while the map is configured.
         self.hot_head_weight = weight[ids].contiguous()
-        # The copied rows would keep serving the old head after an in-place update.
-        head._derived_weight_cache_error = (
-            "Online weight updates are not supported while DFLASH restricts draft "
-            "candidates with --speculative-token-map: the draft keeps a copy of the "
-            "target lm_head rows. Restart without --speculative-token-map to use "
-            "online weight updates."
-        )
 
     def compute_candidates(
         self, hidden: torch.Tensor
