@@ -1412,6 +1412,10 @@ class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
             [buffer[0].nbytes * self.page_size for buffer in buffers],
         )
 
+    def _resolve_load_block_quota(self) -> None:
+        # The load below is the AOT transfer_kv_per_layer, which has no CTA quota.
+        return None
+
     def load_to_device_per_layer(
         self,
         device_pool,
@@ -1562,6 +1566,10 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
                 ),
             },
         }
+
+    def _resolve_load_block_quota(self) -> None:
+        # The per-layer load is the AOT transfer_kv_per_layer_mla_pf_lf; no CTA quota.
+        return None
 
     def load_to_device_per_layer(
         self,

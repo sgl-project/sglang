@@ -26,7 +26,11 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
-from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.mha import (
+    AsymmetricMHATokenToKVPoolHost,
+    HiSparseMHATokenToKVPoolHost,
+    MHATokenToKVPoolHost,
+)
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -521,11 +525,19 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
     def test_mha_load_block_quota_needs_a_jit_layout(self):
         """SGLANG_HICACHE_LOAD_BLOCK_QUOTA sets the CTA quota of the per-layer JIT
         load for layer_first / page_first pools whose JIT kernel builds at that
-        quota; anything else keeps the stock quota."""
+        quota; anything else, including pools whose load is an AOT kernel, keeps
+        the stock quota."""
         quota_env = envs.SGLANG_HICACHE_LOAD_BLOCK_QUOTA
 
-        def resolve(*, quota, layout="page_first", jit=True, builds=True):
-            host = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
+        def resolve(
+            *,
+            quota,
+            layout="page_first",
+            jit=True,
+            builds=True,
+            pool_cls=MHATokenToKVPoolHost,
+        ):
+            host = pool_cls.__new__(pool_cls)
             host.layout, host.can_use_jit = layout, jit
             host.page_size, host.element_dim, host.dtype = 64, 512, torch.bfloat16
             with (
@@ -551,6 +563,8 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             dict(quota=8, layout="page_unified"),
             dict(quota=8, jit=False),
             dict(quota=8, builds=False),
+            dict(quota=8, layout="layer_first", pool_cls=HiSparseMHATokenToKVPoolHost),
+            dict(quota=8, pool_cls=AsymmetricMHATokenToKVPoolHost),
         ):
             with self.subTest(**kwargs):
                 self.assertIsNone(resolve(**kwargs)[0])
