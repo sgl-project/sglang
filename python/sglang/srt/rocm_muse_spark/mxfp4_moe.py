@@ -85,6 +85,7 @@ __all__ = [
     "prepare_a4w4_weights",
     "quantize_rows",
     "run_a4w4",
+    "run_a4w4_experts",
     "run_compact_a4",
 ]
 
@@ -185,10 +186,8 @@ def quantize_rows(x):
     return mxfp4_quant_rows(x)
 
 
-def run_a4w4(
-    x, scores, ids, experts, local_start, norm_weight, eps, gain, *, quantized=None
-):
-    """a4w4 prefill experts of this rank, finalized; ``quantized`` = (fp4, scales) replaces ``x``."""
+def run_a4w4_experts(x, scores, ids, experts, local_start, *, quantized=None):
+    """a4w4 prefill experts of this rank, unweighted per-slot bf16 rows ``[M * topk, H]`` before finalize."""
     from aiter.fused_moe import moe_sorting
     from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
     from aiter.utility.fp4_utils import moe_mxfp4_sort
@@ -247,8 +246,23 @@ def run_a4w4(
         a2_scale=a2s,
         return_per_slot=True,
     )
+    return y.view(m * topk, h)
+
+
+def run_a4w4(
+    x, scores, ids, experts, local_start, norm_weight, eps, gain, *, quantized=None
+):
+    """a4w4 prefill experts of this rank, finalized; ``quantized`` = (fp4, scales) replaces ``x``."""
+    y = run_a4w4_experts(x, scores, ids, experts, local_start, quantized=quantized)
     return _finalize_per_slot(
-        y, norm_weight, scores, ids, local_start, e_local, eps, gain
+        y,
+        norm_weight,
+        scores,
+        ids,
+        local_start,
+        experts.num_local_experts,
+        eps,
+        gain,
     )
 
 
