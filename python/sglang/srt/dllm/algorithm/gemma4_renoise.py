@@ -28,7 +28,7 @@ def _denoiser_statistics(logits: torch.Tensor, temperatures: torch.Tensor):
     processed_logits = logits / temperatures[:, None, None]
     log_probabilities = torch.log_softmax(processed_logits, dim=-1, dtype=torch.float32)
     probabilities = log_probabilities.exp()
-    token_entropies = -(log_probabilities * probabilities).sum(dim=-1)
+    token_entropies = -torch.where(probabilities == 0, 0.0, log_probabilities * probabilities).sum(dim=-1)
     return probabilities, token_entropies, logits.argmax(dim=-1)
 
 

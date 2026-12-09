@@ -1,9 +1,11 @@
 """DiffusionGemma denoiser statistics and sampling parity."""
 
+import math
 import unittest
 
 import torch
 
+from sglang.kernels.ops.sampling.denoiser_statistics import denoiser_statistics
 from sglang.srt.dllm.algorithm.gemma4_renoise import (
     _denoiser_statistics,
     _denoiser_statistics_cuda,
@@ -55,6 +57,13 @@ class TestGemma4SamplingCUDA(CustomTestCase):
                     torch.testing.assert_close(
                         got, want, rtol=2e-5, atol=2e-6, equal_nan=True
                     )
+                if kind == "masked_chunk":
+                    torch.testing.assert_close(
+                        actual[1],
+                        torch.full_like(actual[1], math.log(65537 - 8192)),
+                        rtol=2e-5,
+                        atol=2e-6,
+                    )
                 torch.testing.assert_close(
                     actual[3], actual[0].bfloat16(), rtol=0, atol=0, equal_nan=True
                 )
@@ -79,6 +88,35 @@ class TestGemma4SamplingCUDA(CustomTestCase):
                     torch.multinomial(probabilities, 1, generator=b).squeeze(-1),
                 )
                 torch.testing.assert_close(a.get_state(), b.get_state())
+
+
+    def test_in_range_neginf_logits_have_finite_entropy(self):
+        """In-range -inf logits with surviving finite tokens must yield finite entropy,
+        while all--inf rows remain NaN."""
+        vocab = 65537
+        logits = torch.zeros(1, 3, vocab, device="cuda", dtype=torch.float32)
+        logits[0, 1, :8192] = -float("inf")
+        logits[0, 2, :] = -float("inf")
+        temperatures = torch.ones(1, device="cuda", dtype=torch.float32)
+
+        for fn in (denoiser_statistics, _denoiser_statistics):
+            probs, entropies, _ = fn(logits, temperatures)
+            torch.testing.assert_close(
+                entropies[0, 0],
+                torch.tensor(math.log(vocab), device="cuda"),
+                rtol=2e-5,
+                atol=2e-6,
+            )
+            torch.testing.assert_close(
+                entropies[0, 1],
+                torch.tensor(math.log(vocab - 8192), device="cuda"),
+                rtol=2e-5,
+                atol=2e-6,
+            )
+            self.assertTrue(bool(torch.isnan(entropies[0, 2])))
+            torch.testing.assert_close(
+                probs[0, 1].sum(), torch.tensor(1.0, device="cuda"), rtol=1e-5, atol=1e-5
+            )
 
 
 if __name__ == "__main__":

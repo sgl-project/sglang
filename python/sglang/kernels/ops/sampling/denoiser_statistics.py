@@ -37,7 +37,7 @@ def _denoiser_partial_statistics(
     d = scaled - tl.where(mx == -float("inf"), 0.0, mx)
     e = tl.exp(d)
     z = tl.sum(e, 0)
-    s = tl.sum(tl.where(j < VOCAB, d * e, 0.0), 0)
+    s = tl.sum(tl.where((j < VOCAB) & (e > 0.0), d * e, 0.0), 0)
     # Preserve PyTorch argmax's first-NaN and first-maximum behavior.
     # An explicit NaN reduction is required; testing the reduced maximum
     # itself is not equivalent after Triton lowering.
