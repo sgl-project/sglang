@@ -77,6 +77,15 @@ def test_prompt_just_under_limit_still_passes(handler):
     assert isinstance(resp, TokenizeResponse)
 
 
+def test_high_ratio_prompt_within_context_still_passes(handler):
+    # 36,000 characters but only 6,001 tokens with gpt2: a fixed
+    # chars-per-token ratio would reject this; the vocab-derived bound must
+    # not.
+    resp = _tokenize(handler, "hello world " * 3000)
+    assert isinstance(resp, TokenizeResponse)
+    assert resp.count <= 8192
+
+
 def test_prompt_over_context_tokens_rejected(handler):
     resp = _tokenize(handler, "!@# " * 8000)
     assert getattr(resp, "status_code", None) == 400
