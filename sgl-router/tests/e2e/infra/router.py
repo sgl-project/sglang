@@ -116,7 +116,7 @@ class Router:
 
     # ----- context manager -------------------------------------------------
 
-    def __enter__(self) -> "Router":
+    def __enter__(self) -> Router:
         return self
 
     def __exit__(self, *exc) -> None:
@@ -130,7 +130,7 @@ class Router:
         model_id: str,
         tokenizer_path: str,
         worker_urls: list[str],
-        policy: str = "round_robin",
+        policy: str | None = None,
         kv_indexer_endpoint: str | None = None,
         extra_args: list[str] | None = None,
         timeout: float = 60.0,
@@ -145,8 +145,10 @@ class Router:
                          instances. The router uses ``static_urls`` discovery;
                          each worker's mode (plain) and any disaggregation
                          metadata are learned from ``/server_info``.
-            policy: Policy kind — ``round_robin``, ``random``, ``power_of_two``,
-                    or ``cache_aware``.
+            policy: Policy kind, e.g. ``power_of_two``, ``cache_aware`` or
+                    ``session_aware``. ``None`` leaves the router's default.
+                    A legacy-only kind such as ``load_based`` also needs
+                    ``extra_args=["--chat-routing", "legacy"]``.
             kv_indexer_endpoint: Optional external KV Indexer gRPC endpoint.
             extra_args: Further router flags, appended verbatim.
             timeout: How long to wait for ``/readyz`` before giving up.
@@ -170,7 +172,7 @@ class Router:
         tokenizer_path: str,
         prefill_urls: list[str],
         decode_urls: list[str],
-        policy: str = "round_robin",
+        policy: str | None = None,
         extra_args: list[str] | None = None,
         timeout: float = 60.0,
     ) -> None:
@@ -259,7 +261,7 @@ class Router:
         model_id: str,
         tokenizer_path: str,
         urls: list[str],
-        policy: str,
+        policy: str | None,
         kv_indexer_endpoint: str | None = None,
         extra_args: list[str] | None = None,
     ) -> list[str]:
@@ -274,9 +276,9 @@ class Router:
             model_id,
             "--tokenizer-path",
             resolved_tokenizer,
-            "--policy",
-            policy,
         ]
+        if policy is not None:
+            args += ["--policy", policy]
         # Optional tunables — only pass them if a test overrode them, so
         # the router's production defaults apply otherwise.
         if self.proxy_request_timeout_secs is not None:
