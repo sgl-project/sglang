@@ -76,7 +76,9 @@ def exchange_sync_rows(
     serial hops; gather + broadcast is one hop plus a log-depth tree. At two
     ranks the ring is the single hop, so it stays."""
     world_size = torch.distributed.get_world_size(group)
-    if local_row.device.type != "cpu" or world_size <= 2:
+    # An elastic group can count fewer ranks than the buffer has slots after a fault.
+    narrowed = global_flat.numel() != world_size * local_row.numel()
+    if local_row.device.type != "cpu" or world_size <= 2 or narrowed:
         all_gather_single(global_flat, local_row, group=group)
         return
     root = torch.distributed.get_global_rank(group, 0)
@@ -175,11 +177,16 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
+    # The last step id this rank holds (see DPStepCounter).
+    last_step_id: int = 0
+    # This rank's interpreter is due a full collection (see DPFullGCVote).
+    full_gc_vote: bool = False
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
     any_health_check: bool = False
     any_shutting_down: bool = False
+    any_full_gc_vote: bool = False
     sync_wait_seconds: float = 0.0
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
@@ -189,6 +196,8 @@ class MLPSyncBatchInfo:
     dp_cooperation_info: Optional[DPCooperationInfo] = None
 
     def _get_local_tensor(self, device, dtype=torch.int64) -> torch.Tensor:
+        from sglang.srt.elastic_ep.elastic_ep import departure_pending
+
         return torch.tensor(
             [
                 self.num_tokens,
@@ -204,6 +213,10 @@ class MLPSyncBatchInfo:
                 self.attention_pairs,
                 int(self.is_shutting_down),
                 self.drain_state,
+                self.last_step_id,
+                int(self.full_gc_vote),
+                # Read as the last column; new fields go before it.
+                int(departure_pending()),
             ],
             device=device,
             dtype=dtype,
@@ -225,6 +238,9 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
+                0,  # last_step_id
+                0,  # full_gc_vote
+                0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
             dtype=dtype,
@@ -232,12 +248,17 @@ class MLPSyncBatchInfo:
 
     def finalize_local(self):
         """Populate gather-derived metadata from the sole attention-DP rank."""
+        from sglang.srt.elastic_ep.elastic_ep import departure_observe
+
+        # Sole rank, so there is no cohort to fall out of step with.
+        departure_observe(True)
         self.tp0_info_cpu = self._get_local_tensor(device="cpu").view(1, -1)
         self.global_num_tokens = [self.num_tokens]
         self.global_num_tokens_for_logprob = [self.num_tokens_for_logprob]
         self.global_attention_pairs = [self.attention_pairs]
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
+        self.any_full_gc_vote = self.full_gc_vote
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
                 self.tp0_info_cpu[:, 5].tolist()
@@ -249,6 +270,8 @@ class MLPSyncBatchInfo:
         group: torch.distributed.ProcessGroup,
         use_all_reduce: bool = False,
     ):
+        from sglang.srt.elastic_ep.elastic_ep import departure_observe
+
         sync_start = time.perf_counter()
         local_info_tensor = self._get_local_tensor(device=device)
         fallback_tensor = self._get_fallback_tensor(device=device)
@@ -274,6 +297,8 @@ class MLPSyncBatchInfo:
                 op=torch.distributed.ReduceOp.SUM,
                 group=group,
             )
+            # No scalar sync: tick N+1's collective must wait for Mooncake to settle N,
+            # and the D2H copy below already blocks on this stream.
             missing = flat_info.abs().sum(dim=1) == 0
             flat_info[missing] = fallback_tensor
         else:
@@ -303,10 +328,19 @@ class MLPSyncBatchInfo:
         # tensor is its own stream sync. Copy the whole tensor, not the
         # `[:, 0, :]` slice -- that slice is non-contiguous once
         # attn_tp * attn_cp > 1, adding a gather kernel inside the wait.
-        tp0_info_cpu = global_info_tensor.cpu()[:, 0, :]
+        global_info_cpu = global_info_tensor.cpu()
+        tp0_info_cpu = global_info_cpu[:, 0, :]
         self.tp0_info_cpu = tp0_info_cpu
+        # Post-normalisation, so a stale retired row cannot hold the cohort in DRAIN.
+        departure_observe(int(tp0_info_cpu[:, -1].sum()) == 0)
         self.global_num_tokens = tp0_info_cpu[:, 0].tolist()
         self.global_num_tokens_for_logprob = tp0_info_cpu[:, 1].tolist()
+        if use_all_reduce:
+            # Retiree slots can carry all-reduce garbage across a mask flip.
+            self.global_num_tokens, self.global_num_tokens_for_logprob = (
+                [t if 0 <= t <= 1 << 30 else 0 for t in col]
+                for col in (self.global_num_tokens, self.global_num_tokens_for_logprob)
+            )
         self.can_run_decode_cuda_graph = bool(tp0_info_cpu[:, 2].min())
         self.is_extend_in_batch = bool(tp0_info_cpu[:, 3].max())
         self.can_run_prefill_cuda_graph = bool(tp0_info_cpu[:, 6].min())
@@ -315,6 +349,8 @@ class MLPSyncBatchInfo:
         self.any_health_check = bool(tp0_info_cpu[:, 9].max())
         self.global_attention_pairs = tp0_info_cpu[:, 10].tolist()
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
+        # Every rank's vote, not only each DP group's leading rank's.
+        self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -399,6 +435,18 @@ def _local_decode_cuda_graph_vote(
         local_batch is None
         or local_batch.forward_mode.is_decode_or_idle()
         or local_batch.forward_mode.is_prebuilt()
+    )
+
+
+def _has_bidir_prefill_reqs(batch: ScheduleBatch) -> bool:
+    if not batch.has_bidir_reqs:
+        return False
+    decoding = batch.decoding_reqs
+    if not decoding:
+        return True
+    decoding_ids = {id(req) for req in decoding}
+    return any(
+        req.bidir_prefix_len >= 0 and id(req) not in decoding_ids for req in batch.reqs
     )
 
 
@@ -499,6 +547,8 @@ def _local_prefill_cuda_graph_vote(
             and local_batch.seq_lens_cpu.numel() > 0
             else None
         ),
+        has_bidir_blocks=mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        and _has_bidir_prefill_reqs(local_batch),
     )
 
 
@@ -574,6 +624,18 @@ class DPDrainColumn:
         self.rows: Optional[list[int]] = None
 
 
+class DPFullGCVote:
+    """Carries a rank's due full collection through the MLP-sync gather. Every
+    rank collects after a gather in which any rank voted, so the ranks pause
+    together instead of each stalling the others' next gather."""
+
+    __slots__ = ("local", "any")
+
+    def __init__(self, local: bool) -> None:
+        self.local = local
+        self.any = local
+
+
 class DPShutdownVoteSent:
     """Whether a gather has carried this rank's own shutdown vote (the adapter is frozen)."""
 
@@ -583,19 +645,50 @@ class DPShutdownVoteSent:
         self.value = False
 
 
+class DPStepCounter:
+    """Numbers the steps that every attention-DP rank launches together.
+
+    Each rank sends ``last``, the id of the last such step it launched, through
+    the MLP-sync gather. A gather that launches a step on every rank numbers
+    it one past the largest value gathered: every rank reads the same rows, so
+    all of them give the step the same id, and a rank whose count is behind
+    (a replacement process that rejoined its slot after a fault) catches up
+    at that step.
+    """
+
+    __slots__ = ("last",)
+
+    def __init__(self) -> None:
+        self.last = 0
+
+
+def _fence_world_gather(model_runner: ModelRunner) -> None:
+    """Queue the WORLD gather behind the previous forward. It runs on the device
+    backend from the scheduler's stream, and must not share the GPU with that
+    forward's a2a kernels, whose blocks wait on each other and on peers. A rank
+    with no result to read back (an idle one) reaches this gather first."""
+    forward_stream = getattr(model_runner, "forward_stream", None)
+    if forward_stream is None:
+        return
+    current = torch.get_device_module(model_runner.device).current_stream()
+    if current != forward_stream:
+        current.wait_stream(forward_stream)
+
+
 def prepare_mlp_sync_batch_raw(
     local_batch: ScheduleBatch,
     model_runner: ModelRunner,
     get_idle_batch: Callable[[], ScheduleBatch],
     disable_cuda_graph: bool,
     require_mlp_tp_gather: bool,
-    disable_overlap_schedule: bool,
     offload_tags: set[str],
     draft_require_mlp_tp_gather: Optional[bool] = None,
     dwdp: bool = False,
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
+    step_counter: Optional[DPStepCounter] = None,
+    full_gc_vote: Optional[DPFullGCVote] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -675,7 +768,12 @@ def prepare_mlp_sync_batch_raw(
         group = torch.distributed.group.WORLD
         device = world.device
     elif len(offload_tags) == 0 and (
-        disable_overlap_schedule
+        # Only with overlap off and no PP stage ahead: a device gather read back
+        # on the host would wait for a forward in flight.
+        (
+            not get_schedule().runs_ahead_of_forwards
+            and get_schedule().disable_overlap_schedule
+        )
         or envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.get()
     ):
         group = tp_group.device_group
@@ -713,11 +811,15 @@ def prepare_mlp_sync_batch_raw(
         attention_pairs=_local_attention_pairs(local_batch),
         is_shutting_down=shutdown_vote is not None and shutdown_vote.local,
         drain_state=drain_column.local if drain_column is not None else 0,
+        last_step_id=step_counter.last if step_counter is not None else 0,
+        full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
     )
 
     if num_dp_ranks == 1:
         mlp_sync_info.finalize_local()
     elif not skip_all_gather:
+        if use_world_group:
+            _fence_world_gather(model_runner)
         mlp_sync_info.all_gather(
             device=device,
             group=group,
@@ -729,6 +831,8 @@ def prepare_mlp_sync_batch_raw(
         shutdown_vote.any = mlp_sync_info.any_shutting_down
     if drain_column is not None and metadata_ready:
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
+    if full_gc_vote is not None and metadata_ready:
+        full_gc_vote.any = mlp_sync_info.any_full_gc_vote
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
@@ -749,6 +853,25 @@ def prepare_mlp_sync_batch_raw(
         elif local_batch.forward_mode.is_prebuilt():
             # NOTE: for prebuilt batch, we add an inner idle batch to run MLP sync
             batch_to_gather = local_batch.inner_idle_batch = get_idle_batch()
+
+    # Only a gather across attention-DP ranks numbers the step it launches.
+    # PP and the elastic WORLD gather stay unnumbered: whether their ranks
+    # always read the same rows is unverified.
+    dp_step_id = None
+    if (
+        need_idle_batch
+        and not skip_all_gather
+        and not use_world_group
+        and step_counter is not None
+        and parallel.attn_dp_size > 1
+        and parallel.pp_size == 1
+    ):
+        dp_step_id = int(mlp_sync_info.tp0_info_cpu[:, 13].max()) + 1
+        step_counter.last = dp_step_id
+    # On `local_batch`, as `recv_skipper_forward_mode` below. Rebound at every
+    # gather: a running batch object outlives its step.
+    if local_batch is not None:
+        local_batch.dp_step_id = dp_step_id
 
     if batch_to_gather is not None:
         _update_gather_batch(
@@ -801,7 +924,6 @@ class SchedulerDPAttnAdapter:
     tree_cache: BasePrefixCache
     offload_tags: set[str]
     model_config: ModelConfig
-    enable_overlap: bool
     spec_algorithm: SpeculativeAlgorithm
     get_require_mlp_sync: Callable[[], bool]
     sync_wait_carry: DPSyncWaitCarry = field(default_factory=DPSyncWaitCarry)
@@ -814,10 +936,15 @@ class SchedulerDPAttnAdapter:
     # iteration (see DPDrainColumn).
     get_drain_state: Callable[[], int] = lambda: 0
     on_drain_rows: Optional[Callable[[list[int]], None]] = None
+    # Whether this rank is due a full collection, and the collection that runs
+    # after a gather in which any rank voted (see DPFullGCVote).
+    get_full_gc_vote: Callable[[], bool] = lambda: False
+    on_full_gc_vote: Optional[Callable[[], object]] = None
     # Set once a gather carried this rank's own shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
     )
+    step_counter: DPStepCounter = field(default_factory=DPStepCounter, init=False)
 
     def shutdown_vote_pending(self) -> bool:
         """This rank honored a ShutdownReq that no MLP-sync gather has carried yet.
@@ -850,6 +977,7 @@ class SchedulerDPAttnAdapter:
 
         shutdown_vote = DPShutdownVote(self.get_shutting_down())
         drain_column = DPDrainColumn(self.get_drain_state())
+        full_gc_vote = DPFullGCVote(self.get_full_gc_vote())
         batch = prepare_mlp_sync_batch_raw(
             local_batch,
             model_runner=self.model_runner,
@@ -857,15 +985,18 @@ class SchedulerDPAttnAdapter:
             disable_cuda_graph=cuda_graph_fully_disabled(),
             require_mlp_tp_gather=require_mlp_tp_gather(),
             draft_require_mlp_tp_gather=draft_require_mlp_tp_gather,
-            disable_overlap_schedule=get_schedule().disable_overlap_schedule,
             offload_tags=self.offload_tags,
             dwdp=get_parallel().dwdp_size > 1,
             sync_wait_carry=self.sync_wait_carry,
             shutdown_vote=shutdown_vote,
             drain_column=drain_column,
+            step_counter=self.step_counter,
+            full_gc_vote=full_gc_vote,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
+        if full_gc_vote.any and self.on_full_gc_vote is not None:
+            self.on_full_gc_vote()
         if shutdown_vote.local:
             self.shutdown_vote_sent.value = True
         if (
@@ -933,7 +1064,6 @@ class SchedulerDPAttnAdapter:
             self.token_to_kv_pool_allocator,
             self.tree_cache,
             self.model_config,
-            self.enable_overlap,
             self.spec_algorithm,
         )
         idle_batch.prepare_for_idle()

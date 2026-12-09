@@ -6,11 +6,13 @@ against the session state kept on the worker.
 """
 
 import math
+from functools import partial
 
 import torch
 import torch.distributed as dist
 from msgspec.structs import replace
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
     get_local_torch_device,
@@ -30,6 +32,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineSta
 from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
     DecodingStage,
     _to_unit_range,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
+    EncodeWhileDecoding,
+    streamed_video_output_path,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation import (
     LatentPreparationStage,
@@ -226,6 +232,37 @@ class NomasDenoisingStage(PipelineStage):
         super().__init__()
         self.transformer = transformer
 
+    def drop_breakable_cuda_graphs(self, reason):
+        self.transformer.release_cuda_graphs()
+
+    @staticmethod
+    def _offline_graph_predict(batch, server_args, model, cache):
+        if not (
+            server_args.enable_breakable_cuda_graph
+            and server_args.warmup_mode == "server"
+            and not server_args.enable_torch_compile
+            and server_args.lora_path is None
+            and not (
+                batch.sampling_params.enable_cache_dit or envs.SGLANG_CACHE_DIT_ENABLED
+            )
+            and server_args.num_gpus == 1
+            and server_args.explicit_residency_mode("transformer") == "resident"
+            and batch.sampling_params.quality == "lossless"
+            and batch.latents.is_cuda
+            and torch.version.hip is None
+            and batch.latents.dtype == torch.bfloat16
+            and (cache.capacity == 0 or batch.norm_extrinsics is None)
+            and model.quant_config is None
+            and model.attention_backend == "flex"
+        ):
+            return None
+        runner = model.offline_graph(batch.is_warmup)
+        return (
+            partial(runner.predict, warmup=batch.is_warmup, cache=cache)
+            if runner
+            else None
+        )
+
     @property
     def role_affinity(self):
         return RoleType.DENOISER
@@ -270,6 +307,9 @@ class NomasDenoisingStage(PipelineStage):
                 model.embed_camera(camera[None]) if camera is not None else None
             )
             session = self._new_session(model, batch, config, capacity, generator)
+            graph_predict = self._offline_graph_predict(
+                batch, server_args, model, session.cache
+            )
             segments = []
             for index, (condition, segment) in enumerate(
                 zip(conditions, plan, strict=True)
@@ -284,6 +324,7 @@ class NomasDenoisingStage(PipelineStage):
                         condition,
                         initial_latents=initial,
                         cache_segment=index < len(plan) - 1,
+                        graph_predict=graph_predict,
                     )
                 )
             batch.latents = torch.cat(segments, dim=2)
@@ -463,8 +504,35 @@ class NomasDecodingStage(DecodingStage):
         if batch.session is not None:
             return self._forward_session(batch, server_args)
         output = super().forward(batch, server_args)
-        output.output = output.output[:, :, : batch.num_frames]
+        if output.output is not None:
+            output.output = output.output[:, :, : batch.num_frames]
         return output
+
+    def _encode_while_decoding(self, batch, server_args):
+        latents = batch.latents
+        arch = self.vae.config.arch_config
+        if (
+            server_args.num_gpus != 1
+            or batch.return_trajectory_decoded
+            or not isinstance(latents, torch.Tensor)
+            or not latents.is_cuda
+            or not batch.num_frames
+            or arch.num_steps != 1
+            or latents.shape[2] <= arch.temporal_window_latents
+        ):
+            return None
+        path = streamed_video_output_path(batch, server_args, latents.shape[0])
+        if path is None:
+            return None
+        remaining = batch.num_frames
+
+        def crop(frames):
+            nonlocal remaining
+            frames = frames[:, :, :remaining]
+            remaining -= frames.shape[2]
+            return frames
+
+        return EncodeWhileDecoding(path, batch, finish_frames=crop)
 
     def _decode_raw(self, latents, frame_offset, batch, server_args):
         """Merged, unnormalized pixels of a timeline slice starting at ``frame_offset``."""
