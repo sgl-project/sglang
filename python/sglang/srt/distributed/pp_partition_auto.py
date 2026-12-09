@@ -521,7 +521,10 @@ def resolve(
     reference = default_partition(len(kinds), pp_size)
     floor = 0.0
     if m.kv_bytes_per_token:
-        floor = m.kv_floor * search.min_kv_capacity(reference)
+        # inf when no layer has positive KV bytes per token: no KV bound then.
+        reference_kv = search.min_kv_capacity(reference)
+        if math.isfinite(reference_kv):
+            floor = m.kv_floor * reference_kv
     part, value = best_partition(
         kinds,
         speed=factors,

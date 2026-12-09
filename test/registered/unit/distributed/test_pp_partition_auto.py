@@ -483,6 +483,28 @@ class TestResolve(CustomTestCase):
         self.assertEqual(report["split"], list(part))
         self.assertEqual(len(report["rank_speed"]), 8)
 
+    def test_all_zero_kv_bytes_per_token_sets_no_kv_floor(self):
+        """A KV table whose values are all 0 (pure Mamba) holds no KV, so it sets no
+        floor and the split still resolves."""
+        speed = [1.0, 1.0, 1.16, 1.0]
+        expected, _ = ppa.best_partition(HYBRID, speed=speed, m=HYBRID_COST)
+        for kv in (
+            {"linear_attention": 0.0},
+            {"full_attention": 0.0, "linear_attention": 0.0},
+        ):
+            with self.subTest(kv=kv):
+                m = msgspec.structs.replace(
+                    HYBRID_COST,
+                    kv_bytes_per_token=kv,
+                    layer_state_bytes={"linear_attention": 1e9},
+                )
+                part, report = self._resolve(
+                    [_row(s, f) for s, f in enumerate(speed)], m=m
+                )
+                self.assertEqual(part, expected)
+                self.assertFalse(report["kept_default"])
+                self.assertNotIn("kv_floor_tokens", report)
+
     def test_one_rank_failing_fails_every_rank_with_its_error(self):
         """A failure before the gather (burn OOM, bad factors) must not leave the
         other ranks waiting: the failing rank still joins and all ranks raise."""
