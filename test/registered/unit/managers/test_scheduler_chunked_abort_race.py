@@ -23,7 +23,11 @@ from sglang.srt.disaggregation.common.conn import (  # noqa: E402
     CommonKVSender,
 )
 from sglang.srt.disaggregation.common.messages import AckTarget  # noqa: E402
+from sglang.srt.distributed.pp_sync_window import (  # noqa: E402
+    RECEIVE_AHEAD_IDLE_TIMEOUT,
+)
 from sglang.srt.environ import envs  # noqa: E402
+from sglang.srt.managers import scheduler_pp_mixin as pp_mixin  # noqa: E402
 from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
@@ -35,7 +39,7 @@ from sglang.srt.managers.scheduler_components.pause_state import (  # noqa: E402
     PauseState,
 )
 from sglang.srt.managers.scheduler_components.request_list import move  # noqa: E402
-from sglang.srt.runtime_context import get_context  # noqa: E402
+from sglang.srt.runtime_context import get_context, get_memory  # noqa: E402
 from sglang.test.scheduler_test_utils import (  # noqa: E402
     FakeReq,
     empty_request_lists,
@@ -321,10 +325,11 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
                     sched._pp_pd_local_result_enabled = lambda: not local_vote
 
                     def gather(gathered, vote, *, group):
-                        self.assertEqual(vote, (local_vote, not local_vote))
+                        # Third: the decoupled host loop, not asked for here.
+                        self.assertEqual(vote, (local_vote, not local_vote, False))
                         self.assertIs(group, sched.pp_group.cpu_group)
                         self.assertEqual(gathered, [None, None])
-                        gathered[:] = [(early, not early) for early in votes]
+                        gathered[:] = [(early, not early, False) for early in votes]
 
                     with (
                         envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(
@@ -340,6 +345,100 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
                     all_gather.assert_called_once()
                     self.assertEqual(sched.disagg_prefill_early_send_on, all(votes))
                     self.assertEqual(sched._pp_pd_local_result_on, not any(votes))
+                    # No send window and no receive thread: the loop is main's.
+                    self.assertIsNone(sched._pp_host_send_window)
+                    self.assertIsNone(sched._pp_dict_receiver)
+                    self.assertIsNone(sched._pp_relay_receiver)
+
+    @staticmethod
+    def _stage_for_decouple_vote(**features):
+        sched = Scheduler.__new__(Scheduler)
+        sched._pp_pd_local_result_enabled = lambda: True
+        sched.enable_unified_cache_external_linker = False
+        sched.enable_hierarchical_cache = False
+        sched.enable_lmcache = False
+        sched.__dict__.update(features)
+        return sched
+
+    def test_decoupled_host_loop_vote_is_no_with_what_needs_lockstep(self):
+        make = self._stage_for_decouple_vote
+        unsupported = {
+            "no SGLANG_ENABLE_PP_PD_LOCAL_RESULT on this stage": dict(
+                _pp_pd_local_result_enabled=lambda: False
+            ),
+            "the external linker": dict(enable_unified_cache_external_linker=True),
+            "the hierarchical cache": dict(enable_hierarchical_cache=True),
+            "LMCache": dict(enable_lmcache=True),
+        }
+        with envs.SGLANG_ENABLE_PP_DECOUPLE_HOST.override(True):
+            self.assertTrue(make()._pp_decouple_host_enabled())
+            for what, feature in unsupported.items():
+                with self.subTest(what=what):
+                    with self.assertLogs(pp_mixin.logger, "WARNING") as logs:
+                        self.assertFalse(make(**feature)._pp_decouple_host_enabled())
+                    self.assertIn(f"not supported with {what}.", logs.output[0])
+            with (
+                get_memory().override(enable_flexkv=True),
+                self.assertLogs(pp_mixin.logger, "WARNING") as logs,
+            ):
+                self.assertFalse(make(enable_lmcache=True)._pp_decouple_host_enabled())
+            self.assertIn("not supported with FlexKV, LMCache.", logs.output[0])
+        # Not asked for: no, and nothing to warn about.
+        with self.assertNoLogs(pp_mixin.logger, "WARNING"):
+            self.assertFalse(make(enable_lmcache=True)._pp_decouple_host_enabled())
+
+    def test_decoupled_host_loop_starts_only_when_every_stage_votes_for_it(self):
+        for other_stage in (True, False):
+            with self.subTest(other_stage=other_stage):
+                sched = Scheduler.__new__(Scheduler)
+                sched.init_pp_loop_state = Mock()
+                sched.pp_loop_size = 3
+                sched.pp_group = SimpleNamespace(
+                    cpu_group=object(),
+                    is_first_rank=False,
+                    recv_tensor_dict_host_part=Mock(),
+                )
+                sched.attn_tp_group = object()
+                sched.increment_scheduler_iterations = Mock(side_effect=StopIteration)
+                sched._pp_pd_early_send_enabled = lambda: False
+                sched._pp_pd_local_result_enabled = lambda: True
+                sched._pp_decouple_host_enabled = lambda: True
+                receivers = []
+
+                def receive_ahead(**kwargs):
+                    receivers.append(kwargs)
+                    return Mock()
+
+                def gather(gathered, vote, *, group):
+                    self.assertEqual(vote, (False, True, True))
+                    gathered[:] = [vote, (False, True, other_stage)]
+
+                with (
+                    patch("torch.distributed.all_gather_object", side_effect=gather),
+                    patch.object(pp_mixin, "PPReceiveAhead", side_effect=receive_ahead),
+                    self.assertRaises(StopIteration),
+                ):
+                    sched.event_loop_pp_disagg_prefill()
+
+                if not other_stage:
+                    self.assertIsNone(sched._pp_host_send_window)
+                    self.assertEqual(receivers, [])
+                    continue
+                # The relay is waited `pp_loop_size` iterations late, and each
+                # thread receives that many messages ahead.
+                self.assertEqual(sched._pp_host_send_window.rounds, 3)
+                dicts, relay = receivers
+                self.assertEqual((dicts["depth"], relay["depth"]), (3, 3))
+                self.assertEqual(
+                    relay["recv_one"], sched._pp_recv_pyobj_from_prev_leader
+                )
+                # Tensor dicts stop between batches: the thread's receive must
+                # not fail at the group's timeout.
+                dicts["recv_one"]()
+                sched.pp_group.recv_tensor_dict_host_part.assert_called_once_with(
+                    all_gather_group=sched.attn_tp_group,
+                    idle_timeout=RECEIVE_AHEAD_IDLE_TIMEOUT,
+                )
 
 
 class _SendBookkeeping(CommonKVManager):

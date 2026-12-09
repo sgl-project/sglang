@@ -21,7 +21,11 @@ from sglang.srt.distributed.parallel_state import (
     track_host_sends,
     wait_host_sends,
 )
-from sglang.srt.distributed.pp_sync_window import PPReceiveAhead, PPSyncSendWindow
+from sglang.srt.distributed.pp_sync_window import (
+    RECEIVE_AHEAD_IDLE_TIMEOUT,
+    PPReceiveAhead,
+    PPSyncSendWindow,
+)
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_components import profiler_manager
 from sglang.srt.managers.scheduler_components.profiler_manager import (
@@ -31,7 +35,7 @@ from sglang.srt.observability.profile_utils import ProfileManager
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 
 
 class _FakeWork:
@@ -322,6 +326,147 @@ class TestPPReceiveAheadOnGloo(CustomTestCase):
                 nprocs=2,
                 join=True,
             )
+
+
+def _retire(receiver, group, peer):
+    """A process must not exit with a receive posted: the peer sends one message
+    more than the loop pops, which leaves the thread waiting for a permit."""
+    works = group.send_object("end", dst=peer, async_send=True)
+    _wait_until(lambda: receiver._queue.qsize() == 1)
+    receiver.close()
+    receiver._thread.join(timeout=30)
+    assert not receiver._thread.is_alive()
+    return works
+
+
+def _posted_receive_worker(rank, store_path, case):
+    dist.init_process_group(
+        "gloo",
+        store=dist.FileStore(store_path, 2),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=2 if case == "idle" else 30),
+    )
+    group = object.__new__(GroupCoordinator)
+    group.__dict__.update(
+        rank=rank,
+        rank_in_group=rank,
+        ranks=[0, 1],
+        world_size=2,
+        cpu_group=dist.group.WORLD,
+        device_group=dist.group.WORLD,
+    )
+    peer = 1 - rank
+
+    def receive_ahead(**recv_kwargs):
+        return PPReceiveAhead(
+            recv_one=lambda: group.recv_object(src=peer, **recv_kwargs),
+            depth=1,
+            name=f"t-{case}",
+        )
+
+    if case == "collectives":
+        # The thread's receive stays posted, on tag 0, through all of this.
+        receiver = receive_ahead()
+        time.sleep(0.3)
+        for i in range(20):
+            flags = torch.tensor([rank + i])
+            dist.all_reduce(flags, op=dist.ReduceOp.MIN)
+            votes = [None, None]
+            dist.all_gather_object(votes, (rank, i))
+            assert flags.item() == i and votes == [(0, i), (1, i)]
+        dist.barrier()
+        # Another tag of the same source is its own stream.
+        works = group.send_object(("verdict", rank), dst=peer, async_send=True, tag=1)
+        assert group.recv_object(src=peer, tag=1) == ("verdict", peer)
+        assert not receiver.ready()
+        works += group.send_object(("relay", rank), dst=peer, async_send=True)
+        assert receiver.pop() == ("relay", peer)
+        works += _retire(receiver, group, peer)
+    elif case == "profiler":
+        # A torch profiler records the gloo receives of the thread that started it
+        # only: the receive thread's stay out, whether it started before or under it.
+        works = []
+        for early in (True, False):
+            if early:
+                receiver = receive_ahead()
+            profiler = torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU]
+            )
+            profiler.start()
+            if not early:
+                receiver = receive_ahead()
+            own = group.send_object("own", dst=peer, async_send=True, tag=1)
+            assert group.recv_object(src=peer, tag=1) == "own"
+            # The thread receives one message whole under the profiler, then
+            # leaves its next receive posted.
+            own += group.send_object("under", dst=peer, async_send=True)
+            assert receiver.pop() == "under"
+            # This thread's sends are recorded: they end before the stop.
+            for work in own:
+                work.wait()
+            time.sleep(0.2)
+            profiler.stop()
+            recvs = [e for e in profiler.events() if e.name == "gloo:recv"]
+            # The size and the object of this thread's tag-1 message.
+            assert len(recvs) == 2 and len({e.thread for e in recvs}) == 1, recvs
+            works += group.send_object("late", dst=peer, async_send=True)
+            assert receiver.pop() == "late"
+            works += _retire(receiver, group, peer)
+    elif case == "idle":
+        # Idle for longer than the group's timeout, then used again.
+        receiver = receive_ahead(idle_timeout=RECEIVE_AHEAD_IDLE_TIMEOUT)
+        time.sleep(5)
+        works = group.send_object(("after", rank), dst=peer, async_send=True)
+        assert receiver.pop() == ("after", peer)
+        works += _retire(receiver, group, peer)
+    elif case == "sender gone":
+        if rank == 0:
+            return
+        receiver = receive_ahead(idle_timeout=RECEIVE_AHEAD_IDLE_TIMEOUT)
+        started = time.monotonic()
+        try:
+            receiver.pop()
+        except RuntimeError as exc:
+            assert "failed" in str(exc), exc
+            assert time.monotonic() - started < 20
+            return
+        raise AssertionError("pop returned without a sender")
+    for work in works:
+        work.wait()
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+class TestPostedReceiveOnGloo(CustomTestCase):
+    """What a receive that a thread keeps posted on a gloo group leaves alone."""
+
+    def _run(self, case):
+        with tempfile.TemporaryDirectory() as tmp:
+            mp.spawn(
+                _posted_receive_worker,
+                args=(os.path.join(tmp, "store"), case),
+                nprocs=2,
+                join=True,
+            )
+
+    def test_collectives_and_other_tags_pass_a_posted_receive(self):
+        """The PP loop's votes are collectives on the group whose tag-0 channel a
+        thread holds a receive on; verdicts use another tag of the same source."""
+        self._run("collectives")
+
+    def test_the_thread_receives_outside_the_torch_profiler(self):
+        """The thread's receives, finished or still posted at the stop, record
+        nothing in the profiler, so the stop has nothing of theirs to wait for."""
+        self._run("profiler")
+
+    def test_an_idle_channel_outlasts_the_group_timeout(self):
+        """Tensor dicts stop while no batch runs. A posted receive that waited
+        with the group's timeout would fail and close the group."""
+        self._run("idle")
+
+    def test_a_sender_that_exits_fails_the_pop(self):
+        self._run("sender gone")
 
 
 if __name__ == "__main__":

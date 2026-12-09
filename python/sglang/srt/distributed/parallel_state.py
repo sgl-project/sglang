@@ -1908,9 +1908,12 @@ class GroupCoordinator:
         self,
         src: int,
         tag: int = 0,
+        idle_timeout: Optional[timedelta] = None,
     ) -> Any:
         """Receive the input object list from the source rank."""
-        """NOTE: `src` is the local rank of the source rank."""
+        """NOTE: `src` is the local rank of the source rank.
+        `idle_timeout`: how long the message may take to start arriving, instead of
+        the group's timeout; a gloo wait that times out closes the group."""
 
         assert src < self.world_size, f"Invalid src rank ({src})"
         assert src != self.rank_in_group, (
@@ -1924,7 +1927,10 @@ class GroupCoordinator:
         work = torch.distributed.irecv(
             size_tensor, src=self.ranks[src], group=self.cpu_group, tag=tag
         )
-        work.wait()
+        if idle_timeout is None:
+            work.wait()
+        else:
+            work.wait(idle_timeout)
 
         # Tensor to receive serialized objects into.
         object_tensor: Any = torch.empty(  # type: ignore[call-overload]
@@ -2084,15 +2090,16 @@ class GroupCoordinator:
         self,
         src: Optional[int] = None,
         all_gather_group: Optional["GroupCoordinator"] = None,
+        idle_timeout: Optional[timedelta] = None,
     ) -> HostTensorDictPart:
         """The CPU-group half of ``recv_tensor_dict`` (a multi-rank group): the
         metadata, then each non-empty CPU tensor in key order. It allocates no
         device memory and posts nothing on the device group, so another thread may
-        run it ahead of the device half.
+        run it ahead of the device half; ``idle_timeout`` as in ``recv_object``.
         """
         if src is None:
             src = (self.rank_in_group - 1) % self.world_size
-        metadata_list = self.recv_object(src=src)
+        metadata_list = self.recv_object(src=src, idle_timeout=idle_timeout)
         cpu_tensors: Dict[str, torch.Tensor] = {}
         for key, value in metadata_list:
             if isinstance(value, TensorMetadata) and value.device == "cpu":

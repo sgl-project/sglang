@@ -3067,6 +3067,7 @@ class Scheduler(
             max_recv_per_poll=self.max_recv_per_poll,
             request_retirer=self.request_retirer,
             get_last_batch=lambda: self.last_batch,
+            get_pp_relay_receiver=lambda: self._pp_relay_receiver,
             rust_server_mode=envs.SGLANG_RUST_SERVER.get(),
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,

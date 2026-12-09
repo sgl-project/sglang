@@ -1556,6 +1556,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_PP_DECOUPLE_HOST</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Let a PP prefill stage run ahead of the next stage's scheduler: its request relay to the next stage is waited <code>pp_size + pp_async_batch_depth</code> iterations late, and each stage receives the previous stage's host (CPU-group) messages ahead on threads. Each stage runs the same iterations in the same order. Requires <code>SGLANG_ENABLE_PP_PD_LOCAL_RESULT</code> on every stage; not supported with the external linker, the hierarchical cache, FlexKV or LMCache. If any PP stage disables it or cannot support it, all stages keep waiting for the next stage every iteration.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DISAGGREGATION_THREAD_POOL_SIZE</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Thread-pool size for KV transfers. Defaults to a value computed from the CPU count at runtime.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Not set (computed at runtime)</td>

@@ -6,6 +6,7 @@ from __future__ import annotations
 import queue
 import threading
 from collections import deque
+from datetime import timedelta
 from typing import Any, Callable, Iterable, Protocol
 
 import msgspec
@@ -51,6 +52,10 @@ class PPSyncSendWindow:
         return len(self._outstanding)
 
 
+# No message for this long means the sender is gone, not idle.
+RECEIVE_AHEAD_IDLE_TIMEOUT = timedelta(days=365)
+
+
 class _ReceiveFailure(msgspec.Struct, frozen=True):
     exc: Exception
 
@@ -67,8 +72,12 @@ class PPReceiveAhead:
 
     A receive that raises fails that pop and every later one. ``close()`` ends the
     channel: no further receive is posted and later pops raise. A receive already
-    posted stays posted until the sender's next message, or until the group is
-    destroyed, which fails it and ends the thread.
+    posted stays posted until the sender's next message or its failure; destroying
+    the group does not end it, and a process that exits with one posted may abort.
+
+    A posted receive that waits longer than the group's timeout fails and closes
+    the group's connections: on a channel that can stay idle, ``recv_one`` must
+    wait with ``RECEIVE_AHEAD_IDLE_TIMEOUT``.
     """
 
     def __init__(self, recv_one: Callable[[], Any], depth: int, name: str) -> None:
