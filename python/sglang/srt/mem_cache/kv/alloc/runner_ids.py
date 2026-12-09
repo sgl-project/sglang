@@ -489,12 +489,18 @@ class RunnerIds:
         positions_out: Optional[torch.Tensor] = None,
         anchor_src: Optional[torch.Tensor] = None,
         anchor_out: Optional[torch.Tensor] = None,
+        relay_index: Optional[torch.Tensor] = None,
+        relay_seq_lens: Optional[torch.Tensor] = None,
+        relay_output_tokens: Optional[torch.Tensor] = None,
     ) -> IterationIds:
         """Gather one fixed-width speculative window, translating at its producer.
 
         The virtual window stays available for accept/reclaim bookkeeping;
         draft, target and direct writers share the physical outputs. DCP and
         non-CUDA devices retain the plan's ordinary write translation.
+        With ``relay_seq_lens`` / ``relay_output_tokens`` the same launch first
+        fills ``seq_lens`` / ``anchor_src`` from those relays at ``relay_index``
+        (assign_extend_cache_locs_uniform_func).
         """
         from sglang.kernels.ops.speculative.cache_locs import (
             assign_extend_cache_locs_uniform_func,
@@ -529,6 +535,9 @@ class RunnerIds:
             positions_out=positions_out,
             anchor_src=anchor_src,
             anchor_out=anchor_out,
+            relay_index=relay_index,
+            relay_seq_lens=relay_seq_lens,
+            relay_output_tokens=relay_output_tokens,
         )
         return self.plan(
             req_pool_indices=req_pool_indices,

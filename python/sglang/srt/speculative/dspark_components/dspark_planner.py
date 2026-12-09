@@ -886,10 +886,16 @@ def alloc_verify_window(
     seq_lens_cpu: Optional[torch.Tensor],
     bonus: Optional[torch.Tensor] = None,
     anchor_ids: Optional[torch.Tensor] = None,
+    relay_index: Optional[torch.Tensor] = None,
+    relay_seq_lens: Optional[torch.Tensor] = None,
+    relay_output_tokens: Optional[torch.Tensor] = None,
 ) -> VerifyWindow:
     """``seq_lens_cpu``: a host bound on ``batch.seq_lens``, which sizes the
     plan's read table. ``anchor_ids``, when given, gets ``bonus`` in column 0
-    by the same launch (SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE)."""
+    by the same launch (SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE). With
+    ``relay_seq_lens`` (``relay_output_tokens``) that launch first fills
+    ``batch.seq_lens`` (``bonus``) from the verify relay rows at ``relay_index``,
+    the FutureMap's gathers."""
     prefix_lens = batch.seq_lens
     verify_w = verify_num_draft_tokens
     positions_2d = None
@@ -905,6 +911,9 @@ def alloc_verify_window(
         positions_out=positions_2d,
         anchor_src=bonus,
         anchor_out=anchor_ids,
+        relay_index=relay_index,
+        relay_seq_lens=relay_seq_lens,
+        relay_output_tokens=relay_output_tokens,
     )
     if positions_2d is None:
         positions_2d = prefix_lens.unsqueeze(1) + block_pos_offsets

@@ -561,18 +561,36 @@ def assign_extend_cache_locs_uniform(
     anchor_src=None,
     anchor_out=None,
     anchor_stride=0,
+    relay_index=None,
+    relay_seq_lens=None,
+    relay_output_tokens=None,
 ):
     """Uniform-length variant of assign_extend_cache_locs: every row extends
     exactly draft_token_num tokens, so the end offset is start +
     draft_token_num (computed here, no end_offset tensor) and the output
-    offset is pid * draft_token_num (no cross-row prefix-sum loads)."""
+    offset is pid * draft_token_num (no cross-row prefix-sum loads).
+    With ``relay_seq_lens`` (``relay_output_tokens``), ``start_offset``
+    (``anchor_src``) is an output: row pid reads the relay at
+    ``relay_index[pid]`` and stores it there, the gather the overlap FutureMap
+    left to this launch."""
     BLOCK_SIZE: tl.constexpr = 64
     pid = tl.program_id(axis=0)
-    kv_start = tl.load(start_offset + pid)
+    if relay_seq_lens is not None:
+        kv_start = tl.load(relay_seq_lens + tl.load(relay_index + pid).to(tl.int64))
+        tl.store(start_offset + pid, kv_start.to(start_offset.dtype.element_ty))
+    else:
+        kv_start = tl.load(start_offset + pid)
     token_pool = req_to_token + tl.load(req_pool_indices + pid) * pool_len
     out_cache_ptr = out_cache_loc + pid * draft_token_num
     if anchor_out is not None:
-        tl.store(anchor_out + pid * anchor_stride, tl.load(anchor_src + pid))
+        if relay_output_tokens is not None:
+            anchor = tl.load(
+                relay_output_tokens + tl.load(relay_index + pid).to(tl.int64)
+            )
+            tl.store(anchor_src + pid, anchor.to(anchor_src.dtype.element_ty))
+        else:
+            anchor = tl.load(anchor_src + pid)
+        tl.store(anchor_out + pid * anchor_stride, anchor)
 
     offs = tl.arange(0, BLOCK_SIZE)
     num_loop = tl.cdiv(draft_token_num, BLOCK_SIZE)
@@ -620,6 +638,9 @@ def assign_extend_cache_locs_uniform_func(
     positions_out: Optional[torch.Tensor] = None,
     anchor_src: Optional[torch.Tensor] = None,
     anchor_out: Optional[torch.Tensor] = None,
+    relay_index: Optional[torch.Tensor] = None,
+    relay_seq_lens: Optional[torch.Tensor] = None,
+    relay_output_tokens: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """assign_extend_cache_locs for the uniform case (all rows extend exactly
     draft_token_num tokens, e.g. spec target-verify prep). Computes end
@@ -630,7 +651,15 @@ def assign_extend_cache_locs_uniform_func(
     per gathered token. Translation is rank-local (no DCP widening).
     ``positions_out`` ([batch, draft_token_num] int64) gets start + column and
     ``anchor_out[:, 0]`` gets ``anchor_src``, in the same launch.
+    ``relay_seq_lens`` / ``relay_output_tokens`` (slot-indexed relay buffers, read
+    at ``relay_index``): the same launch gathers the step's lengths into
+    ``start_offset`` and its anchors into ``anchor_src`` (both then outputs) before
+    using them.
     """
+    assert (relay_seq_lens is None and relay_output_tokens is None) or (
+        relay_index is not None and relay_index.numel() == batch_size
+    )
+    assert relay_output_tokens is None or anchor_out is not None
     if full_v2p is not None:
         assert full_out is not None and full_out.numel() == batch_size * draft_token_num
         assert full_v2p.is_contiguous() and full_out.is_contiguous()
@@ -664,11 +693,22 @@ def assign_extend_cache_locs_uniform_func(
             anchor_src=anchor_src,
             anchor_out=anchor_out,
             anchor_stride=0 if anchor_out is None else anchor_out.stride(0),
+            relay_index=(
+                relay_index
+                if relay_seq_lens is not None or relay_output_tokens is not None
+                else None
+            ),
+            relay_seq_lens=relay_seq_lens,
+            relay_output_tokens=relay_output_tokens,
         )
         return out_cache_loc
 
     # NPU / CPU platforms: fall back to the end_offset-tensor path.
     assert full_v2p is None, "fused write translation requires a Triton device"
+    if relay_seq_lens is not None:
+        torch.index_select(relay_seq_lens, 0, relay_index, out=start_offset)
+    if relay_output_tokens is not None:
+        torch.index_select(relay_output_tokens, 0, relay_index, out=anchor_src)
     if positions_out is not None:
         positions_out.copy_(
             start_offset.to(torch.int64).view(-1, 1)

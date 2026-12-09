@@ -765,7 +765,10 @@ class TestDSparkWorkerRuntime(CustomTestCase):
 
         def batch(mode, served=None):
             return SimpleNamespace(
-                forward_mode=mode, is_extend_in_batch=False, served=served
+                forward_mode=mode,
+                is_extend_in_batch=False,
+                served=served,
+                spec_info=None,
             )
 
         served = batch(ForwardMode.DECODE, served="round")

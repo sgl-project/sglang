@@ -4,7 +4,7 @@ import contextlib
 import functools
 import logging
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import torch
 
@@ -113,6 +113,13 @@ class DFlashDraftInputV2(SpecInput):
 
     # Filled by scheduler after dispatch.
     future_indices: Optional[torch.Tensor] = None
+    # Set by the overlap FutureMap when the DSpark step-input launch gathers this
+    # step's inputs itself; consumed (reset to None) by that step's worker.
+    # seq_lens_relay: overlap_utils.SeqLensRelay, batch.seq_lens still to be filled.
+    # bonus_relay: the relay's output_tokens, bonus_tokens still to be filled from it
+    # at future_indices.
+    seq_lens_relay: Optional[Any] = None
+    bonus_relay: Optional[torch.Tensor] = None
 
     verify_token_budget: Optional[int] = None
 

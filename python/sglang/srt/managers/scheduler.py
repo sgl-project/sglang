@@ -6285,6 +6285,9 @@ class Scheduler(
                         batch_result = self.model_worker.forward_batch_generation(
                             batch, **fwd_kwargs
                         )
+                        # A DSpark step whose input launch gathered batch.seq_lens:
+                        # the schedule stream's later reads wait for that launch.
+                        self.future_map.fence_seq_lens(self.schedule_stream)
                         # Deferred decode graph I/O owns this step's relay.
                         if batch.spec_algorithm.is_none() and not input_ids_from_graph:
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
