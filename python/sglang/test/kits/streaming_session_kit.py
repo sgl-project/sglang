@@ -452,9 +452,8 @@ class AbortLeakReproKitMixin:
         )
 
 
-class SessionShareHistoryKitMixin:
-    """A session that sets `SessionParams.share_history` on every turn puts its KV
-    into the prefix cache, and a sessionless request with its context reuses it."""
+class _SessionRequestsMixin:
+    """Request helpers of the share-history and fork kits, with no tests."""
 
     # The reused prefix must answer as a fresh prefill does: the same tokens, and
     # logprobs within this gap. Shared KV of output tokens is written by decode,
@@ -480,6 +479,11 @@ class SessionShareHistoryKitMixin:
         if turn > 0 and ids[0] == self.tokenizer.bos_token_id:
             ids = ids[1:]
         return ids
+
+
+class SessionShareHistoryKitMixin(_SessionRequestsMixin):
+    """A session that sets `SessionParams.share_history` on every turn puts its KV
+    into the prefix cache, and a sessionless request with its context reuses it."""
 
     def test_shared_history_serves_a_request_with_the_same_context(self):
         requests.post(self.base_url + "/flush_cache")
@@ -527,7 +531,7 @@ class SessionShareHistoryKitMixin:
         self.assertLessEqual(gap, self.logprob_atol)
 
 
-class SessionForkKitMixin(SessionShareHistoryKitMixin):
+class SessionForkKitMixin(_SessionRequestsMixin):
     """A fork (a negative `SessionParams.offset`) answers as the same context sent
     in full: exactly, or within `logprob_atol` with `share_history`."""
 

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 import uuid
@@ -58,8 +59,8 @@ class Session:
         self.turns: Dict[str, Req] = {}
         self.close_on_finish: bool = False
         self._inflight: bool = False
-        # rid of a finished turn -> (where its output starts in the session's
-        # tokens, its length). Valid because a streaming turn never rewrites
+        # rid of a finished turn -> where its output starts and ends in the
+        # session's tokens. Valid because a streaming turn never rewrites
         # committed tokens (it refuses replace, drop_previous_output, offset > 0).
         self._turn_outputs: Dict[str, Tuple[int, int]] = {}
         # Token-array lengths of last_req as of its finish_req. The share path
@@ -329,14 +330,7 @@ class Session:
                 kept = len(input_ids) - len(req.input_ids)
                 if kept == 0:
                     inherited = None
-                elif not abort and (
-                    kept < (inherited.num_image_tokens or 0)
-                    or any(
-                        item.offsets
-                        and item.offsets[0][0] < kept <= item.offsets[-1][1]
-                        for item in inherited.mm_items
-                    )
-                ):
+                elif not abort and self._cuts_media(inherited, kept):
                     abort = True
                     abort_message = "A session branch cannot start inside media."
                 else:
@@ -416,30 +410,29 @@ class Session:
             filler_seed=req.filler_seed,
         )
 
-    def _fork_point(self, session_params) -> Tuple[Optional[str], int]:
-        """Where in the session's tokens a fork continues from, or why it cannot:
-        ``-offset`` tokens before the end of finished turn ``rid``'s output."""
+    def _fork_point(self, session_params) -> int:
+        """Where in the session's tokens a fork continues from: ``-offset`` tokens
+        before the end of finished turn ``rid``'s output."""
         if session_params.drop_previous_output or session_params.share_history:
             # A fork's KV enters the prefix cache like any sessionless request's.
-            return "A fork takes only a session's id, rid and offset.", 0
+            raise ValueError("A fork takes only a session's id, rid and offset.")
         if not self.turns:
-            return "Session has no finished turn to fork from.", 0
+            raise ValueError("Session has no finished turn to fork from.")
         [last_req] = self.turns.values()
         rid = session_params.rid
         turn = self._turn_outputs.get(last_req.rid if rid is None else rid)
         if turn is None:
-            return f"Session has no finished turn {rid} to fork from.", 0
-        out_start, out_len = turn
-        dropped = -session_params.offset
-        if dropped > out_len:
-            return (
+            raise ValueError(f"Session has no finished turn {rid} to fork from.")
+        out_start, out_end = turn
+        end = out_end + session_params.offset
+        if end < out_start:
+            raise ValueError(
                 f"A fork's offset drops tokens of its turn's output: offset "
-                f"{session_params.offset} is not in [-{out_len}, -1].",
-                0,
+                f"{session_params.offset} is not in [-{out_end - out_start}, -1]."
             )
-        return None, out_start + out_len - dropped
+        return end
 
-    def _tokens_through(self, last_req: Req, end: int) -> array:
+    def _tokens_before(self, last_req: Req, end: int) -> array:
         """The session's tokens before ``end``: the committed history, then the
         latest turn's output."""
         if end <= self.committed_origin_len:
@@ -448,6 +441,44 @@ class Session:
             last_req.origin_input_ids[: self.committed_origin_len]
             + last_req.output_ids[: end - self.committed_origin_len]
         )
+
+    @staticmethod
+    def _fork_media(inputs, *, end: int, fork_len: int):
+        """The media before token ``end``, for a fork whose ids are ``fork_len``
+        long. The fork owns the container, items and per-token metadata and
+        shares only feature tensors, so its release leaves the session's media."""
+        if inputs is None:
+            return None
+        if Session._cuts_media(inputs, end):
+            raise ValueError(f"A fork cannot start inside media (token {end}).")
+        kept = Session._media_before(inputs, end)
+        if kept is None:
+            return None
+        items = []
+        for item in kept.mm_items:
+            if item.has_cuda_ipc_proxy():
+                raise ValueError(
+                    "A fork cannot share media still held by a transport proxy."
+                )
+            item = copy.copy(item)
+            item.model_specific_data = dict(item.model_specific_data)
+            items.append(item)
+        view = replace(
+            kept,
+            mm_items=items,
+            mrope_position_delta_repeated_cache=None,
+            mrope_position_delta_device_cache=None,
+        )
+        # A sessionless request gets no session tail fill: cover the fork's own
+        # ids as text.
+        if view.mrope_positions is not None:
+            view.mrope_positions = view.fit_mrope_positions(
+                view.mrope_positions[:, :end], fork_len
+            )
+            view.mrope_position_delta = (
+                view.mrope_positions.max() + 1 - fork_len
+            ).reshape(1, 1)
+        return view
 
     def _create_fork_req(
         self,
@@ -463,13 +494,14 @@ class Session:
         """A sessionless request that continues from a finished turn
         (`_fork_point`) with a copy of the session's tokens and its own view of
         the media, so the session goes on while it runs."""
-        abort_message, end = self._fork_point(req.session_params)
         input_ids = input_ids_unpadded = req.input_ids
         mm_inputs = None
-        if abort_message is None:
+        abort_message = None
+        try:
+            end = self._fork_point(req.session_params)
             [last_req] = self.turns.values()
             self._strip_bos_token(req, tokenizer)
-            input_ids = self._tokens_through(last_req, end) + req.input_ids
+            input_ids = self._tokens_before(last_req, end) + req.input_ids
             # Padding gave a media turn new ids, so its unpadded ids do not line
             # up with ``end``; the fork's unpadded ids are its own input only.
             input_ids_unpadded = (
@@ -477,12 +509,11 @@ class Session:
                 if last_req.origin_input_ids_unpadded is last_req.origin_input_ids
                 else req.input_ids
             )
-            try:
-                mm_inputs = last_req.multimodal_inputs_through(
-                    end=end, fork_len=len(input_ids)
-                )
-            except ValueError as error:
-                abort_message = str(error)
+            mm_inputs = self._fork_media(
+                last_req.multimodal_inputs, end=end, fork_len=len(input_ids)
+            )
+        except ValueError as error:
+            abort_message = str(error)
 
         new_req = self._new_req(
             req=req,
@@ -500,10 +531,18 @@ class Session:
             new_req.set_finish_with_abort(abort_message)
         else:
             self.last_active_time = time.monotonic()
-            new_req.forked_from_session = True
+            new_req.inherits_session_context = True
             new_req.multimodal_inputs = mm_inputs
             new_req.bind_multimodal_cache_namespace()
         return new_req
+
+    @staticmethod
+    def _cuts_media(inputs, kept: int) -> bool:
+        """Whether a cut before token ``kept`` falls inside a media item."""
+        return kept < (inputs.num_image_tokens or 0) or any(
+            item.offsets and item.offsets[0][0] < kept <= item.offsets[-1][1]
+            for item in inputs.mm_items
+        )
 
     @staticmethod
     def _media_before(inputs, kept: int):
@@ -540,7 +579,7 @@ class Session:
         # The share path takes the same output tail into the next turn.
         self._turn_outputs[req.rid] = (
             self.committed_origin_len,
-            len(self._visible_output_ids(req)),
+            self.committed_origin_len + len(self._visible_output_ids(req)),
         )
         if len(self._turn_outputs) > MAX_FORKABLE_TURNS:
             del self._turn_outputs[next(iter(self._turn_outputs))]

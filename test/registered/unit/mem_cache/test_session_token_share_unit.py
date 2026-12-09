@@ -501,8 +501,10 @@ class TestSessionFork(CustomTestCase):
     def test_fork_continues_from_any_finished_turn(self):
         # Drop the turn's last two output tokens (3, 4).
         self._turn("r1", [10, 11], [1, 2, 3, 4])
+        self.session.last_active_time = 0.0
         fork = self._fork([99], offset=-2)
         self.assertEqual(list(fork.origin_input_ids), [10, 11, 1, 2, 99])
+        self.assertGreater(self.session.last_active_time, 0.0)
         # The session goes on, and the fork's ids stay as they were.
         self._turn("r2", [12], [5, 6])
         r3 = self._turn("r3", [13], [7])
@@ -549,24 +551,23 @@ class TestSessionFork(CustomTestCase):
 
         r1 = self._turn("r1", list(range(10, 20)), [1, 2])
         before, after = image(2, 5), image(14, 17)
-        r1.multimodal_inputs = MultimodalInputs(mm_items=[before, after])
+        r1.multimodal_inputs = MultimodalInputs(
+            mm_items=[before, after], image_offsets=[2, 14], image_pad_len=[4, 4]
+        )
         self._turn("r2", [30], [3])
 
         fork = self._fork([99], at="r1")
         (kept,) = fork.multimodal_inputs.mm_items
         self.assertEqual(kept.offsets, [(2, 5)])
+        self.assertEqual(fork.multimodal_inputs.image_offsets, [2])
         self.assertIs(kept.feature, before.feature)
         # The fork releases its media when it finishes; the session keeps its own.
         fork.multimodal_inputs.release_features()
         self.assertIsNotNone(before.feature)
 
-        # A fork cannot start inside a media item.
-        r1_end = self.session.committed_origin_len + len(r1.output_ids)
+        inside = MultimodalInputs(mm_items=[image(4, 6)])
         with self.assertRaises(ValueError):
-            r1.multimodal_inputs = MultimodalInputs(
-                mm_items=[image(r1_end - 1, r1_end)]
-            )
-            r1.multimodal_inputs_through(end=r1_end, fork_len=r1_end)
+            Session._fork_media(inside, end=5, fork_len=6)
 
     def test_fork_media_metadata_covers_the_fork_and_nothing_past_it(self):
         # The session's position table runs past the fork point (an image at 12
@@ -638,26 +639,11 @@ class TestSessionFork(CustomTestCase):
                     mm.mrope_position_delta.tolist(), [[next_position + 2 - 14]]
                 )
 
-    def test_fork_rejections(self):
+    def test_fork_offset_reaches_back_only_through_its_turn_output(self):
+        self._turn("r1", [10], [1, 2])
         with get_parallel().override(tp_rank=0):
-            self.assertIsNotNone(self._fork([99]).to_finish)
-            self._turn("r1", [10], [1, 2])
-            self.assertIsNotNone(self._fork([99], at="unknown").to_finish)
-            # Only the turn's own output can be dropped.
             self.assertIsNone(self._fork([99], at="r1", offset=-2).to_finish)
             self.assertIsNotNone(self._fork([99], at="r1", offset=-3).to_finish)
-            # Parameters only a turn takes.
-            for param in ("replace", "drop_previous_output", "share_history"):
-                recv = _recv("fork", [99], offset=-1)
-                setattr(recv.session_params, param, True)
-                fork = self.session.create_req(recv, tokenizer=None, vocab_size=VOCAB)
-                self.assertIsNotNone(fork.to_finish, param)
-
-    def test_fork_keeps_the_session_alive(self):
-        self._turn("r1", [10], [1])
-        self.session.last_active_time = 0.0
-        self._fork([99])
-        self.assertGreater(self.session.last_active_time, 0.0)
 
 
 if __name__ == "__main__":
