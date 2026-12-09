@@ -390,6 +390,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     # __init__ (e.g. via __new__ in tests) on the upstream paths.
     use_deepgemm_mxfp4_w4a16_valu = False
     use_deepgemm_mxfp4_w4a16_mma = False
+    # The padded expert width create_weights allocated; None when the method
+    # is built without it.
+    intermediate_size_per_partition: Optional[int] = None
 
     def __init__(
         self,
@@ -764,10 +767,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 32,
                 allow_tile_padding=True,
                 has_w13_bias=True,
-                # Unset when the method is built without create_weights, as
-                # test_marlin_router_weight_on_input does.
-                padded_intermediate_size=getattr(
-                    self, "intermediate_size_per_partition", None
+                # Only a buffer no loader wrote (dummy, sharded state, remote
+                # KV) is described by the padded width; a checkpoint load keeps
+                # the whole-group check on the width it wrote.
+                padded_intermediate_size=(
+                    None
+                    if getattr(layer, "expert_weights_loaded", False)
+                    else self.intermediate_size_per_partition
                 ),
             ):
                 raise RuntimeError(

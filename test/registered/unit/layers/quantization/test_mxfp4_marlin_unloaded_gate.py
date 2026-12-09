@@ -1,13 +1,5 @@
-"""CPU unit tests for the Marlin MXFP4 MoE gate on load formats that bypass
-``model.load_weights()`` (dummy, sharded state, remote KV).
-
-``GptOssForCausalLM._load_mxfp4_experts_weights`` is the only producer of
-``loaded_intermediate_size``, and it runs only through ``model.load_weights()``.
-``create_weights`` pads the expert width past ``intermediate_size / tp`` for the
-whole-block shard (768 vs 720 at tp=4, 384 vs 360 at tp=8), and that padded width
-is what the repack and the Marlin kernel consume, so a layer whose loader never
-ran must still be admitted.
-"""
+"""A layer without a loader-recorded shard width reaches Marlin; a real
+per-expert load at a width that is not whole groups does not."""
 
 import types
 import unittest
@@ -15,12 +7,19 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.layers.quantization import marlin_utils_fp4
 from sglang.srt.layers.quantization.marlin_utils import (
     check_moe_marlin_supports_layer,
 )
-from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
-from sglang.srt.runtime_context import override_platform
+from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
+from sglang.srt.runtime_context import (
+    get_context,
+    get_flags,
+    get_parallel,
+    override_platform,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -94,6 +93,78 @@ class TestMxfp4MarlinUnloadedGate(CustomTestCase):
                 self.assertEqual(layer._mxfp4_backend, "marlin")
                 # The de-interleave permutes rows, it does not drop any.
                 self.assertEqual(layer.w13_weight.shape[1], 2 * padded)
+
+    def test_a_real_expert_load_keeps_the_whole_group_check(self):
+        # Kimi-K3 (moe_intermediate_size 3072) at MoE TP64: the per-expert
+        # loader writes 48 channels but only one 32-channel scale per
+        # down-projection row.
+        tp_size, intermediate, hidden = 64, 3072, 256
+        gen = torch.Generator().manual_seed(7)
+        w2 = torch.randint(
+            1, 256, (hidden, intermediate // 2), generator=gen, dtype=torch.uint8
+        )
+        w2_scale = torch.randint(
+            120, 124, (hidden, intermediate // 32), generator=gen, dtype=torch.uint8
+        )
+        with (
+            get_context().override_server_args(model_path="dummy"),
+            get_flags().moe.override(runner_backend=MoeRunnerBackend.MARLIN),
+            get_parallel().override(
+                moe_ep_size=1,
+                moe_ep_rank=0,
+                moe_tp_size=tp_size,
+                moe_tp_rank=0,
+                moe_dp_size=1,
+                tp_size=tp_size,
+                tp_rank=0,
+                attn_tp_size=tp_size,
+                attn_tp_rank=0,
+                attn_dp_size=1,
+                attn_dp_rank=0,
+                attn_cp_size=1,
+                attn_cp_rank=0,
+            ),
+            override_platform(is_sm90=True, is_sm100=False, is_sm120=False),
+        ):
+            layer = FusedMoE(
+                num_experts=2,
+                hidden_size=hidden,
+                intermediate_size=intermediate,
+                layer_id=0,
+                top_k=1,
+                params_dtype=torch.bfloat16,
+                quant_config=Mxfp4Config(is_checkpoint_mxfp4_serialized=True),
+                prefix="model.layers.0.mlp.experts",
+                with_bias=True,
+                gemm1_alpha=1.702,
+            )
+            # CPU always takes the padded loader branch; a GPU load does not.
+            layer.use_padded_loading = False
+            self.assertFalse(hasattr(layer, "loaded_intermediate_size"))
+            layer.weight_loader(
+                layer.w2_weight,
+                w2,
+                "model.layers.0.mlp.experts.0.w2_weight",
+                shard_id="w2",
+                expert_id=0,
+            )
+            layer.weight_loader(
+                layer.w2_weight_scale,
+                w2_scale,
+                "model.layers.0.mlp.experts.0.w2_weight_scale",
+                shard_id="w2",
+                expert_id=0,
+            )
+            self.assertEqual(int((layer.w2_weight[0] != 0).any(dim=0).sum()) * 2, 48)
+            self.assertEqual(int((layer.w2_weight_scale[0] != 0).any(dim=0).sum()), 1)
+            with (
+                override_platform(is_sm90=True, is_sm100=False, is_sm120=False),
+                mock.patch.object(
+                    marlin_utils_fp4, "prepare_moe_mxfp4_layer_for_marlin"
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "not supported by Marlin"):
+                    layer.quant_method.process_weights_after_loading(layer)
 
     def test_a_loaded_size_still_takes_precedence(self):
         # The whole-block loader writes whole 32-element blocks, so its size is

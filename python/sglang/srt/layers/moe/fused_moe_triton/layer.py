@@ -513,6 +513,9 @@ class FusedMoE(torch.nn.Module):
         self.intermediate_size_per_partition = intermediate_size // self.moe_tp_size
         self.reduce_results = reduce_results
         self.use_presharded_weights = use_presharded_weights
+        # Set by the per-expert weight loader; the dummy, sharded-state and
+        # remote-KV loaders skip model.load_weights() and leave it False.
+        self.expert_weights_loaded = False
 
         self.use_flashinfer_trtllm_moe = (
             get_moe_runner_backend().is_flashinfer_trtllm()
@@ -1281,6 +1284,7 @@ class FusedMoE(torch.nn.Module):
         shard_id: str,
         expert_id: Optional[int],
     ) -> None:
+        self.expert_weights_loaded = True
         # if expert_id is None, then
         # all the experts are loaded at the same time
         if (
@@ -1676,6 +1680,7 @@ class FusedMoE(torch.nn.Module):
         weight_name: str,
         shard_id: str,
     ) -> None:
+        self.expert_weights_loaded = True
         # Mirror _weight_loader_impl: the trtllm bf16 prep reshapes expert weights
         # into block layout; hot weight updates must restore canonical shapes first.
         method = _weight_layout_method(self)
