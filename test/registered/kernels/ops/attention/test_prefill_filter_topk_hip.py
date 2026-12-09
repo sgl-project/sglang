@@ -2,6 +2,7 @@
 + top-k), without the logits matrix."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -248,10 +249,8 @@ def test_workspace_bytes_per_row_is_what_a_call_allocates(monkeypatch):
 
 def test_mixed_batch_gate_and_chunk_rows(monkeypatch):
     """The gate takes a batch whose rows see >= 16K keys on average, even with a
-    short request in it, and the filter's chunks cover far more rows than the dense
-    logits' chunks under the same budget."""
-    from types import SimpleNamespace
-
+    short request in it, and the filter's chunks are sized by its own workspace, not
+    by a [rows, keys] logits row it never allocates."""
     from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsa import dsa_indexer_hip
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
@@ -270,17 +269,14 @@ def test_mixed_batch_gate_and_chunk_rows(monkeypatch):
 
     # a new 300-token request next to a 32K extend onto a 1.1M-token prefix
     assert usable([300, 1_100_000], [300, 32_768])
-    # the shortest row alone would have kept this batch on the dense path
-    assert min(s - e for s, e in [(300, 300), (1_100_000, 32_768)]) + 1 < 16384
     assert not usable([300, 9_000], [300, 4_096])
     assert not usable([0], [0])
 
     budget, n_kv, rows = 2 << 30, 1_100_000, 32_768
-    dense_rows = budget // (n_kv * 4)
     filter_rows = dsa_indexer_hip.filter_topk_max_rows(budget, n_kv, rows)
     assert filter_rows * filter_topk.workspace_bytes_per_row(n_kv) <= budget
-    # a 32K extend onto 1.1M keys under 2 GiB: 3 passes over the index K, not 68
-    assert -(-rows // filter_rows) == 3 and -(-rows // dense_rows) == 68
+    # a 32K extend onto 1.1M keys under 2 GiB: 3 passes over the index K (68 dense)
+    assert -(-rows // filter_rows) == 3
 
 
 if __name__ == "__main__":
