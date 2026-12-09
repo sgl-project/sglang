@@ -39,6 +39,7 @@ def install_simulator_hooks() -> None:
     sglang_simulator_hook.install_class_hooks(
         [
             scheduler.C_SchedulerHook,
+            scheduler.C_ScheduleBatchHook,
             scheduler.C_SglangPrefillAdderHook,
             scheduler.C_SchedulerRequestReceiver,
             disaggregation.C_PrefillBootstrapQueueHook,
@@ -46,6 +47,8 @@ def install_simulator_hooks() -> None:
             disaggregation.C_DecodeTransferQueueHook,
             model_runner.C_ModelRunnerHook,
             model_runner.C_KVCacheConfiguratorHook,
+            model_runner.C_MambaPoolHook,
+            model_runner.C_PLEStatePoolHook,
             hicache_storage.C_StorageBackendFactory,
             cache_controller.C_HiCacheController,
             cache_controller.C_HybridCacheController,
@@ -53,10 +56,17 @@ def install_simulator_hooks() -> None:
             mem_cache_allocator.C_PagedTokenToKVPoolAllocatorHook,
             mem_pool_host.C_MHATokenToKVPoolHostHook,
             mem_pool_host.C_HostKVCacheHook,
-            mem_pool_host.C_PackedSingleKVPoolHook,
             mem_pool_host.C_GenericHostKVCacheSubclassHook,
         ]
     )
+    from sglang_simulator.compat import is_cpu_engine_enabled
+
+    if is_cpu_engine_enabled():
+        # The mock forward never executes a snapshot kernel. Keep the native
+        # scheduler's tracking slots and checkpoint placement in CPU simulation.
+        from sglang.srt.arg_groups import mamba_hook
+
+        mamba_hook._platform_supports_mamba_cache_extra_buffer = lambda: True
     _HOOKS_INSTALLED = True
 
 
