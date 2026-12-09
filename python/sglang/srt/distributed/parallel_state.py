@@ -165,6 +165,8 @@ def isend_outside_profiler(*args, **kwargs) -> torch.distributed.Work:
     try:
         return torch.distributed.isend(*args, **kwargs)
     finally:
+        # Torch has no getter for this flag and SGLang turns it off nowhere else,
+        # so turning it back on restores the default.
         torch.autograd._enable_record_function(True)
 
 
