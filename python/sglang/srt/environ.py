@@ -1925,6 +1925,10 @@ class Envs:
     # Stream overlap for DMTP post-verify graphs: 0=serial 1-graph,
     # 1=2-stream (DF_KV+Mamba || MTP+T1), 2=3-stream (DF_KV || MTP+T1, deferred Mamba).
     SGLANG_OPT_DMTP_POST_VERIFY_OVERLAP = EnvInt(2)
+    # Optional quantized dtype ("fp8") for candidate_topk() projections through the
+    # shared target lm_head (covers both DMTP native MTP T1 and DFlash2 T2..T7).
+    # Target verify logits are unaffected; empty string keeps the native weight dtype.
+    SGLANG_OPT_DFLASH_CANDIDATE_LM_HEAD_DTYPE = EnvStr("")
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")

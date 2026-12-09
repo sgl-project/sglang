@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from dataclasses import dataclass
 from functools import cache, partial
 from typing import Iterable, Optional, Tuple
 
@@ -149,11 +150,187 @@ def _logical_linear_weight_shape(
     return (logical_numel,)
 
 
+_CANDIDATE_LM_HEAD_FP8_DTYPE = torch.float8_e4m3fn
+_CANDIDATE_LM_HEAD_FP8_MAX = 448.0
+_CANDIDATE_LM_HEAD_SUPPORTED_DTYPES = ("", "bf16", "fp8")
+
+
+@dataclass(frozen=True)
+class _Fp8CandidateHeadCache:
+    """Per-row FP8 copy of ``lm_head.weight[:num_org]`` for draft candidate top-k."""
+
+    weight_ptr: int
+    weight_version: int
+    num_org: int
+    weight_fp8_t: torch.Tensor  # [K, num_org] float8_e4m3fn, col-major (.t())
+    weight_scale_t: torch.Tensor  # [1, num_org] float32, contiguous
+
+
+def _get_candidate_lm_head_dtype() -> str:
+    dtype = envs.SGLANG_OPT_DFLASH_CANDIDATE_LM_HEAD_DTYPE.get().strip().lower()
+    if dtype not in _CANDIDATE_LM_HEAD_SUPPORTED_DTYPES:
+        raise ValueError(
+            f"Unsupported SGLANG_OPT_DFLASH_CANDIDATE_LM_HEAD_DTYPE={dtype!r}; "
+            f"expected one of {_CANDIDATE_LM_HEAD_SUPPORTED_DTYPES!r}."
+        )
+    return dtype
+
+
+def _quantize_fp8_per_row(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric per-row FP8 E4M3 quantization: [N, K] -> (fp8 [N, K], fp32 [N, 1])."""
+    w_f32 = weight.detach().to(torch.float32)
+    scale = (
+        w_f32.abs().amax(dim=-1, keepdim=True).clamp_(min=1e-12)
+        / _CANDIDATE_LM_HEAD_FP8_MAX
+    )
+    w_fp8 = (
+        (w_f32 / scale)
+        .clamp_(-_CANDIDATE_LM_HEAD_FP8_MAX, _CANDIDATE_LM_HEAD_FP8_MAX)
+        .to(_CANDIDATE_LM_HEAD_FP8_DTYPE)
+        .contiguous()
+    )
+    return w_fp8, scale
+
+
+def _get_fp8_candidate_head_cache(
+    lm_head: nn.Module, *, num_org: int
+) -> _Fp8CandidateHeadCache:
+    weight = lm_head.weight
+    ptr = int(weight.data_ptr())
+    version = int(weight._version)
+    cached: Optional[_Fp8CandidateHeadCache] = getattr(
+        lm_head, "_dflash_fp8_head_cache", None
+    )
+    if (
+        cached is not None
+        and cached.weight_ptr == ptr
+        and cached.weight_version == version
+        and cached.num_org == num_org
+    ):
+        return cached
+    w_fp8, w_scale = _quantize_fp8_per_row(weight[:num_org])
+    cached = _Fp8CandidateHeadCache(
+        weight_ptr=ptr,
+        weight_version=version,
+        num_org=num_org,
+        weight_fp8_t=w_fp8.t(),
+        weight_scale_t=w_scale.t().contiguous(),
+    )
+    lm_head._dflash_fp8_head_cache = cached
+    return cached
+
+
+@cache
+def _is_fp8_candidate_device_supported(device_index: int) -> bool:
+    if not _is_cuda:
+        return False
+    return torch.cuda.get_device_capability(device_index) >= (8, 9)
+
+
+@cache
+def _resolve_fp8_candidate_ops():
+    quant_op = None
+    mm_op = None
+    try:
+        import sgl_kernel
+
+        quant_op = getattr(sgl_kernel, "sgl_per_token_quant_fp8", None)
+        mm_op = getattr(sgl_kernel, "fp8_scaled_mm", None)
+    except Exception:
+        pass
+    if quant_op is None:
+        try:
+            from sglang.kernels.ops.quantization import sgl_per_token_quant_fp8
+
+            quant_op = sgl_per_token_quant_fp8
+        except Exception:
+            pass
+    if mm_op is None:
+        try:
+            from sglang.kernels.ops.gemm import fp8_scaled_mm
+
+            mm_op = fp8_scaled_mm
+        except Exception:
+            pass
+    return quant_op, mm_op
+
+
+def _fp8_scaled_mm_candidate_logits(
+    h2d: torch.Tensor, cache: _Fp8CandidateHeadCache
+) -> torch.Tensor:
+    if h2d.is_cuda and h2d.dtype in (torch.bfloat16, torch.float16):
+        quant_op, mm_op = _resolve_fp8_candidate_ops()
+        if quant_op is not None and mm_op is not None:
+            if not h2d.is_contiguous():
+                h2d = h2d.contiguous()
+            h_fp8 = torch.empty(
+                h2d.shape, device=h2d.device, dtype=_CANDIDATE_LM_HEAD_FP8_DTYPE
+            )
+            h_scale = torch.empty(
+                (h2d.shape[0], 1), device=h2d.device, dtype=torch.float32
+            )
+            quant_op(h2d, h_fp8, h_scale)
+            return mm_op(
+                h_fp8, cache.weight_fp8_t, h_scale, cache.weight_scale_t, h2d.dtype
+            )
+    h_fp8, h_scale = _quantize_fp8_per_row(h2d)
+    return torch._scaled_mm(
+        h_fp8,
+        cache.weight_fp8_t,
+        scale_a=h_scale,
+        scale_b=cache.weight_scale_t,
+        out_dtype=h2d.dtype,
+    )
+
+
+def _fp8_project_candidate_logits(
+    hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int
+) -> Optional[torch.Tensor]:
+    weight = lm_head.weight
+    if (
+        not hidden.is_cuda
+        or not weight.is_cuda
+        or weight.ndim != 2
+        or not weight.is_floating_point()
+        or num_org <= 0
+        or hidden.numel() == 0
+    ):
+        return None
+    if not _is_fp8_candidate_device_supported(weight.device.index or 0):
+        logger.warning_once(
+            "DFlash FP8 candidate lm_head requires NVIDIA CUDA SM89+; "
+            "falling back to dense projection."
+        )
+        return None
+    k_dim = int(weight.shape[-1])
+    if k_dim % 16 != 0 or num_org % 16 != 0:
+        logger.warning_once(
+            "DFlash FP8 candidate lm_head requires 16-aligned dimensions "
+            "(got num_org=%d, hidden=%d); falling back to dense projection.",
+            num_org,
+            k_dim,
+        )
+        return None
+    orig_shape = hidden.shape[:-1]
+    h2d = hidden.reshape(-1, k_dim)
+    if h2d.dtype != weight.dtype:
+        h2d = h2d.to(weight.dtype)
+    cache = _get_fp8_candidate_head_cache(lm_head, num_org=num_org)
+    logits = _fp8_scaled_mm_candidate_logits(h2d, cache)
+    return logits.reshape(*orig_shape, num_org)
+
+
 def _project_candidate_logits(
     hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
 ) -> torch.Tensor:
     """Project draft hiddens through the target head, restricted to the org vocab."""
     if not use_quant_head:
+        if _get_candidate_lm_head_dtype() == "fp8":
+            fp8_logits = _fp8_project_candidate_logits(
+                hidden, lm_head, num_org=num_org
+            )
+            if fp8_logits is not None:
+                return fp8_logits
         weight = lm_head.weight
         h = hidden.to(weight.dtype)
         if _muse_gfx95_like and not _is_gfx95 and h.dim() == 2:
