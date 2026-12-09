@@ -7,6 +7,7 @@ the reference two-step implementation:
 """
 
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -393,6 +394,48 @@ def test_verify_scratch_pitch_uses_allocated_steps():
     assert not torch.isnan(buffer[:N, :T]).any()
     assert torch.isnan(buffer[N:]).all()
     assert torch.isnan(buffer[:N, T:]).all()
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
+def test_pp_spec_padded_entry_writes_no_request_row():
+    """A padded verify entry must not write a scratch row a request holds."""
+    from sglang.srt.layers.attention.linear import utils as linear_utils
+
+    pool_size, T = 3, 4
+    H, HV, K, V = 16, 32, 128, 128
+    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
+        2, T, H, HV, K, V
+    )
+    indices[1] = -1  # the second entry pads the batch
+    req_pool_indices = torch.tensor([1, 0], dtype=torch.int64, device="cuda")
+    # one scratch row per request row (1..pool_size) plus row 0
+    buffer = torch.full(
+        (pool_size + 1, T, HV, V, K), float("nan"), dtype=torch.float32, device="cuda"
+    )
+    with patch.object(linear_utils, "pp_spec_stable_rows_enabled", return_value=True):
+        scratch = linear_utils.select_verify_intermediate_state_indices(
+            None, req_pool_indices, indices >= 0, pool_size
+        )
+
+    run_fused_mtp(
+        A_log,
+        dt_bias,
+        q,
+        k,
+        v,
+        a,
+        b,
+        state,
+        indices,
+        cu_seqlens,
+        disable_state_update=True,
+        intermediate_states_buffer=buffer,
+        intermediate_state_indices=scratch,
+        cache_steps=T,
+    )
+
+    assert not torch.isnan(buffer[1]).any()
+    assert torch.isnan(buffer[2:]).all()
 
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")

@@ -22,6 +22,7 @@ class TestNgramMambaVerifyUpdate(CustomTestCase):
         router = target_worker.model_runner.token_to_kv_pool.layer_router
         router.part_view.return_value = mamba_pool
         mamba_pool.replayssm_spec_fold = False
+        mamba_pool.replayssm_is_mamba2 = False
         mamba_pool.replayssm_cache_base = None
         return target_worker
 
@@ -139,6 +140,7 @@ class TestPPReplaySSMVerifySourceRows(CustomTestCase):
         router = target_worker.model_runner.token_to_kv_pool.layer_router
         router.part_view.return_value = mamba_pool
         mamba_pool.replayssm_spec_fold = False
+        mamba_pool.replayssm_is_mamba2 = False
         mamba_pool.replayssm_is_kda = False
         mamba_pool.replayssm_cache_base = torch.empty(1)
         mamba_pool.get_speculative_mamba2_params_all_layers.return_value = (
@@ -240,9 +242,8 @@ class TestDelayedMambaCommitBatchPairing(CustomTestCase):
                 default, req_rows, cache_indices >= 0, pool_size=64
             )
 
-        torch.testing.assert_close(
-            result, torch.tensor([17, 64, 31], dtype=torch.int32)
-        )
+        # The padded entry goes to row 0, which no request holds.
+        torch.testing.assert_close(result, torch.tensor([17, 0, 31], dtype=torch.int32))
 
 
 class TestMtpVerifyHookSignature(CustomTestCase):
