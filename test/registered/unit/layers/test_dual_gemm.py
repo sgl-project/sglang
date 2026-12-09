@@ -351,9 +351,29 @@ class TestDualGemm(CustomTestCase):
         with torch.inference_mode(), get_parallel().override(tp_group=object()):
             self.assertTrue(mlp.dual_gemm.can_run(x, mlp.gate_up_proj, mlp.act_fn))
 
-    def test_decode_choice_keeps_nothing(self):
-        """With a QuACK prefill path, only a prefill choice is handed to __call__;
-        a decode-sized call stores nothing."""
+    def test_mlp_forward_selects_once(self):
+        """Each MLP forward runs the DualGemm selection exactly once, at decode and
+        at prefill sizes."""
+        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+            mlp, generator = _make_llama_mlp()
+        x = torch.randn(
+            (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        real_select = mlp.dual_gemm._select
+        with (
+            torch.inference_mode(),
+            get_parallel().override(tp_group=object()),
+            _forward_mode(ForwardMode.EXTEND),
+            patch.object(mlp.dual_gemm, "_select", wraps=real_select) as counted,
+        ):
+            for tokens in (16, 64):
+                counted.reset_mock()
+                mlp(x[:tokens])
+                self.assertEqual(counted.call_count, 1, tokens)
+
+    def test_selection_is_passed_to_call(self):
+        """select() returns the kernel and __call__ takes it as given: a decode-sized
+        call is not selected twice, and the DualGemm keeps no per-call state."""
         with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
             mlp, generator = _make_llama_mlp()
         x = torch.randn(
@@ -364,12 +384,21 @@ class TestDualGemm(CustomTestCase):
             get_parallel().override(tp_group=object()),
             _forward_mode(ForwardMode.EXTEND),
         ):
-            self.assertTrue(mlp.dual_gemm.can_run(x[:16], mlp.gate_up_proj))
-            self.assertIsNone(mlp.dual_gemm._choice)
-            self.assertTrue(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
-            self.assertIs(mlp.dual_gemm._choice, x)
-            mlp.dual_gemm(x, mlp.gate_up_proj)
-            self.assertIsNone(mlp.dual_gemm._choice)
+            self.assertEqual(mlp.dual_gemm.select(x[:16], mlp.gate_up_proj), "mode")
+            self.assertEqual(mlp.dual_gemm.select(x, mlp.gate_up_proj), "prefill")
+            with patch.object(
+                mlp.dual_gemm,
+                "_select",
+                side_effect=AssertionError("selected again in __call__"),
+            ):
+                mlp.dual_gemm(x[:16], mlp.gate_up_proj, "mode")
+                with patch(
+                    "sglang.kernels.ops.gemm.dual_gemm_swiglu_quack_prefill",
+                    return_value=torch.empty(0),
+                ) as prefill:
+                    mlp.dual_gemm(x, mlp.gate_up_proj, "prefill")
+                prefill.assert_called_once()
+        self.assertFalse(hasattr(mlp.dual_gemm, "_choice"))
 
     def test_disable_turns_off_quack_prefill(self):
         """disable() (Inkling's interleaved gate/up) also keeps prefill off QuACK."""
@@ -385,7 +414,6 @@ class TestDualGemm(CustomTestCase):
             _forward_mode(ForwardMode.EXTEND),
         ):
             self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
-            self.assertIsNone(mlp.dual_gemm._choice)  # a False keeps no reference to x
             gate_up, _ = mlp.gate_up_proj(x)
             expected, _ = mlp.down_proj(mlp.act_fn(gate_up))
             with patch(
@@ -435,8 +463,8 @@ class TestDualGemm(CustomTestCase):
         ):
             self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
 
-    def test_fp8_decode_keeps_no_choice(self):
-        """Without a QuACK prefill path, can_run hands nothing over to __call__."""
+    def test_fp8_decode_selects_mode(self):
+        """Without a QuACK prefill path, a decode-sized call selects the dual GEMM."""
         from sglang.srt.layers.quantization.fp8 import Fp8Config
 
         mlp, generator = _make_llama_mlp(Fp8Config())
@@ -445,8 +473,7 @@ class TestDualGemm(CustomTestCase):
             (16, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
         )
         with torch.inference_mode(), get_parallel().override(tp_group=object()):
-            self.assertTrue(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
-        self.assertIsNone(mlp.dual_gemm._choice)
+            self.assertEqual(mlp.dual_gemm.select(x, mlp.gate_up_proj), "mode")
 
     def test_fp8_handoff_skips_down_quantization(self):
         from sglang.srt.layers.quantization.fp8 import Fp8Config
