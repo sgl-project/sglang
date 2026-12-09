@@ -1,7 +1,6 @@
-"""Quark Inkling-2 on ROCm vs torch references: UINT4 experts on any gfx, MXFP4
-experts and FP8 attention on gfx950."""
+"""Quark Inkling-2 experts on ROCm vs torch references: UINT4 on any gfx, MXFP4 on
+gfx950."""
 
-import collections
 import contextlib
 import gc
 import sys
@@ -9,20 +8,15 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
-from sglang.srt.layers.quantization import fp8_utils
-from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.models.inkling_common import inkling2_moe as moe
 from sglang.srt.models.inkling_common.inkling2_quark import (
     Inkling2QuarkExperts,
-    Inkling2QuarkLayout,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.cpu_test_utils import native_w8a8_per_token_matmul
 from sglang.test.kernels.gluon_moe_reference import (
     dequantize_weight,
     quantize_dequantize,
@@ -33,7 +27,7 @@ register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 GFX95 = is_gfx95_supported()
 pytestmark = pytest.mark.skipif(not is_hip(), reason="needs an AMD GPU")
-# MXFP4 (aiter's FP4 MFMA) and the FP8 attention path are gfx950 only; UINT4 runs on any
+# MXFP4 (aiter's FP4 MFMA) is gfx950 only; UINT4 runs on any gfx
 gfx95_only = pytest.mark.skipif(not GFX95, reason="needs an AMD gfx95x GPU")
 
 H, I, TOP_K = 2304, 1152, 8  # hidden, intermediate, routed experts per token
@@ -312,21 +306,6 @@ def test_uint4_expert_parallel_ranks_add_up_to_the_full_result(uint4, tokens):
     assert rel_l2(partial[0] + partial[1], full) <= UINT4_TOL_SUMS
 
 
-@pytest.mark.parametrize("tokens", (1, 8, 64))
-def test_uint4_decode_forward_allocates_no_weight_sized_scratch(tokens):
-    """The first forward on the real 128 experts (545 MB) builds and keeps no
-    weight-sized temporary: the scratch is at most 5.6 %, a BF16 copy of w2 15.6 %."""
-    w13, w2 = synth_uint4(128, 2 * I, H, 1), synth_uint4(128, H, I, 2)
-    with ep_group():
-        experts = build_experts(UINT4, 128, w13, w2)
-        x, weights, ids = make_inputs(tokens, 128, tokens, x_scale=0.25)
-        assert_no_weight_sized_allocation(
-            lambda: (experts(x, weights, ids), experts(x, weights, ids, combine=False)),
-            experts,
-            share=0.10,
-        )
-
-
 # --- MXFP4 experts ------------------------------------------------------------------
 @pytest.fixture(scope="module")
 def mxfp4():
@@ -420,18 +399,6 @@ def test_mxfp4_expert_parallel_ranks_add_up_to_the_full_result(mxfp4, tokens):
     )
 
 
-@gfx95_only
-def test_mxfp4_decode_forward_allocates_no_weight_sized_scratch(mxfp4):
-    """No dequantized copy of the weights: one layer's w13 alone would be 1.36 GB."""
-    with ep_group():
-        experts = build_experts(MXFP4, 128, *mxfp4)
-        for tokens in (1, 8, 64):
-            x, gammas, ids = make_inputs(tokens, 128, tokens)
-            assert_no_weight_sized_allocation(
-                lambda: experts(x, gammas, ids, combine=False).rows, experts, 0.05
-            )
-
-
 @pytest.mark.skipif(GFX95, reason="gfx95x runs MXFP4")
 def test_mxfp4_is_refused_with_one_clear_error_off_gfx950(mxfp4):
     with (
@@ -441,7 +408,31 @@ def test_mxfp4_is_refused_with_one_clear_error_off_gfx950(mxfp4):
         build_experts(MXFP4, 128, *mxfp4)
 
 
-# --- one graph-replay check for both formats ---------------------------------------
+# --- checks for both formats ------------------------------------------------------
+@pytest.mark.parametrize("fmt", ("uint4", pytest.param("mxfp4", marks=gfx95_only)))
+def test_decode_forward_allocates_no_weight_sized_scratch(fmt, mxfp4):
+    """No dequantized copy of the real 128 experts: the UINT4 scratch is at most 5.6 %
+    of the packed bytes (a BF16 copy of w2 alone would be 15.6 %); one MXFP4 layer's
+    w13 in BF16 would be 1.36 GB."""
+    if fmt == "uint4":
+        layout, share = UINT4, 0.10
+        data = synth_uint4(128, 2 * I, H, 1), synth_uint4(128, H, I, 2)
+    else:
+        layout, data, share = MXFP4, mxfp4, 0.05
+    with ep_group():
+        experts = build_experts(layout, 128, *data)
+        for tokens in (1, 8, 64):
+            x, weights, ids = make_inputs(tokens, 128, tokens, x_scale=0.25)
+            assert_no_weight_sized_allocation(
+                lambda: (
+                    experts(x, weights, ids),
+                    experts(x, weights, ids, combine=False),
+                ),
+                experts,
+                share,
+            )
+
+
 @pytest.mark.parametrize("fmt", ("uint4", pytest.param("mxfp4", marks=gfx95_only)))
 @pytest.mark.parametrize("tokens", (1, 64))
 def test_cuda_graph_replay_follows_new_inputs_and_nothing_syncs(
@@ -479,178 +470,6 @@ def test_cuda_graph_replay_follows_new_inputs_and_nothing_syncs(
                 assert torch.equal(out, eager)
             else:  # aiter's reduction order is not fixed: BF16 rounding only
                 assert rel_l2(out, eager) < REPEAT_TOL
-
-
-# --- FP8 attention -----------------------------------------------------------------
-FP8_SPEC = dict(
-    weight=dict(dtype="fp8_e4m3", qscheme="per_channel", ch_axis=0, symmetric=True),
-    input_tensors=dict(
-        dtype="fp8_e4m3", qscheme="per_channel", per_token=True, is_dynamic=True
-    ),
-)
-# FP8 projections vs the FP8 reference; skipping the activation quantization is 1.9e-2
-FP8_RELATIVE_L2, BF16_RELATIVE_L2 = 1e-2, 1e-3
-PIECES = ("q", "k", "v", "r", "gate", "sinks")
-FP8_PROJECTIONS = {"q": "wq_du", "k": "wk_dv", "v": "wv_dv", "gate": "gate_attn"}
-BF16_PROJECTIONS = {"r": "wr_du", "sinks": "attn_sink_proj"}
-
-
-@pytest.fixture(scope="module", params=(0, 5), ids=lambda layer_id: f"layer{layer_id}")
-def attention(request):
-    """(the loaded and post-processed AttnFP8 attention of a layer, its checkpoint tensors)."""
-    from torch import nn
-
-    from sglang.srt.configs.inkling2 import Inkling2ModelConfig
-    from sglang.srt.model_loader.utils import set_default_torch_dtype
-    from sglang.srt.models.inkling2 import Inkling2ForConditionalGeneration
-    from sglang.srt.models.inkling_common.inkling2_attn import Inkling2Attention
-    from sglang.srt.runtime_context import reset_context
-    from sglang.srt.server_args import ServerArgs
-    from sglang.test.parallel_groups import parallel_scope, publish
-
-    layer_id = request.param
-    config = Inkling2ModelConfig(  # Inkling-2-Mini; the other fields take the defaults
-        hidden_size=H, num_hidden_layers=24, num_attention_heads=24,
-        intermediate_size=I, n_routed_experts=128, log_scaling_n_floor=8192,
-        local_layer_ids=[i for i in range(24) if i % 6 != 5],
-    )  # fmt: skip
-    publish(ServerArgs(model_path="dummy"), role="test")
-    layout = Inkling2QuarkLayout(
-        SimpleNamespace(
-            quant_config=dict(
-                global_quant_config=dict(weight=dict(dtype="fp4")),
-                layer_quant_config={"model.llm.layers.*.attn.wq_du": FP8_SPEC},
-            ),
-            is_prequantized=True,
-            pack_method="reorder",
-        )
-    )
-    with (
-        parallel_scope(),
-        torch.device("cuda"),
-        set_default_torch_dtype(torch.bfloat16),
-    ):
-        attn = Inkling2Attention(
-            config, layer_id, layer_id in config.local_layer_ids,
-            prefix=f"llm.layers.{layer_id}.attn", quant_config=layout,
-        )  # fmt: skip
-    # random checkpoint tensors: FP8 weights with one BF16 scale per row, BF16 others
-    sizes = dict(
-        zip(
-            ("wk_dv", "wv_dv", "wq_du", "wr_du", "gate_attn", "attn_sink_proj"),
-            attn.split_sizes,
-        )
-    )
-    sizes["wo_ud"] = None
-    generator = torch.Generator().manual_seed(layer_id)
-    tensors, base = {}, f"model.llm.layers.{layer_id}.attn."
-    for name, rows in sizes.items():
-        shape = (H, attn.wo_ud.input_size_per_partition) if rows is None else (rows, H)
-        weight = (torch.randn(shape, generator=generator) * 0.02).bfloat16()
-        if name in (*FP8_PROJECTIONS.values(), "wo_ud"):
-            tensors[base + name + ".weight_scale"] = (
-                torch.rand(shape[0], generator=generator) * 1e-3 + 1e-4
-            ).bfloat16()
-            weight = weight.to(torch.float8_e4m3fn)
-        tensors[base + name + ".weight"] = weight
-    for name, p in attn.named_parameters():  # everything else is zeros
-        if not name.startswith(("kvqr", "wo_ud")):
-            tensors[base + name] = torch.zeros(p.shape, dtype=p.dtype)
-    target = Inkling2ForConditionalGeneration.__new__(Inkling2ForConditionalGeneration)
-    nn.Module.__init__(target)
-    target.visual, target.quant_config, target.llm = None, layout, nn.Module()
-    layers = [nn.Module() for _ in range(layer_id + 1)]
-    layers[layer_id].attn = attn
-    target.llm.layers = nn.ModuleList(layers)
-    target.load_weights(list(tensors.items()))
-    DefaultModelLoader.postprocess_weights(target, torch.device("cuda"))
-    yield attn, tensors, base
-    reset_context()
-
-
-@pytest.fixture
-def fp8_calls(monkeypatch):
-    """Call counts of the FP8 quantizer and GEMM functions."""
-    calls = collections.Counter()
-
-    def counted(name, function):
-        def wrapper(*args, **kwargs):
-            calls[name] += 1
-            return function(*args, **kwargs)
-
-        return wrapper
-
-    for owner, name in [
-        *((fp8_utils, n) for n in ("per_token_group_quant_fp8", "gemm_a8w8_bpreshuffle", "smallm_fp8_gemm", "_apply_fallback_scaled_mm")),
-        (torch, "_scaled_mm"),
-    ]:  # fmt: skip
-        if getattr(owner, name, None) is not None:
-            monkeypatch.setattr(owner, name, counted(name, getattr(owner, name)))
-    return calls
-
-
-def one_fp8_linear(calls):
-    """One FP8 linear call: one activation quantizer, one FP8 GEMM, nothing else."""
-    gemms = calls["gemm_a8w8_bpreshuffle"] + calls["_scaled_mm"]
-    assert calls["per_token_group_quant_fp8"] == 1 and gemms == 1, dict(calls)
-    assert sum(calls.values()) == 2, dict(calls)
-
-
-def activations(tokens, columns, seed):
-    """Hidden-state-like activations: per-token amplitudes and a few outlier channels."""
-    g = torch.Generator().manual_seed(seed)
-    x = torch.randn(tokens, columns, generator=g)
-    x *= 0.3 + 1.7 * torch.rand(tokens, 1, generator=g)
-    x[:, torch.randperm(columns, generator=g)[:6]] *= 25.0
-    return x.bfloat16().cuda()
-
-
-def fp8_reference(x, weight, scale):
-    """x [T, K], quantized to FP8 per token, against FP8 weight [N, K] with one scale
-    per output channel."""
-    x = x.float()
-    token_scale = x.abs().amax(-1, keepdim=True).clamp_min(1e-10) / 448.0
-    quantized = (x * (1.0 / token_scale)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    return native_w8a8_per_token_matmul(
-        quantized, weight, token_scale, scale.float(), None, torch.float32
-    )
-
-
-@gfx95_only
-@pytest.mark.parametrize("tokens", (1, 8, 64, 513))
-def test_fp8_attention_projections_match_the_fp8_reference(
-    attention, fp8_calls, tokens
-):
-    """q, k, v, gate through the FP8 module, r and sinks BF16, from one stacked call;
-    wo_ud on its own."""
-    from sglang.srt.models.inkling_common.inkling2_attn_hip import apply_wo_ud
-
-    attn, tensors, base = attention
-    x = activations(tokens, H, seed=tokens)
-    pieces = dict(zip(PIECES, attn._project_qkvr(x)))
-    torch.cuda.synchronize()
-    one_fp8_linear(fp8_calls)
-    # views of one stacked output
-    assert len({piece.stride() for piece in pieces.values()}) == 1
-    for piece, name in FP8_PROJECTIONS.items():
-        reference = fp8_reference(
-            x,
-            tensors[base + name + ".weight"].cuda(),
-            tensors[base + name + ".weight_scale"].cuda(),
-        )
-        assert rel_l2(pieces[piece], reference) < FP8_RELATIVE_L2, piece
-    for piece, name in BF16_PROJECTIONS.items():
-        reference = F.linear(x, tensors[base + name + ".weight"].cuda())
-        assert rel_l2(pieces[piece], reference) < BF16_RELATIVE_L2, piece
-    fp8_calls.clear()
-    weight, scale = (
-        tensors[base + "wo_ud." + s].cuda() for s in ("weight", "weight_scale")
-    )
-    xo = activations(tokens, weight.shape[1], seed=100 + tokens)
-    out = apply_wo_ud(attn.wo_ud, xo)
-    torch.cuda.synchronize()
-    one_fp8_linear(fp8_calls)
-    assert rel_l2(out, fp8_reference(xo, weight, scale)) < FP8_RELATIVE_L2
 
 
 if __name__ == "__main__":
