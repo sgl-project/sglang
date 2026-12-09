@@ -1,11 +1,17 @@
-"""CPU accuracy test for AutoRound INT4 checkpoints in both packing formats
-(auto_round:auto_gptq / auto_round:auto_awq)."""
+"""CPU tests for AutoRound W4/W8 checkpoints and both packing formats."""
 
-import os
 import unittest
 from types import SimpleNamespace
 
+import torch
+
+from sglang.srt.hardware_backend.cpu.quantization.gptq_kernels import (
+    GPTQIntelAMXLinearKernel,
+    _gptq_w8_to_channelwise_w8a8,
+)
+from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.utils import cpu_has_amx_support, kill_process_tree
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sgl_eval_utils import run_sgl_eval
@@ -50,10 +56,107 @@ class TestAutoRoundCPUConfig(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "desc_act=False only"):
             quant_config.get_gptq_config_kwargs(4, 128)
 
+    def test_fused_layer_follows_16bit_shards(self):
+        """Without the loader's packed_modules_mapping, the fused in_proj_ba is
+        not found in extra_config, falls back to 4-bit and is built as int4,
+        so the dense in_proj_a/b checkpoint shards cannot be loaded into it."""
+        prefix = "model.language_model.layers.0.linear_attn"
+        quant_config = AutoRoundConfig.from_config(
+            {
+                "bits": 4,
+                "group_size": 128,
+                "sym": True,
+                "packing_format": "auto_round:auto_gptq",
+                "extra_config": {
+                    f"{prefix}.in_proj_a": {"bits": 16, "data_type": "fp"},
+                    f"{prefix}.in_proj_b": {"bits": 16, "data_type": "fp"},
+                },
+                "packed_modules_mapping": {"in_proj_ba": ["in_proj_b", "in_proj_a"]},
+            }
+        )
+
+        layer = LinearBase.__new__(LinearBase)
+        quant_method = quant_config.get_quant_method(layer, f"{prefix}.in_proj_ba")
+
+        self.assertIsInstance(quant_method, UnquantizedLinearMethod)
+
+    def test_fused_layer_regex_rule_wins_over_shard_expansion(self):
+        """An extra_config regex that matches the fused in_proj_ba but neither
+        of its shards must still select 16-bit; expanding the fused layer into
+        shards first misses the rule and falls back to 4-bit."""
+        prefix = "model.language_model.layers.0.linear_attn"
+        quant_config = AutoRoundConfig.from_config(
+            {
+                "bits": 4,
+                "group_size": 128,
+                "sym": True,
+                "packing_format": "auto_round:auto_gptq",
+                "extra_config": {
+                    r".*\.in_proj_ba$": {"bits": 16, "data_type": "fp"},
+                },
+                "packed_modules_mapping": {"in_proj_ba": ["in_proj_b", "in_proj_a"]},
+            }
+        )
+
+        layer = LinearBase.__new__(LinearBase)
+        quant_method = quant_config.get_quant_method(layer, f"{prefix}.in_proj_ba")
+
+        self.assertIsInstance(quant_method, UnquantizedLinearMethod)
+
 
 @unittest.skipUnless(
     cpu_has_amx_support(),
-    "AutoRound INT4 CPU inference requires the Intel AMX CPU backend.",
+    "AutoRound W8 CPU inference requires the Intel AMX CPU backend.",
+)
+class TestAutoRoundCPUW8Kernel(CustomTestCase):
+    def test_w8_load_time_conversion_matches_amx_gemm(self):
+        torch.manual_seed(0)
+        output_channels, input_channels, group_size = 128, 256, 128
+        groups = input_channels // group_size
+        qvalue = torch.randint(
+            0, 256, (input_channels, output_channels), dtype=torch.int32
+        )
+        scales = torch.rand(groups, output_channels, dtype=torch.float16) * 0.01 + 0.001
+        packed = torch.zeros((input_channels // 4, output_channels), dtype=torch.int32)
+        qvalue_u8 = qvalue.to(torch.uint8)
+        for byte_index in range(4):
+            packed |= qvalue_u8[byte_index::4].to(torch.int32) << (8 * byte_index)
+        qzeros = torch.full((groups, output_channels // 4), 127, dtype=torch.int32)
+        expected_weight, expected_scale = _gptq_w8_to_channelwise_w8a8(
+            packed, qzeros, scales, is_symmetric=True
+        )
+
+        module = torch.nn.Module()
+        module.qweight = torch.nn.Parameter(packed, requires_grad=False)
+        module.qzeros = torch.nn.Parameter(qzeros, requires_grad=False)
+        module.scales = torch.nn.Parameter(scales, requires_grad=False)
+        module.g_idx = torch.nn.Parameter(
+            torch.arange(input_channels, dtype=torch.int32), requires_grad=False
+        )
+        kernel = GPTQIntelAMXLinearKernel(
+            SimpleNamespace(weight_bits=8, is_sym=True, desc_act=False)
+        )
+        kernel.process_weights_after_loading(module)
+        self.assertTrue(module.use_intel_amx_backend)
+        for name in ("qweight", "qzeros", "scales", "g_idx"):
+            self.assertFalse(hasattr(module, name))
+
+        x = torch.randn(4, input_channels, dtype=torch.bfloat16)
+        output = kernel.apply(module, x)
+
+        x_fp32 = x.float()
+        x_scale = x_fp32.abs().amax(dim=1, keepdim=True) / 127.0
+        x_quant = torch.round(x_fp32 / x_scale).clamp(-127, 127)
+        reference = (
+            (x_quant @ expected_weight.float().T) * x_scale * expected_scale.flatten()
+        )
+        relative_error = (output.float() - reference).norm() / reference.norm()
+        self.assertLess(relative_error.item(), 0.01)
+
+
+@unittest.skipUnless(
+    cpu_has_amx_support(),
+    "AutoRound W4/W8 CPU inference requires the Intel AMX CPU backend.",
 )
 class TestAutoRoundCPU(CustomTestCase):
     @classmethod
@@ -102,5 +205,4 @@ class TestAutoRoundCPU(CustomTestCase):
 
 
 if __name__ == "__main__":
-    os.environ.setdefault("SGLANG_USE_CPU_ENGINE", "1")
     unittest.main()

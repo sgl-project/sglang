@@ -34,6 +34,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import signal
 import socket
 import statistics
@@ -405,6 +406,16 @@ def _build_sglang_payload(case: dict) -> dict:
         else:
             payload[key] = value
     return payload
+
+
+def _perf_dump_workspace(server_cmd: list[str]) -> tempfile.TemporaryDirectory:
+    # Request-supplied perf dump paths are scoped to the server's output root.
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--output-path", default="outputs/")
+    args, _ = parser.parse_known_args(server_cmd)
+    root = Path(args.output_path if args.output_path.strip() else tempfile.gettempdir())
+    root.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(prefix="nightly-perf-", dir=root.resolve())
 
 
 def _read_perf_dump(perf_dump_path: str, timeout: float = 30.0) -> dict | None:
@@ -828,8 +839,10 @@ def run_single(
     server_error = {}
 
     proc = None
+    perf_workspace = None
     try:
         if framework == "sglang":
+            perf_workspace = _perf_dump_workspace(cmd)
             _cleanup_sglang_processes()
             _require_ports_available(
                 [
@@ -874,6 +887,24 @@ def run_single(
         base_url = f"http://{DEFAULT_HOST}:{port}"
         wait_for_health(base_url, framework, proc=proc)
 
+        def send_sample(request_index: int, sample: str | None):
+            request = _request_case(case, request_index)
+            if perf_workspace is None or sample is None:
+                return send_request(base_url, request, framework, config), None
+
+            name = f"perf_{case['id']}_{sample}.json"
+            path = Path(perf_workspace.name) / name
+            archive = log_dir / name
+            archive.unlink(missing_ok=True)
+            try:
+                latency = send_request(
+                    base_url, request, framework, config, perf_dump_path=str(path)
+                )
+                return latency, _read_perf_dump(str(path))
+            finally:
+                if path.is_file():
+                    shutil.move(str(path), archive)
+
         # Identical client warmup for every framework, discarded from the
         # measurement. The first request after the server reports ready is
         # kept on its own: it is what a user (or a benchmark that skips
@@ -881,27 +912,11 @@ def run_single(
         warmup_requests = int((config or {}).get("warmup_requests", 1))
         for warmup_index in range(warmup_requests):
             print(f"  Sending warmup request {warmup_index + 1}/{warmup_requests}...")
-            first_dump_path = None
-            if framework == "sglang" and warmup_index == 0:
-                # stage timings of the cold request, to set against the
-                # steady-state stage medians
-                first_dump_path = str(
-                    (log_dir / f"perf_{case['id']}_first.json").resolve()
-                )
-                if os.path.exists(first_dump_path):
-                    os.remove(first_dump_path)
-            latency = send_request(
-                base_url,
-                _request_case(case, warmup_index),
-                framework,
-                config,
-                perf_dump_path=first_dump_path,
+            latency, first_dump = send_sample(
+                warmup_index, "first" if warmup_index == 0 else None
             )
             if warmup_index == 0:
                 result["first_request_latency_s"] = round(latency, 3)
-                first_dump = (
-                    _read_perf_dump(first_dump_path) if first_dump_path else None
-                )
                 if first_dump is not None:
                     result["first_request_stage_ms"] = {
                         stage["name"]: round(float(stage["duration_ms"]), 3)
@@ -914,36 +929,17 @@ def run_single(
         perf_dumps: list[dict] = []
         missing_perf_dumps = 0
         for sample_index in range(measurement_repeats):
-            perf_dump_path = None
-            if framework == "sglang":
-                sample_suffix = "" if sample_index == 0 else f"_{sample_index + 1}"
-                perf_dump_path = str(
-                    (
-                        log_dir / f"perf_{case['id']}_measured{sample_suffix}.json"
-                    ).resolve()
-                )
-                if os.path.exists(perf_dump_path):
-                    os.remove(perf_dump_path)
-
             print(
                 f"  Sending measured request {sample_index + 1}/"
                 f"{measurement_repeats}..."
             )
-            latency = send_request(
-                base_url,
-                _request_case(case, warmup_requests + sample_index),
-                framework,
-                config,
-                perf_dump_path=perf_dump_path,
-            )
+            sample = "measured" if sample_index == 0 else f"measured_{sample_index + 1}"
+            latency, perf_dump = send_sample(warmup_requests + sample_index, sample)
             latency_samples.append(round(latency, 3))
 
-            if perf_dump_path:
-                # The measurement is the client-side latency recorded above; the
-                # server dump is supplementary stage telemetry, and the dashboard
-                # already renders rows whose server_latency_s is absent. Losing it
-                # should not discard a good measurement or fail the nightly.
-                perf_dump = _read_perf_dump(perf_dump_path)
+            if perf_workspace is not None:
+                # The dump is supplementary. Keep the client latency when stage
+                # telemetry is missing and report the number of missing samples.
                 if perf_dump is None:
                     missing_perf_dumps += 1
                 else:
@@ -976,6 +972,8 @@ def run_single(
         if log_thread:
             log_thread.join(timeout=5)
         log_fh.close()
+        if perf_workspace is not None:
+            perf_workspace.cleanup()
 
     return result
 
@@ -1123,6 +1121,7 @@ def run_comparison(
     output_data = {
         "timestamp": timestamp,
         "commit_sha": commit_sha,
+        "benchmark_ref": os.environ.get("SGLANG_BENCHMARK_REF"),
         "run_id": run_id,
         "methodology": METHODOLOGY,
         "measurement_repeats": repeats,
