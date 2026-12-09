@@ -2699,11 +2699,46 @@ class DeepseekV4AttnBackend(
         core_attn = metadata.core_attn_metadata
         out_cache_loc = forward_batch.out_cache_loc
         pool = self.token_to_kv_pool
+        block_size = int(forward_batch.spec_info.draft_token_num)
+        if (
+            out_cache_loc.is_cuda
+            and out_cache_loc.shape[0] == forward_batch.batch_size * block_size
+            and self.req_to_token.stride(1) == 1
+            and (
+                pool.swa_req_ring_size is not None
+                or pool.full_to_swa_index_mapping is not None
+            )
+        ):
+            # the same tensors in one launch (dspark_draft_metadata_fused.py)
+            from sglang.kernels.ops.speculative.dspark.dspark_draft_metadata_fused import (
+                fused_dspark_draft_swa_metadata,
+            )
+
+            (
+                core_attn.swa_out_cache_loc,
+                core_attn.swa_page_indices,
+                core_attn.swa_topk_lengths,
+            ) = fused_dspark_draft_swa_metadata(
+                seq_lens=forward_batch.seq_lens,
+                req_pool_indices=forward_batch.req_pool_indices,
+                out_cache_loc=out_cache_loc,
+                req_to_token=self.req_to_token,
+                full_to_swa_mapping=pool.full_to_swa_index_mapping,
+                valid_from=getattr(pool, "swa_valid_from", None),
+                ring_size=pool.swa_req_ring_size,
+                block_size=block_size,
+                swa_window=SWA_WINDOW,
+                target_width=ceil_align(
+                    SWA_WINDOW + block_size, PAGE_INDEX_ALIGNED_SIZE
+                ),
+            )
+            if self.trtllm_attn:
+                core_attn.init_trtllm_sparse_buffers()
+            return
         if pool.swa_req_ring_size is None:
             core_attn.swa_out_cache_loc = pool.translate_loc_from_full_to_swa(
                 out_cache_loc
             ).to(torch.int32)
-        block_size = int(forward_batch.spec_info.draft_token_num)
         seq_lens_casual = self._dspark_seq_lens_casual(
             seq_lens=forward_batch.seq_lens, block_size=block_size
         )
