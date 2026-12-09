@@ -632,7 +632,6 @@ def filter_topk_usable(indexer, metadata, forward_batch) -> bool:
         and metadata.topk_backend.is_sgl_kernel()
         and not metadata.force_unfused_topk
         and metadata.topk_transform_method == TopkTransformMethod.RAGGED
-        and metadata.attn_metadata.topk_indices_offset is not None
         and not torch.cuda.is_current_stream_capturing()
     ):
         return False

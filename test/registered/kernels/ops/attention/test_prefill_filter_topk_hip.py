@@ -262,7 +262,6 @@ def test_mixed_batch_gate_and_chunk_rows(monkeypatch):
         topk_backend=SimpleNamespace(is_sgl_kernel=lambda: True),
         force_unfused_topk=False,
         topk_transform_method=TopkTransformMethod.RAGGED,
-        attn_metadata=SimpleNamespace(topk_indices_offset=torch.zeros(1)),
     )
 
     def usable(seq_lens, extend_lens):
