@@ -100,11 +100,10 @@ def _parse_embodiment(
     video = modalities["video"]
     state = modalities["state"]
     action = modalities["action"]
+    # Extra language keys are training-time paraphrases; inference reads the first.
     language_keys = modalities["language"]["modality_keys"]
-    if len(language_keys) != 1:
-        raise ValueError(
-            f"Embodiment {tag!r} must declare exactly one language key, got {language_keys}"
-        )
+    if not language_keys:
+        raise ValueError(f"Embodiment {tag!r} declares no language key")
     return Gr00tEmbodimentConfig(
         tag=tag,
         projector_index=projector_index,
@@ -208,6 +207,8 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
     shortest_image_edge: int | None = 256
     crop_fraction: float | None = 0.95
     letter_box_transform: bool = False
+    # False selects upstream's torchvision resize / center-crop recipe.
+    use_albumentations: bool = True
     formalize_language: bool = True
     use_percentiles: bool = True
     use_mean_std: bool = False
@@ -219,6 +220,16 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
     embodiments: dict[str, Gr00tEmbodimentConfig] = field(default_factory=dict)
     # Embodiment of requests that name none; None requires a single-embodiment checkpoint.
     default_embodiment_tag: str | None = None
+    # Width of each state / action key per embodiment tag, from statistics.json;
+    # empty until a checkpoint's statistics are loaded.
+    state_key_dims: dict[str, dict[str, int]] = field(default_factory=dict)
+    action_key_dims: dict[str, dict[str, int]] = field(default_factory=dict)
+
+    @property
+    def output_action_dim(self) -> int:
+        # Upper bound for the shared action postprocess stage; decoded actions
+        # are narrower and their width depends on the embodiment.
+        return self.action_dim
 
     def validate_server_args(self, server_args: Any) -> None:
         super().validate_server_args(server_args)
@@ -236,6 +247,7 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
                     "config.json",
                     "processor_config.json",
                     "embodiment_id.json",
+                    "statistics.json",
                 ],
                 revision=server_args.revision,
             )
@@ -255,6 +267,25 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
                 else {}
             ),
         )
+        statistics_path = root / "statistics.json"
+        if statistics_path.is_file():
+            self.load_statistics(
+                json.loads(statistics_path.read_text(encoding="utf-8"))
+            )
+
+    def load_statistics(self, statistics: dict[str, Any]) -> None:
+        """Record the width of every state and action key of the loaded embodiments."""
+        for tag, embodiment in self.embodiments.items():
+            if tag not in statistics:
+                raise ValueError(f"statistics.json has no entry for embodiment {tag!r}")
+            self.state_key_dims[tag] = {
+                key: len(statistics[tag]["state"][key]["mean"])
+                for key in embodiment.state_keys
+            }
+            self.action_key_dims[tag] = {
+                action.key: len(statistics[tag]["action"][action.key]["mean"])
+                for action in embodiment.action_keys
+            }
 
     def load_checkpoint_config(
         self,
@@ -343,6 +374,7 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
     def _load_processor_kwargs(self, kwargs: dict[str, Any]) -> None:
         for name in (
             "letter_box_transform",
+            "use_albumentations",
             "formalize_language",
             "use_percentiles",
             "use_mean_std",
@@ -410,19 +442,29 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
                 ),
                 "padded_state_dim": self.state_dim,
                 "default_embodiment_tag": self.default_embodiment_tag,
+                "observation_layout": {
+                    "video": "observation.video[<video_key>]: frames [H, W, 3] uint8, "
+                    "one per video_delta_indices entry, oldest first",
+                    "state": "observation.state[<state_key>]: float vector",
+                    "language": "input.task",
+                },
             },
             "output": {
                 "action_type": "continuous",
                 "action_horizon": self.action_horizon,
                 "padded_action_dim": self.action_dim,
                 "dtype": "float32",
+                "action_layout": "absolute actions, action_keys concatenated in order; "
+                "extras.action_keys gives each key's column range",
             },
             "embodiments": {
                 tag: {
                     "video_keys": list(embodiment.video_keys),
                     "video_delta_indices": list(embodiment.video_delta_indices),
                     "state_keys": list(embodiment.state_keys),
+                    "state_dims": self.state_key_dims.get(tag),
                     "action_keys": [action.key for action in embodiment.action_keys],
+                    "action_dims": self.action_key_dims.get(tag),
                     "action_horizon": embodiment.action_horizon,
                     "language_key": embodiment.language_key,
                 }

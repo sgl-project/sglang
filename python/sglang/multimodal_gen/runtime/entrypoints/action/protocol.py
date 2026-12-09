@@ -17,10 +17,14 @@ from PIL import Image
 from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.configs.sample.cosmos3 import Cosmos3SamplingParams
+from sglang.multimodal_gen.configs.sample.gr00t_n1d7 import Gr00tN1d7SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.action.cosmos3 import (
     build_cosmos3_action_sampling_params,
     cosmos3_action_metadata,
+)
+from sglang.multimodal_gen.runtime.entrypoints.action.gr00t_n1d7 import (
+    build_gr00t_n1d7_action_sampling_params,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
@@ -149,8 +153,20 @@ def _normalize_image_value(value: Any) -> Any:
     return value
 
 
+def _normalize_frame_stack(value: Any) -> Any:
+    """Frames of one named view: image payloads or ``frames.tolist()`` pixel lists."""
+    if isinstance(value, list):
+        return [_normalize_image_value(frame) for frame in value]
+    return value
+
+
 def _normalize_observation(observation: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(observation)
+    video = normalized.get("video")
+    if isinstance(video, dict):
+        normalized["video"] = {
+            name: _normalize_frame_stack(value) for name, value in video.items()
+        }
     images = normalized.get("images")
     if isinstance(images, dict):
         normalized["images"] = {
@@ -458,6 +474,12 @@ def build_action_sampling_params(
     server_args: ServerArgs,
 ) -> SamplingParams | ActionSamplingParams:
     sampling_params_cls = _resolve_action_sampling_params_cls(server_args)
+    if issubclass(sampling_params_cls, Gr00tN1d7SamplingParams):
+        return build_gr00t_n1d7_action_sampling_params(
+            payload,
+            _action_request_to_observation(payload),
+            server_args,
+        )
     if issubclass(sampling_params_cls, ActionSamplingParams):
         return _build_action_model_sampling_params(
             payload,

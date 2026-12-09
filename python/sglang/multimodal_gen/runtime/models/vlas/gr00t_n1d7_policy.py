@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: Apache-2.0
+"""GR00T N1.7 policy: truncated Qwen3-VL backbone plus the flow-matching action head."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import msgspec
+import torch
+from safetensors.torch import load_file
+from torch import nn
+
+from sglang.multimodal_gen.configs.pipeline_configs.gr00t_n1d7 import (
+    Gr00tN1d7PipelineConfig,
+)
+from sglang.multimodal_gen.runtime.loader.utils import (
+    finalize_loaded_model,
+    set_default_torch_dtype,
+    skip_init_modules,
+)
+from sglang.multimodal_gen.runtime.models.vlas.gr00t_n1d7_core import Gr00tActionHead
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.vla.gr00t_n1d7_processor import Gr00tModelInputs
+
+logger = init_logger(__name__)
+
+# Checkpoint key prefix of each module; the names below it match the module's own.
+_ACTION_HEAD_PREFIX = "action_head."
+_BACKBONE_PREFIX = "backbone.model.model."
+# The language-model head is never run: the action head reads hidden states.
+_UNUSED_PREFIXES = ("backbone.model.lm_head.",)
+
+_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+
+
+class Gr00tBackboneFeatures(msgspec.Struct):
+    # [B, S, backbone_embedding_dim]
+    features: torch.Tensor
+    # [B, S] bool; False on padding.
+    attention_mask: torch.Tensor
+    # [B, S] bool; True on image tokens.
+    image_mask: torch.Tensor
+
+
+def _build_backbone(*, backbone_dir: Path, num_layers: int) -> nn.Module:
+    from transformers import Qwen3VLConfig, Qwen3VLModel
+
+    backbone_config = Qwen3VLConfig.from_pretrained(str(backbone_dir))
+    # The checkpoint stores only the layers below the one the action head reads.
+    backbone_config.text_config.num_hidden_layers = num_layers
+    return Qwen3VLModel(backbone_config)
+
+
+def _split_checkpoint(
+    *, checkpoint_dir: Path, device: torch.device
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    shards = sorted(checkpoint_dir.glob("model-*.safetensors")) or sorted(
+        checkpoint_dir.glob("model.safetensors")
+    )
+    if not shards:
+        raise FileNotFoundError(f"No model*.safetensors under {checkpoint_dir}")
+    action_head_state, backbone_state, unknown = {}, {}, []
+    for shard in shards:
+        for key, tensor in load_file(str(shard), device=str(device)).items():
+            if key.startswith(_ACTION_HEAD_PREFIX):
+                action_head_state[key[len(_ACTION_HEAD_PREFIX) :]] = tensor
+            elif key.startswith(_BACKBONE_PREFIX):
+                backbone_state[key[len(_BACKBONE_PREFIX) :]] = tensor
+            elif not key.startswith(_UNUSED_PREFIXES):
+                unknown.append(key)
+    if unknown:
+        raise ValueError(
+            f"Unrecognized GR00T checkpoint keys, e.g. {sorted(unknown)[:5]}"
+        )
+    return action_head_state, backbone_state
+
+
+class Gr00tN1d7PolicyModel(nn.Module):
+    def __init__(
+        self,
+        *,
+        config: Gr00tN1d7PipelineConfig,
+        backbone: nn.Module,
+        action_head: Gr00tActionHead,
+    ):
+        super().__init__()
+        self.backbone = backbone
+        self.action_head = action_head
+        self.action_horizon = config.action_horizon
+        self.action_dim = config.action_dim
+        self.image_token_id = backbone.config.image_token_id
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        *,
+        checkpoint_dir: Path,
+        backbone_dir: Path,
+        config: Gr00tN1d7PipelineConfig,
+        device: torch.device,
+    ) -> Gr00tN1d7PolicyModel:
+        dtype = _DTYPES[config.materialize_dtype]
+        with set_default_torch_dtype(dtype), skip_init_modules():
+            backbone = _build_backbone(
+                backbone_dir=backbone_dir, num_layers=config.select_layer
+            )
+            action_head = Gr00tActionHead(config)
+        action_head_state, backbone_state = _split_checkpoint(
+            checkpoint_dir=checkpoint_dir, device=device
+        )
+        # assign=True adopts the tensors already on the device instead of copying them.
+        action_head.load_state_dict(action_head_state, strict=True, assign=True)
+        backbone.load_state_dict(backbone_state, strict=True, assign=True)
+        # The action head was trained on the last kept layer's output, before the
+        # language model's final norm (hidden_states[-1] of transformers 4.57).
+        backbone.language_model.norm = nn.Identity()
+        model = cls(config=config, backbone=backbone, action_head=action_head)
+        # Upstream casts the whole model, RoPE frequency buffers included, to the serving dtype.
+        model.to(device=device, dtype=dtype)
+        logger.info(
+            "Loaded GR00T N1.7 from %s: %d backbone and %d action head tensors, %s on %s",
+            checkpoint_dir,
+            len(backbone_state),
+            len(action_head_state),
+            dtype,
+            device,
+        )
+        return finalize_loaded_model(model)
+
+    @property
+    def device(self) -> torch.device:
+        return self.action_head.vlln.weight.device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.action_head.vlln.weight.dtype
+
+    @torch.no_grad()
+    def encode_backbone(self, inputs: Gr00tModelInputs) -> Gr00tBackboneFeatures:
+        input_ids = inputs.input_ids.to(self.device)
+        attention_mask = inputs.attention_mask.to(self.device)
+        outputs = self.backbone(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            pixel_values=inputs.pixel_values.to(self.device, dtype=self.dtype),
+            image_grid_thw=inputs.image_grid_thw.to(self.device),
+            mm_token_type_ids=inputs.mm_token_type_ids.to(self.device),
+        )
+        return Gr00tBackboneFeatures(
+            features=outputs.last_hidden_state,
+            attention_mask=attention_mask == 1,
+            image_mask=input_ids == self.image_token_id,
+        )
+
+    def sample_noise(self, *, seed: int) -> torch.Tensor:
+        """Initial action noise [1, action_horizon, action_dim], the same on every device."""
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        return torch.randn(
+            (1, self.action_horizon, self.action_dim),
+            generator=generator,
+            dtype=torch.float32,
+        )
+
+    @torch.no_grad()
+    def sample_actions(
+        self,
+        *,
+        inputs: Gr00tModelInputs,
+        backbone: Gr00tBackboneFeatures,
+        noise: torch.Tensor,
+        num_inference_steps: int,
+    ) -> torch.Tensor:
+        """Normalized actions [1, action_horizon, action_dim], float32."""
+        embodiment_id = torch.full(
+            (noise.shape[0],),
+            inputs.embodiment.projector_index,
+            dtype=torch.long,
+            device=self.device,
+        )
+        actions = self.action_head.sample_actions(
+            noise=noise.to(self.device, dtype=self.dtype),
+            backbone_features=backbone.features,
+            state=inputs.state.to(self.device, dtype=self.dtype),
+            embodiment_id=embodiment_id,
+            image_mask=backbone.image_mask,
+            backbone_attention_mask=backbone.attention_mask,
+            num_inference_steps=num_inference_steps,
+        )
+        return actions.float()

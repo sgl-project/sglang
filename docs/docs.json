@@ -1761,6 +1761,13 @@
                     ]
                   },
                   {
+                    "group": "NVIDIA",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/vla/NVIDIA/GR00T-N1.7"
+                    ]
+                  },
+                  {
                     "group": "OpenPI",
                     "pages": [
                       "cookbook/vla/OpenPI/Pi0.5"

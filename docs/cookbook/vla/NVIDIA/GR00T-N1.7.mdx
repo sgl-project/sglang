@@ -1,0 +1,162 @@
+---
+title: GR00T N1.7
+metatags:
+    description: "Deploy NVIDIA Isaac GR00T N1.7 diffusion Vision-Language-Action policies with SGLang's native multimodal_gen runtime."
+tag: dVLA
+---
+
+<div className="not-prose" style={{display: "flex", flexWrap: "wrap", gap: "6px", margin: "8px 0 30px"}}>
+  <span style={{display: "inline-block", padding: "4px 9px", borderRadius: "999px", background: "#eef2ff", color: "#3730a3", fontSize: "12px", fontWeight: 750}}>dVLA</span>
+  <span style={{display: "inline-block", padding: "4px 9px", borderRadius: "999px", background: "#eef2ff", color: "#3730a3", fontSize: "12px", fontWeight: 750}}>NVIDIA Isaac GR00T</span>
+  <span style={{display: "inline-block", padding: "4px 9px", borderRadius: "999px", background: "#eef2ff", color: "#3730a3", fontSize: "12px", fontWeight: 750}}>flow matching action</span>
+  <span style={{display: "inline-block", padding: "4px 9px", borderRadius: "999px", background: "#eef2ff", color: "#3730a3", fontSize: "12px", fontWeight: 750}}>multi-embodiment</span>
+</div>
+
+## 1. Model Introduction
+
+GR00T N1.7 is NVIDIA's open Vision-Language-Action (VLA) foundation model for generalist robots. It consumes one or more camera views (two frames each), a language instruction, and the robot's proprioceptive state, then returns a 40-step continuous action chunk.
+
+SGLang serves GR00T N1.7 through the native `multimodal_gen` runtime:
+
+- **Backbone**: the first 16 language-model layers of Cosmos-Reason2-2B (Qwen3-VL), with its vision tower. It encodes the images and the instruction once per request.
+- **Action head**: a 4-layer vision-language self-attention stack and a 32-layer DiT that alternates cross-attention between text and image tokens. State and action projections are selected per embodiment. The head integrates a flow-matching ODE for 4 Euler steps.
+- **Decoding**: actions are unnormalized with the checkpoint's `statistics.json`, and relative actions (end-effector poses and joints) are converted to absolute targets anchored on the request's state.
+
+One checkpoint serves several embodiments; every request names one with `embodiment_tag`. `nvidia/GR00T-N1.7-3B` carries:
+
+| Embodiment tag | Camera views | Frame offsets | State dim | Action dim |
+| --- | --- | --- | ---: | ---: |
+| `oxe_droid_relative_eef_relative_joint` | `exterior_image_1_left`, `wrist_image_left` | -15, 0 | 17 | 17 |
+| `real_g1_relative_eef_relative_joints` | `ego_view` | -20, 0 | 49 | 53 |
+| `real_r1_pro_sharpa_relative_eef` (also `_human`) | `ego_view_res320x240_freq20`, `left_wrist_view_res320x240_freq20`, `right_wrist_view_res320x240_freq20` | -20, 0 | 62 | 62 |
+| `real_r1_pro_sharpa_relative_eef_mecka` (also `_maxinsights`) | `ego_view_cropratio_res320x240_freq30` | -30, 0 | 62 | 62 |
+| `xdof_relative_eef_relative_joint` (also `_subtask`) | `top_camera-images-rgb_320_240`, `left_camera-images-rgb_320_240`, `right_camera-images-rgb_320_240` | -30, 0 | 14 | 14 |
+
+`GET /v1/actions/metadata` returns the exact video, state, and action keys of every embodiment of the served checkpoint, with the width of each key.
+
+References:
+
+- [Isaac GR00T](https://github.com/NVIDIA/Isaac-GR00T)
+- [nvidia/GR00T-N1.7-3B](https://huggingface.co/nvidia/GR00T-N1.7-3B)
+
+## 2. Installation
+
+```bash Command
+git clone https://github.com/sgl-project/sglang.git
+cd sglang
+pip install -e "python[diffusion]"
+```
+
+For general environment setup, see the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation).
+
+The checkpoint holds all the weights, but the tokenizer, image processor, and backbone config come from the gated [nvidia/Cosmos-Reason2-2B](https://huggingface.co/nvidia/Cosmos-Reason2-2B) repository. Accept its terms and run `hf auth login` on the serving host before the first start; only its `*.json` and `*.txt` files are downloaded. To serve without Hub access, point `--component-paths backbone=<dir>` at a local copy of those files.
+
+## 3. Model Deployment
+
+```bash Command
+sglang serve nvidia/GR00T-N1.7-3B \
+  --model-type diffusion \
+  --host 127.0.0.1 \
+  --port 30000
+```
+
+The model runs on one GPU in bf16 and needs about 8 GB of GPU memory. Fine-tuned GR00T N1.7 checkpoints in the same layout (`config.json`, `processor_config.json`, `statistics.json`, `embodiment_id.json`, safetensors weights) are served the same way; pass `--pipeline-class-name Gr00tN1d7Pipeline` when a local directory name contains neither `gr00t-n1.7` nor `gr00t_n1d7`.
+
+The server runs one synthetic forward at startup, so the first robot request does not pay one-time GPU setup. Requests are served one at a time; the pipeline does not run across several GPUs or in disaggregated mode.
+
+### 3.1 Action Request Schema
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `input.task` or `input.prompt` | string | Language instruction. |
+| `input.observation.video` | object | Map from video key to the frames of that view, oldest first. Each view needs one frame per frame offset of the embodiment (two for the public checkpoints: the past frame and the current one). A frame is an `[H, W, 3]` uint8 array or an image payload (`{"b64_json": ...}`). |
+| `input.observation.state` | object | Map from state key to its raw (unnormalized) float vector. |
+| `input.observation.noise` | array, optional | Initial action noise, `[40, 132]`. Use this for deterministic debugging. |
+| `parameters.embodiment_tag` | string | Embodiment of this request. Optional only when the checkpoint has a single embodiment. |
+| `parameters.num_inference_steps` | integer, optional | Flow-matching steps. Defaults to the checkpoint's value, `4`. |
+| `parameters.seed` | integer, optional | Seed of the initial action noise. |
+| `runtime.return_timing` | boolean, optional | Return per-stage timings. Defaults to `true`. |
+| `runtime.output_format` | `"list"` or `"numpy"`, optional | Defaults to `"list"`. |
+
+The response holds absolute actions with shape `[40, action_dim]`: the embodiment's action keys concatenated in order. `extras.action_keys` maps each key to its `[start, end)` column range. Requests with an unknown embodiment, a missing view or state key, a wrong frame count, or a wrong state width are rejected with HTTP 400.
+
+Camera frames are resized on the server (shortest edge to 256, 95% center crop). Send frames at the resolution the embodiment was trained on where possible, for example 320x240 for the tags above.
+
+## 4. API Usage
+
+```python Example
+import numpy as np
+import requests
+
+frame = np.zeros((240, 320, 3), dtype=np.uint8)
+payload = {
+    "input": {
+        "task": "Pick up the red block and place it in the bowl.",
+        "observation": {
+            "video": {
+                # [frame 15 steps ago, current frame]
+                "exterior_image_1_left": [frame.tolist(), frame.tolist()],
+                "wrist_image_left": [frame.tolist(), frame.tolist()],
+            },
+            "state": {
+                # xyz + rot6d (first two rows of the rotation matrix)
+                "eef_9d": [0.4, 0.0, 0.3, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                "gripper_position": [0.0],
+                "joint_position": [0.0] * 7,
+            },
+        },
+    },
+    "parameters": {"embodiment_tag": "oxe_droid_relative_eef_relative_joint"},
+}
+
+response = requests.post(
+    "http://127.0.0.1:30000/v1/actions/generations", json=payload, timeout=60
+)
+response.raise_for_status()
+data = response.json()
+
+actions = np.asarray(data["data"][0]["action"]["values"])  # [40, 17]
+for key, (start, end) in data["extras"]["action_keys"].items():
+    print(key, actions[:, start:end].shape)
+print(data["timings"])
+```
+
+Nested pixel lists are convenient but large. Robot clients should send PNG/JPEG payloads (`{"b64_json": ...}`) or use msgpack with numpy arrays, either on the same endpoint with `Content-Type: application/msgpack` or over the `/v1/actions/realtime` websocket. See the [action API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension).
+
+The Python API takes the same fields:
+
+```python Example
+from sglang.multimodal_gen import DiffGenerator
+
+generator = DiffGenerator.from_pretrained(model_path="nvidia/GR00T-N1.7-3B")
+output = generator.generate_action(
+    {
+        "prompt": "Pick up the red block and place it in the bowl.",
+        "embodiment_tag": "oxe_droid_relative_eef_relative_joint",
+        "observation": payload["input"]["observation"],
+        "output_format": "numpy",
+    }
+)
+print(output["actions"].shape, output["extras"]["action_keys"])
+```
+
+## 5. Accuracy and Latency
+
+Measured on one RTX PRO 6000 Blackwell against the Isaac GR00T reference (commit `708617f`, bf16) with the same DROID observation, prompt, and seed-0 noise:
+
+| Output | Relative L2 error vs reference |
+| --- | ---: |
+| `eef_9d` | 0.5% |
+| `joint_position` | 0.4% |
+| `gripper_position` | 4.7% (0.5% when SGLang runs in fp32) |
+
+Tokens, image grids, and the action decoding match the reference exactly; the remaining difference comes from bf16 rounding inside the networks.
+
+A warm request with two 320x240 views takes about 45 ms in the pipeline: 4-6 ms preprocessing, 18 ms backbone, 20 ms for the 4 denoising steps, under 1 ms decoding.
+
+## 6. Limitations
+
+- One observation per request; no dynamic batching.
+- Real-time chunking (inpainting from a previous action chunk) is not implemented.
+- Relative end-effector actions are supported in the `XYZ_ROT6D` and `XYZ_ROTVEC` formats, not the homogeneous-matrix format.
+- The OpenPI-compatible websocket (`/openpi/policy`) is not available for this model.
