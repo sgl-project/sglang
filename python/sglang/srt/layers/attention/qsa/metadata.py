@@ -74,6 +74,8 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     compress_ratio: int
     block_topk: int
     req_pool_indices: Optional[torch.Tensor] = None
+    # Physical request-unit IDs for pending storage; raw rows remain above.
+    pending_ring_indices: Optional[torch.Tensor] = None
     # Parallel per-group arrays for the groups compressed this forward:
     # slot, sequence-local group-end position, and owning metadata row.
     # The first member's token row in this forward's packed tensors is extend only,
@@ -199,7 +201,7 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
                 f"lengths: table_rows={self.token_slot_table.shape[0]}, "
                 f"rows={num_rows}"
             )
-        compressed_cache = pool.get_qsa_compressed_k_buffer(layer_id).reshape(
+        compressed_cache = pool.get_qsa_compressed_k_buffer(layer_id).view(
             -1,
             pool.qsa_compressed_page_size,
             pool.qsa_index_kv_heads,
