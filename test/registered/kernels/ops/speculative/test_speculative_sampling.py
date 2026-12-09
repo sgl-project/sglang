@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
 from sglang.srt.speculative.eagle_utils import _apply_joint_top_k_top_p
 from sglang.srt.speculative.spec_sampling_mask import build_tree_sampling_mask
@@ -251,11 +252,10 @@ def joint_top_k_top_p_case(request):
     )
     sampling_info = SimpleNamespace(
         temperatures=torch.ones((1, 1), device="cuda"),
-        need_top_k_sampling=True,
-        need_top_p_sampling=True,
-        need_min_p_sampling=False,
+        facts=SamplingFacts(need_top_k=True, need_top_p=True),
         top_ks=torch.tensor([4], dtype=torch.int32, device="cuda"),
         top_ps=torch.tensor([0.82], device="cuda"),
+        sampling_seeds=None,
     )
     expected_probs = torch.zeros_like(original_probs)
     expected_probs[0, :4] = original_probs[0, :4] / original_probs[0, :4].sum()

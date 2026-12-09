@@ -22,6 +22,14 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
     loaded. Read completion, failure coordination and scheduling stay outside.
     """
 
+    @classmethod
+    def build(cls, device_pool, tp_group, attn_tp_group, *, kv_sharded: bool):
+        if kv_sharded:
+            # Shard ranks own different pages, so each attention-TP group
+            # needs its own reader even without attention DP.
+            tp_group, attn_tp_group = attn_tp_group, None
+        return super().build(device_pool, tp_group, attn_tp_group)
+
     def __init__(self, pool_group, group, src_global_rank):
         if not pool_group.rank_replicated:
             raise ValueError("Linker broadcasts require rank-replicated pools.")
@@ -52,6 +60,7 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
             group,
             src_global_rank,
         )
+        self.is_src = torch.distributed.get_rank(group) == 0
         # A physical page cannot be split into smaller rows by _bcast_layer.
         max_row_bytes = max(
             buf.shape[1]
@@ -73,13 +82,19 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
 
     def broadcast_loaded_layer(self, layer_id, prepared):
         for name, pool in self.pools.items():
-            layer = pool.layer_mapping.get(layer_id)
-            if layer is None or name not in prepared:
+            mapped = pool.layer_mapping.get(layer_id)
+            if mapped is None or name not in prepared:
                 continue
             indices, _ = prepared[name]
             if indices.is_cuda:
                 indices.record_stream(device_module.current_stream())
-            for buffers in self.buffers[name]:
-                self._bcast_layer(
-                    buffers, self.kv_staging, indices, buffers[layer].shape[1], layer
-                )
+            # A packed draft maps extra buffers onto a target layer.
+            for index in [mapped] if isinstance(mapped, int) else mapped:
+                for buffers in self.buffers[name]:
+                    self._bcast_layer(
+                        buffers,
+                        self.kv_staging,
+                        indices,
+                        buffers[index].shape[1],
+                        index,
+                    )

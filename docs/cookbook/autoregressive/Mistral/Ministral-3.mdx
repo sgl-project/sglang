@@ -2,6 +2,7 @@
 title: Ministral-3
 metatags:
     description: "Deploy Mistral 3 with SGLang - deployment configurations and usage patterns for Mistral's latest model."
+modalities: [text]
 ---
 
 import { Ministral3Deployment } from '/src/snippets/autoregressive/ministral-3-deployment.jsx';

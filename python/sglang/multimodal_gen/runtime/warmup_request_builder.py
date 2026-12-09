@@ -351,7 +351,7 @@ def lighten_warmup_req(server_args: ServerArgs, req: Req) -> Req | None:
     cutting them leaves the spatial kernels at their serving shape.
     """
     params = req.sampling_params
-    if params is None:
+    if params is None or not params.supports_warmup_lightening:
         return None
 
     # Explicit Nomas events must span exactly num_frames.
@@ -438,7 +438,7 @@ def _apply_warmup_frame_contract(
     Warmup requests skip ``SamplingParams._adjust``, so the cap must run the
     model frame contract itself -- without this, e.g. LongLive2's capped 17
     frames map to 5 latent frames (not divisible by its 8-frame causal block)
-    and every server warmup fails silently under fail-open. Pipelines that
+    and server warmup fails. Pipelines that
     align frames to ``num_gpus`` (rather than sharding the sequence dim) get
     the same latent alignment real requests get.
     """

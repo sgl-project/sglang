@@ -15,6 +15,10 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.post_training import RLRolloutArgs
+from sglang.multimodal_gen.configs.sample.lora import (
+    LoRAAdapterRequest,
+    normalize_request_lora,
+)
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.utils.argparse import StoreBoolean
@@ -124,6 +128,97 @@ def resolve_skip_softmax_params(
     return SkipSoftmaxParams(float(threshold), start_step)
 
 
+@dataclass(frozen=True)
+class StepPrecision:
+    """A request's per-step precision: which steps run high, and what switches.
+
+    On the high-precision steps attention runs ``high_precision_attention``
+    (the request's backend when None) and, with ``high_precision_linear``, FP8
+    linears dequantize their weights for a 16-bit GEMM; the other steps run
+    ``low_precision_attention`` (the request's backend when None).
+    """
+
+    first: int
+    last: int
+    steps: frozenset[int]
+    low_precision_attention: str | None
+    high_precision_attention: str | None
+    high_precision_linear: bool
+
+    def is_high_precision(self, step: int, num_steps: int) -> bool:
+        return step < self.first or step >= num_steps - self.last or step in self.steps
+
+
+def _parse_step_set(spec: Any) -> frozenset[int]:
+    """[0, 1, 48] or "0-1,48" -> frozenset({0, 1, 48})."""
+    if isinstance(spec, str):
+        steps = set()
+        for part in filter(None, (p.strip() for p in spec.split(","))):
+            low, _, high = part.partition("-")
+            steps.update(range(int(low), int(high or low) + 1))
+        return frozenset(steps)
+    if isinstance(spec, (list, tuple)) and all(
+        isinstance(s, int) and not isinstance(s, bool) for s in spec
+    ):
+        return frozenset(spec)
+    raise ValueError(
+        "step_precision.high_precision_steps must be {'first': n, 'last': m}, a "
+        f"list of step indices or a range string like '0-1,48-49'; got {spec!r}"
+    )
+
+
+def resolve_step_precision(params: dict[str, Any] | None) -> StepPrecision | None:
+    if params is None:
+        return None
+    if not isinstance(params, dict):
+        raise ValueError(f"step_precision must be a dict, got {params!r}")
+    valid_keys = {
+        "high_precision_steps",
+        "low_precision_attention",
+        "high_precision_attention",
+        "high_precision_linear",
+    }
+    unknown = sorted(set(params) - valid_keys)
+    if unknown:
+        raise ValueError(
+            f"Unknown step_precision keys: {unknown}. Valid keys: {sorted(valid_keys)}."
+        )
+    spec = params.get("high_precision_steps")
+    first = last = 0
+    steps = frozenset()
+    if isinstance(spec, dict):
+        if not spec or set(spec) - {"first", "last"}:
+            raise ValueError(
+                "step_precision.high_precision_steps takes 'first' and/or 'last'"
+            )
+        first, last = spec.get("first", 0), spec.get("last", 0)
+    else:
+        steps = _parse_step_set(spec)
+    if any(
+        isinstance(n, bool) or not isinstance(n, int) or n < 0
+        for n in (first, last, *steps)
+    ):
+        raise ValueError(
+            "step_precision.high_precision_steps holds non-negative step counts "
+            f"and indices, got {spec!r}"
+        )
+    attention = {}
+    for key in ("low_precision_attention", "high_precision_attention"):
+        name = params.get(key)
+        if name is not None and not isinstance(name, str):
+            raise ValueError(f"step_precision.{key} must be a backend name")
+        attention[key] = name
+    linear = params.get("high_precision_linear", False)
+    if not isinstance(linear, bool):
+        raise ValueError("step_precision.high_precision_linear must be a bool")
+    if not linear and not any(attention.values()):
+        raise ValueError(
+            "step_precision switches nothing: set low_precision_attention, "
+            "high_precision_attention or high_precision_linear"
+        )
+    return StepPrecision(first, last, steps, high_precision_linear=linear, **attention)
+
+
 def normalize_quality(quality: str) -> str:
     """Return the canonical quality level for ``quality``, resolving aliases."""
     level = QUALITY_ALIASES.get(quality, quality)
@@ -211,6 +306,23 @@ def align_num_frames_for_num_gpus(
         # temporal scale factor
         return (new_latent_num_frames - 1) * temporal_scale_factor + 1
     return new_latent_num_frames
+
+
+def _floor_to_multiple(size: int, multiple: int) -> int:
+    return max(multiple, size // multiple * multiple)
+
+
+def _round_down_request_size(
+    *, width: int | None, height: int | None, multiple: int
+) -> tuple[int, int] | None:
+    """Round a request size down to ``multiple``; None leaves it unchanged.
+
+    A missing or non-positive side is never rounded up, so request validation still
+    rejects it.
+    """
+    if width is None or height is None or width <= 0 or height <= 0:
+        return None
+    return _floor_to_multiple(width, multiple), _floor_to_multiple(height, multiple)
 
 
 # Arbitrary upper bounds; upscaling_scale squares the pixel count.
@@ -311,6 +423,15 @@ class SamplingParams:
     #
     # It intentionally participates in the dynamic-batch signature.
     quality: str = "lossless"
+    # Which network decodes the final latents: "full" (the model's VAE) or
+    # "light", the lightweight decoder the server loaded with
+    # --light-decoder-path. "light" changes the output and is never implied by
+    # a quality level; None takes the server's --default-vae-decoder.
+    vae_decoder: str | None = None
+    # Send a preview every N denoising steps, decoded from the denoised
+    # estimate by the light decoder (0: none). Previews leave the output
+    # unchanged; the video API serves the latest one while the job runs.
+    preview_interval: int = 0
 
     # Frame interpolation
     enable_frame_interpolation: bool = False
@@ -329,6 +450,10 @@ class SamplingParams:
 
     # Batch info
     num_outputs_per_prompt: int = 1
+    # Admission only: this request may share a scheduler batch with other requests.
+    allow_dynamic_batching: bool | None = field(
+        default=None, metadata={"batch_sig_exclude": True}
+    )
     seed: int | list[int] = field(default=42, metadata={"batch_sig_exclude": True})
     generator_device: str | None = None  # None means use the pipeline/model default
 
@@ -349,6 +474,13 @@ class SamplingParams:
     # A prompt-free pipeline (e.g. a text-free SR / video-to-video DiT) sets this to
     # ``True`` so the multipart video-generation route does not require ``prompt``.
     prompt_optional: ClassVar[bool] = False
+    # False when a smaller frame count or resolution fails this type's validation,
+    # so warmup probes keep their shape instead of being halved.
+    supports_warmup_lightening: ClassVar[bool] = True
+
+    # A model whose pipeline rejects sizes off its grid names itself here (for the
+    # warning) and overrides _request_size_multiple; None means no alignment rule.
+    _request_size_model_name: ClassVar[str | None] = None
 
     height: int | None = None
     width: int | None = None
@@ -389,15 +521,30 @@ class SamplingParams:
     # Valid keys: CACHE_DIT_REQUEST_PARAM_KEYS in cache_dit_integration.py.
     cache_dit_params: dict[str, Any] | None = None
 
+    # LoRA adapters for this request (see configs/sample/lora.py). None uses
+    # the server's LoRA state; a list replaces it for this request only.
+    lora: tuple[LoRAAdapterRequest, ...] | None = None
+
     # Per-request DiT attention backend ("fa", "torch_sdpa", "sage_attn",
-    # "sage_attn_3"; sage is lossy). Incompatible server settings reject the
-    # request; see DenoisingStage._maybe_override_attention_backend.
+    # "sage_attn_3", "fp8_fa_sm120"; the last three are lossy). Incompatible
+    # server settings reject the request; see
+    # DenoisingStage._maybe_override_attention_backend.
     attention_backend_override: str | None = None
 
     # Request-scoped BLASST/Skip-Softmax sparse attention. This is an explicit
     # lossy opt-in; compatible self-attention layers are dispatched through
     # FlashInfer while cross-attention remains on its normal backend.
     skip_softmax_params: dict[str, Any] | None = None
+
+    # Per-step precision for quality="high" (StepPrecision): e.g. the first and
+    # last steps on 16-bit attention and the rest on a quantized backend. None
+    # takes the model's pipeline_config.high_quality_step_precision.
+    step_precision: dict[str, Any] | None = None
+
+    # "fp8": carry the Ulysses all-to-alls of dense 16-bit attention in E4M3,
+    # one FP32 scale per token and head (about half the bytes). An explicit
+    # lossy opt-in for PCIe and multi-node groups; not with quality="exact".
+    ulysses_comm_quantization: str | None = None
 
     # Spectrum parameters
     enable_spectrum: bool = False
@@ -570,6 +717,12 @@ class SamplingParams:
         return None
 
     @classmethod
+    def default_image_generator_device(cls) -> str | None:
+        """Return a model-owned image API generator device when the request omits it."""
+
+        return None
+
+    @classmethod
     def lower_video_request_kwargs(
         cls,
         request: Any,
@@ -597,7 +750,36 @@ class SamplingParams:
         self, req: Any, server_args: Any
     ) -> None:
         """Resolve model-specific facts for one synthetic warmup request."""
-        del req, server_args
+        del req
+        if self._request_size_model_name is not None:
+            # Warmup overwrites the dimensions after _adjust has run.
+            self._align_request_size(server_args.pipeline_config)
+
+    def _request_size_multiple(self, pipeline_config: Any) -> int | None:
+        """The grid request sizes round down to, or None to leave them as is."""
+        del pipeline_config
+        return None
+
+    def _align_request_size(self, pipeline_config: Any) -> None:
+        multiple = self._request_size_multiple(pipeline_config)
+        if multiple is None:
+            return
+        requested_size = (self.width, self.height)
+        aligned_size = _round_down_request_size(
+            width=self.width, height=self.height, multiple=multiple
+        )
+        if aligned_size is None:
+            return
+        self.width, self.height = aligned_size
+        if aligned_size != requested_size:
+            logger.warning(
+                "%s requires dimensions divisible by %s; adjusted requested "
+                "resolution from %sx%s to %sx%s",
+                self._request_size_model_name,
+                multiple,
+                *requested_size,
+                *aligned_size,
+            )
 
     def request_task(self) -> str | None:
         """Task name that ``--request-time-limit TASK=SECONDS`` matches, or None
@@ -650,8 +832,40 @@ class SamplingParams:
             )
 
         self.quality = normalize_quality(self.quality)
+        self.lora = normalize_request_lora(self.lora)
+        if self.vae_decoder not in (None, "full", "light"):
+            raise ValueError(
+                f'vae_decoder must be "full" or "light", got {self.vae_decoder!r}'
+            )
+        if (
+            isinstance(self.preview_interval, bool)
+            or not isinstance(self.preview_interval, int)
+            or self.preview_interval < 0
+        ):
+            raise ValueError(
+                "preview_interval must be a non-negative int, "
+                f"got {self.preview_interval!r}"
+            )
+
+        if self.allow_dynamic_batching is not None and not isinstance(
+            self.allow_dynamic_batching, bool
+        ):
+            raise ValueError("allow_dynamic_batching must be a boolean")
 
         resolve_skip_softmax_params(self.skip_softmax_params)
+        if resolve_step_precision(self.step_precision) and self.quality != "high":
+            raise ValueError(
+                "step_precision changes precision per step and needs quality='high'"
+            )
+        if self.ulysses_comm_quantization not in (None, "fp8"):
+            raise ValueError(
+                "ulysses_comm_quantization must be None or 'fp8', got "
+                f"{self.ulysses_comm_quantization!r}"
+            )
+        if self.ulysses_comm_quantization is not None and self.quality == "exact":
+            raise ValueError(
+                "ulysses_comm_quantization is lossy and cannot run with quality='exact'"
+            )
 
         # These are always required to be sane regardless of pipeline.
         if (
@@ -888,6 +1102,18 @@ class SamplingParams:
 
         if task_type.is_visual_gen():
             self._adjust_visual_fields(server_args, pipeline_config)
+            self._adjust_vae_decoder(pipeline_config)
+
+    def _adjust_vae_decoder(self, pipeline_config):
+        if self.vae_decoder is None:
+            self.vae_decoder = getattr(pipeline_config, "default_vae_decoder", "full")
+        if (self.vae_decoder == "light" or self.preview_interval) and not getattr(
+            pipeline_config, "light_decoder_path", None
+        ):
+            raise ValueError(
+                'vae_decoder="light" and previews need a light decoder; start '
+                "the server with --light-decoder-path"
+            )
 
     def _adjust_output_path(self, server_args):
         if self.output_path is None:
@@ -1019,6 +1245,9 @@ class SamplingParams:
 
         if not server_args.comfyui_mode:
             self._set_output_file_name()
+
+        # After the output name, which hashes the requested size.
+        self._align_request_size(pipeline_config)
 
     @classmethod
     def from_pretrained(cls, model_path: str, **kwargs) -> "SamplingParams":
@@ -1167,6 +1396,15 @@ class SamplingParams:
         add_argument(
             "--attention-backend-override",
             type=str,
+        )
+        add_argument(
+            "--step-precision",
+            type=json.loads,
+        )
+        add_argument(
+            "--ulysses-comm-quantization",
+            type=str,
+            choices=["fp8"],
         )
         add_argument(
             "--enable-spectrum",
@@ -1351,6 +1589,17 @@ class SamplingParams:
                 "also enable model-owned approximate paths. 'extra-high' is "
                 "accepted as the former name of 'lossless'. Support and "
                 "validated deployment constraints are model-specific."
+            ),
+        )
+        add_argument(
+            "--vae-decoder",
+            type=str,
+            choices=["full", "light"],
+            help=(
+                "Decoder for the final latents: 'full' runs the model's VAE; "
+                "'light' runs the lightweight decoder loaded with "
+                "--light-decoder-path, cheaper but approximate. Unset takes "
+                "--default-vae-decoder."
             ),
         )
         add_argument(

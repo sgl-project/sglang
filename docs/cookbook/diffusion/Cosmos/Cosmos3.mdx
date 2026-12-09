@@ -3,6 +3,8 @@ title: Cosmos3
 description: "Serve NVIDIA Cosmos3 image, video, sound, and action generation with SGLang Diffusion."
 metatags:
     description: "Serve NVIDIA Cosmos3 image, video, sound, and action generation with SGLang Diffusion."
+modalities: [image, video, audio, action]
+use_cases: [robotics]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
@@ -86,7 +88,9 @@ sglang serve \
 With `--performance-mode auto`, Cosmos3 Nano keeps its DiT and VAE resident
 when every selected GPU has at least 90 GiB available at startup. Other
 Cosmos3 checkpoints use a 120 GiB threshold. Below the applicable threshold,
-auto mode retains the conservative DiT component-offload policy. Cosmos3 runs
+auto mode retains the conservative DiT component-offload policy, except that
+Nano streams its DiT layer by layer when it needs more than 80% of the free
+memory (below about 35 GiB available on one GPU in BF16). Cosmos3 runs
 one DiT per pipeline, so component offload above the threshold only pays to
 copy the weights out to host memory and back on every request. Serve
 `Cosmos3-Super` across multiple GPUs as shown below so each rank holds a shard
@@ -180,10 +184,25 @@ supports Ulysses without TP or Ring; Sim-Auto supports TP and Ulysses subject to
 the checkpoint's query/KV head divisibility, but not Ring or CFG parallelism.
 Causal pipelines use the exported fixed-step schedule and require guidance `1.0`.
 
+At the default `quality="lossless"`, Sim-Auto computes each chunk's control tokens
+once and reuses them in the chunk's later forwards, and Transfer-Auto, Sim-Auto,
+Sim-Transfer and Bimanual decode with the fused VAE normalization kernel. Send
+`quality="exact"` to turn both off.
+
 Use `--component-residency` for memory-constrained deployments. Joint checkpoints
 register `lidar_encoder` and `lidar_decoder` separately from the camera `vae`.
 Bimanual overlaps causal VAE decode only when the VAE is resident; offloaded VAEs
-use the final serial decode stage. The causal pipelines default to `history_mode: auto`,
+use the final serial decode stage. While it overlaps, a request that only saves its
+video also encodes the MP4 during the rollout.
+Sim-Transfer starts decoding the control clip ahead of prompt encoding and
+overlaps causal VAE encoding with decoding when conditioning reuse is inactive
+(such as on multi-rank deployments or when the conditioning cache is disabled).
+On single-rank deployments (`world_size == 1`) with the conditioning cache
+enabled, repeated clips with identical consumed frames and fit parameters reuse
+cached control posteriors. A request that only saves its video also encodes
+the MP4 during the VAE decode, unless it sets `show_control_condition` or
+`transfer_output_size="original"`.
+The causal pipelines default to `history_mode: auto`,
 which follows the export's training K/V window: a sliding cache over the artifact's
 `window_frames` and `sink_frames` when the export records `kv_cache_inference_size`, the
 whole clip otherwise; frustum retrieval needs `history_mode: full`. History-window
