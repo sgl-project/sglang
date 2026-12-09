@@ -44,6 +44,7 @@ _LPLB_SUPPORTED_MODEL_ARCHS: frozenset[str] = frozenset(
         "DeepseekV2ForCausalLM",
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",
+        "DeepseekV4ForCausalLM",
         "MistralLarge3ForCausalLM",
         "MistralLarge3ForCausalLMEagle",
         "Glm4MoeLiteForCausalLM",
@@ -77,6 +78,43 @@ def set_global_lplb_solver(layer_id: int, solver: LPLBSolver):
 def clear_global_lplb_solvers():
 
     get_resources().lplb_solvers.clear()
+
+
+def _count_local_logical_experts(
+    topk_ids: torch.Tensor,
+    num_logical: int,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Per-logical-expert token counts from router output, padded rows dropped.
+
+    Padded rows must not enter the LP counts: a -1 padding sentinel (the
+    moe_fused_gate / route_warp contract on rows past num_token_non_padded)
+    would crash scatter_add with a device-side assert, and stale in-range
+    ids (routers without a padding bound) would fabricate a phantom hot
+    expert. Rows past num_token_non_padded are masked to -1 first, then
+    every negative id is rerouted to a dummy tail slot of a
+    (num_logical + 1) buffer whose tail is sliced off. Pure device ops,
+    async, static shapes — no host sync, so CUDA-graph capture stays valid
+    (the same property that made scatter_add replace a nonzero()-based
+    mask here).
+    """
+    ids = topk_ids.to(torch.int64)
+    if num_token_non_padded is not None:
+        rows = torch.arange(
+            ids.shape[0], dtype=num_token_non_padded.dtype, device=ids.device
+        )
+        ids = ids.masked_fill((rows >= num_token_non_padded).unsqueeze(1), -1)
+    ids = torch.where(ids >= 0, ids, num_logical)
+    local_counts = torch.zeros(
+        num_logical + 1, dtype=torch.int32, device=topk_ids.device
+    )
+    flat_ids = ids.reshape(-1)
+    local_counts.scatter_add_(
+        0,
+        flat_ids,
+        torch.ones_like(flat_ids, dtype=torch.int32),
+    )
+    return local_counts[:num_logical]
 
 
 class LPLBSolver:
@@ -217,7 +255,11 @@ class LPLBSolver:
             log2phy.shape, dtype=torch.float32, device=device
         )
 
-    def solve(self, topk_ids: torch.Tensor) -> torch.Tensor:
+    def solve(
+        self,
+        topk_ids: torch.Tensor,
+        num_token_non_padded: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """
         Full LPLB pipeline: count -> all-reduce -> LP solve -> return log2phy_prob.
 
@@ -231,25 +273,23 @@ class LPLBSolver:
         Args:
             topk_ids: (num_tokens, topk) int32 tensor of logical expert IDs.
                       Can be empty (shape (0, topk)) for idle ranks.
+                      Padded rows may hold -1 (the router's padding sentinel)
+                      or stale ids; both are dropped from the counts.
+            num_token_non_padded: optional (1,) tensor bounding the real
+                      rows; rows past it are dropped even when they hold
+                      stale in-range ids.
 
         Returns:
             log2phy_prob: (num_logical, max_copies) float32 probability tensor.
         """
         device = topk_ids.device
 
-        # Step 1: Count local tokens per logical expert.
-        # topk_ids comes from the router and is by construction in
-        # [0, num_logical), so we can scatter_add directly without filtering.
-        # Boolean masking + numel() (the previous defensive form) forced a
-        # GPU->host sync on every forward pass via aten::nonzero and a
-        # tensor-shape read; scatter_add on the flattened tensor is async
-        # and a no-op when topk_ids is empty (DP-attention idle rank case).
-        local_counts = torch.zeros(self.num_logical, dtype=torch.int32, device=device)
-        flat_ids = topk_ids.flatten()
-        local_counts.scatter_add_(
-            0,
-            flat_ids.long(),
-            torch.ones_like(flat_ids, dtype=torch.int32),
+        # Step 1: Count local tokens per logical expert (padded rows dropped;
+        # see _count_local_logical_experts). scatter_add on the flattened
+        # tensor is async and a no-op when topk_ids is empty (DP-attention
+        # idle rank case), so idle ranks still reach the all-reduce.
+        local_counts = _count_local_logical_experts(
+            topk_ids, self.num_logical, num_token_non_padded
         )
 
         # Step 2: All-reduce to get global counts across all EP ranks.

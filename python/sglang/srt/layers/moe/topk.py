@@ -2703,7 +2703,8 @@ def _post_process_topk_ids(
                 else topk_ids
             )
             log2phy_prob = solve_lplb_prob(
-                lp_routed_ids, expert_location_dispatch_info, layer_id
+                lp_routed_ids, expert_location_dispatch_info, layer_id,
+                num_token_non_padded,
             )
 
         if log2phy_prob is not None:

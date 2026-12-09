@@ -104,6 +104,11 @@ def dispatch_probability_torch_reference(
         f"random_vals must be shape ({n},), got {tuple(random_vals.shape)}"
     )
 
+    # Router padding sentinel passes through unchanged (see the CUDA
+    # kernel's logical_id < 0 guard); it must not index log2phy_map.
+    is_padding = flat_ids < 0
+    flat_ids = torch.where(is_padding, torch.zeros_like(flat_ids), flat_ids)
+
     # Gather per-row probabilities and physical maps.
     probs = log2phy_prob[flat_ids]  # (N, max_copies), float32
     maps = log2phy_map[flat_ids]  # (N, max_copies), same int dtype as input
@@ -122,4 +127,5 @@ def dispatch_probability_torch_reference(
     chosen = (cum <= u).sum(dim=-1).clamp(max=max_copies - 1)  # (N,)
 
     out = maps.gather(1, chosen.unsqueeze(-1)).squeeze(-1)
+    out = torch.where(is_padding, torch.full_like(out, -1), out)
     return out.view(original_shape).to(topk_ids.dtype)

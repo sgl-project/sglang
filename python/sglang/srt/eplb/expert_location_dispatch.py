@@ -102,6 +102,7 @@ def solve_lplb_prob(
     topk_ids: torch.Tensor,
     info: Optional[ExpertLocationDispatchInfo],
     layer_id: Optional[int],
+    num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """Run this layer's LPLB solver for ``topk_ids``, if LP dispatch is active.
 
@@ -117,7 +118,7 @@ def solve_lplb_prob(
     lplb_solver = get_global_lplb_solver(layer_id)
     if lplb_solver is None:
         return None
-    return lplb_solver.solve(topk_ids)
+    return lplb_solver.solve(topk_ids, num_token_non_padded)
 
 
 def topk_ids_logical_to_physical(
