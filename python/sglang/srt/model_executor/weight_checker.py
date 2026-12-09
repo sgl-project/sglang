@@ -17,7 +17,8 @@ from sglang.srt.model_executor.weight_checker_comparator import (
     select_comparable_weight,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 logger = logging.getLogger(__name__)
 
@@ -179,15 +180,7 @@ class WeightChecker:
         }
 
     def _reset_tensors(self, skip_tensor_list: Optional[List[str]] = None):
-        mode = get_model().weight_cache_mode
-        if mode != "off":
-            # The weights are the daemon's shared copy; HIP vmm_fd maps them read-only.
-            raise RuntimeError(
-                f"[weight_cache] reset_tensors writes model weights in place, which "
-                f"is not supported while the weight cache is active "
-                f"(--weight-cache-mode {mode}). Restart with --weight-cache-mode off "
-                f"to use this operation."
-            )
+        assert_weight_cache_inactive("reset_tensors")
         for name, param in self._model_state():
             # reset must skip exactly what compare skips
             if _is_skip_weight_check(name, param, skip_tensor_list):

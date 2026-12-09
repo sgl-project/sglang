@@ -181,6 +181,8 @@
     "registered/kernels/ops/lora/test_moe_lora_blockscaled_provider_numerics.py",
     "registered/kernels/ops/lora/test_moe_lora_contiguous_row_domain.py",
     "registered/kernels/ops/lora/test_moe_lora_cutedsl_blockscaled_numerics.py",
+    "registered/kernels/ops/lora/test_moe_lora_cutedsl_w4a16_provider_numerics.py",
+    "registered/kernels/ops/lora/test_moe_lora_cutedsl_w4a16_smoke.py",
     "registered/kernels/ops/lora/test_moe_lora_down_b_into_base.py",
     "registered/kernels/ops/lora/test_moe_lora_down_b_into_base_matrix.py",
     "registered/kernels/ops/lora/test_moe_lora_fp8_marlin_provider_numerics.py",
@@ -250,6 +252,7 @@
     "registered/unit/lora/test_moe_lora_plan_tables.py",
     "registered/unit/lora/test_moe_lora_route_factory.py",
     "registered/unit/lora/test_moe_lora_stage_dispatch.py",
+    "registered/unit/lora/test_moe_lora_w4a16_selection.py",
     "registered/unit/lora/test_triton_dp_attention_unit.py",
     "registered/unit/managers/test_io_struct.py",
     "registered/unit/managers/test_lora_lru_unload_unit.py",
@@ -293,5 +296,9 @@
     "registered/disaggregation/test_epd_disaggregation.py",
     "registered/e2e/models/test_vlm_models.py",
     "registered/perf/models/test_vlms_perf.py"
+  ],
+  "cli": [
+    "registered/unit/cli/",
+    "registered/e2e/cli/"
   ]
 }

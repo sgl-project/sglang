@@ -137,6 +137,7 @@ from sglang.kernels.ops.attention.gqa_verify_splitkv_2kv import (
     pick_splits_v2,
 )
 from sglang.kernels.ops.attention.merge_state import merge_state_triton
+from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_mha_k_triton
 from sglang.kernels.ops.attention.swa_verify_splitkv import (
     muse_decode_splitkv,
     swa_verify_splitkv,
@@ -241,6 +242,33 @@ def _muse_gfx95_like() -> bool:
 _use_fp8_prefill_attn = (
     get_bool_env_var("SGLANG_AITER_FP8_PREFILL_ATTN", "True") and is_gfx95_supported()
 )
+
+# MHA prefill over a cached prefix on gfx1250: gather the latent straight into the
+# compute dtype and build K with one Triton kernel instead of cast + contiguous +
+# torch.cat.
+_use_mla_prefix_fused_k = (
+    get_bool_env_var("SGLANG_AITER_MLA_PREFIX_FUSED_K", "False")
+    and is_gfx1250_supported()
+)
+
+# On top of the fused prefix K path: FP8 q/k/v into the gfx1250 ASM FP8 varlen
+# FMHA (hd192x128) from ROCm/aiter#7375. Older aiter runs a different FP8 kernel
+# for the same call, so the backend checks for it at init.
+_use_gfx1250_fp8_prefill_attn = (
+    get_bool_env_var("SGLANG_AITER_GFX1250_FP8_PREFILL_ATTN", "False")
+    and _use_mla_prefix_fused_k
+)
+
+
+def _check_gfx1250_fp8_prefill_attn_aiter() -> None:
+    import aiter.ops.mha as aiter_mha
+
+    if not hasattr(aiter_mha, "fmha_fwd_fp8_varlen_asm"):
+        raise RuntimeError(
+            "SGLANG_AITER_GFX1250_FP8_PREFILL_ATTN=1 needs an aiter build with "
+            "ROCm/aiter#7375 (fmha_fwd_fp8_varlen_asm)."
+        )
+
 
 # Max qlen limitation of the asm ps kernels to handle q with bf16 dtype
 _MLA_ASM_PS_MAX_QLEN = 4
@@ -822,6 +850,18 @@ class AiterAttnBackend(AttentionBackend):
         self.is_multimodal = model_runner.model_config.is_multimodal
         self.num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.speculative_num_steps = get_spec().speculative_num_steps
+        # DSpark verify never has a custom_mask (block verification on or off).
+        # Cache this so the CUDA-graph verify path uses None at both capture and
+        # replay (see below).
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        _spec = get_spec()
+        self._dspark_verify = bool(
+            _spec is not None
+            and SpeculativeAlgorithm.from_string(
+                _spec.speculative_algorithm
+            ).is_dspark()
+        )
         self.topk = topk
         self.num_head = (
             model_runner.model_config.num_attention_heads // get_parallel().attn_tp_size
@@ -899,6 +939,8 @@ class AiterAttnBackend(AttentionBackend):
         self.use_fp8_prefill_attn = (
             _use_fp8_prefill_attn and self.fp8_prefill_num_head is not None
         )
+        if _use_gfx1250_fp8_prefill_attn and self.use_mla:
+            _check_gfx1250_fp8_prefill_attn_aiter()
         # Padding is only offered at GQA ratio 1, so the kv side takes the same
         # delta and the ratio the PS metadata is built for stays put.
         self.fp8_prefill_num_kv_head = self.num_kv_head + (
@@ -2826,6 +2868,70 @@ class AiterAttnBackend(AttentionBackend):
         )
         return merge_state_triton(out_a, lse_a, out_b, lse_b.view(n_rows, num_heads))
 
+    def _mla_prefix_fused_k_applies(self, qk_rope_head_dim: int) -> bool:
+        # NoPE MLA (BailingMoeV3 use_mla_nope) has no rope tail, which
+        # concat_and_cast_mha_k_triton cannot take; the torch.cat path below can.
+        return _use_mla_prefix_fused_k and qk_rope_head_dim > 0
+
+    def _mla_prefix_fp8_fmha_applies(self, layer: RadixAttention) -> bool:
+        # The gfx1250 ASM FP8 varlen FMHA only covers hd192x128.
+        return (
+            _use_gfx1250_fp8_prefill_attn
+            and layer.qk_head_dim == 192
+            and layer.v_head_dim == 128
+        )
+
+    def _mla_prefix_attn_fused(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        kv_indices: torch.Tensor,
+        qk_nope_head_dim: int,
+    ) -> torch.Tensor:
+        """MHA prefill over the cached latent at ``kv_indices`` (prefix + chunk)."""
+        use_fp8_fmha = self._mla_prefix_fp8_fmha_applies(layer)
+        kvc, k_pe = self.kv_layers.read(layer.layer_id).read_mla(
+            layer, kv_indices, q.dtype
+        )
+        kv = layer.kv_b_proj(kvc)[0].view(
+            -1, layer.tp_k_head_num, qk_nope_head_dim + layer.v_head_dim
+        )
+        k_nope, v = torch.split(kv, [qk_nope_head_dim, layer.v_head_dim], dim=-1)
+        k = kv.new_empty(
+            (kv.shape[0], kv.shape[1], layer.qk_head_dim),
+            dtype=fp8_dtype if use_fp8_fmha else kv.dtype,
+        )
+        concat_and_cast_mha_k_triton(k, k_nope, k_pe)
+        md = self.forward_metadata
+        if use_fp8_fmha:
+            # Unit scales, as in mla_fp8_prefill_attn on gfx950.
+            o = flash_attn_varlen_fp8_pertensor_func(
+                q.to(fp8_dtype),
+                k,
+                v.to(fp8_dtype),
+                self.q_scale,
+                self.k_scale,
+                self.v_scale,
+                md.qo_indptr,
+                md.kv_indptr,
+                md.max_q_len,
+                md.batch_max_kv_len,
+                softmax_scale=layer.scaling,
+                causal=True,
+            )
+            return o.to(q.dtype)
+        return flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            md.qo_indptr,
+            md.kv_indptr,
+            md.max_q_len,
+            md.batch_max_kv_len,
+            softmax_scale=layer.scaling,
+            causal=True,
+        )
+
     def mla_fp8_prefill_attn(
         self,
         q: torch.Tensor,
@@ -4454,10 +4560,17 @@ class AiterAttnBackend(AttentionBackend):
                         verify_seqlen_k_i32=verify_seqlen_k_i32,
                     )
                 else:
-                    custom_mask = self.cuda_graph_custom_mask
-                    custom_mask[: spec_info.custom_mask.shape[0]] = (
-                        spec_info.custom_mask
-                    )
+                    # Key the mask on config, not the per-call tensor: the capture
+                    # dummy is non-None but the real DSpark verify mask is
+                    # None, so keying off the tensor would bake USE_CUSTOM_MASK=True
+                    # at capture and read a stale buffer at replay. Both None here.
+                    if self._dspark_verify or spec_info.custom_mask is None:
+                        custom_mask = None
+                    else:
+                        custom_mask = self.cuda_graph_custom_mask
+                        custom_mask[: spec_info.custom_mask.shape[0]] = (
+                            spec_info.custom_mask
+                        )
                     seq_mask_len = max_q_len * (seq_lens + max_q_len)
                     mask_indptr = self.mask_indptr[: bs + 1]
                     mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
@@ -5024,6 +5137,16 @@ class AiterAttnBackend(AttentionBackend):
                             causal=True,
                         )
                     return output
+                elif layer.qk_head_dim != (
+                    kv_lora_rank + qk_rope_head_dim
+                ) and self._mla_prefix_fused_k_applies(qk_rope_head_dim):
+                    assert (
+                        forward_batch.extend_prefix_lens.shape
+                        == forward_batch.extend_seq_lens.shape
+                    )
+                    return self._mla_prefix_attn_fused(
+                        q, layer, kv_indices, qk_nope_head_dim
+                    )
                 elif layer.qk_head_dim != (kv_lora_rank + qk_rope_head_dim):
                     K_Buffer = torch.index_select(K_Buffer, 0, kv_indices)
                     kvc, k_pe = torch.split(
