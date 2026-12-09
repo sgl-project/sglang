@@ -229,8 +229,9 @@ def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
     shards, TP partitioning and derived weights such as a copied tied head match
     a fresh load.
 
-    A tensor with a parameter's own name, local shape and dtype is this rank's
-    value of it, and is copied as other modules copy it. Every tensor is checked
+    A tensor with a parameter's own name and local shape is this rank's value
+    of it, and is copied as other modules copy it, converted to the
+    parameter's dtype if both are floating point. Every tensor is checked
     against shape-only parameters before anything is written; the parameters
     are then written a group at a time, a group being the parameters some
     tensors fill together, so at most one group's read-only host values are
@@ -242,7 +243,14 @@ def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
     local: set[int] = set()
     writes: list[tuple[int, set[int]]] = []
     for index, (name, tensor) in enumerate(entries):
-        if name not in whole_only and check.is_local_value(name, tensor):
+        dtype = None if name in whole_only else check.local_dtype(name, tensor)
+        if dtype is not None:
+            if tensor.dtype != dtype and not (
+                tensor.dtype in _FLOAT_DTYPES and dtype in _FLOAT_DTYPES
+            ):
+                raise ValueError(
+                    f"Cannot update {name} ({dtype}) from a {tensor.dtype} tensor"
+                )
             local.add(index)
             writes.append((index, {check.param_id(name)}))
             continue
@@ -272,6 +280,9 @@ def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
             else:
                 module.load_weights([entries[index]], params=targets)
         targets.commit()
+
+
+_FLOAT_DTYPES = frozenset({torch.float16, torch.bfloat16, torch.float32, torch.float64})
 
 
 def _group_by_parameter(writes: list[tuple[int, set[int]]]) -> list[list[int]]:
@@ -337,22 +348,24 @@ class _UpdateTargets(Mapping):
     def param_id(self, name: str) -> int:
         return id(self._params[name])
 
-    def is_local_value(self, name: str, tensor: torch.Tensor) -> bool:
-        """Whether ``tensor`` has the parameter's own name, local shape and dtype."""
+    def local_dtype(self, name: str, tensor: torch.Tensor) -> torch.dtype | None:
+        """The dtype of the parameter named ``name`` if ``tensor`` has its local
+        shape, which makes it this rank's value of it; None otherwise."""
         param = self._params.get(name)
         if param is None:
-            return False
+            return None
         _, host = self._host_value(name, param)
         value = param if host is None else host
-        return tensor.shape == value.shape and tensor.dtype == value.dtype
+        return value.dtype if tensor.shape == value.shape else None
 
     def write_local(self, name: str, tensor: torch.Tensor) -> None:
         """Copy this rank's value of a parameter as other modules' updates do."""
         param = self._params[name]
         manager, host = self._host_value(name, param)
         if manager is not None:
-            # also refreshes a layer that is resident on the device
-            manager.update_cpu_weights({name: tensor})
+            # it takes its own dtype only, and also refreshes a layer that is
+            # resident on the device
+            manager.update_cpu_weights({name: tensor.to(host.dtype)})
             return
         if host is not None:
             host.copy_(tensor)

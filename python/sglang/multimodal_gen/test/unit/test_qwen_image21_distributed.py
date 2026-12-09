@@ -359,12 +359,18 @@ def test_live_update_that_fails_writes_nothing(offloaded):
     live = _tp_encoder(config)
     live.load_weights(old.items())
     before = _weights(live)
+    o_proj = f"{_TEXT}layers.0.self_attn.o_proj.weight"
+    own_shape = before[o_proj].shape
     manager = _offload(live, config) if offloaded else None
     gate = f"{_TEXT}layers.1.mlp.gate_proj.weight"
     try:
         # the first tensor is valid, the second has the wrong shape
         update = [(_Q, old[_Q] + 1), (gate, old[gate][:, :-1])]
         with pytest.raises(Exception):
+            _load_weights_into_module(live, iter(update))
+        # or this rank's own value of a parameter, in a dtype it cannot take
+        update = [(_Q, old[_Q] + 1), (o_proj, torch.ones(own_shape, dtype=torch.int32))]
+        with pytest.raises(ValueError):
             _load_weights_into_module(live, iter(update))
         after = _weights(live, manager)
         for name, value in before.items():
@@ -387,9 +393,11 @@ def test_live_update_that_fails_writes_nothing(offloaded):
 @requires_ranks
 @pytest.mark.usefixtures("distributed")
 @pytest.mark.parametrize("offloaded", [False, True])
+@pytest.mark.parametrize("dtype", [_BF16, torch.float32])
 @torch.no_grad()
-def test_live_update_copies_each_ranks_own_tensors(offloaded):
-    # an update may send each rank its own values, named as its parameters
+def test_live_update_copies_each_ranks_own_tensors(offloaded, dtype):
+    # an update may send each rank its own values, named as its parameters;
+    # an FP32 one is rounded to the BF16 parameter once, as a fresh load does
     config = _encoder_config()
     old = _checkpoint(_reference_encoder(config), config.arch_config.text_config)
     torch.manual_seed(11)
@@ -406,7 +414,7 @@ def test_live_update_copies_each_ranks_own_tensors(offloaded):
         "lm_head.weight",
     }
     params = dict(source.named_parameters())
-    sent = {name: params[name].detach().clone() for name in sorted(names)}
+    sent = {name: params[name].detach().to(dtype) * 1.001 for name in sorted(names)}
     before = _weights(live)
     manager = _offload(live, config) if offloaded else None
     try:
@@ -417,7 +425,7 @@ def test_live_update_copies_each_ranks_own_tensors(offloaded):
             manager.release_all()
             torch.cuda.synchronize()
     for name, value in sent.items():
-        assert torch.equal(after[name], value.cpu()), name
+        assert torch.equal(after[name], value.to(_BF16).cpu()), name
     changed = {
         name for name, value in before.items() if not torch.equal(after[name], value)
     }
