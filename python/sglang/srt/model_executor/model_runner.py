@@ -1322,7 +1322,6 @@ class ModelRunner:
         # q_b_proj / w_kc into full-head buffers once here (pre-capture) so the
         # MLA decode path can skip the per-layer Q all-gather.
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-        from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
         dcp_group = get_parallel().dcp_group
         if dcp_group.world_size <= 1:
@@ -1342,7 +1341,10 @@ class ModelRunner:
 
         n_prepared = 0
         for m in self.model.modules():
-            if not isinstance(m, DeepseekV2AttentionMLA) or m.w_kc is None:
+            if (
+                not getattr(m, "supports_dcp_replicated_q_proj", False)
+                or m.w_kc is None
+            ):
                 continue
             qp = m.q_b_proj if m.has_q_b_proj else m.q_proj
             # q-replicate needs a 16-bit or per-tensor fp8 absorb weight;
@@ -1557,7 +1559,9 @@ class ModelRunner:
                     self.model_config, self.load_config
                 )
             self._unresolved_role_config = ModelExecutionConfig(
-                moe_backends=moe_backends, shared_experts=shared_experts
+                moe_backends=moe_backends,
+                shared_experts=shared_experts,
+                quantization=self.model_config.quantization,
             )
         try:
             with self._load_format_scope(draft_load_format), self.model_context():
@@ -1791,18 +1795,11 @@ class ModelRunner:
         return ModelRole.DRAFT if self.is_draft_worker else ModelRole.TARGET
 
     def model_context(self):
-        """Select the per-model values of this runner's current model.
-
-        Values come from the entry resolved for the runner's role before its
-        model was built (none without one); the previous values are restored
-        on exit, including on exceptions.
-        """
+        """Select this runner's resolved entry and restore prior values on exit, even on error."""
         return get_model().override(**entry_leaf_values(self._execution_config()))
 
     def weight_update_scope(self):
-        """The scope a weight update of this runner runs in: its model scope,
-        which selects the MoE choices its layers were built with, since
-        post-processing prepares the reloaded weights for them."""
+        """Select this runner's model values for weight restore, loading, and post-processing."""
         return self.model_context()
 
     # Resolved here, once, only for a runner whose process installed no table
