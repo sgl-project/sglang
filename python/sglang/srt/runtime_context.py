@@ -584,15 +584,10 @@ class CaptureFlags(_FlagGroupBase):
 
 
 class MoeFlags(_FlagGroupBase):
-    """MoE runtime flags, materialized by ``initialize_moe_config`` (scheduler
-    init, after distributed setup). ``a2a_backend`` / ``runner_backend`` /
-    ``disable_fp4_allgather`` are the served model's choices as configured;
-    each model's resolved choices (``get_model().moe_backends``) start from
-    them. The accessors in ``layers.moe.utils`` read these fields only in a
-    process that installed no execution configs (tools and tests); once they
-    are installed, a read outside every model scope raises. Values are the
-    parsed enums from ``layers.moe.utils``; ``None`` means "not initialized
-    yet" and the accessors fall back lazily.
+    """Process-seeded MoE choices used only when no execution configs are installed.
+
+    Once installed, per-model reads require a model scope. None means the parsed
+    enum has not been initialized and accessors resolve it lazily.
     """
 
     a2a_backend: Any = None
@@ -606,7 +601,6 @@ class MoeFlags(_FlagGroupBase):
     sbo_enabled: bool | None = None
     tbo_token_distribution_threshold: float | None = None
     disable_fp4_allgather: bool | None = None
-    quantization: str | None = None
 
 
 class DpFlags(_FlagGroupBase):
@@ -688,8 +682,14 @@ class Resources(_FlagGroupBase):
     experts_capturer: Any = None
     # The shared TCPStore created during distributed initialization.
     tcp_store: Any = None
+    # The FlashInfer managed autotune store this process tunes into and serves
+    # from, as its target runner decided: a root, or False for the per-rank JSON
+    # cache (owning accessor in model_executor.runner.flashinfer_autotune).
+    flashinfer_autotune_root: Any = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.
     trace_level: Any = None
+    # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
+    attn_tp_push_comm: Any = None
 
 
 class LoRABatchLayout(Enum):
@@ -1695,11 +1695,9 @@ def publish_role() -> str | None:
 def install_model_execution_configs(
     table: Mapping[ModelRole, ModelExecutionConfig],
 ) -> None:
-    """Install every model's resolved execution config, once per publish.
+    """Install the per-role execution table once per publish.
 
-    The ``model`` namespace keeps the table until the next ``publish``
-    re-projects the bags; a second install in between is a bug, because a
-    runner built before it would have selected a different entry.
+    A second install could make earlier runners select a different entry.
     """
     from types import MappingProxyType
 
@@ -2100,6 +2098,14 @@ def process_model_config():
     from sglang.srt.arg_groups.model_override_base import model_config_of
 
     return model_config_of(get_server_args())
+
+
+def published_quantization() -> Optional[str]:
+    """The launch's resolved quantization method, independent of model scope.
+    Unlike ``get_model().quantization``, this never answers for a draft."""
+    from sglang.srt.arg_groups.overrides import resolution_result
+
+    return resolution_result(get_server_args(), "quantization")
 
 
 def reports_expert_balancedness() -> bool:

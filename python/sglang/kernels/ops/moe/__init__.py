@@ -467,3 +467,15 @@ for _fn in (
         )
     )
 del _fn
+
+
+for _name in ("dispatch", "grouped_w4a8_linear"):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.vidu_s3_{_name}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.moe.vidu_s3_moe:{_name}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _name
