@@ -1,7 +1,18 @@
 import hashlib
 import logging
 import time
-from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+)
 
 import torch
 import torch.distributed as dist
@@ -148,6 +159,8 @@ class WeightChecker:
             return self._compute_checksum(skip_tensor_list, role=role)
         elif action == "raw_checksum":
             return self._compute_raw_checksum(names, role=role)
+        elif action == "kernel_state_checksum":
+            return self._compute_kernel_state_checksum(role=role)
         else:
             raise Exception(f"Unsupported {action=}")
 
@@ -261,6 +274,44 @@ class WeightChecker:
         )
         return info.model_dump()
 
+    def _compute_kernel_state_checksum(self, *, role: str) -> Dict:
+        """Raw-byte checksums of everything the forward pass can read.
+
+        ``raw_checksum`` covers the tensors a weight update writes. A model also
+        keeps tensors it derives from them as plain attributes (MLA ``w_kc`` /
+        ``w_vc``, kernel scale caches); an update that writes the parameters
+        without going through the model's own post-processing leaves those
+        stale, and only this checksum can tell.
+        """
+        checksums = {
+            name: _sha256_tensor(tensor.data)
+            for name, tensor in self._kernel_state()
+            if not _is_non_persistent_buffer_name(name)
+        }
+        info = ChecksumInfo(
+            checksums=checksums,
+            per_gpu_checksum=overall_checksum(checksums),
+            parallelism_info=self._parallelism_info(role=role),
+        )
+        return info.model_dump()
+
+    def _kernel_state(self) -> Iterator[Tuple[str, torch.Tensor]]:
+        """Parameters and buffers, then every other tensor a module holds as an attribute."""
+        registered = set()
+        for name, tensor in self._model_state():
+            registered.add(_storage_span(tensor))
+            yield name, tensor
+        for module_name, module in self._get_model().named_modules():
+            for attr, value in vars(module).items():
+                if attr in _MODULE_REGISTRY_ATTRS:
+                    continue
+                for suffix, tensor in _tensors_in(value):
+                    # an attribute may alias a registered tensor (a kernel-layout view of a parameter)
+                    if _storage_span(tensor) in registered:
+                        continue
+                    registered.add(_storage_span(tensor))
+                    yield ".".join(filter(None, (module_name, attr + suffix))), tensor
+
     def _parallelism_info(self, *, role: str) -> ParallelismInfo:
         # Read the current WORLD rank because elastic scale-up can change it.
         return ParallelismInfo(
@@ -274,6 +325,28 @@ class WeightChecker:
         model = self._get_model()
         yield from model.named_parameters()
         yield from model.named_buffers()
+
+
+# nn.Module's own containers; _model_state already walks the first two
+_MODULE_REGISTRY_ATTRS = ("_parameters", "_buffers", "_modules")
+
+
+def _tensors_in(value) -> Iterator[Tuple[str, torch.Tensor]]:
+    """A tensor attribute, or the tensors directly inside a tuple / list / dict attribute."""
+    if isinstance(value, torch.Tensor):
+        yield "", value
+    elif isinstance(value, (tuple, list)):
+        for index, item in enumerate(value):
+            if isinstance(item, torch.Tensor):
+                yield f".{index}", item
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(item, torch.Tensor):
+                yield f".{key}", item
+
+
+def _storage_span(t: torch.Tensor) -> Tuple[str, int, int]:
+    return str(t.device), t.data_ptr(), t.nbytes
 
 
 def _hash_tensor(t: torch.Tensor) -> str:
