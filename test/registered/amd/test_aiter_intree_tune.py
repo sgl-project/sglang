@@ -17,6 +17,7 @@ from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 try:
     import aiter  # noqa: F401
@@ -150,6 +151,37 @@ class TestInTreeTables(CustomTestCase):
                     self.assertEqual(
                         stats[tables.SUPERSEDED] + stats[tables.MISSING], 0, stats
                     )
+
+    def test_bpreshuffle_gemm_takes_a_column_major_x_scale(self):
+        """The gfx950 bpreshuffle GEMM takes a column-major x_scale at N=7168 K=768
+        for every M; at M=177..192 it raised "view size is not compatible"."""
+        import torch
+        from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+        from aiter.ops.shuffle import shuffle_weight
+
+        if (get_gfx(), get_cu_num()) != ("gfx950", 256):
+            self.skipTest("the row is tuned for gfx950 with 256 CUs")
+        table = tables.A8W8_BLOCKSCALE_BPRESHUFFLE
+        tables.install_intree_table(
+            table, table.csv_paths(), out_dir=os.path.join(self.tmp, "out")
+        )
+        n, k = 7168, 768
+        fp8 = aiter.dtypes.fp8
+        torch.manual_seed(0)
+        w = (torch.randn(n, k, device="cuda") * 0.05).to(fp8)
+        w_scale = torch.rand(n // 128, k // 128, device="cuda") + 0.5
+        w_ref = w.float() * w_scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
+        w_shuffled = shuffle_weight(w, (16, 16))
+        for m in (176, 177, 184, 192, 193):
+            with self.subTest(m=m):
+                x = torch.randn(m, k, device="cuda").to(fp8)
+                x_scale = (torch.rand(k // 128, m, device="cuda") + 0.5).t()
+                out = aiter.gemm_a8w8_blockscale_bpreshuffle(
+                    x, w_shuffled, x_scale, w_scale, dtype=torch.bfloat16
+                )
+                ref = (x.float() * x_scale.repeat_interleave(128, 1)) @ w_ref.t()
+                rel = (out.float() - ref).norm() / ref.norm()
+                self.assertLess(rel.item(), 0.02)
 
 
 class TestTritonJson(CustomTestCase):
