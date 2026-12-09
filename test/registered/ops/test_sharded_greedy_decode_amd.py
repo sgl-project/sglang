@@ -32,6 +32,7 @@ from sglang.srt.layers.sampler import Sampler
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.gpt_oss import GptOssForCausalLM
+from sglang.srt.sampling.logit_bias import LogitBiasRows
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.test.ci.ci_register import register_amd_ci
@@ -238,6 +239,35 @@ def _worker(rank, world, rendezvous):
                             rtol=0,
                             atol=0,
                         )
+                assert cached.next_token_logits_shard.data_ptr() == local.data_ptr()
+                assert cached.next_token_logits_deferred_processor is processor
+                # A peer-token edit must replace the unedited global tie winner.
+                info = SamplingBatchInfo(
+                    vocab_size=vocab,
+                    device="cuda",
+                    facts=SamplingFacts(all_greedy=True, logit_bias=True),
+                )
+                info.logit_bias = LogitBiasRows(
+                    rows=torch.tensor([0], device="cuda"),
+                    token_ids=torch.tensor([width + 1], device="cuda"),
+                    values=torch.tensor([100.0], device="cuda"),
+                )
+                biased_batch = SimpleNamespace(**vars(batch))
+                biased_batch.sampling_info = info
+                biased_batch.positions = batch.positions[:1]
+                biased_batch.top_logprobs_nums = batch.top_logprobs_nums[:1]
+                biased_batch.token_ids_logprobs = batch.token_ids_logprobs[:1]
+                biased = dataclasses.replace(
+                    cached,
+                    next_token_logits_shard=cached.next_token_logits_shard[:1],
+                )
+                with patch.object(
+                    dist, "all_reduce", side_effect=AssertionError("per-step agreement")
+                ):
+                    ids = pipeline.sample(
+                        biased, biased_batch, observer=None, graph_token_ids=None
+                    )
+                assert ids.tolist() == [width + 1]
                 assert cached.next_token_logits_shard.data_ptr() == local.data_ptr()
                 assert cached.next_token_logits_deferred_processor is processor
     finally:
