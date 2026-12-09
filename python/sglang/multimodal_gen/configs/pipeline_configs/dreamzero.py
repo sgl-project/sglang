@@ -97,6 +97,9 @@ class DreamZeroPipelineConfig(PipelineConfig):
     materialize_dtype: str | None = None
     enable_global_prefix_cache: bool = False
     enable_action_cuda_graph: bool = False
+    prefix_cuda_graph_max_entries: int = 0
+    action_cuda_graph_max_entries: int = 0
+    prompt_token_buckets: tuple[int, ...] = ()
     exact_prefix_cache: bool = False
     realtime_websocket: bool = False
     openpi_websocket: bool = False
@@ -161,3 +164,9 @@ class DreamZeroPipelineConfig(PipelineConfig):
 
     def estimate_request_cost(self, batch) -> float:
         return float(self.action_horizon)
+
+    def prefix_cuda_graph_available(self) -> bool:
+        return False
+
+    def action_cuda_graph_available(self) -> bool:
+        return bool(self.enable_action_cuda_graph)

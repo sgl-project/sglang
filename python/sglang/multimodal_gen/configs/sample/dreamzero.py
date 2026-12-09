@@ -4,11 +4,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from sglang.multimodal_gen.configs.sample.vla import VLASamplingParams
+from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 
 
 @dataclass
-class DreamZeroSamplingParams(VLASamplingParams):
+class DreamZeroSamplingParams(ActionSamplingParams):
     prompt: str | list[str] | None = None
     negative_prompt: str = ""
 

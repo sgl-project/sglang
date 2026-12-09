@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from sglang.multimodal_gen.configs.models.dits.dreamzero_causal import (
     DreamZeroCausalWanConfig,
 )
+from sglang.multimodal_gen.configs.models.fsdp import is_block
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
     get_tp_world_size,
@@ -852,13 +853,8 @@ class DreamZeroCausalWanModel(CachableDiT):
     sequence-parallel self-attention suffix path.
     """
 
-    _fsdp_shard_conditions = (
-        DreamZeroCausalWanConfig().arch_config._fsdp_shard_conditions
-    )
-    _compile_conditions = DreamZeroCausalWanConfig().arch_config._compile_conditions
-    _supported_attention_backends = (
-        DreamZeroCausalWanConfig().arch_config._supported_attention_backends
-    )
+    _fsdp_shard_conditions = [is_block]
+    _compile_conditions = [is_block]
     param_names_mapping = DreamZeroCausalWanConfig().arch_config.param_names_mapping
     reverse_param_names_mapping = (
         DreamZeroCausalWanConfig().arch_config.reverse_param_names_mapping

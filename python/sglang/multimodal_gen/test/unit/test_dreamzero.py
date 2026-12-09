@@ -19,7 +19,7 @@ from sglang.multimodal_gen.registry import (
     get_model_info,
     get_non_diffusers_pipeline_name,
 )
-from sglang.multimodal_gen.runtime.entrypoints.vla.protocol import (
+from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
     action_generation_response,
     action_metadata,
     build_action_sampling_params,
@@ -109,6 +109,7 @@ def _make_text_server_args(
 ) -> types.SimpleNamespace:
     server_args = types.SimpleNamespace(
         enable_cfg_parallel=enable_cfg_parallel,
+        encoder_parallel="auto",
         pipeline_config=DreamZeroPipelineConfig(),
     )
     server_args.pipeline_config.text_encoder_precisions = ("bf16",)
@@ -377,6 +378,7 @@ def test_dreamzero_action_response_uses_common_action_contract():
     server_args = types.SimpleNamespace(
         model_id=None,
         model_path="dreamzero-test",
+        served_model_name="dreamzero-test",
         pipeline_config=DreamZeroPipelineConfig(),
     )
     output = {
@@ -387,7 +389,8 @@ def test_dreamzero_action_response_uses_common_action_contract():
     response = action_generation_response(output, server_args)
 
     assert response["object"] == "action.generation"
-    assert response["data"][0]["action"]["shape"] == [1, 24, 7]
+    assert response["usage"]["batch_size"] == 1
+    assert response["data"][0]["action"]["shape"] == [24, 7]
     assert response["usage"]["denoise_steps"] == 16
 
     response_without_parameters = action_generation_response(
@@ -510,11 +513,13 @@ def test_dreamzero_action_metadata_is_wam_specific():
     server_args = types.SimpleNamespace(
         model_id=None,
         model_path="dreamzero-test",
+        served_model_name="dreamzero-test",
         num_gpus=1,
         tp_size=1,
         sp_degree=1,
         ulysses_degree=1,
         ring_degree=1,
+        kv_gather_degree=1,
         pipeline_config=DreamZeroPipelineConfig(),
     )
 
