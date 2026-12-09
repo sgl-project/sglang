@@ -424,6 +424,10 @@ class TestUnifiedPPSyncBatching(CustomTestCase):
         cache._backup_requested_tokens = {}
         cache._storage_prefetch_hit_remaining_by_reqid = {}
         cache.ongoing_backup = {}
+        cache.prefetch_loaded_tokens_by_reqid = {}
+        cache.prefetch_loaded_storage_start_by_reqid = {}
+        cache.storage_prefetch_retries = {}
+        cache._storage_prefetch_wait = {}
         cache._all_reduce_storage_drain = MagicMock()
         cc = cache.cache_controller
         for name in (
