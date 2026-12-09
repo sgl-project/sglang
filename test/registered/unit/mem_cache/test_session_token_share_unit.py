@@ -5,7 +5,8 @@
 - committed_* lengths recorded at finish_req trim away tokens appended by a
   turn that aborted before finishing (mid-turn and first-turn aborts);
 - max_new_tokens overshoot falls back to a fill_ids rebuild instead of
-  carrying an inconsistent array.
+  carrying an inconsistent array;
+- which turns of a streaming session share its history (`SessionParams.share_history`).
 
 And for non-streaming sessions, that a close (explicit or by the timeout
 reaper) does not free media a request still reads: one unfinished, or one a
@@ -25,11 +26,13 @@ import torch
 
 from sglang.srt.managers.io_struct import CloseSessionReqInput
 from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
     FINISH_LENGTH,
     MultimodalDataItem,
     MultimodalInputs,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import Session, SessionController
 from sglang.test.test_utils import CustomTestCase
@@ -37,7 +40,7 @@ from sglang.test.test_utils import CustomTestCase
 VOCAB = 1 << 20
 
 
-def _recv(rid, input_ids, max_new_tokens=8, parent=None):
+def _recv(rid, input_ids, max_new_tokens=8, parent=None, share_history=None):
     return SimpleNamespace(
         rid=rid,
         input_ids=array("q", input_ids),
@@ -48,6 +51,7 @@ def _recv(rid, input_ids, max_new_tokens=8, parent=None):
             offset=None,
             replace=False,
             drop_previous_output=False,
+            share_history=share_history,
         ),
         sampling_params=SamplingParams(max_new_tokens=max_new_tokens),
         lora_id=None,
@@ -101,6 +105,46 @@ class TestSessionTokenShare(CustomTestCase):
         req.refresh_fill_ids()
         req.output_ids.extend(output[baked:])
         self.session.finish_req(req)
+
+    def test_offset_branch_keeps_only_whole_media_before_the_cut(self):
+        session = Session(capacity_of_str_len=0, session_id="s", streaming=False)
+        parent = session.create_req(
+            _recv("a", [1, 2, 3, 4, 5]), tokenizer=None, vocab_size=VOCAB
+        )
+        parent.finished_reason = object()
+        image = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE, offsets=[(1, 2)])]
+        )
+        # Dropped by a cut before it, so later text at its position is not media.
+        late = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE, offsets=[(3, 4)])]
+        )
+        encoder = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE)], num_image_tokens=2
+        )
+        # (media, offset, rejected, media the branch inherits)
+        for i, (media, offset, rejected, inherited) in enumerate(
+            (
+                (image, -5, False, None),
+                (image, -3, True, None),
+                (image, -2, False, image),
+                (late, -3, False, None),
+                (encoder, -4, True, None),
+                (encoder, -3, False, encoder),
+            )
+        ):
+            with (
+                self.subTest(offset=offset, encoder=media is encoder),
+                get_parallel().override(tp_rank=0),
+            ):
+                parent.multimodal_inputs = media
+                request = _recv(f"b{i}", [9], parent="a")
+                request.session_params.offset = offset
+                child = session.create_req(request, tokenizer=None, vocab_size=VOCAB)
+                self.assertEqual(isinstance(child.to_finish, FINISH_ABORT), rejected)
+                if not rejected:
+                    self.assertIs(child.multimodal_inputs, inherited)
+                self.assertIs(parent.multimodal_inputs, media)
 
     def test_full_media_namespace_survives_text_only_turns(self):
         first = self._create("first", [1, 2, 3])
@@ -337,6 +381,49 @@ class TestSessionTeardown(CustomTestCase):
         self._reap()
         self.assertNotIn("s", self.controller)
         self.assertIsNone(item.feature)
+
+
+class TestSessionShareHistory(CustomTestCase):
+    def _turns(self, session, share_history, count):
+        reqs = []
+        for k in range(count):
+            req = session.create_req(
+                _recv(f"r{k}", [10 + k], share_history=share_history),
+                tokenizer=None,
+                vocab_size=VOCAB,
+            )
+            reqs.append(req)
+            if req.to_finish is None:
+                req.output_ids.append(1)
+                session.finish_req(req)
+        return reqs
+
+    def test_every_turn_shares_only_when_asked(self):
+        for share_history in (None, False, True):
+            session = Session(
+                capacity_of_str_len=0,
+                session_id="s",
+                streaming=True,
+                share_history_supported=True,
+            )
+            reqs = self._turns(session, share_history=share_history, count=3)
+            self.assertEqual(
+                [r.shares_history for r in reqs], [bool(share_history)] * 3
+            )
+
+    def test_rejected_where_it_cannot_work(self):
+        for streaming, supported in [(False, True), (True, False)]:
+            session = Session(
+                capacity_of_str_len=0,
+                session_id="s",
+                streaming=streaming,
+                share_history_supported=supported,
+            )
+            # An abort logs on rank 0 only.
+            with get_parallel().override(tp_rank=0):
+                (req,) = self._turns(session, share_history=True, count=1)
+            self.assertIsNotNone(req.to_finish, (streaming, supported))
+            self.assertFalse(req.shares_history)
 
 
 if __name__ == "__main__":
