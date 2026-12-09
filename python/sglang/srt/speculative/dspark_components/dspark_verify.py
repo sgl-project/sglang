@@ -852,8 +852,17 @@ class DsparkVerifyEpilogue:
                 positions=io.positions,
                 with_state_slot=self.commit_ctx.kv_injector.swa_ring_size is not None,
             )
+        relay = (
+            self._future_relay_targets(io.req_pool_indices.device)
+            if self._post_fold
+            else None
+        )
         return CommitTail(
-            req_slots=io.req_pool_indices, history=self.engram_history(), stage=stage
+            req_slots=io.req_pool_indices,
+            history=self.engram_history(),
+            stage=stage,
+            relay_seq_lens=relay.new_seq_lens if relay is not None else None,
+            relay_tokens=relay.output_tokens if relay is not None else None,
         )
 
     def _accept_static_greedy(
@@ -867,16 +876,13 @@ class DsparkVerifyEpilogue:
     ) -> Optional[torch.Tensor]:
         bs = io.candidates.shape[0]
         if self._serves_accept_tail(bs):
-            relay = None
-            if commit_tail is not None and self._post_fold:
-                relay = self._future_relay_targets(io.req_pool_indices)
             gated_commit_lens = self._static_accept_tail(
                 candidates=io.candidates,
                 logits=io.logits,
                 seq_lens=io.seq_lens,
                 verify_lens=verify_lens,
+                gate=gate,
                 gated=gated,
-                relay=relay,
                 commit_tail=commit_tail,
             )
             block = self.read_block_accept_lens(bs)
@@ -915,13 +921,13 @@ class DsparkVerifyEpilogue:
         logits,
         seq_lens,
         verify_lens,
+        gate,
         gated: bool,
-        relay: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         commit_tail: Optional[CommitTail] = None,
     ) -> Optional[torch.Tensor]:
         """The greedy ``_accept`` and gated commit lengths in one launch; under
-        simulate_fold the bonus select runs in the tail. ``relay`` and
-        ``commit_tail`` add run_static's relay scatter and commits to the launch."""
+        simulate_fold the bonus select runs in the tail. ``commit_tail`` adds
+        run_static's relay scatter and commits to the launch."""
         bs = candidates.shape[0]
         # The staging stores the gated lengths: a staged commit implies a gated one.
         assert commit_tail is None or commit_tail.stage is None or gated
@@ -939,7 +945,7 @@ class DsparkVerifyEpilogue:
             target_predict=target_predict,
             seq_lens=seq_lens,
             verify_lens=verify_lens,
-            gate=self.inject_gate_buf,
+            gate=gate,
             num_correct_drafts_out=self.num_correct_drafts_buf,
             bonus_out=self.bonus_buf,
             cap_trim_lens_out=self.cap_trim_lens_buf,
@@ -949,7 +955,6 @@ class DsparkVerifyEpilogue:
             simulated_num_correct_drafts=self.simulated_num_correct_drafts,
             bonus_parts=bonus_parts,
             gated_commit_lens_out=self.gated_commit_lens_buf if gated else None,
-            relay=relay,
             commit_tail=commit_tail,
         )
         return self.gated_commit_lens_buf[:bs] if gated else None
@@ -1005,18 +1010,18 @@ class DsparkVerifyEpilogue:
     def _scatter_future_relay(self, req_pool_indices: torch.Tensor, bs: int) -> None:
         """Unconditional: a step that takes another accept publishes and stashes on
         the host afterwards. Padded rows index slot 0, every pool's dummy row."""
-        relay = self._future_relay_targets(req_pool_indices)
+        relay = self._future_relay_targets(req_pool_indices.device)
         if relay is None:
             return
         rows = req_pool_indices[:bs].to(torch.int64)
-        relay[1][rows] = self.new_seq_lens_buf[:bs]
-        relay[2][rows] = self.bonus_buf[:bs]
+        relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
+        relay.output_tokens[rows] = self.bonus_buf[:bs]
 
     def _future_relay_targets(
-        self, req_pool_indices: torch.Tensor
-    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        """(request slots, new seq lens table, bonus table) the relay scatter writes,
-        or None without a commit context; the tables are built at a warmup."""
+        self, device: torch.device
+    ) -> Optional[FutureRelayBuffers]:
+        """The relay tables the scatter writes, or None without a commit context;
+        built at a warmup before capture."""
         if self.commit_ctx is None:
             return None
         if self.future_relay is None:
@@ -1025,14 +1030,10 @@ class DsparkVerifyEpilogue:
             ), "the future relay is built at a warmup, before capture"
             self.future_relay = FutureRelayBuffers(
                 req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
-                device=req_pool_indices.device,
+                device=device,
             )
             offer_future_relay_buffers(self.future_relay)
-        return (
-            req_pool_indices,
-            self.future_relay.new_seq_lens,
-            self.future_relay.output_tokens,
-        )
+        return self.future_relay
 
     def read_accept(self, bs: int) -> BlockAccept:
         return BlockAccept(

@@ -7,10 +7,10 @@ bonus's per-split maxima reduced here),
 the simulated correct length override (build_block_accept), accept / new seq lens and
 a zero cap trim (FinalizeAcceptLens), the output tokens (BuildOutTokens), and the
 gated commit lengths the static epilogue's draft-KV commit reads. It can also run
-what run_static issues after the accept: the FutureMap relay scatter (``relay``), the
-engram history commit and the deferred draft KV staging (``commit_tail``). Every
-output equals the separate ops' bit for bit. With a simulated length and
-``bonus_parts`` the argmax ids are not read.
+what run_static issues after the accept: the FutureMap relay scatter, the engram
+history commit, and the deferred draft KV staging (``commit_tail``). Every output
+equals the separate ops' bit for bit. With a simulated length and ``bonus_parts``
+the argmax ids are not read.
 """
 
 from __future__ import annotations
@@ -42,13 +42,16 @@ class CommitStage(msgspec.Struct, frozen=True):
 
 
 class CommitTail(msgspec.Struct, frozen=True):
-    """The commits run_static issues after the accept, run in the accept's launch:
-    the engram history (``history``) and the deferred draft KV staging (``stage``)
-    of the requests in ``req_slots``."""
+    """The post-accept work run_static issues, run in the accept's launch:
+    the FutureMap relay scatter (``relay_seq_lens`` / ``relay_tokens``),
+    the engram history commit (``history``), and the deferred draft KV
+    staging (``stage``) of the requests in ``req_slots``."""
 
     req_slots: torch.Tensor
-    history: Optional[torch.Tensor]
-    stage: Optional[CommitStage]
+    history: Optional[torch.Tensor] = None
+    stage: Optional[CommitStage] = None
+    relay_seq_lens: Optional[torch.Tensor] = None
+    relay_tokens: Optional[torch.Tensor] = None
 
 
 @triton.jit
@@ -140,19 +143,19 @@ def _static_accept_tail_kernel(
         gate = tl.load(gate_ptr)
         gated = tl.minimum(commit, verify_len.to(tl.int32)) * gate
         tl.store(gated_out_ptr + row, gated)
+    if HAS_RELAY or HAS_HISTORY or HAS_SLOT:
+        req_slot = tl.load(rows_ptr + row).to(tl.int64)
     if HAS_RELAY:
-        slot = tl.load(rows_ptr + row).to(tl.int64)
-        tl.store(relay_seq_ptr + slot, new_seq)
-        tl.store(relay_tok_ptr + slot, bonus)
+        tl.store(relay_seq_ptr + req_slot, new_seq)
+        tl.store(relay_tok_ptr + req_slot, bonus)
     if HAS_HISTORY:
         # engram_commit_history: padded rows (verify_len 0) and gate 0 skip.
         live = (tl.load(verify_lens_ptr + row) != 0) & (tl.load(gate_ptr) != 0)
-        req = tl.load(rows_ptr + row).to(tl.int64)
         col = tl.arange(0, HISTORY_BLOCK)
         source_col = commit + col
         valid = (col < HISTORY_WIDTH) & live
         old = tl.load(
-            history_ptr + req * HISTORY_STRIDE + source_col,
+            history_ptr + req_slot * HISTORY_STRIDE + source_col,
             mask=valid & (source_col < HISTORY_WIDTH),
             other=0,
         )
@@ -163,14 +166,13 @@ def _static_accept_tail_kernel(
         )
         values = tl.where(source_col < HISTORY_WIDTH, old, new)
         tl.debug_barrier()
-        tl.store(history_ptr + req * HISTORY_STRIDE + col, values, mask=valid)
+        tl.store(history_ptr + req_slot * HISTORY_STRIDE + col, values, mask=valid)
     if HAS_STAGE:
         # stage_commit: this request's rows, and zeros past the staged requests.
         r = row * T + offs
         tl.store(loc_dst_ptr + r, tl.load(loc_src_ptr + r, mask=in_t), mask=in_t)
         tl.store(pos_dst_ptr + r, tl.load(pos_src_ptr + r, mask=in_t), mask=in_t)
         if HAS_SLOT:
-            req_slot = tl.load(rows_ptr + row).to(tl.int64)
             tl.store(
                 slot_dst_ptr + r, tl.zeros([BLOCK_T], tl.int64) + req_slot, mask=in_t
             )
@@ -197,14 +199,12 @@ def static_accept_tail(
     simulated_num_correct_drafts: Optional[torch.Tensor] = None,
     bonus_parts: Optional[tuple[torch.Tensor, torch.Tensor, int]] = None,
     gated_commit_lens_out: Optional[torch.Tensor] = None,
-    relay: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     commit_tail: Optional[CommitTail] = None,
 ) -> None:
     """``candidates`` [bs, T] (anchor + drafts), ``target_predict`` [bs * T] argmax ids,
     ``bonus_parts`` (part_val [bs, NSPLIT], part_idx, vocab); outputs go to rows [:bs].
-    ``relay`` (req_pool_indices, new_seq_lens table, output_tokens table) scatters the
-    row results by slot; ``commit_tail`` also runs the engram history commit and the
-    deferred-commit staging (it needs ``gated_commit_lens_out``)."""
+    ``commit_tail`` also runs the FutureMap relay scatter, engram history commit, and
+    deferred-commit staging (staging needs ``gated_commit_lens_out``)."""
     fn = (
         _static_accept_tail_triton
         if inputs_on_cuda(candidates)
@@ -225,7 +225,6 @@ def static_accept_tail(
         simulated_num_correct_drafts=simulated_num_correct_drafts,
         bonus_parts=bonus_parts,
         gated_commit_lens_out=gated_commit_lens_out,
-        relay=relay,
         commit_tail=commit_tail,
     )
 
@@ -240,18 +239,35 @@ def _static_accept_tail_triton(**kw) -> None:
         kw["bonus_parts"],
         kw["gated_commit_lens_out"],
     )
-    relay, commit = kw["relay"], kw["commit_tail"]
-    req_slots = relay[0] if relay is not None else None
+    commit = kw["commit_tail"]
+    req_slots = commit.req_slots if commit is not None else None
     history = commit.history if commit is not None else None
     stage = commit.stage if commit is not None else None
-    if commit is not None:
-        assert req_slots is None or req_slots.data_ptr() == commit.req_slots.data_ptr()
-        req_slots = commit.req_slots
+    relay_seq_lens = commit.relay_seq_lens if commit is not None else None
+    relay_tokens = commit.relay_tokens if commit is not None else None
+    assert (relay_seq_lens is None) == (relay_tokens is None)
+    has_relay = relay_seq_lens is not None
+    if has_relay:
+        assert relay_seq_lens.dim() == 1 and relay_seq_lens.stride(0) == 1
+        assert relay_tokens.dim() == 1 and relay_tokens.stride(0) == 1
     if history is not None:
-        assert history.stride(1) == 1 and history.shape[1] > 0
+        if history.shape[1] == 0:
+            history = None
+        else:
+            assert history.stride(1) == 1
     if stage is not None:
         assert gated is not None, "the staging stores the gated commit lengths"
         assert stage.cache_loc.is_contiguous() and stage.positions.is_contiguous()
+    if req_slots is not None and (
+        has_relay
+        or history is not None
+        or (stage is not None and stage.state_slot_dst is not None)
+    ):
+        assert req_slots.stride(0) == 1
+    if bs == 0:
+        if stage is not None:
+            stage.commit_lens_dst.zero_()
+        return
     max_bs = stage.commit_lens_dst.shape[0] if stage is not None else bs
     _static_accept_tail_kernel[(bs,)](
         candidates,
@@ -270,8 +286,8 @@ def _static_accept_tail_triton(**kw) -> None:
         kw["out_tokens_out"],
         gated if gated is not None else dummy,
         req_slots if req_slots is not None else dummy,
-        relay[1] if relay is not None else dummy,
-        relay[2] if relay is not None else dummy,
+        relay_seq_lens if has_relay else dummy,
+        relay_tokens if has_relay else dummy,
         history if history is not None else dummy,
         stage.cache_loc if stage is not None else dummy,
         stage.cache_loc_dst if stage is not None else dummy,
@@ -296,7 +312,7 @@ def _static_accept_tail_triton(**kw) -> None:
         # The argmax ids only decide a length or bonus nothing else supplies.
         NEED_TARGET=sim is None or parts is None,
         HAS_GATED=gated is not None,
-        HAS_RELAY=relay is not None,
+        HAS_RELAY=has_relay,
         HISTORY_STRIDE=history.stride(0) if history is not None else 0,
         HISTORY_WIDTH=history.shape[1] if history is not None else 0,
         HISTORY_BLOCK=(
@@ -305,7 +321,7 @@ def _static_accept_tail_triton(**kw) -> None:
         HAS_HISTORY=history is not None,
         HAS_STAGE=stage is not None,
         HAS_SLOT=stage is not None and stage.state_slot_dst is not None,
-        LENS_BLOCK=triton.next_power_of_2(max_bs),
+        LENS_BLOCK=triton.next_power_of_2(max(max_bs, 1)),
         num_warps=4,
     )
 
@@ -326,11 +342,14 @@ def static_accept_tail_torch(
     simulated_num_correct_drafts: Optional[torch.Tensor] = None,
     bonus_parts: Optional[tuple[torch.Tensor, torch.Tensor, int]] = None,
     gated_commit_lens_out: Optional[torch.Tensor] = None,
-    relay: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     commit_tail: Optional[CommitTail] = None,
 ) -> None:
     """Reference: the same outputs from per-row torch ops (CPU or GPU)."""
     bs, T = candidates.shape
+    if bs == 0:
+        if commit_tail is not None and commit_tail.stage is not None:
+            commit_tail.stage.commit_lens_dst.zero_()
+        return
     gamma = T - 1
     target = target_predict.view(bs, T)
     matches = (candidates[:, 1:] == target[:, :gamma]).to(torch.int32)
@@ -362,16 +381,14 @@ def static_accept_tail_torch(
     if gated_commit_lens_out is not None:
         gated = torch.minimum(accept, verify_lens[:bs].to(torch.int32)) * gate
         gated_commit_lens_out[:bs].copy_(gated)
-    if relay is not None:
-        slots = relay[0][:bs].to(torch.int64)
-        relay[1][slots] = new_seq.to(relay[1].dtype)
-        relay[2][slots] = bonus.to(relay[2].dtype)
     if commit_tail is not None:
         assert commit_tail.stage is None or gated_commit_lens_out is not None
         _commit_tail_torch(
             commit_tail,
             candidates=candidates,
             commit=accept,
+            new_seq=new_seq,
+            bonus=bonus,
             verify_lens=verify_lens,
             gate=gate,
             gated=(
@@ -384,12 +401,28 @@ def static_accept_tail_torch(
         )
 
 
-def _commit_tail_torch(tail, *, candidates, commit, verify_lens, gate, gated, bs, T):
-    """engram_commit_history and stage_commit, row by row."""
-    live = (verify_lens[:bs] != 0) & (gate.view(-1)[0] != 0)
+def _commit_tail_torch(
+    tail: CommitTail,
+    *,
+    candidates,
+    commit,
+    new_seq,
+    bonus,
+    verify_lens,
+    gate,
+    gated,
+    bs,
+    T,
+):
+    """FutureMap relay scatter, engram_commit_history and stage_commit, row by row."""
+    assert (tail.relay_seq_lens is None) == (tail.relay_tokens is None)
     slots = tail.req_slots[:bs].to(torch.int64)
+    if tail.relay_seq_lens is not None:
+        tail.relay_seq_lens[slots] = new_seq.to(tail.relay_seq_lens.dtype)
+        tail.relay_tokens[slots] = bonus.to(tail.relay_tokens.dtype)
+    live = (verify_lens[:bs] != 0) & (gate.view(-1)[0] != 0)
     history = tail.history
-    if history is not None:
+    if history is not None and history.shape[1] > 0:
         width = history.shape[1]
         for b in range(bs):
             if not bool(live[b]):

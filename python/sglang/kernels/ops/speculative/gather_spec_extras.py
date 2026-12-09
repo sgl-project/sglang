@@ -136,6 +136,9 @@ def gather_seq_lens_and_bonus(
     """``(new_seq_lens_buf[indices], output_tokens_buf[indices])`` in one launch:
     the spec v2 relay's committed lengths and bonus tokens for the next step."""
     assert new_seq_lens_buf.dim() == 1 and output_tokens_buf.dim() == 1
+    assert new_seq_lens_buf.is_contiguous() and output_tokens_buf.is_contiguous()
+    if not new_seq_lens_buf.is_cuda:
+        return new_seq_lens_buf[indices], output_tokens_buf[indices]
     indices = indices.contiguous()
     m = indices.shape[0]
     seq_lens = _empty_like_rows(new_seq_lens_buf, m)

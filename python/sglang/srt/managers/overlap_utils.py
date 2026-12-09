@@ -321,7 +321,10 @@ class FutureMap:
     publish/stash; next iter reads via resolve_forward_inputs / resolve_seq_lens_cpu.
     """
 
-    _relay = None
+    _relay: Optional[FutureRelayBuffers] = None
+    _pregathered_bonus: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+    _bonus_before_publish: bool = False
+    _logged_fused_relay_gather: bool = False
 
     def __init__(
         self,
@@ -662,9 +665,10 @@ class FutureMap:
         if pregathered is None or pregathered[0] is not indices:
             return self.output_tokens_buf[indices]
         bonus_tokens = pregathered[1]
-        bonus_tokens.record_stream(
-            torch.get_device_module(self.device).current_stream()
-        )
+        if bonus_tokens.device.type != "cpu":
+            bonus_tokens.record_stream(
+                torch.get_device_module(self.device).current_stream()
+            )
         return bonus_tokens
 
     def _gathers_bonus_with_seq_lens(self, batch: ScheduleBatch) -> bool:
@@ -679,7 +683,7 @@ class FutureMap:
             and not self.need_topk
             and not self.need_hidden_states
             and self.dsa_topk_indices_buf is None
-            and batch.enable_overlap
+            and get_schedule().launches_before_result
             and batch.prefill_input_ids_cpu is None
         )
 
@@ -690,6 +694,7 @@ class FutureMap:
         extras (stash() would lazy-init the spec bufs from the payload)."""
         self.flush_deferred_relay()
         self._bonus_before_publish = False
+        self._pregathered_bonus = None
         self.output_tokens_buf[indices] = bonus_tokens.to(self.output_tokens_buf.dtype)
 
     def resolve_mixed_spec_tails(self, batch: ScheduleBatch) -> None:
@@ -860,6 +865,7 @@ class FutureMap:
         self._maybe_init_forward_bufs(payload)
         self._maybe_init_dsa_topk_indices_buf(payload)
         relay = self._relay
+        self._pregathered_bonus = None
         self._bonus_before_publish = (
             relay is not None and payload.bonus_tokens is relay.published_bonus
         )
