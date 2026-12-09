@@ -19,7 +19,7 @@ from sglang.srt.mem_cache.common import _req_radix_key
 
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.decode import DecodeRequest
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +101,14 @@ class DecodeHiCachePreallocMixin:
                     prefix_keys,
                     extra_key=req.extra_key,
                     cache_salt=req.cache_salt,
+                    kv_hints=req.kv_hints,
+                    # Only a namespaced binding reads the matched prefix.
+                    matched_prefix_tokens=(
+                        req.origin_input_ids[:matched_len]
+                        if (req.extra_key is not None or req.cache_salt is not None)
+                        and self.tree_cache.forwards_kv_hint_actions(req.kv_hints)
+                        else None
+                    ),
                 )
 
         return DecodePrefixMatch(
@@ -147,6 +155,8 @@ class DecodeHiCachePreallocMixin:
                 extra_key=req.extra_key,
                 cache_salt=req.cache_salt,
                 storage_hit_end=matched_len + prefix_match.l3_storage_hit_length,
+                kv_hints=req.kv_hints,
+                request_cache_salt=req._user_cache_salt,
             )
             prefix_match.prefetch_registered = self.tree_cache.has_ongoing_prefetch(
                 req.cache_request_handle
@@ -219,9 +229,6 @@ class DecodeHiCacheTransferMixin:
         if pm.l3_storage_hit_length > 0:
             if not self.tree_cache.check_prefetch_progress(dr.req.cache_request_handle):
                 return False
-            dr.req.storage_hit_length, dr.req.storage_hit_start = (
-                self.tree_cache.pop_prefetch_loaded_span(dr.req.cache_request_handle)
-            )
 
         # The transfer suffix is already allocated: rematch only promised tokens,
         # without overwriting the request's preallocation state or lock receipt.
@@ -241,9 +248,10 @@ class DecodeHiCacheTransferMixin:
             )
         )
         owned_node = dr.req.last_node
+        load_back_refusals = dr.req.load_back_refusals
         try:
             dr.req.last_node = rematch.last_device_node
-            loaded_len, restored_node = self.tree_cache.init_load_back(
+            load_back = self.tree_cache.init_load_back(
                 InitLoadBackParams(
                     best_match_node=rematch.best_match_node,
                     host_hit_length=rematch.host_hit_length,
@@ -252,8 +260,20 @@ class DecodeHiCacheTransferMixin:
             )
         finally:
             dr.req.last_node = owned_node
+        if load_back is None and dr.req.load_back_refusals == load_back_refusals:
+            # A deferred load did not refuse admission; retry next tick.
+            return False
+        # Consume the L3 span only once load-back is queued, not on deferred retries.
+        if load_back is not None and pm.l3_storage_hit_length > 0:
+            dr.req.storage_hit_length, dr.req.storage_hit_start = (
+                self.tree_cache.pop_prefetch_loaded_span(dr.req.cache_request_handle)
+            )
+        loaded_len, restored_node = load_back or (0, None)
         # Failback: total coverage < required prefix means device alloc likely failed.
-        if rematch.device_prefix_len + loaded_len < pm.decode_prefix_len:
+        if (
+            load_back is None
+            or rematch.device_prefix_len + loaded_len < pm.decode_prefix_len
+        ):
             logger.warning(
                 "HiCache load_back failed for rid=%s: device_indices=%d, "
                 "new_indices=%d, expected decode_prefix_len=%d (l1=%d, l2=%d, l3=%d)",
