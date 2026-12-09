@@ -47,13 +47,13 @@ def test_identical_scales_skip_requantization(scales, logical_widths):
 
 
 @pytest.mark.parametrize(
-    "scales,logical_widths",
+    "scales,logical_widths,expected_max",
     [
-        pytest.param([1.0, 0.5], [4, 3], id="gate_up"),
-        pytest.param([0.5, 1.0, 0.25], [4, 2, 1], id="qkv"),
+        pytest.param([1.0, 0.5], [4, 3], 1.0, id="gate_up"),
+        pytest.param([0.25, 0.5, 0.125], [4, 2, 1], 0.5, id="qkv"),
     ],
 )
-def test_different_scales_requantize_each_shard(scales, logical_widths):
+def test_different_scales_requantize_each_shard(scales, logical_widths, expected_max):
     weight = torch.arange(1, 29, device="cpu").reshape(7, 4).to(torch.float8_e4m3fn)
     scales = torch.tensor(scales, dtype=torch.float32, device="cpu")
     row_scales = scales.repeat_interleave(torch.tensor(logical_widths, device="cpu"))
@@ -64,7 +64,9 @@ def test_different_scales_requantize_each_shard(scales, logical_widths):
             weight, scales, logical_widths
         )
 
-    torch.testing.assert_close(max_scale, scales.new_tensor(1.0), rtol=0, atol=0)
+    torch.testing.assert_close(
+        max_scale, scales.new_tensor(expected_max), rtol=0, atol=0
+    )
     # Power-of-two scales make the conversion exact, including shard boundaries.
     torch.testing.assert_close(
         result.float() * max_scale, expected_weight, rtol=0, atol=0
