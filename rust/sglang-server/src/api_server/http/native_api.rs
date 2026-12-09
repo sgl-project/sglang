@@ -586,7 +586,7 @@ fn health_routes() -> Router<Arc<AppState>> {
 }
 
 async fn health_without_generation(State(state): State<Arc<AppState>>) -> Response {
-    if state.core.is_serving() && !state.core.is_draining() {
+    if state.core.is_serving() && !state.core.is_draining() && !state.core.thread_panicked() {
         StatusCode::OK.into_response()
     } else {
         StatusCode::SERVICE_UNAVAILABLE.into_response()
@@ -596,9 +596,10 @@ async fn health_without_generation(State(state): State<Arc<AppState>>) -> Respon
 /// `GET /health_generate` — deep health: confirm the scheduler → detok path is
 /// producing output. 200 if the response heartbeat advances within `timeout`
 /// (from `SGLANG_HEALTH_CHECK_TIMEOUT`, frozen at router build), else 503.
-/// It also returns 503 until startup warmup completes. (`/health` uses the same
-/// handler when its env gate is on, without `metadata_headers`.) A healthy
-/// `/health_generate` carries the configured `health_generate_headers`.
+/// It also returns 503 until startup warmup completes, and once a runtime
+/// thread has panicked. (`/health` uses the same handler when its env gate is
+/// on, without `metadata_headers`.) A healthy `/health_generate` carries the
+/// configured `health_generate_headers`.
 ///
 /// Fires a pre-tokenized 1-token probe (`input_ids = [0]`, skips the tokenizer) so
 /// an idle pipeline produces a frame, then watches the *global*
@@ -626,9 +627,12 @@ async fn health_generate(
             }
             response
         }
-        Ok(HealthStatus::NotReady | HealthStatus::Stalled | HealthStatus::Draining) => {
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
+        Ok(
+            HealthStatus::NotReady
+            | HealthStatus::Stalled
+            | HealthStatus::ThreadPanicked
+            | HealthStatus::Draining,
+        ) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(CoreError::Unavailable) => native_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "service unavailable",
@@ -650,6 +654,7 @@ async fn generate(
     State(state): State<Arc<AppState>>,
     start: Option<Extension<crate::RequestStart>>,
     held: Option<Extension<HeldGeneration>>,
+    ext: Option<Extension<crate::GenerateExt>>,
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> Response {
@@ -681,6 +686,13 @@ async fn generate(
         Err((code, message, stream)) => return native_error(code, &message, stream),
     };
     let stream = payloads.first().is_some_and(|request| request.stream);
+    if is_batch && ext.is_some() {
+        // A layer's per-request data names no item; inserting it on a batch
+        // is the layer's bug, not the client's.
+        let message = "a batch /generate body cannot carry a GenerateExt";
+        tracing::error!(error = %message, "rejected request");
+        return native_error(StatusCode::INTERNAL_SERVER_ERROR, message, stream);
+    }
     // Python starts APIServerReqTimeStats after request normalization and before
     // tokenization / multimodal preprocessing / scheduler dispatch. Start at the
     // equivalent boundary: into_requests() has normalized the body, while prefetch
@@ -695,6 +707,7 @@ async fn generate(
             .into_iter()
             .next()
             .expect("into_requests yields >=1 payload");
+        payload.ext = ext.map(|Extension(ext)| ext);
         let held = held
             .and_then(|Extension(held)| held.take())
             .map(|held| held.claim(&mut payload));
@@ -755,6 +768,17 @@ fn sampling_logprobs_mode_set(mode: &serde_json::Value, batch: Option<usize>) ->
             modes.is_empty() || modes.iter().take(n).any(|mode| !mode.is_null())
         }
         _ => true,
+    }
+}
+
+// A top-level `null` or `-1` is unset; anything else is set,
+// including a batch's list unless it holds `n` entries that are all `-1`.
+fn bidir_prefix_len_set(len: &serde_json::Value, batch: Option<usize>) -> bool {
+    match (len, batch) {
+        (serde_json::Value::Array(lens), Some(n)) => {
+            lens.len() != n || lens.iter().any(|len| len.as_i64() != Some(-1))
+        }
+        _ => !len.is_null() && len.as_i64() != Some(-1),
     }
 }
 
@@ -904,8 +928,9 @@ pub(super) fn generate_requests(
     if let Err(error) = merge_preferred_sampling(&mut body, &default_max_new_tokens) {
         return Err((StatusCode::INTERNAL_SERVER_ERROR, error, false));
     }
-    // Outside the schema, so decoding drops it; checked below.
+    // Outside the schema, so decoding drops them; checked below.
     let sampling_logprobs_mode = body.get("sampling_logprobs_mode").cloned();
+    let bidir_prefix_len = body.get("bidir_prefix_len").cloned();
     let flat_top_logprobs = flat_top_logprobs_of(&body);
     // The schema (sglang_api_types) is the contract: decode errors carry
     // serde's field-level text, as Python's 400s do.
@@ -926,6 +951,12 @@ pub(super) fn generate_requests(
     let batch = is_batch.then_some(requests.len());
     if sampling_logprobs_mode.is_some_and(|mode| sampling_logprobs_mode_set(&mode, batch)) {
         let message = "sampling_logprobs_mode can only be set when return_sampling_mask=true.";
+        tracing::warn!(error = %message, "rejected request");
+        return Err((StatusCode::BAD_REQUEST, message.into(), stream));
+    }
+    // Python acts on the boundary; dropped, the request would be served causally.
+    if bidir_prefix_len.is_some_and(|len| bidir_prefix_len_set(&len, batch)) {
+        let message = "bidir_prefix_len is not supported by the Rust server";
         tracing::warn!(error = %message, "rejected request");
         return Err((StatusCode::BAD_REQUEST, message.into(), stream));
     }
@@ -1324,6 +1355,7 @@ fn json_response(status: StatusCode, json: String) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::buffers::{BufferData, BufferStore};
     use crate::message::request::RequestKind;
     use crate::message::response::{ChunkEvent, ResponseItem};
     use crate::tokenizer_manager::wiring::TmEvent;
@@ -1398,6 +1430,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: false,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -1425,9 +1458,10 @@ mod tests {
 
     /// The generation-free `/health` of a multimodal model answers 503 until
     /// its MM processor is installed, even with startup warmup skipped, since
-    /// a generation sent earlier would wait in admission.
+    /// a generation sent earlier would wait in admission; and again once a
+    /// runtime thread has died of a panic.
     #[tokio::test]
-    async fn generation_free_health_waits_for_the_mm_processor() {
+    async fn generation_free_health_waits_for_the_mm_processor_and_fails_on_a_panic() {
         struct NoMedia;
         impl crate::multi_modality::worker::MmProcessor for NoMedia {
             fn process(
@@ -1441,6 +1475,7 @@ mod tests {
                 unreachable!("no request carries media")
             }
         }
+        let thread_panics = Arc::new(crate::utils::threads::ThreadPanics::default());
         let state = Arc::new(AppState {
             core: crate::api_server::handlers::CoreHandle::new(
                 flume::unbounded().0,
@@ -1448,6 +1483,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: thread_panics.clone(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -1470,8 +1506,11 @@ mod tests {
         let response = health_without_generation(State(state.clone())).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(state.core.set_mm_processor(Arc::new(NoMedia)));
-        let response = health_without_generation(State(state)).await;
+        let response = health_without_generation(State(state.clone())).await;
         assert_eq!(response.status(), StatusCode::OK);
+        thread_panics.record_thread_death("test-pool", &"injected panic");
+        let response = health_without_generation(State(state)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// `/health` answers 503 while Python runs `--warmups` through the
@@ -1496,6 +1535,7 @@ mod tests {
                     request_log: None,
                     generate_validator: None,
                     abort_hook: None,
+                    thread_panics: Default::default(),
                 },
             ),
             server_args: Arc::new(crate::message::config::ServerArgs::default()),
@@ -1536,6 +1576,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: activity.clone(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -1583,6 +1624,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: true,
                     mm_limits: Default::default(),
@@ -1616,9 +1658,14 @@ mod tests {
         assert!(intake_rx.try_recv().is_err());
     }
 
+    /// A layer's [`crate::GenerateExt`]: the msgpack map `{"k": true}`.
+    const TEST_EXT: &[u8] = b"\x81\xa1k\xc3";
+
     /// Also: an HTTP layer's [`crate::RequestStart`] starts the request's
-    /// timing, so `e2e_latency` covers the layer's work too.
-    async fn assert_native_http_rid_echo(client_rid: &str, stream: bool) {
+    /// timing, so `e2e_latency` covers the layer's work too; with `ext`, its
+    /// [`crate::GenerateExt`] reaches the request and leaves as the `ext`
+    /// buffer, which a request without one does not carry.
+    async fn assert_native_http_rid_echo(client_rid: &str, stream: bool, ext: bool) {
         let (intake_tx, intake_rx) = flume::unbounded();
         let (abort_tx, abort_rx) = flume::unbounded();
         let core = crate::api_server::handlers::CoreHandle::new(
@@ -1627,6 +1674,7 @@ mod tests {
             crate::api_server::handlers::CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -1650,15 +1698,25 @@ mod tests {
 
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
         let responder = tokio::spawn(async move {
-            let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap()
+            let TmEvent::Intake {
+                mut request,
+                admission,
+            } = intake_rx.recv_async().await.unwrap()
             else {
                 panic!("HTTP generation must enter through core intake");
             };
             assert!(admission.try_accept());
-            let RequestKind::Generate(generate) = &request.kind else {
+            let RequestKind::Generate(generate) = &mut request.kind else {
                 panic!("/generate must submit a generation request");
             };
             assert_eq!(generate.input_ids.as_deref(), Some([1, 2].as_slice()));
+            let buffers = generate.take_buffers();
+            let ext_bytes = match crate::message::buffers::find(&buffers, "ext").map(|b| &b.store) {
+                Some(BufferStore::Inline(BufferData::U8(bytes))) => Some(bytes.clone()),
+                None => None,
+                Some(store) => panic!("ext must be inline bytes: {store:?}"),
+            };
+            assert_eq!(ext_bytes.as_deref(), ext.then_some(TEST_EXT));
             let rid = request.rid.clone();
             if stream {
                 request
@@ -1691,13 +1749,17 @@ mod tests {
         });
 
         let layer_work = Duration::from_secs(5);
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method("POST")
             .uri("/generate")
             .header("content-type", "application/json")
             .extension(crate::RequestStart(
                 Instant::now().checked_sub(layer_work).unwrap(),
-            ))
+            ));
+        if ext {
+            request = request.extension(crate::GenerateExt(TEST_EXT.to_vec()));
+        }
+        let request = request
             .body(Body::from(
                 serde_json::to_vec(&serde_json::json!({
                     "rid": client_rid,
@@ -1754,14 +1816,14 @@ mod tests {
 
     #[tokio::test]
     async fn unary_http_generate_round_trips_through_frontend_handle() {
-        assert_native_http_rid_echo("client-rid", false).await;
+        assert_native_http_rid_echo("client-rid", false, true).await;
     }
 
     #[tokio::test]
     async fn long_rids_round_trip_through_unary_and_streaming_http() {
         for client_rid in ["x".repeat(200), "é".repeat(128)] {
             for stream in [false, true] {
-                assert_native_http_rid_echo(&client_rid, stream).await;
+                assert_native_http_rid_echo(&client_rid, stream, false).await;
             }
         }
     }
@@ -1793,6 +1855,7 @@ mod tests {
                 request_log: None,
                 generate_validator: None,
                 abort_hook: None,
+                thread_panics: Default::default(),
             },
         );
         let state = Arc::new(AppState {
@@ -1873,6 +1936,7 @@ mod tests {
             crate::api_server::handlers::CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -1941,6 +2005,7 @@ mod tests {
             crate::api_server::handlers::CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -2038,6 +2103,31 @@ mod tests {
                 );
             }
         }
+        // A layer's GenerateExt is for one request: on a batch it is the
+        // server's error, logged as one.
+        let logs = crate::utils::logging::capture_logs();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/generate")
+            .header("content-type", "application/json")
+            .extension(crate::GenerateExt(TEST_EXT.to_vec()))
+            .body(Body::from(r#"{"text": ["a", "b"]}"#))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let message = "a batch /generate body cannot carry a GenerateExt";
+        assert_eq!(
+            parse(std::str::from_utf8(&bytes).unwrap())["error"]["message"],
+            message
+        );
+        let rejections = logs.rejections();
+        assert!(
+            matches!(rejections.as_slice(), [line] if line.contains("ERROR") && line.contains(message)),
+            "{rejections:?}"
+        );
         // A mode Python reads as unset passes.
         for body in [
             serde_json::json!({"text": "hi", "sampling_logprobs_mode": null}),
@@ -2071,6 +2161,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -2456,6 +2547,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -2580,6 +2672,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -2865,6 +2958,7 @@ mod tests {
                     request_log: None,
                     generate_validator: None,
                     abort_hook: None,
+                    thread_panics: Default::default(),
                 },
             );
             let state = Arc::new(AppState {
@@ -3382,6 +3476,7 @@ mod tests {
             crate::api_server::handlers::CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -4330,6 +4425,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),

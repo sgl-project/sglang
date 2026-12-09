@@ -186,6 +186,7 @@ from sglang.srt.utils import (
     get_available_gpu_memory,
     is_cuda,
     is_gfx95_supported,
+    is_mlu,
     is_npu,
 )
 from sglang.srt.utils.aiter import maybe_pre_warm_aiter_chip_info
@@ -420,10 +421,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # companion never runs there and any prefix goes through sparse MLA.
         # DSA decides this itself, so it holds just as well when a hybrid
         # backend (KDA + DSA: Kimi-K3.1, GLM-5.3-Flash) wraps DSA as its
-        # full-attention backend. The unwrap is therefore model-independent
-        # and does not depend on _kimi_k31_rocm_bcg.
-        backend = self.model_runner.attn_backend
-        backend = getattr(backend, "full_attn_backend", backend)
+        # full-attention backend, and does not depend on _kimi_k31_rocm_bcg.
+        backend = self.model_runner.attn_backend.resolve(ForwardMode.EXTEND)
         return isinstance(backend, DeepseekSparseAttnBackend)
 
     def __init__(self, model_runner: ModelRunner):
@@ -1566,6 +1565,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         is_mixed: bool = False,
         batch_max_context_len: Optional[int] = None,
         contains_mm_inputs: bool = False,
+        has_bidir_blocks: bool = False,
     ) -> bool:
         """Rank-local replay eligibility: the single source of truth for
         ``can_run_graph`` (ForwardBatch, forward time) and the dp mlp-sync
@@ -1607,12 +1607,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         if replace_embeds is not None:
             return False
-        # Off CUDA, BCG takes the MHA companion, whose prefix path is
+        if has_bidir_blocks:
+            return False
+        # Off CUDA and MLU, BCG takes the MHA companion, whose prefix path is
         # uncapturable. DSA is exempt: it stays on sparse MLA under BCG.
         if (
             self.prefill_backend_name == Backend.BREAKABLE
             and self.has_mha_companion_layers
-            and not is_cuda()
+            and not (is_cuda() or is_mlu())
             and prefix_lens is not None
             and any(prefix_lens)
             and not self._attn_backend_is_dsa
@@ -1706,6 +1708,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 )
             ),
             batch_max_context_len=batch_max_context_len,
+            has_bidir_blocks=forward_batch.bidir_blocks is not None,
         ):
             return False
         if getattr(self, "enable_cp_bcg_capture", False):
@@ -2411,7 +2414,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if (
             self._is_breakable_backend
             and self.has_mha_companion_layers
-            and not is_cuda()
+            and not (is_cuda() or is_mlu())
         ):
             self._restore_mha_capture_state(static_forward_batch)
 

@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Tuple, Union
 import msgspec
 import torch
 
+from sglang.kernels.ops.mamba.sconv_tracking import exact_track_seqlen
 from sglang.srt.beam_search.batch_tail import (
     BeamTail,
     append_beam_tail,
@@ -214,8 +215,13 @@ def set_mamba_track_indices_from_reqs(
     )
 
 
-def unresumable_abort_message() -> str:
+def unresumable_abort_message(*, is_bidir: bool = False) -> str:
     if get_disagg().disaggregation_mode == "decode":
+        if is_bidir:
+            return (
+                "Retracted request aborted: the rebootstrap recomputes the KV from "
+                "token ids, which cannot rebuild bidir_prefix_len attention. Retry later."
+            )
         return (
             "Retracted request aborted: the rebootstrap recomputes the KV from "
             "token ids, which cannot rebuild multimodal inputs or embeds. Retry later."
@@ -295,7 +301,7 @@ def retract_all(
         ):
             req.request_finish(
                 FINISH_ABORT(
-                    unresumable_abort_message(),
+                    unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
                     status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                 )
             )
@@ -419,6 +425,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     chunked_req: Optional[Req] = None
     chunked_req_next_prompt_token: Optional[int] = None
     contains_last_prefill_chunk: bool = True
+    # Carries an external-linker load verdict around the PP ring.
+    pp_linker_load: bool = False
 
     # Tracks process_prefill_chunk() on the original scheduler batch only.
     prefill_chunk_processed: bool = False
@@ -449,6 +457,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     forward_iter: Optional[int] = None
     launch_ts: Optional[float] = None
     after_idle_gap: bool = False
+    # The step every attention-DP rank launches together (see DPStepCounter);
+    # None when no MLP-sync gather numbered this step.
+    dp_step_id: Optional[int] = None
 
     # === GPU tensors crossing to ForwardBatch (clone targets for stream isolation) ===
     # Batched arguments to model runner
@@ -557,6 +568,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Has grammar
     has_grammar: bool = False
 
+    has_bidir_reqs: bool = False
+
     # The sum of all sequence lengths
     seq_lens_sum: int = None
     extend_num_tokens: Optional[int] = None
@@ -615,6 +628,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         spec_algorithm: SpeculativeAlgorithm,
         chunked_req: Optional[Req] = None,
         dllm_config: Optional[DllmConfig] = None,
+        has_bidir_reqs: Optional[bool] = None,
     ):
         return_logprob = any(req.return_logprob for req in reqs)
 
@@ -628,6 +642,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             model_config=model_config,
             return_logprob=return_logprob,
             has_grammar=any(req.grammar for req in reqs),
+            has_bidir_reqs=(
+                any(req.bidir_prefix_len >= 0 for req in reqs)
+                if has_bidir_reqs is None
+                else has_bidir_reqs
+            ),
             device=req_to_token_pool.device,
             spec_algorithm=spec_algorithm,
             return_hidden_states=return_hidden_states_mode.need_capture(),
@@ -1146,10 +1165,22 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         prefix_len = req.prefix_len
         seq_end = req.extend_end
+        track_end = (
+            min(seq_end, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else seq_end
+        )
+        track_extend_len = max(0, track_end - prefix_len)
+        if req.shares_history and prefix_len % checkpoint_grid != 0:
+            return self._streaming_turn_track_entry(
+                req=req,
+                checkpoint_grid=checkpoint_grid,
+                state_chunk_size=state_chunk_size,
+            )
         if get_parallel().dcp_enabled:
             # DCP widens radix pages beyond scheduler chunk boundaries. Pick an
             # absolute page depth only when the kernel produced an h snapshot.
-            mamba_track_seqlen_aligned = (seq_end // checkpoint_grid) * checkpoint_grid
+            mamba_track_seqlen_aligned = (
+                track_end // checkpoint_grid
+            ) * checkpoint_grid
             mask = (
                 mamba_track_seqlen_aligned > prefix_len
                 and (mamba_track_seqlen_aligned - prefix_len) % cache_chunk_size == 0
@@ -1159,7 +1190,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # checkpoint grid. Without DCP, keep tracking snapshots relative to
             # that request prefix so later chunks can continue donating states.
             boundary = prefill_checkpoint_boundary(
-                prefix_len, req.extend_len, checkpoint_grid
+                prefix_len=prefix_len,
+                extend_len=track_extend_len,
+                checkpoint_grid=checkpoint_grid,
             )
             mask = boundary is not None
             mamba_track_seqlen_aligned = prefix_len if boundary is None else boundary
@@ -1198,25 +1231,53 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # See _force_track_h() for more details.
                 mamba_track_seqlen = _force_track_h(branch)
                 mamba_track_seqlen_aligned = branch
-            kv_storage_of(
-                self.req_to_token_pool, self.token_to_kv_pool_allocator
-            ).advance(
-                req,
-                tracking=TrackingAdvance(
-                    boundary=mamba_track_seqlen_aligned,
-                    last_position=track_position,
-                    next_position=track_position
-                    if get_exec().mamba.enable_mamba_extra_buffer_lazy
-                    else self.req_to_token_pool.get_mamba_ping_pong_other_idx(
-                        track_position
-                    ),
-                ),
+            self._advance_state_tracking(
+                req, boundary=mamba_track_seqlen_aligned, track_position=track_position
             )
 
         return _MambaRadixCacheV2TrackEntry(
             track_mask=mask,
             track_position=track_position,
             track_seqlen=mamba_track_seqlen,
+        )
+
+    def _streaming_turn_track_entry(
+        self, *, req: Req, checkpoint_grid: int, state_chunk_size: int
+    ) -> _MambaRadixCacheV2TrackEntry:
+        """A streaming turn resumes off the page grid, so a checkpoint counted from
+        its prefix names no radix page: track the last page boundary the extend
+        crosses at an exact depth, which must leave a full state chunk inside it."""
+        boundary = req.extend_end // checkpoint_grid * checkpoint_grid
+        track_position = req.kv.mamba_next_track_idx
+        if boundary - req.prefix_len < state_chunk_size:
+            return _MambaRadixCacheV2TrackEntry(
+                track_mask=False, track_position=track_position, track_seqlen=-1
+            )
+        self._advance_state_tracking(
+            req, boundary=boundary, track_position=track_position
+        )
+        return _MambaRadixCacheV2TrackEntry(
+            track_mask=True,
+            track_position=track_position,
+            track_seqlen=exact_track_seqlen(boundary),
+        )
+
+    def _advance_state_tracking(
+        self, req: Req, *, boundary: int, track_position: int
+    ) -> None:
+        kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator).advance(
+            req,
+            tracking=TrackingAdvance(
+                boundary=boundary,
+                last_position=track_position,
+                next_position=(
+                    track_position
+                    if get_exec().mamba.enable_mamba_extra_buffer_lazy
+                    else self.req_to_token_pool.get_mamba_ping_pong_other_idx(
+                        track_position
+                    )
+                ),
+            ),
         )
 
     def _collect_deferred_mamba_cow_and_clear(self, reqs):
@@ -1669,6 +1730,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         rows = []
         for i, req in enumerate(self.reqs):
             assert req.kv.mamba_ping_pong_track_buffer is not None
+            if req.bidir_prefix_len >= 0:
+                # No slot (-1): a verify must not overwrite the state-block checkpoint.
+                track_positions.append(-1)
+                continue
             if not mamba_lazy_spec_in_window(
                 req, mamba_track_interval, max_draft_tokens
             ):
@@ -1751,6 +1816,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             mamba_track_interval = mamba_track_grid(self.tree_cache.page_size)
             track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
             track_mask_cpu = track_remainders_cpu == 0
+            if self.has_bidir_reqs and track_mask_cpu.any():
+                for i, req in enumerate(self.reqs):
+                    if req.bidir_prefix_len >= 0:
+                        track_mask_cpu[i] = False
 
             if len(self.reqs) == 0:
                 self.mamba_track_indices = torch.empty(
@@ -1765,11 +1834,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 set_mamba_track_indices_from_reqs(self)
 
             self.mamba_track_mask_cpu = track_mask_cpu.tolist()
-            self.mamba_track_mask_next_cpu = (
-                (track_remainders_cpu == mamba_track_interval - 1).tolist()
-                if get_schedule().launches_before_result
-                else None
-            )
+            if get_schedule().launches_before_result:
+                track_mask_next = track_remainders_cpu == mamba_track_interval - 1
+                if self.has_bidir_reqs and track_mask_next.any():
+                    for i, req in enumerate(self.reqs):
+                        if req.bidir_prefix_len >= 0:
+                            track_mask_next[i] = False
+                self.mamba_track_mask_next_cpu = track_mask_next.tolist()
+            else:
+                self.mamba_track_mask_next_cpu = None
             # ScheduleBatch.copy() snapshots the list of requests, but the Req
             # objects remain shared. The next overlapped decode can therefore
             # advance their counters before this batch's result is processed.
@@ -1813,6 +1886,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Filter out all requests. Stale tensors are left as-is: is_empty()
             # keys off reqs, so callers drop the batch before a forward reads them.
             self.reqs = []
+            self.has_bidir_reqs = False
             # Release the requests the decode rows hold.
             self.decode_rows = None
             self.return_hidden_states = False
@@ -1870,6 +1944,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.token_ids_logprobs = None
 
         self.has_grammar = any(req.grammar for req in self.reqs)
+        self.has_bidir_reqs = self.has_bidir_reqs and any(
+            req.bidir_prefix_len >= 0 for req in self.reqs
+        )
         self.return_hidden_states_mode = get_batch_return_hidden_states_mode(self.reqs)
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
 
@@ -1936,6 +2013,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         self.return_logprob = self.return_logprob or other.return_logprob
         self.has_grammar = self.has_grammar or other.has_grammar
+        self.has_bidir_reqs = self.has_bidir_reqs or other.has_bidir_reqs
         self.return_hidden_states_mode = max(
             self.return_hidden_states_mode, other.return_hidden_states_mode
         )
@@ -1955,6 +2033,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             reqs=self.reqs[:],
             launched_reqs=self.launched_reqs,
             chunked_req=self.chunked_req,
+            pp_linker_load=self.pp_linker_load,
             extend_lens=self.extend_lens,
             prefix_lens=self.prefix_lens,
             req_to_token_pool=self.req_to_token_pool,
@@ -1966,6 +2045,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             out_cache_loc=self.out_cache_loc,
             return_logprob=self.return_logprob,
             has_grammar=self.has_grammar,
+            has_bidir_reqs=self.has_bidir_reqs,
             return_hidden_states=self.return_hidden_states,
             return_hidden_states_mode=self.return_hidden_states_mode,
             decoding_reqs=self.decoding_reqs,
@@ -1998,6 +2078,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             forward_iter=self.forward_iter,
             launch_ts=self.launch_ts,
             after_idle_gap=self.after_idle_gap,
+            dp_step_id=self.dp_step_id,
             extend_num_tokens=self.extend_num_tokens,
         )
 
