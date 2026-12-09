@@ -3,6 +3,7 @@
 import datetime
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,12 +12,12 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from sglang.srt.layers import logits_processor
-from sglang.srt.layers.logits_processor import (
-    LogitsProcessor,
-    initialize_deferred_decode_logits,
-)
+from sglang.srt.environ import envs
+from sglang.srt.layers import logits_processor, sampler
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.model_runner_components import sharded_greedy
+from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -43,14 +44,37 @@ def _startup_worker(rank, world, rendezvous):
             return torch.cat(peers, -1)
 
         with (
+            ExitStack() as stack,
             patch.object(logits_processor, "is_hip", return_value=True),
             patch.object(
                 logits_processor,
                 "get_parallel",
                 return_value=SimpleNamespace(tp_group=group, tp_size=world),
             ),
+            patch.object(
+                sharded_greedy,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_rank=rank),
+            ),
+            patch.object(sampler, "_is_hip", True),
+            patch.object(sampler, "_disable_aiter_greedy_sample", False),
         ):
-            for veto_rank in (None, 0, 1):
+            stack.enter_context(envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(True))
+            for flag in (
+                envs.SGLANG_SANITIZE_NAN_LOGITS,
+                envs.SGLANG_ENABLE_NAN_LOGITS_CHECK,
+                envs.SGLANG_ENABLE_ASYNC_ASSERT,
+                envs.SGLANG_TRACE_LOGITS_E2E,
+                envs.SGLANG_TRACE_LOGITS_E2E_SYNC,
+            ):
+                stack.enter_context(flag.override(False))
+            for veto_rank, veto in (
+                (None, None),
+                (0, "custom_sampler"),
+                (1, "custom_sampler"),
+                (0, "greedy_contract"),
+                (1, "greedy_contract"),
+            ):
 
                 class Model(torch.nn.Module):
                     supports_deferred_decode_logits = True
@@ -82,10 +106,32 @@ def _startup_worker(rank, world, rendezvous):
                 )
                 processor._can_use_tp_lm_head_all_to_all = lambda *a: False
                 model.logits_processor = processor
-                allowed = initialize_deferred_decode_logits(
-                    model, local_allowed=rank != veto_rank
+
+                class CustomSampler(sampler.Sampler):
+                    pass
+
+                sampler_type = (
+                    CustomSampler
+                    if rank == veto_rank and veto == "custom_sampler"
+                    else sampler.Sampler
                 )
-                assert allowed == (veto_rank is None)
+                sampling = sampler_type.__new__(sampler_type)
+                torch.nn.Module.__init__(sampling)
+                with patch.object(
+                    sampler,
+                    "_use_aiter",
+                    rank == veto_rank and veto == "greedy_contract",
+                ):
+                    pipeline = sharded_greedy.ShardedGreedyConfiguration().freeze(
+                        model=model,
+                        sampling_pipeline=SamplingPipeline(
+                            sampler=sampling, watermark=None
+                        ),
+                        sampling_observer=None,
+                        forward_observer=None,
+                        uocr_greedy_graph=None,
+                        hf_config=SimpleNamespace(architectures=["GptOssForCausalLM"]),
+                    )
                 metadata = SimpleNamespace(
                     forward_mode=ForwardMode.DECODE,
                     next_token_logits_buffer=None,
@@ -99,6 +145,7 @@ def _startup_worker(rank, world, rendezvous):
                     torch.testing.assert_close(actual, full)
                     assert not metadata.decode_deferred_gather
                     assert actual.argmax(-1).tolist() == [7]
+                assert pipeline.sharded_greedy_allowed == (veto_rank is None)
     finally:
         dist.destroy_process_group()
 
@@ -108,7 +155,7 @@ class TestStartupVeto(CustomTestCase):
         dist.is_available() and dist.is_gloo_available(), "CPU Gloo required"
     )
     def test_rank_local_veto_preserves_full_logits_on_all_ranks(self):
-        """A peer veto must keep global token 7 visible on both TP2 ranks."""
+        """Either rank's sampler veto must preserve full logits before token choice."""
         with tempfile.TemporaryDirectory() as directory:
             mp.spawn(
                 _startup_worker,
