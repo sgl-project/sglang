@@ -134,6 +134,13 @@ pub(super) struct ResponseFormat {
     json_schema: Option<JsonSchemaFormat>,
 }
 
+impl ResponseFormat {
+    /// A `json_object` or `json_schema` format.
+    pub(super) fn is_json(&self) -> bool {
+        matches!(self.kind, FormatKind::JsonObject | FormatKind::JsonSchema)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum FormatKind {

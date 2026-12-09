@@ -13,7 +13,6 @@ use sglang_api_types::api::v1::{
     token_ids_or_list,
 };
 
-use super::kimi_k3_tag::{auto_tool_call_tag, forced_tool_call_tag, none_tool_call_tag};
 use super::kimi_k3_wire::{self, ChatWire, KimiK3Wire};
 use super::request::{
     OneOrList, ResponseFormat, StreamOptions, custom_labels, default_model, format_json_schema,
@@ -24,13 +23,12 @@ use super::wire::{
     finish_fields, logprob_slice, logprobs_length, now, unary_reply, unary_response,
 };
 use super::{OPENAI_MAX_N, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
-use crate::py::python_json;
 use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
 
 use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
 mod tools;
 
-use tools::{RequestTools, ToolChoice};
+use tools::{ConstraintContext, RequestTools, ToolChoice};
 
 #[cfg(feature = "render")]
 mod deepseek;
@@ -200,6 +198,12 @@ impl ChatModel {
 
     fn is_kimi_k3(&self) -> bool {
         self.chat_encoding_spec.as_deref() == Some("kimi_k3")
+    }
+
+    /// The encoding adapter's `renders_response_format`: K3's states the
+    /// request's `response_format` in the prompt.
+    fn renders_response_format(&self) -> bool {
+        self.is_kimi_k3()
     }
 
     /// Match Python chat's detokenization for models whose parsers need special tokens.
@@ -591,13 +595,32 @@ pub fn lower_chat(
         _ => None,
     };
 
+    // `_process_messages` builds the tool-call constraint before
+    // `to_sampling_params` merges it with the request's own.
+    let think_tokens = parser
+        .map(|config| config.think_tokens())
+        .unwrap_or_default();
+    let think_tokens: Vec<&str> = think_tokens.into_iter().filter(|t| !t.is_empty()).collect();
+    let tool_call = match &tools {
+        Some(tools) => tools.constraint(&ConstraintContext {
+            tool_parser: tool_call_parser,
+            definitions: tool_definitions.as_deref().unwrap_or_default(),
+            parallel_tool_calls: request.parallel_tool_calls,
+            think_tokens: &think_tokens,
+            kimi_k3_encoding: model.is_kimi_k3(),
+        })?,
+        None => None,
+    };
+    if let Some(tool_call) = &tool_call {
+        request.response_format = request.response_format.take().filter(|format| {
+            !tool_call.drops_response_format(format, model.renders_response_format())
+        });
+    }
+
     let mut lowered = generate_body(
         &request, &kwargs, model, prompt_ids, thinking, headers, settings,
     )?;
     lowered.custom_labels = labels;
-    // `get_structure_constraint`: K3's tool parser constrains tool calls by its
-    // structural tag, unless the request is already constrained; Python tests
-    // the constraints by truthiness, so empty strings are unset.
     let Some(sampling_params_or_list::Value::One(sampling)) = lowered
         .sampling_params
         .as_mut()
@@ -605,64 +628,8 @@ pub fn lower_chat(
     else {
         unreachable!("one sampling configuration")
     };
-    let constrained = [&sampling.regex, &sampling.ebnf, &sampling.json_schema]
-        .iter()
-        .any(|value| value.as_deref().is_some_and(|v| !v.is_empty()));
-    let forced = tools.as_ref().and_then(|tools| tools.choice.forced());
-    if let (Some(forced), Some((tool_parser, _)), Some(definitions)) =
-        (forced, &tool_parsing, &tool_definitions)
-        && tool_parser == "kimi_k3"
-    {
-        // `to_sampling_params` refuses a forced call under another output
-        // constraint, except a JSON `response_format` a renderer states in the
-        // prompt, which it drops; the engine's layer serves both.
-        if constrained {
-            return Err(Unsupported("tool_choice"));
-        }
-        let tag = forced_tool_call_tag(definitions, forced, request.parallel_tool_calls)
-            .ok_or(Unsupported("invalid_request"))?;
-        sampling.structural_tag = Some(python_json(&tag, true));
-    } else if let (Some((tool_parser, _)), Some(definitions)) = (&tool_parsing, &tool_definitions)
-        && tool_parser == "kimi_k3"
-        && !constrained
-    {
-        // `strip_structural_tag_excludes`: the reasoning parser owns the think tokens.
-        let strip = parser
-            .map(|config| config.think_tokens())
-            .unwrap_or_default();
-        let strip: Vec<&str> = strip.into_iter().filter(|t| !t.is_empty()).collect();
-        if let Some(tag) = auto_tool_call_tag(definitions, request.parallel_tool_calls, &strip)? {
-            sampling.structural_tag = Some(python_json(&tag, true));
-        }
-    } else if tools
-        .as_ref()
-        .is_some_and(|tools| tools.choice == ToolChoice::None)
-        && tool_call_parser == Some("kimi_k3")
-        && model.is_kimi_k3()
-        && !constrained
-    {
-        // `_process_messages`: the K3 prompt still lists the tools, so the
-        // output is held to a nonempty response with no tools section.
-        sampling.structural_tag = Some(python_json(&none_tool_call_tag(), true));
-    }
-    // Without a tool parser, `get_json_schema_constraint` constrains a forced call.
-    if let Some(tools) = &tools
-        && tool_call_parser.is_none()
-        && let Some(schema) = tools.json_schema_constraint(request.parallel_tool_calls)?
-    {
-        let constrained = [
-            &sampling.regex,
-            &sampling.ebnf,
-            &sampling.structural_tag,
-            &sampling.json_schema,
-        ]
-        .iter()
-        .any(|value| value.as_deref().is_some_and(|value| !value.is_empty()));
-        // `to_sampling_params` refuses a forced call next to another constraint.
-        if constrained {
-            return Err(Unsupported("invalid_request"));
-        }
-        sampling.json_schema = Some(python_json(&schema, true));
+    if let Some(tool_call) = &tool_call {
+        tool_call.apply(sampling)?;
     }
     if let Some(stop) = tool_call_stop {
         let mut stops = match sampling.stop.take().and_then(|s| s.value) {

@@ -1,14 +1,20 @@
 //! A request's tools and `tool_choice` as `serving_chat` reads them, and the
-//! JSON-schema constraint `get_json_schema_constraint` builds for a forced call
-//! without a tool parser.
+//! tool-call constraint `_process_messages` holds the output to: a tool
+//! parser's structural tag, or without a parser the JSON schema
+//! `get_json_schema_constraint` builds for a forced call.
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
+use sglang_api_types::api::v1::SamplingParams;
+
 use super::{Unsupported, schema_is_standard};
-use crate::openai::kimi_k3_tag::ForcedChoice;
-use crate::py::pydantic_bool;
+use crate::openai::kimi_k3_tag::{
+    ForcedChoice, auto_tool_call_tag, forced_tool_call_tag, none_tool_call_tag,
+};
+use crate::openai::request::ResponseFormat;
+use crate::py::{pydantic_bool, python_json};
 
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
@@ -228,6 +234,114 @@ impl RequestTools {
             }
         }
         Ok(Some(schema))
+    }
+}
+
+/// The tool parser and request settings a [`ToolCallConstraint`] is built for.
+pub(super) struct ConstraintContext<'a> {
+    pub tool_parser: Option<&'a str>,
+    /// The request's tool definitions, as the K3 tags read them.
+    pub definitions: &'a [Value],
+    pub parallel_tool_calls: bool,
+    /// `strip_structural_tag_excludes`: the reasoning parser owns these.
+    pub think_tokens: &'a [&'a str],
+    pub kimi_k3_encoding: bool,
+}
+
+/// `ToolCallConstraint`: the constraint `_process_messages` holds tool calls
+/// to, and whether it forces one (`to_sampling_params`' `forces_tool_call`).
+#[derive(Debug)]
+pub(super) struct ToolCallConstraint {
+    kind: ConstraintKind,
+    value: Value,
+    forces_call: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ConstraintKind {
+    StructuralTag,
+    JsonSchema,
+}
+
+impl RequestTools {
+    /// `_process_messages`' tool-call constraint. Without a tool parser, a
+    /// forced call takes `get_json_schema_constraint`'s schema. K3's tool
+    /// parser holds `auto` and a forced call to its structural tags
+    /// (`get_structure_constraint`), and on K3's encoder `none` to a
+    /// nonempty response, since the prompt still lists the tools.
+    pub(super) fn constraint(
+        &self,
+        context: &ConstraintContext<'_>,
+    ) -> Result<Option<ToolCallConstraint>, Unsupported> {
+        let parallel = context.parallel_tool_calls;
+        let (kind, value) = match (context.tool_parser, &self.choice) {
+            (None, _) => match self.json_schema_constraint(parallel)? {
+                Some(schema) => (ConstraintKind::JsonSchema, schema),
+                None => return Ok(None),
+            },
+            (Some("kimi_k3"), ToolChoice::Auto) => {
+                match auto_tool_call_tag(context.definitions, parallel, context.think_tokens)? {
+                    Some(tag) => (ConstraintKind::StructuralTag, tag),
+                    None => return Ok(None),
+                }
+            }
+            (Some("kimi_k3"), ToolChoice::None) if context.kimi_k3_encoding => {
+                (ConstraintKind::StructuralTag, none_tool_call_tag())
+            }
+            (Some("kimi_k3"), ToolChoice::Required | ToolChoice::Named(_)) => {
+                let forced = self.choice.forced().expect("a forced choice");
+                let tag = forced_tool_call_tag(context.definitions, forced, parallel)
+                    .ok_or(Unsupported("invalid_request"))?;
+                (ConstraintKind::StructuralTag, tag)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(ToolCallConstraint {
+            kind,
+            value,
+            forces_call: self.choice.forces_call(),
+        }))
+    }
+}
+
+impl ToolCallConstraint {
+    /// `to_sampling_params`: a forced call leaves no content for a JSON
+    /// `response_format` to shape, so where the renderer states the format in
+    /// the prompt, the call's constraint replaces the format's grammar.
+    pub(super) fn drops_response_format(
+        &self,
+        format: &ResponseFormat,
+        renderer_handles_response_format: bool,
+    ) -> bool {
+        self.forces_call && renderer_handles_response_format && format.is_json()
+    }
+
+    /// `to_sampling_params`' merge: the constraint, unless the request's own
+    /// `regex`, `ebnf`, `structural_tag` or `json_schema` already constrains
+    /// the output, which Python tests by truthiness. A forced call cannot give
+    /// way to them, so Python refuses the request (`invalid_request`, which
+    /// the engine answers); any other constraint does, with a warning.
+    pub(super) fn apply(&self, sampling: &mut SamplingParams) -> Result<(), Unsupported> {
+        let constrained = [
+            &sampling.regex,
+            &sampling.ebnf,
+            &sampling.structural_tag,
+            &sampling.json_schema,
+        ]
+        .iter()
+        .any(|constraint| constraint.as_deref().is_some_and(|c| !c.is_empty()));
+        if constrained {
+            return match self.forces_call {
+                true => Err(Unsupported("invalid_request")),
+                false => Ok(()),
+            };
+        }
+        let value = Some(python_json(&self.value, true));
+        match self.kind {
+            ConstraintKind::StructuralTag => sampling.structural_tag = value,
+            ConstraintKind::JsonSchema => sampling.json_schema = value,
+        }
+        Ok(())
     }
 }
 
