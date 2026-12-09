@@ -1807,9 +1807,9 @@ class SchedulerDisaggregationPrefillMixin:
             )
         if poll == KVPoll.Success:
             return
-        # TODO: freed like on the other stages while this stage's transfer worker
-        # may still read the pages. Wait here for the worker to drain first, as
-        # #56602 does on the failure path; needed before this is on by default.
+        # TODO(YAMY1234): freed like on the other stages while this stage's transfer
+        # worker may still read the pages. Wait here for the worker to drain first,
+        # as #56602 does on the failure path; needed before this is on by default.
         reason = sender.failure_reason()
         if is_abort_failure_reason(reason):
             return
