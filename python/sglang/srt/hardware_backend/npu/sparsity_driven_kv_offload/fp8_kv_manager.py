@@ -137,21 +137,16 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
                 self.resident_pool.last_prefix.index_fill_(0, requests, -1)
         return current, positions, valid
 
-    def copy_sfa_attention(self, layer, query_nope, query_rope, plan, current_inputs):
+    def _run_copy_sfa(
+        self, layer, query_nope, query_rope, plan, current_inputs, *, batch, output
+    ) -> None:
         layer_index = layer.layer_id - self.start_layer
-        batch, width = plan.valid_rows.numel(), plan.query_width
-        rows, query_heads = batch * width, query_nope.shape[1]
-        padded_heads = self.budget.copy_sfa_query_heads
+        rows = output.shape[0]
         current, positions, valid = current_inputs
-        if query_heads < padded_heads:
-            padding = (0, 0, 0, padded_heads - query_heads)
-            query_nope = torch.nn.functional.pad(query_nope, padding)
-            query_rope = torch.nn.functional.pad(query_rope, padding)
-        output = query_nope.new_empty((rows, padded_heads, self.kv_lora_rank))
         resident_pool = self.resident_pool
         self._copy_sfa_operator(
-            query_nope.contiguous(),
-            query_rope.contiguous(),
+            query_nope,
+            query_rope,
             resident_pool.device_k_buffer[layer_index].view(
                 -1, self.page_size, 1, FP8_KV_ROW_BYTES
             ),
@@ -162,7 +157,7 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
             plan.device_slots.unsqueeze(1),
             plan.source_ids.unsqueeze(1),
             plan.topk_misses,
-            self.lim_adapter.query_ends[width - 1, :batch],
+            self.lim_adapter.query_ends[plan.query_width - 1, :batch],
             self.lim_adapter.actual_seq_lengths_kv[:batch],
             self.lim_adapter._pre_cache_sizes[:batch],
             plan.miss_sources,
@@ -180,5 +175,3 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
             ],
             native_lim_plan=True,
         )
-        # Invalid requests retain positive TND width but have zero KV length.
-        return output[:, :query_heads].reshape(rows, -1)

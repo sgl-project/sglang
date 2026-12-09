@@ -164,21 +164,32 @@ class FusedSparseKVCacheManager:
         current_inputs,
     ):
         batch = plan.request_safe_slots.numel()
+        # Requests with zero KV length still occupy query_width rows.
         rows = batch * plan.query_width
+        query_heads = query_nope.shape[1]
+        padded_heads = self.budget.copy_sfa_query_heads
+        if query_heads < padded_heads:
+            padding = (0, 0, 0, padded_heads - query_heads)
+            query_nope = torch.nn.functional.pad(query_nope, padding)
+            query_rope = torch.nn.functional.pad(query_rope, padding)
+        output = query_nope.new_empty((rows, padded_heads, self.kv_lora_rank))
+        self._run_copy_sfa(
+            layer,
+            query_nope.contiguous(),
+            query_rope.contiguous(),
+            plan,
+            current_inputs,
+            batch=batch,
+            output=output,
+        )
+        return output[:, :query_heads].reshape(rows, -1)
+
+    def _run_copy_sfa(
+        self, layer, query_nope, query_rope, plan, current_inputs, *, batch, output
+    ) -> None:
         adapter = self.lim_adapter
         resident_pool = self.resident_pool
-        query_heads = query_nope.shape[1]
         current, positions, valid = current_inputs
-        padded_heads = self.budget.copy_sfa_query_heads
-        if query_nope.shape[1] < padded_heads:
-            padding = padded_heads - query_nope.shape[1]
-            query_nope = torch.nn.functional.pad(query_nope, (0, 0, 0, padding))
-            query_rope = torch.nn.functional.pad(query_rope, (0, 0, 0, padding))
-        output = torch.empty(
-            (rows, padded_heads, self.kv_lora_rank),
-            dtype=query_nope.dtype,
-            device=query_nope.device,
-        )
         layer_idx = layer.layer_id - self.start_layer
         cache = resident_pool.device_k_buffer[layer_idx].view(
             -1, self.page_size, self.head_num, self.kv_lora_rank
@@ -187,8 +198,8 @@ class FusedSparseKVCacheManager:
             -1, self.page_size, self.head_num, self.qk_rope_head_dim
         )
         fused_scatter_copy_sparse_flash_attention(
-            query=query_nope.contiguous(),
-            query_rope=query_rope.contiguous(),
+            query=query_nope,
+            query_rope=query_rope,
             hbm_ckv=cache,
             hbm_rope=rope_cache,
             actual_seq_lengths_query=adapter.query_ends[plan.query_width - 1, :batch],
@@ -219,7 +230,6 @@ class FusedSparseKVCacheManager:
             host_token_capacity=self.host_token_capacity,
             dram_rope_dev_ptr=self.rope_dev_ptr_list[layer_idx],
         )
-        return output[:, :query_heads].reshape(rows, -1)
 
     def _install_req_alloc_hook(
         self, req_to_token_pool: ReqToTokenPool | DecodeReqToTokenPool

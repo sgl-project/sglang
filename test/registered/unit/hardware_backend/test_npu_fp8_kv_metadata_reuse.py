@@ -162,19 +162,24 @@ def test_fp8_lim_reuses_base_metadata_but_consumes_per_layer_scales():
         assert adapter.actual_seq_lengths_kv.tolist() == [11, 0]
 
 
-def test_fp8_copy_sfa_consumes_the_explicitly_prepared_plan():
+@pytest.mark.parametrize(
+    "width,padded_heads", [(1, 1), (4, 2)], ids=["decode", "verify"]
+)
+def test_fp8_copy_sfa_consumes_the_explicitly_prepared_plan(width, padded_heads):
     with _load_fp8_classes(Mock()) as (_, manager_type):
-        batch, width, capacity = 2, 4, 8
+        batch, capacity = 2, 8
         rows = batch * width
         manager = object.__new__(manager_type)
         manager.start_layer = 0
         manager.page_size = 4
         manager.kv_lora_rank = 512
         manager.actual_request_rows = 3
-        manager.budget = SimpleNamespace(copy_sfa_query_heads=1)
+        manager.budget = SimpleNamespace(copy_sfa_query_heads=padded_heads)
         manager.lim_adapter = SimpleNamespace(
             block_table=torch.zeros((batch, 2), dtype=torch.int32),
-            query_ends=torch.arange(1, width + 1)[:, None].repeat(1, batch),
+            query_ends=torch.outer(
+                torch.arange(1, width + 1), torch.arange(1, batch + 1)
+            ),
             actual_seq_lengths_kv=torch.tensor([11, 0], dtype=torch.int32),
             _pre_cache_sizes=torch.tensor([capacity, 0], dtype=torch.int32),
         )
@@ -189,7 +194,7 @@ def test_fp8_copy_sfa_consumes_the_explicitly_prepared_plan():
             req_to_token=torch.zeros((3, 16), dtype=torch.int32)
         )
         manager._copy_sfa_operator = Mock(
-            side_effect=lambda *args, **kwargs: args[17].fill_(1)
+            side_effect=lambda *args, **kwargs: args[17].copy_(args[0])
         )
         plan = SimpleNamespace(
             valid_rows=torch.tensor([True, False]),
@@ -203,26 +208,37 @@ def test_fp8_copy_sfa_consumes_the_explicitly_prepared_plan():
             request_safe_slots=torch.tensor([1, 0], dtype=torch.int32),
         )
         current = (
-            torch.zeros((rows, 656), dtype=torch.int8),
-            torch.arange(rows),
-            torch.ones(rows, dtype=torch.bool),
+            torch.zeros((rows + 1, 656), dtype=torch.int8),
+            torch.arange(rows + 1),
+            torch.ones(rows + 1, dtype=torch.bool),
         )
-
+        query_nope = torch.arange(rows * 1024, dtype=torch.float32).view(rows, 1, 1024)[
+            ..., ::2
+        ]
+        query_rope = query_nope[..., :64]
         output = manager.copy_sfa_attention(
             SimpleNamespace(layer_id=0, scaling=0.1),
-            torch.zeros((rows, 1, 512)),
-            torch.zeros((rows, 1, 64)),
+            query_nope,
+            query_rope,
             plan,
             current,
         )
 
-        assert output.shape == (rows, 512)
-        args = manager._copy_sfa_operator.call_args.args
+        torch.testing.assert_close(output, query_nope.flatten(1))
+        args, kwargs = manager._copy_sfa_operator.call_args
+        for query in args[:2]:
+            assert query.is_contiguous()
+            assert query.shape[:2] == (rows, padded_heads)
+            assert query[:, 1:].count_nonzero() == 0
+        torch.testing.assert_close(args[1][:, :1], query_rope)
         assert args[5].max().item() == args[2].shape[0] - 1
+        assert args[10].tolist() == [width, rows]
         assert (
             args[11].data_ptr() == manager.lim_adapter.actual_seq_lengths_kv.data_ptr()
         )
-        assert manager._copy_sfa_operator.call_args.kwargs["native_lim_plan"] is True
+        for name, value in zip(("current", "positions", "current_valid"), current):
+            torch.testing.assert_close(kwargs[name], value[:rows])
+        assert kwargs["native_lim_plan"] is True
 
 
 def test_fp8_mixed_prefill_invalidates_identity_lim_state_on_the_last_layer():
