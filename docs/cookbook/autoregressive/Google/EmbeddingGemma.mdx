@@ -13,7 +13,7 @@ On NVIDIA CUDA, SGLang uses breakable CUDA graph (BCG) for its complete prefill 
 
 ## Prerequisites
 
-- NVIDIA CUDA GPU.
+- NVIDIA CUDA GPU or Intel Arc Pro B-Series GPUs(codename: BMG (Battlemage)).
 - A Hugging Face account that has accepted the [EmbeddingGemma license](https://huggingface.co/google/embeddinggemma-300m).
 - A Hugging Face access token. Export it before starting the server so it can download the gated checkpoint:
 
@@ -35,6 +35,18 @@ BCG, and the checkpoint's BF16 dtype automatically:
 ```bash
 sglang serve \
   --model-path google/embeddinggemma-300m \
+  --host 0.0.0.0
+```
+
+### Intel Arc Pro B-Series GPUs (BMG)
+
+```bash
+sglang serve \
+  --model-path google/embeddinggemma-300m \
+  --device xpu \
+  --attention-backend intel_xpu \
+  --is-embedding \
+  --mem-fraction-static 0.85 \
   --host 0.0.0.0
 ```
 
