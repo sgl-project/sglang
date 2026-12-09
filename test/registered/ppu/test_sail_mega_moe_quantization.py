@@ -100,6 +100,324 @@ def quant_config(targets=None, ignore=None):
     )
 
 
+class TestSailMxfp4WeightNameMapping(unittest.TestCase):
+    def setUp(self):
+        from sglang.srt.layers.quantization import mxfp4 as shared
+        from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
+        from sglang.srt.runtime_context import get_context
+
+        self.shared = shared
+        self.model_class = Glm5NextForConditionalGeneration
+        self.enterContext(patch.object(shared, "_is_sail", True))
+        override = get_context().override_server_args(
+            device="cpu", enable_lora=False, lora_paths=None
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+    def config(self):
+        return self.shared.Mxfp4Config.from_config(
+            {
+                "quant_method": "mxfp4",
+                "fp8_channelwise_layers": [
+                    f"model.language_model.layers.0.mlp.{name}"
+                    for name in ("gate_proj", "up_proj")
+                ],
+                "ignore": ["model.language_model.layers.0.self_attn.o_proj"],
+                "packed_modules_mapping": dict(self.model_class.packed_modules_mapping),
+            }
+        )
+
+    def test_maps_fp8_and_unquantized_names_without_mutating_checkpoint_lists(self):
+        quant = self.config()
+        original_fp8 = quant.fp8_channelwise_layers
+        original_ignore = quant.ignored_layers
+        quant.apply_weight_name_mapper(self.model_class.hf_to_sglang_mapper)
+        self.assertEqual(
+            quant.fp8_channelwise_layers,
+            [f"model.layers.0.mlp.{name}" for name in ("gate_proj", "up_proj")],
+        )
+        self.assertEqual(quant.ignored_layers, ["model.layers.0.self_attn.o_proj"])
+        self.assertTrue(all("language_model" in name for name in original_fp8))
+        self.assertEqual(
+            original_ignore, ["model.language_model.layers.0.self_attn.o_proj"]
+        )
+        quant.apply_weight_name_mapper(self.model_class.hf_to_sglang_mapper)
+        self.assertEqual(len(quant.fp8_channelwise_layers), 2)
+
+    def test_fused_dense_fp8_weights_keep_full_input_width_on_each_tp_rank(self):
+        from sglang.srt.layers.linear import MergedColumnParallelLinear
+        from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+        from sglang.srt.runtime_context import get_parallel
+
+        quant = self.config()
+        quant.apply_weight_name_mapper(self.model_class.hf_to_sglang_mapper)
+        weights = torch.arange(16 * 32).reshape(16, 32).remainder(8)
+        weights = weights.to(torch.float8_e4m3fn)
+        for rank in (0, 1):
+            with (
+                self.subTest(rank=rank),
+                get_parallel().override(
+                    tp_size=2,
+                    tp_rank=rank,
+                    attn_tp_size=2,
+                    attn_tp_rank=rank,
+                    attn_dp_size=1,
+                    attn_cp_size=1,
+                    moe_tp_size=2,
+                ),
+            ):
+                layer = MergedColumnParallelLinear(
+                    32,
+                    [16, 16],
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=quant,
+                    prefix="model.layers.0.mlp.gate_up_proj",
+                )
+                self.assertIsInstance(layer.quant_method, W8A8Fp8LinearMethod)
+                self.assertEqual(layer.weight.dtype, torch.float8_e4m3fn)
+                self.assertEqual(tuple(layer.weight.shape), (16, 32))
+                for shard in (0, 1):
+                    layer.weight_loader(layer.weight, weights, shard)
+                expected = weights[rank * 8 : (rank + 1) * 8].float()
+                torch.testing.assert_close(layer.weight[:8].float(), expected)
+                torch.testing.assert_close(layer.weight[8:].float(), expected)
+
+    def test_fused_vision_qkv_exclusion_preserves_checkpoint_storage(self):
+        from sglang.srt.layers.linear import QKVParallelLinear
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        quant = self.config()
+        quant.ignored_layers = ["model.visual.blocks.0.attn.qkv"]
+        quant.apply_weight_name_mapper(self.model_class.hf_to_sglang_mapper)
+        self.assertEqual(quant.ignored_layers, ["visual.blocks.0.attn.qkv_proj"])
+        layer = QKVParallelLinear(
+            32,
+            4,
+            8,
+            8,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=quant,
+            prefix="visual.blocks.0.attn.qkv_proj",
+        )
+        self.assertIsInstance(layer.quant_method, UnquantizedLinearMethod)
+        self.assertEqual(tuple(layer.weight.shape), (96, 32))
+        weight = torch.arange(96 * 32).reshape(96, 32).to(torch.bfloat16)
+        layer.weight_loader(layer.weight, weight)
+        torch.testing.assert_close(layer.weight, weight)
+
+    def test_unquantized_and_unlisted_mxfp4_routes_remain_distinct(self):
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        quant = self.config()
+        quant.apply_weight_name_mapper(self.model_class.hf_to_sglang_mapper)
+        layer = LinearBase(32, 16)
+        self.assertIsInstance(
+            quant.get_quant_method(layer, "model.layers.0.self_attn.o_proj"),
+            UnquantizedLinearMethod,
+        )
+        self.assertIsInstance(
+            quant.get_quant_method(layer, "model.layers.1.mlp.gate_up_proj"),
+            mxfp4.Mxfp4LinearMethod,
+        )
+        empty = self.shared.Mxfp4Config()
+        empty.apply_weight_name_mapper(self.model_class.hf_to_sglang_mapper)
+        self.assertIsNone(empty.ignored_layers)
+        self.assertIsNone(empty.fp8_channelwise_layers)
+
+    def test_shared_expert_fusion_respects_mixed_checkpoint_precision(self):
+        from sglang.srt.models import glm5_next
+
+        hf = NS(n_shared_experts=1, num_hidden_layers=1, first_k_dense_replace=0)
+        for routed in ("mxfp4", "fp8", "unquantized"):
+            for shared in ("mxfp4", "fp8", "unquantized"):
+                with self.subTest(routed=routed, shared=shared):
+                    quant = self.config()
+                    quant.fp8_channelwise_layers = []
+                    quant.ignored_layers = []
+                    groups = {
+                        routed: ["model.language_model.layers.0.mlp.experts"],
+                    }
+                    groups.setdefault(shared, []).extend(
+                        f"model.language_model.layers.0.mlp.shared_experts.{name}"
+                        for name in ("gate_proj", "up_proj", "down_proj")
+                    )
+                    quant.fp8_channelwise_layers = groups.get("fp8", [])
+                    quant.ignored_layers = groups.get("unquantized", [])
+                    quant.apply_weight_name_mapper(self.model_class.hf_to_sglang_mapper)
+                    with (
+                        patch.object(glm5_next, "is_sail", return_value=True),
+                        patch.object(glm5_next, "_is_cuda", True),
+                        patch.object(glm5_next, "_device_sm", 89),
+                        patch.object(
+                            glm5_next,
+                            "get_moe_a2a_backend",
+                            return_value=MoeA2ABackend.NONE,
+                        ),
+                    ):
+                        reason = self.model_class.shared_experts_fusion_disable_reason(
+                            hf, quant
+                        )
+                        if routed == shared:
+                            self.assertIsNone(reason)
+                        else:
+                            self.assertIn("different precisions", reason)
+                            with patch.object(glm5_next, "is_sail", return_value=False):
+                                self.assertIsNone(
+                                    self.model_class.shared_experts_fusion_disable_reason(
+                                        hf, quant
+                                    )
+                                )
+
+    def test_non_sail_mapper_retains_existing_behavior(self):
+        quant = self.config()
+        before = (list(quant.ignored_layers), list(quant.fp8_channelwise_layers))
+        with patch.object(self.shared, "_is_sail", False):
+            quant.apply_weight_name_mapper(self.model_class.hf_to_sglang_mapper)
+        self.assertEqual((quant.ignored_layers, quant.fp8_channelwise_layers), before)
+
+
+class TestSailSharedFp8BlockMetadata(unittest.TestCase):
+    def setUp(self):
+        from sglang.srt.models import deepseek_v2
+        from sglang.srt.runtime_context import get_context
+
+        self.model_module = deepseek_v2
+        override = get_context().override_server_args(
+            device="cpu", enable_lora=False, lora_paths=None
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+    def channel_method(self):
+        from sglang.srt.layers.quantization.w8a8_fp8 import (
+            W8A8Fp8Config,
+            W8A8Fp8LinearMethod,
+        )
+
+        return W8A8Fp8LinearMethod(W8A8Fp8Config(is_checkpoint_fp8_serialized=True))
+
+    def block_method(self, block_size):
+        from sglang.srt.layers.quantization import fp8 as shared_fp8
+
+        quant = shared_fp8.Fp8Config(
+            is_checkpoint_fp8_serialized=True, weight_block_size=block_size
+        )
+        # These metadata tests do not select or execute a GPU GEMM kernel.
+        with (
+            patch.object(shared_fp8, "dispatch_w8a8_block_fp8_linear"),
+            patch.object(
+                shared_fp8, "can_serve_block_fp8_as_mxfp8", return_value=False
+            ),
+        ):
+            return shared_fp8.Fp8LinearMethod(quant)
+
+    def build_moe(self, gate_method, down_method, *, is_sail=True):
+        module = self.model_module
+        shared = torch.nn.Module()
+        shared.swiglu_limit = None
+        for name, method in (("gate_up_proj", gate_method), ("down_proj", down_method)):
+            projection = torch.nn.Module()
+            projection.quant_method = method
+            projection.weight = torch.nn.Parameter(
+                torch.empty((2, 2), dtype=torch.float8_e4m3fn)
+            )
+            projection.output_size_per_partition = 2
+            setattr(shared, name, projection)
+        experts = torch.nn.Module()
+        experts.should_fuse_routed_scaling_factor_in_topk = False
+        experts.runner_backend = MoeRunnerBackend.TRITON
+        experts.routing_method_type = module.RoutingMethodType.DeepSeekV3
+        config = NS(
+            routed_scaling_factor=1.0,
+            n_shared_experts=1,
+            n_routed_experts=2,
+            num_experts_per_tok=1,
+            hidden_size=2,
+            moe_intermediate_size=2,
+            hidden_act="silu",
+            norm_topk_prob=True,
+            n_group=1,
+            topk_group=1,
+            scoring_func="softmax",
+            quantization_config={},
+        )
+        # Keep the real MoE constructor and shared metadata logic intact.
+        with (
+            patch.object(module, "_is_sail", is_sail),
+            patch.object(module, "_is_npu", False),
+            patch.object(module, "_use_aiter", False),
+            patch.object(
+                module, "get_moe_a2a_backend", return_value=MoeA2ABackend.NONE
+            ),
+            patch.object(
+                module, "get_moe_runner_backend", return_value=MoeRunnerBackend.TRITON
+            ),
+            patch.object(module, "get_num_fused_shared_experts", return_value=0),
+            patch.object(
+                module, "get_moe_impl_class", return_value=Mock(return_value=experts)
+            ),
+            patch.object(
+                module, "MoEGate", return_value=NS(e_score_correction_bias=None)
+            ),
+            patch.object(module, "TopK"),
+            patch.object(
+                module, "is_routed_scaling_factor_fused_in_topk", return_value=False
+            ),
+            patch.object(module, "DeepseekV2MLP", return_value=shared),
+            patch.object(module, "get_platform", return_value=NS(is_sm100=False)),
+            patch.object(
+                module,
+                "should_use_flashinfer_cutlass_moe_fp4_allgather",
+                return_value=False,
+            ),
+        ):
+            return module.DeepseekV2MoE(config, layer_id=0)
+
+    def test_channelwise_fp8_omits_block_metadata(self):
+        moe = self.build_moe(self.channel_method(), self.channel_method())
+        self.assertTrue(moe.shared_experts_is_fp8)
+        self.assertIsNone(moe.shared_experts_weight_block_size)
+
+    def test_block_fp8_preserves_metadata_on_sail_and_other_platforms(self):
+        for is_sail in (True, False):
+            with self.subTest(is_sail=is_sail):
+                moe = self.build_moe(
+                    self.block_method([128, 128]),
+                    self.block_method([128, 128]),
+                    is_sail=is_sail,
+                )
+                self.assertTrue(moe.shared_experts_is_fp8)
+                self.assertEqual(moe.shared_experts_weight_block_size, [128, 128])
+
+    def test_block_fp8_rejects_inconsistent_block_sizes(self):
+        for is_sail in (True, False):
+            with self.subTest(is_sail=is_sail), self.assertRaises(AssertionError):
+                self.build_moe(
+                    self.block_method([128, 128]),
+                    self.block_method([64, 128]),
+                    is_sail=is_sail,
+                )
+
+    def test_sail_rejects_mixed_channelwise_and_block_methods(self):
+        for channel_first in (True, False):
+            methods = [self.channel_method(), self.block_method([128, 128])]
+            if not channel_first:
+                methods.reverse()
+            with (
+                self.subTest(channel_first=channel_first),
+                self.assertRaisesRegex(ValueError, "both gate/up and down projections"),
+            ):
+                self.build_moe(*methods)
+
+    def test_non_sail_channelwise_method_retains_existing_behavior(self):
+        with self.assertRaises(AttributeError):
+            self.build_moe(self.channel_method(), self.channel_method(), is_sail=False)
+
+
 class TestSailMegaMoEImports(CustomTestCase):
     def test_runtime_modules_probe_the_public_device_api(self):
         from sglang.srt.hardware_backend.sail.moe import mega_gate

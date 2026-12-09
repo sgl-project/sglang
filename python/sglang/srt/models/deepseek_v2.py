@@ -164,6 +164,7 @@ from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     routed_hidden_size,
 )
 from sglang.srt.layers.quantization.unquant import prefer_bf16_splitk_over_fused_a
+from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.layers.utils import PPMissingLayer
@@ -1095,6 +1096,10 @@ class DeepseekV2MoE(nn.Module):
                 and shared_gate_up_weight.dtype == torch.float8_e4m3fn
             )
             if self.shared_experts_is_fp8 and not _is_npu:
+                shared_quant_methods = (
+                    self.shared_experts.gate_up_proj.quant_method,
+                    self.shared_experts.down_proj.quant_method,
+                )
                 if (
                     _use_aiter
                     and config.quantization_config.get("quant_method")
@@ -1102,6 +1107,19 @@ class DeepseekV2MoE(nn.Module):
                 ):
                     # For compressed-tensors ptpc model, don't need to check the weight_block_size
                     pass
+                elif _is_sail and any(
+                    isinstance(method, W8A8Fp8LinearMethod)
+                    for method in shared_quant_methods
+                ):
+                    # SAIL channelwise FP8 does not use the block-FP8 scale metadata.
+                    if not all(
+                        isinstance(method, W8A8Fp8LinearMethod)
+                        for method in shared_quant_methods
+                    ):
+                        raise ValueError(
+                            "SAIL channelwise FP8 shared experts require both "
+                            "gate/up and down projections to use W8A8Fp8LinearMethod."
+                        )
                 else:
                     assert (
                         self.shared_experts.gate_up_proj.quant_method.quant_config.weight_block_size

@@ -363,6 +363,17 @@ class Mxfp4Config(QuantizationConfig):
     def is_static_cfg(self):
         return self.is_checkpoint_mxfp4_serialized
 
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper):
+        if not _is_sail:
+            return
+        # Match mixed-precision lists to the runtime module names before allocation.
+        if self.ignored_layers:
+            self.ignored_layers = hf_to_sglang_mapper.apply_list(self.ignored_layers)
+        if self.fp8_channelwise_layers:
+            self.fp8_channelwise_layers = hf_to_sglang_mapper.apply_list(
+                self.fp8_channelwise_layers
+            )
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:

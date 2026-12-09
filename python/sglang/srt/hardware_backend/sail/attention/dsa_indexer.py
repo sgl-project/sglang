@@ -505,7 +505,11 @@ class SailIndexer(Indexer):
     @staticmethod
     def _paged_query_owners(forward_batch, metadata, rows, device):
         owners = metadata.get_token_to_batch_idx()
-        if owners is None:
+        if owners is None and forward_batch.forward_mode.is_decode_or_idle():
+            # Decode has one query per request, including graph-padding rows.
+            # Construct owners on-device so capture never copies a CPU lengths list.
+            owners = torch.arange(rows, dtype=torch.int32, device=device)
+        elif owners is None:
             extends = torch.tensor(
                 metadata.get_dsa_extend_len_cpu(), dtype=torch.int32, device=device
             )

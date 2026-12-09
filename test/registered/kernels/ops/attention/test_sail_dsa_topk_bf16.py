@@ -85,6 +85,74 @@ def test_graph_replay_and_empty_batch():
     topk_prefill_bf16(scores[:0], starts[:0], ends[:0], table[:0], output[:0], 64)
 
 
+@pytest.mark.parametrize("rows", [0, 1, 4])
+@pytest.mark.parametrize("explicit_owners", [False, True])
+def test_paged_decode_query_owners_graph_replay(rows, explicit_owners):
+    from sglang.srt.hardware_backend.sail.attention.dsa_indexer import SailIndexer
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    device = torch.device("cuda")
+    supplied = torch.arange(rows + 2, dtype=torch.int32, device=device).flip(0)
+    metadata = SimpleNamespace(
+        get_token_to_batch_idx=lambda: supplied if explicit_owners else None,
+        get_dsa_extend_len_cpu=lambda: [1] * rows,
+    )
+    batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+    owners_out = torch.empty(rows, dtype=torch.int32, device=device)
+    tables_out = torch.empty_like(owners_out)
+
+    def run():
+        owners, table_rows = SailIndexer._paged_query_owners(
+            batch, metadata, rows, device
+        )
+        owners_out.copy_(owners)
+        tables_out.copy_(table_rows)
+
+    run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    supplied.add_(3)
+    for _ in range(2):
+        graph.replay()
+        expected = (
+            supplied[:rows]
+            if explicit_owners
+            else torch.arange(rows, dtype=torch.int32, device=device)
+        )
+        torch.testing.assert_close(owners_out, expected, rtol=0, atol=0)
+        torch.testing.assert_close(tables_out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("explicit_owners", [False, True])
+@pytest.mark.parametrize("speculative", [False, True])
+def test_paged_query_owners_preserve_variable_request_lengths(
+    explicit_owners, speculative
+):
+    from sglang.srt.hardware_backend.sail.attention.dsa_indexer import SailIndexer
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    device = torch.device("cuda")
+    expected = torch.tensor([1, 1, 2], dtype=torch.int32, device=device)
+    metadata = SimpleNamespace(
+        get_token_to_batch_idx=lambda: expected if explicit_owners else None,
+        get_dsa_extend_len_cpu=lambda: [0, 2, 1],
+    )
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.TARGET_VERIFY if speculative else ForwardMode.EXTEND
+    )
+    with patch(
+        "sglang.srt.hardware_backend.sail.attention.dsa_indexer.get_spec",
+        return_value=SimpleNamespace(speculative_num_draft_tokens=4),
+    ):
+        owners, table_rows = SailIndexer._paged_query_owners(batch, metadata, 3, device)
+    torch.testing.assert_close(owners, expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        table_rows, expected * (4 if speculative else 1), rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize("explicit_owners", [False, True])
 @pytest.mark.parametrize("use_native", [False, True])
 def test_metadata_query_owners(explicit_owners, use_native):
@@ -138,14 +206,20 @@ def test_unfused_dtype_contract(dtype):
     from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 
+    scores = torch.arange(14, dtype=dtype, device="cuda").reshape(2, 7)
     metadata = SailDSAIndexerMetadata(
-        attn_metadata=SimpleNamespace(),
+        attn_metadata=SimpleNamespace(
+            cu_seqlens_q=torch.arange(3, dtype=torch.int32, device=scores.device),
+            topk_indices_offset=None,
+            dsa_seqlens_expanded=torch.full(
+                (2,), 7, dtype=torch.int32, device=scores.device
+            ),
+        ),
         topk_transform_method=TopkTransformMethod.RAGGED,
         force_unfused_topk=True,
     )
-    scores = torch.arange(14, dtype=dtype, device="cuda").reshape(2, 7)
 
-    def consume(self, logits, topk, **kwargs):
+    def consume(self, *, logits, topk, **kwargs):
         assert logits.dtype == torch.float32
         if dtype == torch.bfloat16:
             assert logits.stride(0) % 4 == 0
@@ -153,7 +227,8 @@ def test_unfused_dtype_contract(dtype):
             assert logits is scores
         return logits[:, :topk]
 
-    with patch.object(DSAIndexerMetadata, "topk_transform", consume):
+    # Keep the SAIL conversion intact and inspect the downstream FP32 ABI.
+    with patch.object(DSAIndexerMetadata, "_topk_transform", consume):
         result = metadata.topk_transform(scores, 3)
     torch.testing.assert_close(result, scores[:, :3].float(), rtol=0, atol=0)
 

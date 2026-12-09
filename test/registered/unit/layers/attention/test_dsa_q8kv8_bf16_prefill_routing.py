@@ -265,8 +265,8 @@ class TestSailSparseQ8Routing(CustomTestCase):
         self.assertEqual(backend.get_topk_transform_method(ForwardMode.EXTEND), RAGGED)
 
     def test_decode_refreshes_stable_fp8_q_buffer(self):
-        def decode(**kwargs):
-            return kwargs["q"].to(torch.bfloat16)[..., :512], kwargs["topk_length"]
+        def decode(q, kv, indices, sm_scale, **kwargs):
+            return q.to(torch.bfloat16)[..., :512], kwargs["topk_length"]
 
         self.flash._flashmla.flash_mla_sparse_quantized_decode_fwd = decode
         q_buf = torch.empty((4, 2, 576), dtype=torch.float8_e4m3fn)

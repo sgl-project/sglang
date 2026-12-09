@@ -434,8 +434,18 @@ class TestSailDSAFA3Contract(CustomTestCase):
                 page_size=1,
             )
             torch.testing.assert_close(out, qv + kv.sum(dim=(0, 1)))
+            cu_seqlens = torch.arange(3, dtype=torch.int32)
             torch.testing.assert_close(
-                backend._call_flash_attn_varlen_func(q=qv, v=qv * 2), qv * 3
+                backend._call_flash_attn_varlen_func(
+                    q=qv,
+                    k=qv,
+                    v=qv * 2,
+                    cu_seqlens_q=cu_seqlens,
+                    cu_seqlens_k=cu_seqlens,
+                    max_seqlen_q=1,
+                    max_seqlen_k=1,
+                ),
+                qv * 3,
             )
 
     def test_int8_cache_rejected_without_losing_in_place_updates(self):

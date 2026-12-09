@@ -159,6 +159,7 @@ from sglang.srt.utils import (
     get_device_sm,
     is_cuda,
     is_npu,
+    is_sail,
 )
 from sglang.srt.utils.aiter import use_aiter_gfx95
 from sglang.srt.utils.common import BumpAllocator, LazyValue
@@ -1822,6 +1823,37 @@ class Glm5NextForConditionalGeneration(nn.Module):
             return "No shared experts are defined in the config."
         if getattr(text_config, "n_shared_experts", None) != 1:
             return "Shared experts fusion requires exactly one shared expert."
+        if (
+            is_sail()
+            and quant_config is not None
+            and quant_config.get_name() == "mxfp4"
+        ):
+            packed_mapping = quant_config.packed_modules_mapping
+
+            def precision(prefix):
+                if is_layer_skipped(
+                    prefix, quant_config.fp8_channelwise_layers or [], packed_mapping
+                ):
+                    return "fp8"
+                if is_layer_skipped(
+                    prefix, quant_config.ignored_layers or [], packed_mapping
+                ):
+                    return "unquantized"
+                return "mxfp4"
+
+            first_sparse_layer = getattr(text_config, "first_k_dense_replace", 0)
+            for layer_id in range(first_sparse_layer, text_config.num_hidden_layers):
+                moe_prefix = f"model.layers.{layer_id}.mlp"
+                routed_precision = precision(f"{moe_prefix}.experts")
+                if any(
+                    precision(f"{moe_prefix}.shared_experts.{projection}")
+                    != routed_precision
+                    for projection in ("gate_up_proj", "down_proj")
+                ):
+                    return (
+                        "SAIL MXFP4 shared and routed experts use different precisions; "
+                        "shared experts must remain standalone."
+                    )
         if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
             first_sparse_layer = getattr(text_config, "first_k_dense_replace", 0)
             for layer_id in range(first_sparse_layer, text_config.num_hidden_layers):
