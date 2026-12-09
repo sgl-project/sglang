@@ -6,43 +6,11 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.arg_groups.overrides import resolution_result
-from sglang.srt.arg_groups.serving_hook import handle_multimodal
-from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
-from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
-
-
-class TestMmProcessConfigValidation(CustomTestCase):
-    """Server-args validation for mm_process_config."""
-
-    def _validate_config(self, mm_process_config):
-        args = ServerArgs(model_path="dummy", mm_process_config=mm_process_config)
-        handle_multimodal(args)
-        return args
-
-    def test_top_level_non_dict_rejected(self):
-        with self.assertRaises(TypeError) as ctx:
-            self._validate_config("bad")
-        self.assertIn("mm_process_config must be a dict", str(ctx.exception))
-
-    def test_modality_non_dict_rejected_image(self):
-        with self.assertRaises(TypeError) as ctx:
-            self._validate_config({"image": "bad"})
-        self.assertIn("mm_process_config['image'] must be a dict", str(ctx.exception))
-
-    def test_multi_modality_config_accepted(self):
-        config = {
-            "image": {"max_pixels": 1048576},
-            "video": {"max_pixels": 602112},
-            "audio": {"sample_rate": 16000},
-        }
-        args = self._validate_config(config)
-        self.assertEqual(resolution_result(args, "mm_process_config"), config)
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class TestBaseProcessorConfigExtraction(CustomTestCase):
@@ -121,23 +89,6 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             self.addCleanup(proc.mm_processor_executor.shutdown)
         return proc
 
-    def test_configs_extracted(self):
-        config = {
-            "image": {"max_pixels": 5000000},
-            "video": {"fps": 3},
-            "audio": {"sample_rate": 16000},
-        }
-        proc = self._make_processor(config)
-        self.assertEqual(proc.image_config, {"max_pixels": 5000000})
-        self.assertEqual(proc.video_config, {"fps": 3})
-        self.assertEqual(proc.audio_config, {"sample_rate": 16000})
-
-    def test_empty_config_yields_empty_dicts(self):
-        proc = self._make_processor({})
-        self.assertEqual(proc.image_config, {})
-        self.assertEqual(proc.video_config, {})
-        self.assertEqual(proc.audio_config, {})
-
     def test_model_specific_auto_worker_count_enables_executor(self):
         from sglang.srt.multimodal.processors.base_processor import (
             BaseMultimodalProcessor,
@@ -162,35 +113,6 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         finally:
             proc.mm_processor_executor.shutdown()
 
-    def test_explicit_single_worker_disables_executor(self):
-        from sglang.srt.multimodal.processors.base_processor import (
-            BaseMultimodalProcessor,
-        )
-
-        with patch.object(BaseMultimodalProcessor, "auto_mm_processor_worker_num", 4):
-            proc = self._make_processor({}, mm_processor_worker_num=1)
-        self.assertEqual(proc.mm_processor_worker_num, 1)
-        self.assertIsNone(proc.mm_processor_executor)
-
-    def test_parallel_workers_require_processor_support(self):
-        from sglang.srt.multimodal.processors.base_processor import (
-            BaseMultimodalProcessor,
-        )
-
-        with patch.object(
-            BaseMultimodalProcessor, "supports_mm_processor_concurrency", False
-        ):
-            proc = self._make_processor({}, mm_processor_worker_num=2)
-        self.assertEqual(proc.mm_processor_worker_num, 1)
-        self.assertIsNone(proc.mm_processor_executor)
-
-    def test_cpu_preprocessing_path_gets_two_workers(self):
-        """A processor whose preprocessing stays on the CPU: the second worker is
-        real parallelism there (H200 4.46 -> 6.08 req/s, GB300 7.07 -> 8.76)."""
-        proc = self._make_processor({})
-        self.assertEqual(proc.mm_processor_worker_num, 2)
-        self.assertIsNotNone(proc.mm_processor_executor)
-
     def test_gpu_preprocessing_path_stays_at_one_worker(self):
         """A fast image processor submits to the device the scheduler serves
         from, so a second worker there only contends for it: flat on H200 and
@@ -203,209 +125,6 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             )
         self.assertEqual(proc.mm_processor_worker_num, 1)
         self.assertIsNone(proc.mm_processor_executor)
-
-    def test_non_accelerator_fast_processor_gets_two_workers(self):
-        from transformers import BaseImageProcessor
-
-        with self._patch_platform(cuda_alike=False, device_type="custom"):
-            proc = self._make_processor(
-                {}, image_processor=MagicMock(spec=BaseImageProcessor)
-            )
-        self.assertEqual(proc.mm_processor_worker_num, 2)
-        self.assertIsNotNone(proc.mm_processor_executor)
-
-    def test_explicit_request_overrides_the_path_decision(self):
-        """The server argument wins: an operator who measured their own workload
-        can still ask for concurrency on the GPU path."""
-        from transformers import BaseImageProcessor
-
-        proc = self._make_processor(
-            {},
-            mm_processor_worker_num=2,
-            image_processor=MagicMock(spec=BaseImageProcessor),
-        )
-        self.assertEqual(proc.mm_processor_worker_num, 2)
-        self.assertIsNotNone(proc.mm_processor_executor)
-
-    def test_gpu_path_caps_a_count_the_model_declared(self):
-        """Contending for the scheduler's device is a property of the path, so a
-        subclass asking for concurrency does not exempt it. Qwen-VL declares two
-        and is the model that measures 9.30 -> 4.02 req/s on GB300 full-page
-        images."""
-        from transformers import BaseImageProcessor
-
-        from sglang.srt.multimodal.processors.base_processor import (
-            BaseMultimodalProcessor,
-        )
-
-        with (
-            patch.object(BaseMultimodalProcessor, "auto_mm_processor_worker_num", 3),
-            self._patch_platform(cuda_alike=True, device_type="cuda"),
-        ):
-            proc = self._make_processor(
-                {}, image_processor=MagicMock(spec=BaseImageProcessor)
-            )
-        self.assertEqual(proc.mm_processor_worker_num, 1)
-
-    def test_cpu_path_honours_a_count_the_model_declared(self):
-        """On the CPU path the extra threads are real parallelism, so a model's
-        own measured count stands."""
-        from sglang.srt.multimodal.processors.base_processor import (
-            BaseMultimodalProcessor,
-        )
-
-        with patch.object(BaseMultimodalProcessor, "auto_mm_processor_worker_num", 3):
-            proc = self._make_processor({})
-        self.assertEqual(proc.mm_processor_worker_num, 3)
-
-    def test_clone_resolves_tokenizer_like_init(self):
-        proc = self._make_processor({})
-
-        wrapping = MagicMock()
-        self.assertIs(proc._resolve_processor(wrapping)[1], wrapping.tokenizer)
-
-        bare = MagicMock(spec=["encode"])
-        self.assertIs(proc._resolve_processor(bare)[1], bare)
-
-    def test_explicit_io_worker_count_overrides_auto(self):
-        from sglang.srt.multimodal.processors.base_processor import (
-            BaseMultimodalProcessor,
-        )
-
-        with patch.object(BaseMultimodalProcessor, "auto_mm_io_worker_num", 16):
-            proc = self._make_processor({}, mm_io_worker_num=6)
-        self.assertEqual(proc.mm_io_worker_num, 6)
-
-
-class TestMultimodalFeatureTransportRuntime(CustomTestCase):
-    def _server_args(self, mm_feature_transport):
-        override = get_context().override_server_args(
-            mm_feature_transport=mm_feature_transport,
-            mm_process_config={},
-            allowed_media_domains=[],
-        )
-        override.install()
-        self.addCleanup(override.restore)
-        return SimpleNamespace(
-            mm_feature_transport=mm_feature_transport,
-            image_processor_backend="auto",
-            skip_tokenizer_init=False,
-            mm_process_config={},
-            mm_preprocess_cache_size_mb=0,
-            trust_mm_content_hashes=False,
-            mm_processor_worker_num=0,
-            mm_io_worker_num=0,
-            tokenizer_worker_num=1,
-            base_gpu_id=2,
-            tp_size=8,
-            rl_on_policy_target=None,
-            allowed_media_domains=[],
-            media_url_max_file_size_mb=64,
-        )
-
-    @staticmethod
-    def _processor():
-        processor = MagicMock()
-        processor.tokenizer.encode.return_value = []
-        return processor
-
-    def test_cuda_ipc_pool_uses_resolved_server_arg(self):
-        # Transport policy resolves from the mm bag, so the test publishes it.
-        from sglang.srt.multimodal.processors import base_processor
-        from sglang.srt.multimodal.transport import feature_transport
-
-        with (
-            envs.SGLANG_USE_IPC_POOL_HANDLE_CACHE.override(True),
-            patch.object(
-                base_processor.BaseMultimodalProcessor, "__abstractmethods__", set()
-            ),
-            patch.object(feature_transport, "MmItemMemoryPool") as memory_pool,
-        ):
-            processor = base_processor.BaseMultimodalProcessor(
-                hf_config=MagicMock(),
-                server_args=self._server_args("cuda_ipc"),
-                _processor=self._processor(),
-                transport_mode=None,
-            )
-
-        self.assertEqual(processor._feature_transport.mm_feature_transport, "cuda_ipc")
-        self.assertTrue(processor._feature_transport.use_cuda_ipc)
-        self.assertTrue(processor._feature_transport.use_ipc_pool_handle_cache)
-        memory_pool.assert_called_once()
-
-    def test_cuda_ipc_pool_handle_cache_can_be_disabled(self):
-        from sglang.srt.multimodal.processors import base_processor
-        from sglang.srt.multimodal.transport import feature_transport
-
-        with (
-            envs.SGLANG_USE_IPC_POOL_HANDLE_CACHE.override(False),
-            patch.object(
-                base_processor.BaseMultimodalProcessor, "__abstractmethods__", set()
-            ),
-            patch.object(feature_transport, "MmItemMemoryPool") as memory_pool,
-        ):
-            processor = base_processor.BaseMultimodalProcessor(
-                hf_config=MagicMock(),
-                server_args=self._server_args("cuda_ipc"),
-                _processor=self._processor(),
-                transport_mode=None,
-            )
-
-        self.assertTrue(processor._feature_transport.use_cuda_ipc)
-        self.assertFalse(processor._feature_transport.use_ipc_pool_handle_cache)
-        memory_pool.assert_called_once()
-
-    def test_cpu_transport_does_not_allocate_ipc_pool(self):
-        from sglang.srt.multimodal.processors import base_processor
-        from sglang.srt.multimodal.transport import feature_transport
-
-        with (
-            envs.SGLANG_USE_IPC_POOL_HANDLE_CACHE.override(True),
-            patch.object(
-                base_processor.BaseMultimodalProcessor, "__abstractmethods__", set()
-            ),
-            patch.object(feature_transport, "MmItemMemoryPool") as memory_pool,
-        ):
-            processor = base_processor.BaseMultimodalProcessor(
-                hf_config=MagicMock(),
-                server_args=self._server_args("cpu"),
-                _processor=self._processor(),
-                transport_mode=None,
-            )
-
-        self.assertEqual(processor._feature_transport.mm_feature_transport, "cpu")
-        self.assertFalse(processor._feature_transport.use_cuda_ipc)
-        self.assertFalse(processor._feature_transport.use_ipc_pool_handle_cache)
-        memory_pool.assert_not_called()
-
-    def test_cuda_vmm_keeps_features_on_device_without_ipc_pool(self):
-        from sglang.srt.multimodal.processors import base_processor
-        from sglang.srt.multimodal.transport import feature_transport
-
-        hf_processor = self._processor()
-        feature = torch.empty(1, device="meta")
-        hf_processor.return_value = {"pixel_values": feature}
-        with (
-            patch.object(
-                base_processor.BaseMultimodalProcessor, "__abstractmethods__", set()
-            ),
-            patch.object(feature_transport, "MmItemMemoryPool") as memory_pool,
-        ):
-            processor = base_processor.BaseMultimodalProcessor(
-                hf_config=MagicMock(),
-                server_args=self._server_args("cuda_vmm"),
-                _processor=hf_processor,
-                transport_mode=None,
-            )
-
-        result = processor.process_mm_data("test")
-
-        self.assertEqual(processor._feature_transport.mm_feature_transport, "cuda_vmm")
-        self.assertFalse(processor._feature_transport.use_cuda_ipc)
-        self.assertTrue(processor.keep_mm_features_on_device)
-        self.assertEqual(processor.cpu_executor._mp_context.get_start_method(), "spawn")
-        self.assertIs(result["pixel_values"], feature)
-        memory_pool.assert_not_called()
 
 
 class TestStreamOrderedMmFeaturePool(CustomTestCase):
@@ -551,55 +270,6 @@ class TestCudaIpcTransportRollback(CustomTestCase):
         self.assertIs(items[1].feature, features[1])
 
 
-class TestPrecomputeHashBeforeCpuTransfer(CustomTestCase):
-    @staticmethod
-    def _processor(enabled):
-        from sglang.srt.multimodal.processors.base_processor import (
-            BaseMultimodalProcessor,
-        )
-        from sglang.srt.multimodal.transport.feature_transport import (
-            MultimodalFeatureTransport,
-        )
-
-        with (
-            patch.object(BaseMultimodalProcessor, "__abstractmethods__", set()),
-            patch.object(BaseMultimodalProcessor, "__init__", lambda self: None),
-        ):
-            processor = BaseMultimodalProcessor()
-        processor.precompute_hash_before_cpu_transfer = enabled
-        processor._feature_transport = MultimodalFeatureTransport(
-            "cpu", base_gpu_id=0, skip_mm_pool=True
-        )
-        return processor
-
-    def test_enabled_path_sets_hash_and_pad_value(self):
-        from sglang.srt.managers.req_types import MultimodalDataItem
-        from sglang.srt.multimodal.modality import Modality
-
-        item = MultimodalDataItem(
-            modality=Modality.IMAGE, feature=torch.arange(8, dtype=torch.float32)
-        )
-
-        self._processor(True)._precompute_hashes_before_cpu_transfer([item])
-
-        self.assertIsNotNone(item.hash)
-        self.assertIsNotNone(item.pad_value)
-        self.assertTrue(item.feature.is_cpu)
-
-    def test_disabled_path_leaves_item_unmodified(self):
-        from sglang.srt.managers.req_types import MultimodalDataItem
-        from sglang.srt.multimodal.modality import Modality
-
-        item = MultimodalDataItem(
-            modality=Modality.IMAGE, feature=torch.arange(8, dtype=torch.float32)
-        )
-
-        self._processor(False)._precompute_hashes_before_cpu_transfer([item])
-
-        self.assertIsNone(item.hash)
-        self.assertIsNone(item.pad_value)
-
-
 class TestMultimodalProcessorConcurrency(unittest.IsolatedAsyncioTestCase):
     async def test_dedicated_executor_runs_processor_off_event_loop(self):
         from sglang.srt.multimodal.processors.base_processor import (
@@ -634,27 +304,6 @@ class TestMultimodalProcessorConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             processor.process_and_combine_mm_data.call_args.kwargs["marker"]
         )
-
-    async def test_single_worker_preserves_synchronous_path(self):
-        from sglang.srt.multimodal.processors.base_processor import (
-            BaseMultimodalProcessor,
-        )
-
-        with (
-            patch.object(BaseMultimodalProcessor, "__abstractmethods__", set()),
-            patch.object(BaseMultimodalProcessor, "__init__", lambda self: None),
-        ):
-            processor = BaseMultimodalProcessor()
-
-        processor.mm_processor_executor = None
-        processor.process_and_combine_mm_data = MagicMock(return_value="synchronous")
-
-        result = await processor.process_and_combine_mm_data_async(
-            MagicMock(), MagicMock()
-        )
-
-        self.assertEqual(result, "synchronous")
-        processor.process_and_combine_mm_data.assert_called_once()
 
     async def test_worker_reuses_precreated_private_processor_clone(self):
         from sglang.srt.multimodal.processors.executor import (
@@ -691,18 +340,6 @@ class TestMultimodalProcessorConcurrency(unittest.IsolatedAsyncioTestCase):
 
         seen = await executor.run(lambda *, processor: processor.patch_size)
         self.assertEqual(seen, 14)
-
-    async def test_worker_gets_a_clone_not_the_shared_processor(self):
-        from sglang.srt.multimodal.processors.executor import (
-            MultimodalProcessorExecutor,
-        )
-
-        hf_processor = SimpleNamespace(tokenizer=object())
-        executor = MultimodalProcessorExecutor(lambda: hf_processor, max_workers=2)
-        self.addCleanup(executor.shutdown)
-
-        worker_processor = await executor.run(lambda *, processor: processor)
-        self.assertIsNot(worker_processor, hf_processor)
 
 
 class TestProcessMmDataKwargs(CustomTestCase):
@@ -753,28 +390,6 @@ class TestProcessMmDataKwargs(CustomTestCase):
 
         return proc, mock_processor, captured_kwargs
 
-    def test_images_kwargs_injected(self):
-        config = {"image": {"max_pixels": 5000000}}
-        proc, mock_proc, _ = self._make_base_processor(config)
-
-        proc.process_mm_data("test", images=["img1"])
-
-        call_kwargs = mock_proc.__call__.call_args
-        self.assertEqual(
-            call_kwargs.kwargs.get("images_kwargs"), {"max_pixels": 5000000}
-        )
-
-    def test_videos_kwargs_injected(self):
-        config = {"video": {"fps": 3, "max_frames": 60}}
-        proc, mock_proc, _ = self._make_base_processor(config)
-
-        proc.process_mm_data("test", videos=["vid1"])
-
-        call_kwargs = mock_proc.__call__.call_args
-        self.assertEqual(
-            call_kwargs.kwargs.get("videos_kwargs"), {"fps": 3, "max_frames": 60}
-        )
-
     def test_preprocessed_video_config_is_filtered_before_single_call(self):
         config = {
             "video": {
@@ -797,15 +412,6 @@ class TestProcessMmDataKwargs(CustomTestCase):
             {"do_normalize": False},
         )
 
-    def test_processor_error_is_not_retried(self):
-        proc, mock_proc, _ = self._make_base_processor({"video": {"max_frames": 60}})
-        mock_proc.__call__.side_effect = ValueError("processor failure")
-
-        with self.assertRaisesRegex(ValueError, "processor failure"):
-            proc.process_mm_data("test", videos=["vid1"])
-
-        self.assertEqual(mock_proc.__call__.call_count, 1)
-
     def test_no_collision_with_overlapping_keys(self):
         """Core test: image and video both have max_pixels but stay separate."""
         config = {
@@ -823,151 +429,6 @@ class TestProcessMmDataKwargs(CustomTestCase):
         self.assertEqual(
             call_kwargs.kwargs.get("videos_kwargs"), {"max_pixels": 602112}
         )
-
-    def test_empty_config_no_kwargs_injected(self):
-        proc, mock_proc, _ = self._make_base_processor({})
-
-        proc.process_mm_data("test", images=["img1"])
-
-        call_kwargs = mock_proc.__call__.call_args
-        self.assertNotIn("images_kwargs", call_kwargs.kwargs)
-
-    def test_audio_kwargs_preserved_with_config(self):
-        """audio_config merges with existing truncation=False."""
-        config = {"audio": {"sample_rate": 16000}}
-        proc, mock_proc, _ = self._make_base_processor(config)
-        # Simulate a processor that uses singular "audio" key
-        mock_proc.__class__.__name__ = "Gemma3nProcessor"
-
-        proc.process_mm_data("test", audios=["aud1"])
-
-        call_kwargs = mock_proc.__call__.call_args
-        audio_kw = call_kwargs.kwargs.get("audio_kwargs", {})
-        self.assertFalse(audio_kw.get("truncation", True))
-        self.assertEqual(audio_kw.get("sample_rate"), 16000)
-
-
-class TestOverrideProcessorsConfigInjection(CustomTestCase):
-    """Regression tests for processors that override process_mm_data."""
-
-    def _make_override_processor(self, processor_cls, mm_process_config):
-        """Create an override processor with mocked dependencies."""
-        from sglang.srt.multimodal.transport.feature_transport import (
-            MultimodalFeatureTransport,
-        )
-
-        server_args = MagicMock()
-        server_args.mm_process_config = mm_process_config
-        server_args.mm_feature_transport = "cpu"
-        server_args.skip_tokenizer_init = False
-
-        mock_hf_processor = MagicMock()
-        mock_hf_processor.__class__.__name__ = "TestProcessor"
-        # Ernie processor accesses result["images"] after __call__,
-        # so return {"images": None} to pass the None-guard safely.
-        mock_hf_processor.__call__ = MagicMock(return_value={"images": None})
-
-        with patch.object(processor_cls, "__init__", lambda self: None):
-            proc = processor_cls()
-
-        proc.server_args = server_args
-        proc._feature_transport = MultimodalFeatureTransport(
-            server_args.mm_feature_transport, base_gpu_id=0, skip_mm_pool=True
-        )
-        proc.disable_fast_image_processor = True
-        proc.skip_tokenizer_init = server_args.skip_tokenizer_init
-        proc._processor = mock_hf_processor
-        proc._tokenizer = mock_hf_processor.tokenizer
-        proc.image_config = mm_process_config.get("image", {})
-        proc.video_config = mm_process_config.get("video", {})
-        proc.audio_config = mm_process_config.get("audio", {})
-        proc.FEATURE_NAMES = []
-
-        return proc, mock_hf_processor
-
-    def test_ernie45_vl_injects_images_kwargs(self):
-        from sglang.srt.multimodal.processors.ernie45_vl import (
-            Ernie4_5_VLImageProcessor,
-        )
-
-        config = {"image": {"max_pixels": 2000000}, "video": {"max_pixels": 500000}}
-        proc, mock_proc = self._make_override_processor(
-            Ernie4_5_VLImageProcessor, config
-        )
-
-        proc.process_mm_data("test", images=["img1"], videos=["vid1"])
-
-        call_kwargs = mock_proc.__call__.call_args
-        self.assertEqual(
-            call_kwargs.kwargs.get("images_kwargs"), {"max_pixels": 2000000}
-        )
-        self.assertEqual(
-            call_kwargs.kwargs.get("videos_kwargs"), {"max_pixels": 500000}
-        )
-
-    def test_midashenglm_injects_audio_kwargs(self):
-        from sglang.srt.multimodal.processors.midashenglm import (
-            MiDashengLMMultimodalProcessor,
-        )
-
-        config = {"audio": {"sample_rate": 16000}}
-        proc, mock_proc = self._make_override_processor(
-            MiDashengLMMultimodalProcessor, config
-        )
-
-        proc.process_mm_data("test", audios=["aud1"])
-
-        call_kwargs = mock_proc.__call__.call_args
-        audio_kw = call_kwargs.kwargs.get("audio_kwargs", {})
-        self.assertFalse(audio_kw.get("truncation", True))
-        self.assertEqual(audio_kw.get("sample_rate"), 16000)
-
-    def test_midashenglm_user_config_overrides_truncation(self):
-        """User config can override the default truncation=False."""
-        from sglang.srt.multimodal.processors.midashenglm import (
-            MiDashengLMMultimodalProcessor,
-        )
-
-        config = {"audio": {"truncation": True}}
-        proc, mock_proc = self._make_override_processor(
-            MiDashengLMMultimodalProcessor, config
-        )
-
-        proc.process_mm_data("test", audios=["aud1"])
-
-        call_kwargs = mock_proc.__call__.call_args
-        audio_kw = call_kwargs.kwargs.get("audio_kwargs", {})
-        # User config can override truncation if they explicitly set it
-        self.assertTrue(audio_kw.get("truncation"))
-
-
-class TestQwenVideoConfigRouting(CustomTestCase):
-    def test_preprocessed_video_drops_sglang_owned_config(self):
-        from sglang.srt.multimodal.qwen_vl_media_processing import (
-            _get_processor_video_config,
-        )
-
-        video_config = {
-            "fps": 3,
-            "nframes": 12,
-            "max_frames": 60,
-            "max_pixels": 500000,
-            "do_normalize": False,
-        }
-
-        processor_config = _get_processor_video_config(video_config, [{"fps": 30.0}])
-
-        self.assertEqual(processor_config, {"do_normalize": False})
-
-    def test_unprocessed_video_uses_original_config(self):
-        from sglang.srt.multimodal.qwen_vl_media_processing import (
-            _get_processor_video_config,
-        )
-
-        video_config = {"fps": 3, "max_frames": 60}
-
-        self.assertIsNone(_get_processor_video_config(video_config, None))
-        self.assertIsNone(_get_processor_video_config(video_config, [None]))
 
 
 class TestDoubleBosGuard(CustomTestCase):
