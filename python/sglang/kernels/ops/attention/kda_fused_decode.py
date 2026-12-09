@@ -79,6 +79,9 @@ def covered(
     # shape/dtype/stride checks below say nothing about the device.
     if not mixed_qkv.is_cuda:
         return False
+    # The mbarrier waits and TMA state staging need SM90+; the build fails below.
+    if not current_arch().is_sm_at_least(9):
+        return False
     if ssm_states.ndim < 4:
         return False
     H, V, K = ssm_states.shape[-3:]
@@ -122,6 +125,7 @@ def covered(
         and ssm_states.stride(-3) == V * K
         # The state is staged with 1D TMA, which needs every slot 16B-aligned
         # (the dense and the K3 envelope pitches both are).
+        and ssm_states.data_ptr() % 16 == 0
         and ssm_states.stride(0) * ssm_states.element_size() % 16 == 0
         and cache_indices.is_contiguous()
     )

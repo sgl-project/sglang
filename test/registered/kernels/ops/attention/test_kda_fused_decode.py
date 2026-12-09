@@ -247,8 +247,32 @@ def test_kda_fused_decode_matches_unfused_chain(
     print(f"K3 fused KDA decode test used fused path: TP{tp_size}, H={heads}")
 
     torch.testing.assert_close(fused, ref, rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(state_fused, state_ref, rtol=2e-2, atol=2e-2)
+    # States stay below 0.07, where one bf16 ulp is at most 2.4e-4 (the largest
+    # error measured); zeroing or skipping the write-back is off by >= 1.7e-2.
+    torch.testing.assert_close(state_fused, state_ref, rtol=0, atol=1e-3)
     torch.testing.assert_close(conv_fused, conv_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_kda_fused_decode_covered_rejects_unlaunchable_state():
+    """covered() must reject inputs the launch would fail on, so decode falls back
+    instead of raising: a misaligned state base, and a device below SM90."""
+    mixed_qkv, a, b, onorm_g, conv_states, ssm_states, cache_indices = _make_case(
+        heads=8, seed=0, state_dtype=torch.bfloat16
+    )[:7]
+    args = (mixed_qkv, a, b, conv_states)
+    assert kda_fused_decode.covered(*args, ssm_states, cache_indices, onorm_g)
+
+    # One element in: the slot pitch is still 16B-aligned, the base is not.
+    flat = torch.empty(ssm_states.numel() + 1, dtype=torch.bfloat16, device="cuda")
+    shifted = flat[1:].view(ssm_states.shape)
+    assert not kda_fused_decode.covered(*args, shifted, cache_indices, onorm_g)
+
+    sm80 = SimpleNamespace(
+        is_sm_at_least=lambda major, minor=0: (8, 0) >= (major, minor)
+    )
+    with patch.object(kda_fused_decode, "current_arch", return_value=sm80):
+        assert not kda_fused_decode.covered(*args, ssm_states, cache_indices, onorm_g)
 
 
 # A decoder stack of a pipeline-missing layer, one KDA layer and a non-KDA layer.
