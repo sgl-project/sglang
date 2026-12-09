@@ -1,8 +1,8 @@
 """Zigzag prefill CP through the intel_xpu backend, with the kernel stubbed.
 
-The real ZigzagCPStrategy drives XPUAttentionBackend._forward_extend_prefill_cp.
-Each of the rank's two query halves must attend with that half's own query
-offsets and KV lengths (not the batch's), against the full paged cache.
+The real ZigzagCPStrategy drives xpu_backend._prefill_cp_attention.
+Both of the rank's query halves run in one launch, each with that half's own
+query offsets and KV length (not the batch's), against the full paged cache.
 """
 
 import sys
@@ -30,8 +30,8 @@ with patch.dict(
     },
 ):
     from sglang.srt.layers.attention import xpu_backend
-    from sglang.srt.layers.attention.xpu_backend import XPUAttentionBackend
     from sglang.srt.layers.cp.zigzag import ZigzagCPStrategy
+
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -56,20 +56,28 @@ def _forward_batch(prev_tokens, next_tokens):
             cu_seqlens_q_next_tensor=i32([0, next_tokens]),
             kv_len_next_tensor=i32([16]),
             max_seqlen_q_next=next_tokens,
+            cu_seqlens_q_combined_tensor=i32(
+                [0, prev_tokens, prev_tokens + next_tokens]
+            ),
+            kv_len_combined_tensor=i32([10, 16]),
+            cu_seqlens_kv_combined_tensor=i32([0, 10, 26]),
+            max_seqlen_q_combined=max(prev_tokens, next_tokens),
         )
     )
 
 
 class TestXpuPrefillCpAttention(unittest.TestCase):
     def setUp(self):
-        self.backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
-        self.backend.device = torch.device("cpu")
         self.calls = []
 
         def fake_kernel(**kwargs):
             self.calls.append(kwargs)
-            # Tag each half's output with its KV length to check the stitch order.
-            return torch.full_like(kwargs["q"], float(kwargs["cache_seqlens"][0]))
+            # Tag each batch entry's rows with its KV length to check the order.
+            out = torch.empty_like(kwargs["q"])
+            cu = kwargs["cu_seqlens_q"].tolist()
+            for i, kv_len in enumerate(kwargs["cache_seqlens"].tolist()):
+                out[cu[i] : cu[i + 1]] = float(kv_len)
+            return out
 
         patcher = patch.multiple(
             xpu_backend,
@@ -83,38 +91,62 @@ class TestXpuPrefillCpAttention(unittest.TestCase):
         prev, nxt = 3, 2
         q = torch.randn(prev + nxt + padded_rows, HQ * D)
         page_table = torch.arange(8, dtype=torch.int32).view(1, 8)
-        out = self.backend._forward_extend_prefill_cp(
+        # Patched through the module object: an earlier test's sys.modules stub
+        # can leave a second import pointing at a fresh copy of xpu_backend.
+        out = xpu_backend._prefill_cp_attention(
             q=q,
             layer=_layer(),
             forward_batch=_forward_batch(prev, nxt),
             key_cache="k_cache",
             value_cache="v_cache",
-            page_table=page_table,
+            zigzag_page_table=torch.cat((page_table, page_table), dim=0),
             causal=causal,
             window_size=(-1, -1),
             unsupported=unsupported,
             kwargs={"num_splits": 1},
+            device=torch.device("cpu"),
         )
         return q, page_table, out
 
-    def test_each_half_attends_with_its_own_lengths(self):
+    def test_both_halves_attend_in_one_launch_with_their_own_lengths(self):
         q, page_table, out = self._run()
-        self.assertEqual(len(self.calls), 2)
-        prev_call, next_call = self.calls
-        self.assertEqual(prev_call["cu_seqlens_q"].tolist(), [0, 3])
-        self.assertEqual(prev_call["cache_seqlens"].tolist(), [10])
-        self.assertEqual(prev_call["max_seqlen_q"], 3)
-        self.assertEqual(next_call["cu_seqlens_q"].tolist(), [0, 2])
-        self.assertEqual(next_call["cache_seqlens"].tolist(), [16])
-        self.assertEqual(next_call["max_seqlen_q"], 2)
-        for call in self.calls:
-            self.assertIs(call["page_table"], page_table)
-            self.assertEqual(call["k_cache"], "k_cache")
-            self.assertTrue(call["causal"])
-            self.assertEqual(call["num_splits"], 1)
-        # Halves stitched in order, padding rows zeroed, heads flattened back.
+        self.assertEqual(len(self.calls), 1)
+        (call,) = self.calls
+        self.assertEqual(call["cu_seqlens_q"].tolist(), [0, 3, 5])
+        self.assertEqual(call["cache_seqlens"].tolist(), [10, 16])
+        self.assertEqual(call["max_seqlen_q"], 3)
+        # The request's page row repeats once per half.
+        self.assertTrue(torch.equal(call["page_table"], page_table.repeat(2, 1)))
+        self.assertEqual(call["k_cache"], "k_cache")
+        self.assertTrue(call["causal"])
+        self.assertEqual(call["num_splits"], 1)
+        # Halves in order, padding rows zeroed, heads flattened back.
         self.assertEqual(out.shape, (6, HQ * D))
         self.assertEqual(out[:, 0].tolist(), [10.0] * 3 + [16.0] * 2 + [0.0])
+
+    def test_rank_major_kv_rows_land_in_their_own_slots(self):
+        """The gathered K/V is stored without reordering: each rank's rows,
+        including its padding, must land in the slot of the token they hold."""
+        # One request of 9 tokens in zigzag blocks [3, 2, 2, 2]: rank 0 holds
+        # blocks 0 and 3 (5 rows), rank 1 blocks 1 and 2 (4 rows plus 1 padding).
+        blocks = [list(range(0, 3)), list(range(3, 5)), [5, 6], [7, 8]]
+        rank_rows = [blocks[0] + blocks[3], blocks[1] + blocks[2]]
+        forward_batch = SimpleNamespace(
+            attn_cp_metadata=SimpleNamespace(
+                per_rank_actual_token=[5, 4],
+                per_rank_logical_token=None,
+                reverse_split_len=[3, 2, 2, 2],
+                cp_reverse_index=[0, 2, 3, 1],
+            )
+        )
+        loc = torch.arange(100, 109)
+        write_loc = ZigzagCPStrategy(cp_size=2).rank_major_write_loc(
+            forward_batch, loc, pad_slot=0
+        )
+        gathered_tokens = rank_rows[0] + rank_rows[1] + [-1]
+        self.assertEqual(len(write_loc), len(gathered_tokens))
+        for slot, token in zip(write_loc.tolist(), gathered_tokens):
+            self.assertEqual(slot, 0 if token < 0 else loc[token].item())
 
     def test_unsupported_attention_kinds_are_refused(self):
         with self.assertRaisesRegex(NotImplementedError, "plain causal dense"):
@@ -132,12 +164,10 @@ class TestXpuPrefillCpAttention(unittest.TestCase):
         """Llama splits KV heads by the full TP size, so under CP each rank's K/V
         has fewer heads than the attention-TP-sized pool and the store crashed
         with a bare reshape error."""
-        self.backend._cp_pool_kv_heads = 8
-        self.backend._check_cp_kv_heads(SimpleNamespace(layer_id=0, tp_k_head_num=8))
+        check = xpu_backend._check_cp_kv_heads
+        check(SimpleNamespace(layer_id=0, tp_k_head_num=8), pool_kv_heads=8)
         with self.assertRaisesRegex(ValueError, "splits attention heads by the full"):
-            self.backend._check_cp_kv_heads(
-                SimpleNamespace(layer_id=3, tp_k_head_num=4)
-            )
+            check(SimpleNamespace(layer_id=3, tp_k_head_num=4), pool_kv_heads=8)
 
 
 if __name__ == "__main__":

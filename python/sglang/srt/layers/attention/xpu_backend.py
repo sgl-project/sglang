@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import msgspec
 import torch
@@ -56,6 +56,20 @@ class XPUDCPMetadata(msgspec.Struct):
     max_seq_len_k: int = 0
     empty_lse_rows: Optional[torch.Tensor] = None
     local_cache_loc: Optional[torch.Tensor] = None
+
+
+class XPUCPForwardPlan(msgspec.Struct):
+    """Prefill-CP inputs every layer of one forward shares, built at first use.
+
+    Keyed on the forward's attn_cp_metadata object, which is rebuilt for every
+    CP forward (eager and breakable-graph replay alike)."""
+
+    cp_metadata: Any
+    # Slot of every row of the rank-major K/V all-gather.
+    kv_write_loc: Optional[torch.Tensor] = None
+    page_table: Optional[torch.Tensor] = None
+    # page_table with each request's row repeated, one per zigzag half.
+    zigzag_page_table: Optional[torch.Tensor] = None
 
 
 _DCP_SINKS_MSG = "DCP with attention sinks is not supported on intel_xpu."
@@ -211,6 +225,82 @@ def _decode_context_tier_limits(
     return (("short", split_threshold),) if has_splittable_layer else ()
 
 
+def _prefill_cp_attention(
+    *,
+    q: torch.Tensor,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    zigzag_page_table: torch.Tensor,
+    causal: bool,
+    window_size,
+    unsupported: bool,
+    kwargs: dict,
+    device: torch.device,
+) -> torch.Tensor:
+    """Zigzag prefill CP for dense attention, in the FA3 calling convention:
+    the strategy runs the rank's two query halves against the full cache."""
+    # Each half's KV length is its causal prefix, so non-causal layers
+    # (encoder-only, bidirectional) would silently miss later tokens.
+    if unsupported or not causal:
+        raise NotImplementedError(
+            "Prefill CP on XPU supports plain causal dense attention only: "
+            "not local, sliding-window, cascade, cross or bidirectional attention."
+        )
+
+    def _cp_attn(
+        q_chunk,
+        cu_seqlens_q_cp,
+        cache_seqlens_cp,
+        max_seqlen_q_cp,
+        *,
+        cu_seqlens_kv,
+        use_zigzag_page_table,
+    ):
+        assert use_zigzag_page_table
+        return flash_attn_with_kvcache(
+            q=q_chunk,
+            k_cache=key_cache,
+            v_cache=value_cache,
+            page_table=zigzag_page_table,
+            cache_seqlens=cache_seqlens_cp,
+            cu_seqlens_q=cu_seqlens_q_cp,
+            cu_seqlens_k_new=None,
+            max_seqlen_q=max_seqlen_q_cp,
+            softmax_scale=layer.scaling,
+            causal=causal,
+            window_size=window_size,
+            softcap=layer.logit_cap,
+            k_descale=None,
+            v_descale=None,
+            return_softmax_lse=False,
+            **kwargs,
+        )
+
+    # The TRTLLM_MHA convention runs both zigzag halves in one launch: each
+    # request appears twice in the batch, once per half, with its own KV length.
+    o = get_cp_strategy().run_attention(
+        q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+        forward_batch,
+        device,
+        _cp_attn,
+        attention_backend=CPAttentionBackendKind.TRTLLM_MHA,
+    )
+    return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+
+def _check_cp_kv_heads(layer: RadixAttention, pool_kv_heads: int) -> None:
+    if layer.tp_k_head_num != pool_kv_heads:
+        raise ValueError(
+            f"Prefill CP: layer {layer.layer_id} produces {layer.tp_k_head_num} "
+            f"KV heads per rank but the KV pool holds {pool_kv_heads}. "
+            "The model splits attention heads by the full TP size instead of "
+            "attention TP (as Llama does), so it cannot run --attn-cp-size > 1; "
+            "use a model that splits by attention TP, such as Qwen3."
+        )
+
+
 class XPUAttentionBackend(AttentionBackend):
     """XPU FlashAttention backend, currently based on FlashAttentionBackend, will be refactored later.
 
@@ -221,8 +311,9 @@ class XPUAttentionBackend(AttentionBackend):
     """
 
     supports_prefill_cuda_graph_max_context_size: bool = True
-    # Set in __init__; the class default covers instances built without it.
+    # Set in __init__; the class defaults cover instances built without it.
     _cp_pool_kv_heads = None
+    _cp_plan: Optional[XPUCPForwardPlan] = None
 
     def __init__(
         self,
@@ -386,54 +477,71 @@ class XPUAttentionBackend(AttentionBackend):
         unsupported: bool,
         kwargs: dict,
     ) -> torch.Tensor:
-        """Zigzag prefill CP for dense attention, in the FA3 calling convention:
-        the strategy runs the rank's two query halves against the full cache."""
-        # Each half's KV length is its causal prefix, so non-causal layers
-        # (encoder-only, bidirectional) would silently miss later tokens.
-        if unsupported or not causal:
-            raise NotImplementedError(
-                "Prefill CP on XPU supports plain causal dense attention only: "
-                "not local, sliding-window, cascade, cross or bidirectional attention."
-            )
-
-        def _cp_attn(q_chunk, cu_seqlens_q_cp, cache_seqlens_cp, max_seqlen_q_cp):
-            return flash_attn_with_kvcache(
-                q=q_chunk,
-                k_cache=key_cache,
-                v_cache=value_cache,
-                page_table=page_table,
-                cache_seqlens=cache_seqlens_cp,
-                cu_seqlens_q=cu_seqlens_q_cp,
-                cu_seqlens_k_new=None,
-                max_seqlen_q=max_seqlen_q_cp,
-                softmax_scale=layer.scaling,
-                causal=causal,
-                window_size=window_size,
-                softcap=layer.logit_cap,
-                k_descale=None,
-                v_descale=None,
-                return_softmax_lse=False,
-                **kwargs,
-            )
-
-        o = get_cp_strategy().run_attention(
-            q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-            forward_batch,
-            self.device,
-            _cp_attn,
-            attention_backend=CPAttentionBackendKind.FLASH_ATTENTION,
+        return _prefill_cp_attention(
+            q=q,
+            layer=layer,
+            forward_batch=forward_batch,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            zigzag_page_table=self._cp_zigzag_page_table(forward_batch, page_table),
+            causal=causal,
+            window_size=window_size,
+            unsupported=unsupported,
+            kwargs=kwargs,
+            device=self.device,
         )
-        return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
-    def _check_cp_kv_heads(self, layer: RadixAttention) -> None:
-        if layer.tp_k_head_num != self._cp_pool_kv_heads:
-            raise ValueError(
-                f"Prefill CP: layer {layer.layer_id} produces {layer.tp_k_head_num} "
-                f"KV heads per rank but the KV pool holds {self._cp_pool_kv_heads}. "
-                "The model splits attention heads by the full TP size instead of "
-                "attention TP (as Llama does), so it cannot run --attn-cp-size > 1; "
-                "use a model that splits by attention TP, such as Qwen3."
+    def _cp_plan_for(self, forward_batch: ForwardBatch) -> XPUCPForwardPlan:
+        if (
+            self._cp_plan is None
+            or self._cp_plan.cp_metadata is not forward_batch.attn_cp_metadata
+        ):
+            self._cp_plan = XPUCPForwardPlan(cp_metadata=forward_batch.attn_cp_metadata)
+        return self._cp_plan
+
+    def _cp_zigzag_page_table(
+        self, forward_batch: ForwardBatch, page_table: torch.Tensor
+    ) -> torch.Tensor:
+        plan = self._cp_plan_for(forward_batch)
+        if plan.page_table is not page_table:
+            plan.page_table = page_table
+            plan.zigzag_page_table = torch.cat((page_table, page_table), dim=0)
+        return plan.zigzag_page_table
+
+    def _store_cp_kv(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> None:
+        """All-gather the chunk's K/V and store every rank's rows in place,
+        writing each gathered row at its own slot instead of reordering it."""
+        strategy = get_cp_strategy()
+        if layer.qk_head_dim != layer.v_head_dim:
+            strategy.materialize_full_kv(forward_batch, layer, k, v)
+            return
+        plan = self._cp_plan_for(forward_batch)
+        if plan.kv_write_loc is None:
+            # Slot 0 is the pool's reserved padding slot.
+            plan.kv_write_loc = strategy.rank_major_write_loc(
+                forward_batch, forward_batch.out_cache_loc, pad_slot=0
             )
+        num_heads, head_dim = layer.tp_k_head_num, layer.qk_head_dim
+        kv = torch.stack(
+            (k.view(-1, num_heads, head_dim), v.view(-1, num_heads, head_dim)), dim=1
+        )
+        gathered = strategy.all_gather_rank_major(kv, forward_batch)
+        self.kv_layers.layer(layer.layer_id).store(
+            layer,
+            KVWriteLoc(
+                plan.kv_write_loc, physical=forward_batch.out_cache_loc_is_physical
+            ),
+            gathered[:, 0],
+            gathered[:, 1],
+            layer.k_scale,
+            layer.v_scale,
+        )
 
     def _set_kv_buffer_mha(
         self,
@@ -917,8 +1025,8 @@ class XPUAttentionBackend(AttentionBackend):
                 if not self.use_mla and is_cp_active(forward_batch):
                     # Zigzag CP: k, v are rank-local; the strategy all-gathers
                     # the chunk and writes every rank's pool.
-                    self._check_cp_kv_heads(layer)
-                    get_cp_strategy().materialize_full_kv(forward_batch, layer, k, v)
+                    _check_cp_kv_heads(layer, self._cp_pool_kv_heads)
+                    self._store_cp_kv(layer, forward_batch, k, v)
                 elif not self.use_mla:
                     self._set_kv_buffer_mha(layer, forward_batch, cache_loc, k, v)
                 else:
