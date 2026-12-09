@@ -676,6 +676,38 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
 
 
 class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
+    def test_destroyed_backing_rejects_data_and_capacity_operations(self):
+        full, swa = _build_unified_host_pair(_build_unified_swa_pool())
+        self.addCleanup(full.destroy)
+        self.addCleanup(swa.destroy)
+        backing = full.shared_allocation_domain
+        indices = full.alloc(full.page_size)
+        full.destroy()
+        swa.destroy()
+        self.assertIsNone(backing.raw)
+        operations = {
+            "alloc": lambda: full.alloc(full.page_size),
+            "alloc_many": lambda: backing.alloc_many(
+                ((full.pool_label, full.page_size),)
+            ),
+            "free": lambda: full.free(indices),
+            "clear": full.clear,
+            "translate_indices": lambda: backing.translate_indices(
+                full.pool_label, indices
+            ),
+            "translate_index": lambda: backing.translate_index(
+                full.pool_label, int(indices[0])
+            ),
+            "available_size": full.available_size,
+            "free_bytes": backing.free_bytes,
+            "can_fit_many_then": lambda: backing.can_fit_many_then((), ()),
+            "acquire_layout": backing.acquire_layout,
+        }
+        for operation, call in operations.items():
+            with self.subTest(operation=operation):
+                with self.assertRaisesRegex(RuntimeError, "destroyed"):
+                    call()
+
     def test_clear_and_destroy_retry_failed_transfer_fence(self):
         """Failed layout waits must retain backing and ownership until a safe retry."""
         full, swa = _build_unified_host_pair(_build_unified_swa_pool())

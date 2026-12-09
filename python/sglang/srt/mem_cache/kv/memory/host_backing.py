@@ -381,6 +381,10 @@ class _SharedPageEnvelopeHostBacking:
                 self._compacting = False
                 self._layout_condition.notify_all()
 
+    def _ensure_attached(self) -> None:
+        if self._destroyed:
+            raise RuntimeError("Unified host backing has been destroyed.")
+
     def acquire_layout(self) -> None:
         with self._layout_condition:
             if self._layout_lease_state.depth:
@@ -389,8 +393,7 @@ class _SharedPageEnvelopeHostBacking:
             self._prune_completed_transfer_events_locked()
             while self._compacting:
                 self._layout_condition.wait()
-            if self._destroyed:
-                raise RuntimeError("Cannot acquire a destroyed unified host backing.")
+            self._ensure_attached()
             self._layout_users += 1
             self._layout_lease_state.depth = 1
 
@@ -462,6 +465,7 @@ class _SharedPageEnvelopeHostBacking:
 
     def _compact(self) -> None:
         with self._quiesced_layout():
+            self._ensure_attached()
             for side in self.sides.values():
                 self._compact_side(side)
 
@@ -512,6 +516,7 @@ class _SharedPageEnvelopeHostBacking:
 
     def available_size(self, name: str) -> int:
         with self.lock:
+            self._ensure_attached()
             side = self.sides[name]
             page_count = min(
                 self._logical_free_page_count(side),
@@ -521,6 +526,7 @@ class _SharedPageEnvelopeHostBacking:
 
     def free_bytes(self) -> int:
         with self.lock:
+            self._ensure_attached()
             used_bytes = sum(
                 side.live_page_count * side.page_bytes for side in self.sides.values()
             )
@@ -542,6 +548,7 @@ class _SharedPageEnvelopeHostBacking:
         self, requests: Sequence[tuple[str, int]]
     ) -> list[torch.Tensor] | None:
         with self.lock:
+            self._ensure_attached()
             request_page_counts, page_counts = self._request_page_counts(requests)
             if not self._can_reserve_without_compaction(page_counts):
                 if not self._can_fit_packed(page_counts):
@@ -603,6 +610,7 @@ class _SharedPageEnvelopeHostBacking:
     ) -> bool:
         """Whether both allocation groups fit in order without mutating state."""
         with self.lock:
+            self._ensure_attached()
             _, first_page_counts = self._request_page_counts(requests)
             _, following_page_counts = self._request_page_counts(following_requests)
             if empty:
@@ -638,6 +646,7 @@ class _SharedPageEnvelopeHostBacking:
 
     def free(self, name: str, indices: torch.Tensor) -> int:
         with self.lock:
+            self._ensure_attached()
             side = self.sides[name]
             logical_pages = self._page_ids(indices, side.page_size)
             if len(logical_pages) != len(set(logical_pages)):
@@ -659,6 +668,7 @@ class _SharedPageEnvelopeHostBacking:
 
     def clear(self, name: str) -> None:
         with self.lock, self._quiesced_layout():
+            self._ensure_attached()
             side = self.sides[name]
             side.free_logical_extents = [(0, side.page_num)]
             side.logical_to_physical.clear()
@@ -668,6 +678,7 @@ class _SharedPageEnvelopeHostBacking:
 
     def translate_indices(self, name: str, indices: torch.Tensor) -> torch.Tensor:
         with self.lock:
+            self._ensure_attached()
             side = self.sides[name]
             logical_pages = self._page_ids(indices, side.page_size)
             try:
@@ -683,6 +694,7 @@ class _SharedPageEnvelopeHostBacking:
 
     def translate_index(self, name: str, index: int) -> int:
         with self.lock:
+            self._ensure_attached()
             side = self.sides[name]
             logical_page, offset = divmod(index, side.page_size)
             try:
