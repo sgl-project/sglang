@@ -167,8 +167,8 @@ def _template_omission_default(template: str, param: str) -> Optional[Tuple[str,
 def _has_toggle_default_assignment(
     ctx: TemplateDetectionContext, param: str, default: bool
 ) -> bool:
-    """True if the template applies Jinja's ``default`` filter (or its ``d``
-    alias) to ``param`` with working-toggle semantics and the given default,
+    """True if a guarded assignment or Jinja's ``default`` filter (or its ``d``
+    alias) gives ``param`` working-toggle semantics and the given default,
     e.g. ``{%- set enable_thinking = enable_thinking | default(false) -%}``
     (Laguna-XS-2.1) or ``default(true)`` (Laguna-S-2.1).
 
@@ -182,6 +182,9 @@ def _has_toggle_default_assignment(
     tree = _parse_template(ctx.template)
     if tree is None:
         return False
+    guarded_default = _get_guarded_toggle_default(tree, param)
+    if guarded_default is not None:
+        return guarded_default is default
     for node in tree.find_all(jinja2.nodes.Filter):
         if node.name not in ("default", "d") or node.dyn_args or node.dyn_kwargs:
             continue
@@ -206,6 +209,44 @@ def _has_toggle_default_assignment(
         if default_value is default:
             return True
     return False
+
+
+def _get_guarded_toggle_default(tree, param) -> Optional[bool]:
+    # Only infer a single binding; competing writes and nested scopes are not
+    # evaluated. The existing rules handle other template conventions.
+    writes = [
+        node
+        for node in tree.find_all(jinja2.nodes.Name)
+        if node.name == param and node.ctx == "store"
+    ]
+    if len(writes) != 1:
+        return None
+    for guard in tree.body:
+        if not isinstance(guard, jinja2.nodes.If) or guard.else_ or guard.elif_:
+            continue
+        test = guard.test
+        negated = isinstance(test, jinja2.nodes.Not)
+        if negated:
+            test = test.node
+        if not (
+            isinstance(test, jinja2.nodes.Test)
+            and isinstance(test.node, jinja2.nodes.Name)
+            and test.node.name == param
+            and (
+                (test.name == "defined" and negated)
+                or (test.name == "undefined" and not negated)
+            )
+        ):
+            continue
+        for statement in guard.body:
+            if (
+                isinstance(statement, jinja2.nodes.Assign)
+                and statement.target is writes[0]
+                and isinstance(statement.node, jinja2.nodes.Const)
+                and isinstance(statement.node.value, bool)
+            ):
+                return statement.node.value
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -260,17 +301,22 @@ REASONING_MODE_RULES = (
         ),
     ),
     DetectionRule(
+        name="qwen4_reasoning_effort",
+        value=ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        ),
+        # Thinking is on unless enable_thinking is false or reasoning_effort is
+        # "off"; serving folds the effort into the toggle. Lambda because
+        # _is_qwen4 is defined below.
+        predicate=lambda ctx: _is_qwen4(ctx),
+    ),
+    DetectionRule(
         name="explicit_enable_thinking_default_false",
         value=ReasoningToggleConfig(
             toggle_param="enable_thinking", default_enabled=False
         ),
-        predicate=lambda ctx: (
-            ctx.has_pattern(
-                r"{%\s*if\s+not\s+enable_thinking\s+is\s+defined\s*%}.*?"
-                r"{%\s*set\s+enable_thinking\s*=\s*(?:false|False)\s*%}",
-                re.DOTALL,
-            )
-            or _has_toggle_default_assignment(ctx, "enable_thinking", False)
+        predicate=lambda ctx: _has_toggle_default_assignment(
+            ctx, "enable_thinking", False
         ),
     ),
     DetectionRule(
@@ -291,11 +337,6 @@ REASONING_MODE_RULES = (
         ),
         predicate=lambda ctx: (
             ctx.has_pattern(
-                r"{%\s*if\s+not\s+enable_thinking\s+is\s+defined\s*%}.*?"
-                r"{%\s*set\s+enable_thinking\s*=\s*(?:true|True)\s*%}",
-                re.DOTALL,
-            )
-            or ctx.has_pattern(
                 r"set\s+enable_thinking\s*=\s*enable_thinking\s+if\s+enable_thinking\s+is\s+defined\s+else\s+(?:true|True)"
             )
             or ctx.has_pattern(
@@ -311,25 +352,13 @@ REASONING_MODE_RULES = (
     DetectionRule(
         name="explicit_thinking_default_false",
         value=ReasoningToggleConfig(toggle_param="thinking", default_enabled=False),
-        predicate=lambda ctx: (
-            ctx.has_pattern(
-                r"{%\s*if\s+not\s+thinking\s+is\s+defined\s*%}.*?"
-                r"{%\s*set\s+thinking\s*=\s*(?:false|False)\s*%}",
-                re.DOTALL,
-            )
-            or _has_toggle_default_assignment(ctx, "thinking", False)
-        ),
+        predicate=lambda ctx: _has_toggle_default_assignment(ctx, "thinking", False),
     ),
     DetectionRule(
         name="thinking_default_true",
         value=ReasoningToggleConfig(toggle_param="thinking", default_enabled=True),
         predicate=lambda ctx: (
             ctx.has_pattern(
-                r"{%\s*if\s+not\s+thinking\s+is\s+defined\s*%}.*?"
-                r"{%\s*set\s+thinking\s*=\s*(?:true|True)\s*%}",
-                re.DOTALL,
-            )
-            or ctx.has_pattern(
                 r"set\s+thinking\s*=\s*thinking\s+if\s+thinking\s+is\s+defined\s+else\s+(?:true|True)"
             )
             or ctx.has_pattern(
@@ -521,7 +550,10 @@ def _is_poolside_v1(ctx):
 
 
 def _is_mimo(ctx):
-    return ctx.reasoning_config == ReasoningToggleConfig(
+    # A newly detected default-off toggle alone does not identify MiMo.
+    return (
+        ctx.has_text("You are MiMo") or ctx.has_text("keep_all_reasoning")
+    ) and ctx.reasoning_config == ReasoningToggleConfig(
         toggle_param="enable_thinking", default_enabled=False
     )
 
@@ -570,9 +602,21 @@ def _is_qwen3_coder(ctx):
     return ctx.has_text("<function=") and ctx.has_text("<parameter=")
 
 
+def _is_qwen4(ctx):
+    # The system line every Qwen4 prompt opens with, as rendered by the
+    # checkpoint's tokenizer-compat/chat_template.jinja.
+    return (
+        ctx.has_text("Reasoning effort is set to ")
+        and ctx.has_text("preserve_thinking")
+        and _is_qwen3_coder(ctx)
+    )
+
+
 def _is_qwen3(ctx):
-    return ctx.reasoning_config == ReasoningToggleConfig(
-        toggle_param="enable_thinking", default_enabled=True
+    return (
+        ctx.reasoning_config is not None
+        and ctx.reasoning_config.toggle_param == "enable_thinking"
+        and ctx.reasoning_config.default_enabled is not None
     )
 
 
@@ -613,6 +657,7 @@ def _is_iquest_q1(ctx):
 # ---------------------------------------------------------------------------
 
 REASONING_PARSER_RULES = (
+    DetectionRule(name="qwen4", value="qwen4", predicate=_is_qwen4),
     DetectionRule(name="iquest_q1", value="iquest_q1", predicate=_is_iquest_q1),
     DetectionRule(name="k2_horizon", value="k2_horizon", predicate=_is_k2_v3),
     DetectionRule(name="apertus2509", value="apertus2509", predicate=_is_apertus2509),
@@ -631,6 +676,7 @@ REASONING_PARSER_RULES = (
     DetectionRule(name="nemotron_3", value="nemotron_3", predicate=_is_nemotron_3),
     DetectionRule(name="glm45", value="glm45", predicate=_is_glm_family),
     DetectionRule(name="hunyuan", value="hunyuan", predicate=_is_hunyuan),
+    DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
     DetectionRule(name="poolside_v1", value="poolside_v1", predicate=_is_poolside_v1),
     DetectionRule(name="mimo", value="mimo", predicate=_is_mimo),
     DetectionRule(name="minimax_m3", value="minimax-m3", predicate=_is_minimax_m3),
@@ -638,7 +684,6 @@ REASONING_PARSER_RULES = (
     DetectionRule(name="step5", value="step5", predicate=_is_step5),
     DetectionRule(name="step3p5", value="step3p5", predicate=_is_step3p5),
     DetectionRule(name="step3", value="step3", predicate=_is_step3),
-    DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
     DetectionRule(name="qwen3", value="qwen3", predicate=_is_qwen3),
     DetectionRule(
         name="deepseek_v41", value="deepseek-v41", predicate=_is_deepseek_v41
@@ -661,6 +706,7 @@ REASONING_PARSER_RULES = (
 # ---------------------------------------------------------------------------
 
 TOOL_CALL_PARSER_RULES = (
+    DetectionRule(name="qwen4", value="qwen4", predicate=_is_qwen4),
     DetectionRule(name="iquest_q1", value="iquest_q1", predicate=_is_iquest_q1),
     DetectionRule(name="gigachat35", value="gigachat35", predicate=_is_gigachat35),
     DetectionRule(name="k2_horizon", value="k2_horizon", predicate=_is_k2_v3),
@@ -682,11 +728,11 @@ TOOL_CALL_PARSER_RULES = (
     DetectionRule(name="glm45", value="glm", predicate=_is_glm_family),
     DetectionRule(name="minicpm5", value="minicpm5", predicate=_is_minicpm5),
     DetectionRule(name="hunyuan", value="hunyuan", predicate=_is_hunyuan),
+    DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
     DetectionRule(name="poolside_v1", value="poolside_v1", predicate=_is_poolside_v1),
     DetectionRule(name="step5", value="step5", predicate=_is_step5),
     DetectionRule(name="step3p5", value="step3p5", predicate=_is_step3p5),
     DetectionRule(name="step3", value="step3", predicate=_is_step3),
-    DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
     DetectionRule(name="xml_kv_tool_call", value="glm", predicate=_is_xml_kv_tool_call),
     DetectionRule(name="mimo", value="mimo", predicate=_is_mimo),
     DetectionRule(
@@ -953,6 +999,21 @@ def _checkpoint_python_chat_template(server_args, template):
     return resolve_python_chat_template(config, template)
 
 
+_QWEN4_MODEL_TYPES = ("qwen4", "qwen4_moe")
+
+
+def is_qwen4_checkpoint(config) -> bool:
+    text_config = getattr(config, "text_config", config)
+    return any(
+        value in _QWEN4_MODEL_TYPES
+        for value in (
+            getattr(config, "model_type", None),
+            getattr(text_config, "model_type", None),
+            getattr(text_config, "source_model_type", None),
+        )
+    )
+
+
 def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str, str]:
     """The parsers the model architecture implies, for the fields still on auto."""
     from sglang.srt.entrypoints.openai.chat_encoding import is_deepseek_v41_arch
@@ -993,6 +1054,8 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
         reasoning_parser, tool_call_parser = "minimax-m3", "minimax-m3"
     elif arch == "MiniMaxM2ForCausalLM" or model_type == "minimax_m2":
         reasoning_parser, tool_call_parser = "minimax", "minimax-m2"
+    elif is_qwen4_checkpoint(config):
+        reasoning_parser, tool_call_parser = "qwen4", "qwen4"
     else:
         return {}
 
