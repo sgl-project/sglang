@@ -223,13 +223,12 @@ SGL_DEVICE u32 bf16x2_rne(float lo, float hi) {
 // =============================================================================================
 constexpr int kSortThreads = 256;
 constexpr int kSortPerThread = 16;  // routes a thread handles in the count and scatter passes
-constexpr int kSortMaxE = 1024;
 
 __global__ __launch_bounds__(kSortThreads) void sort_count_kernel(
     const int* __restrict__ topk_ids, int n, int E, int* __restrict__ count) {
-  __shared__ int h[kSortMaxE];
+  __shared__ int hist[1024];
   for (int e = threadIdx.x; e < E; e += kSortThreads)
-    h[e] = 0;
+    hist[e] = 0;
   __syncthreads();
   const int base = blockIdx.x * kSortThreads * kSortPerThread;
 #pragma unroll 4
@@ -237,12 +236,12 @@ __global__ __launch_bounds__(kSortThreads) void sort_count_kernel(
     const int i = base + k * kSortThreads + threadIdx.x;
     if (i < n) {
       const int e = topk_ids[i];
-      if (e >= 0 && e < E) atomicAdd(&h[e], 1);
+      if (e >= 0 && e < E) atomicAdd(&hist[e], 1);
     }
   }
   __syncthreads();
   for (int e = threadIdx.x; e < E; e += kSortThreads)
-    if (h[e]) atomicAdd(&count[e], h[e]);
+    if (hist[e]) atomicAdd(&count[e], hist[e]);
 }
 
 // One workgroup of 1024: count -> first row per expert (cursor), expert_ids, padding rows, num_valid.
@@ -257,22 +256,22 @@ __global__ __launch_bounds__(1024) void sort_offsets_kernel(
     int* __restrict__ num_valid) {
   __shared__ int scan[1024];
   const int t = threadIdx.x;
-  const int c = t < E ? count[t] : 0;
-  const int nb = (c + bm - 1) / bm;
-  scan[t] = nb;
+  const int rows = t < E ? count[t] : 0;
+  const int blocks = (rows + bm - 1) / bm;
+  scan[t] = blocks;
   __syncthreads();
-  for (int o = 1; o < 1024; o <<= 1) {
-    const int v = t >= o ? scan[t - o] : 0;
+  for (int off = 1; off < 1024; off <<= 1) {
+    const int v = t >= off ? scan[t - off] : 0;
     __syncthreads();
     scan[t] += v;
     __syncthreads();
   }
-  const int b0 = scan[t] - nb;
-  for (int b = 0; b < nb; ++b)
-    expert_ids[b0 + b] = t;
-  for (int r = b0 * bm + c; r < (b0 + nb) * bm; ++r)
+  const int first_block = scan[t] - blocks;
+  for (int b = 0; b < blocks; ++b)
+    expert_ids[first_block + b] = t;
+  for (int r = first_block * bm + rows; r < (first_block + blocks) * bm; ++r)
     sorted_ids[r] = (topk << 24) | T;
-  if (t < E) count[t] = b0 * bm;  // becomes the expert's write cursor
+  if (t < E) count[t] = first_block * bm;  // becomes the expert's write cursor
   if (t == 1023) {
     num_valid[0] = scan[t] * bm;
     num_valid[1] = T;
@@ -281,29 +280,29 @@ __global__ __launch_bounds__(1024) void sort_offsets_kernel(
 
 __global__ __launch_bounds__(kSortThreads) void sort_scatter_kernel(
     const int* __restrict__ topk_ids, int n, int topk, int E, int* __restrict__ cursor, int* __restrict__ sorted_ids) {
-  __shared__ int h[kSortMaxE];
+  __shared__ int hist[1024];
   for (int e = threadIdx.x; e < E; e += kSortThreads)
-    h[e] = 0;
+    hist[e] = 0;
   __syncthreads();
   const int base = blockIdx.x * kSortThreads * kSortPerThread;
-  int ex[kSortPerThread], rk[kSortPerThread];
+  int expert[kSortPerThread], rank[kSortPerThread];
 #pragma unroll
   for (int k = 0; k < kSortPerThread; ++k) {
     const int i = base + k * kSortThreads + threadIdx.x;
-    ex[k] = i < n ? topk_ids[i] : -1;
-    rk[k] = (ex[k] >= 0 && ex[k] < E) ? atomicAdd(&h[ex[k]], 1) : 0;
+    expert[k] = i < n ? topk_ids[i] : -1;
+    rank[k] = (expert[k] >= 0 && expert[k] < E) ? atomicAdd(&hist[expert[k]], 1) : 0;
   }
   __syncthreads();
-  // reserve this workgroup's rows of each expert; h becomes the range start
+  // reserve this workgroup's rows of each expert; hist becomes the range start
   for (int e = threadIdx.x; e < E; e += kSortThreads)
-    if (h[e]) h[e] = atomicAdd(&cursor[e], h[e]);
+    if (hist[e]) hist[e] = atomicAdd(&cursor[e], hist[e]);
   __syncthreads();
 #pragma unroll
   for (int k = 0; k < kSortPerThread; ++k) {
     const int i = base + k * kSortThreads + threadIdx.x;
-    if (ex[k] >= 0 && ex[k] < E) {
+    if (expert[k] >= 0 && expert[k] < E) {
       const int tok = i / topk;
-      sorted_ids[h[ex[k]] + rk[k]] = ((i - tok * topk) << 24) | tok;
+      sorted_ids[hist[expert[k]] + rank[k]] = ((i - tok * topk) << 24) | tok;
     }
   }
 }
@@ -973,14 +972,14 @@ struct K3A8W4MoE {
     TensorMatcher({V_}).with_dtype<int32_t>().with_device(device_).verify(num_valid);
     TensorMatcher({E_}).with_dtype<int32_t>().with_device(device_).verify(count);
     const int64_t E = E_.unwrap();
-    RuntimeCheck(E >= 1 && E <= k3_a8w4::kSortMaxE, "1..1024 experts");
-    RuntimeCheck(V_.unwrap() >= 2, "num_valid holds 2 ints");
+    RuntimeCheck(E >= 1 && E <= 1024, "the sort takes 1 to 1024 experts, got ", E);
+    RuntimeCheck(V_.unwrap() >= 2, "num_valid must hold 2 ints");
     const int64_t n = T_.unwrap() * K_.unwrap();
     // every expert's rows padded to whole blocks: at most n + E * (block_m - 1) rows
     RuntimeCheck(
         S_.unwrap() >= n + E * (block_m - 1) && B_.unwrap() * block_m >= S_.unwrap(),
-        "sorted_ids / expert_ids too short");
-    RuntimeCheck(T_.unwrap() < (1 << 24) && K_.unwrap() < 128 && n < (1LL << 31), "token / slot packing");
+        "sorted_ids / expert_ids must hold every expert padded to whole blocks");
+    RuntimeCheck(T_.unwrap() < (1 << 24) && K_.unwrap() < 128 && n < (1LL << 31), "(slot << 24) | token must fit an int");
     const auto stream = LaunchKernel::resolve_device(device_.unwrap());
     k3_a8w4::launch_sort(
         static_cast<const int*>(topk_ids.data_ptr()),
