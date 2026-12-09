@@ -1,7 +1,7 @@
 """CPU checks for the Muse Spark MoE tile choices at their boundaries (no launch).
 
-BF16 FlyDSL experts: BM32 BN64 BK64 (K unroll 2 / 4) for 33-128 tokens, not at 32
-or from 129; the wide prefill tile (4096 tokens or more) takes GEMM2_BLOCK_N 256, smaller
+BF16 FlyDSL experts: BM32 BN64 BK64 (K unroll 2 / 4) for 33-320 tokens, not at 32
+or from 321; the wide prefill tile (4096 tokens or more) takes GEMM2_BLOCK_N 256, smaller
 widths do not.
 """
 
@@ -25,11 +25,11 @@ class TestMuseMoeTileBounds(CustomTestCase):
     def test_bf16_verify_tile_range(self):
         from sglang.srt.rocm_muse_spark.muse_moe_flydsl import _pick_flydsl_config
 
-        for m in (33, 64, 65, 128):
+        for m in (33, 64, 65, 128, 129, 160, 320):
             cfg = _pick_flydsl_config(m, 8, 64, False)
             with self.subTest(m=m):
                 self.assertEqual({k: cfg.get(k) for k in VERIFY_TILE}, VERIFY_TILE)
-        for m in (32, 129, 352, 512):
+        for m in (32, 321, 352, 512):
             with self.subTest(m=m):
                 cfg = _pick_flydsl_config(m, 8, 64, False)
                 self.assertNotEqual({k: cfg.get(k) for k in VERIFY_TILE}, VERIFY_TILE)
