@@ -163,6 +163,10 @@ class Memory(msgspec.Struct):
             ],
         ),
     ] = "page_first"
+    hicache_load_block_quota: A[
+        Optional[int],
+        "CTA quota of the JIT kernel that loads host KV back to the device per layer (MHA host pool, --hicache-io-backend kernel). Unset: the kernel's default. Write-back keeps its default. The same bytes are copied either way.",
+    ] = None
     hicache_storage_backend: A[
         Optional[str],
         Arg(

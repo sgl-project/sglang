@@ -56,6 +56,7 @@ from sglang.srt.mem_cache.pool_host.common import (
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_memory
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 
 _is_cuda = is_cuda()
@@ -539,6 +540,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                         indices_dst=device_indices,
                         indices_src=host_indices,
                         element_dim=self.element_dim,
+                        block_quota=get_memory().hicache_load_block_quota,
                     )
                 else:
                     self._require_packed_device_rows("transfer_kv_per_layer")
@@ -565,6 +567,7 @@ class MHATokenToKVPoolHost(HostKVCache):
                         indices_dst=device_indices,
                         indices_src=host_indices,
                         element_dim=self.element_dim,
+                        block_quota=get_memory().hicache_load_block_quota,
                     )
                 else:
                     self._require_packed_device_rows("transfer_kv_per_layer_pf_lf")

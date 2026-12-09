@@ -28,6 +28,10 @@ class Observability(msgspec.Struct):
     # Logging, metrics, and tracing
     # -------------------------------------------------------------------------
     log_level: A[str, "The logging level of all loggers."] = "info"
+    enable_scheduler_async_logging: A[
+        bool,
+        "In scheduler processes, format and write log records on a background thread, so a slow log sink (pipe, network file system) cannot stall the scheduler loop and, through it, the other ranks' collectives. Record timestamps and contents are unchanged; records beyond 50000 queued are dropped.",
+    ] = False
     log_level_http: A[
         Optional[str],
         "The logging level of HTTP server. If not set, reuse --log-level by default.",

@@ -615,5 +615,7 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_soft_max_running_requests",
     "disaggregation_decode_overflow_rows",
     "disaggregation_decode_overflow_age_forwards",
+    "enable_scheduler_async_logging",
+    "hicache_load_block_quota",
 )
 # fmt: on

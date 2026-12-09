@@ -16,7 +16,9 @@ does only after it has finished reading the previous call.
 Enabled by SGLANG_OPT_SCHEDULER_SHM_SYNC=1 (default off). Groups that span hosts
 keep the stock gloo path unless SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST=1 is also
 set: then each host exchanges through shared memory and only the host leaders
-meet in one small gloo all_gather (HierTagExchange).
+meet in one small gloo all_gather (HierTagExchange), or, with
+SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP=1, over persistent TCP connections
+between every pair of leaders.
 """
 
 from __future__ import annotations
@@ -150,46 +152,68 @@ class ShmTagExchange:
             pass
 
 
-class _LeaderLink:
-    """Persistent TCP connection between the two host leaders; one send and one exact
-    receive per call (payloads are a few hundred bytes, so the sends never block)."""
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise RuntimeError(
+                "Shared-memory exchange leader link closed by a peer leader"
+            )
+        buf += chunk
+    return bytes(buf)
 
-    def __init__(self, leaders: dist.ProcessGroup, first: bool, timeout_s: float):
+
+class _LeaderMesh:
+    """Persistent TCP connections between every pair of host leaders; per call one
+    send to and one exact receive from each other leader (payloads are a few
+    hundred bytes, so the sends never block)."""
+
+    def __init__(
+        self,
+        leaders: dist.ProcessGroup,
+        host: int,
+        num_hosts: int,
+        timeout_s: float,
+    ):
         from sglang.srt.utils.network import get_local_ip_auto
 
-        server = None
-        box: List[Optional[tuple]] = [None]
-        if first:
-            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            server.bind(("0.0.0.0", 0))
-            server.listen(1)
-            box[0] = (get_local_ip_auto(), server.getsockname()[1])
-        src = dist.get_process_group_ranks(leaders)[0]
-        dist.broadcast_object_list(box, src=src, group=leaders)
-        if first:
-            server.settimeout(timeout_s)
-            self.sock, _ = server.accept()
-            server.close()
-        else:
-            self.sock = socket.create_connection(box[0], timeout=timeout_s)
-        self.sock.settimeout(timeout_s)
-        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("0.0.0.0", 0))
+        server.listen(num_hosts)
+        addrs: List[Optional[tuple]] = [None] * num_hosts
+        dist.all_gather_object(
+            addrs, (get_local_ip_auto(), server.getsockname()[1]), group=leaders
+        )
+        self.socks: Dict[int, socket.socket] = {}
+        # Connect to every lower leader (the connection waits in its listen
+        # backlog), then accept every higher one; the first 4 bytes name the host.
+        for peer in range(host):
+            sock = socket.create_connection(tuple(addrs[peer]), timeout=timeout_s)
+            sock.sendall(host.to_bytes(4, "little"))
+            self.socks[peer] = sock
+        server.settimeout(timeout_s)
+        for _ in range(host + 1, num_hosts):
+            sock, _ = server.accept()
+            sock.settimeout(timeout_s)
+            self.socks[int.from_bytes(_recv_exact(sock, 4), "little")] = sock
+        server.close()
+        for sock in self.socks.values():
+            sock.settimeout(timeout_s)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.peers = sorted(self.socks)
+        dist.barrier(group=leaders)
 
-    def swap(self, payload: bytes) -> bytes:
-        self.sock.sendall(len(payload).to_bytes(4, "little") + payload)
-        size = int.from_bytes(self._recv_exact(4), "little")
-        return self._recv_exact(size)
-
-    def _recv_exact(self, n: int) -> bytes:
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
-            if not chunk:
-                raise RuntimeError(
-                    "Shared-memory exchange leader link closed by the peer leader"
-                )
-            buf += chunk
-        return bytes(buf)
+    def swap(self, payload: bytes) -> Dict[int, bytes]:
+        msg = len(payload).to_bytes(4, "little") + payload
+        for peer in self.peers:
+            self.socks[peer].sendall(msg)
+        out = {}
+        for peer in self.peers:
+            sock = self.socks[peer]
+            out[peer] = _recv_exact(sock, int.from_bytes(_recv_exact(sock, 4), "little"))
+        return out
 
 
 class HierTagExchange:
@@ -223,14 +247,12 @@ class HierTagExchange:
         self.full = ShmTagExchange(
             local_groups[host], kind + "f", width, rows=self.world
         )
-        # Two hosts: the leaders swap rows over one TCP connection instead of a gloo all_gather.
-        self.link = None
-        if (
-            self.is_leader
-            and len(self.members) == 2
-            and envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP.get()
-        ):
-            self.link = _LeaderLink(self.leaders, host == 0, self.local.timeout_s)
+        # The leaders swap rows over TCP connections instead of a gloo all_gather.
+        self.mesh = None
+        if self.is_leader and envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP.get():
+            self.mesh = _LeaderMesh(
+                self.leaders, host, len(self.members), self.local.timeout_s
+            )
 
     def allgather(self, values: Sequence[int]) -> List[List[int]]:
         n = len(values)
@@ -238,12 +260,16 @@ class HierTagExchange:
         if not self.is_leader:
             return self.full.read_rows(n)
         mine = [v for row in rows_here for v in row]
-        if self.link is not None:
-            peer = array("q")
-            peer.frombytes(self.link.swap(array("q", mine).tobytes()))
-            per_host = (
-                [mine, peer.tolist()] if self.host == 0 else [peer.tolist(), mine]
-            )
+        if self.mesh is not None:
+            got = self.mesh.swap(array("q", mine).tobytes())
+            per_host = []
+            for h in range(len(self.members)):
+                if h == self.host:
+                    per_host.append(mine)
+                else:
+                    rows = array("q")
+                    rows.frombytes(got[h])
+                    per_host.append(rows.tolist())
         else:
             flat = torch.zeros(self.local_max * n, dtype=torch.int64)
             flat[: len(mine)] = torch.tensor(mine, dtype=torch.int64)
