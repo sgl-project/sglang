@@ -30,7 +30,8 @@ class SenderWrapper:
         if self.socket is None:
             return
 
-        _attach_return_route(output, recv_obj)
+        if recv_obj is not None:
+            _attach_return_route(output, recv_obj)
         sock_send(self.socket, output)
 
 
@@ -49,5 +50,6 @@ class CallbackSender:
         output: Union[BaseReq, BaseBatchReq],
         recv_obj: Optional[object] = None,
     ):
-        _attach_return_route(output, recv_obj)
+        if recv_obj is not None:
+            _attach_return_route(output, recv_obj)
         self.sink(output)
