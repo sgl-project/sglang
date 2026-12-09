@@ -1613,8 +1613,8 @@ class CompressedTensorsFusedMoEMethod(FusedMoEMethodBase):
     ):
         runner = layer.scheme.create_moe_runner(layer, moe_runner_config)
         # Read by FusedMoE once the runner exists.
-        self.fuse_routed_scaling_factor_in_topk = getattr(
-            layer.scheme, "fuse_routed_scaling_factor_in_topk", False
+        self.fuse_routed_scaling_factor_in_topk = (
+            layer.scheme.fuse_routed_scaling_factor_in_topk
         )
         return runner
 

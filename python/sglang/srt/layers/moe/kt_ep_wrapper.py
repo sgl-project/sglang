@@ -149,7 +149,12 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 "kt_kernel is not installed. To use KTransformers EP wrapper, please install kt_kernel."
             )
 
+        from sglang.srt.layers.quantization.gguf import GGUFMoEMethod
+
         self.gpu_method = gpu_method
+        # GGUF MoE neither scales its output nor folds the factor into top-k, so
+        # apply() scales its GPU output too.
+        self.gpu_output_needs_scaling = isinstance(gpu_method, GGUFMoEMethod)
         self.kt_config = kt_config
         self.num_gpu_experts = kt_config.num_gpu_experts
         self.override_num_local_experts = True
@@ -378,11 +383,13 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         # it into the weights; the CPU experts never do, so scale their sum here
         # and the model sees the same output as without KT.
         output = gpu_combine_input.hidden_states
+        scale = self.moe_runner_config.routed_scaling_factor
+        if scale is None or layer.should_fuse_routed_scaling_factor_in_topk:
+            scale = 1.0
+        if self.gpu_output_needs_scaling and scale != 1.0:
+            output = output * scale
         if self.tp_rank == 0:
             cpu_output = self.sync(x)
-            scale = self.moe_runner_config.routed_scaling_factor
-            if scale is None or layer.should_fuse_routed_scaling_factor_in_topk:
-                scale = 1.0
             output = output.add(cpu_output, alpha=scale)
 
         return StandardCombineInput(hidden_states=output)

@@ -34,8 +34,6 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
     # Both expert paths below are SM100-only. A subclass that supplies its own
     # non-Blackwell path clears this and owns the platform decision itself.
     requires_blackwell = True
-    # Set by create_moe_runner for the runners that take the scale in top-k.
-    fuse_routed_scaling_factor_in_topk = False
 
     def __init__(self):
         if self.requires_blackwell and not get_platform().is_blackwell:
