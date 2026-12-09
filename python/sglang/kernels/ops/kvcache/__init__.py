@@ -12,10 +12,17 @@ from typing import TYPE_CHECKING, Optional
 from sglang.kernels import spec
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 if TYPE_CHECKING:
     import torch
+
+register_op(
+    "kvcache.store_paged_cache",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.CUDA}),
+    target="sglang.kernels.ops.kvcache.kvcache:store_paged_cache",
+)
 
 register_op(
     "kvcache.reshape_and_cache_flash",

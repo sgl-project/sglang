@@ -43,7 +43,10 @@ from sglang.srt.mem_cache.kv.layout.composite import (
     UnitPart,
     UnitPartGeometry,
 )
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.mha import (
+    MHAPageRows,
+    MHASubPoolSpec,
+)
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
@@ -498,7 +501,11 @@ def _request_group(
                 elif part.name.startswith("intermediate_conv_window."):
                     # Vectorized conv-window writers store 16 bytes at a time.
                     row_alignments.append((f"{name}.{part.name}", 16))
-            layer_ids.update(layers)
+            for part in geometry.request_parts:
+                if part.alignment > 1:
+                    row_alignments.append((f"{name}.{part.name}", part.alignment))
+            for part in (*geometry.request_parts, *scratch):
+                layer_ids.update(part.layer_ids)
     if not parts:
         return None
     return (
@@ -570,18 +577,26 @@ def _part_name(geometry: PartGeometry) -> str:
 
 def _has_unit_view(geometry: PartGeometry) -> bool:
     """Whether a view reads the geometry's part from a composite unit: what
-    `build._unit_view` builds. Token-major MHA and MLA rows have none yet."""
-    return isinstance(geometry, (UnitPartGeometry, IndexKeyGeometry)) or (
-        isinstance(geometry, MLAGeometry)
-        and geometry.layer_major
-        and geometry.row_format is not None
-        and geometry.row_format.name == FP8_DS_MLA
+    `build._unit_view` builds. Token-major MLA rows and MXFP8 MHA have none yet."""
+    return (
+        isinstance(geometry, (UnitPartGeometry, IndexKeyGeometry))
+        or (isinstance(geometry, MHAGeometry) and not geometry.is_mxfp8)
+        or (
+            isinstance(geometry, MLAGeometry)
+            and geometry.layer_major
+            and geometry.row_format is not None
+            and geometry.row_format.name == FP8_DS_MLA
+        )
     )
 
 
 def _unit_part(geometry: PartGeometry, *, name: str, layer_num: int) -> UnitPart:
     """A geometry's bytes in a composite unit."""
     assert _has_unit_view(geometry), geometry
+    if isinstance(geometry, MHAGeometry):
+        return MHAPageRows.from_geometry(
+            name=name, layer_num=layer_num, geometry=geometry
+        )
     if isinstance(geometry, IndexKeyGeometry):
         return PageBlobs(
             name=name, layer_num=layer_num, bytes_per_token=geometry.bytes_per_token
@@ -653,19 +668,33 @@ def _composite_spec(
     grow_direction: str,
     fused_draft: Optional[FusedDraftPlacement],
 ) -> CompositeSubPoolSpec:
-    if fused_draft is not None and name in fused_draft.parts:
-        raise ValueError(
-            f"a fused draft cannot ride in composite sub-pool {name!r} yet"
-        )
+    draft_part = None if fused_draft is None else fused_draft.parts.get(name)
+    unit_parts = tuple(
+        _unit_part(p.geometry, name=p.name, layer_num=len(p.layer_ids)) for p in parts
+    )
+    if draft_part is not None:
+        if (
+            not isinstance(parts[0].geometry, MHAGeometry)
+            or not isinstance(draft_part.geometry, MHAGeometry)
+            or draft_part.geometry.is_mxfp8
+            or draft_part.token_replicas != 1
+        ):
+            raise ValueError(
+                f"composite sub-pool {name!r} supports fused draft only on MHA "
+                "pages, with unreplicated dense draft lanes"
+            )
+        if any(p.name == "draft" for p in parts):
+            raise ValueError(
+                "the 'draft' composite part name is reserved for fused draft"
+            )
+        unit_parts += (MHAPageRows.from_draft(draft_part),)
     return CompositeSubPoolSpec(
         name=name,
         layer_num=len(parts[0].layer_ids),
         grow_direction=grow_direction,
         page_size=page_size,
-        parts=tuple(
-            _unit_part(p.geometry, name=p.name, layer_num=len(p.layer_ids))
-            for p in parts
-        ),
+        parts=unit_parts,
+        draft_part=draft_part,
     )
 
 
