@@ -12,6 +12,7 @@ import asyncio
 import base64
 import binascii
 import io
+import re
 import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -271,6 +272,42 @@ class TestPlaceholderMismatchIsClientError(CustomTestCase):
                     )
                 )
                 self.assertEqual(output.input_ids, [100])
+
+
+class TestImageTokenAlias(CustomTestCase):
+    def _load(self, prompt, *, num_images):
+        processor = object.__new__(_LoaderStub)
+        processor.skip_tokenizer_init = False
+        tokens = MultimodalSpecialTokens(
+            image_token="<img>", image_token_alias_regex=re.compile(r"<image>")
+        ).build(None)
+        with ThreadPoolExecutor(max_workers=1) as processor.io_executor:
+            return asyncio.run(
+                processor.load_mm_data(
+                    prompt=prompt,
+                    multimodal_tokens=tokens,
+                    image_data=[Image.new("RGB", (8, 8)) for _ in range(num_images)],
+                )
+            )
+
+    def test_alias_text_stays_text_when_placeholders_match(self):
+        """Alias text in the prompt must not take an image when the real
+        placeholders already account for every image."""
+        output = self._load('quoted "<image>" then <img>', num_images=1)
+        self.assertEqual(len(output.images), 1)
+        self.assertIn('quoted "<image>"', output.input_text)
+
+    def test_alias_marks_an_image_when_placeholders_fall_short(self):
+        """A prompt that marks its image only with the alias must still load it."""
+        output = self._load("<image> describe", num_images=1)
+        self.assertEqual(len(output.images), 1)
+
+    def test_alias_text_does_not_hide_a_real_mismatch(self):
+        """Extra real placeholders must still be a client error when alias text is present."""
+        with self.assertRaisesRegex(
+            ValueError, "image placeholders but 1 image inputs"
+        ):
+            self._load('quoted "<image>" <img> <img>', num_images=1)
 
 
 if __name__ == "__main__":

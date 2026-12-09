@@ -118,11 +118,29 @@ class MultimodalSpecialTokens:
 
     combined_regex: Optional[re.Pattern] = None
 
+    # An extra image marker, such as "<image>";
+    # load_mm_data treats it as text when the real placeholders match the images.
+    image_token_alias_regex: Optional[re.Pattern] = None
+    _without_image_alias: Optional["MultimodalSpecialTokens"] = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
+
     def build(self, processor):
         self.convert_to_strs(processor)
         self.parse_regex()
         self.get_combined_regex()
+        if self.image_token_alias_regex is not None:
+            self.without_image_alias()
         return self
+
+    def without_image_alias(self) -> "MultimodalSpecialTokens":
+        """These tokens with the image alias treated as plain text."""
+        if self._without_image_alias is None:
+            self._without_image_alias = dataclasses.replace(
+                self, image_token_alias_regex=None, combined_regex=None
+            )
+            self._without_image_alias.get_combined_regex()
+        return self._without_image_alias
 
     def convert_to_str(self, token: Union[str, int], processor) -> str:
         if token is None:
@@ -153,6 +171,7 @@ class MultimodalSpecialTokens:
 
         for regex, modality in [
             (self.image_token_regex, Modality.IMAGE),
+            (self.image_token_alias_regex, Modality.IMAGE),
             (self.video_token_regex, Modality.VIDEO),
             (self.audio_token_regex, Modality.AUDIO),
         ]:
@@ -184,6 +203,7 @@ class MultimodalSpecialTokens:
             return self.combined_regex
         tokens = [
             self.image_token_regex,
+            self.image_token_alias_regex,
             self.video_token_regex,
             self.audio_token_regex,
         ]
@@ -196,6 +216,17 @@ class MultimodalSpecialTokens:
         combined = "(" + "|".join(f"(?:{p})" for p in patterns) + ")"
         self.combined_regex = re.compile(combined, flags)
         return self.combined_regex
+
+
+def _count_placeholders(
+    *, prompt: str, multimodal_tokens: MultimodalSpecialTokens
+) -> dict[Modality, int]:
+    cnt = {Modality.IMAGE: 0, Modality.VIDEO: 0, Modality.AUDIO: 0}
+    for text_part in re.split(multimodal_tokens.get_combined_regex(), prompt):
+        modality = multimodal_tokens.get_modality_of_token(text_part)
+        if modality is not None:
+            cnt[modality] += 1
+    return cnt
 
 
 def _placeholder_mismatch_error(
@@ -935,7 +966,6 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                 audios=list(audio_data or []),
             )
 
-        multimodal_tokens_pattern = multimodal_tokens.get_combined_regex()
         if isinstance(prompt, list) and return_text:
             assert len(prompt) and isinstance(prompt[0], int)
             prompt = self._tokenizer.decode(prompt)
@@ -943,18 +973,23 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             prompt = prompt
 
         assert isinstance(prompt, str)
-        # split text into list of normal text and special tokens
-        text_parts = re.split(multimodal_tokens_pattern, prompt)
-
-        cnt = {Modality.IMAGE: 0, Modality.VIDEO: 0, Modality.AUDIO: 0}
-        for text_part in text_parts:
-            modality = multimodal_tokens.get_modality_of_token(text_part)
-            if modality is not None:
-                cnt[modality] += 1
+        cnt = _count_placeholders(prompt=prompt, multimodal_tokens=multimodal_tokens)
 
         n_image = len(image_data) if image_data else 0
         n_video = len(video_data) if video_data else 0
         n_audio = len(audio_data) if audio_data else 0
+
+        if (
+            cnt[Modality.IMAGE] != n_image
+            and multimodal_tokens.image_token_alias_regex is not None
+        ):
+            # Alias text, e.g. quoted code, stays text when real placeholders match.
+            canonical_tokens = multimodal_tokens.without_image_alias()
+            canonical_cnt = _count_placeholders(
+                prompt=prompt, multimodal_tokens=canonical_tokens
+            )
+            if canonical_cnt[Modality.IMAGE] == n_image:
+                multimodal_tokens, cnt = canonical_tokens, canonical_cnt
 
         # For MiniCPMO and MiniCPMV or multimodal_tokens not totally align, legacy show path
         if (
