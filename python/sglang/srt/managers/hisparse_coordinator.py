@@ -806,7 +806,12 @@ class HiSparseCoordinator:
         if umbp_refill is not None:
             if (
                 umbp_refill.get("backend") in ("mflashkv", "xio")
-                and self.tp_world_size > 1
+                and max(
+                    get_parallel().tp_size,
+                    get_parallel().dp_size,
+                    get_parallel().pp_size,
+                )
+                > 1
                 and not umbp_refill.get("provider")
             ):
                 raise ValueError(
