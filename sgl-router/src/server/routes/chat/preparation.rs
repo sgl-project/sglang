@@ -76,6 +76,7 @@ impl Preprocessor {
         body: &[u8],
     ) -> Result<(GenerateRequest, Responder), &'static str> {
         let settings = settings.ok_or("engine_settings_unknown")?;
+        let messages_stream = header_str(headers, super::MESSAGES_STREAM_HEADER) == Some("1");
         let headers = OpenAiHeaders {
             // The router owns DP ranks; a client's header is never forwarded.
             routing_key: header_str(headers, ROUTING_KEY_HEADER),
@@ -108,7 +109,12 @@ impl Preprocessor {
         let render = |request: &Value| self.tokenizers.encode_chat(&model.0, request);
         let chat_model = self.tokenizers.chat_model();
         lower_chat(body, &headers, settings, chat_model, render, tokenizer)
-            .map(|(body, responder)| (body, Responder::Chat(Box::new(responder))))
+            .map(|(body, mut responder)| {
+                if messages_stream && chat_model.chat_encoding_spec.as_deref() == Some("kimi_k3") {
+                    responder.use_kimi_messages_stream();
+                }
+                (body, Responder::Chat(Box::new(responder)))
+            })
             .map_err(|unsupported| unsupported.0)
     }
 
