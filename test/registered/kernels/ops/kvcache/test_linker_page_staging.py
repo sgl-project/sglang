@@ -1,5 +1,6 @@
 """Direct-linker page staging on the GPU: relayout and load-back through slots."""
 
+import sys
 import threading
 
 import pytest
@@ -395,3 +396,7 @@ def test_sizes_and_bounds_are_checked():
     with staging.offload_slot() as slot:
         with pytest.raises(ValueError, match="exceed"):
             staging.gather(slot, torch.tensor([0, 1]))
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
