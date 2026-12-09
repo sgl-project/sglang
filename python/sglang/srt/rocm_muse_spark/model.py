@@ -29,6 +29,9 @@ from torch import nn
 from sglang.kernels.ops.attention.verify_reduce_norm_gate import (
     DEFERRAL as VERIFY_REDUCE_DEFERRAL,
 )
+from sglang.kernels.ops.attention.verify_reduce_norm_gate import (
+    FUSED_NORM_GATE_DONE,
+)
 from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import LAYOUT as TILED_GEMM_LAYOUT
 from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     prepare_tiled_weight,
@@ -909,10 +912,17 @@ class MuseSpark1xAttention(nn.Module):
             TLX_PAGED_DECODE_NORM_GATE.eps = self._fused_o_norm_gate.eps
             TLX_PAGED_DECODE_NORM_GATE.done = False
         VERIFY_REDUCE_DEFERRAL.requested = defer
+        if defer:
+            VERIFY_REDUCE_DEFERRAL.set_norm_gate(
+                o_gate if self._fused_o_norm_gate._use_o_gate else None,
+                self._fused_o_norm_gate._eps,
+                self._fused_o_norm_gate._effective_weight,
+                self._fused_o_norm_gate._use_o_norm,
+            )
         try:
             output = self.attn(q, k, v, forward_batch, save_kv_cache=not kv_written)
         finally:
-            VERIFY_REDUCE_DEFERRAL.requested = False
+            VERIFY_REDUCE_DEFERRAL.clear_request()
             if offer_gate:
                 TLX_PAGED_DECODE_NORM_GATE.gate = None
         state = VERIFY_REDUCE_DEFERRAL.take() if defer else None
@@ -920,6 +930,8 @@ class MuseSpark1xAttention(nn.Module):
             # The TLX paged decode already applied the norm-gate in its reduce.
             TLX_PAGED_DECODE_NORM_GATE.done = False
             output = output.view(output.shape[0], -1)
+        elif state is FUSED_NORM_GATE_DONE:
+            pass
         elif state is not None:
             output = self._fused_o_norm_gate.forward_verify_partials(
                 state, output, o_gate
