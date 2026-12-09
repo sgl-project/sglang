@@ -413,6 +413,58 @@ mod tests {
         assert!(sharp[0] > 0.9999);
     }
 
+    /// Omitting `query` (or sending `query: null`) defaults to an empty prefix
+    /// matching the item type, empty scalar text returns an empty batch, and
+    /// explicit type mismatches are still rejected.
+    #[test]
+    fn item_only_requests_infer_empty_query() {
+        let parse = |body: &str| {
+            let request: api::OpenAiScoreRequest = serde_json::from_str(body).unwrap();
+            prompts_and_labels(&request, 100)
+        };
+
+        let (prompts, _) = parse(r#"{"items": "candidate", "label_token_ids": [5]}"#)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(prompts.as_slice(), [Prompt::Text(t)] if t == "candidate"));
+
+        let (prompts, _) = parse(r#"{"items": ["a", "b"], "label_token_ids": [5]}"#)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            prompts.as_slice(),
+            [Prompt::Text(a), Prompt::Text(b)] if a == "a" && b == "b"
+        ));
+
+        let (prompts, _) =
+            parse(r#"{"query": null, "items": [[1, 2], [3]], "label_token_ids": [5]}"#)
+                .unwrap()
+                .unwrap();
+        assert!(matches!(
+            prompts.as_slice(),
+            [Prompt::Ids(a), Prompt::Ids(b)] if a.as_slice() == [1, 2] && b.as_slice() == [3]
+        ));
+
+        assert!(
+            parse(r#"{"items": "", "label_token_ids": [5]}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse(r#"{"query": "Q", "items": "", "label_token_ids": [5]}"#)
+                .unwrap()
+                .is_none()
+        );
+
+        let Err((status, message)) =
+            parse(r#"{"query": "Q", "items": [[1, 2]], "label_token_ids": [5]}"#)
+        else {
+            panic!("expected invalid query/items combination error");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message.contains("Invalid combination"));
+    }
+
     /// `/v1/score` concatenates query and item (item first when asked),
     /// submits one zero-token generate per item carrying the labels, reads
     /// the label logprobs back, and answers Python's shape; refusals and an
