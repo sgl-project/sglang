@@ -19,7 +19,9 @@ LAYERS, RANK, ROPE, CACHE_ROWS = 5, 512, 64, 8192
 @pytest.mark.parametrize("batch", [1, 2, 6, 16, 24])
 # a verify block of 6 rows, and one more row than that
 @pytest.mark.parametrize("window", [6, 7])
-def test_write_matches_per_layer_cast_on_write(batch, window):
+# a DCP-sharded pool stores loc on rank loc % world, row loc // world
+@pytest.mark.parametrize("world,rank", [(1, 0), (8, 0), (8, 5)])
+def test_write_matches_per_layer_cast_on_write(batch, window, world, rank):
     gen = torch.Generator(device="cuda").manual_seed(batch + window)
     rows = batch * window
 
@@ -63,6 +65,8 @@ def test_write_matches_per_layer_cast_on_write(batch, window):
             k_nope[layer].unsqueeze(1),
             per_layer_pe[layer].unsqueeze(1),
             torch.float8_e4m3fn,
+            dcp_world_size=world,
+            dcp_rank=rank,
         )
 
     buffer_ptrs = torch.tensor(
@@ -75,6 +79,8 @@ def test_write_matches_per_layer_cast_on_write(batch, window):
         k_pe.transpose(0, 1),
         loc_2d,
         commit_lens,
+        dcp_world_size=world,
+        dcp_rank=rank,
     )
     for layer in range(LAYERS):
         assert torch.equal(expected[layer], actual[layer]), f"layer {layer}"

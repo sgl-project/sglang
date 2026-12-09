@@ -56,10 +56,13 @@ def _ctx_kv_write_fp8_kernel(
     R: tl.constexpr,
     P: tl.constexpr,
     BLOCK: tl.constexpr,
+    WORLD: tl.constexpr = 1,
+    RANK: tl.constexpr = 0,
 ):
     # set_mla_kv_buffer_fp8_quant_kernel (BLOCK 128) for every layer, at
     # set_mla_kv_buffer_prefix_valid's locs: column j of row b is written while
-    # j < commit_lens[b]; the rest, like the reserved slot 0, is skipped.
+    # j < commit_lens[b]; the rest, like the reserved slot 0, is skipped. A
+    # DCP-sharded pool (WORLD > 1) stores loc on rank loc % WORLD, row loc // WORLD.
     row = tl.program_id(0)
     blk = tl.program_id(1)
     layer = tl.program_id(2).to(tl.int64)
@@ -68,7 +71,8 @@ def _ctx_kv_write_fp8_kernel(
     commit = tl.load(commit_ptr + b)
     loc = tl.load(loc2d_ptr + b * W + j).to(tl.int64)
     loc = tl.where(j < commit, loc, 0)
-    if loc != 0:
+    if (loc != 0) & (loc % WORLD == RANK):
+        loc = loc // WORLD
         dst = tl.load(buf_ptrs + layer).to(tl.pointer_type(tl.float8e4nv))
         base = blk * BLOCK
         offs = base + tl.arange(0, BLOCK)
@@ -94,9 +98,12 @@ def write_ctx_kv_fp8(
     k_pe: torch.Tensor,
     cache_loc_2d: torch.Tensor,
     commit_lens: torch.Tensor,
+    dcp_world_size: int = 1,
+    dcp_rank: int = 0,
 ) -> None:
     """k_nope [L, n, R] contiguous, k_pe [n, L, P] or [L, n, P] (unit last stride)
-    viewed as [L, n, P]; rows i = b * W + j of cache_loc_2d [bs, W]."""
+    viewed as [L, n, P]; rows i = b * W + j of cache_loc_2d [bs, W]. With
+    dcp_world_size > 1 only the locs this rank owns are written (DCP-sharded pool)."""
     L, n, R = k_nope.shape
     P = k_pe.shape[-1]
     W = cache_loc_2d.shape[1]
@@ -119,4 +126,6 @@ def write_ctx_kv_fp8(
         R=R,
         P=P,
         BLOCK=BLOCK,
+        WORLD=dcp_world_size,
+        RANK=dcp_rank,
     )

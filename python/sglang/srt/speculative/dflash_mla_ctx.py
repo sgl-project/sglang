@@ -167,7 +167,6 @@ class MlaContextKV:
                 and self.kv_a_weight.dtype == torch.bfloat16
                 and not pool.use_dsa
                 and not pool.dsa_kv_cache_store_fp8
-                and pool._write_loc_dcp_span == 1
             )
             if fusable:
                 layer_buffers = [
@@ -189,6 +188,11 @@ class MlaContextKV:
                         device=first.device,
                     )
                     self._layer_buffer_stride = first.stride(0)
+                    # the pool's owner rule (_write_mla_kv_buffer): rank loc % span
+                    self._dcp_world = pool._write_loc_dcp_span
+                    self._dcp_rank = (
+                        get_parallel().attn_dcp_rank if self._dcp_world > 1 else 0
+                    )
             self._pool_takes_fused_write = fusable
             if get_parallel().tp_rank == 0:
                 logger.info("DFLASH MLA context KV one-launch write: %s", fusable)
@@ -215,4 +219,6 @@ class MlaContextKV:
             k_pe,
             cache_loc_2d,
             commit_lens,
+            dcp_world_size=self._dcp_world,
+            dcp_rank=self._dcp_rank,
         )
