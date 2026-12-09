@@ -1255,10 +1255,18 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # state block never decodes and never caches past bidir_prefix_len, so
         # kernels supporting inplace_update=False can read the pinned source
         # SSM slot directly instead of copying and discarding a working slot.
+        has_mamba_tracking = (
+            any(self.mamba_prefill_track_mask_cpu)
+            if self.mamba_prefill_track_mask_cpu is not None
+            else (
+                self.mamba_track_mask is not None
+                and bool(self.mamba_track_mask.any().item())
+            )
+        )
         all_readonly_ssm = (
             self.forward_mode == ForwardMode.EXTEND
             and self.has_bidir_reqs
-            and self.mamba_track_mask is None
+            and not has_mamba_tracking
             and len(reqs) > 0
         )
         for req in reqs:

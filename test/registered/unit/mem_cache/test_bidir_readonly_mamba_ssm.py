@@ -44,11 +44,18 @@ def _req(
     )
 
 
-def _batch(*, forward_mode=ForwardMode.EXTEND, has_bidir_reqs=True, track_mask=None):
+def _batch(
+    *,
+    forward_mode=ForwardMode.EXTEND,
+    has_bidir_reqs=True,
+    track_mask=None,
+    track_mask_cpu=None,
+):
     b = ScheduleBatch.__new__(ScheduleBatch)
     b.forward_mode = forward_mode
     b.has_bidir_reqs = has_bidir_reqs
     b.mamba_track_mask = track_mask
+    b.mamba_prefill_track_mask_cpu = track_mask_cpu
     b.mamba_cow_src_indices = None
     b.mamba_cow_dst_indices = None
     b.mamba_readonly_ssm_indices = None
@@ -58,12 +65,48 @@ def _batch(*, forward_mode=ForwardMode.EXTEND, has_bidir_reqs=True, track_mask=N
 
 class TestBidirReadonlyMambaSSM(CustomTestCase):
     def test_pure_cached_question_batch_enables_readonly_ssm(self):
-        reqs = [_req(src_slot=5, dst_slot=10 + i) for i in range(4)]
-        b = _batch()
-        b._collect_deferred_mamba_cow_and_clear(reqs)
-        self.assertIsNotNone(b.mamba_readonly_ssm_indices)
-        self.assertEqual(b.mamba_readonly_ssm_indices.tolist(), [5, 5, 5, 5])
-        self.assertEqual(b.mamba_cow_dst_indices.tolist(), [10, 11, 12, 13])
+        # Both no_buffer (track_mask=None) and extra_buffer (all-False track mask)
+        # must enable read-only SSM borrow on pure cached-state question batches.
+        for name, extra in (
+            ("no_buffer", {}),
+            (
+                "extra_buffer_all_false",
+                {
+                    "track_mask": torch.zeros(4, dtype=torch.bool),
+                    "track_mask_cpu": [False, False, False, False],
+                },
+            ),
+        ):
+            with self.subTest(name):
+                reqs = [_req(src_slot=5, dst_slot=10 + i) for i in range(4)]
+                b = _batch(**extra)
+                b._collect_deferred_mamba_cow_and_clear(reqs)
+                self.assertIsNotNone(b.mamba_readonly_ssm_indices)
+                self.assertEqual(b.mamba_readonly_ssm_indices.tolist(), [5, 5, 5, 5])
+                self.assertEqual(b.mamba_cow_dst_indices.tolist(), [10, 11, 12, 13])
+
+    def test_hybrid_wrapper_exposes_method_and_keeps_verify_property(self):
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+        )
+
+        sentinel_fb = object()
+        seen = []
+        wrapper = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
+        wrapper.full_attn_backend = SimpleNamespace(supports_ragged_verify_graph=True)
+        wrapper.linear_attn_backend = SimpleNamespace(
+            supports_ragged_verify_graph=False,
+            supports_readonly_ssm_extend=lambda fb: seen.append(fb) or True,
+        )
+        # getattr must return a bound method (not evaluate a @property) and pass fb.
+        fn = getattr(wrapper, "supports_readonly_ssm_extend", None)
+        self.assertTrue(callable(fn))
+        self.assertTrue(fn(sentinel_fb))
+        self.assertEqual(seen, [sentinel_fb])
+        # supports_ragged_verify_graph must remain a @property returning a bool.
+        self.assertIs(wrapper.supports_ragged_verify_graph, False)
+        wrapper.linear_attn_backend.supports_ragged_verify_graph = True
+        self.assertIs(wrapper.supports_ragged_verify_graph, True)
 
     def test_ineligible_batches_fall_back_to_full_cow(self):
         cases = {
@@ -80,8 +123,15 @@ class TestBidirReadonlyMambaSSM(CustomTestCase):
                 _batch(forward_mode=ForwardMode.MIXED),
                 [_req(src_slot=5, dst_slot=10)],
             ),
-            "tracking_enabled": (
+            "tracking_enabled_tensor": (
                 _batch(track_mask=torch.tensor([True])),
+                [_req(src_slot=5, dst_slot=10)],
+            ),
+            "tracking_enabled_cpu": (
+                _batch(
+                    track_mask=torch.tensor([True]),
+                    track_mask_cpu=[True],
+                ),
                 [_req(src_slot=5, dst_slot=10)],
             ),
         }
