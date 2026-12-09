@@ -99,8 +99,9 @@ sgl-eval run gsm8k \\
     // Both variants are served at TP=1 in the cells; TP=2 is verified on the
     // text model.
     attention: {
+      showWhen: (base) => base.hw !== "xeon",
       knobs: [
-        { id: "tp", label: "TP", values: [null, 1, { value: 2, disable: { hw: ["dgx-spark"] } }, { value: 4, disable: { hw: ["dgx-spark"] } }] },
+        { id: "tp", label: "TP", values: [null, 1, { value: 2, disable: { hw: ["dgx-spark"] } }] },
       ],
     },
     pdDisagg: {
