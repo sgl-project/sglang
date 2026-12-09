@@ -224,6 +224,9 @@ NIGHTLY_SUITES = {
         "nightly-kernel-main-test-4-gpu-xpu",
         "nightly-kernel-wheel-test-1-gpu-xpu",
     ],
+    HWBackend.PPU: [
+        "nightly-test-1-gpu-ppu",
+    ],
 }
 
 

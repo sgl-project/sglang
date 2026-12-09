@@ -100,6 +100,42 @@ class TestPPUCISuite(unittest.TestCase):
             paths,
         )
 
+    def test_nightly_suite_registers_moe_without_leaking_to_pr(self):
+        registry = load_module(
+            "ci_register", REPO / "python/sglang/test/ci/ci_register.py"
+        )
+        with patch.dict(
+            sys.modules,
+            {
+                "sglang.test.ci.ci_register": registry,
+                "sglang.test.ci.ci_utils": Mock(),
+                "tabulate": Mock(),
+            },
+        ):
+            runner = load_module("ppu_suite_runner", REPO / "test/run_suite.py")
+        ppu = registry.HWBackend.PPU
+        registrations = registry.collect_tests(
+            registry.registered_test_files(str(REPO))
+        )
+        self.assertEqual(runner.NIGHTLY_SUITES[ppu], ["nightly-test-1-gpu-ppu"])
+        moe_files = {
+            "ppu/test_sail_qwen3_30b_a3b_bf16.py",
+            "ppu/test_sail_qwen3_30b_a3b_fp8.py",
+        }
+        pr_enabled, _ = runner.filter_tests(registrations, ppu, [SUITE])
+        nightly_enabled, _ = runner.filter_tests(
+            registrations, ppu, ["nightly-test-1-gpu-ppu"]
+        )
+
+        def rel(items):
+            return {
+                Path(r.filename).relative_to(REPO / "test/registered").as_posix()
+                for r in items
+            }
+
+        self.assertEqual(rel(pr_enabled) & moe_files, set())
+        self.assertLessEqual(moe_files, rel(nightly_enabled))
+
 
 class TestPPUShellScripts(unittest.TestCase):
     def test_bash_syntax(self):

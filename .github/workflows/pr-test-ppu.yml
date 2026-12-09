@@ -23,6 +23,16 @@ on:
         required: false
         type: boolean
         default: false
+      suite:
+        description: "Comma-separated PPU CI suite(s) to run; defaults to extra-test-1-gpu-ppu"
+        required: false
+        type: string
+        default: ''
+      timeout_per_file:
+        description: "Per-file timeout in seconds; defaults to 1200"
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: pr-test-ppu-${{ inputs.ref || github.ref }}
@@ -79,6 +89,7 @@ jobs:
               - "test/registered/**/*.py"
             ppu:
               - ".github/workflows/pr-test-ppu.yml"
+              - ".github/workflows/nightly-test-ppu.yml"
               - "scripts/ci/ppu/**"
               - "python/pyproject_other.toml"
               - "python/sglang/srt/platforms/sail.py"
@@ -197,7 +208,7 @@ jobs:
       matrix:
         runner: [8-ppu-m890p, 16-ppu-zw810e]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 180
     permissions:
       contents: read
       actions: read
@@ -232,6 +243,9 @@ jobs:
           path: ${{ env.PPU_CI_WHEEL_DIR }}
 
       - name: Run the PPU model sanity suite in isolated Docker
+        env:
+          PPU_CI_SUITE: ${{ inputs.suite }}
+          PPU_CI_TIMEOUT_PER_FILE: ${{ inputs.timeout_per_file }}
         run: exec bash scripts/ci/ppu/run_test.sh
 
       - name: Upload runtime diagnostics
