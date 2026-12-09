@@ -1221,7 +1221,9 @@ class VisionAttention(nn.Module):
 
         # Select attention backend via a unified method
         _passed_backend = qkv_backend
-        qkv_backend = self._determine_attention_backend(_passed_backend)
+        qkv_backend = self._determine_attention_backend(
+            _passed_backend, head_size=self.head_size
+        )
         if _passed_backend is None and get_mm().mm_attention_backend is None:
             print_info_once(f"Multimodal attention backend not set. Use {qkv_backend}.")
         print_info_once(f"Using {qkv_backend} as multimodal attention backend.")
@@ -1341,7 +1343,9 @@ class VisionAttention(nn.Module):
         )
         return q_norm, k_norm
 
-    def _determine_attention_backend(self, passed_backend: Optional[str]) -> str:
+    def _determine_attention_backend(
+        self, passed_backend: Optional[str], head_size: Optional[int] = None
+    ) -> str:
         """Decide the multimodal attention backend string.
 
         Priority: server args override > constructor arg > platform default.
@@ -1390,7 +1394,7 @@ class VisionAttention(nn.Module):
         elif _is_xpu:
             # The sgl-kernel-xpu non-paged prefill kernel only covers a fixed set
             # of head dims; others (e.g. Llama-4 vision, head_dim 88) need SDPA.
-            if self.head_size in _XPU_VISION_ATTN_HEAD_DIMS:
+            if head_size is None or head_size in _XPU_VISION_ATTN_HEAD_DIMS:
                 backend = "xpu_attn"
             else:
                 backend = "sdpa"

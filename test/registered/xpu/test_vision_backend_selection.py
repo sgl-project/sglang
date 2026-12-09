@@ -51,5 +51,27 @@ def test_xpu_backend_selection_priority(
     assert backend == expected
 
 
+@pytest.mark.parametrize(
+    ("head_size", "expected"),
+    [
+        (64, "xpu_attn"),
+        (128, "xpu_attn"),
+        (88, "sdpa"),  # Llama-4 vision head_dim, not covered by the XPU kernel
+    ],
+)
+def test_xpu_backend_falls_back_to_sdpa_for_unsupported_head_dim(
+    monkeypatch, head_size, expected
+):
+    monkeypatch.setattr(
+        vision, "get_mm", lambda: SimpleNamespace(mm_attention_backend=None)
+    )
+
+    backend = vision.VisionAttention._determine_attention_backend(
+        None, None, head_size=head_size
+    )
+
+    assert backend == expected
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
