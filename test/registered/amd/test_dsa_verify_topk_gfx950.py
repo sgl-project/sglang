@@ -177,6 +177,96 @@ class TestVerifyTopK(CustomTestCase):
                 )
 
     @torch.no_grad()
+    def test_wide_threshold_bin_ties(self):
+        """A threshold bin wider than the buffer whose 2048th score is tied many times
+        over, with keys a few ulps above it in the same last radix round (one row also
+        has keys settled by an earlier round): every key above the tied score must be
+        selected, wherever it sits in the row (the ties are interchangeable, the keys
+        above them are not)."""
+        from sglang.kernels.ops.attention.dsa.hip_gfx950 import loader
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip as H
+
+        ws = H._vtopk_workspace(torch.device("cuda", torch.cuda.current_device()))
+        n_tie, n_hi, n_win, L = 12_000, 20, 500, 30_000
+        self.assertGreater(n_tie, loader.VTOPK_CAP)
+        g = torch.Generator(device="cuda").manual_seed(4)
+        # 1.0 + k ulp, k = 1..n_hi: one fp16 bin with 1.0 and one 24-bit prefix
+        hi = 1.0 + torch.arange(1, n_hi + 1, device="cuda").double() * 2.0**-23
+        # 256..255 + n_hi ulp: same fp16 bin, emitted by an earlier radix round
+        mid = 1.0 + torch.arange(256, 256 + n_hi, device="cuda").double() * 2.0**-23
+        placements = {
+            "keys above the ties last": (torch.arange(L - n_hi, L, device="cuda"), hi),
+            "keys above the ties first": (torch.arange(n_hi, device="cuda"), hi),
+            "keys above the ties spread": (
+                torch.randperm(L, generator=g, device="cuda")[:n_hi],
+                hi,
+            ),
+            "keys above the ties last, after an earlier round's": (
+                torch.arange(L - 2 * n_hi, L, device="cuda"),
+                torch.cat([mid, hi]),
+            ),
+        }
+        rows = len(placements)
+        lens = torch.full((rows,), L, dtype=torch.int32, device="cuda")
+        logits = torch.empty((rows, L), device="cuda")
+        his = []
+        for r, (at, keys) in enumerate(placements.values()):
+            # filler well below the bin, distinct
+            v = 0.25 + torch.randperm(L, generator=g, device="cuda").float() * 1e-7
+            rest = torch.ones(L, dtype=torch.bool, device="cuda")
+            rest[at] = False
+            free = rest.nonzero().flatten()  # ascending: the ties lead the row
+            ties, win = free[:n_tie], free[n_tie : n_tie + n_win]
+            v[ties] = 1.0
+            v[win] = 4.0 + torch.arange(n_win, device="cuda").float() * 1e-3
+            v[at] = keys.float()
+            logits[r] = v
+            his.append(set(at.tolist()))
+        pages = -(-L // PAGE)
+        table = (
+            torch.stack(
+                [
+                    torch.randperm(10 * pages, generator=g, device="cuda")[:pages]
+                    for _ in range(rows)
+                ]
+            )
+            .int()
+            .contiguous()
+        )
+        out = torch.empty((rows, TOPK), dtype=torch.int32, device="cuda")
+        ws["mod"].verify_topk(
+            logits,
+            lens,
+            table,
+            out,
+            ws["ghist"][:rows],
+            ws["cursor"][:rows],
+            ws["cand_idx"][:rows],
+            ws["cand_val"][:rows],
+            loader.VTOPK_G,
+            PAGE,
+            loader.VTOPK_NCOPY,
+        )
+        torch.cuda.synchronize()
+        self.assertEqual(
+            int(ws["ghist"].abs().sum()), 0, "ghist must be zero after the call"
+        )
+        self.assertEqual(
+            int(ws["cursor"].abs().sum()), 0, "cursor must be zero after the call"
+        )
+        for r, name in enumerate(placements):
+            gs = [s for s in out[r].tolist() if s >= 0]
+            self.assertEqual(len(gs), TOPK, name)
+            self.assertEqual(len(set(gs)), TOPK, f"{name}: duplicate slots")
+            pos = _slots_to_pos(gs, table[r])
+            self.assertEqual(
+                his[r] - pos, set(), f"{name}: keys above the ties dropped"
+            )
+            got = logits[r, sorted(pos)].sort(descending=True).values
+            want = torch.topk(logits[r], TOPK).values
+            self.assertTrue(torch.equal(got, want), f"{name}: selected scores")
+
+    @torch.no_grad()
     def test_graph_replay_other_lengths(self):
         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 

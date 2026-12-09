@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from sglang.kernels.jit.utils import get_ci_test_range
-from sglang.srt.models.inkling_common.kernels.sconv import (
+from sglang.kernels.ops.mamba.inkling_sconv_triton import (
     HIS_ONES,
     HIS_PREFIX,
     HIS_SEQ_MINUS_EXT,

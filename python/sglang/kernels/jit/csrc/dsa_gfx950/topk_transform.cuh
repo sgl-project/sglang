@@ -540,10 +540,11 @@ __device__ __forceinline__ void refine_row(
 // Exact refinement straight from the logits row, for a launch whose candidate
 // buffer is narrower than a row (OVF k_scatter, the target-verify top-k above
 // the fused path's rows): when the threshold bin held more than `cap`
-// elements, the elected block re-reads the row and runs refine_core's radix
-// rounds over the elements of that bin.  Same comparison, same emit order
-// rule (ties of the last round are interchangeable), so the result is the
-// exact top-k as with an unbounded buffer.  Never taken when the bin fits.
+// elements, the elected block re-reads the row and runs the same radix rounds
+// and key order as refine_core over the elements of that bin.  The last
+// round's ties are interchangeable and are emitted in a pass of their own
+// after the keys above them, so no tie takes a higher key's place.  Never
+// taken when the bin fits.
 __device__ __noinline__ void refine_scan(
     const float* __restrict__ in,
     uint32_t row_len,
@@ -590,7 +591,10 @@ __device__ __noinline__ void refine_scan(
     const uint32_t thr = *s_thr;
     const uint32_t abv = *s_above;
     __syncthreads();
-    if (abv != 0 || r == 3) {
+    // Pass 0 emits the keys above the threshold bin; the last round adds pass
+    // 1, its tied keys.  Ties go in the later pass, so the cursor's TOPK bound
+    // can only cut ties.  Block-uniform bounds: the barrier is reached by all.
+    for (int pass = abv != 0 ? 0 : 1; pass <= (r == 3 ? 1 : 0); ++pass) {
       for (uint32_t i = tx; i < row_len; i += BS) {
         const float v = in[i];
         if ((order_key16(v) >> LOW_BITS) != thr16) {
@@ -601,7 +605,7 @@ __device__ __noinline__ void refine_scan(
           continue;
         }
         const uint32_t bin = (key >> sh) & 0xFFu;
-        if (bin > thr || (bin == thr && r == 3)) {
+        if (pass == 0 ? bin > thr : bin == thr) {
           const uint32_t p = atomicAdd(s_emit, 1u);
           if (p < TOPK) {
             o[p] = slot_of(pt, i, page_bits, page_mask);

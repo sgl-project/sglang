@@ -13,7 +13,7 @@
 ///      page_size-64 physical slots, -1 padded; it zeroes ghist and the cursor
 ///      again (the workspace's zero-in / zero-out invariant).  A threshold bin
 ///      wider than the candidate buffer is refined from the logits row
-///      (refine_scan), so the result is exact at any buffer width.
+///      (refine_scan), whose last round emits ties after the keys above them.
 ///
 /// Rows whose length is <= 2048 are skipped by row_hist and emitted whole by
 /// k_scatter, both from the same clamped length, as on the fused path.
