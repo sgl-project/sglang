@@ -485,7 +485,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
             raw_request=raw_request,
             read_kwargs=request.read_kwargs,
             temperature=request.temperature if self.question_encoder is None else 1.0,
-            **({"lora_path": adapter} if adapter is not None else {}),
+            lora_path=adapter,
         )
         answers = {}
         for i, question in enumerate(request.questions):

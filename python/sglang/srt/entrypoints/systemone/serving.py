@@ -462,7 +462,7 @@ class SystemOneServing(OpenAIServingDecisions):
                 if self.decision_config is None
                 else self.decision_config["temperature"]
             ),
-            **({"lora_path": adapter} if adapter is not None else {}),
+            lora_path=adapter,
         )
         answers = {}
         for i, question_id in enumerate(request.questions):

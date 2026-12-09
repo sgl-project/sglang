@@ -93,7 +93,7 @@ class OpenAIServingScore(OpenAIServingBase):
                 temperature=request.temperature,
                 return_token_logprobs=request.return_token_logprobs,
                 rid=request.rid,
-                **({"lora_path": lora_path} if lora_path is not None else {}),
+                lora_path=lora_path,
             )
 
             # pooled_hidden_states is flat (pointwise / single-set setwise) or
