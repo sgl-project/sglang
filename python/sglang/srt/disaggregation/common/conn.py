@@ -841,6 +841,11 @@ class CommonKVManager(BaseKVManager):
             self.defer_decode_allocation and bootstrap_room in self._staging_outstanding
         )
 
+    def holds_dequeued_chunk(self, bootstrap_room: int) -> bool:
+        """Whether a transfer worker dequeued a chunk of the room and has not
+        finished it. A failed or cleared room's later chunks are dropped."""
+        return self._staging_outstanding.get(bootstrap_room, 0) > 0
+
     def _failed_by_requested_abort_pp(self, bootstrap_room: int) -> bool:
         """PP0 only: whether every PP stage that failed the room recorded an abort."""
         # The flag precedes the Failed status on the same ordered channel,

@@ -918,6 +918,10 @@ class Envs:
     # (supports_deferred_decode_kv_release).
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE = EnvBool(True)
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT = EnvFloat(30.0)
+    # Prefill side of the same drain: a failed or aborted request's KV rows are
+    # freed only once the transfer worker holds no chunk of its room, or the
+    # timeout above fires. The scheduler waits for it on the host.
+    SGLANG_DISAGGREGATION_PREFILL_KV_RELEASE_AFTER_DRAIN = EnvBool(False)
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)

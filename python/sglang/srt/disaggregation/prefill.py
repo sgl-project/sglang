@@ -905,8 +905,36 @@ class SchedulerDisaggregationPrefillMixin:
                 req.disagg_kv_sender.clear()
             except Exception:
                 logger.exception("Failed to clear KV sender for %s", req.rid)
+        if req.disagg_kv_sender is not None:
+            # The caller frees the KV next, and a last chunk reads the metadata row.
+            self._wait_sends_drained(req.disagg_kv_sender)
         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
         req.pending_bootstrap = False
+
+    def _wait_sends_drained(self: Scheduler, sender) -> None:
+        """SGLANG_DISAGGREGATION_PREFILL_KV_RELEASE_AFTER_DRAIN: before a failed or
+        aborted request's rows are freed, wait until this rank's transfer worker
+        holds no chunk of its room. The room is failed or cleared by now, so the
+        worker drops the chunks it dequeues from here on."""
+        if not envs.SGLANG_DISAGGREGATION_PREFILL_KV_RELEASE_AFTER_DRAIN.get():
+            return
+        manager, room = sender.kv_mgr, sender.bootstrap_room
+        if not isinstance(manager, CommonKVManager):
+            return  # an engine without a transfer worker
+        timeout = envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
+        start = time.monotonic()
+        while manager.holds_dequeued_chunk(room):
+            if time.monotonic() - start >= timeout:
+                # As the decode, which frees its side of the room on this timeout.
+                logger.warning(
+                    "Room %s still has a KV chunk in transfer after %.0f s; "
+                    "freeing its rows.",
+                    room,
+                    timeout,
+                )
+                return
+            self.feed_watchdog()
+            time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def resolve_waiting_queue_bootstrap(self: Scheduler) -> None:
@@ -1730,13 +1758,10 @@ class SchedulerDisaggregationPrefillMixin:
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
-                self._apply_deferred_frees(req)
                 self.handle_inflight_transfer_failure(
                     req, requested_abort=i in requested_aborts
                 )
-                release_ops.append(
-                    partial(self.request_retirer.release, req, checkpoint=False)
-                )
+                release_ops.append(partial(self._release_failed_transfer_req, req))
                 done_reqs.append(req)
             else:
                 raise RuntimeError(
@@ -1789,6 +1814,13 @@ class SchedulerDisaggregationPrefillMixin:
         self.request_retirer.release(req, checkpoint=True)
         # FIXME: clean up req's data in transfer engine
         req.disagg_kv_sender.clear()
+
+    def _release_failed_transfer_req(self: Scheduler, req: Req) -> None:
+        # Recording the failure cleared the room. The held frees are pages an
+        # early-sent last chunk may still read, so they follow the wait too.
+        self._wait_sends_drained(req.disagg_kv_sender)
+        self._apply_deferred_frees(req)
+        self.request_retirer.release(req, checkpoint=False)
 
     def handle_inflight_transfer_failure(
         self: Scheduler, req: Req, requested_abort: bool = False

@@ -7,6 +7,7 @@ Only the transfer worker can send that ACK after its write has drained.
 import threading
 import unittest
 from collections import defaultdict
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -20,10 +21,11 @@ from test_deferred_decode_kv_release import (
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.messages import AckTarget
-from sglang.srt.disaggregation.common.utils import TransferKVChunk
+from sglang.srt.disaggregation.common.utils import FastQueue, TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
+from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import is_abort_failure_reason
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -386,6 +388,55 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
                 manager.transfer_worker(queue, MagicMock())
                 self.assertEqual(manager.send_aux.called, is_peer)
                 self.assertEqual(manager.request_status[ROOM], KVPoll.Success)
+
+
+class TestPrefillReleaseAfterDrain(CustomTestCase):
+    """SGLANG_DISAGGREGATION_PREFILL_KV_RELEASE_AFTER_DRAIN over the transfer
+    worker: the prefill side waits on the count the drained ACK relies on."""
+
+    def test_wait_covers_the_chunk_in_flight_and_queued_chunks_are_dropped(self):
+        for drain in (True, False):
+            with (
+                self.subTest(drain=drain),
+                envs.SGLANG_DISAGGREGATION_PREFILL_KV_RELEASE_AFTER_DRAIN.override(
+                    drain
+                ),
+            ):
+                manager = _manager()
+                TestMooncakeAbortNotification._prepare_worker(self, manager)
+                reading, read_done = threading.Event(), threading.Event()
+
+                def send(*args, **kwargs):
+                    reading.set()
+                    read_done.wait()
+                    return 0
+
+                manager.send_kvcache.side_effect = send
+                queue = FastQueue()
+                for item in (_chunk(), _chunk(), None):
+                    queue.put(item)
+                worker = threading.Thread(
+                    target=manager.transfer_worker, args=(queue, MagicMock())
+                )
+                worker.start()
+                self.assertTrue(reading.wait(timeout=10))
+
+                # The scheduler aborts the room, then waits before freeing its rows.
+                manager.update_status(ROOM, KVPoll.Failed)
+                scheduler = SchedulerDisaggregationPrefillMixin()
+                scheduler.feed_watchdog = MagicMock()
+                threading.Timer(0.05, read_done.set).start()
+                scheduler._wait_sends_drained(
+                    SimpleNamespace(kv_mgr=manager, bootstrap_room=ROOM)
+                )
+                # Off, the rows are freed while the first chunk is still read.
+                self.assertEqual(read_done.is_set(), drain)
+
+                worker.join(timeout=10)
+                self.assertFalse(worker.is_alive())
+                # The chunk queued behind it found the room failed: never read.
+                manager.send_kvcache.assert_called_once()
+                self.assertFalse(manager.holds_dequeued_chunk(ROOM))
 
 
 if __name__ == "__main__":
