@@ -27,6 +27,13 @@ class MiniMaxHybridAttnBackend(AttentionBackend):
         self.sparse = sparse_backend
         self.runner_ids = dense_backend.runner_ids
         self.sparse_layer_ids = sparse_layer_ids
+        # Expose the pools for TboAttnBackend (two-batch overlap), which reads
+        # primary.token_to_kv_pool / req_to_token_pool when it wraps this
+        # backend. The sparse base backend aliases them off the runner; the
+        # hybrid wrapper must too, or --enable-two-batch-overlap raises
+        # AttributeError on MiniMax-M3.
+        self.token_to_kv_pool = sparse_backend.token_to_kv_pool
+        self.req_to_token_pool = sparse_backend.req_to_token_pool
         # Let the sparse decode reuse the dense paged backend (page table + workspace).
         self.sparse.dense_backend = dense_backend
         self._builds_dense_metadata = not sparse_backend.skips_unused_dense_metadata()
