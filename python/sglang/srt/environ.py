@@ -1824,7 +1824,7 @@ class Envs:
     # and benchmarks at parity, so this is a consolidation escape hatch, not a perf flip.
     SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK = EnvBool(False)
     SGLANG_OPT_USE_TOPK_V2 = EnvBool(True)
-    # HiSparse swap-in requires logical token indices, not physical KV slots.
+    # Use JIT top-k v2 to return logical indices for CUDA HiSparse decode and verify.
     SGLANG_OPT_HISPARSE_RAW_TOPK_V2 = EnvBool(False)
     # Exactness of the top-k v2 kernel, compiled in once per process: 0 fast (an
     # overflowing threshold bin keeps an arbitrary subset; opt-in), 1 exact (values
