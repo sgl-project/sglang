@@ -1607,7 +1607,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         if replace_embeds is not None:
             return False
-        if has_bidir_blocks:
+        # Full and tc_piecewise graphs capture attention with causal metadata;
+        # breakable graphs break around full-attention layers, so Triton bidir
+        # attention runs eagerly with the batch's live bidir_blocks.
+        if has_bidir_blocks and self.prefill_backend_name != Backend.BREAKABLE:
             return False
         # Off CUDA and MLU, BCG takes the MHA companion, whose prefix path is
         # uncapturable. DSA is exempt: it stays on sparse MLA under BCG.
@@ -2322,6 +2325,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             input_ids=input_ids,
             input_embeds=input_embeds,
             req_pool_indices=forward_batch.req_pool_indices,
+            req_pool_indices_cpu=forward_batch.req_pool_indices_cpu,
             seq_lens=forward_batch.seq_lens,
             next_token_logits_buffer=self._next_token_logits_buffer(
                 self._prefill_logits_buffer_rows(forward_batch)
@@ -2372,6 +2376,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             global_forward_mode=pcg_global_forward_mode,
             lora_ids=forward_batch.lora_ids,
             rids=forward_batch.rids,
+            bidir_blocks=forward_batch.bidir_blocks,
             sampling_info=forward_batch.sampling_info,
             mm_inputs=forward_batch.mm_inputs,
             # Multimodal preparation consumes mm_inputs but retains embeddings for

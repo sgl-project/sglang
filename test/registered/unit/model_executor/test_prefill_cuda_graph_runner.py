@@ -724,8 +724,8 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             extend_prefix_lens_cpu=[0],
             bidir_blocks=[(2, 4)],
         )
-        self.assertFalse(runner.can_run_graph(batch))
-        batch.bidir_blocks = None
+        # Breakable (piecewise) prefill graphs keep full-attention layers eager
+        # and replay bidir_blocks batches.
         self.assertTrue(runner.can_run_graph(batch))
 
         schedule_batch = SimpleNamespace(
@@ -741,7 +741,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             has_bidir_reqs=True,
             decoding_reqs=None,
         )
-        self.assertFalse(
+        self.assertTrue(
             _local_prefill_cuda_graph_vote(
                 local_batch=schedule_batch,
                 num_tokens=4,
@@ -752,15 +752,39 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                 model_config=None,
             )
         )
+
+        # Full and tc_piecewise prefill graphs must stay eager for bidir_blocks.
+        for backend_name in (Backend.FULL, Backend.TC_PIECEWISE):
+            with self.subTest(backend=backend_name):
+                runner.prefill_backend_name = backend_name
+                runner._is_full_backend = backend_name == Backend.FULL
+                batch.bidir_blocks = [(2, 4)]
+                self.assertFalse(runner.can_run_graph(batch))
+                self.assertFalse(
+                    _local_prefill_cuda_graph_vote(
+                        local_batch=schedule_batch,
+                        num_tokens=4,
+                        prefill_graph_runner=runner,
+                        coordinated_prefill=True,
+                        breakable_prefill=False,
+                        spec_algorithm=None,
+                        model_config=None,
+                    )
+                )
+                batch.bidir_blocks = None
+                self.assertTrue(runner.can_run_graph(batch))
+
         schedule_batch.reqs = [SimpleNamespace(bidir_prefix_len=-1)]
         schedule_batch.has_bidir_reqs = False
+        runner.prefill_backend_name = Backend.FULL
+        runner._is_full_backend = True
         self.assertTrue(
             _local_prefill_cuda_graph_vote(
                 local_batch=schedule_batch,
                 num_tokens=4,
                 prefill_graph_runner=runner,
                 coordinated_prefill=True,
-                breakable_prefill=True,
+                breakable_prefill=False,
                 spec_algorithm=None,
                 model_config=None,
             )
