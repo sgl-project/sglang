@@ -204,10 +204,9 @@ class TestFusedRelayBonusGather(unittest.TestCase):
         from sglang.srt.managers import overlap_utils
         from sglang.srt.runtime_context import get_context
 
-        relay = overlap_utils.FutureRelayBuffers(
-            new_seq_lens=torch.zeros(10, dtype=torch.int64),
-            output_tokens=torch.tensor([0, 0, 0, 500, 0, 0, 0, 600, 0, 0]),
-        )
+        relay = overlap_utils.FutureRelayBuffers(req_pool_size=10, device="cpu")
+        relay.new_seq_lens.zero_()
+        relay.output_tokens.zero_()
         fm = overlap_utils.FutureMap.__new__(overlap_utils.FutureMap)
         fm.device = torch.device("cpu")
         fm._deferred_relay = None
