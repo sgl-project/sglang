@@ -1,3 +1,4 @@
+import math
 import re
 from abc import ABC, abstractmethod
 from typing import Optional, Tuple
@@ -35,15 +36,27 @@ class NPUSwiglu(BaseActivation):
 
 _NPU_CLIPPED_SWIGLU_SUPPORT: dict[tuple[Optional[int], torch.dtype], bool] = {}
 
+_NAMED_NPU_OP_RE = re.compile(
+    r"(?<![/\\])\b(?:aclnn(?!_err_)[a-z0-9_]+|npu::[a-z0-9_]+|torch\.ops\.npu\.[a-z0-9_]+)\b"
+    r"(?!\.(?:h|hpp|c|cc|cpp|py|so)\b)"
+)
+_TARGET_CLIPPED_SWIGLU_OPS = frozenset(
+    {
+        "aclnnclippedswiglu",
+        "aclnnclippedswiglugetworkspacesize",
+        "npu::npu_clipped_swiglu",
+        "torch.ops.npu.npu_clipped_swiglu",
+    }
+)
 _CANN_ERROR_CODE_RE = re.compile(
     r"(?:\berror\s*(?:code)?|\berrcode|\bret(?:urn)?\s*(?:code)?"
-    r"|\bstatus\s*(?:code)?|\bcode)\s*[:=#]?\s*(\d{6})\b"
+    r"|\bstatus\s*(?:code)?|\bcode)\s*(?:\bis\b\s*)?[:=#]?\s*(\d{6})\b"
 )
 _FATAL_EXECUTION_ERROR_RE = re.compile(
     r"(?:"
     r"\bout\s+of\s+memory\b|\boom\b"
     r"|\bstream\s+not\s+found\b|\binvalid\s+stream\b|\baclrt\b"
-    r"|\baicore\b|\bdevice\s+(?:error|fault|lost|reset|offline)\b"
+    r"|\baicore\b|\bdevice\s+(?:error(?!\s+type\s*[:=]?\s*0\b)|fault|lost|reset|offline)\b"
     r"|\bexecution\s+(?:error|failed|timeout)\b"
     r"|\bhccl\b|\btask\s+timeout\b"
     r")"
@@ -51,16 +64,35 @@ _FATAL_EXECUTION_ERROR_RE = re.compile(
 _INPUT_ATTR_RE = (
     r"\b(?:shape|layout|stride|strides|dim|dims|dimension|dimensions|ndim"
     r"|[0-8]d|batch\s*size|rank(?!\s*id\b)|dtype|data\s+type"
-    r"|contiguous|non-?contiguous)\b"
+    r"|contiguous|non-?contiguous)\b(?!\s*(?:pointer\b|nullptr\b))"
 )
-_INPUT_RESTRICTION_RE = (
+_PRE_MODIFIER_RE = (
+    r"(?:\s+(?:for|of|with|the|this|that|a|an|input|inputs|tensor|tensors"
+    r"|self|x|last|inner|outer|non-?contiguous)){0,3}"
+)
+_PRE_RESTRICTION_RE = (
     r"\b(?:unsupported|not\s+support(?:ed)?|does\s+not\s+support"
     r"|not\s+implemented|unimplemented|invalid|not\s+valid"
-    r"|out\s+of\s+range|must\s+be|should\s+be|only\s+supports?|exceed(?:s|ed)?)\b"
+    r"|must\s+be|should\s+be|only\s+supports?"
+    r"|no\s+kernel(?:\s+(?:is\s+)?(?:found|available|implemented|registered))?\s+for)\b"
+)
+_POST_VALUE_RE = (
+    r"(?:\s*=\s*(?:\([^)\n]{1,32}\)|\[[^\]\n]{1,32}\]|[a-z0-9_.\-]+))?"
+)
+_POST_RESTRICTION_RE = (
+    r"\b(?:unsupported|not\s+support(?:ed)?|does\s+not\s+support"
+    r"|not\s+implemented|unimplemented|invalid|not\s+valid"
+    r"|out\s+of\s+range|must\s+be|should\s+be|exceed(?:s|ed)?|required)\b"
+)
+_COMPARATIVE_RESTRICTION_RE = (
+    r"\b(?:unsupported|not\s+support(?:ed)?|does\s+not\s+support"
+    r"|not\s+implemented|unimplemented|only\s+supports?)\b"
+    r"[^\n;,.]{0,48}\b(?:rank(?!\s*id\b)|ndim|dim|dims|dimension|dimensions|shape|batch\s*size)\s*(?:[<>]=?|==|!=)\s*\d+"
 )
 _INPUT_UNSUPPORTED_RE = re.compile(
-    rf"(?:{_INPUT_RESTRICTION_RE}[^\n]{{0,40}}{_INPUT_ATTR_RE}"
-    rf"|{_INPUT_ATTR_RE}[^\n]{{0,40}}{_INPUT_RESTRICTION_RE})"
+    rf"(?:{_PRE_RESTRICTION_RE}{_PRE_MODIFIER_RE}\s+{_INPUT_ATTR_RE}(?!\s*=)"
+    rf"|{_INPUT_ATTR_RE}{_POST_VALUE_RE}(?:\s+(?:input|inputs|tensor|tensors|is|are|was|were|not|\([^)\n]{{1,32}}\)|\[[^\]\n]{{1,32}}\]|\d+)){{0,4}}\s+{_POST_RESTRICTION_RE}"
+    rf"|{_COMPARATIVE_RESTRICTION_RE})"
 )
 _MISSING_CLIPPED_SWIGLU_SYMBOL_RE = re.compile(
     r"(?:"
@@ -73,17 +105,20 @@ _MISSING_CLIPPED_SWIGLU_SYMBOL_RE = re.compile(
 )
 _OP_UNAVAILABLE_RE = re.compile(
     r"(?:"
-    r"\bcould\s+not\s+run\b[^\n]*\b(?:npu::npu_clipped_swiglu"
-    r"|with\s+arguments\s+from\s+the\s+['\"]?(?:privateuse1|npu)['\"]?\s+backend)\b"
-    r"|\bno\s+kernel\s+(?:is\s+)?(?:registered|implemented|available\s+for|found\s+for)\b"
+    r"\bcould\s+not\s+run\b[^\n]*\b(?:npu::npu_clipped_swiglu|npu_clipped_swiglu)\b"
+    r"[^\n]*\bwith\s+arguments\s+from\s+the\s+['\"]?(?:privateuse1|npu)['\"]?\s+backend\b"
+    r"|\bno\s+kernel\s+(?:is\s+)?(?:registered|implemented|available|found)\s+for\s+"
+    r"(?:the\s+)?['\"]?(?:privateuse1|npu|ascend|cann|npu::npu_clipped_swiglu|npu_clipped_swiglu|aclnnclippedswiglu)['\"]?"
+    r"(?:\s+backend)?(?=\s*(?:$|[.,;\n]))"
     r"|\b(?:op|operator|symbol)\s+not\s+found\b"
-    r"|\b(?:unsupported|not\s+supported)\s+on\s+(?:this\s+)?(?:cann|soc|ascend|npu|device|chip|platform)\b"
+    r"|\b(?:unsupported|not\s+supported)\s+on\s+(?:this\s+)?(?:cann|soc|ascend|npu|device|chip|platform)\b(?=\s*(?:$|[.,;\n/]))"
     r"|\bunsupported\s+(?:soc|cann)\b"
     r"|\bdoes\s+not\s+support\s+this\s+(?:soc|cann|device|chip)\b"
-    r"|\b(?:aclnnclippedswiglu|npu_clipped_swiglu|op|operator|kernel)[^\n]{0,40}"
+    r"|\b(?:aclnnclippedswiglu|npu_clipped_swiglu)[^\n]{0,30}"
     r"\b(?:not\s+implemented|unimplemented)\b"
-    r"|\b(?:not\s+implemented|unimplemented)\s+(?:for\s+['\"]?(?:privateuse1|npu|ascend|cann|soc)['\"]?"
-    r"|on\s+(?:this\s+)?(?:cann|soc|ascend|npu|device|chip|platform))\b"
+    r"(?=\s*(?:$|[.,;\n])|\s+on\s+(?:this\s+)?(?:cann|soc|ascend|npu|device|chip|platform)\b(?=\s*(?:$|[.,;\n/])))"
+    r"|\b(?:not\s+implemented|unimplemented)\s+(?:for\s+['\"]?(?:privateuse1|npu|ascend)['\"]?(?:\s+backend)?(?=\s*(?:$|[.,;\n]))"
+    r"|on\s+(?:this\s+)?(?:cann|soc|ascend|npu|device|chip|platform)\b(?=\s*(?:$|[.,;\n/])))"
     r")"
 )
 
@@ -101,24 +136,29 @@ def _classify_clipped_swiglu_error(exc: Exception) -> Optional[str]:
             unsupported error (single-call fallback only; do not negative-cache).
         ``"op_unavailable"``: backend/CANN/SoC lacks the operator or symbol
             (safe to negative-cache ``(device, dtype) = False``).
-        ``None``: OOM, null-pointer (CANN 161001), unattributed 161002,
-            stream/device execution faults, or other errors (re-raise verbatim).
+        ``None``: OOM, foreign-op async error, null-pointer (CANN 161001),
+            unattributed 161002, stream/device execution faults, or other
+            errors (re-raise verbatim).
     """
     if isinstance(exc, torch.OutOfMemoryError):
         return None
     msg = str(exc).lower()
+    # Never swallow or cache errors explicitly attributed to another NPU/aclnn
+    # operator (e.g. an asynchronous aclnnGroupedMatmul failure surfaced here).
+    named_ops = set(_NAMED_NPU_OP_RE.findall(msg))
+    if named_ops and not (named_ops <= _TARGET_CLIPPED_SWIGLU_OPS):
+        return None
     error_codes = _extract_cann_error_codes(msg)
     if (
         _FATAL_EXECUTION_ERROR_RE.search(msg)
         or "161001" in error_codes
         or "aclnn_err_param_nullptr" in msg
-        or any(code.startswith("507") for code in error_codes)
+        or any(code.startswith(("507", "500")) for code in error_codes)
     ):
         return None
-    # Check explicit tensor-restriction diagnostics first (with word boundaries
-    # so log metadata like RankID:0 never triggers fallback) so input-only
-    # errors (including NotImplementedError for 3D/shape/dtype) never poison
-    # the shared device cache.
+    # Check explicit tensor-restriction diagnostics first (strictly within the
+    # same clause so log metadata like RankID:0 or "invalid parameter; input
+    # shape=(4, 16)" never falsely triggers fallback).
     if _INPUT_UNSUPPORTED_RE.search(msg):
         return "input_unsupported"
     # Unattributed CANN 161002 (invalid param without a tensor restriction
@@ -127,12 +167,10 @@ def _classify_clipped_swiglu_error(exc: Exception) -> Optional[str]:
         return None
     if _MISSING_CLIPPED_SWIGLU_SYMBOL_RE.search(msg) or _OP_UNAVAILABLE_RE.search(msg):
         return "op_unavailable"
-    if isinstance(exc, NotImplementedError) and msg.strip() in (
-        "",
-        "not implemented",
-        "unimplemented",
-    ):
-        return "op_unavailable"
+    # Bare NotImplementedError without backend-unregistered diagnostics falls
+    # back for this call only, preserving subsequent fused attempts.
+    if isinstance(exc, NotImplementedError) and not msg.strip():
+        return "input_unsupported"
     return None
 
 
@@ -148,10 +186,13 @@ def try_npu_clipped_swiglu(
     Negative caching is applied only for op/SoC unavailability, never for
     input shape/layout errors.
     """
+    limit_val = float(limit)
     if (
-        hidden_states.device.type != "npu"
+        not (limit_val > 0.0 and math.isfinite(limit_val))
+        or hidden_states.device.type != "npu"
+        or hidden_states.layout != torch.strided
         or hidden_states.dtype not in (torch.bfloat16, torch.float16)
-        or hidden_states.ndim == 0
+        or not (1 <= hidden_states.ndim <= 8)
         or hidden_states.shape[-1] % 2 != 0
     ):
         return None
@@ -170,7 +211,7 @@ def try_npu_clipped_swiglu(
         out = clipped_op(
             hidden_states,
             alpha=1.0,
-            limit=float(limit),
+            limit=limit_val,
             bias=0.0,
             interleaved=False,
         )
