@@ -240,7 +240,9 @@ class TestPostVerifyGraphs(CustomTestCase):
             with self.assertRaises(StopIteration):  # went on to size the presize
                 graphs._pool_presize_bytes(SimpleNamespace())
 
-    def test_pool_presize_runs_once_inside_the_first_sampled_capture(self):
+    def test_pool_presize_runs_once_inside_the_first_dense_sampled_capture(self):
+        """Greedy and compact top-k keys need no vocab-wide scratch: the first dense
+        sampled key presizes, once, before its body."""
         events = []
         graphs = eagle_post_verify_graphs._PostVerifyGraphs(
             body=lambda slot: (
@@ -275,11 +277,17 @@ class TestPostVerifyGraphs(CustomTestCase):
                 "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
             ),
         ):
-            for bs, greedy in ((2, True), (4, False), (9, False)):
+            for bs, greedy, max_top_k in (
+                (2, True, None),
+                (3, False, TOP_K),
+                (4, False, None),
+                (9, False, None),
+            ):
                 graphs._capture(
                     SimpleNamespace(
                         num_requests=bs,
                         facts=SamplingFacts(all_greedy=greedy),
+                        max_top_k=max_top_k,
                         device="cpu",
                         outputs=(torch.zeros(1),),
                     )
@@ -289,6 +297,9 @@ class TestPostVerifyGraphs(CustomTestCase):
             [
                 ("capture",),
                 ("body", 2),
+                ("capture",),
+                ("capture",),
+                ("body", 3),
                 ("capture",),
                 ("size", 4),
                 ("capture",),

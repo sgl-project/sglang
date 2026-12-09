@@ -113,8 +113,8 @@ class EaglePostVerifyGraphs:
             commit=self._commit,
             sim_rng=simulated_acc_len_rng,
         )
-        # A private pool never returns segments: the first sampled capture takes and frees
-        # the largest key's scratch, so later keys split that segment.
+        # A private pool never returns segments: the first dense sampled capture takes and
+        # frees the largest key's scratch, so later keys split that segment.
         self._graphs.presize = self._pool_presize_bytes
 
     def run(
@@ -543,8 +543,13 @@ class _PostVerifyGraphs:
         # the eager warm-ups allocated the slot's static outputs
         assert slot.outputs is not None, "post-verify capture before a warm-up"
         presize = 0
-        if self.presize is not None and not slot.facts.all_greedy:
-            # once, at the first sampled key: a greedy body needs no sampling scratch
+        if (
+            self.presize is not None
+            and not slot.facts.all_greedy
+            and slot.max_top_k is None
+        ):
+            # once, at the first dense sampled key: greedy and compact top-k bodies
+            # need no vocab-wide sampling scratch
             presize, self.presize = self.presize(slot), None
         graph = torch.cuda.CUDAGraph()
         with graph_capture(stream=torch.cuda.current_stream()) as ctx:
