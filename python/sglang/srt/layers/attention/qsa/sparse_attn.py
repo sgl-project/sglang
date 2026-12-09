@@ -600,7 +600,7 @@ def sparse_gqa_paged_prefill_triton(
 
 
 @triton.jit
-def _fa2_valid_counts(
+def _topk_valid_counts(
     seq_lens,
     indices,
     counts,
@@ -635,7 +635,7 @@ def qwen_sparse_fa2_cu_seqlens_triton(
     block_b = block_b or triton.next_power_of_2(batch)
     # One request per program: Triton caps a tile at 1M elements,
     # which [next_pow2(topk), next_pow2(batch)] exceeds at topk=2051, batch=512.
-    _fa2_valid_counts[(batch,)](
+    _topk_valid_counts[(batch,)](
         seq_lens,
         indices,
         counts,
@@ -727,7 +727,7 @@ def _compact_kv(
 
 def qwen_sparse_valid_counts_triton(seq_lens, indices, counts, batch, topk):
     """Valid-count pass alone, without the packed cu_seqlens prefix sum."""
-    _fa2_valid_counts[(batch,)](
+    _topk_valid_counts[(batch,)](
         seq_lens,
         indices,
         counts,
@@ -795,9 +795,87 @@ def qwen_sparse_kv_extraction_compact_triton(
     )
 
 
+@triton.jit
+def _fa3_page_table(
+    req_to_token,
+    req_indices,
+    indices,
+    seq_lens,
+    page_table,
+    cache_seqlens,
+    topk,
+    width,
+    req_stride,
+    idx_stride,
+    table_stride,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    length = tl.load(seq_lens + row)
+    req = tl.load(req_indices + row).to(tl.int64)
+    positions = tl.load(
+        indices + row.to(tl.int64) * idx_stride + cols, mask=cols < topk, other=-1
+    )
+    valid = (positions >= 0) & (positions < length)
+    valid_i32 = valid.to(tl.int32)
+    count = tl.sum(valid_i32, axis=0)
+    slots = tl.load(
+        req_to_token + req * req_stride + tl.where(valid, positions, 0),
+        mask=valid,
+        other=0,
+    )
+    table_row = page_table + row.to(tl.int64) * table_stride
+    tl.store(table_row + tl.cumsum(valid_i32, axis=0) - 1, slots, mask=valid)
+    tl.store(
+        table_row + cols, tl.zeros_like(slots), mask=(cols >= count) & (cols < width)
+    )
+    tl.store(cache_seqlens + row, count)
+
+
+def qwen_sparse_fa3_page_table_triton(
+    req_to_token: torch.Tensor,
+    req_indices: torch.Tensor,
+    indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+) -> None:
+    """Page table for FA3 paged attention with page size 1 over the KV pool.
+
+    ``indices`` int32 ``[rows, topk]`` holds request-relative positions; entry
+    ``p`` of row ``r`` is valid when ``0 <= p < seq_lens[r]``. Row ``r`` of
+    ``page_table`` (int32 ``[rows, width >= topk]``) receives the pool slots
+    ``req_to_token[req_indices[r], p]`` of its valid entries, compacted in order,
+    then zeros up to ``width``; ``cache_seqlens[r]`` (int32) receives the count.
+    Unlike the packed path, valid entries need not be contiguous.
+    """
+    rows, topk = indices.shape
+    width = page_table.shape[1]
+    assert width >= topk and page_table.stride(1) == 1 and indices.stride(1) == 1
+    if rows == 0:
+        return
+    _fa3_page_table[(rows,)](
+        req_to_token,
+        req_indices,
+        indices,
+        seq_lens,
+        page_table,
+        cache_seqlens,
+        topk,
+        width,
+        req_to_token.stride(0),
+        indices.stride(0),
+        page_table.stride(0),
+        BLOCK=triton.next_power_of_2(width),
+        num_warps=8,
+    )
+
+
 __all__ = [
     "pack_qsa_prefill_kv",
     "qwen_sparse_fa2_cu_seqlens_triton",
+    "qwen_sparse_fa3_page_table_triton",
     "qwen_sparse_valid_counts_triton",
     "qwen_sparse_kv_extraction_compact_triton",
     "sparse_gqa_fwd_interface_triton",

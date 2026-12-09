@@ -14,6 +14,12 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock, create_autospec, patch
 
+import torch
+
+from sglang.kernels.ops.mamba.sconv_tracking import (
+    exact_track_seqlen,
+    track_window_ends,
+)
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
@@ -45,6 +51,7 @@ def _prepare_extend(
     extend_len: int,
     dcp_enabled: bool = False,
     next_idx: int = 0,
+    share_history: bool = False,
 ) -> tuple[_MambaRadixCacheV2TrackEntry, Req]:
     """Run one extend through the tracker; return its track entry and the request."""
     server_args = ServerArgs(model_path="dummy", page_size=CHUNK)
@@ -65,6 +72,7 @@ def _prepare_extend(
     req.extend_end = prefix_len + extend_len
     req.kv.mamba_next_track_idx = next_idx
     req.mamba_branching_seqlen = None
+    req.shares_history = share_history
 
     batch = ScheduleBatch(reqs=[req])
     batch.token_to_kv_pool_allocator = SimpleNamespace(storage=None)
@@ -262,7 +270,6 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         policy.policy = CacheAwarePolicy.SHORTEST_PREFILL_FIRST
         policy.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
         policy.shortest_prefill_aging_factor = 0.0
-        policy.shortest_prefill_load_scaling = None
         adder = self._adder(strict=True)
         prompt, prefix, chunks = 4096, 0, []
         while prefix < prompt:
@@ -314,6 +321,39 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 f"no donation at {prefix_len=} {trunc_len=}",
             )
             prefix_len += trunc_len
+
+
+class TestStreamingTurnSharesOnThePageGrid(unittest.TestCase):
+    """A turn that publishes its session's KV starts off the page grid, so it
+    saves its state at the last page boundary the extend crosses, exactly."""
+
+    def test_a_turn_off_the_grid_tracks_the_last_page_boundary_exactly(self):
+        # Tokens 300..879 on a 256-token page: the boundary is 768.
+        entry, req = _prepare_extend(
+            tree_page=256, prefix_len=300, extend_len=579, share_history=True
+        )
+        self.assertTrue(entry.track_mask)
+        self.assertEqual(entry.track_seqlen, exact_track_seqlen(768))
+        self.assertEqual(entry.track_seqlen, -770)
+        self.assertEqual(req.kv.mamba_last_track_seqlen, 768)
+
+    def test_a_boundary_less_than_a_state_chunk_into_the_extend_tracks_nothing(self):
+        # 500..570 crosses 512 only 12 tokens in: the conv state there is not
+        # inside the extend.
+        self.assertIsNone(
+            _track_seqlen(
+                tree_page=256, prefix_len=500, extend_len=70, share_history=True
+            )
+        )
+
+    def test_a_tracked_window_ends_at_the_last_chunk_or_the_exact_depth(self):
+        # Rows: on the chunk grid, tracks nothing, grid with a prefix, exact depth.
+        ends = track_window_ends(
+            track_seqlens=torch.tensor([200, -1, 879, exact_track_seqlen(768)]),
+            prefix_lens=torch.tensor([0, 1000, 300, 300]),
+            chunk_size=CHUNK,
+        )
+        self.assertEqual(ends.tolist(), [192, -1024, 576, 468])
 
 
 class TestMambaTrackPosition(unittest.TestCase):
