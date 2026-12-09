@@ -986,8 +986,8 @@ class TestMooncakeEarlySend(CustomTestCase):
                 if fails == "before the wait":
                     manager.request_status[1] = KVPoll.Failed
                 else:
-                    forward.synchronize.side_effect = (
-                        lambda: manager.request_status.update({1: KVPoll.Failed})
+                    forward.synchronize.side_effect = lambda: (
+                        manager.request_status.update({1: KVPoll.Failed})
                     )
                 relay = SimpleQueue()
                 relay.put((chunk, queue))
