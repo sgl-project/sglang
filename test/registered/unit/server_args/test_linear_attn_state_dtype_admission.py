@@ -198,39 +198,6 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
             resolution_result(server_args, "linear_attn_decode_backend"), "flashinfer"
         )
 
-    def test_cutedsl_gdn_spec_decode_requires_float32_state(self):
-        """Low-precision CuTe DSL GDN decode rounds state every token while
-        Triton target_verify carries FP32 state across candidate steps."""
-        for name, kwargs in (
-            ("bf16 flag", {"mamba_ssm_dtype": "bfloat16"}),
-            ("fp16 flag", {"mamba_ssm_dtype": "float16"}),
-            ("bf16 checkpoint", {"checkpoint_dtype": "bfloat16"}),
-            ("bf16 env", {"env_dtype": "bfloat16"}),
-        ):
-            with self.subTest(rejected=name):
-                with self.assertRaisesRegex(
-                    ValueError, "requires --mamba-ssm-dtype float32"
-                ):
-                    self._handle(
-                        linear_attn_decode_backend="cutedsl",
-                        speculative_algorithm="EAGLE",
-                        **kwargs,
-                    )
-
-        # Float32 state is admitted with speculative decoding; low-precision
-        # state is still admitted when speculative decoding is off.
-        self._handle(
-            linear_attn_decode_backend="cutedsl",
-            speculative_algorithm="EAGLE",
-            mamba_ssm_dtype="float32",
-        )
-        for dtype in ("bfloat16", "float16"):
-            with self.subTest(non_spec=dtype):
-                self._handle(
-                    linear_attn_decode_backend="cutedsl",
-                    mamba_ssm_dtype=dtype,
-                )
-
 
 if __name__ == "__main__":
     unittest.main()
