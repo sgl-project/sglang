@@ -1,6 +1,7 @@
 import fnmatch
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 import shutil
@@ -48,7 +49,7 @@ class TestPPUCISuite(CustomTestCase):
             test
             for test in tests
             if test.backend == HWBackend.PPU
-            and test.effective_suite == "stage-a-test-1-gpu-ppu"
+            and test.effective_suite == "extra-test-1-gpu-ppu"
             and not test.disabled
         ]
         self.assertCountEqual(
@@ -62,6 +63,14 @@ class TestPPUCISuite(CustomTestCase):
                 "core/test_basic_sanity.py",
                 "radix_cache/test_radix_attention.py",
                 "ppu/test_sail_attention_backends.py",
+                "e2e/moe/test_sail_deepgemm_fused_moe.py",
+                "kernels/ops/activation/test_silu_and_mul_masked_post_per_token_quant_fp8.py",
+                "kernels/ops/activation/test_silu_and_mul_masked_post_quant_mxfp4.py",
+                "kernels/ops/activation/test_silu_and_mul_post_per_token_quant_fp8.py",
+                "kernels/ops/activation/test_silu_and_mul_post_quant_mxfp4.py",
+                "kernels/ops/activation/test_situ_and_mul.py",
+                "kernels/ops/moe/test_mask_topk_ids_to_int64.py",
+                "kernels/ops/quantization/test_sail_mxfp4.py",
             ],
         )
 
@@ -88,9 +97,12 @@ class TestPPUCISuite(CustomTestCase):
             for summary, exit_code, expected in (
                 ("Test Summary: 5/5 passed", 0, 0),
                 ("Test Summary: 0/0 passed", 0, 1),
-                ("Test Summary: 1/1 passed", 0, 1),
+                # The suite size may vary, but it must be nonempty and fully pass.
+                ("Test Summary: 1/1 passed", 0, 0),
                 ("Test Summary: 1/2 passed", 0, 1),
-                ("Test Summary: 6/6 passed", 0, 1),
+                ("Test Summary: 6/6 passed", 0, 0),
+                ("Test Summary: 13/13 passed", 0, 0),
+                ("Test Summary: 13/14 passed", 0, 1),
                 ("Test Summary: 5/5 passed", 7, 7),
                 ("Test Summary: 5/5 passed (incomplete)", 0, 1),
                 ("", 0, 1),
@@ -165,11 +177,14 @@ class TestPPUCIWorkflow(CustomTestCase):
             ["pr-gate", "check-changes", "ppu-build", "ppu-sanity"],
         )
         self.assertEqual(
-            self.jobs["ppu-sanity"]["if"], "needs.check-changes.outputs.ppu == 'true'"
+            self.jobs["ppu-sanity"]["if"],
+            "needs.check-changes.outputs.ppu == 'true' "
+            "&& needs.pr-gate.outputs.opted-in != 'false'",
         )
         self.assertEqual(
             self.jobs["pr-test-ppu-finish"]["if"],
-            "always() && needs.check-changes.result != 'skipped'",
+            "always() && needs.check-changes.result != 'skipped' "
+            "&& needs.pr-gate.outputs.opted-in != 'false'",
         )
         runtime = RUNNER.parent.parent / "scripts/ci/ppu/build_and_test.sh"
         self.assertNotIn("--hw cpu", runtime.read_text())
@@ -214,35 +229,35 @@ class TestPPUCIWorkflow(CustomTestCase):
     def test_finish_requires_successful_build_and_sanity_when_in_scope(self):
         finish = self.jobs["pr-test-ppu-finish"]["steps"][0]
         statuses = ("success", "failure", "cancelled", "skipped")
-        for build in statuses:
-            for sanity in statuses:
-                for in_scope in (True, False):
-                    with self.subTest(build=build, sanity=sanity, in_scope=in_scope):
-                        needs = {
-                            name: {"result": "success"}
-                            for name in self.jobs["pr-test-ppu-finish"]["needs"]
-                        }
-                        needs["ppu-build"] = {"result": build}
-                        needs["ppu-sanity"] = {"result": sanity}
-                        result = subprocess.run(
-                            ["bash", "-e", "-o", "pipefail", "-c", finish["run"]],
-                            env=dict(
-                                os.environ,
-                                NEEDS_JSON=json.dumps(needs),
-                                PPU_IN_SCOPE=str(in_scope).lower(),
-                                BUILD_RESULT=build,
-                                SANITY_RESULT=sanity,
-                            ),
-                            capture_output=True,
-                            text=True,
-                            timeout=10,
-                        )
-                        allowed = {"success"} if in_scope else {"success", "skipped"}
-                        self.assertEqual(
-                            result.returncode == 0,
-                            build in allowed and sanity in allowed,
-                            result.stdout + result.stderr,
-                        )
+        for build, sanity, in_scope in itertools.product(
+            statuses, statuses, (True, False)
+        ):
+            with self.subTest(build=build, sanity=sanity, in_scope=in_scope):
+                needs = {
+                    name: {"result": "success"}
+                    for name in self.jobs["pr-test-ppu-finish"]["needs"]
+                }
+                needs["ppu-build"] = {"result": build}
+                needs["ppu-sanity"] = {"result": sanity}
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", finish["run"]],
+                    env=dict(
+                        os.environ,
+                        NEEDS_JSON=json.dumps(needs),
+                        PPU_IN_SCOPE=str(in_scope).lower(),
+                        BUILD_RESULT=build,
+                        SANITY_RESULT=sanity,
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                allowed = {"success"} if in_scope else {"success", "skipped"}
+                self.assertEqual(
+                    result.returncode == 0,
+                    build in allowed and sanity in allowed,
+                    result.stdout + result.stderr,
+                )
         for variable, job in (
             ("BUILD_RESULT", "ppu-build"),
             ("SANITY_RESULT", "ppu-sanity"),
