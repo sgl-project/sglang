@@ -45,6 +45,7 @@ class KernelBackend(str, Enum):
     CUTE_DSL = "cute_dsl"
     FLYDSL = "flydsl"  # FlyDSL MLIR compiler (device=HIP, gfx950)
     HELION = "helion"
+    TLX = "tlx"  # Triton Low-Level Extensions: facebookexperimental/triton, or Triton + the uTLX plugin
     KDA = "KDA"  # Kernel Design Agents generated implementation
     CAKE = "cake"  # Cake-generated implementation, distributed by FlashInfer
     PLUGIN = "plugin"  # out-of-tree kernel library (plugin_kernels)
@@ -158,7 +159,7 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
     (``min_cuda_arch`` / ``max_cuda_arch`` apply only when ``device == CUDA``).
 
     The device-only cases are so common that they are exposed as class constants
-    (``CapabilityRequirement.CUDA`` / ``.HIP`` / ``.MUSA`` / ``.NPU``);
+    (``CapabilityRequirement.CUDA`` / ``.HIP`` / ``.MUSA`` / ``.NPU`` / ``.CPU``);
     use :meth:`cuda` for an
     arch-bounded CUDA requirement (e.g. ``CapabilityRequirement.cuda(
     min_sm=(10, 0))`` for SM100+).
@@ -175,6 +176,7 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
     MUSA: ClassVar[CapabilityRequirement]
     NPU: ClassVar[CapabilityRequirement]
     MLU: ClassVar[CapabilityRequirement]
+    CPU: ClassVar[CapabilityRequirement]
 
     @classmethod
     def cuda(
@@ -202,6 +204,7 @@ CapabilityRequirement.HIP = CapabilityRequirement(device=DeviceType.HIP)
 CapabilityRequirement.MUSA = CapabilityRequirement(device=DeviceType.MUSA)
 CapabilityRequirement.NPU = CapabilityRequirement(device=DeviceType.NPU)
 CapabilityRequirement.MLU = CapabilityRequirement(device=DeviceType.MLU)
+CapabilityRequirement.CPU = CapabilityRequirement(device=DeviceType.CPU)
 
 CUDA_ONLY: FrozenSet[CapabilityRequirement] = frozenset({CapabilityRequirement.CUDA})
 

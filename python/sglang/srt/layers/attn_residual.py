@@ -24,9 +24,10 @@ import triton.language as tl
 
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.models.utils import bind_or_assign
-from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.layers.utils.common import bind_or_assign
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
 
+_is_gfx95 = is_gfx95_supported()
 _BLOCK_H: int = 1024  # H = 7168 = 7 x 1024
 _SCORE_MAX_BLOCK_H: int = 8192  # one _score_kernel block spans H up to this
 _MAX_ROWS: int = 16  # next_pow2(8 + 1), K3 has <= 8 snapshots
@@ -228,9 +229,9 @@ def _mix_fused(
         return prefix_sum
     cw = get_cw(score_proj, score_norm)
     if is_npu():
-        from sgl_kernel_npu.kimi_k3.attn_residual import mix_fused
+        from sgl_kernel_npu.operators.hyper_conn import attn_res_mix_fused
 
-        return mix_fused(
+        return attn_res_mix_fused(
             prefix_sum,
             bank,
             nvb,
@@ -461,8 +462,12 @@ class AttnResidual:
         hidden_states: torch.Tensor,
         block_num: int,
         block_residual: Optional[torch.Tensor] = None,
+        *,
+        num_rows: Optional[int] = None,
     ) -> None:
         num_tokens, hidden_size = hidden_states.shape
+        if num_rows is not None:
+            num_tokens = num_rows
         # Frozen snapshot rows [T, NB, H]; raw tensor for PP transfer and the
         # legacy kernel path.
         self.block_residual = hidden_states.new_empty(
@@ -509,6 +514,11 @@ class AttnResidual:
                 "a read of every row after a write of this rank's slice of "
                 "them would aggregate stale snapshots"
             )
+        # gfx950: a read attn_residual_hip.gather_tail_read staged for this prefix
+        if _is_gfx95 and (staged := getattr(self, "staged", None)) is not None:
+            read = staged.take(self, hidden_states, prefix_sum, score_proj, rows, write)
+            if read is not None:
+                return read
         nvb = self.num_valid_blocks
         # Layer 0 attention side: nothing banked yet
         if nvb == 0:
@@ -558,6 +568,37 @@ class AttnResidual:
         elif write:
             self.write(prefix, rows)
         return normed, prefix
+
+    def forward_all_reduce(
+        self,
+        hidden_states: torch.Tensor,
+        prefix_sum: Optional[torch.Tensor],
+        score_proj: ReplicatedLinear,
+        score_norm: RMSNorm,
+        out_norm: RMSNorm,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """Fuse o_proj's TP all-reduce, the pending prefix add and aggregation
+        over every row (no bank write)."""
+        if self.written_on_slice:
+            raise RuntimeError(
+                "a read of every row after a write of this rank's slice of "
+                "them would aggregate stale snapshots"
+            )
+        nvb = self.num_valid_blocks
+        if nvb == 0 or self.block_residual.shape[0] != hidden_states.shape[0]:
+            return None
+        assert score_norm.variance_epsilon == out_norm.variance_epsilon
+        from sglang.srt.layers.communication import k3_ar_fusion
+
+        return k3_ar_fusion.attn_res_all_reduce(
+            hidden_states,
+            prefix_sum,
+            self.block_residual,
+            get_cw(score_proj, score_norm, dtype=torch.bfloat16),
+            out_norm.weight,
+            nvb,
+            score_norm.variance_epsilon,
+        )
 
     def forward_sp_all_gather(
         self,
