@@ -100,7 +100,10 @@ CANDIDATES = {
 
 
 # What a decode runner reads its batch sizes from (get_exec().graph.cuda_graph_config).
-GRAPH_CONFIG = types.SimpleNamespace(decode=types.SimpleNamespace(bs=[1, 2, 4, 8]))
+GRAPH_CONFIG = types.SimpleNamespace(
+    decode=types.SimpleNamespace(bs=[1, 2, 4, 8]),
+    prefill=types.SimpleNamespace(bs=[64, 128, 256]),
+)
 
 
 class Runner:
@@ -307,8 +310,10 @@ def rank_main(rank, root):
             assert runner.replay(x).item() == 7
             back = json.loads(fhr.restore_forward(scheduler))
             assert back["decode_bs"] == [1, 8] and runner.replay(x).item() == 6
-            with case.assertRaisesRegex(RuntimeError, "some of the launch batch sizes"):
+            with case.assertRaisesRegex(RuntimeError, "some of the launch sizes"):
                 fhr.set_recapture_shapes(scheduler, decode_bs=[16])
+            with case.assertRaisesRegex(RuntimeError, "captures no prefill graphs"):
+                fhr.set_recapture_shapes(scheduler, prefill_tokens=[64])
             with case.assertRaisesRegex(RuntimeError, "ranks disagree"):
                 fhr.set_recapture_shapes(scheduler, decode_bs=[1] if rank else [8])
             load(scheduler, "plain")
@@ -472,6 +477,35 @@ class TestForwardHotReload(unittest.TestCase):
         ):
             fhr._recapture(runner, prefill_backend="breakable")
         self.assertEqual(events, ["copy-in", "breakable", "registered again"])
+
+    def test_recapture_shapes_apply_only_during_the_capture(self):
+        config = types.SimpleNamespace(
+            decode=types.SimpleNamespace(bs=[1, 2, 4, 8]),
+            prefill=types.SimpleNamespace(bs=[64, 128, 256]),
+        )
+        seen = []
+        runner = types.SimpleNamespace(
+            prefill_cuda_graph_runner=None, eager_runner=None
+        )
+        with (
+            patch.object(fhr, "_graph_config", return_value=config),
+            patch.object(
+                fhr,
+                "recapture_prefill_and_decode",
+                lambda runner, expected_backend: seen.append(
+                    (list(config.prefill.bs), list(config.decode.bs))
+                ),
+            ),
+        ):
+            fhr._recapture(
+                runner,
+                prefill_backend="breakable",
+                decode_bs=[1, 8],
+                prefill_tokens=[128],
+            )
+        self.assertEqual(seen, [([128], [1, 8])])
+        self.assertEqual(config.prefill.bs, [64, 128, 256])
+        self.assertEqual(config.decode.bs, [1, 2, 4, 8])
 
 
 if __name__ == "__main__":
