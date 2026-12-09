@@ -17,10 +17,10 @@ def _dflash_ring_block_locs_kernel(
     block_size,
     rows_per_req,
     dcp_size,
+    commit_lens_ptr,
+    span,
     BLOCK: tl.constexpr,
-    commit_lens_ptr=None,
-    span=0,
-    HAS_KEEP: tl.constexpr = False,
+    HAS_KEEP: tl.constexpr,
 ):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < num_tokens
@@ -90,9 +90,9 @@ def dflash_ring_block_locs(
         int(block_size),
         int(rows_per_req),
         int(dcp_size),
+        commit_lens,
+        int(span),
         BLOCK=block,
-        commit_lens_ptr=commit_lens,
-        span=int(span),
         HAS_KEEP=commit_lens is not None,
         num_warps=1 if block <= 128 else 4,
     )
