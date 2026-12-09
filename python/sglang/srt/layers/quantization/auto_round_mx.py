@@ -8,6 +8,7 @@ every MX kernel decision stays in the compressed-tensors path.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
 
 _MX_FORMATS = {"mxfp4-pack-quantized", "mxfp8-quantized"}
@@ -17,6 +18,41 @@ def _ct_target(target: str) -> str:
     if target.startswith("re:") or not any(char in target for char in "*+?^$()[]{}|\\"):
         return target
     return f"re:{target}"
+
+
+def _outside_blocks_target(block_names, quantized_overrides) -> Optional[str]:
+    """Ignore target for layers outside AutoRound's quantized blocks.
+
+    AutoRound leaves those layers (vision/audio towers, lm_head, ...) in the
+    original dtype and records only the quantized blocks. Runtime names may
+    keep or drop the multimodal wrapper prefix, so both forms are accepted.
+    """
+    from sglang.srt.layers.quantization.auto_round import (
+        _canonicalize_auto_round_layer_name,
+    )
+
+    if isinstance(block_names, str):
+        block_names = block_names.split(",")
+    blocks = sorted(
+        {
+            _canonicalize_auto_round_layer_name(name.strip())
+            for name in block_names or ()
+            if isinstance(name, str) and name.strip()
+        }
+    )
+    if not blocks:
+        return None
+    blocks += sorted(
+        _canonicalize_auto_round_layer_name(name)
+        for name in quantized_overrides
+        if not any(char in name for char in "*+?^$()[]{}|\\")
+    )
+    wrappers = (
+        r"(?:model\.language_model\.|language_model\.model\.|"
+        r"language_model\.|model\.)?"
+    )
+    alternatives = "|".join(re.escape(block) for block in blocks)
+    return f"re:^(?!{wrappers}(?:{alternatives})(?:\\.|$))"
 
 
 def is_compressed_tensors_mxfp(config: dict[str, Any]) -> bool:
@@ -129,12 +165,27 @@ def _from_native_mxfp_config(cls, config: dict[str, Any]):
         return group
 
     ignore = []
+    extra_config = config.get("extra_config") or {}
+    outside_blocks = _outside_blocks_target(
+        cls.get_from_keys_or(
+            config, ["block_name_to_quantize", "to_quant_block_names"], None
+        ),
+        [
+            target
+            for target, override in extra_config.items()
+            if int(override.get("bits", bits)) < 16
+            and str(override.get("data_type", "mx_fp")).lower()
+            not in {"float", "fp", "bf16"}
+        ],
+    )
+    if outside_blocks is not None:
+        ignore.append(outside_blocks)
     groups = {}
     default = scheme(bits)
     default["targets"] = ["Linear"]
     groups["group_0"] = default
     for index, (target, override) in enumerate(
-        (config.get("extra_config") or {}).items(), start=1
+        extra_config.items(), start=1
     ):
         override_bits = int(override.get("bits", bits))
         override_type = str(override.get("data_type", "mx_fp")).lower()

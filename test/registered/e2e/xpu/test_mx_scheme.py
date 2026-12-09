@@ -28,6 +28,9 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensor
     MXFP8_GROUP_SIZE,
     dequant_mxfp8_weight,
 )
+from sglang.srt.layers.quantization.compressed_tensors.utils import (
+    should_ignore_layer,
+)
 from sglang.srt.layers.quantization.mxfp4 import _dequant_mxfp4_to_bf16_torch
 from sglang.srt.model_loader.weight_utils import resolve_expert_param_name
 from sglang.test.ci.ci_register import register_xpu_ci
@@ -110,6 +113,21 @@ class TestAutoRoundMXConfig(unittest.TestCase):
         self.assertIs(type(ar_method), type(ct_method))
         self.assertIsInstance(ar_layer.scheme, CompressedTensorsW4A16Mxfp4MoE)
         self.assertFalse(ar_layer.scheme.has_input_global_scale)
+
+    def test_layers_outside_quantized_blocks_stay_unquantized(self):
+        raw = _auto_round_mx_config(
+            extra_config={"mtp.0.eh_proj": {"bits": 4, "data_type": "mx_fp"}}
+        )
+        raw["block_name_to_quantize"] = ["model.language_model.layers"]
+        ignore = AutoRoundConfig.from_config(raw).mx_delegate.ignore
+        for name in (
+            "model.layers.0.mlp.experts",
+            "model.language_model.layers.3.self_attn.qkv_proj",
+            "mtp.0.eh_proj",
+        ):
+            self.assertFalse(should_ignore_layer(name, ignore), name)
+        for name in ("visual.blocks.0.attn.qkv", "lm_head", "mtp.0.e_proj"):
+            self.assertTrue(should_ignore_layer(name, ignore), name)
 
     def test_bf16_override_becomes_a_compressed_tensors_ignore(self):
         config = AutoRoundConfig.from_config(
