@@ -184,13 +184,17 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
         ),
     )
 
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
     # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
-    # EAGLE/NEXTN to FROZEN_KV_MTP.
+    # EAGLE/NEXTN to FROZEN_KV_MTP. A registered algorithm opts in itself.
     if (
         cfg.disaggregation_mode == "decode"
         and cfg.disaggregation_decode_enable_radix_cache
-        and cfg.speculative_algorithm
-        not in (None, "DFLASH", "DSPARK", "EAGLE", "EAGLE3")
+        and cfg.speculative_algorithm is not None
+        and not SpeculativeAlgorithm.from_string(
+            cfg.speculative_algorithm
+        ).supports_decode_radix_cache()
     ):
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache is incompatible "

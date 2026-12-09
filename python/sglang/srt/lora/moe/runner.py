@@ -197,7 +197,7 @@ class MoeLoraRunner:
         config = base_layer.moe_runner_config
         activation = ActivationFn.parse(config.activation)
         vendor = resolve_vendor(
-            family, get_moe_runner_backend().value.removeprefix("lora_")
+            family, get_moe_runner_backend().value.removeprefix("lora_"), base_layer
         )
         plans = {}
         base_rows = _BASE_ONLY_ROWS.values()
@@ -877,6 +877,7 @@ class MoeLoraRunner:
                 device=act_out.device,
                 compute=base,
                 side=down_a,
+                compute_first=provider.down_gemm_first,
             )
             if plan.down_b_into_base:
                 down_b_into_base(down_out)
@@ -893,6 +894,7 @@ class MoeLoraRunner:
                 device=act_out.device,
                 compute=base,
                 side=down_a_b,
+                compute_first=provider.down_gemm_first,
             )
 
         return down_out, state.rank, state.delta
