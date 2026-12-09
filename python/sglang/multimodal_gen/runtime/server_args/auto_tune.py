@@ -8,6 +8,9 @@ import os
 from typing import TYPE_CHECKING
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
+    DiffusersGenericPipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
@@ -927,12 +930,18 @@ class ServerArgsAutoTuner:
         if sizes is None:
             return False
         unloaded = set(args.pipeline_config.unloaded_checkpoint_components(args))
+        # diffusers loads every component of the fallback pipeline in one dtype
+        fallback_dtype = (
+            resolve_precision(args, "dit", precision_attr="dit_precision")
+            if isinstance(args.pipeline_config, DiffusersGenericPipelineConfig)
+            else None
+        )
         weight_bytes = 0
         for name, (num_params, stored_bytes) in sizes.items():
             if name in unloaded:
                 continue
             # loaded in the component's configured precision, else as stored
-            dtype = resolve_component_precision(args, name)
+            dtype = fallback_dtype or resolve_component_precision(args, name)
             nbytes = num_params * dtype.itemsize if dtype is not None else stored_bytes
             # tensor parallelism shards the DiT's linear layers across the ranks
             weight_bytes += (
