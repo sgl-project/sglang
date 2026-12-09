@@ -73,7 +73,15 @@ from sglang.srt.layers.ple_host_table import (
     make_ple_file_rss_trimmer,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8_utils import (
+    Fp8LinearInput,
+    linear_input_num_rows,
+    quantize_per_token_fp8_activation,
+)
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.layers.quantization.quark.quark import (
+    accepts_prequantized_per_token_input,
+)
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -144,6 +152,42 @@ def _ple_table_is_fp8(
     return False
 
 
+def _prepare_shared_qsa_input(layer, hidden_states, forward_batch):
+    """Share only when both projections run on compatible BF16 input rows."""
+    if (
+        not layer.is_qsa
+        or not layer._qsa_shared_fp8_enabled
+        or torch.compiler.is_compiling()
+        or not isinstance(hidden_states, torch.Tensor)
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.ndim != 2
+        or hidden_states.shape[0] == 0
+        or not hidden_states.is_contiguous()
+    ):
+        return hidden_states
+
+    if layer._qsa_shared_fp8_ok is None:
+        # The first forward runs after the load-time weight transformations.
+        from sglang.srt.runtime_context import get_lora
+
+        lora = get_lora()
+        layer._qsa_shared_fp8_ok = (
+            not (lora.enable_lora or lora.lora_paths)
+            and accepts_prequantized_per_token_input(layer.qkv_proj)
+            and accepts_prequantized_per_token_input(layer.indexer.index_qk_proj)
+        )
+    if not layer._qsa_shared_fp8_ok:
+        return hidden_states
+
+    from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
+
+    backend = resolve_qsa_sparse_backend(get_attn_backend())
+    should_reuse = getattr(backend, "should_reuse_mtp_sparse_indices", None)
+    if should_reuse is not None and should_reuse(forward_batch):
+        return hidden_states
+    return quantize_per_token_fp8_activation(hidden_states)
+
+
 @eager_on_graph(True)
 def _breakable_qsa_indexer(layer, hidden_states, positions, output):
     """Writes the top-k into ``output``, the caller's rows of the layer's bridge;
@@ -159,7 +203,8 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         # Separate buffers cost up to buckets * max_tokens * block_topk * 4B * QSA
         # layers. For 8 buckets / 16K tokens / topk512 / 12 layers: 3 GiB -> 384 MiB
         # shared. Graphs captured on a smaller bridge keep writing and reading it.
-        output = topk.new_empty((hidden_states.shape[0], topk.shape[1]))
+        num_tokens = linear_input_num_rows(hidden_states)
+        output = topk.new_empty((num_tokens, topk.shape[1]))
         layer._qsa_prefill_topk_bridges.insert(0, output)
     output.fill_(0)
     output[: topk.shape[0]].copy_(topk)
@@ -2079,6 +2124,8 @@ class Qwen4ExpAttentionDecoderLayer(
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
         self.is_qsa = is_qwen_qsa(config)
+        self._qsa_shared_fp8_enabled = envs.SGLANG_OPT_QWEN4_SHARED_ATTN_QUANT.get()
+        self._qsa_shared_fp8_ok = None
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
         self._qsa_prefill_topk_bridges: list = []
         if self.is_qsa:
@@ -2093,12 +2140,12 @@ class Qwen4ExpAttentionDecoderLayer(
 
     def _compute_qsa_topk_indices(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Fp8LinearInput,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
-            rows = hidden_states.shape[0]
+            rows = linear_input_num_rows(hidden_states)
             bridges = self._qsa_prefill_topk_bridges
             output = (
                 bridges[0][:rows] if bridges and bridges[0].shape[0] >= rows else None
@@ -2125,7 +2172,7 @@ class Qwen4ExpAttentionDecoderLayer(
 
     def _compute_qsa_topk_indices_eager(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Fp8LinearInput,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
@@ -2183,6 +2230,7 @@ class Qwen4ExpAttentionDecoderLayer(
             and hidden_states.shape[0] < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
         )
         attention_kwargs = {}
+        hidden_states = _prepare_shared_qsa_input(self, hidden_states, forward_batch)
         if overlap_indexer:
             # Safe to overlap: the indexer reads only hidden_states/positions,
             # and writes QSA-private pool buffers.
