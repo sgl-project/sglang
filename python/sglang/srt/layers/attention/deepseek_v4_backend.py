@@ -1528,6 +1528,9 @@ class DeepseekV4AttnBackend(
         # (_init_dspark_draft_swa_metadata_in_graph).
         self._dspark_draft_full_metadata: Dict[int, DSV4Metadata] = {}
         self._dspark_draft_swa_only_logged: set = set()
+        # The batch sizes whose draft graph was captured that way: their replays skip
+        # the out-of-graph prep (dspark_draft_replay_skips_prep).
+        self._dspark_draft_swa_only_bs: set = set()
         self.is_draft_runner = model_runner.is_draft_worker
         self._verify_mask = None
         self.cuda_graph_swa_out_cache_loc: Optional[torch.Tensor] = None
@@ -2644,6 +2647,18 @@ class DeepseekV4AttnBackend(
             and torch.cuda.is_current_stream_capturing()
         )
 
+    def dspark_draft_replay_skips_prep(self, bs: int) -> bool:
+        """Whether a DSpark draft graph replay at ``bs`` skips the out-of-graph prep: its
+        capture recorded the SWA-only metadata, which the graph rebuilds from the
+        replay's inputs (the write locations, page indices and lengths are all the
+        draft attention reads), so the prep would only refresh fields nothing reads.
+        Installs the capture's metadata in its place."""
+        if not self.is_dspark_draft or bs not in self._dspark_draft_swa_only_bs:
+            return False
+        self.forward_metadata = self._dspark_draft_full_metadata[bs]
+        self.tail_forward_metadata = None
+        return True
+
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         # DSpark draft capture: the SWA-only metadata on the warmup's full metadata
         # (no Raw -> Full rebuild, page tables, indexer or compressor metadata, which
@@ -2672,6 +2687,7 @@ class DeepseekV4AttnBackend(
         draft; the rest of the metadata stays the warmup's (its FlashMLA schedules were
         reset after the warmup, so the capture plans them again)."""
         metadata = self._dspark_draft_full_metadata[forward_batch.batch_size]
+        self._dspark_draft_swa_only_bs.add(forward_batch.batch_size)
         if forward_batch.batch_size not in self._dspark_draft_swa_only_logged:
             self._dspark_draft_swa_only_logged.add(forward_batch.batch_size)
             logger.info(

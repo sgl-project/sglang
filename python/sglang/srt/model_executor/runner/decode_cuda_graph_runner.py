@@ -1898,6 +1898,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     ) -> None:
         """The attention backend's out-of-graph metadata prep for this replay."""
         self._stage_verify_checkpoint_ids(forward_batch, bs)
+        if self.model_runner.is_draft_worker and raw_bs == bs:
+            skips = getattr(self.attn_backend, "dspark_draft_replay_skips_prep", None)
+            if skips is not None and skips(bs):
+                # A DSpark draft graph rebuilds its SWA-only metadata from the inputs.
+                return
         # Glue-graph fast path: pointer-stable prep (static buffers + pool
         # tensors only) is captured per key; guards keep every python-visible
         # branch inside the backends constant for that key.
