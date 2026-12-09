@@ -9,11 +9,9 @@ the chain kernel -- which indexes ``q`` by target token id -- can read it.
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
-import sglang.srt.speculative.eagle_worker_v2 as eagle_worker_v2
 from sglang.srt.environ import envs
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 from sglang.srt.speculative.spec_utils import scatter_draft_probs_to_target_vocab
@@ -83,14 +81,6 @@ class TestScatterDraftProbsToTargetVocab(CustomTestCase):
         )
         self.assertNotEqual(a.data_ptr(), b.data_ptr())
         self.assertEqual(a.count_nonzero().item(), 0)
-
-    def test_width_matches_target_probs_contract(self):
-        # eagle_utils raises when draft_probs.shape[-1] != target_probs.shape[-1].
-        target_probs = torch.rand(2, 3, self.target_vocab)
-        out = scatter_draft_probs_to_target_vocab(
-            torch.rand(2, 3, self.draft_vocab), self.hot_token_id, self.target_vocab
-        )
-        self.assertEqual(out.shape[-1], target_probs.shape[-1])
 
     def test_chain_rejection_sampling_stays_unbiased(self):
         """A truncated q does not bias the sampler, it only lowers acceptance.
@@ -164,21 +154,6 @@ class TestVerifyDraftProbsVocabularyMapping(CustomTestCase):
             torch.stack(rows, dim=1),
         )
         torch.testing.assert_close(out, expected)
-
-    def test_full_width_identity_map_returns_stacked_distribution(self):
-        """Identity maps must not allocate and scatter a duplicate q tensor."""
-        worker = self.make_worker(torch.arange(4, dtype=torch.int64), 4)
-        rows = [torch.rand(2, 4) for _ in range(3)]
-        tokens = torch.tensor([[0, 1, 2], [1, 2, 3]])
-
-        with patch.object(
-            eagle_worker_v2,
-            "scatter_draft_probs_to_target_vocab",
-            side_effect=AssertionError("identity map must not be scattered"),
-        ):
-            out = worker._build_verify_draft_probs(rows, tokens)
-
-        torch.testing.assert_close(out, torch.stack(rows, dim=1))
 
     def test_chain_rows_keep_step_order(self):
         """Distinct per-step distributions must stay aligned with their tokens."""

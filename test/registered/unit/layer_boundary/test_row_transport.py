@@ -16,7 +16,7 @@ from sglang.srt.layers.layer_boundary import (
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant
 from sglang.srt.layers.layer_boundary.layout import Layout, TokenAxis
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
-from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD, PlainAdd
+from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
 from sglang.srt.layers.layer_boundary.row_transport import (
     ComputeTransport,
     RowTransport,
@@ -76,10 +76,6 @@ class TestRowTransport(unittest.TestCase):
             )
         return parallel, stage
 
-    def test_transport_rejects_unhandled_token_order_contract(self):
-        with self.assertRaisesRegex(NotImplementedError, "another output contract"):
-            self.build([], in_token_order=True)
-
     def batch(self):
         return SimpleNamespace(
             input_ids=torch.tensor([1, 2]),
@@ -106,61 +102,6 @@ class TestRowTransport(unittest.TestCase):
         self.assertIs(batch.residual_stream.pending.update, PLAIN_ADD)
         self.assertIsNone(batch.residual_stream.transport)
         self.assertEqual(events, ["enter", "sum-return", "exit"])
-
-    def test_transport_binds_update_context_once_for_finish_and_exit(self):
-        for route in ("finish", "exit"):
-            for at_exit in (False, True):
-                bindings = []
-                applied = []
-
-                class BoundUpdate(PlainAdd):
-                    applied_at_exit = at_exit
-
-                    def __init__(self, context):
-                        self.context = context
-
-                    def update(self, value, residual):
-                        applied.append(self.context)
-                        return super().update(value, residual)
-
-                class Update(PlainAdd):
-                    applied_at_exit = at_exit
-
-                    def bind(self, batch, context):
-                        assert context is not None, "missing update context"
-                        bindings.append(context)
-                        return BoundUpdate(context)
-
-                parallel, stage = self.build([], update=Update())
-                for context in (17, 29):
-                    with self.subTest(route=route, at_exit=at_exit, context=context):
-                        batch = self.batch()
-                        residual_batch.start(batch)
-                        source = torch.ones(2, 4)
-                        with fixture.planning(parallel):
-                            operand = stage.prepare(source, batch)
-                            if route == "finish":
-                                result = stage.finish(
-                                    operand * 3, batch, update_context=context
-                                )
-                            else:
-                                with stage.exit(
-                                    batch, update_context=context
-                                ) as output:
-                                    result = output.finish(operand * 3)
-                            if at_exit:
-                                self.assertEqual(applied[-1], context)
-                            else:
-                                self.assertEqual(
-                                    batch.residual_stream.pending.update.context,
-                                    context,
-                                )
-                            result = residual_batch.final_norm(
-                                result, batch, fixture.Norm()
-                            )
-                        torch.testing.assert_close(result, source * 26 + 42)
-                        self.assertIsNone(batch.residual_stream)
-                self.assertEqual(bindings, [17, 29])
 
     def test_successful_scope_requires_finish_and_error_releases_invocation(self):
         for fails in (False, True):

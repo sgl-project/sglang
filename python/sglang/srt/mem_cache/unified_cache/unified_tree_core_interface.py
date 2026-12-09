@@ -133,7 +133,7 @@ class InsertStepResult(msgspec.Struct, frozen=True):
 if TYPE_CHECKING:
     import torch
 
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import (
         DecLockRefParams,
         DecLockRefResult,

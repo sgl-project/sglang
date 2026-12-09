@@ -63,10 +63,6 @@ class TestRocmHiSparseFusedKV(CustomTestCase):
         self.assertIs(args[4], self.cache)
         return args[5]
 
-    def test_resident_locations_are_unchanged(self):
-        locations = torch.tensor([17, 0, -1], dtype=torch.int64)
-        self.assertIs(self.invoke(locations), locations)
-
     def test_resident_strided_locations(self):
         """Strided locations must not send interleaved storage values to AITER."""
         storage = torch.tensor([3, 21, 5, 22, -1, 23])

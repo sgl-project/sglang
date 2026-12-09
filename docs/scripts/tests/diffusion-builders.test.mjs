@@ -590,3 +590,30 @@ test("structured prompts and realtime protocols remain model-specific", () => {
   assert.equal(body(sana).diffusers_kwargs.action, "w-80,wl-80,l-80,wj-80");
   assert.ok(resolve(sana, { checkpoint: "dense", mode: "realtime" }).builder.errors.length);
 });
+
+test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating, and quoted paths", async () => {
+  const page = readFileSync(join(docs, "cookbook/vla/GensPI/Motubrain-2.0.mdx"), "utf8")
+  assert.match(page, /<DiffusionModelTags\s+tags=\{\[/)
+  assert.ok(page.indexOf("## 1. Quick start") < page.indexOf("<Deployment config={config} />"))
+  assert.ok(page.indexOf("<Deployment config={config} />") < page.indexOf("## 2. Model capabilities"))
+  const src = readFileSync(join(docs, "src/snippets/configs/GensPI/motubrain2.jsx"), "utf8")
+  const { config: mb } = await import("data:text/javascript," + encodeURIComponent(src))
+  for (const [key, bounds] of Object.entries(mb.commandBuilder.resource.limits)) {
+    if (bounds.disabledWhen?.(selection(mb, { weights: "base" }))) {
+      assert.equal(bounds.disabledValue, 1, `missing disabledValue on ${key}`)
+    }
+  }
+  const bf16 = resolve(mb, { weights: "base", precision: "native", source: "hub" })
+  assert.deepEqual(bf16.builder.errors, [])
+  assert.equal(bf16.verified, false)
+  assert.ok(!bf16.flags.includes("--mxfp8"))
+  assert.ok(bf16.flags.includes("--pipeline-config-path '{{PIPELINE_CONFIG}}'"))
+  const localMxfp8 = resolve(mb, { weights: "piper", precision: "mxfp8", source: "local" })
+  assert.deepEqual(localMxfp8.builder.errors, [])
+  assert.ok(localMxfp8.flags.includes("--model-path '{{LOCAL_MODEL_PATH}}'"))
+  assert.ok(localMxfp8.flags.includes("--mxfp8"))
+  assert.ok(resolve(mb, { precision: "mxfp8", source: "hub" }).builder.errors.length > 0)
+  const precisionOpt = mb.overlayDims.find((d) => d.id === "precision").options.find((o) => o.id === "mxfp8")
+  assert.equal(precisionOpt.disabled(selection(mb, { source: "hub" })), true)
+  assert.equal(precisionOpt.disabled(selection(mb, { source: "local" })), false)
+})

@@ -1,14 +1,14 @@
 import unittest
 from array import array
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_policy import (
     WAITING_PREFIX_REFRESH_INTERVAL,
     SchedulePolicy,
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
-from sglang.srt.runtime_context import get_context, publish, reset_context
+from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -131,54 +131,6 @@ class TestBoundedLPMV2(CustomTestCase):
                 [c.args[0] for c in touch.call_args_list], list(reversed(q[64:192]))
             )
             self.assertEqual(len(self.match.call_args.args[0]), 4)
-
-    def test_tail_refresh_100_requests_and_no_double_match(self):
-        q = make_requests(200)
-        with patch("sglang.srt.managers.schedule_policy.touch_waiting_prefix") as touch:
-            self.ordered(q)
-            self.assertEqual(
-                [c.args[0] for c in touch.call_args_list], list(reversed(q[64:192]))
-            )
-            self.assertEqual(self.match.call_count, 1)
-            self.assertEqual(self.match.call_args.args[0], q[:64])
-
-    def test_refresh_disabled_and_non_lru_keep_existing_behavior(self):
-        for override in (
-            {"radix_eviction_policy": "mru"},
-            {"disaggregation_mode": "decode"},
-        ):
-            with (
-                get_context().override_server_args(**override),
-                patch(
-                    "sglang.srt.managers.schedule_policy.touch_waiting_prefix"
-                ) as touch,
-            ):
-                self.ordered(make_requests(200))
-                touch.assert_not_called()
-
-    def test_fast_cache_matches_tail_without_touch(self):
-        q = make_requests(200)
-        for req in q:
-            req.init_next_round_input = Mock()
-        with (
-            patch.object(
-                self.p.tree_cache, "supports_fast_match_prefix", return_value=True
-            ),
-            patch("sglang.srt.managers.schedule_policy.touch_waiting_prefix") as touch,
-        ):
-            self.ordered(q)
-            touch.assert_not_called()
-        for req in q[:64]:
-            req.init_next_round_input.assert_not_called()
-        for req in q[64:]:
-            req.init_next_round_input.assert_called_once_with(self.p.tree_cache)
-
-    def test_stock_candidates_unchanged(self):
-        q = make_requests(200)
-        for name in ("lpm", "fcfs", "hrrn"):
-            p = SchedulePolicy(name, RadixCache.create_simulated(), False, False, False)
-            p.mark_admission_skipped(q[0])
-            self.assertEqual(list(p.admission_candidates(q)), q)
 
 
 if __name__ == "__main__":

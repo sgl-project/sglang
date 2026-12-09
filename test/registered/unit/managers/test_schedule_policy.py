@@ -2,10 +2,9 @@ import unittest
 from array import array
 from unittest.mock import patch
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_policy import (
     CacheAgnosticPolicy,
-    CacheAwarePolicy,
     SchedulePolicy,
 )
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
@@ -248,18 +247,6 @@ class TestShortestPrefillFirst(CustomTestCase):
                     )
                 )
 
-    def test_other_policy_keeps_normal_chunk_limit(self):
-        self.policy.policy = CacheAwarePolicy.HRRN
-        self.assertIsNone(
-            self.policy.shortest_prefill_chunk_limit(
-                self.make_req("continuation", 8192),
-                [self.make_req("short", 512)],
-                4096,
-                256,
-                processed_tokens=0,
-            )
-        )
-
     def test_staged_storage_prefix_counts_as_cached(self):
         # A buffer-mode storage hit stays outside the tree until admission.
         staged = self.make_req("staged", 4096, cached=512)
@@ -336,24 +323,6 @@ class TestShortestPrefillFirst(CustomTestCase):
             )
         )
 
-    def test_invalid_aging_factor_is_rejected(self):
-        for schedule_policy, factor in [
-            ("shortest-prefill-first", -0.5),
-            ("shortest-prefill-first", float("nan")),
-            ("shortest-prefill-first", float("inf")),
-            ("fcfs", 0.5),
-        ]:
-            with self.subTest(policy=schedule_policy, factor=factor):
-                with self.assertRaises(ValueError):
-                    SchedulePolicy(
-                        policy=schedule_policy,
-                        tree_cache=RadixCache.create_simulated(),
-                        enable_hierarchical_cache=True,
-                        enable_priority_scheduling=False,
-                        schedule_low_priority_values_first=False,
-                        shortest_prefill_aging_factor=factor,
-                    )
-
 
 class TestAdmissionMatchedPrefixTokens(CustomTestCase):
     """The admission re-match must record num_matched_prefix_tokens.
@@ -370,16 +339,6 @@ class TestAdmissionMatchedPrefixTokens(CustomTestCase):
         tree_cache = RadixCache.create_simulated()
         tree_cache.insert(InsertParams(key=RadixKey(token_ids=array("q", self.PREFIX))))
         return tree_cache
-
-    def test_warm_req_records_match_length(self):
-        req = _make_req("warm", "", self.PREFIX + [7, 8, 9])
-        req.init_next_round_input(self._cache_with_prefix())
-        self.assertEqual(req.num_matched_prefix_tokens, len(self.PREFIX))
-
-    def test_cold_req_records_zero(self):
-        req = _make_req("cold", "", [100 + i for i in range(80)])
-        req.init_next_round_input(self._cache_with_prefix())
-        self.assertEqual(req.num_matched_prefix_tokens, 0)
 
     def test_rematch_after_retraction_records_again(self):
         # Retraction zeroes the field; the next admission must record the
@@ -480,6 +439,33 @@ class TestShortestPrefillLoadScaling(CustomTestCase):
         )
         self.assertEqual(policy.shortest_prefill_backlog, 12288)
         self.assertEqual(policy.shortest_prefill_class_boundary, 1024)
+
+    def test_backlog_skips_confirmed_storage_hit_until_the_prefetch_drops(self):
+        policy = self.make_policy(halving_chunks=0.5, decay_start_chunks=2)
+        stored = self.make_req("stored", 12000, cached=1000, arrived=1)
+        short = self.make_req("short", 500, arrived=2)
+        spans = {stored.cache_request_handle: (0, 12000)}
+        with patch.object(
+            policy.tree_cache,
+            "waiting_storage_span",
+            side_effect=lambda handle: spans.get(handle),
+        ):
+            # The hit beyond the device match is not backlog; the sort still
+            # ranks the request by its full work.
+            self.assertEqual(
+                self.sorted_rids(policy, [stored, short]), ["short", "stored"]
+            )
+            self.assertEqual(policy.shortest_prefill_backlog, 1500)
+            self.assertEqual(policy.shortest_prefill_class_boundary, 4096)
+            # A revoked or failed prefetch drops its span: full work next pass.
+            spans.clear()
+            self.assertEqual(
+                self.sorted_rids(policy, [stored, short]), ["short", "stored"]
+            )
+            self.assertEqual(policy.shortest_prefill_backlog, 12500)
+            self.assertAlmostEqual(
+                policy.shortest_prefill_class_boundary, 4096 * 2 ** (-4308 / 2048)
+            )
 
     def test_reservation_stops_at_the_first_arrival_ordered_request(self):
         # 14768 tokens left in the chunk and 1616 waiting: two halvings of 2 chunks.

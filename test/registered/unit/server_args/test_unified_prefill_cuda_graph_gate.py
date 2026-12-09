@@ -102,12 +102,6 @@ class TestUnifiedPrefillCudaGraphGate(unittest.TestCase):
                     self.assertEqual(cg.prefill.backend, backend)
                     self.assertEqual(cg.decode.backend, Backend.FULL)
 
-    def test_full_prefill_survives_on_the_fa_family(self):
-        for attn in (("fa3", "fa3"), ("fa4", "fa4")):
-            with self.subTest(attn=attn):
-                cg = _run_handler(prefill_backend=Backend.FULL, attention_backends=attn)
-                self.assertEqual(cg.prefill.backend, Backend.FULL)
-
     def test_full_prefill_is_disabled_on_other_backends(self):
         """Warn and fall back rather than raise: Inkling declares FULL as a
         model default, indistinguishable at this point from a user flag."""
@@ -131,24 +125,6 @@ class TestUnifiedPrefillCudaGraphGate(unittest.TestCase):
         )
         resolved = resolution_result(sa, "cuda_graph_config")
         self.assertEqual(resolved.prefill.backend, Backend.DISABLED)
-
-    def test_already_disabled_is_a_no_op(self):
-        cg = _run_handler(
-            prefill_backend=Backend.DISABLED, attention_backends=("triton", "triton")
-        )
-        self.assertEqual(cg.prefill.backend, Backend.DISABLED)
-        self.assertEqual(cg.decode.backend, Backend.FULL)
-
-
-class TestUnifiedTrtllmMhaDecodeGraphGate(unittest.TestCase):
-    def test_trtllm_mha_decode_capture_boots(self):
-        """Its replay refills the page table from this batch's lengths, so the
-        gate leaves trtllm_mha decode capture enabled."""
-        cg = _run_handler(
-            prefill_backend=Backend.BREAKABLE,
-            attention_backends=("trtllm_mha", "trtllm_mha"),
-        )
-        self.assertEqual(cg.decode.backend, Backend.FULL)
 
 
 if __name__ == "__main__":

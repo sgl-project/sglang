@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import patch
@@ -35,6 +36,7 @@ class _FakeAiterQuickAllReduce:
     """Stands in for aiter's QuickAllReduce dispatcher."""
 
     disabled = False
+    _fly_policy = object()
 
     def __init__(self, group=None, device=None):
         self.env_at_init = {key: os.environ.get(key) for key in _AITER_ENV}
@@ -111,6 +113,25 @@ def _make_uninitialized_quick_reduce() -> QuickAllReduce:
     return quick_reduce
 
 
+_IMPORT_ONCE_AITER_QR_SOURCE = """
+import os
+
+# Like aiter, read the codec once at import and again when a dispatcher is built.
+_CODEC_AT_IMPORT = os.environ.get("AITER_QUICK_REDUCE_QUANTIZATION")
+
+
+class QuickAllReduce:
+    def __init__(self, group=None, device=None):
+        self.disabled = _CODEC_AT_IMPORT is None or (
+            os.environ.get("AITER_QUICK_REDUCE_QUANTIZATION") is None
+        )
+        self.qr_max_size = 1024 * 1024 * 1024
+
+    def close(self):
+        pass
+"""
+
+
 class TestQuickAllReduceAiterDispatcher(CustomTestCase):
     def test_sglang_size_window_applies_before_the_dispatcher(self):
         """SGLang's INT4 size window still gates; aiter decides inside it."""
@@ -172,6 +193,29 @@ class TestQuickAllReduceAiterDispatcher(CustomTestCase):
         self.assertFalse(quick_reduce.disabled)
         self.assertIn("QuickAllReduce dispatcher", "\n".join(logs.output))
 
+    def test_init_logs_whether_flydsl_or_hip_serves(self):
+        """The switch alone does not mean FlyDSL runs: aiter can build its HIP kernel only."""
+        for fly_policy, level, text in (
+            (object(), "INFO", "uses aiter's FlyDSL kernels"),
+            (None, "WARNING", "uses aiter's HIP INT4 kernel"),
+        ):
+            with self.subTest(flydsl=fly_policy is not None):
+                dispatcher_cls = type(
+                    "Dispatcher",
+                    (_FakeAiterQuickAllReduce,),
+                    {"_fly_policy": fly_policy},
+                )
+                quick_reduce = _make_uninitialized_quick_reduce()
+                with (
+                    patch.dict(
+                        sys.modules, {_AITER_QR_MODULE: _aiter_module(dispatcher_cls)}
+                    ),
+                    self.assertLogs(level="INFO") as logs,
+                ):
+                    self.assertTrue(quick_reduce._init_flydsl_int4(0))
+                lines = [r.getMessage() for r in logs.records if r.levelname == level]
+                self.assertTrue(any(text in line for line in lines), logs.output)
+
     def test_missing_dispatcher_fails_at_init(self):
         """Opting in with an aiter that has no dispatcher fails loudly instead of using the HIP kernel."""
         quick_reduce = _make_uninitialized_quick_reduce()
@@ -205,6 +249,33 @@ class TestQuickAllReduceAiterDispatcher(CustomTestCase):
             self.assertFalse(quick_reduce._init_flydsl_int4(0))
         self.assertIsNone(quick_reduce._flydsl_int4)
         self.assertIn("dispatcher is disabled", "\n".join(logs.output))
+
+    def test_second_group_builds_its_dispatcher_after_aiter_is_imported(self):
+        """aiter reads its codec at import, so a later group must still find it set."""
+        with tempfile.TemporaryDirectory() as root:
+            package_dir = os.path.join(root, *_AITER_QR_MODULE.split(".")[:-1])
+            os.makedirs(package_dir)
+            for depth in range(1, 4):
+                package = os.path.join(root, *_AITER_QR_MODULE.split(".")[:depth])
+                open(os.path.join(package, "__init__.py"), "w").close()
+            with open(os.path.join(package_dir, "quick_all_reduce.py"), "w") as f:
+                f.write(_IMPORT_ONCE_AITER_QR_SOURCE)
+
+            with (
+                temp_set_env(**{key: None for key in _AITER_ENV}),
+                patch.dict(sys.modules),
+                patch.object(sys, "path", [root, *sys.path]),
+            ):
+                for name in [n for n in sys.modules if n.split(".")[0] == "aiter"]:
+                    del sys.modules[name]
+                for group in ("tp", "attention_tp"):
+                    with self.subTest(group=group):
+                        quick_reduce = _make_uninitialized_quick_reduce()
+                        self.assertTrue(quick_reduce._init_flydsl_int4(0))
+                        self.assertEqual(
+                            {key: os.environ.get(key) for key in _AITER_ENV},
+                            {key: None for key in _AITER_ENV},
+                        )
 
     def test_close_releases_the_dispatcher(self):
         dispatcher = _FakeAiterQuickAllReduce()

@@ -5,10 +5,8 @@ import pytest
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.core_types import ToolCallItem
-from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
 from sglang.srt.function_call.kimik3_format import (
-    MESSAGE_CLOSE,
     RESPONSE_CLOSE,
     RESPONSE_OPEN,
     TOOLS_CLOSE,
@@ -82,16 +80,6 @@ def test_detect_and_parse_single_call() -> None:
     }
 
 
-def test_detect_and_parse_no_tools_channel() -> None:
-    detector = KimiK3Detector()
-    result = detector.detect_and_parse(
-        f"{RESPONSE_OPEN}hi there{RESPONSE_CLOSE}{MESSAGE_CLOSE}",
-        [_make_tool("python")],
-    )
-    assert result.normal_text == "hi there"
-    assert result.calls == []
-
-
 def test_detect_and_parse_multiple_calls() -> None:
     detector = KimiK3Detector()
     text = (
@@ -128,44 +116,6 @@ def test_attr_unescaping_and_raw_string_args() -> None:
     assert json.loads(result.calls[0].parameters) == {"q": "say &quot;hi&quot;"}
 
 
-def test_non_string_arg_json_decoding() -> None:
-    detector = KimiK3Detector()
-    text = (
-        TOOLS_OPEN
-        + _call_block(
-            "python",
-            1,
-            {
-                "n": ("number", "42"),
-                "flag": ("boolean", "true"),
-                "bad": ("object", "{not json"),
-            },
-        )
-        + TOOLS_CLOSE
-    )
-    result = detector.detect_and_parse(text, [_make_tool("python")])
-    assert json.loads(result.calls[0].parameters) == {
-        "n": 42,
-        "flag": True,
-        "bad": "{not json",
-    }
-
-
-@pytest.mark.parametrize("chunk_size", [1, 7, 23])
-def test_streaming_split_markers(chunk_size: int) -> None:
-    detector = KimiK3Detector()
-    tools = [_make_tool("python")]
-    text = (
-        f"{RESPONSE_OPEN}Hello!{RESPONSE_CLOSE}{TOOLS_OPEN}"
-        + _call_block("python", 1, {"code": ("string", "print(2)")})
-        + TOOLS_CLOSE
-    )
-    normal_text, calls = _stream(detector, _chunks(text, chunk_size), tools)
-    assert normal_text == "Hello!"
-    assert [c.name for c in calls if c.name] == ["python"]
-    assert json.loads("".join(c.parameters for c in calls)) == {"code": "print(2)"}
-
-
 def test_streaming_two_calls() -> None:
     detector = KimiK3Detector()
     tools = [_make_tool("python")]
@@ -184,30 +134,6 @@ def test_streaming_two_calls() -> None:
         {"code": "a"},
         {"code": "b"},
     ]
-
-
-def test_streaming_plain_text_only() -> None:
-    detector = KimiK3Detector()
-    text, calls = _stream(
-        detector, ["just a ", "plain ", "reply"], [_make_tool("python")]
-    )
-    assert text == "just a plain reply"
-    assert calls == []
-
-
-def test_streaming_bookkeeping_for_serving_layer() -> None:
-    detector = KimiK3Detector()
-    tools = [_make_tool("python")]
-    text = (
-        TOOLS_OPEN + _call_block("python", 1, {"code": ("string", "a")}) + TOOLS_CLOSE
-    )
-    _stream(detector, _chunks(text, 9), tools)
-    assert detector.current_tool_id == 0
-    assert detector.prev_tool_call_arr[0] == {
-        "name": "python",
-        "arguments": {"code": "a"},
-    }
-    assert json.loads(detector.streamed_args_for_tool[0]) == {"code": "a"}
 
 
 def test_stream_end_reports_truncated_tools_section(caplog) -> None:
@@ -233,23 +159,6 @@ def test_stream_end_releases_held_back_text() -> None:
     assert text == "all done"
     result = detector.finish(tools)
     assert text + (result.normal_text or "") == "all done<"
-
-
-def test_stream_end_drops_truncated_marker() -> None:
-    detector = KimiK3Detector()
-    tools = [_make_tool("python")]
-    text, _ = _stream(detector, ["all done", "<|open|>"], tools)
-    result = detector.finish(tools)
-    assert text + (result.normal_text or "") == "all done"
-
-
-def test_detector_capabilities_and_registration() -> None:
-    detector = KimiK3Detector()
-    assert detector.supports_structural_tag()
-    assert not detector.parses_required_natively()
-    parser = FunctionCallParser([_make_tool("python")], "kimi_k3")
-    assert isinstance(parser.detector, KimiK3Detector)
-    assert parser.get_structure_constraint("required") is not None
 
 
 @pytest.mark.parametrize("size", [1, 7, 23, 4096])

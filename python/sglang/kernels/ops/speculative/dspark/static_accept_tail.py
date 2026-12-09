@@ -4,7 +4,7 @@
 Per row, from the target's argmax ids: the leading draft matches and the bonus
 (AcceptGreedy; ``bonus_parts`` replaces the bonus with the in-graph simulated
 bonus's per-split maxima reduced here),
-the simulated correct length override (build_accept_outs), commit / new seq lens and
+the simulated correct length override (build_chain_accept), commit / new seq lens and
 a zero cap trim (FinalizeAcceptLens), the output tokens (BuildOutTokens), and the
 gated commit lengths the static epilogue's draft-KV commit reads. Every output equals
 the separate ops' bit for bit. With a simulated length and ``bonus_parts`` the argmax

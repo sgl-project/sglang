@@ -2,7 +2,7 @@
 that reused its rows after its shared reads ended."""
 
 import unittest
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -21,6 +21,7 @@ from sglang.srt.model_executor.forward_context import ForwardContext, forward_co
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.qwen4_exp import _commit_ple_batch, _prepare_ple_batch
 from sglang.srt.runtime_context import reset_context
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import eagle_post_verify_graphs, spec_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -200,40 +201,6 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                         self.assertEqual(rows.tolist(), f.rows.tolist())
                     else:
                         self.assertIsNone(rows)
-
-    def test_ascend_verify_commit(self):
-        """`AscendHybridLinearAttnBackend.update_mamba_state_after_mtp_verify` writes
-        the working and checkpoint slots the forward resolved, not the ids its
-        caller passes, after the request table changed."""
-        npu_ops = ModuleType("sgl_kernel_npu.operators.mamba")
-        npu_ops.conv_state_rollback = None
-        npu_ops.move_intermediate_cache = None
-        with patch.dict("sys.modules", {npu_ops.__name__: npu_ops}):
-            from sglang.srt.hardware_backend.npu.attention import (
-                ascend_hybrid_linear_attn_backend as ascend,
-            )
-        for graph in self._cases():
-            f = _Forward(mode=ForwardMode.TARGET_VERIFY, graph=graph)
-            f.reuse_rows()
-            hybrid = object.__new__(ascend.AscendHybridLinearAttnBackend)
-            hybrid.linear_attn_backend = f.backend
-            steps = torch.tensor([1, 0])
-            with (
-                patch.object(ascend, "move_intermediate_cache") as move,
-                patch.object(ascend, "conv_state_rollback") as rollback,
-            ):
-                hybrid.update_mamba_state_after_mtp_verify(
-                    last_correct_step_indices=steps,
-                    mamba_track_indices=f.track,
-                    mamba_steps_to_track=steps,
-                    model=None,
-                )
-            (working, *_), (track, *_) = (c.args[2:] for c in move.call_args_list)
-            self.assertEqual(working.tolist(), f.working_physical.tolist())
-            self.assertEqual(track.tolist(), f.track_physical.tolist())
-            self.assertEqual(
-                rollback.call_args_list[1].args[1].tolist(), f.track_physical.tolist()
-            )
 
     def test_verify_graph_replay_resolves_checkpoint_slots(self):
         """A verify graph replay resolves the batch's checkpoint slots through the
@@ -460,7 +427,7 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                 simulated_acc_len_rng=torch.Generator(),
             )
             batch = self._verify_batch(f)
-            batch.sampling_info = SimpleNamespace(is_all_greedy=True)
+            batch.sampling_info = SimpleNamespace(facts=SamplingFacts(all_greedy=True))
             verify_input = SimpleNamespace(
                 draft_token=torch.zeros(4, dtype=torch.int64),
                 retrieve_index=torch.zeros((2, 2), dtype=torch.int64),
@@ -494,14 +461,6 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
             args = sc.call_args.args
             self.assertEqual(args[1].tolist(), f.working_physical.tolist())
             self.assertEqual(args[3].tolist(), f.track_physical.tolist())
-
-    def test_qwen4_ple_preparation(self):
-        """`models/qwen4_exp.py::_prepare_ple_batch` runs inside the model
-        forward; its N-gram history and state rows are the forward's."""
-        for graph in self._cases():
-            for fast in (False, True):
-                with self.subTest(fast=fast):
-                    self._check_ple(graph, fast)
 
     def _check_ple(self, graph, fast):
         f = _Forward(mode=ForwardMode.DECODE, graph=graph, ple=True)

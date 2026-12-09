@@ -8,6 +8,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.activation.inkling2_swiglu_quant_lowm_sm120 import (
+    nvfp4_swiglu_quant_bf16_lowm,
+)
 from sglang.kernels.ops.communication.inkling2_comm import (
     ROUTED_EXCHANGE_MIN_ROWS,
     all_reduce,
@@ -27,6 +30,10 @@ from sglang.kernels.ops.gemm.inkling2_linear import (
     linear_k_group_partials,
     uses_k_groups,
 )
+from sglang.kernels.ops.gemm.inkling2_moe_gemm_lowm_sm120 import (
+    mxfp8_expert_matmul_lowm,
+    nvfp4_expert_matmul_lowm_scaled,
+)
 from sglang.kernels.ops.gemm.inkling2_mxfp8 import (
     routed_expert_matmul as mxfp8_routed_matmul,
 )
@@ -39,6 +46,7 @@ from sglang.kernels.ops.gemm.inkling2_nvfp4 import (
 )
 from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
 from sglang.kernels.ops.moe import inkling2_experts_sm120 as experts_sm120
+from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120 as moe_lowm_sm120
 from sglang.kernels.ops.moe.inkling2_moe import (
     routed_partial,
     routed_rows,
@@ -93,6 +101,10 @@ def _capped_swiglu(gate_up, gammas, gate_cap, up_cap, offsets=None):
     return out.to(gate_up.dtype)
 
 
+def _has_forward_hooks(*modules):
+    return any(m._forward_hooks or m._forward_pre_hooks for m in modules)
+
+
 class RoutedOutput(NamedTuple):
     """Expert rows in routing order, all-reduced; combined by the consumer.
     top_k 0: rows are already combined per token (src2dst None)."""
@@ -123,11 +135,14 @@ class Inkling2Gate(nn.Module):
             "_one", torch.ones((), dtype=torch.float32), persistent=False
         )
 
-    def forward(self, x):
+    def partials(self, x):
+        """FP32 router split-K partials, [groups, tokens, experts]."""
         if uses_k_groups(x, self.weight):
-            partials = linear_k_group_partials(x.contiguous(), self.weight)
-        else:
-            partials = linear(x, self.weight, out_dtype=torch.float32)[None]
+            return linear_k_group_partials(x.contiguous(), self.weight)
+        return linear(x, self.weight, out_dtype=torch.float32)[None]
+
+    def forward(self, x):
+        partials = self.partials(x)
         if self.topk == 8:
             _, ids, weights = route_topk(
                 partials, self.bias, self.topk, self.route_scale, self._one
@@ -163,6 +178,9 @@ class Inkling2Experts(nn.Module):
             checkpoint_prefix + "w2_weight"
         )
         self._nvfp4_scale_shapes: dict[str, tuple[int, ...]] = {}
+        self.hip = get_platform().is_hip
+        # The ROCm path (uses_hip_path) loads quantized experts in MFMA order.
+        hip_path = self.uses_hip_path()
         for name, shape, dim, quantized in (
             (
                 "w13",
@@ -182,6 +200,12 @@ class Inkling2Experts(nn.Module):
                 quant_config is not None
                 and checkpoint_prefix + name + "_weight" in quant_config.nvfp4_weights
             )
+            weight_reorder = scale_reorder = None
+            if quantized and hip_path:
+                from sglang.srt.models.inkling_common import inkling2_moe_hip
+
+                weight_reorder, scale_reorder = inkling2_moe_hip.mfma_reorders(shape)
+                loader = partial(loader, reorder=weight_reorder)
             if nvfp4 and self.tp_size != 1:
                 raise ValueError(
                     "NVFP4 experts require expert parallelism so activation scales "
@@ -221,6 +245,8 @@ class Inkling2Experts(nn.Module):
                     loader = partial(
                         self._load_shard, dim=dim, checkpoint_shape=tuple(scale.shape)
                     )
+                if scale_reorder is not None:
+                    loader = partial(loader, reorder=scale_reorder)
                 set_weight_attrs(scale, {"weight_loader": loader})
             else:
                 self.register_buffer(name + "_scale", None, persistent=False)
@@ -247,6 +273,8 @@ class Inkling2Experts(nn.Module):
         self.multicast_combine = not platform.is_sm120
         self.output_sizes = {"w13": 2 * intermediate, "w2": config.hidden_size}
         self._marlin = {}
+        # identity src2dst of combined decode rows (Hopper Marlin and ROCm paths)
+        self._identity = None
         self.max_routed_ids = min(
             ROUTE_MAX_ROWS * config.num_experts_per_tok, ROUTE_MAX_IDS
         )
@@ -306,7 +334,9 @@ class Inkling2Experts(nn.Module):
                 return weight
         return torch.empty(shape, dtype=dtype)
 
-    def _load_shard(self, param, loaded, dim, expert_axis=True, checkpoint_shape=None):
+    def _load_shard(
+        self, param, loaded, dim, expert_axis=True, checkpoint_shape=None, reorder=None
+    ):
         # Reload in place: captured CUDA graphs hold the swizzled buffer address.
         swizzled = (
             checkpoint_shape is not None and tuple(param.shape) != checkpoint_shape
@@ -332,12 +362,24 @@ class Inkling2Experts(nn.Module):
         )
         if swizzled:
             param.data.copy_(swizzle_blockscale(target).flatten(1))
+        if reorder is not None:
+            # One expert at a time bounds the temporary.
+            for expert in param.data:
+                expert.copy_(reorder(expert[None])[0])
+            param.mfma_order = True
+
+    def in_mfma_order(self, name):
+        """Whether name's quantized weights and scales were loaded in MFMA order."""
+        weight, scale = getattr(self, name + "_weight"), getattr(self, name + "_scale")
+        order = getattr(weight, "mfma_order", False)
+        assert order == getattr(scale, "mfma_order", False), name
+        return order
 
     def _mega_covers(self, low, high):
         return self.mega is not None and (low > high or self.mega.min_tokens <= low)
 
     def prepare_routed_exchange(self):
-        if self.ep_size == 1 or self.use_marlin:
+        if self.ep_size == 1 or self.use_marlin or self.hip:
             return
         group, hidden = get_parallel().moe_ep_group, self.w2_weight.shape[1]
         routed_tokens = self.max_routed_ids // self.top_k
@@ -550,7 +592,12 @@ class Inkling2Experts(nn.Module):
     def swizzle_nvfp4_scales(self):
         """Convert freshly loaded NVFP4 block scales to the GEMM layout once (on Hopper
         and SM120 without the native path, repack NVFP4 and MXFP8 experts for
-        Marlin)."""
+        Marlin; ROCm keeps the checkpoint layout)."""
+        if self.hip:
+            from sglang.srt.models.inkling_common import inkling2_moe_hip
+
+            inkling2_moe_hip.prepare_experts(self)
+            return
         if self.native_sm120:
             self._prepare_sm120_scales()
             return
@@ -588,6 +635,10 @@ class Inkling2Experts(nn.Module):
                     )
                 scale.data = swizzle_blockscale(scale.data).flatten(1)
 
+    def uses_hip_path(self):
+        """Whether the experts (and Inkling2MoE's routing) run inkling2_moe_hip."""
+        return self.hip and self.quantize_w13 and self.quantize_w2
+
     def _prepare_sm120_scales(self):
         """SM120 GEMM layouts of the loaded weight scales: NVFP4 scales swizzled once
         (_load_shard re-swizzles reloads), MXFP8 scales packed for the CuTe GEMM and
@@ -610,6 +661,15 @@ class Inkling2Experts(nn.Module):
     def forward(self, x, weights, ids, combine=True):
         if x.shape[0] == 0:
             return x
+        if self.uses_hip_path():
+            from sglang.srt.models.inkling_common.inkling2_moe_hip import (
+                forward_experts,
+            )
+
+            return forward_experts(self, x, weights, ids, combine)
+        if self.hip:
+            # The other ROCm paths return combined rows; the layer wraps them.
+            combine = True
         if self.native_sm120:
             return self._forward_sm120(x, weights, ids, combine)
         if self._marlin:
@@ -624,14 +684,18 @@ class Inkling2Experts(nn.Module):
             )
         if self.mega is not None and self.mega.min_tokens <= x.shape[0]:
             return self._forward_mega(x, weights, ids, combine)
-        local = self.ep_size == 1 and self._routed_kernels is not None
-        if (self.ep_size > 1 or local) and ids.numel() <= self.max_routed_ids:
+        # ROCm: BF16 experts take the grouped Triton path below (no routed or
+        # prefill exchange, which are CUDA-only).
+        local = not self.hip and self.ep_size == 1 and self._routed_kernels is not None
+        if (local or (not self.hip and self.ep_size > 1)) and (
+            ids.numel() <= self.max_routed_ids
+        ):
             return self._forward_routed(x, weights, ids, combine)
         if local:
             return self._forward_prefill(x, weights, ids, None)
         exchange = (
             prefill_exchange(get_parallel().moe_ep_group, ids.numel(), x.shape[1])
-            if self.ep_size > 1 and x.dtype == torch.bfloat16
+            if not self.hip and self.ep_size > 1 and x.dtype == torch.bfloat16
             else None
         )
         if exchange is not None and self._routed_kernels is not None:
@@ -849,11 +913,77 @@ class Inkling2Experts(nn.Module):
             tokens,
         )
 
+    def _forward_sm120_lowm(self, x, ids, src2dst, dst2src, gammas, offsets, combine):
+        x_c = x.contiguous()
+        if self._routed_kernels == torch.uint8:
+            values, scales, amax = moe_lowm_sm120.nvfp4_quant_dedup_lowm(
+                x_c, ids, src2dst, offsets
+            )
+            gate_up = nvfp4_expert_matmul_lowm_scaled(
+                values,
+                scales,
+                self.w13_weight,
+                self.w13_scale,
+                offsets,
+                amax,
+                self.w13_amax,
+                self.w13_outer_scale_denominator,
+            )
+            values, scales, amax = nvfp4_swiglu_quant_bf16_lowm(
+                gate_up, gammas, offsets, self.gate_cap, self.up_cap
+            )
+            down = nvfp4_expert_matmul_lowm_scaled(
+                values,
+                scales,
+                self.w2_weight,
+                self.w2_scale,
+                offsets,
+                amax,
+                self.w2_amax,
+                self.w2_outer_scale_denominator,
+            )
+        elif not moe_lowm_sm120.can_use_lowm_mxfp8(x.shape[0]):
+            down = self._sm120_mxfp8(x_c, dst2src, gammas, offsets, 8)
+        else:
+            values, scales = experts_sm120.mxfp8_routed_quantize(
+                x=x_c, dst2src=dst2src, top_k=8, offsets=offsets
+            )
+            gate_up = mxfp8_expert_matmul_lowm(
+                values, scales, self.w13_weight, self.w13_scale, offsets
+            )
+            values, scales = experts_sm120.mxfp8_routed_swiglu_quantize(
+                acc=gate_up,
+                gammas=gammas,
+                offsets=offsets,
+                gate_cap=self.gate_cap,
+                up_cap=self.up_cap,
+            )
+            down = mxfp8_expert_matmul_lowm(
+                values, scales, self.w2_weight, self.w2_scale, offsets
+            )
+        if not combine:
+            return RoutedOutput(down, src2dst, 8)
+        return moe_lowm_sm120.moe_combine_bf16(down, src2dst, 8)
+
     def _forward_sm120(self, x, weights, ids, combine):
         """SM120 NVFP4 or MXFP8 experts on rows in expert order (single EP rank):
         routed quantization into the SM120 grouped GEMMs, then the per-token sum of
         the (scaled) rows."""
         tokens, top_k = ids.shape
+        if moe_lowm_sm120.can_use_lowm_moe(
+            tokens,
+            self.num_global_experts,
+            top_k,
+            x.shape[1],
+            self.output_sizes["w13"] // 2,
+            x.device,
+        ):
+            src2dst, dst2src, gammas, offsets = moe_lowm_sm120.route_metadata_lowm(
+                ids, weights, self.num_global_experts
+            )
+            return self._forward_sm120_lowm(
+                x, ids, src2dst, dst2src, gammas, offsets, combine
+            )
         src2dst, dst2src, gammas, offsets = self._sm120_route(ids, weights)
         if self._routed_kernels == torch.uint8:
             down, scales = self._sm120_nvfp4(
@@ -1231,6 +1361,37 @@ class Inkling2MoE(nn.Module):
         With total_tokens, x holds only local_input_rows(total_tokens, combine)."""
         if x.shape[0] == 0:
             return x
+        if self.experts.uses_hip_path():
+            from sglang.srt.models.inkling_common.inkling2_moe_hip import moe_forward
+
+            return moe_forward(self, x, combine)
+        if (
+            self.experts.native_sm120
+            and total_tokens is None
+            and get_parallel().moe_tp_size == 1
+            and x.shape[0] <= moe_lowm_sm120.LOWM_FUSED_ROUTE_MAX_TOKENS
+            and moe_lowm_sm120.can_use_lowm_moe(
+                x.shape[0],
+                self.experts.num_global_experts,
+                self.gate.topk,
+                x.shape[1],
+                self.experts.output_sizes["w13"] // 2,
+                x.device,
+            )
+            # The fused route calls neither module: keep their --forward-hooks.
+            and not _has_forward_hooks(self.gate, self.experts)
+        ):
+            ids, _, src2dst, dst2src, gammas, offsets = (
+                moe_lowm_sm120.route_topk_meta_lowm(
+                    self.gate.partials(x),
+                    self.gate.bias,
+                    self.gate.route_scale,
+                    self.gate._one,
+                )
+            )
+            return self.experts._forward_sm120_lowm(
+                x, ids, src2dst, dst2src, gammas, offsets, combine=combine
+            )
         weights, ids = self.gate(x)
         if total_tokens is not None:
             return self.experts._forward_mega(

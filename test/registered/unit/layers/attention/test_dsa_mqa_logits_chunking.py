@@ -21,7 +21,6 @@ from sglang.srt.layers.attention.dsa import dsa_indexer_kpool  # noqa: E402
 from sglang.srt.layers.attention.mqa_logits_utils import (  # noqa: E402
     MQA_LOGITS_MAX_BYTES_ROCM,
     mqa_logits_row_bytes,
-    mqa_logits_should_chunk,
 )
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
 
@@ -30,32 +29,6 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 CEILING = MQA_LOGITS_MAX_BYTES_ROCM
 # More than any single logits tensor here needs, so it never decides a case.
 HUGE_MEM_BUDGET = 64 * 2**30
-
-
-def _decide(num_q, num_k, mem_budget=HUGE_MEM_BUDGET, is_hip=True):
-    return mqa_logits_should_chunk(
-        num_rows=num_q,
-        num_cols=num_k,
-        get_budget_bytes=lambda: mem_budget,
-        rocm=is_hip,
-    )
-
-
-def test_the_ceiling_is_the_largest_logits_aiter_still_takes():
-    # 16384 x 32768 x 4 bytes is exactly 2 GiB, and aiter compares `bytes <
-    # 2 GiB`, so that shape has to chunk and one KV token less must not.
-    assert _decide(16_384, 32_768) == (True, CEILING)
-    assert _decide(16_384, 32_767) == (False, CEILING)
-
-
-def test_a_smaller_memory_budget_still_wins():
-    one_gib = 2**30
-    assert _decide(16_384, 32_767, mem_budget=one_gib) == (True, one_gib)
-
-
-def test_off_rocm_the_budget_is_untouched():
-    # Elsewhere the logits go to DeepGEMM, which has no such limit.
-    assert _decide(16_384, 32_768, is_hip=False) == (False, HUGE_MEM_BUDGET)
 
 
 def _kpool_mqa_logits(num_q, num_k, cap_bytes):

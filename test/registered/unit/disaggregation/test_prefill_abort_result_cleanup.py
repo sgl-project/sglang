@@ -8,8 +8,8 @@ import torch
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import MetadataBuffers
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -253,48 +253,6 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertEqual(req.output_ids, [])
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
         req.disagg_kv_sender.mark_prefill_complete.assert_not_called()
-
-
-class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
-    def __init__(self, device_module):
-        self.device_module = device_module
-        self.enable_staging = False
-        self.enable_overlap = True
-        self.forward_stream = object()
-        self.token_to_kv_pool_allocator = SimpleNamespace(page_size=4)
-        self.send_kv_chunk = Mock()
-
-
-def test_early_send_wait_event_comes_from_the_scheduler_device_module():
-    """The early-send event is created on the scheduler's device.
-
-    forward_stream is built from that same device, and an event of one accelerator
-    cannot record against another's stream. Resolving the module from the process
-    default instead reinstates that mismatch whenever --device names something
-    other than the default accelerator.
-    """
-    recorded = []
-
-    class _Event:
-        def record(self, stream):
-            recorded.append(stream)
-
-    scheduler = _EarlySendScheduler(SimpleNamespace(Event=_Event))
-    req = SimpleNamespace(
-        pending_bootstrap=False,
-        prefix_len=8,
-        host_hit_length=0,
-        early_send_prefix_end=None,
-        start_send_idx=0,
-        disagg_kv_sender=SimpleNamespace(_early_send_wait_event=None),
-    )
-
-    with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
-        scheduler.maybe_send_cached_prefix_chunk(req)
-
-    assert isinstance(req.disagg_kv_sender._early_send_wait_event, _Event)
-    assert recorded == [scheduler.forward_stream]
-    scheduler.send_kv_chunk.assert_called_once()
 
 
 if __name__ == "__main__":

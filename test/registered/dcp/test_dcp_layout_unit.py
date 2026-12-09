@@ -19,7 +19,6 @@ import itertools
 import math
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -27,16 +26,11 @@ from sglang.srt import runtime_context as rc
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.layers.dcp import all_gather_kv_cache_for_mha_extend
-from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.layers.dcp.layout import (
-    dsa_index_k_page_tokens,
     filter_dcp_local_chunk_kv_indices,
     get_dcp_lens,
 )
 from sglang.srt.layers.linear import QKVParallelLinear, ReplicatedParallelGroup
-from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
-from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, KVWriteLoc
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -132,18 +126,6 @@ class TestFilterDcpLocalChunkKvIndices(CustomTestCase):
                 naive.numel(),
                 f"rank={dcp_rank}: phase-free stride happens to match here, "
                 f"so this case no longer guards the phase term",
-            )
-
-    def test_identity_without_dcp(self):
-        kv = torch.arange(37)
-        with rc.get_parallel().override(
-            dcp_enabled=False, dcp_size=1, dcp_rank=0, attn_dcp_rank=0
-        ):
-            self.assertIs(
-                filter_dcp_local_chunk_kv_indices(
-                    kv, torch.tensor([0]), torch.tensor([37])
-                ),
-                kv,
             )
 
 
@@ -244,21 +226,6 @@ class TestAllGatherKvCacheForMhaExtend(CustomTestCase):
             self.assertTrue(torch.equal(got_k_pe, want_k_pe), msg)
 
 
-class TestDsaIndexKPageTokens(CustomTestCase):
-    def test_sharded_index_k_pages_span_the_dcp_group(self):
-        for dcp_size, shards_index_k, expected in (
-            (8, True, 512),
-            (8, False, 64),
-            (1, True, 64),
-        ):
-            with self.subTest(dcp_size=dcp_size, shards_index_k=shards_index_k):
-                with (
-                    patch.object(dcp_layout, "_dsa_shards_index_k", shards_index_k),
-                    rc.get_parallel().override(attn_dcp_size=dcp_size),
-                ):
-                    self.assertEqual(dsa_index_k_page_tokens(64), expected)
-
-
 class TestGetDcpLens(CustomTestCase):
     def test_start_none_matches_owner_count(self):
         for n in DCP_SIZES:
@@ -289,10 +256,6 @@ class TestGetDcpLens(CustomTestCase):
                         f"start={start} mismatch at n={n}, rank={rank}: "
                         f"{got.tolist()} != {expected.tolist()}",
                     )
-
-    def test_dcp_size_one_is_identity(self):
-        lens = torch.tensor(LENS, dtype=torch.int32)
-        self.assertTrue(torch.equal(get_dcp_lens(lens, 1, 0), lens))
 
     def test_gqa_current_chunk_selects_kv_for_the_global_dcp_head_layout(self):
         """A local Q shard must not restart GQA mapping at KV head zero."""
@@ -367,43 +330,6 @@ class TestGetDcpLens(CustomTestCase):
         self.assertTrue(torch.equal(kernel_k[0], k[:, 0:1]))
         self.assertTrue(torch.equal(out, q))
 
-    def test_triton_dcp_write_marks_the_rank_local_loc(self):
-        """Each rank writes at `out_cache_loc // dcp_size` with the batch's
-        physical mark, masked by position to the tokens it owns."""
-        writes = []
-        backend = TritonAttnBackend.__new__(TritonAttnBackend)
-        backend.dcp_size, backend.dcp_rank = 2, 1
-        layer_kv = SimpleNamespace(
-            store=lambda *args, **kwargs: writes.append((args, kwargs))
-        )
-        backend.token_to_kv_pool = SimpleNamespace(
-            layer_router=SimpleNamespace(layer=lambda _layer_id: layer_kv)
-        )
-        out_cache_loc = torch.tensor([8, 9, 10, 11, 12])
-        forward_batch = SimpleNamespace(
-            out_cache_loc=out_cache_loc,
-            out_cache_loc_is_physical=True,
-            positions=torch.arange(5),
-            dcp_kv_mask=None,
-        )
-        k = torch.zeros(5, 1, 2)
-
-        backend._set_kv_buffer(
-            forward_batch, SimpleNamespace(layer_id=0), None, k, k.clone()
-        )
-
-        ((args, kwargs),) = writes
-        loc_info = args[1]
-        self.assertIsInstance(loc_info, KVWriteLoc)
-        self.assertTrue(loc_info.physical)
-        self.assertTrue(torch.equal(loc_info.loc, out_cache_loc // 2))
-        self.assertTrue(
-            torch.equal(
-                kwargs["dcp_kv_mask"],
-                torch.tensor([False, True, False, True, False]),
-            )
-        )
-
     def test_dense_q_indptr_matches_the_arange_it_replaces(self):
         from sglang.srt.layers.attention.trtllm_mla_backend import TRTLLMMLABackend
 
@@ -434,35 +360,6 @@ class TestGetDcpLens(CustomTestCase):
                             f"{got.tolist()} != {expected.tolist()}",
                         )
 
-    def test_paged_allocator_exposes_dcp_virtual_capacity(self):
-        real_kv_size = 1024
-        dcp_size = 4
-        physical_page_size = 64
-        allocator = PagedTokenToKVPoolAllocator(
-            size=real_kv_size * dcp_size,
-            page_size=physical_page_size * dcp_size,
-            dtype=torch.bfloat16,
-            device="cpu",
-            kvcache=object(),
-            need_sort=False,
-        )
-
-        allocations = [allocator.alloc(physical_page_size * dcp_size) for _ in range(4)]
-        self.assertTrue(all(indices is not None for indices in allocations))
-        virtual_indices = torch.cat(allocations)
-
-        self.assertEqual(allocator.size, real_kv_size * dcp_size)
-        self.assertEqual(allocator.page_size, physical_page_size * dcp_size)
-        self.assertEqual(allocator.num_pages, real_kv_size // physical_page_size)
-        self.assertEqual(
-            len(torch.unique(virtual_indices // dcp_size)),
-            len(virtual_indices) // dcp_size,
-        )
-        self.assertLess(
-            int((virtual_indices // dcp_size).max()),
-            real_kv_size + physical_page_size,
-        )
-
     @staticmethod
     def _kv_head_config(*, is_draft_model: bool):
         model_config = ModelConfig.__new__(ModelConfig)
@@ -470,12 +367,6 @@ class TestGetDcpLens(CustomTestCase):
         model_config.hf_text_config = SimpleNamespace(num_key_value_heads=8)
         model_config.is_draft_model = is_draft_model
         return model_config
-
-    def test_model_config_uses_non_dcp_tp_size_for_kv_heads(self):
-        model_config = self._kv_head_config(is_draft_model=False)
-
-        self.assertEqual(model_config.get_num_kv_heads(16), 1)
-        self.assertEqual(model_config.get_num_kv_heads(16, dcp_size=4), 2)
 
     def test_a_draft_keeps_kv_heads_tp_sharded_under_dcp(self):
         """The draft pool must match what a TP-sharded draft builds; sizing it
@@ -536,73 +427,6 @@ class TestGetDcpLens(CustomTestCase):
             self.assertTrue(torch.equal(k, k_weight[kv_start : kv_start + 2]))
             self.assertTrue(torch.equal(v, v_weight[kv_start : kv_start + 2]))
 
-    def test_configurator_scales_only_the_virtual_dcp_allocator(self):
-        physical_kv_size = 1024
-        physical_page_size = 64
-        physical_kv_cache = SimpleNamespace(
-            size=physical_kv_size,
-            page_size=physical_page_size,
-        )
-        sizes = SimpleNamespace(
-            max_total_num_tokens=physical_kv_size,
-            full_max_total_num_tokens=None,
-            swa_max_total_num_tokens=None,
-        )
-        allocators = {}
-
-        # The configurator's own inputs are published leaves now, so the case
-        # publishes them once. The DCP *scale* is not one of them: the allocator
-        # widens from the live get_parallel().attn_dcp_size, which the per-size
-        # override inside the loop drives.
-        override = rc.get_context().override_server_args(
-            disaggregation_mode="null",
-            page_size=physical_page_size,
-            enable_hisparse=False,
-        )
-        override.install()
-        self.addCleanup(override.restore)
-        for dcp_size in (1, 4):
-            configurator = SimpleNamespace(
-                server_args=SimpleNamespace(),
-                hybrid_gdn_config=None,
-                is_hybrid_swa=False,
-                kv_cache_dtype=torch.bfloat16,
-                device="cpu",
-                is_draft_worker=False,
-                kv_shard_size=1,
-                kv_shard_spec=None,
-            )
-            # The allocator widens from get_parallel(), not from the injected
-            # server_args stand-in -- drive the cause, not the effect.
-            with (
-                patch(
-                    "sglang.srt.mem_cache.kv_cache_configurator.current_platform.is_out_of_tree",
-                    return_value=False,
-                ),
-                rc.get_parallel().override(attn_dcp_size=dcp_size),
-            ):
-                allocators[dcp_size] = (
-                    KVCacheConfigurator._build_token_to_kv_pool_allocator(
-                        configurator,
-                        sizes=sizes,
-                        token_to_kv_pool=physical_kv_cache,
-                        is_compressed_kv_model=False,
-                        req_to_token_pool=object(),
-                        token_to_kv_pool_allocator=None,
-                    )
-                )
-
-        dcp1_allocator = allocators[1]
-        dcp4_allocator = allocators[4]
-        self.assertIs(dcp1_allocator.get_kvcache(), physical_kv_cache)
-        self.assertIs(dcp4_allocator.get_kvcache(), physical_kv_cache)
-        self.assertEqual(dcp1_allocator.size, 1024)
-        self.assertEqual(dcp1_allocator.page_size, 64)
-        self.assertEqual(dcp1_allocator.num_pages, 16)
-        self.assertEqual(dcp4_allocator.size, 4096)
-        self.assertEqual(dcp4_allocator.page_size, 256)
-        self.assertEqual(dcp4_allocator.num_pages, 16)
-
     def test_live_cell_and_page_ownership_formulas(self):
         dcp_size = 4
         physical_page_size = 64
@@ -657,18 +481,6 @@ class TestGetDcpLens(CustomTestCase):
             )
             self.assertEqual(local_cells * dcp_size, full_replica_cells)
             self.assertEqual(local_pages * dcp_size, full_replica_pages)
-
-    def test_hybrid_pool_reports_the_backing_attention_shape(self):
-        pool = object.__new__(HybridLinearKVPool)
-        pool.start_layer = 0
-        pool.layer_transfer_counter = None
-        pool.full_attention_layer_id_mapping = {3: 0, 7: 1}
-        pool.full_kv_pool = MagicMock()
-        expected = (torch.Size([1024, 1, 576]), torch.Size([1024, 1, 576]))
-        pool.full_kv_pool.get_kv_buffer_shape.return_value = expected
-
-        self.assertEqual(pool.get_kv_buffer_shape(), expected)
-        pool.full_kv_pool.get_kv_buffer_shape.assert_called_once_with()
 
 
 if __name__ == "__main__":

@@ -122,7 +122,7 @@ jobs:
         timeout-minutes: 30
         uses: ./.ci-prefetch/.github/actions/prefetch-hf-models
         with:
-          hf-token: ${{ secrets.SGLANG_DIFFUSION_CI_HF_TOKEN || secrets.HF_TOKEN }}
+          hf-token: ${{ secrets.HF_TOKEN }}
           repo-ids: ${{ inputs.partition_plan != '' && join(fromJson(inputs.partition_plan).partitions[matrix.part].repo_ids, ' ') || steps.suite_models.outputs.repo_ids }}
 
       - name: Resolve runner_config
@@ -169,8 +169,8 @@ jobs:
         timeout-minutes: ${{ inputs.run_timeout_minutes }}
         env:
           # Never to pull_request_target runs: they carry PR code.
-          HF_TOKEN: ${{ github.event_name != 'pull_request_target' && (secrets.SGLANG_DIFFUSION_CI_HF_TOKEN || secrets.HF_TOKEN) || '' }}
-          HUGGING_FACE_HUB_TOKEN: ${{ github.event_name != 'pull_request_target' && (secrets.SGLANG_DIFFUSION_CI_HF_TOKEN || secrets.HF_TOKEN) || '' }}
+          HF_TOKEN: ${{ github.event_name != 'pull_request_target' && secrets.HF_TOKEN || '' }}
+          HUGGING_FACE_HUB_TOKEN: ${{ github.event_name != 'pull_request_target' && secrets.HF_TOKEN || '' }}
           RUNAI_STREAMER_MEMORY_LIMIT: 0
           # Finish independent files sharing a shard. The suite returns the first failure.
           DIFFUSION_CONTINUE_ON_ERROR: ${{ inputs.partition_plan != '' && 'true' || fromJson(inputs.caller_inputs).continue_on_error }}
@@ -179,6 +179,7 @@ jobs:
           DIFFUSION_PARTITION_ID: ${{ inputs.partition_plan != '' && format('{0}', matrix.part) || '' }}
           DIFFUSION_TOTAL_PARTITIONS: ${{ inputs.partition_plan != '' && format('{0}', fromJson(inputs.partition_plan).partition_count) || '' }}
           DIFFUSION_PARTITION_PLAN_JSON: ${{ inputs.partition_plan }}
+          GITHUB_JOB_URL: ${{ job.check_run_id && format('{0}/{1}/actions/runs/{2}/job/{3}', github.server_url, github.repository, github.run_id, job.check_run_id) || '' }}
           SGLANG_DIFFUSION_ARTIFACT_DIR: ${{ github.workspace }}/diffusion-failures
         run: |
           python3 test/run_suite.py \
@@ -198,6 +199,7 @@ jobs:
           retention-days: 7
 
       - name: Upload diffusion failure artifacts
+        id: failure_artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -205,6 +207,12 @@ jobs:
           path: diffusion-failures/
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Link diffusion diagnostics
+        if: always() && steps.failure_artifacts.outputs.artifact-url != ''
+        env:
+          ARTIFACT_URL: ${{ steps.failure_artifacts.outputs.artifact-url }}
+        run: echo "[Download diffusion diagnostics]($ARTIFACT_URL)" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: ./.github/actions/upload-cuda-coredumps
         if: failure()

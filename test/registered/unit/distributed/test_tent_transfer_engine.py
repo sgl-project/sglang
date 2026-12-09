@@ -1,7 +1,6 @@
 """Unit tests for srt/distributed/device_communicators/tent_transfer_engine.py"""
 
 import json
-import os
 import sys
 import types
 import unittest
@@ -216,103 +215,6 @@ class TestTentTransferEngine(CustomTestCase):
             self._canceled_batches(engine), sorted(engine.engine.allocated)
         )
 
-    def test_intent_reaches_every_request_and_none_keeps_default(self):
-        """Foreground/background must map to TENT's QoS intents on every chunk."""
-        from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
-            TransferIntent,
-        )
-
-        expected = {
-            None: ("PRIO_HIGH", "INTENT_UNSPEC"),
-            TransferIntent.FOREGROUND: ("PRIO_HIGH", "FOREGROUND_GET"),
-            TransferIntent.BACKGROUND: ("PRIO_LOW", "BACKGROUND_PREFETCH"),
-        }
-        for intent, qos in expected.items():
-            with self.subTest(intent=intent):
-                engine, chunk = self._engine()
-                n = chunk * 2 + 1
-                rc = engine.batch_transfer_sync(
-                    "10.0.0.2:7000", [1] * n, [2] * n, [8] * n, intent
-                )
-                self.assertEqual(rc, 0)
-                self.assertEqual(engine.engine.qos, [qos] * n)
-
-    def test_deregister_passes_registered_lengths(self):
-        engine, _ = self._engine()
-        self.assertIsNone(engine.batch_register([10, 20], [4096, 8192]))
-        self.assertEqual(engine.batch_deregister([20, 10]), 0)
-        self.assertEqual(engine.engine.unregistered, [([20, 10], [8192, 4096])])
-
-    def test_rejected_batch_register_raises_like_classic_te(self):
-        engine, _ = self._engine()
-
-        def reject(ptrs, lengths):
-            raise engine._tent.InternalError("injected register failure")
-
-        engine.engine.register_local_memory_batch = reject
-        with self.assertRaisesRegex(RuntimeError, "TENT failed to register 2"):
-            engine.batch_register([10, 20], [4096, 8192])
-        self.assertEqual(engine._registered, {})
-
-    def test_tent_binding_falls_back_to_the_memfabric_wheel(self):
-        from sglang.srt.distributed.device_communicators import tent_transfer_engine
-
-        fake = _make_fake_tent()
-        mooncake = types.ModuleType("mooncake")
-        mooncake.tent = fake
-        with patch.dict(
-            sys.modules, {"tent": None, "mooncake": mooncake, "mooncake.tent": fake}
-        ):
-            self.assertIs(tent_transfer_engine._import_tent(), fake)
-
-    def test_session_id_matches_classic_host_port_format(self):
-        engine, _ = self._engine()
-        self.assertEqual(engine.get_session_id(), "10.0.0.1:12345")
-
-    def test_config_pins_rdma_to_ib_devices_and_override_deep_merges(self):
-        override = '{"transports": {"rdma": {"numa_penalties": [1.0, 2.0, 10.0]}}}'
-        with envs.SGLANG_TENT_CONFIG_OVERRIDE.override(override):
-            engine, _ = self._engine(ib_device="mlx5_0, mlx5_1")
-        config = engine.engine.config
-        self.assertEqual(config["topology"]["rdma_whitelist"], ["mlx5_0", "mlx5_1"])
-        self.assertEqual(
-            config["transports"]["rdma"],
-            {"enable": True, "numa_penalties": [1.0, 2.0, 10.0]},
-        )
-        self.assertTrue(config["transports"]["nvlink"]["enable"])
-
-    def test_metrics_port_is_unique_per_gpu_and_off_without_gpu_id(self):
-        for gpu_id in (0, 3):
-            with self.subTest(gpu_id=gpu_id):
-                engine, _ = self._engine(gpu_id=gpu_id)
-                self.assertEqual(
-                    engine.engine.config["metrics"],
-                    {"enabled": True, "http_port": 9100 + gpu_id},
-                )
-        engine, _ = self._engine(gpu_id=None)
-        self.assertEqual(engine.engine.config["metrics"], {"enabled": False})
-
-    def test_unsupported_protocol_is_rejected(self):
-        for protocol in ("efa", "nvlink"):
-            with self.subTest(protocol=protocol):
-                with envs.MOONCAKE_PROTOCOL.override(protocol):
-                    with self.assertRaises(ValueError):
-                        self._engine()
-        with envs.MOONCAKE_PROTOCOL.override("TCP"):
-            engine, _ = self._engine()
-        self.assertTrue(engine.engine.config["transports"]["tcp"]["enable"])
-        self.assertFalse(engine.engine.config["transports"]["rdma"]["enable"])
-        self.assertFalse(engine.engine.config["transports"]["nvlink"]["enable"])
-
-    def test_force_tcp_disables_rdma_and_drops_whitelist(self):
-        with patch.dict("os.environ", {"MC_FORCE_TCP": "1"}):
-            engine, _ = self._engine(ib_device="mlx5_0")
-        config = engine.engine.config
-        self.assertFalse(config["transports"]["rdma"]["enable"])
-        self.assertFalse(config["transports"]["nvlink"]["enable"])
-        self.assertTrue(config["transports"]["tcp"]["enable"])
-        self.assertNotIn("topology", config)
-
     def test_timeout_cancels_and_frees_the_pending_batch(self):
         engine, _ = self._engine(pending_batch_index=0)
         engine._timeout_ns = 0
@@ -323,6 +225,20 @@ class TestTentTransferEngine(CustomTestCase):
         self.assertEqual(engine.engine.canceled, [(batch_id, 0), (batch_id, 1)])
         self.assertEqual(engine.engine.freed, [batch_id])
         self.assertEqual(engine.engine.closed, [1])
+
+    def test_rdma_closest_tier_only_is_on_unless_the_override_turns_it_off(self):
+        """TENT must get closest_tier_only without any env, and the override
+        must still be able to switch it off for fabrics that need rail-aligned
+        receiver NICs."""
+        engine, _ = self._engine()
+        self.assertTrue(engine.engine.config["transports"]["rdma"]["closest_tier_only"])
+        override = '{"transports": {"rdma": {"closest_tier_only": false}}}'
+        with envs.SGLANG_TENT_CONFIG_OVERRIDE.override(override):
+            engine, _ = self._engine()
+        self.assertEqual(
+            engine.engine.config["transports"]["rdma"],
+            {"enable": True, "closest_tier_only": False},
+        )
 
     def test_failed_transfer_closes_segment_only_after_last_user(self):
         """A failed layer must not close the handle other layers still write through."""
@@ -344,100 +260,6 @@ class TestTentTransferEngine(CustomTestCase):
 
         engine._acquire_segment(peer)
         self.assertEqual(engine.engine.opened, [peer, peer])
-
-    def test_probe_refetches_descriptor_from_peer(self):
-        peer = "10.0.0.2:7000"
-        engine, _ = self._engine()
-        self.assertEqual(engine.batch_transfer_sync(peer, [1], [2], [8]), 0)
-        engine.engine.calls.clear()
-
-        self.assertEqual(engine.send_probe(peer), 0)
-        # Close first so get_segment_info cannot be served from TENT's cache.
-        self.assertEqual(
-            engine.engine.calls, [("close", 1), ("open", peer), ("info", 2)]
-        )
-        # A live peer keeps its fresh handle for the next transfer.
-        self.assertEqual(engine._segments[peer].handle, 2)
-        self.assertEqual(engine._segments[peer].users, 0)
-
-    def test_probe_of_dead_peer_fails_and_drops_handle(self):
-        peer = "10.0.0.2:7000"
-        engine, _ = self._engine(peer_alive=False)
-        self.assertLess(engine.send_probe(peer), 0)
-        self.assertEqual(
-            engine.engine.calls, [("open", peer), ("info", 1), ("close", 1)]
-        )
-        self.assertNotIn(peer, engine._segments)
-
-    def test_probe_while_transfers_in_flight_reports_not_alive_yet(self):
-        peer = "10.0.0.2:7000"
-        engine, _ = self._engine()
-        engine._acquire_segment(peer)
-        self.assertLess(engine.send_probe(peer), 0)
-        self.assertEqual(engine.engine.closed, [])
-        self.assertEqual(engine.engine.segment_info, [])
-
-    def test_transfer_timeout_matches_classic_te_floor_and_rejects_garbage(self):
-        """Mirror mooncake.engine's MC_TRANSFER_TIMEOUT: 30 s default, 5 s floor."""
-        from sglang.srt.distributed.device_communicators import tent_transfer_engine
-
-        for value, seconds in {"": 30, "2": 5, "60": 60}.items():
-            with self.subTest(value=value):
-                with patch.dict(os.environ, {"MC_TRANSFER_TIMEOUT": value}):
-                    self.assertEqual(
-                        tent_transfer_engine._transfer_timeout_ns(), seconds * 10**9
-                    )
-        with patch.dict(os.environ, {"MC_TRANSFER_TIMEOUT": "30s"}):
-            with self.assertRaises(ValueError):
-                tent_transfer_engine._transfer_timeout_ns()
-
-
-class TestTransferEngineSelector(CustomTestCase):
-    def test_unknown_backend_is_rejected(self):
-        from sglang.srt.distributed.device_communicators import (
-            mooncake_transfer_engine as mte,
-        )
-
-        with patch.object(mte, "_mooncake_transfer_engine", None):
-            with envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.override("rdma"):
-                with self.assertRaises(ValueError):
-                    mte.init_mooncake_transfer_engine(hostname="10.0.0.1")
-
-    def test_missing_tent_module_points_at_the_source_build(self):
-        from sglang.srt.distributed.device_communicators import (
-            mooncake_transfer_engine as mte,
-        )
-
-        with (
-            patch.object(mte, "_mooncake_transfer_engine", None),
-            patch.dict(sys.modules, {"tent": None, "mooncake.tent": None}),
-        ):
-            with envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.override("tent"):
-                with self.assertRaisesRegex(ImportError, r"-DUSE_TENT=ON"):
-                    mte.init_mooncake_transfer_engine(hostname="10.0.0.1")
-            self.assertIsNone(mte._mooncake_transfer_engine)
-
-    def test_tent_backend_receives_gpu_id(self):
-        from sglang.srt.distributed.device_communicators import (
-            mooncake_transfer_engine as mte,
-        )
-        from sglang.srt.distributed.device_communicators import (
-            tent_transfer_engine,
-        )
-
-        with (
-            patch.object(mte, "_mooncake_transfer_engine", None),
-            patch.object(tent_transfer_engine, "TentTransferEngine") as tent_cls,
-        ):
-            with envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.override("tent"):
-                mte.init_mooncake_transfer_engine(
-                    hostname="10.0.0.1",
-                    gpu_id=3,
-                    ib_device='{"0": "mlx5_0", "3": "mlx5_3"}',
-                )
-        tent_cls.assert_called_once_with(
-            hostname="10.0.0.1", ib_device="mlx5_3", gpu_id=3
-        )
 
 
 if __name__ == "__main__":

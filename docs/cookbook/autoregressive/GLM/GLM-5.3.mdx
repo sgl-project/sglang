@@ -200,44 +200,27 @@ python -m sglang.launch_server \
 
 ### MI355X FP8 deployment with the AMD monokernel
 
-Official FP8 checkpoint `zai-org/GLM-5.3` with EAGLE MTP, an FP8 E4M3 KV cache, and the AMD monokernel on MI355X, measured with the InferenceX AgentX harness ([InferenceX #4829](https://github.com/SemiAnalysisAI/InferenceX/pull/4829)): TP8·EP1 with GPU-resident KV at concurrency 1–10. Concurrency counts live sessions, not requests, because subagent branches fan out within one session.
+Official FP8 checkpoint `zai-org/GLM-5.3` with EAGLE MTP, an FP8 E4M3 KV cache, and the AMD monokernel on MI355X, measured with the InferenceX AgentX harness ([InferenceX #5168](https://github.com/SemiAnalysisAI/InferenceX/pull/5168), [sweep run](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/45896778660)) on `lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261119`: TP8·EP1 with GPU-resident KV at concurrency 1–4. Concurrency counts live sessions, not requests, because subagent branches fan out within one session.
 
 - **Checkpoint.** The monokernel accepts only FP8 block-128 weights. With the MXFP4 checkpoint of the [recipe above](#mi355x-deployment-measured-with-semianalysis-inferencex), `--enable-amd-monokernel` stops the server at startup.
 - **Monokernel.** `--enable-amd-monokernel` runs the target model's verify step on the gfx950 monokernel when one or two requests are running (4 or 8 tokens a step). Larger steps take the normal forward, so the kernel serves fewer steps as concurrency grows.
 - **KV cache.** Keep `--kv-cache-dtype fp8_e4m3`. The monokernel also accepts the BF16 cache, but BF16 KV slows the DSA prefill and raises TTFT on long agentic prompts.
 - **Container image.** Use `lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261105` or a later MI35x image. Its SGLang pins sgl-amd-mono [`e52803f9`](https://github.com/sgl-project/sgl-amd-mono/commit/e52803f9d2b7dabff4bfd2f53ec25c03d56af947), which contains the FP8 KV support of [sgl-amd-mono#60](https://github.com/sgl-project/sgl-amd-mono/pull/60) and the GLM-5.3 kernels of [sgl-amd-mono#85](https://github.com/sgl-project/sgl-amd-mono/pull/85) and [#86](https://github.com/sgl-project/sgl-amd-mono/pull/86). With a pin that predates sgl-amd-mono#60, the monokernel does not accept the FP8 KV cache, and the server exits at startup.
 
-The braced value `{max-running-requests}` follows concurrency and sets both `--max-running-requests` and `--cuda-graph-max-bs-decode`:
+`--max-running-requests` and `--cuda-graph-max-bs-decode` stay at 80 at every concurrency.
 
-<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
-  <thead>
-    <tr style={{borderBottom: "2px solid #d55816"}}>
-      <th style={{textAlign: "left",  padding: "10px 12px", fontWeight: 700, width: "40%"}}>Concurrency</th>
-      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>1</th>
-      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>2</th>
-      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>4</th>
-      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>10</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td style={{padding: "9px 12px"}}>max-running-requests</td>
-      <td style={{padding: "9px 12px", textAlign: "right"}}>2</td>
-      <td style={{padding: "9px 12px", textAlign: "right"}}>4</td>
-      <td style={{padding: "9px 12px", textAlign: "right"}}>8</td>
-      <td style={{padding: "9px 12px", textAlign: "right"}}>20</td>
-    </tr>
-  </tbody>
-</table>
-
-```bash TP8·EP1 (concurrency 1–10)
+```bash TP8·EP1 (concurrency 1–4)
+SGLANG_OPT_USE_TOPK_V2=false \
+SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
+HSA_ENABLE_SDMA=0 \
+SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D=1 \
 sglang serve \
   --model-path zai-org/GLM-5.3 \
   --trust-remote-code \
   --tp 8 \
   --ep-size 1 \
-  --dsa-prefill-backend tilelang \
-  --dsa-decode-backend tilelang \
+  --dsa-prefill-backend triton \
+  --dsa-decode-backend triton \
   --kv-cache-dtype fp8_e4m3 \
   --speculative-algorithm EAGLE \
   --speculative-num-steps 3 \
@@ -246,8 +229,70 @@ sglang serve \
   --enable-amd-monokernel \
   --mem-fraction-static 0.85 \
   --chunked-prefill-size 32768 \
+  --cuda-graph-backend-prefill breakable \
+  --max-running-requests 80 \
+  --cuda-graph-max-bs-decode 80 \
+  --reasoning-parser auto \
+  --tool-call-parser auto \
+  --watchdog-timeout 1800
+```
+
+### MI355X FP8 deployment with HiCache
+
+Official FP8 checkpoint `zai-org/GLM-5.3` at concurrency 8 and 10 on one 8×MI355X node, measured in the same sweep ([InferenceX #5168](https://github.com/SemiAnalysisAI/InferenceX/pull/5168), [sweep run](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/45896778660)) on `lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261119`: TP8·EP1 with HiCache and without the monokernel. HiCache adds a host KV pool as large as the GPU pool (`--hicache-ratio 1.0`) with selective write-through.
+
+The braced value `{max-running-requests}` is twice the concurrency and sets both `--max-running-requests` and `--cuda-graph-max-bs-decode`. Throughput and interactivity are defined as in the [DCP4 recipe below](#mi355x-fp8-high-concurrency-deployment-with-dcp4).
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left",  padding: "10px 12px", fontWeight: 700, width: "40%"}}>Concurrency</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>8</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>10</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px"}}>max-running-requests</td>
+      <td style={{padding: "9px 12px", textAlign: "right"}}>16</td>
+      <td style={{padding: "9px 12px", textAlign: "right"}}>20</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px"}}>Throughput (tok/s/GPU)</td>
+      <td style={{padding: "9px 12px", textAlign: "right"}}>5,779</td>
+      <td style={{padding: "9px 12px", textAlign: "right"}}>7,193</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px"}}>P90 interactivity (tok/s/user)</td>
+      <td style={{padding: "9px 12px", textAlign: "right"}}>113.5</td>
+      <td style={{padding: "9px 12px", textAlign: "right"}}>99.0</td>
+    </tr>
+  </tbody>
+</table>
+
+```bash TP8·EP1 with HiCache (concurrency 8–10)
+SGLANG_OPT_USE_TOPK_V2=false \
+sglang serve \
+  --model-path zai-org/GLM-5.3 \
+  --trust-remote-code \
+  --tp 8 \
+  --ep-size 1 \
+  --dsa-prefill-backend triton \
+  --dsa-decode-backend triton \
+  --kv-cache-dtype fp8_e4m3 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --mem-fraction-static 0.85 \
+  --chunked-prefill-size 32768 \
   --max-running-requests {max-running-requests} \
   --cuda-graph-max-bs-decode {max-running-requests} \
+  --enable-hierarchical-cache \
+  --hicache-ratio 1.0 \
+  --hicache-write-policy write_through_selective \
+  --hicache-io-backend direct \
+  --hicache-mem-layout page_first_direct \
   --reasoning-parser auto \
   --tool-call-parser auto \
   --watchdog-timeout 1800
@@ -255,7 +300,7 @@ sglang serve \
 
 ### MI355X FP8 high-concurrency deployment with DCP4
 
-Official FP8 checkpoint `zai-org/GLM-5.3` at concurrency 16 and 24 on one 8×MI355X node, measured with the InferenceX AgentX harness ([InferenceX #5168](https://github.com/SemiAnalysisAI/InferenceX/pull/5168), [sweep run](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/45896778660)) on `lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261119`. Below concurrency 16, keep the [monokernel recipe above](#mi355x-fp8-deployment-with-the-amd-monokernel).
+Official FP8 checkpoint `zai-org/GLM-5.3` at concurrency 16 and 24 on one 8×MI355X node, measured with the InferenceX AgentX harness ([InferenceX #5168](https://github.com/SemiAnalysisAI/InferenceX/pull/5168), [sweep run](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/45896778660)) on `lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261119`. Below concurrency 16, use the [monokernel recipe](#mi355x-fp8-deployment-with-the-amd-monokernel) at concurrency 1–4 and the [HiCache recipe](#mi355x-fp8-deployment-with-hicache) at 8–10.
 
 - **Decode context parallelism.** At TP8 every rank holds a full copy of the KV cache, so the pool stays near 3.3M tokens. From concurrency 16, the agentic working set no longer fits: cached prefixes are evicted, the prefix-cache hit rate drops to 93%, and recomputed prefill stalls decode. `--dcp-size 4` shards the KV cache over four ranks, which raises the pool to about 10.5M tokens and the hit rate to 97%. At concurrency 8 and 10 the cache already fits, and DCP4 measured lower than DCP1 because of its extra per-step cost.
 - **KV cache.** The GPU pool holds the working set at DCP4, so these commands run without HiCache. Adding `--enable-hierarchical-cache --hicache-ratio 1.0` changed throughput by less than 1% in a local one-hour run.

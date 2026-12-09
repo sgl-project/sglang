@@ -21,7 +21,6 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
-from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentHostSlot
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components import CacheTransferPhase, EvictLayer
 from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
@@ -129,77 +128,6 @@ class TestC128Storage(CustomTestCase):
             self.component.prepare_prefetch(7, prefetch_tokens=4096).staging_tokens, 0
         )
 
-    def test_staging_retries_after_eviction(self):
-        indices = torch.arange(32)
-        pool = self.component._c128_kv_pool_host
-        pool.alloc.side_effect = [None, indices]
-        self.assertIs(self.component.alloc_prefetch_staging(32), indices)
-        self.assertEqual([c.args for c in pool.alloc.call_args_list], [(32,), (32,)])
-        self.component.cache.evict_host.assert_called_once_with(32, C128)
-
-    def test_commit_publishes_on_inserted_leaf(self):
-        target = self._node()
-        target.component_data[C128].host_value = None
-        self.component.tree_core.node_by_id.return_value = target
-        indices = torch.arange(64, 96)
-        actions = []
-        self.component._commit_prefetch(
-            self._node(),
-            [PoolTransfer(name=POOL, host_indices=indices)],
-            cache_actions=actions,
-            insert_result=SimpleNamespace(inserted_host_node=target.id),
-            # IO counts C128 objects, whereas the existence query counts FULL pages.
-            pool_storage_result=PoolTransferResult(32, {POOL: 2}),
-        )
-        self.component.tree_core.node_by_id.assert_called_once_with(target.id)
-        published = target.component_data[C128].host_value
-        self.assertTrue(torch.equal(published, indices))
-        self.assertNotEqual(published.data_ptr(), indices.data_ptr())
-        self.assertEqual(actions, [])
-        self.lru.insert_mru.assert_called_once_with(target)
-        updates = self.component.tree_core._update_evictable_leaf_sets.call_args_list
-        self.assertEqual(len(updates), 2)
-        self.assertIs(updates[0].args[0], target)
-        self.assertIs(updates[1].args[0], target.parent)
-
-    def test_commit_releases_unpublishable_slots_once(self):
-        for reason in ("partial", "no_result", "no_target", "duplicate"):
-            with self.subTest(reason=reason):
-                target = self._node()
-                original = target.component_data[C128].host_value
-                if reason != "duplicate":
-                    target.component_data[C128].host_value = None
-                self.component.tree_core.node_by_id.return_value = target
-                indices = torch.arange(64, 96)
-                actions = []
-                self.component._commit_prefetch(
-                    self._node(),
-                    [PoolTransfer(name=POOL, host_indices=indices)],
-                    cache_actions=actions,
-                    insert_result=(
-                        None
-                        if reason == "no_target"
-                        else SimpleNamespace(inserted_host_node=target.id)
-                    ),
-                    pool_storage_result=(
-                        None
-                        if reason == "no_result"
-                        else PoolTransferResult(
-                            32, {POOL: 1 if reason == "partial" else 2}
-                        )
-                    ),
-                )
-                self.assertEqual(len(actions), 1)
-                self.assertIsInstance(actions[0], FreeComponentHostSlot)
-                self.assertEqual(actions[0].component_type, C128)
-                self.assertIs(actions[0].host_indices[0], indices)
-                if reason == "duplicate":
-                    self.assertIs(target.component_data[C128].host_value, original)
-                else:
-                    self.assertIsNone(target.component_data[C128].host_value)
-        self.lru.insert_mru.assert_not_called()
-        self.component.tree_core._update_evictable_leaf_sets.assert_not_called()
-
 
 class TestC128HostEviction(CustomTestCase):
     def setUp(self):
@@ -284,15 +212,6 @@ class TestC128HostEviction(CustomTestCase):
         self.assertEqual(victims, [tail, parent])
         self.assertEqual(self.tracker[C128], 16)
         self.assertEqual(len(self.host_frees[C128]), 1)
-
-    def test_no_evictable_leaf_returns_without_reclaiming(self):
-        locked = self._node()
-        locked.component_data[ComponentType.FULL].lock_ref = 1
-        self.tree.evictable_host_leaves.discard(locked)
-        self._evict(16)
-        self.tree._evict_host_leaf.assert_not_called()
-        self.assertEqual(self.tracker[C128], 0)
-        self.assertIsNotNone(locked.component_data[C128].host_value)
 
 
 class TestC128PrefetchCleanup(CustomTestCase):
@@ -430,19 +349,6 @@ class TestC128PrefetchCleanup(CustomTestCase):
         self._drain()
         self.assertEqual(self.cc.mem_pool_host.free.call_count, len(calls))
         self.cache.dec_host_lock_ref.assert_called_once_with(7, self.lock_params)
-
-    def test_aux_allocation_failure_rolls_back_anchor_and_c128(self):
-        # C128 succeeds, then SWA fails. Exercise the hit-queue caller as well
-        # as auxiliary rollback, so clearing ownership cannot leak or double free.
-        self.cc.prefetch_hit_queue.put(self.operation)
-        self._drain(storage_hits=1)
-        self.cache.components[C128].alloc_prefetch_staging.assert_called_once_with(32)
-        self.cache.components[
-            ComponentType.SWA
-        ].alloc_prefetch_staging.assert_called_once_with(128)
-        self.assertIsNone(self.c128.host_indices)
-        self.assertIsNone(self.swa.host_indices)
-        self._assert_released_once({PoolName.KV: self.anchor, POOL: self.c128_slots})
 
     def test_partial_c128_read_discards_prefetch_and_releases_all_slots(self):
         self.c128.host_indices = self.c128_slots

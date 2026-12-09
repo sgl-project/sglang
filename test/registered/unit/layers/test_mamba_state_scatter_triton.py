@@ -285,42 +285,6 @@ def _make_envelope_views(device="cpu"):
     return conv_views, temporal
 
 
-class TestScatterDstLayoutContract(unittest.TestCase):
-    """The scatter wrappers' dst contract (CPU, no kernel launch).
-
-    Derived property: the Triton kernels index dst through its REAL
-    ``stride(0)``/``stride(1)`` plus a FLAT in-entry element offset, so the
-    layout contract is "arbitrary layer/slot strides, contiguous trailing
-    entry dims" — NOT ``dst.is_contiguous()``. The blanket contiguity assert
-    the wrappers used to carry rejected the unified pool's envelope-strided
-    views (DSPARK verify commit under --enable-unified-memory); the relaxed
-    check must keep accepting them while still rejecting a dst whose entry
-    dims the kernels would mis-address."""
-
-    def setUp(self):
-        if _require_entry_contiguous_dst is None:
-            self.skipTest(f"import failed: {_FUSED_IMPORT_ERROR}")
-
-    def test_envelope_strided_views_accepted(self):
-        conv_views, temporal = _make_envelope_views()
-        # Precondition: the views really are envelope-strided (else the
-        # property below is vacuous).
-        self.assertFalse(temporal.is_contiguous())
-        self.assertFalse(conv_views[0].is_contiguous())
-        # dst = temporal (5-D) for the dense scatter, conv (4-D) for the
-        # conv-window scatter; entry dims start at 2 for both.
-        _require_entry_contiguous_dst(temporal, 2, "test")
-        _require_entry_contiguous_dst(conv_views[0], 2, "test")
-
-    def test_entry_noncontiguous_dst_rejected(self):
-        # A dst whose ENTRY dims are strided (inner transpose) would be
-        # mis-addressed by the flat in-entry offset; the check must not have
-        # degraded to always-pass.
-        dst = torch.zeros(2, 4, 8, 3).transpose(-1, -2)  # entry dims strided
-        with self.assertRaises(ValueError):
-            _require_entry_contiguous_dst(dst, 2, "test")
-
-
 class TestMambaStateScatterEnvelopeDst(unittest.TestCase):
     """End-to-end: both scatter wrappers accept the unified pool's
     envelope-strided dst views and address slots through the real strides

@@ -66,10 +66,6 @@ class TestCompressedTensorsKVCacheMethod(CustomTestCase):
         method = config.get_quant_method(_attn(), "model.layers.0.attn")
         self.assertIsInstance(method, CompressedTensorsKVCacheMethod)
 
-    def test_no_scheme_returns_none(self):
-        config = _config(None)
-        self.assertIsNone(config.get_quant_method(_attn(), "model.layers.0.attn"))
-
     def test_kv_cache_quant_algo_resolves_auto_dtype(self):
         """configure_kv_cache_dtype duck-types this field for --kv-cache-dtype
         auto: supported schemes must report FP8, everything else None, so

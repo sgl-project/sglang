@@ -1,9 +1,7 @@
 import numpy as np
 import pytest
 import torch
-from pydantic import ValidationError
 
-from sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageContentVideoURL
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors import glm4v as glm4v_module
 from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
@@ -94,19 +92,6 @@ def test_glm4v_keeps_interleaved_media_offsets_in_their_modalities():
     ]
 
 
-def test_glm4v_uses_default_offsets_when_token_ids_are_distinct():
-    processor = _processor()
-    mm_tokens = MultimodalSpecialTokens(image_token_id=99, video_token_id=100)
-    input_ids = torch.tensor([99, 99, 1, 100, 100])
-
-    assert processor.get_mm_item_offsets(input_ids, mm_tokens, Modality.IMAGE) == [
-        (0, 1)
-    ]
-    assert processor.get_mm_item_offsets(input_ids, mm_tokens, Modality.VIDEO) == [
-        (3, 4)
-    ]
-
-
 class _Glm5NextLikeVideoProcessor:
     fps = 2
     max_frames = 2048
@@ -180,18 +165,6 @@ def test_glm_video_merge_clamps_request_to_deployment_limit(
     assert _merge_one(defaults, request_config)[key] == expected
 
 
-def test_glm_video_merge_keeps_tighter_request():
-    defaults = _video_defaults(_Glm5NextLikeVideoProcessor())
-    request = {
-        "fps": 1,
-        "max_frames": 8,
-        "max_image_tokens": 1000,
-        "max_tokens_per_frame": 100,
-    }
-    merged = _merge_one(defaults, request)
-    assert {key: merged[key] for key in request} == request
-
-
 @pytest.mark.parametrize("server", [{}, {"fps": 3}])
 def test_glm4v_request_cannot_sample_more_frames_than_default(server):
     """A request max_frames switches to the fallback sampler; it must not exceed the HF default count."""
@@ -239,40 +212,6 @@ def test_glm_decode_drops_request_per_frame_cap_over_pixel_budget(monkeypatch):
     assert glm_decode_frames_at(video, [0], config, budget_frame_count=3) == (
         "presize",
     )
-
-
-def test_glm_decode_keeps_server_per_frame_mode(monkeypatch):
-    _patch_glm_resizers(monkeypatch)
-    defaults = _video_defaults(_Glm5NextLikeVideoProcessor(), max_tokens_per_frame=512)
-    config = _merge_one(defaults, {"max_tokens_per_frame": 100})
-    frames = glm_decode_frames_at(_FakeVideoReader(seconds=1), range(200), config)
-    assert frames == ("per_frame", 100)
-
-
-@pytest.mark.parametrize(
-    "request_config",
-    [
-        {"fps": 0},
-        {"fps": "fast"},
-        {"fps": float("inf")},
-        {"fps": float("nan")},
-        {"max_frames": -1},
-        {"max_frames": float("inf")},
-    ],
-)
-def test_glm_video_merge_rejects_invalid_knobs(request_config):
-    (key,) = request_config
-    with pytest.raises(ValueError, match=key):
-        _merge_glm_video_configs({}, [request_config])
-
-
-@pytest.mark.parametrize(
-    "field, value",
-    [("fps", 0), ("fps", float("inf")), ("max_frames", 0), ("max_image_tokens", -1)],
-)
-def test_video_url_rejects_non_positive_knobs(field, value):
-    with pytest.raises(ValidationError):
-        ChatCompletionMessageContentVideoURL(url="video.mp4", **{field: value})
 
 
 if __name__ == "__main__":

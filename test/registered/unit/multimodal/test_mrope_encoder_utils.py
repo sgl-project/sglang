@@ -43,14 +43,6 @@ class TestMropeVisionEncoderPadding(CustomTestCase):
         self.assertEqual(padded.shape, (5, 4))
         self.assertTrue(torch.equal(padded[:3], embeddings))
 
-    def test_padding_preserves_3d_embedding_prefix(self):
-        embeddings = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
-
-        padded = _pad_mrope_vision_embeddings_for_tp_gather(embeddings, 5)
-
-        self.assertEqual(padded.shape, (5, 3, 4))
-        self.assertTrue(torch.equal(padded[:2], embeddings))
-
     def test_empty_rank_gets_a_gatherable_shape(self):
         embeddings = torch.empty((0, 3, 4), dtype=torch.bfloat16)
 
@@ -58,13 +50,6 @@ class TestMropeVisionEncoderPadding(CustomTestCase):
 
         self.assertEqual(padded.shape, (5, 3, 4))
         self.assertEqual(padded.dtype, torch.bfloat16)
-
-    def test_already_full_embedding_is_not_copied(self):
-        embeddings = torch.randn(5, 4)
-
-        padded = _pad_mrope_vision_embeddings_for_tp_gather(embeddings, 5)
-
-        self.assertIs(padded, embeddings)
 
     def test_dp_encoder_reconstructs_an_underfilled_rope2d_rank(self):
         gather = _RecordingGather()

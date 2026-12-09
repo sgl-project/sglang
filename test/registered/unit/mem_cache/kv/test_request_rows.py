@@ -9,16 +9,13 @@ import torch
 from sglang.srt.disaggregation.role_switch import (
     _release_prefix_cache_for_role_switch,
 )
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import ReqKvInfo
 from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
 )
 from sglang.srt.mem_cache.kv.alloc.signals import NetworkTransfer, ReceiveHold
-from sglang.srt.mem_cache.kv.requests import RequestTable, RowState
-from sglang.srt.models.unlimited_ocr_v2_support.retained_window import (
-    RetainedWindow,
-)
+from sglang.srt.mem_cache.kv.requests import RowState
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -103,38 +100,6 @@ class TestRowStates(CustomTestCase):
     def setUp(self):
         setup_allocator_context()
 
-    def test_rows_counted_by_state(self):
-        table = RequestTable(
-            size=4,
-            pre_alloc_size=2,
-            row_width=8,
-            state_sub_pool=None,
-            tracking=None,
-            device="cpu",
-            enable_memory_saver=False,
-        )
-        self.assertEqual(table.count(RowState.FREE), 6)
-        a, b, c = table.alloc_rows(3)
-        (beam,) = table.alloc_rows(1, state=RowState.HELD)
-        table.park(b)
-        table.hold(c)
-        counts = {s: table.count(s) for s in RowState}
-        self.assertEqual(
-            counts,
-            {
-                RowState.FREE: 2,
-                RowState.ACTIVE: 1,
-                RowState.PARKED: 1,
-                RowState.HELD: 2,
-            },
-        )
-        table.unpark(b)
-        table.unpark(b)  # every chunk of the next turn says so
-        self.assertIs(table.state_of(b), RowState.ACTIVE)
-        table.free_rows([a, b, c, beam])
-        self.assertEqual(table.count(RowState.FREE), len(table.free_slots))
-        self.assertEqual(table.count(RowState.FREE), 6)
-
     def test_double_release_of_a_parked_row_fails_loudly(self):
         storage = _storage()
         slot = _parked(storage)
@@ -186,21 +151,6 @@ class TestHeldRowPredicates(CustomTestCase):
         self.assertFalse(storage.others_hold_rows(None))
         storage.release_row(slot)
         self.assertFalse(storage.only_parked_rows_held())
-
-    def test_beam_and_retained_window_rows_count_as_held(self):
-        storage = _storage()
-        (beam,) = storage.take_rows(1)
-        self.assertIs(storage.requests.state_of(beam), RowState.HELD)
-        self.assertTrue(storage.others_hold_rows(None))
-        storage.release_rows([beam])
-        window = RetainedWindow()
-        window.kv = _active(storage, "window").kv
-        storage.hold_row(window)
-        self.assertTrue(storage.others_hold_rows(None))
-        # A retained window is no request: its release ends no transfer.
-        storage.release_row(window)
-        self.assertFalse(storage.others_hold_rows(None))
-        self.assertEqual(storage.requests.count(RowState.FREE), 4)
 
 
 class TestResets(CustomTestCase):

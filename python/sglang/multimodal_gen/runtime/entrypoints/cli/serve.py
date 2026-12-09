@@ -4,6 +4,7 @@
 
 import argparse
 import os
+from collections.abc import Sequence
 from typing import cast
 
 from sglang.multimodal_gen.apps.webui import run_sgl_diffusion_webui
@@ -18,7 +19,10 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.argparse import FlexibleArgumentParser
 
 
-def add_multimodal_gen_serve_args(parser: argparse.ArgumentParser):
+def add_multimodal_gen_serve_args(
+    parser: argparse.ArgumentParser,
+    argv: Sequence[str] | None = None,
+):
     """Add the arguments for the serve command."""
     parser.add_argument(
         "--config",
@@ -28,7 +32,7 @@ def add_multimodal_gen_serve_args(parser: argparse.ArgumentParser):
         help="Read CLI options from a config JSON or YAML file.",
     )
     parser = ServerArgs.add_cli_args(parser)
-    add_resolved_pipeline_config_cli_args(parser)
+    add_resolved_pipeline_config_cli_args(parser, argv=argv)
     return parser
 
 

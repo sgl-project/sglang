@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import RequestOutputStats
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.output_streamer import (
     OutputSink,
     _GenerationStreamAccumulator,

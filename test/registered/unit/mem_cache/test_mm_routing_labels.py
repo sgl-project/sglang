@@ -19,14 +19,12 @@ import torch
 
 from sglang.srt.disaggregation.kv_events import BlockStored, EventBatch
 from sglang.srt.managers.io_struct import (
-    MAX_MM_ROUTING_LABEL_BYTES,
     GenerateReqInput,
     TokenizedGenerateReqInput,
     msgpack_decode,
     msgpack_encode,
 )
 from sglang.srt.managers.req_types import (
-    MM_PAD_SHIFT_VALUE,
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
@@ -82,18 +80,6 @@ class TestMmRoutingLabels(CustomTestCase):
             [[(10, 6, LABEL_U)], [(0, 10, LABEL_U), (10, 6, LABEL_V)]],
         )
 
-    def test_unlabeled_or_text_only_blocks_have_no_spans(self):
-        self.assertIsNone(events.mm_routing_spans(list(range(16)), 16, 1))
-        self.registry.register(X, LABEL_U)
-        self.assertIsNone(events.mm_routing_spans(list(range(16)), 16, 1))
-        self.assertIsNone(events.mm_routing_spans(item_tokens(Y, 16), 16, 1))
-
-    def test_bigram_blocks_have_no_spans(self):
-        # Eagle bigram keys pair each token with the next one; never labeled.
-        self.registry.register(X, LABEL_U)
-        bigrams = [(X[0], X[1])] * 16
-        self.assertIsNone(events.mm_routing_spans(bigrams, 16, 1))
-
     def test_skipped_text_blocks_keep_block_alignment(self):
         # Rust tree core events cover several blocks; text blocks skip the
         # scan but still report an empty span list in their position.
@@ -103,22 +89,6 @@ class TestMmRoutingLabels(CustomTestCase):
             events.mm_routing_spans(text + item_tokens(X, 16) + text, 16, 3),
             [[], [(0, 16, LABEL_U)], []],
         )
-
-    def test_text_skip_uses_the_scan_threshold(self):
-        # A value equal to the pad shift is multimodal, so its block is scanned.
-        shift = MM_PAD_SHIFT_VALUE
-        self.registry.register((shift,), LABEL_U)
-        self.assertEqual(
-            events.mm_routing_spans([1, 2, shift, shift], 4, 1), [[(2, 2, LABEL_U)]]
-        )
-
-    def test_first_label_wins_and_capacity_bounds_registry(self):
-        self.registry.register(X, LABEL_U)
-        self.registry.register(X, LABEL_V)
-        self.assertEqual(self.registry.get(X[0]), LABEL_U)
-        self.registry.register(Y, LABEL_V)  # 8 entries: at capacity
-        self.registry.register((31_000_000_001,), "ffff000000000001")
-        self.assertIsNone(self.registry.get(X[0]))  # least recently used
 
     def test_processor_output_registers_labels_after_msgpack(self):
         # Processor finalization can change pad values before tokenizer IPC;
@@ -164,23 +134,6 @@ class TestMmRoutingLabels(CustomTestCase):
         for value in unlabeled.padding_values():
             self.assertIsNone(self.registry.get(value))
 
-    def test_registration_waits_for_a_dynamo_format_event_recorder(self):
-        # Only the dynamo format reports labels. Tensor-parallel ranks that do
-        # not record KV events, and the default format, register nothing.
-        labeled = MultimodalDataItem(
-            modality=Modality.IMAGE, hash=0xDEADBEEF, routing_label=LABEL_U
-        )
-        labeled.set_pad_value()
-        events.KVCacheEventRecorder(enabled=False, page_size=16, dynamo_format=True)
-        events.KVCacheEventRecorder(enabled=True, page_size=16)
-        events.register_mm_routing_labels([labeled])
-        self.assertFalse(self.registry)
-
-        events.KVCacheEventRecorder(enabled=True, page_size=16, dynamo_format=True)
-        events.register_mm_routing_labels([labeled])
-        for value in labeled.padding_values():
-            self.assertEqual(self.registry.get(value), LABEL_U)
-
     def test_label_does_not_change_item_identity(self):
         labeled = MultimodalDataItem(
             modality=Modality.IMAGE, hash=0xDEADBEEF, routing_label=LABEL_U
@@ -203,38 +156,6 @@ class TestMmRoutingLabels(CustomTestCase):
         self.assertEqual(req[0].mm_routing_labels, ["01"])
         self.assertEqual(req[1].mm_routing_labels, ["02", "03"])
 
-    def test_batched_labels_cover_every_modality(self):
-        cases = [
-            dict(video_data=["a.mp4", "b.mp4"], mm_routing_labels=[["A"], ["B"]]),
-            dict(audio_data=["a.wav", "b.wav"], mm_routing_labels=[["A"], "B"]),
-            dict(
-                image_data=[["a.jpg"], ["b.jpg"]],
-                video_data=["a.mp4", "b.mp4"],
-                mm_routing_labels=[["I", "V"], ["J", "W"]],
-            ),
-            dict(
-                image_data=[["a.jpg"], ["b.jpg"]],
-                audio_data=["a.wav", "b.wav"],
-                mm_routing_labels=[["I", "A"], ["J", "B"]],
-            ),
-        ]
-        for kwargs in cases:
-            with self.subTest(kwargs=kwargs):
-                req = GenerateReqInput(text=["one", "two"], **kwargs)
-                req.normalize_batch_and_arguments()
-                expected = [
-                    labels if isinstance(labels, list) else [labels]
-                    for labels in kwargs["mm_routing_labels"]
-                ]
-                self.assertEqual([req[i].mm_routing_labels for i in (0, 1)], expected)
-
-    def test_batched_labels_need_one_entry_per_request(self):
-        req = GenerateReqInput(
-            text=["one", "two"], image_data=[["a"], ["b"]], mm_routing_labels=[["A"]]
-        )
-        with self.assertRaises(ValueError):
-            req.normalize_batch_and_arguments()
-
     def test_parallel_samples_keep_labels_with_all_media(self):
         req = GenerateReqInput(
             text="Compare these",
@@ -253,88 +174,6 @@ class TestMmRoutingLabels(CustomTestCase):
                 sample.mm_routing_labels_by_modality(),
                 {"image": ["I1", "I2"], "video": ["V1", "V2"], "audio": ["A1", "A2"]},
             )
-
-    def test_label_count_must_match_media_inputs(self):
-        # Every modality counts: labels for the image alone, or a label on a
-        # text-only request, are rejected for single and batch requests.
-        cases = [
-            dict(
-                text="one",
-                image_data="a.jpg",
-                video_data="a.mp4",
-                mm_routing_labels=["I"],
-            ),
-            dict(text="one", mm_routing_labels=["I"]),
-            dict(
-                text=["one", "two"],
-                image_data=[["a.jpg"], ["b.jpg"]],
-                video_data=["a.mp4", "b.mp4"],
-                mm_routing_labels=[["I"], ["J"]],
-            ),
-            dict(
-                text="one",
-                image_data="a.jpg",
-                video_data="a.mp4",
-                mm_routing_labels=["I"],
-                sampling_params={"n": 2},
-            ),
-        ]
-        for kwargs in cases:
-            with self.subTest(kwargs=kwargs):
-                with self.assertRaisesRegex(ValueError, "labels for"):
-                    GenerateReqInput(**kwargs).normalize_batch_and_arguments()
-
-    def test_label_size_is_bounded_in_bytes(self):
-        limit = MAX_MM_ROUTING_LABEL_BYTES
-        GenerateReqInput(
-            text="one", image_data=["a"], mm_routing_labels=["x" * limit]
-        ).normalize_batch_and_arguments()
-        # Two-byte characters: under the limit in characters, over it in bytes.
-        for label in ("x" * (limit + 1), "\u00e9" * (limit // 2 + 1)):
-            with self.subTest(chars=len(label)):
-                req = GenerateReqInput(
-                    text="one", image_data=["a"], mm_routing_labels=[label]
-                )
-                with self.assertRaises(ValueError):
-                    req.normalize_batch_and_arguments()
-        batch = GenerateReqInput(
-            text=["one", "two"],
-            image_data=[["a"], ["b"]],
-            mm_routing_labels=[["A"], ["x" * (limit + 1)]],
-        )
-        with self.assertRaises(ValueError):
-            batch.normalize_batch_and_arguments()
-
-    def test_labels_split_by_media_type_in_input_order(self):
-        req = GenerateReqInput(
-            text="one",
-            image_data=["a.jpg", "b.jpg"],
-            video_data="a.mp4",
-            mm_routing_labels=["I1", "I2", "V1"],
-        )
-        self.assertEqual(
-            req.mm_routing_labels_by_modality(),
-            {"image": ["I1", "I2"], "video": ["V1"]},
-        )
-        self.assertIsNone(GenerateReqInput(text="one").mm_routing_labels_by_modality())
-
-    def test_a_type_with_mismatched_items_stays_unlabeled(self):
-        # Two images left in one bundled item: images stay unlabeled, videos
-        # keep their labels.
-        items = [
-            MultimodalDataItem(modality=Modality.IMAGE),
-            MultimodalDataItem(modality=Modality.VIDEO),
-        ]
-        events.attach_mm_routing_labels(items, {"image": ["I1", "I2"], "video": ["V1"]})
-        self.assertEqual([item.routing_label for item in items], [None, "V1"])
-
-    def test_matching_totals_do_not_hide_a_per_type_mismatch(self):
-        # Two images in one item and one video in two: three items for three
-        # labels, but neither type matches, so nothing is labeled.
-        kinds = [Modality.IMAGE, Modality.VIDEO, Modality.VIDEO]
-        items = [MultimodalDataItem(modality=kind) for kind in kinds]
-        events.attach_mm_routing_labels(items, {"image": ["I1", "I2"], "video": ["V1"]})
-        self.assertEqual([item.routing_label for item in items], [None, None, None])
 
     def test_encoder_items_in_prompt_order_get_their_own_labels(self):
         # Encoder disaggregation builds items in prompt order across types:

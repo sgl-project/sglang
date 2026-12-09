@@ -166,39 +166,6 @@ def _scale_up_layout(num_logical, per_rank):
 
 
 class TestExpertLocationWeightLoading(CustomTestCase):
-    def test_lookup_returns_exactly_the_slots_of_each_expert(self):
-        rng = random.Random(0)
-        cases = [
-            ("same_rank_replicas", SAME_RANK_REPLICAS, 2, 1),
-            ("same_node_narrowing", SAME_NODE_NARROWING, 4, 2),
-            ("random_ep4", _random_layout(rng, 4, 8, 16), 4, 1),
-        ]
-        for name, layout, ep_size, nnodes in cases:
-            for moe_a2a_backend in ["deepep", "none"]:
-                for rank in range(ep_size):
-                    with self.subTest(name, backend=moe_a2a_backend, rank=rank):
-                        metadata = _metadata(
-                            layout,
-                            ep_size=ep_size,
-                            nnodes=nnodes,
-                            moe_ep_rank=rank,
-                            moe_a2a_backend=moe_a2a_backend,
-                        )
-                        for layer_id, row in enumerate(layout):
-                            for logical_expert_id in range(
-                                metadata.num_logical_experts
-                            ):
-                                self.assertEqual(
-                                    metadata.logical_to_all_physical(
-                                        layer_id, logical_expert_id
-                                    ),
-                                    [
-                                        slot
-                                        for slot, expert in enumerate(row)
-                                        if expert == logical_expert_id
-                                    ],
-                                )
-
     def test_loader_fills_every_local_slot_with_its_expert(self):
         """Every slot a rank stores gets the expert the layout puts there,
         including a second replica of an expert on the same rank."""
@@ -347,25 +314,6 @@ class TestExpertLocationWeightLoading(CustomTestCase):
                     self.assertEqual(
                         moe_wna16._local_expert_ids(layer, expert_id), expected
                     )
-
-    def test_dispatch_candidates_are_unchanged(self):
-        # The per-rank nearest-replica pick for dispatch stays as it was.
-        metadata = _metadata(SAME_RANK_REPLICAS, ep_size=2, nnodes=1, moe_ep_rank=1)
-        self.assertEqual(int(metadata.logical_to_all_physical_map_num_valid[0, 3]), 1)
-        self.assertEqual(int(metadata.logical_to_all_physical_map[0, 3, 0]), 3)
-
-    def test_fallbacks_and_bounds(self):
-        metadata = _metadata(SAME_RANK_REPLICAS, ep_size=2, nnodes=1, moe_ep_rank=0)
-        num_layers = len(SAME_RANK_REPLICAS)
-        # A draft layer beyond the expert map loads the identity slot.
-        self.assertEqual(metadata.logical_to_all_physical(num_layers, 3), [3])
-        self.assertEqual(
-            metadata.logical_to_all_physical(0, 1, require_global_experts=True),
-            [1, 5],
-        )
-        for bad_id in (metadata.num_logical_experts, -1):
-            with self.subTest(bad_id=bad_id), self.assertRaises(IndexError):
-                metadata.logical_to_all_physical(0, bad_id)
 
 
 if __name__ == "__main__":

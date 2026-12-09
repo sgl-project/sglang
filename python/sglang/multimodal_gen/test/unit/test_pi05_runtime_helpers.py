@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,6 +13,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConf
 from sglang.multimodal_gen.runtime.models.vlas.pi05_core import (
     Pi05CoreModel,
     Pi05SiglipVisionModel,
+    PiGemmaModel,
     create_sinusoidal_pos_embedding,
     make_att_2d_masks,
 )
@@ -512,6 +514,37 @@ def test_runai_direct_gpu_loader_does_not_reject_split_roles(monkeypatch):
     assert model._should_stream_weights_to_gpu(target_state, {})
 
 
+def test_pi05_checkpoint_excludes_declared_processor_state(tmp_path):
+    """Declared processor state leaves the weight list, and a config that is malformed
+    or declares a file holding model weights under any component map is ignored."""
+    from safetensors.torch import save_file
+
+    stats = {"action.mean": torch.zeros(7)}
+    model_file = tmp_path / "model.safetensors"
+    save_file({**stats, "action_in_proj.weight": torch.ones(2, 2)}, model_file)
+    for kind in ("pre", "post"):
+        state_file = f"policy_{kind}processor_step_0.safetensors"
+        save_file(stats, tmp_path / state_file)
+        (tmp_path / f"policy_{kind}processor.json").write_text(
+            json.dumps({"steps": [{"state_file": state_file}, {"config": {}}]})
+        )
+
+    restored = Pi05PipelineConfig()
+    del restored.loader_component_map["action_heads"]
+    restored.update_pipeline_config(
+        json.loads(json.dumps({"loader_component_map": restored.loader_component_map}))
+    )
+    manifest = Pi05PolicyModel._inspect_checkpoint(str(tmp_path), restored)
+    assert manifest.safetensor_files == [str(model_file)]
+
+    pre_state = tmp_path / "policy_preprocessor_step_0.safetensors"
+    steps = [{"state_file": pre_state.name}, {"state_file": model_file.name}]
+    for bad in ("{", "[]", '{"steps": 1}', json.dumps({"steps": steps})):
+        (tmp_path / "policy_preprocessor.json").write_text(bad)
+        manifest = Pi05PolicyModel._inspect_checkpoint(str(tmp_path), restored)
+        assert manifest.safetensor_files == [str(model_file), str(pre_state)]
+
+
 def test_pi05_loader_maps_unfused_prefix_weights_to_parallel_targets():
     q_key = (
         "paligemma_with_expert.paligemma.model.language_model.layers.0."
@@ -793,3 +826,62 @@ def test_normalized_float_image_is_not_normalized_twice():
         preprocessed[:, (0, 3)],
         torch.full((3, 2, 4), -1.0),
     )
+
+
+class _RecordingLayer(nn.Module):
+    def __init__(self, index: int, calls: list):
+        super().__init__()
+        self.index = index
+        self.calls = calls
+        self.self_attn = SimpleNamespace(projection_dtype=torch.float32)
+
+    def forward(self, hidden_states, past_key_values=None, **kwargs):
+        self.calls.append(("forward", self.index))
+        past_key_values.update(hidden_states, hidden_states, self.index)
+        return hidden_states + 1
+
+    def cache_kv(
+        self, hidden_states, past_key_values, position_embeddings, adarms_cond
+    ):
+        self.calls.append(("cache_kv", self.index))
+        past_key_values.update(hidden_states, hidden_states, self.index)
+
+
+def _recording_prefix_model(calls: list) -> PiGemmaModel:
+    model = PiGemmaModel.__new__(PiGemmaModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        num_hidden_layers=3,
+        output_attentions=False,
+        output_hidden_states=False,
+        use_cache=True,
+    )
+    model.layers = nn.ModuleList(_RecordingLayer(i, calls) for i in range(3))
+
+    def norm(hidden_states, cond):
+        calls.append(("norm",))
+        return hidden_states, None
+
+    model.norm = norm
+    model.rotary_emb = lambda hidden_states, position_ids: (None, None)
+    model.layerwise_cpu_offload_enabled = False
+    return model
+
+
+def test_prefix_kv_cache_only_stops_after_the_last_layer_kv():
+    """Only K/V is consumed, so the last layer skips its output and the final norm."""
+    calls = []
+    model = _recording_prefix_model(calls)
+    output = model(
+        inputs_embeds=torch.zeros(1, 2, 4),
+        position_ids=torch.arange(2)[None],
+        use_cache=True,
+        kv_cache_only=True,
+    )
+    assert calls == [("forward", 0), ("forward", 1), ("cache_kv", 2)]
+    assert output.last_hidden_state is None
+    assert len(output.past_key_values) == 3
+
+    calls.clear()
+    model(inputs_embeds=torch.zeros(1, 2, 4), use_cache=True)
+    assert calls == [("forward", 0), ("forward", 1), ("forward", 2), ("norm",)]

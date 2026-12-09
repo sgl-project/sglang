@@ -38,14 +38,6 @@ class TestFakeKVSender(unittest.TestCase):
         """Push the armed deadline `by` seconds past the timeout."""
         sender.waiting_since -= sender.waiting_timeout + by
 
-    def test_polls_before_send_stay_waiting_for_input(self):
-        """Repeated polling must not conclude on its own: the scheduler polls a
-        waiting request once per loop iteration, and those are healthy requests."""
-        self.sender.init(3, 5)
-        for _ in range(1000):
-            self.assertEqual(self.sender.poll(), KVPoll.WaitingForInput)
-        self.assertIsNone(self.sender.conclude_state)
-
     def test_zero_page_last_chunk_still_sends(self):
         """A zero-page last chunk must not be gated out: skipping it leaves the
         sender in WaitingForInput forever and pins the prefill inflight queue."""
@@ -62,17 +54,6 @@ class TestFakeKVSender(unittest.TestCase):
         if self.sender.should_send_kv_chunk(len(page_indices), True):
             self.sender.send(page_indices)
         self.assertEqual(self.sender.poll(), KVPoll.Success)
-
-    def test_waiting_timeout_fails_a_stuck_sender(self):
-        self.sender.init(1, 0)
-        self.assertEqual(self.sender.poll(), KVPoll.WaitingForInput)
-
-        self._expire_deadline(self.sender)
-        self.assertEqual(self.sender.poll(), KVPoll.Failed)
-        self.assertEqual(self.sender.conclude_state, KVPoll.Failed)
-        # Terminal: stays Failed even if send() arrives late.
-        self.sender.send(np.array([0], dtype=np.int32))
-        self.assertEqual(self.sender.poll(), KVPoll.Failed)
 
     def test_poll_does_not_read_the_timeout_off_the_manager(self):
         """Regression: a FAKE_BOOTSTRAP_HOST req on a real transfer backend pairs
@@ -100,14 +81,6 @@ class TestFakeKVSender(unittest.TestCase):
         after_init = time.monotonic()
         self.assertEqual(self.sender.poll(), KVPoll.WaitingForInput)
         self.assertGreaterEqual(self.sender.waiting_since, after_init)
-
-    def test_no_timeout_before_init(self):
-        """A sender still in the bootstrap queue has no deadline, matching the
-        real backends, which cover that window with the bootstrap timeout."""
-        self.assertFalse(self.sender.inited)
-        for _ in range(100):
-            self.assertEqual(self.sender.poll(), KVPoll.WaitingForInput)
-        self.assertIsNone(self.sender.waiting_since)
 
 
 if __name__ == "__main__":

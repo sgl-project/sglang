@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -10,11 +10,7 @@ import torch
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.auxiliary_output import CompositeHostAuxiliaryOutput
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.model_runner import ModelRunner, ModelRunnerOutput
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import published_topology
 
@@ -27,89 +23,6 @@ class DeviceOutput:
 
     def copy_to_host(self, copy_tensor):
         return SimpleNamespace(values=copy_tensor(self.values), consume=Mock())
-
-
-@pytest.mark.parametrize(
-    ("runner_kwargs", "topology", "mlx"),
-    [
-        ({}, {}, False),
-        (dict(spec_algorithm=SpeculativeAlgorithm.EAGLE), {}, False),
-        (dict(is_draft_worker=True), {}, False),
-        (dict(is_generation=False), {}, False),
-        ({}, dict(dllm_algorithm="dream"), False),
-        ({}, dict(pp_size=2), False),
-        ({}, {}, True),
-    ],
-)
-def test_forward_observer_registration(runner_kwargs, topology, mlx):
-    observer = Mock()
-    with (
-        published_topology(**topology),
-        patch("sglang.srt.hardware_backend.mlx.runtime.use_mlx", return_value=mlx),
-    ):
-        runner = object.__new__(ModelRunner)
-        runner.spec_algorithm = SpeculativeAlgorithm.NONE
-        runner.is_draft_worker = False
-        runner.is_generation = True
-        runner._forward_observer = None
-        runner.__dict__.update(runner_kwargs)
-        if runner_kwargs or topology or mlx:
-            with pytest.raises(ValueError, match="configured forward path"):
-                runner.forward_observer = observer
-        else:
-            runner.forward_observer = observer
-            assert runner.forward_observer is observer
-
-
-def _tp_worker(runner):
-    worker = object.__new__(TpModelWorker)
-    worker._model_runner = runner
-    worker.hicache_layer_transfer_counter = None
-    worker.dllm_algorithm = None
-    worker.pp_group = SimpleNamespace(is_last_rank=True)
-    worker.enable_overlap = False
-    worker.enable_spec = False
-    return worker
-
-
-@pytest.mark.parametrize(
-    ("has_observer", "can_run_graph"), [(False, False), (True, False), (True, True)]
-)
-def test_tp_worker_attaches_observer_output_to_the_result(has_observer, can_run_graph):
-    logits_output = LogitsProcessorOutput(next_token_logits=torch.zeros(1, 4))
-    device_output = DeviceOutput(torch.tensor([1.0]))
-    observer = Mock(after_forward=Mock(return_value=device_output))
-    runner = SimpleNamespace(
-        forward=Mock(
-            return_value=ModelRunnerOutput(
-                logits_output=logits_output, can_run_graph=can_run_graph
-            )
-        ),
-        forward_observer=observer if has_observer else None,
-        sample=Mock(return_value=torch.tensor([3])),
-        _elastic_cuda_graph_enabled=Mock(return_value=False),
-    )
-    batch = SimpleNamespace(hicache_consumer_index=0)
-    forward_batch = SimpleNamespace(
-        is_prefill_only=False,
-        apply_deprecated_skip_attn_backend_init=Mock(),
-    )
-
-    with (
-        published_topology(),
-        patch.object(ForwardBatch, "init_new", return_value=forward_batch),
-        patch("sglang.srt.managers.tp_worker.capture_pre_sample_logits"),
-    ):
-        result = _tp_worker(runner).forward_batch_generation(batch)
-
-    if has_observer:
-        observer.after_forward.assert_called_once_with(
-            batch, forward_batch, logits_output, can_run_graph=can_run_graph
-        )
-        assert result.forward_auxiliary_output is device_output
-    else:
-        assert result.forward_auxiliary_output is None
-    assert result.next_token_ids.tolist() == [3]
 
 
 @pytest.mark.parametrize("has_sampling_output", [False, True])

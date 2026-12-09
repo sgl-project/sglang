@@ -55,7 +55,7 @@ from sglang.srt.managers.io_struct import (
     wrap_as_pickle,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.mem_cache.hicache_storage import merge_l3_layouts
@@ -247,7 +247,7 @@ class DataParallelController:
 
         # Launch data parallel workers
         self.scheduler_procs = []
-        self.local_kv_event_sources = []
+        self.local_kv_hint_sources = []
         self.workers: list[zmq.Socket | None] = [None] * self.max_dp_size
         self.status: list[bool] = list(self.dp_active)
         self._active_workers: list[int] = list(range(self.launch_dp_size))
@@ -864,13 +864,15 @@ class DataParallelController:
             scheduler_info.append(scheduler_pipe_readers[i].recv())
 
         # Pure-DP TP groups launch concurrently. Their ready replies contain
-        # only publishers owned by schedulers on this node.
+        # only router sources owned by schedulers on this node.
+        hint_sources = [
+            source
+            for info in scheduler_info
+            for source in info.get("kv_hint_sources", [])
+        ]
         with self.env_lock:
-            self.local_kv_event_sources.extend(
-                source
-                for info in scheduler_info
-                for source in info.get("kv_event_sources", [])
-            )
+            # Only a storage backend owning a router source reports any.
+            self.local_kv_hint_sources.extend(hint_sources)
 
         self._record_scheduler_init_infos(scheduler_info)
 
@@ -878,6 +880,7 @@ class DataParallelController:
         with self._scheduler_init_info_lock:
             self._scheduler_init_infos.extend(infos)
             self.max_total_num_tokens = infos[0]["max_total_num_tokens"]
+            self.max_req_len = infos[0]["max_req_len"]
             self.max_req_input_len = infos[0]["max_req_input_len"]
             self.startup_time = aggregate_scheduler_startup_times(
                 info.get("startup_time") for info in self._scheduler_init_infos
@@ -888,6 +891,7 @@ class DataParallelController:
         with self._scheduler_init_info_lock:
             init_info = {
                 "max_total_num_tokens": self.max_total_num_tokens,
+                "max_req_len": self.max_req_len,
                 "max_req_input_len": self.max_req_input_len,
                 "startup_time": self.startup_time,
             }
@@ -1078,9 +1082,9 @@ def run_data_parallel_controller_process(
             **controller.get_init_info(),
             SCHEDULER_PIDS_ARG: scheduler_pids,
         }
-        if get_serving().grpc_port is not None:
-            init_info["kv_event_sources"] = sorted(
-                controller.local_kv_event_sources, key=lambda source: source["dp_rank"]
+        if controller.local_kv_hint_sources:
+            init_info["kv_hint_sources"] = sorted(
+                controller.local_kv_hint_sources, key=lambda source: source["dp_rank"]
             )
         pipe_writer.send(init_info)
         # The primary owns routing for the expanded scheduler set.

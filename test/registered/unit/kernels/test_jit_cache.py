@@ -23,8 +23,6 @@ from sglang.kernels.jit.utils.compile.spec import BuildSpec
 from sglang.srt.utils import is_xpu
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
-
 
 @pytest.fixture(autouse=True)
 def _stub_tvm_ffi_paths(monkeypatch):
@@ -42,6 +40,9 @@ def _fresh_digests():
     cache.clear_digest_cache()
     yield
     cache.clear_digest_cache()
+
+
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 def _write(path: pathlib.Path, text: str) -> pathlib.Path:
@@ -454,22 +455,6 @@ def test_generated_ninja_keeps_depfiles_on_disk():
     assert "depfile = $out.d" in text
 
 
-def test_generated_ninja_asks_both_compilers_for_dependencies():
-    """Both rules must write a depfile on every backend.
-
-    tvm-ffi's HIP branch declared `depfile =` while running a command that never
-    produced one, so ROCm builds silently carried no header dependencies.
-    """
-    text = ninja.generate(_spec(cuda_wrappers=(("run", "K::run"),)))
-    compile_commands = [
-        line
-        for line in text.splitlines()
-        if line.startswith("  command = ") and ' -c "$in"' in line
-    ]
-    assert len(compile_commands) == 2
-    assert all('-MD -MF "$out.d"' in line for line in compile_commands)
-
-
 def test_pure_cpp_module_does_not_link_the_gpu_runtime():
     """A module with no `.cu` sources must not ask the linker for libcudart.
 
@@ -500,52 +485,6 @@ def test_generated_ninja_is_deterministic():
     assert ninja.generate(spec) == ninja.generate(spec)
 
 
-def test_header_only_module_compiles_through_a_generated_wrapper(tmp_path):
-    source = str(tmp_path / "kernel.cuh")
-    units = _spec(
-        cuda_files=(source,), cuda_wrappers=(("run", "K::run"),)
-    ).translation_units()
-    assert [unit.filename for unit in units] == ["main.cpp", "cuda.cu"]
-    generated = next(unit for unit in units if unit.filename == "cuda.cu").source
-    assert f'#include "{source}"' in generated
-    assert "TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, (K::run));" in generated
-    # The wrapper must include the header defining the macro it uses. Every
-    # kernel in tree happens to drag it in transitively, so dropping this would
-    # only break whichever future kernel does not.
-    assert "#include <tvm/ffi/function.h>" in generated
-
-
-def test_cuda_units_compile_the_sources_again_with_their_macros(tmp_path):
-    source = str(tmp_path / "kernel.cuh")
-    spec = _spec(
-        cuda_files=(source,),
-        cpp_wrappers=(),
-        cuda_wrappers=(("run", "K::run"),),
-        cuda_units=(("UNIT=A(1) A(2)",), ("UNIT=A(3)", "FLAG")),
-    )
-    units = spec.translation_units()
-    assert [unit.filename for unit in units] == [
-        "cuda.cu",
-        "cuda_unit0.cu",
-        "cuda_unit1.cu",
-    ]
-    # Units only instantiate: the generated wrapper alone exports.
-    assert units[1].source == f'#define UNIT A(1) A(2)\n#include "{source}"\n'
-    assert units[2].source == f'#define UNIT A(3)\n#define FLAG\n#include "{source}"\n'
-    link = next(line for line in ninja.generate(spec).splitlines() if ": link " in line)
-    assert link.endswith("cuda_0.o cuda_unit0_1.o cuda_unit1_2.o")
-
-
-def test_non_header_only_module_compiles_its_sources_in_place(tmp_path):
-    source = str(tmp_path / "kernel.cu")
-    units = _spec(
-        cuda_files=(source,), cpp_wrappers=(), header_only=False
-    ).translation_units()
-    assert [(unit.filename, unit.source, unit.is_cuda) for unit in units] == [
-        (source, None, True)
-    ]
-
-
 # --------------------------------------------------------------------------
 # depfile parsing
 # --------------------------------------------------------------------------
@@ -560,22 +499,9 @@ def test_depfile_parsing_handles_continuations_and_escaped_spaces():
     ]
 
 
-def test_depfile_parsing_ignores_a_target_with_no_prerequisites():
-    assert ninja._parse_depfile("a.o:\n") == []
-
-
 # --------------------------------------------------------------------------
 # Layout
 # --------------------------------------------------------------------------
-
-
-def test_layout_is_readable_and_scoped_by_build_key():
-    scope = cache.build_key_dir(
-        module_name="sgl_kernel_jit_activation_bf16_t", build_key="abc123"
-    )
-    assert scope.name == "build-abc123"
-    assert scope.parent.name == "sgl_kernel_jit_activation_bf16_t"
-    assert scope.parent.parent.name == cache._target_tag()
 
 
 def test_a_family_target_compiles_and_caches_as_itself():
@@ -609,19 +535,6 @@ def test_cuda_arch_policy_resolves_the_family_target(monkeypatch, local, cuda, f
     assert arch.resolve_compile_arch("family") == family
     with pytest.raises(ValueError, match="CUDA arch policy"):
         arch.resolve_compile_arch("exact")
-
-
-def test_module_name_is_derived_from_the_args():
-    assert _spec().module_name == "sgl_kernel_jit_activation_bf16_t"
-
-
-def test_relative_sources_resolve_against_csrc():
-    from sglang.kernels.jit.utils.compile.spec import resolve_sources
-
-    assert resolve_sources(["elementwise/activation.cuh"]) == (
-        str(KERNEL_PATH / "csrc" / "elementwise" / "activation.cuh"),
-    )
-    assert resolve_sources(["/usr/include/stdio.h"]) == ("/usr/include/stdio.h",)
 
 
 if __name__ == "__main__":

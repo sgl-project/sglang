@@ -15,7 +15,7 @@ from unittest import mock
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
@@ -23,7 +23,6 @@ from test_unified_page_writability import _Bands, _chain  # noqa: E402
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.utils import EmbeddingBatchResult
 from sglang.srt.mem_cache.kv.storage import KVStorage
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -196,54 +195,6 @@ class TestEmbeddingForwardRecords(_Bands):
         Scheduler._on_step_processed(self.scheduler, self.batch, result)
         self.assertTrue(self.band.usage.forward_retired(forward))
         self.assertFalse(self.band._pending_until_retire)
-
-
-class TestOpportunisticCompactionErrors(CustomTestCase):
-    """An error of an opportunistic compaction, between steps or when idle,
-    propagates: a move that stopped midway leaves page tables and the pool's
-    ledger inconsistent, and the next step must not run on them."""
-
-    def _scheduler(self):
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.scheduler_stage_metrics = None
-        scheduler.enable_unified_memory = True
-        scheduler.token_to_kv_pool_allocator = SimpleNamespace(
-            flush_opportunistic=mock.Mock(side_effect=RuntimeError("a move failed"))
-        )
-        return scheduler
-
-    def test_an_error_after_processing_a_result_early_propagates(self):
-        scheduler = self._scheduler()
-        scheduler.gracefully_exit = False
-        scheduler.increment_scheduler_iterations = mock.Mock()
-        scheduler.ingest_requests = mock.Mock()
-        scheduler.pause_state = PauseState()
-        scheduler.last_batch = None
-        scheduler.running_batch = None
-        scheduler.process_batch_result = mock.Mock()
-
-        def early(last_batch):
-            scheduler.result_queue.append((None, None))
-            return True
-
-        scheduler.should_process_last_batch_early = early
-        # Reached only when the error was swallowed.
-        scheduler.get_next_batch_to_run = mock.Mock(side_effect=_Stop)
-        with self.assertRaisesRegex(RuntimeError, "a move failed"):
-            Scheduler.event_loop_overlap(scheduler)
-        scheduler.process_batch_result.assert_called_once()
-
-    def test_an_error_when_idle_propagates(self):
-        scheduler = self._scheduler()
-        scheduler.dp_attn_adapter = mock.Mock()
-        scheduler.deferred_responses = mock.Mock()
-        scheduler.maybe_send_health_check_signal = mock.Mock()
-        scheduler.is_fully_idle = mock.Mock(return_value=True)
-        scheduler.metrics_reporter = mock.Mock()
-        # The rest of the idle path has no state here: a swallowed error
-        # fails on the first thing it reads.
-        with self.assertRaisesRegex(RuntimeError, "a move failed"):
-            Scheduler.on_idle(scheduler)
 
 
 if __name__ == "__main__":

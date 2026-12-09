@@ -622,7 +622,7 @@ require_prebuilt_rust_exts() {
     suffix=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
     local missing=()
     local module
-    for module in server grpc multimodal; do
+    for module in server multimodal; do
         [ -f "python/sglang/srt/rust_extensions/_${module}${suffix}" ] || missing+=("${module}")
     done
     [ -f "python/sglang/srt/mem_cache/rust_tree_core/mem_cache${suffix}" ] \
@@ -986,8 +986,17 @@ print("NCCL package and runtime versions are 2.31.2")
 
 import torch
 print(torch.version.cuda)
-import deep_ep
-print(f"deep_ep loads from {deep_ep.__file__}")
+if os.environ.get("SGLANG_CI_IMAGE_BUILD") == "1":
+    # deep_ep refuses to import without a CUDA device, and an image build has
+    # none: check that it is installed instead.
+    import importlib.util
+    deep_ep_spec = importlib.util.find_spec("deep_ep")
+    if deep_ep_spec is None:
+        raise SystemExit("deep_ep is not installed")
+    print(f"deep_ep installed at {deep_ep_spec.origin} (not imported: no GPU in an image build)")
+else:
+    import deep_ep
+    print(f"deep_ep loads from {deep_ep.__file__}")
 import cutlass
 import cutlass.cute
 
@@ -1011,7 +1020,7 @@ print(f"sglang resolves to {spec.origin}")
 # so a .so that cannot load passes find_spec and only fails inside some suite.
 import importlib
 if os.environ["SGLANG_CI_OPTIONAL_DEPS"] != "diffusion":
-    for mod in ("server", "grpc", "multimodal"):
+    for mod in ("server", "multimodal"):
         name = f"sglang.srt.rust_extensions._{mod}"
         try:
             importlib.import_module(name)

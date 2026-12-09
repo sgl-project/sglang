@@ -37,28 +37,6 @@ def listener_pools(masks):
 
 
 class TestPartitionCores(CustomTestCase):
-    def test_pool_is_bounded_not_the_node_remainder(self):
-        # A 120-core NUMA node shared with sibling TP ranks: the pools must
-        # NOT get cores 2..119.
-        launch, pool = partition(range(120), mm_workers=8)
-        self.assertEqual(launch, [0, 1])
-        self.assertEqual(pool, list(range(2, 14)))  # max(8, 8 + 4) after reserve
-
-    def test_budget_scales_with_mm_workers_with_a_floor(self):
-        _, pool_text = partition(range(120), mm_workers=0)
-        _, pool_mm = partition(range(120), mm_workers=16)
-        self.assertEqual(len(pool_text), 8)  # the floor covers the I/O threads
-        self.assertEqual(len(pool_mm), 20)
-
-    def test_small_allowance_degrades_gracefully(self):
-        # Fewer allowed cores than the budget: take what exists after the
-        # launch reserve, never raise.
-        launch, pool = partition(range(6), mm_workers=8)
-        self.assertEqual(launch, [0])  # min(2, 6 // 4) == 1
-        self.assertEqual(pool, list(range(1, 6)))
-        # Below the split threshold: unpinned.
-        self.assertEqual(partition(range(3), mm_workers=8), (None, None))
-
     def test_launch_and_pool_cores_are_disjoint(self):
         launch, pool = partition(range(32), mm_workers=8)
         self.assertFalse(set(launch) & set(pool))

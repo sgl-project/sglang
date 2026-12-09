@@ -1907,7 +1907,7 @@ class TestCosmosDreamsUnifiedContract(unittest.TestCase):
 class TestCosmosDreamsRuntime(unittest.TestCase):
     def test_releasing_model_memory_drops_the_denoise_graph(self):
         from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
-            _release_cuda_graphs,
+            _release_device_state,
         )
 
         model = cosmos_dreams.CosmosDreamsTransformer.__new__(
@@ -1916,8 +1916,8 @@ class TestCosmosDreamsRuntime(unittest.TestCase):
         torch.nn.Module.__init__(model)
         runner = mock.Mock()
         model.denoise_runner = runner
-        _release_cuda_graphs(model)
-        _release_cuda_graphs(model)
+        _release_device_state(model)
+        _release_device_state(model)
         self.assertIsNone(model.denoise_runner)
         runner.reset.assert_called_once()
 

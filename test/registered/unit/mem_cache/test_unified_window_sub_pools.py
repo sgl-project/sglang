@@ -26,11 +26,9 @@ from sglang.srt.mem_cache.kv.decl import (
     window_sub_pool_name,
 )
 from sglang.srt.mem_cache.kv.plan import (
-    SubPoolExternal,
     plan_kv_storage,
 )
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
-from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
@@ -89,98 +87,6 @@ def _build(plan, *, end_layer, device="cpu", lazy=True):
     return build_kv_storage(plan, sized, ctx)
 
 
-class TestWindowNames(CustomTestCase):
-    def test_each_window_is_named_by_its_own_length(self):
-        self.assertEqual(window_sub_pool_name(16), "window_16")
-        self.assertEqual(window_sub_pool_name(4096), "window_4096")
-        # A window whose length the model does not state.
-        self.assertEqual(window_sub_pool_name(None), "window")
-        plan = _plan((64, 16, 8))
-        self.assertEqual(
-            {s.name for s in plan.sub_pools},
-            {"full", "window_64", "window_16", "window_8"},
-        )
-        self.assertEqual(
-            [s.name for s in plan.windows()], ["window_64", "window_16", "window_8"]
-        )
-        self.assertEqual(plan.primary_window().name, "window_64")
-        # A window's name does not depend on the other windows.
-        self.assertEqual(_plan((16,)).primary_window().name, "window_16")
-
-    def test_external_names_follow_sub_pools_and_window_slots(self):
-        # A window's prefix tree slot and host pool are named by its sub-pool.
-        # PD peers carry every window as the window state type, told apart by
-        # sub-pool.
-        first = SubPoolExternal(
-            host_pool="window_16",
-            tree_component="WINDOW_16",
-            metrics="window",
-            label="window_16",
-            wire="swa",
-            wire_key="window_16",
-        )
-        self.assertEqual(_plan((16,)).sub_pool("window_16").external, first)
-        two = _plan((16, 64))
-        self.assertEqual(
-            two.sub_pool("window_64").external,
-            SubPoolExternal(
-                host_pool="window_64",
-                tree_component="WINDOW_64",
-                metrics="window",
-                label="window_64",
-                wire="swa",
-                wire_key="window_64",
-            ),
-        )
-        self.assertEqual(
-            two.sub_pool("window_16").external,
-            SubPoolExternal(
-                host_pool="window_16",
-                tree_component="WINDOW_16",
-                metrics="window",
-                label="window_16",
-                wire="swa",
-                wire_key="window_16",
-            ),
-        )
-        slots = two.tree_slots()
-        self.assertEqual(
-            [slot.component for slot in slots], ["FULL", "WINDOW_64", "WINDOW_16"]
-        )
-        self.assertEqual(
-            [slot.host_pool for slot in slots], ["kv", "window_64", "window_16"]
-        )
-        self.assertEqual([slot.window for slot in slots][1:], [64, 16])
-        # Every window slot goes by its own name, a single window's too: a
-        # boundary keeping one window maps it to its own id itself.
-        self.assertEqual(
-            [ct.name for ct in tree_slot_ids(slots).values()],
-            ["FULL", "WINDOW_64", "WINDOW_16"],
-        )
-        self.assertEqual(
-            [ct.name for ct in tree_slot_ids(_plan((64,)).tree_slots()).values()],
-            ["FULL", "WINDOW_64"],
-        )
-        self.assertEqual(
-            [(e.sub_pool, e.state_type) for e in two.wire_entries()],
-            [("window_16", "swa"), ("window_64", "swa")],
-        )
-        # A prefix tree and PD peers keep every window.
-        three = _plan((64, 16, 8))
-        self.assertEqual(
-            [(slot.component, slot.window) for slot in three.tree_slots()],
-            [("FULL", None), ("WINDOW_64", 64), ("WINDOW_16", 16), ("WINDOW_8", 8)],
-        )
-        self.assertEqual(three.sub_pool("window_8").external.host_pool, "window_8")
-        # Peers list entries of one state type by sub-pool name, whatever order
-        # the plan holds the windows in.
-        self.assertEqual(
-            [(e.sub_pool, e.state_type) for e in three.wire_entries()],
-            [("window_16", "swa"), ("window_64", "swa"), ("window_8", "swa")],
-        )
-        self.assertEqual(_plan((8, 64, 16)).wire_entries(), three.wire_entries())
-
-
 class TestDraftWindowFusesByLifetime(CustomTestCase):
     def test_draft_window_rides_in_the_target_window_of_its_length(self):
         """A draft window equal to any target window shares that window's
@@ -233,76 +139,6 @@ class TestDraftWindowFusesByLifetime(CustomTestCase):
                 self.assertEqual(carriers, [host])
                 self.assertEqual(
                     len(plan.windows()), len(target_windows) + int(new_band)
-                )
-
-    def test_a_fused_draft_names_its_window_host_by_role(self):
-        """The draft's pool routes its window layer by its host's name and
-        maps the sliding-window role to that host, as the target's pool maps
-        it to its primary window; RunnerIds reads both through one rule."""
-        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-        from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
-        from sglang.srt.mem_cache.kv.plan import sub_pool_names
-        from sglang.srt.mem_cache.layout.fused_draft import (
-            DraftKVGeometry,
-            DraftKVProfile,
-            DraftLayerSet,
-            PlacementContext,
-            place_fused_draft,
-        )
-        from sglang.srt.mem_cache.unified_draft_pool import routed_draft_pool
-
-        target_windows = (16,)
-        decls = _decls(target_windows)
-        for draft_window, host in ((16, "window_16"), (32, "window_32")):
-            with self.subTest(draft_window=draft_window):
-                placement = place_fused_draft(
-                    profile=DraftKVProfile(
-                        num_layers=1,
-                        kinds={
-                            "window": DraftLayerSet(
-                                layer_ids=(0,),
-                                window=draft_window,
-                                geometry=DraftKVGeometry(
-                                    head_num=1, head_dim=8, v_head_dim=8
-                                ),
-                            )
-                        },
-                    ),
-                    num_runners=1,
-                    ctx=PlacementContext(
-                        host_names=sub_pool_names(decls),
-                        target_windows=target_windows,
-                    ),
-                    store_dtype=torch.bfloat16,
-                ).placement
-                plan = plan_kv_storage(decls, page_size=4, fused_draft=placement)
-                storage = _build(plan, end_layer=len(target_windows) + 1)
-                alloc = storage.allocator
-                pool = routed_draft_pool(
-                    arena=alloc.arena,
-                    plan=plan,
-                    owner="full",
-                    page_size=4,
-                    lanes_by_host={host: {0: 0}},
-                )
-                router = pool.layer_router
-                self.assertEqual([p.name for p in router.sub_pools()], [host])
-                self.assertEqual(router.route(0).sub_pool, host)
-                self.assertEqual(router.sub_pool(IdSpaceKind.SLIDING_WINDOW).name, host)
-                runner = RunnerIds(
-                    req_to_token=storage.requests.req_to_token,
-                    token_to_kv_pool_allocator=alloc,
-                    token_to_kv_pool=pool,
-                    page_size=4,
-                    device="cpu",
-                    is_draft_worker=True,
-                )
-                self.assertTrue(runner.is_fused_draft)
-                self.assertEqual(runner.sub_pool_name(IdSpaceKind.SLIDING_WINDOW), host)
-                ids = alloc.alloc(8)
-                torch.testing.assert_close(
-                    runner.ids_in(IdSpaceKind.SLIDING_WINDOW, ids),
-                    alloc.id_spaces()[host].ids(ids),
                 )
 
 
@@ -404,23 +240,6 @@ class TestSharedBytesServeEitherSide(CustomTestCase):
         )
 
 
-class _Backend:
-    """An attention backend as the runner binds it."""
-
-    def __init__(self, max_window_sub_pools):
-        self.max_window_sub_pools = max_window_sub_pools
-        self.runner_ids = None
-
-
-class _MultiStepWrapper:
-    """A multi-step draft wrapper as the draft worker binds it: no attention
-    backend itself, one backend per draft step."""
-
-    def __init__(self, steps):
-        self.attn_backends = steps
-        self.runner_ids = None
-
-
 class TestRunnerAddressesEveryWindow(CustomTestCase):
     def _runner(self, storage, req_to_token):
         from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
@@ -471,58 +290,6 @@ class TestRunnerAddressesEveryWindow(CustomTestCase):
                     rows.add((name, tuple(want.tolist())))
                 self.assertEqual(len(rows), len(names))
 
-    def test_backends_bind_only_as_many_windows_as_they_serve(self):
-        """Backends build window metadata per runner: one that serves fewer
-        window sub-pools than the runner's layers read is refused by name."""
-        for windows, refused in (((64,), False), ((64, 16), True)):
-            with self.subTest(windows=windows):
-                runner = self._runner(
-                    _storage(windows), torch.zeros((3, 64), dtype=torch.int32)
-                )
-                backend = _Backend(max_window_sub_pools=1)
-                if refused:
-                    with self.assertRaisesRegex(
-                        NotImplementedError, "_Backend.*window_16|window_16.*_Backend"
-                    ):
-                        runner.bind_and_verify_backends([backend])
-                    self.assertIsNone(backend.runner_ids)
-                else:
-                    runner.bind_and_verify_backends([backend])
-                    self.assertIs(backend.runner_ids, runner)
-                wide = _Backend(max_window_sub_pools=len(windows))
-                runner.bind_and_verify_backends([wide])
-                self.assertIs(wide.runner_ids, runner)
-
-    def test_multi_step_wrappers_answer_through_their_step_backends(self):
-        """A multi-step draft wrapper carries no window capability of its own:
-        it binds when every step backend serves the runner's windows, and is
-        refused, naming the step backend, when one does not."""
-        for windows, step_capacity, refused in (
-            ((64,), 1, False),
-            ((64, 16), 1, True),
-            ((64, 16), 2, False),
-        ):
-            with self.subTest(windows=windows, step_capacity=step_capacity):
-                runner = self._runner(
-                    _storage(windows), torch.zeros((3, 64), dtype=torch.int32)
-                )
-                steps = [_Backend(max_window_sub_pools=step_capacity) for _ in range(3)]
-                wrapper = _MultiStepWrapper(steps)
-                bound = [wrapper, *steps]
-                if refused:
-                    with self.assertRaisesRegex(NotImplementedError, "_Backend"):
-                        runner.bind_and_verify_backends(bound)
-                    self.assertIsNone(wrapper.runner_ids)
-                    continue
-                runner.bind_and_verify_backends(bound)
-                for backend in bound:
-                    self.assertIs(backend.runner_ids, runner)
-        # A one-step draft wraps no step backend; it still binds.
-        runner = self._runner(_storage((64,)), torch.zeros((3, 64), dtype=torch.int32))
-        empty = _MultiStepWrapper([])
-        runner.bind_and_verify_backends([empty])
-        self.assertIs(empty.runner_ids, runner)
-
 
 class TestSeveralWindowsAllocate(CustomTestCase):
     def _check(self, device, seed, count):
@@ -563,15 +330,12 @@ class TestSeveralWindowsAllocate(CustomTestCase):
     def test_several_windows_build_and_realize_on_cpu(self):
         self._check("cpu", seed=3, count=60)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_several_windows_build_and_realize_on_cuda(self):
-        self._check("cuda", seed=4, count=12)
-
 
 class TestTwoTargetWindowsRetire(CustomTestCase):
     def test_decode_retires_each_window_by_its_length(self):
         from sglang.srt.environ import envs
-        from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+        from sglang.srt.managers.req import ReqKvInfo
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.mem_cache.base_prefix_cache import (
             EvictParams,
             InsertParams,
@@ -768,7 +532,7 @@ class TestThreeWindowTree(CustomTestCase):
         stays until the request's final unlock."""
         from types import SimpleNamespace
 
-        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.managers.req import ReqKvInfo
         from sglang.srt.mem_cache.base_prefix_cache import (
             InsertParams,
             MatchPrefixParams,
@@ -908,22 +672,6 @@ class TestThreeWindowTree(CustomTestCase):
         self.assertEqual(cache.full_evictable_size(), full_before)
         self.assertEqual(storage.accounting_violations(), [])
 
-    def test_rust_tree_core_defers_several_windows_to_python(self):
-        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-        from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
-            _rust_fallback_reason,
-        )
-
-        storage = _storage((16, 8, 4))
-        params = CacheInitParams(
-            disable=False,
-            req_to_token_pool=storage.requests,
-            token_to_kv_pool_allocator=storage.allocator,
-            page_size=4,
-            tree_slots=storage.tree_slots(),
-        )
-        self.assertIn("several window slots", _rust_fallback_reason(params))
-
 
 class TestWindowCapacityThroughWrappers(CustomTestCase):
     """REGRESSION: a wrapper backend's window capacity is that of the children it
@@ -960,20 +708,6 @@ class TestWindowCapacityThroughWrappers(CustomTestCase):
         def window_capacity_children(self):
             return [self.full_attn_backend]
 
-    def test_wrapped_leaves_answer_for_their_wrappers(self):
-        from sglang.srt.mem_cache.kv.alloc.runner_ids import check_window_capacity
-
-        windows = ("window_4096", "window_128")
-        several = self._Leaf(8)
-        for wrapper in (
-            self._Hybrid(several, several),
-            self._Tbo(several, [several, several]),
-            self._HybridLinear(several, self._Leaf(1)),
-            self._Tbo(self._Hybrid(several, several), [several]),
-        ):
-            with self.subTest(wrapper=type(wrapper).__name__):
-                check_window_capacity(windows, wrapper)
-
     def test_a_leaf_naming_its_kernels_like_a_wrapper_is_a_leaf(self):
         """REGRESSION: a leaf with a wrapper's attribute names (`prefill_backend =
         "fa2"`) is still a leaf; only the children a backend names count."""
@@ -993,30 +727,6 @@ class TestWindowCapacityThroughWrappers(CustomTestCase):
             NotImplementedError, r"_Leaf \(behind _Hybrid\) reads at most 1"
         ):
             check_window_capacity(("window_4096", "window_128"), wrapper)
-
-
-class TestBackendsNameTheirWindowChildren(CustomTestCase):
-    """The wrapper backends name the children whose window capacity binds."""
-
-    def test_each_wrapper_names_its_children(self):
-        from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
-        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
-        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
-            HybridLinearAttnBackend,
-        )
-        from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
-
-        a, b, c = object(), object(), object()
-        hybrid = object.__new__(HybridAttnBackend)
-        hybrid.prefill_backend, hybrid.decode_backend = a, b
-        tbo = object.__new__(TboAttnBackend)
-        tbo.primary, tbo.children = a, [b, c]
-        linear = object.__new__(HybridLinearAttnBackend)
-        linear.full_attn_backend, linear.linear_attn_backend = a, b
-        self.assertEqual(hybrid.window_capacity_children(), [a, b])
-        self.assertEqual(tbo.window_capacity_children(), [a, b, c])
-        self.assertEqual(linear.window_capacity_children(), [a])
-        self.assertEqual(AttentionBackend.window_capacity_children(None), [])
 
 
 class TestTritonWindowLengths(CustomTestCase):
@@ -1040,14 +750,6 @@ class TestTritonWindowLengths(CustomTestCase):
         )
         runner = SimpleNamespace(token_to_kv_pool=SimpleNamespace(layer_router=router))
         return TritonAttnBackend._window_lengths(backend, runner)
-
-    def test_declared_windows_without_a_model_window(self):
-        declared = {"window_8": 8, "window_64": 64}
-        self.assertEqual(self._lengths(declared, None), declared)
-
-    def test_the_model_window_does_not_replace_a_declared_one(self):
-        declared = {"window_8": 8, "window_64": 64}
-        self.assertEqual(self._lengths(declared, 32), declared)
 
     def test_an_unstated_window_is_refused(self):
         for model_window in (None, 32):

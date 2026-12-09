@@ -1,6 +1,5 @@
 import functools
 import logging
-import os
 import sys
 from enum import IntEnum
 from typing import TYPE_CHECKING, Callable, Optional
@@ -26,13 +25,38 @@ indexer_weight_stream = None
 gva_is_inited = False
 
 
+def is_npu_op_supported(operator: Callable) -> bool:
+    """Check whether the default implementation is registered on this NPU."""
+    from sgl_kernel_npu.operators.utils.registry import (
+        UnsupportedGenerationError,
+        get_impl,
+    )
+
+    try:
+        get_impl(operator, "auto")
+    except UnsupportedGenerationError:
+        return False
+    return True
+
+
 def _is_npu_arch(arch: int) -> bool:
     if not is_npu():
         return False
 
-    import acl
+    try:
+        import acl
 
-    return acl.rt.get_device_info(0, 601) == (arch, 0)
+        arch_id, ret = acl.rt.get_device_info(0, 601)
+    except Exception:
+        pass
+    else:
+        if ret == 0:
+            return arch_id == arch
+
+    # The kernel registry also recognizes SoC families when ACL lacks attribute 601.
+    from sgl_kernel_npu.operators.utils.generation import get_hardware
+
+    return get_hardware().arch_id == arch
 
 
 @functools.lru_cache(maxsize=1)
@@ -223,10 +247,8 @@ def set_default_server_args(args: "ServerArgs"):
         )
         from sglang.srt.configs.model_config import is_deepseek_v4
 
-        # Only DSV4 and MLA have migrated to AIV transfers so far;
-        # all remaining paths will migrate soon.
+        # DSV4 and MLA require their own host layouts; other models use direct pages.
         if is_deepseek_v4(model_config_of(args).hf_config):
-            os.environ.setdefault("SGLANG_HICACHE_HOST_MEM_BACKEND", "acl")
             declare_resolution(
                 args,
                 "set_default_server_args",
@@ -237,7 +259,6 @@ def set_default_server_args(args: "ServerArgs"):
                 ),
             )
         elif use_mla_backend(args):
-            os.environ.setdefault("SGLANG_HICACHE_HOST_MEM_BACKEND", "acl")
             declare_resolution(
                 args,
                 "set_default_server_args",
@@ -411,7 +432,9 @@ def npu_format_cast(
     # _is_nz_aligned ND fallback — the FP4 matmul strictly requires NZ, so a
     # silent ND fallback would corrupt results.
     if customize_dtype is not None or input_dtype is not None:
-        return torch.ops.npu.npu_format_cast(
+        from sgl_kernel_npu.operators.data_move import format_cast
+
+        return format_cast(
             tensor,
             int(acl_format),
             customize_dtype=customize_dtype,
@@ -430,7 +453,9 @@ def npu_format_cast(
         )
         return tensor
 
-    return torch.ops.npu.npu_format_cast(tensor, acl_format.value)
+    from sgl_kernel_npu.operators.data_move import format_cast
+
+    return format_cast(tensor, acl_format.value)
 
 
 def get_indexer_weight_stream():

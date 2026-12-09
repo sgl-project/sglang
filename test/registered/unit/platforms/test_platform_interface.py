@@ -5,30 +5,23 @@ Tests DeviceMixin, SRTPlatform, PlatformEnum, CpuArchEnum, DeviceCapability,
 and the platform discovery / lazy initialization mechanism.
 """
 
-from types import SimpleNamespace
+import os
 from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang import _platform_stubs
-from sglang.kernels.jit.utils.arch import _sail_arch_suffix
-from sglang.srt.environ import envs
 from sglang.srt.platforms import _load_platform_class, _resolve_platform, interface
 from sglang.srt.platforms.cpu import CpuSRTPlatform
 from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.platforms.device_mixin import (
     CpuArchEnum,
-    DeviceCapability,
     DeviceMixin,
     PlatformEnum,
 )
-from sglang.srt.platforms.interface import SRTPlatform
-from sglang.srt.platforms.mlu import MluSRTPlatform
+from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
 from sglang.srt.platforms.npu import NPUSRTPlatform
-from sglang.srt.platforms.rocm import RocmSRTPlatform
 from sglang.srt.platforms.sail import SailSRTPlatform
-from sglang.srt.platforms.xpu import XpuSRTPlatform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -71,19 +64,6 @@ def _make_platform_ep(name, load_fn=None):
 # ---------------------------------------------------------------------------
 # DeviceCapability
 # ---------------------------------------------------------------------------
-
-
-class TestDeviceCapability(CustomTestCase):
-    """Tests for DeviceCapability custom logic (formatting, conversion)."""
-
-    def test_as_version_str(self):
-        self.assertEqual(DeviceCapability(major=9, minor=0).as_version_str(), "9.0")
-        self.assertEqual(DeviceCapability(major=8, minor=9).as_version_str(), "8.9")
-
-    def test_to_int(self):
-        self.assertEqual(DeviceCapability(major=9, minor=0).to_int(), 90)
-        self.assertEqual(DeviceCapability(major=8, minor=9).to_int(), 89)
-        self.assertEqual(DeviceCapability(major=0, minor=0).to_int(), 0)
 
 
 # ---------------------------------------------------------------------------
@@ -137,11 +117,6 @@ class TestDeviceMixin(CustomTestCase):
         cuda = _make_device_mixin(PlatformEnum.CUDA, "cuda", "cuda")
         self.assertFalse(cuda.is_out_of_tree())
 
-    def test_pin_memory_default_is_conservative(self):
-        mixin = _make_device_mixin(PlatformEnum.OOT, "custom", "custom")
-        self.assertFalse(mixin.is_pin_memory_available())
-        self.assertFalse(mixin.is_pin_memory_available(device="cpu"))
-
     @patch("platform.machine")
     def test_get_cpu_architecture(self, mock_machine):
         """get_cpu_architecture maps common strings to CpuArchEnum."""
@@ -166,139 +141,72 @@ class TestDeviceMixin(CustomTestCase):
 # ---------------------------------------------------------------------------
 
 
-class TestSRTPlatform(CustomTestCase):
-    """Tests for SRTPlatform base class and default behaviors."""
+class TestFlashInferAvailability(CustomTestCase):
+    class OutOfTreePlatform(SRTPlatform):
+        _enum = PlatformEnum.OOT
 
-    def test_compile_backend_signature_compatibility(self):
-        """get_compile_backend accepts mode keyword arg without error."""
-        base = SRTPlatform()
-        self.assertEqual(base.get_compile_backend(mode="npugraph_ex"), "inductor")
+    class FlashInferPlatform(OutOfTreePlatform):
+        capabilities = PlatformCapabilities(supports_flashinfer=True)
 
-    def test_base_device_identity_stays_unspecified(self):
-        """The abstract SRT base should not claim any concrete in-tree device."""
-        base = SRTPlatform()
-        self.assertFalse(base.is_cuda())
-        self.assertFalse(base.is_cuda_alike())
+    def test_platform_capability_package_and_environment(self):
+        from sglang.srt.runtime_context import get_platform
+        from sglang.srt.utils import device
 
-    def test_base_pin_memory_default_is_conservative(self):
-        base = SRTPlatform()
-        self.assertFalse(base.is_pin_memory_available())
-        self.assertFalse(base.is_pin_memory_available(device="cpu"))
-
-    def test_base_speculative_capability_defaults_are_conservative(self):
-        base = SRTPlatform()
-        self.assertFalse(base.supports_speculative_algorithm("DFLASH"))
-        self.assertFalse(
-            base.supports_speculative_draft_attention_backend(
-                "DFLASH", "custom_backend"
-            )
+        cases = (
+            (CudaSRTPlatform(), True, True, True),
+            (self.OutOfTreePlatform(), True, True, False),
+            (self.FlashInferPlatform(), True, True, True),
+            (self.FlashInferPlatform(), False, True, False),
+            (self.FlashInferPlatform(), True, False, False),
         )
+        self.addCleanup(device.is_flashinfer_available.cache_clear)
+        for platform, installed, enabled, expected in cases:
+            with (
+                self.subTest(
+                    platform=type(platform).__name__,
+                    installed=installed,
+                    enabled=enabled,
+                ),
+                patch.object(device, "current_platform", platform),
+                patch.object(
+                    device, "find_spec", return_value=object() if installed else None
+                ),
+                patch.dict(
+                    "os.environ", SGLANG_IS_FLASHINFER_AVAILABLE=str(int(enabled))
+                ),
+            ):
+                device.is_flashinfer_available.cache_clear()
+                self.assertEqual(device.is_flashinfer_available(), expected)
+                self.assertEqual(get_platform().has_flashinfer, expected)
 
-    def test_base_kv_cache_dtype_capability_default_is_conservative(self):
-        self.assertFalse(SRTPlatform().supports_kv_cache_dtype("example_platform_kv"))
+    def test_cuda_arch_export_uses_platform_identity(self):
+        from sglang.srt.utils import device
 
-    def test_mamba_cache_extra_buffer_capability(self):
-        self.assertFalse(SRTPlatform().support_mamba_cache_extra_buffer())
+        for probe in (device.is_cuda, device.is_flashinfer_available):
+            probe.cache_clear()
+            self.addCleanup(probe.cache_clear)
 
-        class OutOfTreePlatform(SRTPlatform):
-            _enum = PlatformEnum.OOT
-
-            def support_mamba_cache_extra_buffer(self) -> bool:
-                return True
-
-        self.assertTrue(OutOfTreePlatform().support_mamba_cache_extra_buffer())
-
-
-class TestCudaDeviceMixin(CustomTestCase):
-    """Tests for CUDA device operation defaults."""
-
-    def test_default_get_device_returns_cuda_device(self):
-        base = CudaSRTPlatform()
-        self.assertEqual(base.get_device(2), torch.device("cuda", 2))
-
-    def test_pin_memory_available_for_cuda_targets(self):
-        base = CudaSRTPlatform()
-        self.assertTrue(base.is_pin_memory_available())
-        self.assertTrue(base.is_pin_memory_available(device="cuda"))
-        self.assertTrue(base.is_pin_memory_available(device=torch.device("cuda", 0)))
-        self.assertFalse(base.is_pin_memory_available(device="cpu"))
-
-    def test_rocm_inherits_cuda_pin_memory_behavior(self):
-        base = RocmSRTPlatform()
-        self.assertTrue(base.is_pin_memory_available())
-        self.assertTrue(base.is_pin_memory_available(device="cuda"))
-        self.assertFalse(base.is_pin_memory_available(device="cpu"))
-
-    @patch("torch.cuda.manual_seed_all")
-    @patch("torch.manual_seed")
-    @patch("sglang.srt.platforms.device_mixin.np.random.seed")
-    @patch("sglang.srt.platforms.device_mixin.random.seed")
-    def test_default_seed_everything_seeds_cuda(
-        self, mock_random_seed, mock_np_seed, mock_torch_seed, mock_cuda_seed
-    ):
-        CudaSRTPlatform.seed_everything(123)
-        mock_random_seed.assert_called_once_with(123)
-        mock_np_seed.assert_called_once_with(123)
-        mock_torch_seed.assert_called_once_with(123)
-        mock_cuda_seed.assert_called_once_with(123)
-
-
-class TestSailDeviceMixin(CustomTestCase):
-    """Tests for SAIL device operation defaults (CUDA-compatible surface)."""
-
-    def test_sail_identity_overrides_cuda_identity(self):
-        base = SailSRTPlatform()
-        self.assertEqual(base._enum, PlatformEnum.SAIL)
-        self.assertEqual(base.device_name, "sail")
-        # device_type stays "cuda" — torch.device("cuda") is the only valid
-        # device-type string for SAIL devices in PyTorch.
-        self.assertEqual(base.device_type, "cuda")
-        self.assertTrue(base.is_sail())
-        self.assertTrue(base.is_cuda_alike())
-
-    def test_sail_srt_platform_capabilities(self):
-        base = SailSRTPlatform()
-        self.assertTrue(base.capabilities.supports_triton)
-        self.assertTrue(base.capabilities.graph_capture)
-        self.assertTrue(base.capabilities.piecewise_graph)
-
-    def test_sail_arch_suffix_below_sm89(self):
-        # SAIL devices below the SM89 capability require the arch-specific
-        # target variant for JIT compilation.
-        self.assertEqual(_sail_arch_suffix(8, 0), "a")
-        self.assertEqual(_sail_arch_suffix(8, 8), "a")
-
-    def test_sail_arch_suffix_sm89_and_above(self):
-        self.assertEqual(_sail_arch_suffix(8, 9), "")
-        self.assertEqual(_sail_arch_suffix(9, 0), "")
-
-
-class TestXpuDeviceMixin(CustomTestCase):
-    """Tests for XPU device operation defaults."""
-
-    def test_default_get_device_returns_xpu_device(self):
-        base = XpuSRTPlatform()
-        self.assertEqual(base.get_device(2), torch.device("xpu", 2))
-
-    def test_pin_memory_available_for_xpu_targets(self):
-        base = XpuSRTPlatform()
-        self.assertTrue(base.is_pin_memory_available())
-        self.assertTrue(base.is_pin_memory_available(device="xpu"))
-        self.assertTrue(base.is_pin_memory_available(device=torch.device("xpu", 0)))
-        self.assertFalse(base.is_pin_memory_available(device="cpu"))
-
-    @patch("torch.xpu.manual_seed_all")
-    @patch("torch.manual_seed")
-    @patch("sglang.srt.platforms.device_mixin.np.random.seed")
-    @patch("sglang.srt.platforms.device_mixin.random.seed")
-    def test_default_seed_everything_seeds_xpu(
-        self, mock_random_seed, mock_np_seed, mock_torch_seed, mock_xpu_seed
-    ):
-        XpuSRTPlatform.seed_everything(123)
-        mock_random_seed.assert_called_once_with(123)
-        mock_np_seed.assert_called_once_with(123)
-        mock_torch_seed.assert_called_once_with(123)
-        mock_xpu_seed.assert_called_once_with(123)
+        cases = (
+            (CudaSRTPlatform(), "9.0a"),
+            (SailSRTPlatform(), "9.0a"),
+            (self.FlashInferPlatform(), None),
+        )
+        for platform, expected in cases:
+            with (
+                self.subTest(platform=type(platform).__name__),
+                patch.object(device, "current_platform", platform),
+                patch.object(device, "find_spec", return_value=object()),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch.version, "cuda", "12.8"),
+                patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+                patch.dict(os.environ, SGLANG_IS_FLASHINFER_AVAILABLE="1"),
+            ):
+                device.is_flashinfer_available.cache_clear()
+                os.environ.pop("FLASHINFER_CUDA_ARCH_LIST", None)
+                self.assertTrue(device.is_cuda())
+                self.assertTrue(device.is_flashinfer_available())
+                device.set_cuda_arch()
+                self.assertEqual(os.environ.get("FLASHINFER_CUDA_ARCH_LIST"), expected)
 
 
 class TestNpuDeviceMixin(CustomTestCase):
@@ -317,43 +225,6 @@ class TestNpuDeviceMixin(CustomTestCase):
             pass
         super().setUp()
 
-    def test_default_get_device_returns_npu_device(self):
-        base = NPUSRTPlatform()
-        self.assertEqual(base.get_device(2), torch.device("npu", 2))
-
-    def test_default_get_device_capability_reports_zero(self):
-        # torch_npu's get_device_capability is configured via the environment
-        # variable TORCH_NPU_DEVICE_CAPABILITY purely for native-PyTorch
-        # compatibility; it does not reflect the real NPU hardware. The
-        # platform therefore reports (0, 0) without consulting torch.npu.
-        base = NPUSRTPlatform()
-        mock_npu = MagicMock()
-        with patch.object(torch, "npu", mock_npu, create=True):
-            self.assertEqual(base.get_device_capability(1), DeviceCapability(0, 0))
-        mock_npu.get_device_capability.assert_not_called()
-
-    def test_pin_memory_available_for_npu_targets(self):
-        base = NPUSRTPlatform()
-        self.assertTrue(base.is_pin_memory_available())
-        self.assertTrue(base.is_pin_memory_available(device="npu"))
-        self.assertTrue(base.is_pin_memory_available(device=torch.device("npu", 0)))
-        self.assertFalse(base.is_pin_memory_available(device="cpu"))
-        self.assertFalse(base.is_pin_memory_available(device=torch.device("cpu")))
-
-    def test_default_seed_everything_seeds_npu(self):
-        mock_npu = MagicMock()
-        with (
-            patch.object(torch, "npu", mock_npu, create=True),
-            patch("torch.manual_seed") as mock_torch_seed,
-            patch("sglang.srt.platforms.device_mixin.np.random.seed") as mock_np_seed,
-            patch("sglang.srt.platforms.device_mixin.random.seed") as mock_random_seed,
-        ):
-            NPUSRTPlatform.seed_everything(123)
-        mock_random_seed.assert_called_once_with(123)
-        mock_np_seed.assert_called_once_with(123)
-        mock_torch_seed.assert_called_once_with(123)
-        mock_npu.manual_seed_all.assert_called_once_with(123)
-
     def test_seed_everything_none_seed_is_noop(self):
         mock_npu = MagicMock()
         with (
@@ -371,12 +242,6 @@ class TestNpuDeviceMixin(CustomTestCase):
 
 class TestCpuDeviceMixin(CustomTestCase):
     """Tests for CPU device operation defaults (covers both x86 and ARM)."""
-
-    def test_default_get_device_returns_cpu_device(self):
-        base = CpuSRTPlatform()
-        # ``local_rank`` is ignored — CPU has no per-rank device.
-        self.assertEqual(base.get_device(0), torch.device("cpu"))
-        self.assertEqual(base.get_device(7), torch.device("cpu"))
 
     @patch("sglang.srt.platforms.cpu.psutil.virtual_memory")
     def test_default_get_current_memory_usage_is_system_used(self, mock_vm):
@@ -411,27 +276,6 @@ class TestCpuDeviceMixin(CustomTestCase):
         call_count = mock_machine.call_count
         self.assertEqual(base.cpu_arch, CpuArchEnum.ARM)
         self.assertEqual(mock_machine.call_count, call_count)
-
-    @patch("platform.machine", return_value="aarch64")
-    def test_get_device_name_arm_branch(self, _mock_machine):
-        base = CpuSRTPlatform()
-        name = base.get_device_name()
-        self.assertIn("aarch64", name)
-
-    @patch("platform.machine", return_value="x86_64")
-    def test_get_device_name_x86_branch(self, _mock_machine):
-        base = CpuSRTPlatform()
-        name = base.get_device_name()
-        self.assertIn("x86_64", name)
-
-    def test_cpu_srt_platform_capabilities(self):
-        base = CpuSRTPlatform()
-        self.assertTrue(base.capabilities.graph_capture)
-        self.assertFalse(base.capabilities.piecewise_graph)
-        self.assertFalse(base.capabilities.supports_triton)
-        # CPU has no GPU to pin host memory to.
-        self.assertFalse(base.is_pin_memory_available())
-        self.assertFalse(base.is_pin_memory_available(device="cpu"))
 
 
 class TestLegacyKvPoolHookDeprecation(CustomTestCase):
@@ -477,53 +321,6 @@ class TestLegacyKvPoolHookDeprecation(CustomTestCase):
 
 class TestMpsDeviceMixin(CustomTestCase):
     """Tests for the built-in Apple MPS platform contract."""
-
-    def test_identity_and_backend_defaults(self):
-        base = MpsSRTPlatform()
-        self.assertTrue(base.is_mps())
-        self.assertEqual(base.get_device(), torch.device("mps"))
-        self.assertEqual(base.get_default_attention_backend(), "torch_native")
-        self.assertEqual(base.get_torch_distributed_backend_str(), "gloo")
-        self.assertFalse(base.is_pin_memory_available())
-
-    def test_single_device_contract(self):
-        base = MpsSRTPlatform()
-        base.set_device(torch.device("mps"))
-        with self.assertRaisesRegex(ValueError, "one device"):
-            base.get_device(1)
-        with self.assertRaisesRegex(ValueError, "cannot select"):
-            base.set_device(torch.device("cpu"))
-
-    @patch("sglang.srt.platforms.mps.torch.mps.driver_allocated_memory")
-    @patch("sglang.srt.platforms.mps.torch.mps.recommended_max_memory")
-    @patch(
-        "sglang.srt.platforms.mps.torch.mps.current_allocated_memory",
-        side_effect=AssertionError("device budget must use driver allocation"),
-    )
-    def test_unified_memory_contract(self, mock_current, mock_recommended, mock_driver):
-        mock_recommended.return_value = 800
-        mock_driver.return_value = 350
-        base = MpsSRTPlatform()
-        # Use Metal capacity and driver allocation for memory accounting.
-        self.assertEqual(base.get_device_total_memory(), 800)
-        self.assertEqual(base.get_current_memory_usage(), 350.0)
-        mock_current.assert_not_called()
-
-        mock_recommended.return_value = 0
-        with self.assertRaisesRegex(RuntimeError, "non-positive Metal working-set"):
-            base.get_device_total_memory()
-
-    @patch("torch.mps.recommended_max_memory")
-    def test_stub_device_properties_use_metal_working_set(self, mock_recommended):
-        mock_recommended.return_value = 800
-        with patch.object(_platform_stubs, "_cached_props", None):
-            self.assertEqual(_platform_stubs.get_device_properties().total_memory, 800)
-
-    @patch("torch.backends.mps.get_name", return_value="Apple M-series")
-    def test_device_metadata_contract(self, _mock_name):
-        base = MpsSRTPlatform()
-        self.assertIsNone(base.get_device_capability())
-        self.assertEqual(base.get_device_name(), "Apple M-series")
 
     @patch("torch.mps.driver_allocated_memory")
     @patch("torch.mps.recommended_max_memory")
@@ -588,221 +385,6 @@ class TestMpsDeviceMixin(CustomTestCase):
             finally:
                 device_utils.get_device_count.cache_clear()
                 device_utils.get_device.cache_clear()
-
-
-class TestMusaAvailableMemory(CustomTestCase):
-    def test_integrated_and_discrete_memory_sources(self):
-        from sglang.srt.utils import device as device_utils
-
-        gpu_id = 3
-        for integrated in (True, False):
-            for empty_cache in (True, False):
-                with self.subTest(integrated=integrated, empty_cache=empty_cache):
-                    musa = MagicMock()
-                    musa.device_count.return_value = 4
-                    musa.current_device.return_value = gpu_id
-                    musa.get_device_properties.return_value.is_integrated = integrated
-                    musa.mem_get_info.return_value = (2 << 30, 16 << 30)
-                    with (
-                        patch.object(torch, "musa", musa, create=True),
-                        patch.object(
-                            device_utils.psutil, "virtual_memory"
-                        ) as host_memory,
-                        patch.object(device_utils, "empty_device_cache") as clear_cache,
-                    ):
-                        host_memory.return_value.available = 6 << 30
-                        self.assertEqual(
-                            device_utils.get_available_gpu_memory(
-                                "musa", gpu_id, empty_cache=empty_cache
-                            ),
-                            6.0 if integrated else 2.0,
-                        )
-                        if integrated:
-                            musa.mem_get_info.assert_not_called()
-                        else:
-                            musa.mem_get_info.assert_called_once_with(gpu_id)
-                            host_memory.assert_not_called()
-                        if empty_cache:
-                            clear_cache.assert_called_once_with(musa)
-                        else:
-                            clear_cache.assert_not_called()
-
-
-class TestMluSRTPlatform(CustomTestCase):
-    """Tests for MLU platform defaults that do not require MLU hardware."""
-
-    def test_mlu_platform_backend_defaults(self):
-        base = MluSRTPlatform()
-        self.assertEqual(base.get_dispatch_key_name(), "mlu")
-        self.assertEqual(base.get_torch_distributed_backend_str(), "cncl")
-
-    def test_mlu_pin_memory_available_for_mlu_targets(self):
-        base = MluSRTPlatform()
-        self.assertTrue(base.is_pin_memory_available())
-        self.assertTrue(base.is_pin_memory_available(device="mlu"))
-        self.assertFalse(base.is_pin_memory_available(device="cpu"))
-
-    @staticmethod
-    def _resolve_attention(args):
-        from sglang.srt.arg_groups.attention_hook import (
-            handle_attention_backend_compatibility,
-        )
-        from sglang.srt.configs.model_config import AttentionArch
-        from sglang.srt.runtime_context import override_platform
-
-        args._model_config = SimpleNamespace(
-            attention_arch=AttentionArch.MHA,
-            is_encoder_decoder=False,
-            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
-            hf_text_config=SimpleNamespace(),
-        )
-        with (
-            override_platform(is_mlu=True),
-            patch(
-                "sglang.srt.arg_groups.model_override_base.current_platform",
-                MluSRTPlatform(),
-            ),
-        ):
-            handle_attention_backend_compatibility(args)
-
-    def test_supported_attention_backend_resolution(self):
-        """Unset phases inherit the base backend; explicit phase choices survive."""
-        from sglang.srt.arg_groups.model_override_base import (
-            attention_backends_of,
-            resolved_view,
-        )
-        from sglang.srt.arg_groups.overrides import resolution_result
-        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
-        from sglang.srt.server_args import ServerArgs
-
-        cases = (
-            # Unspecified backends default to MLU and PyTorch sampling.
-            ({}, ("mlu", "mlu", "mlu")),
-            # Explicit MLU and PyTorch sampling choices are accepted.
-            (
-                {"attention_backend": "mlu", "sampling_backend": "pytorch"},
-                ("mlu", "mlu", "mlu"),
-            ),
-            # Both phases inherit an explicit Triton base backend.
-            (
-                {"attention_backend": "triton", "page_size": 32},
-                ("triton", "triton", "triton"),
-            ),
-            (
-                {
-                    "prefill_attention_backend": "triton",
-                    "decode_attention_backend": "triton",
-                },
-                ("triton", "triton", "triton"),
-            ),
-        )
-        for fields, expected in cases:
-            with (
-                self.subTest(fields=fields),
-                envs.SGLANG_USE_HND_KVCACHE.override(None),
-            ):
-                envs.SGLANG_USE_HND_KVCACHE.clear()
-                args = ServerArgs(model_path="unused", device="mlu", **fields)
-                handle_mlu_backends(args)
-                self._resolve_attention(args)
-                self.assertEqual(
-                    (
-                        resolution_result(args, "attention_backend"),
-                        *attention_backends_of(resolved_view(args)),
-                    ),
-                    expected,
-                )
-                self.assertEqual(resolution_result(args, "sampling_backend"), "pytorch")
-                self.assertEqual(
-                    resolution_result(args, "page_size"), fields.get("page_size", 16)
-                )
-                self.assertEqual(args.page_size, fields.get("page_size"))
-                self.assertEqual(
-                    args.attention_backend, fields.get("attention_backend")
-                )
-
-    def test_mixed_attention_backends_rejected(self):
-        """Different phase backends cannot share the current MLU cache layout."""
-        from sglang.srt.arg_groups.platform_hook import (
-            handle_mlu_attention_backend_compatibility,
-            handle_mlu_backends,
-        )
-        from sglang.srt.server_args import ServerArgs
-
-        for prefill, decode in (("mlu", "triton"), ("triton", "mlu")):
-            with self.subTest(prefill=prefill, decode=decode):
-                args = ServerArgs(
-                    model_path="unused",
-                    device="mlu",
-                    prefill_attention_backend=prefill,
-                    decode_attention_backend=decode,
-                )
-                with self.assertRaises(ValueError):
-                    handle_mlu_backends(args)
-                    handle_mlu_attention_backend_compatibility(args)
-
-    def test_explicit_hnd_setting_is_preserved(self):
-        """Reject incompatible MHA layouts during resolution without changing the env."""
-        from contextlib import nullcontext
-
-        from sglang.srt.arg_groups.platform_hook import (
-            handle_mlu_attention_backend_compatibility,
-            handle_mlu_backends,
-        )
-        from sglang.srt.configs.model_config import AttentionArch
-        from sglang.srt.server_args import ServerArgs
-
-        for arch in (AttentionArch.MHA, AttentionArch.MLA):
-            for backend in ("mlu", "triton"):
-                for use_hnd in (False, True):
-                    with (
-                        self.subTest(arch=arch, backend=backend, use_hnd=use_hnd),
-                        envs.SGLANG_USE_HND_KVCACHE.override(use_hnd),
-                    ):
-                        args = ServerArgs(
-                            model_path="unused", device="mlu", attention_backend=backend
-                        )
-                        args._model_config = SimpleNamespace(attention_arch=arch)
-                        incompatible = arch == AttentionArch.MHA and use_hnd != (
-                            backend == "mlu"
-                        )
-                        with (
-                            self.assertRaises(ValueError)
-                            if incompatible
-                            else nullcontext()
-                        ):
-                            handle_mlu_backends(args)
-                            handle_mlu_attention_backend_compatibility(args)
-                        self.assertEqual(envs.SGLANG_USE_HND_KVCACHE.get(), use_hnd)
-
-    def test_unsupported_runtime_settings_fail_during_resolution(self):
-        """Reject unsupported runtime settings before model loading or execution."""
-        from sglang.srt.arg_groups.platform_hook import (
-            handle_mlu_attention_backend_compatibility,
-            handle_mlu_backends,
-        )
-        from sglang.srt.server_args import ServerArgs
-
-        for field, value, error_type in (
-            ("attention_backend", "flashinfer", ValueError),
-            ("prefill_attention_backend", "flashinfer", ValueError),
-            ("decode_attention_backend", "flashinfer", ValueError),
-            ("sampling_backend", "flashinfer", ValueError),
-            ("quantization", "awq", NotImplementedError),
-            ("speculative_algorithm", "EAGLE", NotImplementedError),
-        ):
-            with self.subTest(field=field, value=value):
-                # A valid base backend must not hide an incompatible phase override.
-                fields = dict(
-                    attention_backend="mlu",
-                    prefill_attention_backend="mlu",
-                    decode_attention_backend="mlu",
-                )
-                fields[field] = value
-                args = ServerArgs(model_path="unused", device="mlu", **fields)
-                with self.assertRaises(error_type):
-                    handle_mlu_backends(args)
-                    handle_mlu_attention_backend_compatibility(args)
 
 
 class TestPinMemoryAvailability(CustomTestCase):

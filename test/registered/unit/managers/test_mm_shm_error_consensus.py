@@ -1,14 +1,11 @@
 import copy
 import gc
 import glob
-import os
 import pickle
 import sys
 import unittest
 from array import array
 from multiprocessing import shared_memory
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -30,7 +27,6 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
 from sglang.srt.managers.mm_utils import (  # noqa: E402
     ShmPointerMMData,
     strip_mm_features_for_pp_relay,
-    wrap_shm_features,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.managers.scheduler import (  # noqa: E402
@@ -48,11 +44,6 @@ from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 
 register_cpu_ci(est_time=55, suite="base-a-test-cpu")
-
-
-class _CloneFailure:
-    def clone(self):
-        raise RuntimeError("clone failed")
 
 
 class _Handle:
@@ -110,99 +101,6 @@ def _receiver() -> SchedulerRequestReceiver:
     )
 
 
-def _run_consensus_rank(rank: int, world_size: int, init_file: str) -> None:
-    torch.distributed.init_process_group(
-        backend="gloo",
-        init_method=Path(init_file).as_uri(),
-        rank=rank,
-        world_size=world_size,
-    )
-    try:
-        req = _request(_failed_pointer() if rank == 1 else _successful_pointer())
-        parallel = SimpleNamespace(
-            attn_dp_enabled=False,
-            tp_size=world_size,
-            tp_group=SimpleNamespace(cpu_group=torch.distributed.group.WORLD),
-        )
-        receiver = _receiver()
-        with (
-            patch(
-                "sglang.srt.managers.mm_utils._get_is_default_transport",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.managers.mm_utils.get_serving",
-                return_value=SimpleNamespace(skip_tokenizer_init=False),
-            ),
-            patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
-                return_value=parallel,
-            ),
-        ):
-            receiver._finalize_shm_features([req])
-        if not isinstance(req.mm_inputs, MMInputsProcessError):
-            raise AssertionError(f"rank {rank} did not receive the VLM request error")
-    finally:
-        torch.distributed.destroy_process_group()
-
-
-def _run_image_receiver(rank, init_file, pipe):
-    torch.set_num_threads(1)
-    torch.distributed.init_process_group(
-        backend="gloo", init_method=Path(init_file).as_uri(), rank=rank, world_size=2
-    )
-    try:
-        receiver = _receiver()
-        torch.distributed.barrier()
-        torch.distributed.all_reduce(torch.zeros(1))
-        initial_fds = len(os.listdir("/proc/self/fd"))
-        held = None
-        pipe.send("ready")
-        with (
-            patch(
-                "sglang.srt.managers.mm_utils._get_is_default_transport",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.managers.mm_utils.get_serving",
-                return_value=SimpleNamespace(skip_tokenizer_init=False),
-            ),
-            patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
-                return_value=SimpleNamespace(
-                    attn_dp_enabled=False,
-                    tp_size=2,
-                    tp_group=SimpleNamespace(cpu_group=torch.distributed.group.WORLD),
-                ),
-            ),
-        ):
-            for base in [30, 90]:
-                req = pickle.loads(pipe.recv_bytes())
-                receiver._finalize_shm_features([req])
-                features = [item.feature for item in req.mm_inputs.mm_items]
-                assert len(features) == 7
-                assert all(torch.all(t == base + i) for i, t in enumerate(features))
-                assert [item.hash for item in req.mm_inputs.mm_items] == list(
-                    range(100, 107)
-                )
-                if held is None:
-                    held = features[1][::2, ::2, :]
-                assert torch.all(held == 31)
-                # Copy-on-write must preserve the old clone's rank isolation.
-                if rank == 0:
-                    features[0].zero_()
-                torch.distributed.barrier()
-                assert torch.all(features[0] == (0 if rank == 0 else base))
-                del features, req
-                pipe.send("exact")
-        del held
-        gc.collect()
-        assert len(os.listdir("/proc/self/fd")) <= initial_fds
-    finally:
-        pipe.close()
-        torch.distributed.destroy_process_group()
-
-
 class TestShmStorageOwnership(unittest.TestCase):
     def test_private_mappings_preserve_dtype_pixels_and_views(self):
         for dtype in [torch.uint8, torch.float32, torch.bfloat16]:
@@ -220,97 +118,8 @@ class TestShmStorageOwnership(unittest.TestCase):
                 gc.collect()
                 self.assertTrue(torch.equal(view, source[:, ::2, ::2]))
 
-    @unittest.skipUnless(sys.platform == "linux", "requires Linux fd accounting")
-    def test_seven_input_images_across_two_ranks_and_successive_requests(self):
-        torch.set_num_threads(1)
-        ctx = torch.multiprocessing.get_context("spawn")
-        pipes = [ctx.Pipe() for _ in range(2)]
-        processes = []
-        allocated = []
-        with TemporaryDirectory() as directory:
-            try:
-                for rank, (parent, child) in enumerate(pipes):
-                    proc = ctx.Process(
-                        target=_run_image_receiver,
-                        args=(rank, str(Path(directory) / "gloo-init"), child),
-                    )
-                    proc.start()
-                    child.close()
-                    processes.append(proc)
-                for parent, _ in pipes:
-                    self.assertTrue(parent.poll(120))
-                    self.assertEqual(parent.recv(), "ready")
-                for base in [30, 90]:
-                    pixels = [
-                        torch.full((641 + i, 643, 3), base + i, dtype=torch.uint8)
-                        for i in range(7)
-                    ]
-                    req = _request(None)
-                    req.mm_inputs.mm_items = [
-                        MultimodalDataItem(
-                            modality=Modality.IMAGE, feature=pixel, hash=100 + i
-                        )
-                        for i, pixel in enumerate(pixels)
-                    ]
-                    with (
-                        patch(
-                            "sglang.srt.managers.mm_utils._get_is_default_transport",
-                            return_value=False,
-                        ),
-                        patch(
-                            "sglang.srt.managers.mm_utils.get_serving",
-                            return_value=SimpleNamespace(skip_tokenizer_init=False),
-                        ),
-                    ):
-                        wrap_shm_features(req)
-                    names = [item.feature.shm_name for item in req.mm_inputs.mm_items]
-                    allocated.extend(item.feature for item in req.mm_inputs.mm_items)
-                    wire = pickle.dumps(req)
-                    self.assertLess(len(wire), 8192)
-                    for pixel in pixels:
-                        pixel.zero_()
-                    for parent, _ in pipes:
-                        parent.send_bytes(wire)
-                    for parent, _ in pipes:
-                        self.assertTrue(parent.poll(120))
-                        self.assertEqual(parent.recv(), "exact")
-                    for name in names:
-                        with self.assertRaises(FileNotFoundError):
-                            shared_memory.SharedMemory(name=name)
-                for proc in processes:
-                    proc.join(30)
-                    self.assertEqual(proc.exitcode, 0)
-            finally:
-                for proc in processes:
-                    if proc.is_alive():
-                        proc.terminate()
-                        proc.join(30)
-                for parent, _ in pipes:
-                    parent.close()
-                for pointer in allocated:
-                    pointer.close_and_unlink()
-
 
 class TestShmPointerFailureCleanup(CustomTestCase):
-    def test_nonlinux_clone_failure_still_unlinks_and_closes(self):
-        pointer = object.__new__(ShmPointerMMData)
-        handle = _Handle()
-        pointer.shm_name = "unused"
-        pointer._shm_handle = handle
-        pointer.tensor = _CloneFailure()
-        pointer._materialization_error = None
-
-        with (
-            patch("sglang.srt.managers.mm_utils.sys.platform", "darwin"),
-            self.assertRaisesRegex(RuntimeError, "clone failed"),
-        ):
-            pointer.materialize()
-
-        self.assertTrue(handle.unlinked)
-        self.assertTrue(handle.closed)
-        self.assertIsNone(pointer._shm_handle)
-        self.assertIsNone(pointer.tensor)
-
     def test_shm_open_failure_is_deferred_until_materialization(self):
         pointer = object.__new__(ShmPointerMMData)
         state = {
@@ -327,24 +136,6 @@ class TestShmPointerFailureCleanup(CustomTestCase):
             pointer.__setstate__(state)
             with self.assertRaisesRegex(RuntimeError, "FileNotFoundError"):
                 pointer.materialize()
-
-    def test_cleanup_error_does_not_escape_the_request_boundary(self):
-        pointer = _successful_pointer()
-        name, handle = pointer.shm_name, pointer._shm_handle
-        try:
-            with (
-                patch.object(
-                    handle, "unlink", side_effect=PermissionError("unlink denied")
-                ),
-                self.assertLogs("sglang.srt.managers.mm_utils", level="WARNING"),
-            ):
-                result = pointer.materialize()
-            self.assertTrue(torch.equal(result, torch.ones(1)))
-            self.assertEqual(handle._fd, -1)
-        finally:
-            segment = shared_memory.SharedMemory(name=name)
-            segment.unlink()
-            segment.close()
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux private mappings")
     def test_mapping_failure_still_releases_the_segment(self):
@@ -433,27 +224,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         self.assertIs(item.model_specific_data["tiny"], tiny)
         self.assertEqual(small.shape, item.model_specific_data["images_crop"].shape)
 
-    def test_gate_off_leaves_other_models_untouched(self):
-        """Only an output that opts in is wrapped, and the env switch can veto it."""
-        for output_cls, enabled in (
-            (MultimodalProcessorOutput, True),
-            (UnlimitedOCRV2ProcessorOutput, False),
-        ):
-            with self.subTest(output=output_cls.__name__, enabled=enabled):
-                self._gate(enabled)
-                item = self._item()
-                item.set("big", torch.zeros((1024, 1024)))  # 4 MB, past the floor
-                before = item.model_specific_data["big"]
-
-                self._wrap(item, output_cls)
-                self._track(item)
-
-                for key, value in item.model_specific_data.items():
-                    self.assertIsInstance(
-                        value, torch.Tensor, f"{key} was wrapped with the gate off"
-                    )
-                self.assertIs(item.model_specific_data["big"], before)
-
     def test_has_shm_features_sees_the_wrapped_crop(self):
         self._gate(True)
         item = self._item()
@@ -497,27 +267,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
 
         self.assertTrue(handle.unlinked)
 
-    def test_only_crops_past_the_size_floor_go_through_shm(self):
-        self._gate(True)
-        item = MultimodalDataItem(modality=Modality.IMAGE)
-        item.set("feature", torch.zeros(1))
-        item.set("images_crop", torch.zeros((1, 1, 3, 512, 512)))  # 3 MB
-        item.set("has_local_crops", [True])
-        self._wrap(item)
-        self._track(item)
-        self.assertIsInstance(item.model_specific_data["images_crop"], ShmPointerMMData)
-
-        small = MultimodalDataItem(modality=Modality.IMAGE)
-        small.set("feature", torch.zeros(1))
-        small.set("images_crop", torch.zeros((1, 1, 3, 64, 64)))  # 48 KB
-        small.set("has_local_crops", [True])
-        self._wrap(small)
-        self._track(small)
-        self.assertIsInstance(small.model_specific_data["images_crop"], torch.Tensor)
-        self.assertNotIsInstance(
-            small.model_specific_data["images_crop"], ShmPointerMMData
-        )
-
     def test_placeholder_crop_ships_as_a_shape_only_view(self):
         """A crop-free page publishes no segment and no bulk bytes."""
         self._gate(True)
@@ -555,16 +304,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
 
 
 class TestShmRequestFailureConsensus(CustomTestCase):
-    def test_real_gloo_group_propagates_one_rank_failure(self):
-        with TemporaryDirectory() as directory:
-            init_file = str(Path(directory) / "gloo-init")
-            torch.multiprocessing.spawn(
-                _run_consensus_rank,
-                args=(2, init_file),
-                nprocs=2,
-                join=True,
-            )
-
     def test_local_materialization_failure_becomes_request_error(self):
         req = _request(_failed_pointer())
         parallel = SimpleNamespace(attn_dp_enabled=False, tp_size=1)

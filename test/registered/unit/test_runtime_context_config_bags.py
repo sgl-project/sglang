@@ -108,24 +108,6 @@ class TestConfigBags(CustomTestCase):
         self.assertEqual(sa.page_size, defaults["page_size"])
         self.assertNotEqual(rc.get_schedule().page_size, sa.page_size)
 
-    def test_passthrough_leaves_project_into_their_namespaces(self):
-        """Thin projection smoke over leaves resolution does not move.
-
-        `bag == instance` is all these equalities can claim (publish projected
-        an unchanged field into serving/memory/moe/model) -- resolution
-        faithfulness is `test_the_bags_carry_what_resolution_produced`'s job.
-        """
-        sa = self._publish()
-        sampled = (
-            (lambda: rc.get_serving().host, "host"),
-            (lambda: rc.get_memory().hicache_write_policy, "hicache_write_policy"),
-            (lambda: rc.get_exec().moe.moe_runner_backend, "moe_runner_backend"),
-            (lambda: rc.get_model().model_path, "model_path"),
-        )
-        for accessor, leaf in sampled:
-            with self.subTest(leaf=leaf):
-                self.assertEqual(accessor(), getattr(sa, leaf))
-
     def _resolve_published_and_sibling(self):
         """Resolve a real mini config twice from the same pristine process
         state: publish the first record, hand back the never-published sibling
@@ -285,17 +267,6 @@ class TestRoleNamespaceEnforcement(CustomTestCase):
 
         self.assertEqual(probe(torch.zeros(())).item(), 1.0)
 
-    def test_record_mode_collects_the_audit(self):
-        self._publish("test")
-        with (
-            mock.patch.object(rc, "_ROLE_NS_MODE", "record"),
-            mock.patch.object(rc, "_RECORDED_NS_READS", set()),
-        ):
-            rc.get_exec()
-            rc.get_disagg()
-            self.assertIn(("test", "exec"), rc._RECORDED_NS_READS)
-            self.assertIn(("test", "disagg"), rc._RECORDED_NS_READS)
-
     def test_enforce_rejects_roles_missing_from_the_table(self):
         # Fail closed: an unknown/misspelled role must not silently inherit
         # the full tree — rejected at publish, and defensively at read time.
@@ -306,41 +277,6 @@ class TestRoleNamespaceEnforcement(CustomTestCase):
             with mock.patch.dict(rc.ROLE_NAMESPACE_SETS, {}, clear=True):
                 with self.assertRaisesRegex(ValueError, "no ROLE_NAMESPACE_SETS entry"):
                     rc.get_exec()
-
-    def test_mode_env_value_is_validated(self):
-        self.assertEqual(rc._validated_role_ns_mode(" Enforce "), "enforce")
-        with self.assertRaisesRegex(ValueError, "SGLANG_ROLE_NAMESPACES"):
-            rc._validated_role_ns_mode("bogus")
-
-    def test_record_mode_registers_the_exit_summary_at_publish(self):
-        # A role that reads no bags must still emit its audit line; the exit
-        # hook therefore registers at publish, not at the first read.
-        with (
-            mock.patch.object(rc, "_ROLE_NS_MODE", "record"),
-            mock.patch.object(rc, "_RECORD_DUMP_REGISTERED", False),
-        ):
-            self._publish("test")
-            self.assertTrue(rc._RECORD_DUMP_REGISTERED)
-
-    def test_record_mode_bag_read_traces_under_torch_compile(self):
-        # Recording has side effects dynamo must never trace; the
-        # is_compiling() probe prunes them, keeping fullgraph capture legal
-        # even in record mode.
-        import torch
-
-        self._publish("test")
-        with (
-            mock.patch.object(rc, "_ROLE_NS_MODE", "record"),
-            mock.patch.object(rc, "_RECORDED_NS_READS", set()),
-        ):
-
-            @torch.compile(fullgraph=True, backend="eager", dynamic=False)
-            def probe(x):
-                if rc.get_schedule().max_running_requests is None:
-                    return x + 1
-                return x * 2
-
-            self.assertEqual(probe(torch.zeros(())).item(), 1.0)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,9 @@ from sglang.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_f
 from sglang.kernels.ops.speculative.reconstruct_tree import (
     reconstruct_indices_from_tree_mask_func,
 )
+from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
+    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+)
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -22,19 +25,17 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
 from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
 from sglang.srt.speculative.eagle_worker_common import (
-    STOCK_SPECULATIVE_RUNTIME_HOOKS,
     accept_draft_tree,
     bind_eagle_runtime_hooks,
 )
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.spec_utils import (
-    GrammarTree,
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
     prepare_mamba_track_for_verify,
     record_stream_for_v2_verify,
 )
-from sglang.srt.speculative.target_verify import TargetVerify
 from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
@@ -80,7 +81,7 @@ class NGRAMWorker(BaseSpecWorker):
 
     def alloc_memory_pool(self, **kwargs):
         # The target memory pool does not exist yet when __init__ runs.
-        self.req_to_token_pool, self.token_to_kv_pool_allocator = (
+        self.req_to_token_pool, self.token_to_kv_pool_allocator, _ = (
             self._target_worker.get_memory_pool()
         )
         self.max_batch_size = self.model_runner.max_running_requests
@@ -111,7 +112,7 @@ class NGRAMWorker(BaseSpecWorker):
         # rids of the last decode batch; used to erase corpus match state for
         # requests that left the batch (see forward_batch_generation).
         self._prev_decode_rids: set = set()
-        self.grammar_tree_host: Optional[tuple] = None
+        self.staged_tree_parts: Optional[tuple] = None
 
         self.ngram_corpus = NgramCorpus(
             min_bfs_breadth=get_spec().speculative_ngram_min_bfs_breadth,
@@ -334,8 +335,9 @@ class NGRAMWorker(BaseSpecWorker):
         tree_mask.copy_(torch.from_numpy(mask), non_blocking=True)
         draft_tokens.copy_(torch.from_numpy(req_drafts), non_blocking=True)
 
-        # Staged for the grammar bitmask, derived after the verify launch below.
-        self.grammar_tree_host = (mask, req_drafts) if batch.has_grammar else None
+        # Staged for the grammar bitmask and the row prefixes, derived after the
+        # verify launch below.
+        self.staged_tree_parts = (mask, req_drafts)
 
         # generate positions and some indices using tree_mask
         reconstruct_indices_from_tree_mask_func(
@@ -392,8 +394,11 @@ class NGRAMWorker(BaseSpecWorker):
             draft_token_num=self.draft_token_num,
         )
 
-    def _insert_extend_prompt_tails(self, batch: ScheduleBatch) -> None:
-        """Seed the trie with each request's context once its prefill finishes."""
+    def insert_prompt_tails(self, batch: ScheduleBatch) -> None:
+        """Seed the trie with each request's context once its prefill finishes.
+
+        Also called by PD decode on a prebuilt batch, which never runs an extend.
+        """
         batch_tokens = []
         for req in batch.reqs:
             # A middle chunk would re-insert the same tail on every chunk.
@@ -410,7 +415,7 @@ class NGRAMWorker(BaseSpecWorker):
             self.ngram_corpus.batch_put(batch_tokens)
 
     def _update_ngram_corpus(self, batch: ScheduleBatch):
-        # Prompt context is inserted at extend by _insert_extend_prompt_tails.
+        # Prompt context is inserted by insert_prompt_tails.
         batch_tokens = []
         i, stride = 0, self.draft_token_num
         for req in batch.reqs:
@@ -441,6 +446,10 @@ class NGRAMWorker(BaseSpecWorker):
         accept_lens = torch.ones(bs, dtype=torch.int32, device=self.device)
 
         if batch.forward_mode.is_target_verify():
+            # NGRAM watermark contexts use the full-mask layout.
+            verify = self.model_runner.sampling_pipeline.plan_verify(
+                batch, watermark_full_mask=True
+            )
             batch_result = self.target_worker.forward_batch_generation(
                 batch, pp_proxy_tensors=pp_proxy_tensors, is_verify=True
             )
@@ -451,37 +460,37 @@ class NGRAMWorker(BaseSpecWorker):
             )
 
             verify_input: NgramVerifyInput = batch.spec_info
-            grammar_tree = None
-            if batch.has_grammar:
+            host_tree = None
+            if verify.needs_host_tree:
                 # From the host tree rather than the device output: no readback to
                 # wait on, and deriving here keeps it under the verify forward.
-                mask, req_drafts = self.grammar_tree_host
+                mask, req_drafts = self.staged_tree_parts
                 retrieve_next_token_cpu, retrieve_next_sibling_cpu = _derive_tree_links(
                     mask, bs, self.draft_token_num
                 )
-                grammar_tree = GrammarTree.from_host(
+                host_tree = HostVerifyTree.from_host(
                     retrieve_next_token_cpu,
                     retrieve_next_sibling_cpu,
                     torch.from_numpy(req_drafts).to(torch.int64).view(bs, -1),
                 )
-            verify = TargetVerify.prepare(
-                batch,
-                logits_output=logits_output,
-                grammar_tree=grammar_tree,
+            accept = verify.run(
+                logits_output,
+                draft_tokens=verify_input.draft_token.reshape(
+                    bs, verify_input.draft_token_num
+                ),
+                tree=verify_input,
+                host_tree=host_tree,
                 # Host corpus lookup, so NGRAM stays synchronous: nothing pending.
-                grammar_barrier=None,
-                watermark_engine=self.model_runner.watermark,
-                # NGRAM watermark contexts use the full-mask layout.
-                watermark_full_mask=True,
+                barrier=None,
+                accept_core=lambda logits, sampling_info: accept_draft_tree(
+                    verify,
+                    logits,
+                    sampling_info,
+                    verify_input=verify_input,
+                    logits_output=logits_output,
+                    speculative_runtime_hooks=self._speculative_runtime_hooks,
+                ),
             )
-            accept = accept_draft_tree(
-                batch,
-                verify=verify,
-                verify_input=verify_input,
-                logits_output=logits_output,
-                speculative_runtime_hooks=self._speculative_runtime_hooks,
-            )
-            verify.commit(batch, logits_output=logits_output, accept=accept)
             predict, accept_lens, accept_index = (
                 accept.tokens,
                 accept.accept_lens,
@@ -527,7 +536,7 @@ class NGRAMWorker(BaseSpecWorker):
                 batch, pp_proxy_tensors=pp_proxy_tensors
             )
             if batch.forward_mode.is_extend():
-                self._insert_extend_prompt_tails(batch)
+                self.insert_prompt_tails(batch)
             logits_output, predict, can_run_cuda_graph = (
                 batch_result.logits_output,
                 batch_result.next_token_ids,

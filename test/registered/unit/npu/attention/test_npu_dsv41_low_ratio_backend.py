@@ -38,6 +38,7 @@ for mod in (
     "sgl_kernel_npu.operators.attention",
     "sgl_kernel_npu.operators.indexer",
     "sgl_kernel_npu.operators.mem_cache",
+    "sgl_kernel_npu.operators.norm",
     # pool_host/{mha,mamba}.py import this under ``if _is_npu``, so only a
     # real-NPU environment reaches the import; a mock parent without
     # ``__path__`` would fail the from-import before the names resolve.
@@ -1108,12 +1109,15 @@ class TestIndexerRopeSource(unittest.TestCase):
         )
         with (
             patch.object(
-                sys.modules["torch_npu"],
-                "npu_dynamic_mx_quant",
-                lambda q, dst_type=None: (
-                    torch.zeros(q.shape[0], n_heads, packed, dtype=torch.uint8),
-                    torch.zeros(q.shape[0], n_heads, 4, dtype=torch.uint8),
+                dsv4_backend,
+                "npu_quant_ops",
+                SimpleNamespace(
+                    dynamic_mx_quant=lambda q, dst_type=None: (
+                        torch.zeros(q.shape[0], n_heads, packed, dtype=torch.uint8),
+                        torch.zeros(q.shape[0], n_heads, 4, dtype=torch.uint8),
+                    )
                 ),
+                create=True,
             ),
             patch.object(rope_mod, "Dsv4NpuRoPE", _RopeStub),
             patch.object(DS41, "quant_lightning_indexer_dsl", _QLI()),

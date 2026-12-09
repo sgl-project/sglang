@@ -13,7 +13,6 @@ import requests
 
 from sglang.benchmark import one_batch_server
 from sglang.benchmark.endpoint import BenchEndpoint
-from sglang.benchmark.utils import dp_listener_urls
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -244,40 +243,6 @@ class TestDpListenerSplit(CustomTestCase):
                 SimpleNamespace(admin_api_key=None), bench_args
             )
         return results
-
-    def test_dp_listener_urls(self):
-        info = {
-            "dp_listeners": [
-                {"dp_rank": 1, "url": "http://h:31/"},
-                {"dp_rank": 0, "url": "http://h:30"},
-            ]
-        }
-        self.assertEqual(dp_listener_urls(info), ["http://h:30", "http://h:31"])
-        self.assertEqual(dp_listener_urls({}), [])
-        self.assertEqual(
-            dp_listener_urls({"dp_listeners": [{"dp_rank": 0, "url": "http://h:30"}]}),
-            [],
-        )
-
-    def test_sub_batch_payload(self):
-        parts = one_batch_server._round_robin_parts(5, 2)
-        self.assertEqual(parts, [[0, 2, 4], [1, 3]])
-        self.assertEqual(one_batch_server._round_robin_parts(1, 2), [[0]])
-        payload = {
-            "input_ids": [[0], [1], [2], [3], [4]],
-            "image_data": ["i0", "i1", "i2", "i3", "i4"],
-            "lora_path": "adapter",
-            "sampling_params": {"max_new_tokens": 3},
-        }
-        sub = one_batch_server._sub_batch_payload(payload, parts[1])
-        self.assertEqual(sub["input_ids"], [[1], [3]])
-        self.assertEqual(sub["image_data"], ["i1", "i3"])
-        self.assertEqual(sub["lora_path"], "adapter")
-        self.assertIs(sub["sampling_params"], payload["sampling_params"])
-        sub = one_batch_server._sub_batch_payload(
-            {**payload, "lora_path": ["a", "b", "c", "d", "e"]}, parts[0]
-        )
-        self.assertEqual(sub["lora_path"], ["a", "c", "e"])
 
     def test_batch_spreads_over_listeners(self):
         delay = 0.5

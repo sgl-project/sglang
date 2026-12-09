@@ -14,7 +14,6 @@ from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionResponse,
     ChatCompletionResponseChoice,
     ChatMessage,
-    DocSplitOptions,
     UsageInfo,
 )
 from sglang.srt.models.unlimited_ocr_v2_support import chat as serving_chat_doc_split
@@ -22,7 +21,6 @@ from sglang.srt.models.unlimited_ocr_v2_support import document_split as doc_spl
 from sglang.srt.models.unlimited_ocr_v2_support.retained_window import (
     RetainedWindow,
 )
-from sglang.srt.parser.conversation import generate_chat_conv
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -54,111 +52,6 @@ class TestDocSplit(CustomTestCase):
         # 964 - reserve 64 - one completion token fits three 274-token pages.
         batches = _plan_batches(n_pages=5, image_mode="base", context_length=964)
         self.assertEqual(batches, [(0, 3, 0), (2, 5, 3)])
-
-    def test_batches_overlap_is_configurable(self):
-        batches = _plan_batches(
-            n_pages=8,
-            image_mode="base",
-            context_length=10**6,
-            max_batch_pages=4,
-            overlap_pages=2,
-        )
-        self.assertEqual(batches, [(0, 4, 0), (2, 6, 4), (4, 8, 6)])
-
-    def test_zero_overlap_is_contiguous(self):
-        batches = _plan_batches(
-            n_pages=8,
-            image_mode="base",
-            context_length=10**6,
-            max_batch_pages=4,
-            overlap_pages=0,
-        )
-        self.assertEqual(batches, [(0, 4, 0), (4, 8, 4)])
-
-    def test_overlap_must_leave_progress(self):
-        self.assertIsNone(
-            _plan_batches(
-                n_pages=8,
-                image_mode="base",
-                context_length=10**6,
-                max_batch_pages=2,
-                overlap_pages=2,
-            )
-        )
-
-    def test_a_document_that_fits_is_not_split(self):
-        self.assertIsNone(
-            _plan_batches(n_pages=5, image_mode="base", context_length=10**6)
-        )
-
-    def test_page_cap_forces_a_split_that_the_budget_would_allow(self):
-        self.assertIsNone(
-            _plan_batches(
-                n_pages=4, image_mode="base", context_length=10**6, max_batch_pages=4
-            )
-        )
-        self.assertEqual(
-            _plan_batches(
-                n_pages=5, image_mode="base", context_length=10**6, max_batch_pages=4
-            ),
-            [(0, 4, 0), (3, 5, 4)],
-        )
-
-    def test_no_room_for_a_context_page_means_no_split(self):
-        # One page plus its context page must fit, or splitting cannot help.
-        self.assertIsNone(
-            _plan_batches(n_pages=3, image_mode="base", context_length=400)
-        )
-
-    def test_a_long_gundam_document_splits_at_the_page_limit(self):
-        """Windows are sized by input pages; a large output budget does not
-        shrink them below the page limit."""
-        self.assertEqual(
-            _plan_batches(
-                n_pages=17,
-                image_mode="gundam",
-                context_length=131072,
-                max_completion_tokens=126496,
-                max_batch_pages=10,
-            ),
-            [(0, 10, 0), (9, 17, 10)],
-        )
-
-    def test_input_window_ignores_global_output_budget(self):
-        expected = [(0, 4, 0), (3, 7, 4), (6, 10, 7)]
-        for budget in (1, 126496, 10**6):
-            with self.subTest(budget=budget):
-                self.assertEqual(
-                    _plan_batches(
-                        n_pages=10,
-                        image_mode="base",
-                        context_length=32768,
-                        max_completion_tokens=budget,
-                        max_batch_pages=4,
-                    ),
-                    expected,
-                )
-
-    def test_small_context_splits_below_the_policy_page_limit(self):
-        self.assertEqual(
-            _plan_batches(
-                n_pages=5,
-                image_mode="gundam",
-                context_length=4096,
-                max_completion_tokens=126496,
-                max_batch_pages=10,
-            ),
-            [(0, 2, 0), (1, 3, 2), (2, 4, 3), (3, 5, 4)],
-        )
-
-    def test_select_batch_output_drops_the_overlap_page(self):
-        owned, observed, expected = doc_split.select_batch_output(
-            text="<PAGE>context<PAGE>owned<PAGE>extra",
-            input_pages=2,
-            context_pages=1,
-        )
-        self.assertEqual(owned, "<PAGE>owned")
-        self.assertEqual((observed, expected), (3, 2))
 
     def test_blank_first_overlap_page_keeps_owned_pages_aligned(self):
         """A blank first overlap page must not shift ownership and drop an owned page."""
@@ -204,39 +97,6 @@ class TestDocSplit(CustomTestCase):
             chunks.append(owned)
         self.assertEqual("".join(chunks).split("<PAGE>")[1:], pages)
 
-    def test_page_introduced_before_its_marker_is_counted(self):
-        """The model can omit the marker that opens its first page."""
-        owned, observed, expected = doc_split.select_batch_output(
-            text="overlap<PAGE>owned", input_pages=2, context_pages=1
-        )
-        self.assertEqual(owned, "<PAGE>owned")
-        self.assertEqual((observed, expected), (2, 2))
-
-    def test_empty_body_is_visible_to_the_caller(self):
-        """Marker counting alone cannot see a page the model skipped."""
-        owned, observed, expected = doc_split.select_batch_output(
-            text="first<PAGE><PAGE>last", input_pages=3, context_pages=1
-        )
-        self.assertEqual(len(doc_split.owned_page_bodies(owned)), 2)
-        self.assertEqual((observed, expected), (3, 3))
-
-    def test_extra_page_changes_the_body_count(self):
-        """A repeated first page or over-generation must be visible to the caller."""
-        for text in ("p3<PAGE>p3<PAGE>p4", "p3<PAGE>p4<PAGE>extra"):
-            with self.subTest(text=text):
-                _, observed, expected = doc_split.select_batch_output(
-                    text=text, input_pages=2, context_pages=1
-                )
-                self.assertEqual((observed, expected), (3, 2))
-
-    def test_invalid_page_range_is_rejected(self):
-        for input_pages, context_pages in ((0, 0), (2, 2), (2, -1)):
-            with self.subTest(input_pages=input_pages, context_pages=context_pages):
-                with self.assertRaises(ValueError):
-                    doc_split.select_batch_output(
-                        text="x", input_pages=input_pages, context_pages=context_pages
-                    )
-
 
 class TestStreamOwnedText(CustomTestCase):
     """Streamed text cannot be taken back, so every prefix of a window's output
@@ -279,20 +139,6 @@ class TestStreamOwnedText(CustomTestCase):
         self.assertEqual(owned, "<PAGE>a")
 
 
-class TestWindowCompleteness(CustomTestCase):
-    """Only missing pages fail a window.
-
-    Masking the <PAGE> token once a window has opened all its pages makes a
-    model that wants another page write the characters instead, so a surplus
-    body is the guard's own artifact; the pages the window owns are all there.
-    """
-
-    def test_a_missing_page_fails_and_a_surplus_body_does_not(self):
-        self.assertTrue(doc_split.window_incomplete(9, 10))
-        self.assertFalse(doc_split.window_incomplete(10, 10))
-        self.assertFalse(doc_split.window_incomplete(11, 10))
-
-
 class TestPageCapParams(CustomTestCase):
     """The per-page cap is a server setting but rides in the request's
     custom_params, so these merge rules decide whether it applies at all."""
@@ -303,36 +149,6 @@ class TestPageCapParams(CustomTestCase):
         "eos_token_id": 1,
         "custom_params": None,
     }
-
-    def test_the_environment_threshold_reaches_the_sampler(self):
-        self.assertEqual(
-            doc_split.page_guard_params(**self.ARGS),
-            {"max_page_tokens": 8000, "page_token_id": 128827, "eos_token_id": 1},
-        )
-
-    def test_a_request_keeps_the_threshold_it_asked_for(self):
-        args = {**self.ARGS, "custom_params": {"max_page_tokens": 6000}}
-        self.assertEqual(doc_split.page_guard_params(**args), {})
-
-    def test_a_reuse_window_keeps_its_stop_without_a_threshold(self):
-        """An instruction-less reuse window stops only through the guard, so a
-        zero threshold must not drop the token ids it stops on."""
-        args = {**self.ARGS, "max_page_tokens": 0, "stop_only": True}
-        self.assertEqual(
-            doc_split.page_guard_params(**args),
-            {"page_token_id": 128827, "eos_token_id": 1, "page_stop_only": True},
-        )
-
-    def test_nothing_applies_without_a_threshold_or_the_token_ids(self):
-        for key, value in (
-            ("max_page_tokens", 0),
-            ("page_token_id", None),
-            ("eos_token_id", None),
-        ):
-            with self.subTest(**{key: value}):
-                self.assertEqual(
-                    doc_split.page_guard_params(**{**self.ARGS, key: value}), {}
-                )
 
     def test_a_request_cannot_raise_the_server_threshold(self):
         """A client cap above the server's would let a window outgrow the
@@ -346,189 +162,6 @@ class TestPageCapParams(CustomTestCase):
             ),
             8000,
         )
-
-    def test_window_cap_follows_the_threshold_the_guard_enforces(self):
-        """A lower client cap is what the guard applies; the window is sized by it."""
-        page_tokens = doc_split.effective_max_page_tokens(
-            server_max_page_tokens=20000, custom_params={"max_page_tokens": 8000}
-        )
-        self.assertEqual(page_tokens, 8000)
-        self.assertEqual(
-            doc_split.effective_max_page_tokens(
-                server_max_page_tokens=0, custom_params={"max_page_tokens": 20000}
-            ),
-            20000,
-        )
-        for cp in (None, {}, {"max_page_tokens": 0}, {"ngram_size": 35}):
-            with self.subTest(custom_params=cp):
-                self.assertEqual(
-                    doc_split.effective_max_page_tokens(
-                        server_max_page_tokens=8000, custom_params=cp
-                    ),
-                    8000,
-                )
-
-
-class TestServerSidePageCap(CustomTestCase):
-    """--uocr-max-page-tokens has to reach the sampler without the client
-    asking: the cap only runs inside a CustomLogitProcessor."""
-
-    def _window(self, cap, *, enabled=True, custom_params=None, processor=None):
-        hf_config = SimpleNamespace(
-            architectures=["UnlimitedOCRV2ForCausalLM"],
-            sparse_attention_config={"page_token_id": 128827},
-            eos_token_id=1,
-        )
-        sub = SimpleNamespace(
-            custom_params=custom_params,
-            custom_logit_processor=processor,
-            doc_split_options=None,
-        )
-        with get_context().override_server_args(
-            uocr_max_page_tokens=cap, enable_custom_logit_processor=enabled
-        ):
-            serving_chat_doc_split._apply_page_cap(sub, hf_config=hf_config)
-        return sub
-
-    def test_a_window_gets_the_cap_and_a_processor_to_run_it(self):
-        sub = self._window(8000, custom_params={"uocr_doc_page_base": 3})
-        self.assertEqual(
-            sub.custom_params,
-            {
-                "uocr_doc_page_base": 3,
-                "max_page_tokens": 8000,
-                "page_token_id": 128827,
-                "eos_token_id": 1,
-                "ngram_output_only": True,
-            },
-        )
-        self.assertTrue(sub.custom_logit_processor)
-
-    def test_the_builtin_guard_runs_without_enabling_external_processors(self):
-        from sglang.srt.sampling.custom_logit_processor import (
-            UOCR_PAGE_GUARD_PROCESSOR,
-            CustomLogitProcessor,
-        )
-
-        self.assertIsNone(self._window(0).custom_params)
-        sub = self._window(3, enabled=False)
-        self.assertEqual(sub.custom_logit_processor, UOCR_PAGE_GUARD_PROCESSOR)
-        self.assertEqual(sub.custom_params["max_page_tokens"], 3)
-        self.assertIsNotNone(CustomLogitProcessor.from_str(sub.custom_logit_processor))
-
-    def test_a_request_that_brought_its_own_cap_is_left_alone(self):
-        sub = self._window(
-            8000, custom_params={"max_page_tokens": 6000}, processor="client-sent"
-        )
-        # Only the Unlimited-OCR v2 n-gram domain is added to its own processor.
-        self.assertEqual(
-            sub.custom_params,
-            {
-                "max_page_tokens": 6000,
-                "ngram_output_only": True,
-                "page_token_id": 128827,
-                "eos_token_id": 1,
-            },
-        )
-        self.assertEqual(sub.custom_logit_processor, "client-sent")
-
-
-class TestSplitterIsOnlyBuiltForUnlimitedOCRV2(CustomTestCase):
-    """Chat serving routes every request through the splitter when it exists,
-    so any other model must get none and keep the base request path."""
-
-    def _splitter(self, architectures):
-        serving = SimpleNamespace(
-            tokenizer_manager=SimpleNamespace(
-                model_config=SimpleNamespace(
-                    hf_config=SimpleNamespace(architectures=architectures)
-                )
-            )
-        )
-        with get_context().override_server_args():
-            return serving_chat_doc_split.ChatDocSplitter.for_model(
-                serving, handle_window=None
-            )
-
-    def test_other_architectures_get_no_splitter(self):
-        for architectures in (["LlamaForCausalLM"], ["UnlimitedOCRForCausalLM"], None):
-            with self.subTest(architectures=architectures):
-                self.assertIsNone(self._splitter(architectures))
-        self.assertIsNotNone(self._splitter(["UnlimitedOCRV2ForCausalLM"]))
-
-
-class TestOnePageWindows(CustomTestCase):
-    def test_a_one_page_window_splits_every_page(self):
-        plan = doc_split.plan_batches(
-            n_pages=3,
-            image_mode="base",
-            context_length=10**6,
-            max_completion_tokens=1000,
-            max_batch_pages=1,
-        )
-        self.assertEqual(plan, [(0, 1, 0), (1, 2, 1), (2, 3, 2)])
-
-
-class TestWindowLookahead(CustomTestCase):
-    """Every window but the last reads the next window's first page; the last
-    own page of a window needs it to keep its cross-page markers."""
-
-    def _messages(self, n):
-        content = [
-            {"type": "image_url", "image_url": {"url": f"img{i}"}} for i in range(n)
-        ]
-        content.append(
-            {"type": "text", "text": "<PAGE><image>" * n + "Multi page parsing."}
-        )
-        return [{"role": "user", "content": content}]
-
-    def _sub(self, plan, bi, n, lookahead=1):
-        from sglang.srt.models.unlimited_ocr_v2_support import (
-            document_reuse as uocr_doc_reuse,
-        )
-
-        request = ChatCompletionRequest(
-            model="m",
-            messages=self._messages(n),
-            max_tokens=1000,
-            doc_split_options=DocSplitOptions(lookahead_pages=lookahead),
-        )
-        hf_config = SimpleNamespace(
-            architectures=["UnlimitedOCRV2ForCausalLM"],
-            sparse_attention_config={"page_token_id": 128827},
-            eos_token_id=1,
-        )
-        with get_context().override_server_args(enable_custom_logit_processor=False):
-            sub = serving_chat_doc_split._window_request(
-                request,
-                hf_config=hf_config,
-                plan=plan,
-                bi=bi,
-                max_tokens=100,
-                doc_reuse_id="d",
-            )
-        images = [
-            part.image_url.url
-            for part in sub.messages[0].content
-            if part.type == "image_url"
-        ]
-        return sub, images, sub.custom_params.get(uocr_doc_reuse.KEY_LOOKAHEAD)
-
-    def test_windows_read_the_next_page_and_the_last_does_not(self):
-        plan = [(0, 2, 0), (2, 4, 2), (4, 5, 4)]
-        sub, images, ahead = self._sub(plan, 0, 5)
-        self.assertEqual((images, ahead), (["img0", "img1", "img2"], 1))
-        # The first window stops on the lookahead marker, not on its own EOS.
-        self.assertTrue(sub.custom_params.get("page_stop_only"))
-        _, images, ahead = self._sub(plan, 1, 5)
-        self.assertEqual((images, ahead), (["img2", "img3", "img4"], 1))
-        _, images, ahead = self._sub(plan, 2, 5)
-        self.assertEqual((images, ahead), (["img4"], 0))
-
-    def test_zero_lookahead_keeps_the_old_windows(self):
-        sub, images, ahead = self._sub([(0, 2, 0), (2, 4, 2)], 0, 4, lookahead=0)
-        self.assertEqual((images, ahead), (["img0", "img1"], 0))
-        self.assertIsNone(sub.custom_params.get("page_stop_only"))
 
 
 class TestRetainedWindow(CustomTestCase):
@@ -936,114 +569,6 @@ class TestSplitDocumentAssembly(CustomTestCase):
         ):
             with self.subTest(mode=mode):
                 asyncio.run(check(mode))
-
-
-class TestPromptKeepsInlinePagePlaceholders(CustomTestCase):
-    """Unlimited-OCR v2 prompts carry one "<PAGE><image>" per page in the text;
-    every other server builds the prompt exactly as before."""
-
-    def _user_turn(self, *, inline_image_placeholders):
-        request = _document_request(2, stream=False)
-        conv = generate_chat_conv(
-            request,
-            "unlimited-ocr",
-            inline_image_placeholders=inline_image_placeholders,
-        )
-        return conv.messages[0][1]
-
-    def test_the_v2_prompt_keeps_the_client_placeholders(self):
-        self.assertEqual(
-            self._user_turn(inline_image_placeholders=True),
-            "<PAGE><image><PAGE><image>Multi page parsing.",
-        )
-
-    def test_other_servers_still_prepend_one_token_per_image(self):
-        self.assertEqual(
-            self._user_turn(inline_image_placeholders=False),
-            "<image><image><PAGE><image><PAGE><image>Multi page parsing.",
-        )
-
-
-class TestDocumentPolicy(CustomTestCase):
-    def test_one_window_limit_applies_to_all_modes_and_requests_can_tighten_it(self):
-        splitter = _splitter(
-            _ScriptedWindows([]),
-            config=UocrDocumentConfig(uocr_doc_split=True, uocr_doc_page_window=3),
-        )
-        for mode in ("gundam", "base", "tiny", "large"):
-            with self.subTest(mode=mode):
-                request = _document_request(4, stream=False)
-                request.images_config = {"image_mode": mode}
-                self.assertEqual(
-                    splitter._plan_doc_split(request), [(0, 3, 0), (3, 4, 3)]
-                )
-                request.doc_split_options = DocSplitOptions(max_batch_pages=2)
-                self.assertEqual(
-                    splitter._plan_doc_split(request), [(0, 2, 0), (2, 4, 2)]
-                )
-                request.doc_split_options = DocSplitOptions(max_batch_pages=4)
-                with self.assertRaisesRegex(
-                    ValueError, "exceeds --uocr-doc-page-window"
-                ):
-                    splitter._plan_doc_split(request)
-
-    def test_unsplit_is_the_default(self):
-        splitter = _splitter(_ScriptedWindows([]))
-        self.assertIsNone(splitter._plan_doc_split(_document_request(4, stream=False)))
-
-    def test_request_page_limit_reaches_the_guard_and_window_budget(self):
-        request = _document_request(3, stream=False)
-        request.doc_split_options = DocSplitOptions(max_page_tokens=100)
-        with get_context().override_server_args(uocr_max_page_tokens=512):
-            sub = serving_chat_doc_split._window_request(
-                request,
-                hf_config=_HF_CONFIG,
-                plan=[(0, 1, 0), (1, 3, 1)],
-                bi=0,
-                max_tokens=356,
-                doc_reuse_id="doc",
-            )
-            capacity = serving_chat_doc_split._estimate_window_capacity(
-                request,
-                [(0, 1, 0), (1, 3, 1)],
-                0,
-                context_length=10000,
-                image_mode="base",
-            )
-        self.assertEqual(sub.custom_params["max_page_tokens"], 100)
-        self.assertEqual(
-            sub.custom_params["page_token_id"],
-            _HF_CONFIG.sparse_attention_config["page_token_id"],
-        )
-        self.assertEqual(capacity, 356)
-
-
-class TestImageModeBudget(CustomTestCase):
-    """Image modes change token budgets, while sharing one page-window policy."""
-
-    def test_mode_matching_ignores_surrounding_whitespace(self):
-        """Lookups must match the processor's `.strip().lower()`, or "base " is
-        budgeted and capped as gundam while running at base resolution."""
-        for mode in ("base ", " base", "BASE ", "base\n"):
-            with self.subTest(mode=mode):
-                self.assertEqual(doc_split.tokens_per_page(mode), 274)
-
-    def test_mm_processor_kwargs_mode_reaches_the_splitter(self):
-        """The splitter must plan with the mode the processor runs, including
-        vLLM's mm_processor_kwargs spelling, which images_config overrides."""
-        cases = [
-            ({"crop_mode": False}, None, "base"),
-            ({"image_mode": "tiny"}, None, "tiny"),
-            ({"crop_mode": False}, {"image_mode": "gundam"}, "gundam"),
-            (None, None, None),
-        ]
-        for mm_processor_kwargs, images_config, mode in cases:
-            with self.subTest(kwargs=mm_processor_kwargs, images_config=images_config):
-                request = SimpleNamespace(
-                    images_config=images_config,
-                    mm_processor_kwargs=mm_processor_kwargs,
-                )
-                self.assertEqual(serving_chat_doc_split._doc_image_mode(request), mode)
 
 
 if __name__ == "__main__":

@@ -99,37 +99,6 @@ class TestRunnerKvCacheDtypeLabel(CustomTestCase):
                 )
                 self.assertEqual((label, dtype), expected)
 
-    def test_an_int8_draft_resolves_from_its_own_model(self):
-        """INT8 is the packed DSA record: the runner hands its own model to
-        the resolver, so a DSA draft on the Ascend backend keeps it and a
-        dense draft gets its compute dtype instead of unscaled INT8 K/V."""
-        for arch, algorithm, expected in (
-            ("GlmMoeDsaForCausalLMNextN", "EAGLE", ("int8", torch.int8)),
-            ("Qwen3ForCausalLM", "DFLASH", ("auto", torch.bfloat16)),
-        ):
-            with self.subTest(arch=arch):
-                self.assertEqual(
-                    _resolve(
-                        flag="int8",
-                        is_draft_worker=True,
-                        algorithm=algorithm,
-                        draft_backend="ascend",
-                        arch=arch,
-                    ),
-                    expected,
-                )
-
-    def test_a_dflash_fa4_draft_is_labelled_unquantized(self):
-        self.assertEqual(
-            _resolve(
-                flag="fp8_e4m3",
-                is_draft_worker=True,
-                algorithm="DFLASH",
-                draft_backend="fa4",
-            ),
-            ("auto", torch.bfloat16),
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

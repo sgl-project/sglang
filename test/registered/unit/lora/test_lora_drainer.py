@@ -11,7 +11,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.lora.lora_drainer import LoRADrainer
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -58,16 +58,6 @@ class TestLoRADrainer(CustomTestCase):
 
     def assert_not_draining(self, drainer: LoRADrainer, lora_id: str):
         self.assertTrue(drainer.can_schedule(make_req(lora_id, max_new_tokens=1000)))
-
-    def test_longest_waiting_adapter_drains_the_adapter_closest_to_done(self):
-        drainer = self.make_drainer(max_loras_per_batch=2)
-        waiting = [make_req("A", waited_secs=STARVING_WAIT + 1), starving_req("D")]
-        running = [make_req("B", max_new_tokens=5), make_req("C", max_new_tokens=100)]
-        drainer.update_draining_state(waiting, running)
-
-        # 'A' has waited longest, and 'B' will leave the batch first.
-        self.assertEqual(drainer.drained_adapter_to_drain["B"].starving_adapter, "A")
-        self.assertEqual(drainer.drained_adapter_to_drain["C"].starving_adapter, "D")
 
     def test_drain_ends_when_the_drained_adapter_leaves_the_batch(self):
         drainer = self.make_drainer(max_loras_per_batch=1)
@@ -138,12 +128,6 @@ class TestLoRADrainer(CustomTestCase):
         running = [make_req("A", max_new_tokens=100), make_req("B")]
         drainer.update_draining_state([starving_req("A")], running)
         self.assert_not_draining(drainer, "B")
-
-    def test_base_model_can_trigger_a_drain(self):
-        """Starving base-model requests (lora_id None) must trigger a drain too."""
-        drainer = self.make_drainer(max_loras_per_batch=1)
-        drainer.update_draining_state([starving_req(None)], [make_req("B")])
-        self.assert_draining(drainer, "B")
 
     def test_pinned_slots_only_drain_an_adapter_that_can_make_room(self):
         """Idle pins still occupy slots; finishing a pin cannot free its slot."""

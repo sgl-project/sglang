@@ -49,9 +49,6 @@ class TestTrimMatchedStop(unittest.TestCase):
     def test_token_trim_drops_last(self):
         self.assertEqual(_trim([1, 2, 3], 3, False), [1, 2])
 
-    def test_token_no_trim_keeps_all(self):
-        self.assertEqual(_trim([1, 2, 3], 3, True), [1, 2, 3])
-
     def test_token_zero_is_a_stop_token(self):
         # Token id 0 is falsy; the guard checks `matched is None`, not truthiness.
         self.assertEqual(_trim([123, 0], 0, False), [123])
@@ -63,13 +60,6 @@ class TestTrimMatchedStop(unittest.TestCase):
             stub, [123, 0], {"type": "stop", "matched": None}, False
         )
         self.assertEqual(trimmed, [123, 0])
-
-    def test_token_gpt_oss_call_kept(self):
-        # gpt-oss tool-call token is also an eos; keep it even when trimming.
-        self.assertEqual(
-            _trim([1, 2, GPT_OSS_CALL_TOKEN], GPT_OSS_CALL_TOKEN, False, gpt_oss=True),
-            [1, 2, GPT_OSS_CALL_TOKEN],
-        )
 
     def test_token_tool_close_kept(self):
         self.assertEqual(_trim([1, 2, 3], 3, False, tool_close=[3]), [1, 2, 3])

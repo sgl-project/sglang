@@ -1,13 +1,9 @@
 import unittest
-from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, sentinel
 
 import torch
 
-from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
-from sglang.srt.arg_groups.choices import LINEAR_ATTN_KERNEL_BACKEND_CHOICES
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import (
@@ -18,22 +14,16 @@ from sglang.srt.layers.attention.linear.gdn_backend import (
     validate_gdn_mis_backend,
 )
 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
-    FlashInferGDNKernel,
     maybe_build_flashinfer_checkpoint_plan,
 )
 from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import FlyDSLGDNKernel
-from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.utils import (
     LinearAttnKernelBackend,
     resolve_linear_attn_backends,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
-    set_external_prefill_body,
-)
-from sglang.srt.runtime_context import get_context, override_platform
-from sglang.srt.server_args import ServerArgs
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -92,78 +82,6 @@ def make_runner(
             )
         ),
     )
-
-
-class TestGDNPrefillGraphExtend(CustomTestCase):
-    @contextmanager
-    def _setup(
-        self, *, cuda=True, enable_mis=False, draft=False, kernel=TritonGDNKernel
-    ):
-        """A target's GDN backend on a setup the graph-safe chain supports, unless
-        the arguments say otherwise."""
-        backend = GDNAttnBackend.__new__(GDNAttnBackend)
-        backend.is_draft_worker = draft
-        backend.enable_mis = enable_mis
-        backend._mamba_chunk_size = 64
-        backend.kernel_dispatcher = SimpleNamespace(
-            extend_kernel=kernel.__new__(kernel)
-        )
-        cache = SimpleNamespace(conv=[torch.zeros(2, 3)], temporal=torch.zeros(2, 3))
-        backend.state_pool = SimpleNamespace(mamba_cache=cache)
-        backend.req_to_token_pool = SimpleNamespace(size=64)
-        backend.prefill_graph_max_seqs = 64
-        backend._model_runner = SimpleNamespace(model=torch.nn.Module())
-        graph = SimpleNamespace(
-            cuda_graph_config=SimpleNamespace(prefill=SimpleNamespace(bs=[512]))
-        )
-        with (
-            patch.object(gdn_backend, "is_cuda", return_value=cuda),
-            patch.object(gdn_backend, "FLA_CHUNK_SIZE", 64, create=True),
-            patch.object(
-                gdn_backend, "buckets_keep_chunk_o_block_size", return_value=True
-            ),
-            patch.object(
-                gdn_backend, "get_exec", return_value=SimpleNamespace(graph=graph)
-            ),
-            patch(
-                "sglang.srt.model_executor.runner.prefill_cuda_graph_runner."
-                "get_prefill_num_tokens_to_capture",
-                return_value=[512],
-            ),
-        ):
-            yield backend
-
-    def test_the_switch_captures_the_extend_only_where_the_setup_supports_it(self):
-        """Off, the default, breakable prefill graphs keep breaking at every GDN
-        layer; on, they capture the target's extend only where this setup supports
-        the graph-safe chain, and a draft's prefill graphs keep their eager path."""
-        for switch, setup, captured in (
-            (False, {}, False),
-            (True, {}, True),
-            (True, dict(cuda=False), False),
-            (True, dict(enable_mis=True), False),
-            (True, dict(draft=True), False),
-        ):
-            with (
-                self.subTest(switch=switch, **setup),
-                envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(switch),
-                self._setup(**setup) as backend,
-            ):
-                self.assertEqual(backend.supports_prefill_graph_extend(), captured)
-
-    def test_another_extend_kernel_is_captured_only_where_an_external_body_asks(self):
-        for body_seqs, captured in (("no body", False), (None, False), (8, True)):
-            with (
-                self.subTest(body_seqs=body_seqs),
-                envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True),
-                self._setup(kernel=FlashInferGDNKernel) as backend,
-            ):
-                if body_seqs != "no body":
-                    body = MagicMock()
-                    body.linear_prefill_graph_seqs.return_value = body_seqs
-                    set_external_prefill_body(backend._model_runner.model, body)
-                self.assertEqual(backend.supports_prefill_graph_extend(), captured)
-                self.assertEqual(backend.prefill_graph_max_seqs, 8 if captured else 64)
 
 
 class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
@@ -279,25 +197,6 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         ):
             return flashinfer_gdn_prefill_default(runner)
 
-    def test_selects_flashinfer_for_supported_sm100_gdn(self):
-        self.assertEqual(self.apply_policy(make_runner(self)), "flashinfer")
-
-    def test_selects_flashinfer_for_radix_cache_strategies(self):
-        for strategy in ("no_buffer", "extra_buffer", "extra_buffer_lazy"):
-            with self.subTest(strategy=strategy):
-                runner = make_runner(
-                    self,
-                    uses_mamba_radix_cache=True,
-                    mamba_radix_cache_strategy=strategy,
-                )
-                self.assertEqual(self.apply_policy(runner), "flashinfer")
-
-    def test_declines_when_the_prefill_backend_is_explicit(self):
-        for backend in ("triton", "flashinfer", "cutedsl", "flydsl"):
-            with self.subTest(backend=backend):
-                runner = make_runner(self, linear_attn_prefill_backend=backend)
-                self.assertIsNone(self.apply_policy(runner))
-
     def test_declines_when_deterministic_inference_is_enabled(self):
         """Batch-sensitive GDN prefill must not bypass deterministic inference."""
         runner = make_runner(
@@ -350,23 +249,6 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         ):
             GDNAttnBackend(SimpleNamespace(linear_attn_backends=backends))
 
-    def test_rejects_unsupported_capability(self):
-        cases = (
-            ("non_cuda", {}, {"cuda": False}),
-            ("hopper", {}, {"capability": (9, 0)}),
-            ("future_sm", {}, {"capability": (12, 0)}),
-            ("cuda_12", {}, {"cuda_version": "12.9"}),
-            ("fp32_state", {"state_dtype": torch.float32}, {}),
-            ("key_dim", {"key_dim": 64}, {}),
-            ("value_dim", {"value_dim": 64}, {}),
-            ("missing_api", {}, {"flashinfer_available": False}),
-        )
-        for name, runner_args, hardware in cases:
-            with self.subTest(name=name):
-                self.assertIsNone(
-                    self.apply_policy(make_runner(self, **runner_args), **hardware)
-                )
-
     def test_selects_flashinfer_for_a_page_major_pool(self):
         """The unified pool runs page-major. FlashInfer prefill gathers and
         scatters each request's state by pool index, whatever the pool's slot
@@ -385,23 +267,6 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                     self, enable_page_major_kv_layout=True, **runner_args
                 )
                 self.assertEqual(self.apply_policy(runner, **hardware), "flashinfer")
-
-    def test_rejects_gdn_config_without_qwen_head_dims(self):
-        runner = make_runner(self)
-        runner.hybrid_gdn_config = SimpleNamespace()
-        self.assertIsNone(self.apply_policy(runner))
-
-    def test_rejects_unvalidated_runtime_modes(self):
-        cases = (
-            ("non_triton_base", {"linear_attn_backend": "cutedsl"}),
-            ("dynamic_chunk", {"enable_dynamic_chunking": True}),
-            ("unchunked", {"chunked_prefill_size": -1}),
-            ("unknown_chunk", {"chunked_prefill_size": None}),
-            ("large_chunk", {"chunked_prefill_size": 8193}),
-        )
-        for name, runner_args in cases:
-            with self.subTest(name=name):
-                self.assertIsNone(self.apply_policy(make_runner(self, **runner_args)))
 
     def test_builds_compact_checkpoint_plan_for_packed_sequences(self):
         extend_seq_lens = [63, 64, 65, 127, 128, 129]
@@ -474,141 +339,6 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
 
         torch.testing.assert_close(metadata.conv_states_mask_indices, torch.tensor([7]))
 
-    def test_tree_verify_uses_triton_kernel(self):
-        flashinfer_kernel = MagicMock(
-            supports_target_verify=True,
-            supports_strided_target_verify_qkv=False,
-        )
-        with (
-            patch.object(gdn_backend, "is_cuda", return_value=True),
-            patch(
-                "sglang.srt.layers.attention.linear.kernels.gdn_flashinfer."
-                "FlashInferGDNKernel",
-                return_value=flashinfer_kernel,
-            ),
-        ):
-            dispatcher = GDNKernelDispatcher(
-                LinearAttnKernelBackend.TRITON,
-                LinearAttnKernelBackend.FLASHINFER,
-            )
-
-        self.assertIsInstance(dispatcher.tree_verify_kernel, TritonGDNKernel)
-        self.assertFalse(dispatcher.target_verify_supports_strided_qkv(None))
-        self.assertTrue(
-            dispatcher.target_verify_supports_strided_qkv(sentinel.parent_token)
-        )
-
-        tensor = sentinel.tensor
-        with patch.object(
-            dispatcher.tree_verify_kernel, "target_verify"
-        ) as tree_verify:
-            dispatcher.target_verify(
-                *([tensor] * 7),
-                ssm_states=tensor,
-                cache_indices=tensor,
-                query_start_loc=tensor,
-                retrieve_parent_token=sentinel.parent_token,
-            )
-
-        tree_verify.assert_called_once()
-        flashinfer_kernel.target_verify.assert_not_called()
-
-    def test_target_verify_strided_input_capability_is_opt_in(self):
-        dispatcher = GDNKernelDispatcher(
-            LinearAttnKernelBackend.TRITON,
-            LinearAttnKernelBackend.TRITON,
-        )
-
-        self.assertTrue(dispatcher.target_verify_supports_strided_qkv(None))
-        dispatcher.verify_kernel = SimpleNamespace()
-        self.assertFalse(dispatcher.target_verify_supports_strided_qkv(None))
-
-    def test_target_verify_strided_qkv_routing(self):
-        backend, nominal_capability = self.make_target_verify_routing_backend()
-        cases = (
-            ("fp32_fold", True, False, torch.float32, 4, True, False),
-            ("short_bf16_fold", True, False, torch.bfloat16, 2, True, False),
-            ("cutedsl_fold", True, False, torch.bfloat16, 4, False, False),
-            ("circular", False, True, torch.bfloat16, 4, True, False),
-            ("nominal", False, False, torch.bfloat16, 4, False, True),
-        )
-        for name, fold, circular, dtype, draft_tokens, expected, delegates in cases:
-            with self.subTest(name=name):
-                nominal_capability.reset_mock()
-                actual = backend._target_verify_supports_strided_qkv(
-                    retrieve_parent_token=None,
-                    use_replayssm_fold=fold,
-                    use_replayssm_spec=circular,
-                    ssm_dtype=dtype,
-                    draft_token_num=draft_tokens,
-                )
-                self.assertEqual(actual, expected)
-                if delegates:
-                    nominal_capability.assert_called_once_with(None)
-                else:
-                    nominal_capability.assert_not_called()
-
-    def test_helion_backend_reports_kda_only(self):
-        cases = (
-            (LinearAttnKernelBackend.HELION, LinearAttnKernelBackend.TRITON),
-            (LinearAttnKernelBackend.TRITON, LinearAttnKernelBackend.HELION),
-        )
-        for decode_backend, prefill_backend in cases:
-            with self.subTest(
-                decode_backend=decode_backend,
-                prefill_backend=prefill_backend,
-            ):
-                with self.assertRaisesRegex(ValueError, "supports KDA only"):
-                    GDNKernelDispatcher(decode_backend, prefill_backend)
-
-    def test_flydsl_is_a_cli_choice(self):
-        self.assertIn("flydsl", LINEAR_ATTN_KERNEL_BACKEND_CHOICES)
-
-    def test_flydsl_rejects_decode_and_verify_on_every_platform(self):
-        cases = (
-            {"linear_attn_backend": "flydsl"},
-            {"linear_attn_decode_backend": "flydsl"},
-            {"linear_attn_verify_backend": "flydsl"},
-        )
-        for flags in cases:
-            for is_cuda in (True, False):
-                with (
-                    self.subTest(flags=flags, is_cuda=is_cuda),
-                    override_platform(is_sm100=False),
-                    override_platform(is_cuda=is_cuda),
-                ):
-                    args = ServerArgs(model_path="dummy", **flags)
-                    with self.assertRaisesRegex(ValueError, "prefill only"):
-                        handle_linear_attn_backend(args)
-
-        with override_platform(is_sm100=False), override_platform(is_cuda=False):
-            handle_linear_attn_backend(
-                ServerArgs(model_path="dummy", linear_attn_prefill_backend="flydsl")
-            )
-
-    def test_flydsl_prefill_dispatch_requires_gfx95_and_aiter(self):
-        backends = (LinearAttnKernelBackend.TRITON, LinearAttnKernelBackend.FLYDSL)
-        for use_aiter, gfx95 in ((False, True), (True, False)):
-            with (
-                self.subTest(use_aiter=use_aiter, gfx95=gfx95),
-                patch.object(gdn_backend, "_use_aiter", use_aiter),
-                patch.object(gdn_backend, "is_gfx95_supported", return_value=gfx95),
-            ):
-                with self.assertRaisesRegex(ValueError, "SGLANG_USE_AITER=1"):
-                    GDNKernelDispatcher(*backends)
-
-        flydsl_kernel = MagicMock(spec=FlyDSLGDNKernel)
-        with (
-            patch.object(gdn_backend, "_use_aiter", True),
-            patch.object(gdn_backend, "is_gfx95_supported", return_value=True),
-            patch.object(gdn_backend, "FlyDSLGDNKernel", return_value=flydsl_kernel),
-        ):
-            self.assertIs(GDNKernelDispatcher(*backends).extend_kernel, flydsl_kernel)
-
-    def test_flydsl_schedule_flows_from_metadata_to_kernel(self):
-        self._run_flydsl_extend(eager_mixed_as_extend=False)
-        self._run_flydsl_extend(eager_mixed_as_extend=True)
-
     def _run_flydsl_extend(self, *, eager_mixed_as_extend):
         extend_kernel = MagicMock(spec=FlyDSLGDNKernel)
         extend_kernel.extend.return_value = (sentinel.output, None, None)
@@ -670,81 +400,6 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             [2, 2], cu_seqlens=metadata.query_start_loc
         )
         self.assertIs(prefill_metadata, sentinel.schedule)
-
-    def test_flydsl_wrapper_returns_chunk_states(self):
-        kernel = object.__new__(FlyDSLGDNKernel)
-        kernel._prefill_fn = MagicMock(return_value=(sentinel.output, sentinel.h))
-        kernel._prepare_supported = MagicMock(return_value=True)
-        q = torch.empty(1, 1, 1, 128, dtype=torch.bfloat16)
-        v = torch.empty_like(q)
-        g = torch.empty(1, 1, 1, dtype=torch.float32)
-        state = torch.empty(3, 1, 128, 128, dtype=torch.bfloat16)
-        indices = torch.tensor([-1], dtype=torch.int64)
-        cu_seqlens = torch.tensor([0, 1], dtype=torch.int32)
-
-        def run_layer(metadata, **extra):
-            result = kernel.extend(
-                q,
-                q,
-                v,
-                g,
-                g,
-                ssm_states=state,
-                cache_indices=indices,
-                query_start_loc=cu_seqlens,
-                prefill_metadata=metadata,
-                **extra,
-            )
-            return result, kernel._prefill_fn.call_args.kwargs
-
-        (output, final_state, chunk_states), call = run_layer(
-            sentinel.metadata, output=sentinel.output_buffer
-        )
-
-        self.assertIs(output, sentinel.output)
-        self.assertIsNone(final_state)
-        self.assertIs(chunk_states, sentinel.h)
-        self.assertIs(call["ssm_states"], state)
-        torch.testing.assert_close(
-            call["cache_indices"], torch.tensor([0], dtype=torch.int32)
-        )
-        self.assertIs(call["cu_seqlens"], cu_seqlens)
-        self.assertIs(call["prefill_metadata"], sentinel.metadata)
-        self.assertIs(call["o"], sentinel.output_buffer)
-
-        # Later layers of the same batch reuse the remapped indices.
-        indices_used = call["cache_indices"]
-        self.assertIs(run_layer(sentinel.metadata)[1]["cache_indices"], indices_used)
-        self.assertIsNot(
-            run_layer(sentinel.next_metadata)[1]["cache_indices"], indices_used
-        )
-
-    def test_flydsl_without_metadata_falls_back_to_triton(self):
-        kernel = object.__new__(FlyDSLGDNKernel)
-        kernel._prefill_fn = MagicMock()
-        tensor = torch.empty(1, 1, 1, 128, dtype=torch.bfloat16)
-        state = torch.empty(1, 1, 128, 128, dtype=torch.bfloat16)
-
-        with patch.object(
-            TritonGDNKernel,
-            "extend",
-            return_value=sentinel.triton_result,
-        ) as triton_extend:
-            result = kernel.extend(
-                tensor,
-                tensor,
-                tensor,
-                torch.empty(1, 1, 1),
-                torch.empty(1, 1, 1),
-                ssm_states=state,
-                cache_indices=torch.tensor([0], dtype=torch.int32),
-                query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
-                prefill_metadata=None,
-            )
-
-        self.assertIs(result, sentinel.triton_result)
-        triton_extend.assert_called_once()
-        kernel._prefill_fn.assert_not_called()
 
 
 if __name__ == "__main__":

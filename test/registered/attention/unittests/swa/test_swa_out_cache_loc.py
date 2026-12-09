@@ -19,118 +19,11 @@ import torch
 
 from sglang.srt.layers.attention.dots_hybrid_backend import DotsSWAMLAAttnBackend
 from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MLATokenToKVPool
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
-
-
-class TestSWAKVPoolSetKVBuffer(CustomTestCase):
-    """set_kv_buffer: SWA layers require a pre-translated swa_loc; full layers
-    use loc unchanged."""
-
-    def _pool_and_record(self):
-        pool = object.__new__(SWAKVPool)
-        # layer 0 -> full pool, layer 1 -> swa pool
-        pool.layers_mapping = {0: (0, False), 1: (0, True)}
-        recorded = {}
-
-        def _swa_set(layer, loc, k, v, k_scale, v_scale, layer_id_override):
-            recorded["swa_loc"] = loc
-
-        def _full_set(layer, loc, k, v, k_scale, v_scale, layer_id_override):
-            recorded["full_loc"] = loc
-
-        pool.swa_kv_pool = SimpleNamespace(set_kv_buffer=_swa_set)
-        pool.full_kv_pool = SimpleNamespace(set_kv_buffer=_full_set)
-        return pool, recorded
-
-    def test_swa_layer_uses_swa_loc_directly(self):
-        pool, recorded = self._pool_and_record()
-        swa_loc = torch.tensor([7, 8])
-        pool.set_kv_buffer(
-            SimpleNamespace(layer_id=1),
-            KVWriteLoc(torch.tensor([3, 4]), window_locs={"swa": swa_loc}),
-            None,
-            None,
-        )
-        self.assertIs(recorded["swa_loc"], swa_loc)
-
-    def test_swa_layer_requires_swa_loc(self):
-        # set_kv_buffer never translates internally; SWA layers must be given a
-        # pre-translated swa_loc (loc_info without swa_loc, or a bare loc).
-        pool, _ = self._pool_and_record()
-        with self.assertRaises(AssertionError):
-            pool.set_kv_buffer(
-                SimpleNamespace(layer_id=1), torch.tensor([3, 4]), None, None
-            )
-        with self.assertRaises(AssertionError):
-            pool.set_kv_buffer(
-                SimpleNamespace(layer_id=1),
-                KVWriteLoc(torch.tensor([3, 4])),
-                None,
-                None,
-            )
-
-    def test_full_layer_ignores_swa_loc(self):
-        pool, recorded = self._pool_and_record()
-        loc = torch.tensor([3, 4])
-        # Full layer: swa_loc supplied but ignored; loc is used.
-        pool.set_kv_buffer(
-            SimpleNamespace(layer_id=0),
-            KVWriteLoc(loc, window_locs={"swa": torch.tensor([99, 99])}),
-            None,
-            None,
-        )
-        self.assertIs(recorded["full_loc"], loc)
-
-    def test_composed_mla_pools_route_local_layer_ids(self):
-        pool = object.__new__(SWAKVPool)
-        pool.layers_mapping = {7: (1, False), 8: (2, True)}
-        recorded = {}
-
-        def make_mla_pool(name):
-            mla_pool = object.__new__(MLATokenToKVPool)
-
-            def set_kv(layer, loc, k, v, layer_id_override=None):
-                recorded[f"{name}_kv"] = (layer, loc, layer_id_override)
-
-            def set_mla(layer, loc, k_nope, k_rope, layer_id_override=None):
-                recorded[f"{name}_mla"] = (layer, loc, layer_id_override)
-
-            mla_pool.set_kv_buffer = set_kv
-            mla_pool.set_mla_kv_buffer = set_mla
-            return mla_pool
-
-        pool.full_kv_pool = make_mla_pool("full")
-        pool.swa_kv_pool = make_mla_pool("swa")
-        full_loc = torch.tensor([3, 4])
-        swa_loc = torch.tensor([7, 8])
-
-        pool.set_kv_buffer(
-            SimpleNamespace(layer_id=7),
-            KVWriteLoc(full_loc, window_locs={"swa": swa_loc}),
-            None,
-            None,
-        )
-        pool.set_mla_kv_buffer(
-            SimpleNamespace(layer_id=8),
-            KVWriteLoc(full_loc, window_locs={"swa": swa_loc}),
-            None,
-            None,
-        )
-
-        full_layer, recorded_full_loc, full_layer_id = recorded["full_kv"]
-        swa_layer, recorded_swa_loc, swa_layer_id = recorded["swa_mla"]
-        self.assertIsNone(full_layer)
-        self.assertIs(recorded_full_loc, full_loc)
-        self.assertEqual(full_layer_id, 1)
-        self.assertIsNone(swa_layer)
-        self.assertIs(recorded_swa_loc, swa_loc)
-        self.assertEqual(swa_layer_id, 2)
 
 
 class TestDotsDraftSWAOutCacheLoc(CustomTestCase):

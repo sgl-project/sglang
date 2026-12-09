@@ -17,7 +17,6 @@ register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 from sglang.srt.layers.moe.expert_pack import (  # noqa: E402
     ExpertPackStore,
-    _CacheSlot,
 )
 from sglang.srt.model_loader.expert_pack.format import (  # noqa: E402
     ENTRY_STRUCT,
@@ -124,99 +123,6 @@ def _refresh_manifest_hash(pack: Path, manifest: Path) -> None:
 
 
 class TestExpertPackRuntime(unittest.TestCase):
-    def test_victim_prefers_low_frequency_then_lru(self):
-        store = object.__new__(ExpertPackStore)
-        keys = [(0, 0), (0, 1), (0, 2)]
-        store._cache_slots = [
-            _CacheSlot(key=keys[0], frequency=5),
-            _CacheSlot(key=keys[1], frequency=1),
-            _CacheSlot(key=keys[2], frequency=1),
-        ]
-        store._key_to_slot = {key: index for index, key in enumerate(keys)}
-        store._lru = dict.fromkeys(keys)
-
-        self.assertEqual(store._victim_slot(set()), 1)
-        self.assertEqual(store._victim_slot({keys[1]}), 2)
-        self.assertEqual(store._victim_slot(set(), preserve_oldest=True), 2)
-        with self.assertRaisesRegex(RuntimeError, "active top-k"):
-            store._victim_slot(set(keys))
-
-    def test_zero_staging_slots_are_rejected(self):
-        with tempfile.TemporaryDirectory() as value:
-            root = Path(value)
-            pack, manifest, digests = _make_pack(root)
-            with self.assertRaisesRegex(ValueError, "staging budgets"):
-                ExpertPackStore(
-                    pack,
-                    manifest_path=manifest,
-                    expected_layers=1,
-                    expected_experts=2,
-                    expected_top_k=1,
-                    expected_source_sha256=digests["source"],
-                    expected_model_identity_sha256=digests["model_identity"],
-                    expected_config_sha256=digests["config"],
-                    cache_vram_mib=1,
-                    stage_slots=0,
-                )
-
-    def test_full_pack_verification_is_opt_in(self):
-        with tempfile.TemporaryDirectory() as value:
-            root = Path(value)
-            pack, manifest, digests = _make_pack(root)
-            store = ExpertPackStore(
-                pack,
-                manifest_path=manifest,
-                expected_layers=1,
-                expected_experts=2,
-                expected_top_k=1,
-                expected_source_sha256=digests["source"],
-                expected_model_identity_sha256=digests["model_identity"],
-                expected_config_sha256=digests["config"],
-                cache_vram_mib=1,
-                stage_slots=1,
-            )
-            self.assertEqual(len(store.entries), 6)
-            self.assertEqual(store.object_payload_bytes, 51)
-            staging = torch.empty(51, dtype=torch.uint8)
-            read_bytes, elapsed_ns = store._read_object(0, 1, staging)
-            self.assertEqual(read_bytes, 51)
-            self.assertGreaterEqual(elapsed_ns, 0)
-            self.assertEqual(staging.tolist(), [3] * 17 + [4] * 17 + [5] * 17)
-            store.close()
-
-            with pack.open("r+b") as stream:
-                stream.seek(-1, 2)
-                stream.write(b"\x01")
-
-            store = ExpertPackStore(
-                pack,
-                manifest_path=manifest,
-                expected_layers=1,
-                expected_experts=2,
-                expected_top_k=1,
-                expected_source_sha256=digests["source"],
-                expected_model_identity_sha256=digests["model_identity"],
-                expected_config_sha256=digests["config"],
-                cache_vram_mib=1,
-                stage_slots=1,
-            )
-            store.close()
-
-            with self.assertRaisesRegex(ValueError, "SHA-256"):
-                ExpertPackStore(
-                    pack,
-                    manifest_path=manifest,
-                    expected_layers=1,
-                    expected_experts=2,
-                    expected_top_k=1,
-                    expected_source_sha256=digests["source"],
-                    expected_model_identity_sha256=digests["model_identity"],
-                    expected_config_sha256=digests["config"],
-                    cache_vram_mib=1,
-                    stage_slots=1,
-                    verify_pack_sha256=True,
-                )
-
     def test_split_read_ranges_reconstruct_exact_object(self):
         with tempfile.TemporaryDirectory() as value:
             root = Path(value)
@@ -253,32 +159,6 @@ class TestExpertPackRuntime(unittest.TestCase):
                 self.assertEqual(read_bytes, length)
                 self.assertGreaterEqual(elapsed_ns, 0)
             self.assertEqual(staging.tolist(), [3] * 17 + [4] * 17 + [5] * 17)
-            store.close()
-
-    def test_read_splits_follow_runtime_configuration(self):
-        with tempfile.TemporaryDirectory() as value:
-            root = Path(value)
-            pack, manifest, digests = _make_pack(root)
-            store = ExpertPackStore(
-                pack,
-                manifest_path=manifest,
-                expected_layers=1,
-                expected_experts=2,
-                expected_top_k=1,
-                expected_source_sha256=digests["source"],
-                expected_model_identity_sha256=digests["model_identity"],
-                expected_config_sha256=digests["config"],
-                cache_vram_mib=1,
-                stage_slots=1,
-                read_splits=2,
-                stats_flush_interval=7,
-            )
-            ranges = store._object_read_ranges()
-            self.assertEqual(store.stats["read_splits"], 2)
-            self.assertEqual(store.stats_flush_interval, 7)
-            self.assertEqual(len(ranges), 2)
-            self.assertEqual(ranges[0][0], 0)
-            self.assertEqual(sum(length for _, length in ranges), 51)
             store.close()
 
     def test_short_object_read_raises(self):

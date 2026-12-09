@@ -39,7 +39,7 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 
 logger = logging.getLogger(__name__)

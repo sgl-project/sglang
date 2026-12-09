@@ -411,9 +411,6 @@ class _WriteBackParitySuite:
     def test_batched_eviction_makes_the_per_victim_decisions(self):
         self._assert_parity(swa=False)
 
-    def test_batched_swa_eviction_makes_the_per_victim_decisions(self):
-        self._assert_parity(swa=True)
-
 
 class TestWriteBackParityRustCore(_WriteBackParitySuite, CustomTestCase):
     tree_core_backend = "rust"

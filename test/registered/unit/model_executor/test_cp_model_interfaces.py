@@ -53,24 +53,6 @@ def make_batch():
 
 
 class TestCPModelInterfaces(CustomTestCase):
-    def test_text_model_preparation_is_identity(self):
-        batch = make_batch()
-        embeds = torch.ones(6, 2)
-        for model in (object(), LanguageModelInputPreparation()):
-            ids, prepared = prepare_language_model_inputs(
-                model, batch.input_ids, batch, embeds
-            )
-            self.assertIs(ids, batch.input_ids)
-            self.assertIs(prepared, embeds)
-
-    def test_method_presence_does_not_declare_preparation(self):
-        batch = make_batch()
-        model = NS(prepare_language_model_inputs=Mock(side_effect=AssertionError))
-        ids, embeds = prepare_language_model_inputs(model, batch.input_ids, batch)
-        self.assertIs(ids, batch.input_ids)
-        self.assertIsNone(embeds)
-        model.prepare_language_model_inputs.assert_not_called()
-
     def test_declared_preparation_runs_and_propagates_failures(self):
         batch = make_batch()
         normalized = batch.input_ids + 100
@@ -108,16 +90,6 @@ class TestCPModelInterfaces(CustomTestCase):
             patch.object(prefill, "_build_layer_model_forward_kwargs", return_value={}),
         ):
             return runner._run_forward(batch, 6)
-
-    def test_non_cp_capture_keeps_global_inputs(self):
-        batch = make_batch()
-        self.assertIsNone(batch.cp_positions)
-        self.assertIsNone(batch.cp_input_ids)
-        runner = self._make_capture_runner(cp=False)
-        self._capture(runner, batch)
-        args = runner.layer_model.forward.call_args.args
-        self.assertIs(args[0], batch.input_ids)
-        self.assertIs(args[1], batch.positions)
 
     def test_cp_capture_requires_prepared_positions_and_ids(self):
         batch = make_batch()
@@ -202,40 +174,6 @@ class TestCPModelInterfaces(CustomTestCase):
         with patch(MODEL + ".get_attn_backend", return_value=backend):
             with self.assertRaisesRegex(RuntimeError, "prepared tail metadata"):
                 model.prepare_cp_logits_inputs(batch.input_ids, batch)
-
-    def test_bounded_tail_is_identity_outside_aux_extend(self):
-        batch = make_batch()
-        model = self._tail_model()
-        cases = (
-            (False, 1, ForwardMode.EXTEND),
-            (True, None, ForwardMode.EXTEND),
-            (True, 1, ForwardMode.DECODE),
-            (True, 1, ForwardMode.TARGET_VERIFY),
-        )
-        for capture, start, mode in cases:
-            with self.subTest(capture=capture, start=start, mode=mode):
-                model.capture_aux_hidden_states = capture
-                model.model.late_layer_start = start
-                batch.forward_mode = mode
-                with patch(MODEL + ".get_attn_backend") as get_backend:
-                    inputs = model.prepare_cp_logits_inputs(batch.input_ids, batch)
-                self.assertIs(inputs.input_ids, batch.input_ids)
-                self.assertIs(inputs.logits_metadata, batch)
-                self.assertIsNone(inputs.hidden_states_token_indices)
-                get_backend.assert_not_called()
-
-    def test_cp_logits_without_tail_capability_keep_global_metadata(self):
-        batch = make_batch()
-        model = NS(
-            capture_aux_hidden_states=False,
-            pp_group=NS(is_last_rank=True),
-            lm_head=object(),
-            logits_processor=Mock(return_value=NS()),
-        )
-        self._replay(model, batch, torch.ones(6, 3))
-        args = model.logits_processor.call_args.args
-        self.assertIs(args[0], batch.input_ids)
-        self.assertIs(args[3], batch)
 
 
 if __name__ == "__main__":

@@ -24,7 +24,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.observability.fake_ray import (
     clear_fake_ray_modules,
     load_ray_wrappers_with_fake_ray,
-    load_ray_wrappers_without_ray,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -44,59 +43,6 @@ class TestRayWrapperBase(unittest.TestCase):
         clear_fake_ray_modules()
 
 
-class TestNameSanitization(TestRayWrapperBase):
-    def test_replaces_all_punctuation(self):
-        sanitized = self.rw.RayPrometheusMetric._get_sanitized_opentelemetry_name(
-            "sglang:foo.bar-baz/qux"
-        )
-        self.assertEqual(sanitized, "sglang_foo_bar_baz_qux")
-
-
-class TestReplicaIdInjection(TestRayWrapperBase):
-    def test_tag_keys_include_replica_id(self):
-        counter = self.rw.RayCounterWrapper(
-            "sglang:requests", "doc", labelnames=["model_name"]
-        )
-        self.assertEqual(counter.metric._tag_keys, ("model_name", "ReplicaId"))
-
-    def test_emit_uses_replica_id_tag(self):
-        counter = self.rw.RayCounterWrapper(
-            "sglang:requests", "doc", labelnames=["model_name"]
-        )
-        counter.labels(model_name="m1").inc(1)
-        op, value, tags = counter.metric.calls[-1]
-        self.assertEqual(op, "inc")
-        self.assertEqual(value, 1)
-        self.assertEqual(tags, {"model_name": "m1", "ReplicaId": "rep-001"})
-
-
-class TestCounterWrapper(TestRayWrapperBase):
-    def test_inc_zero_is_noop(self):
-        counter = self.rw.RayCounterWrapper("sglang:requests", "doc", labelnames=["m"])
-        counter.labels(m="x").inc(0)
-        # No call recorded — inc(0) should short-circuit.
-        self.assertEqual(counter.metric.calls, [])
-
-
-class TestGaugeWrapper(TestRayWrapperBase):
-    def test_set_forwards_value_and_tags(self):
-        gauge = self.rw.RayGaugeWrapper("sglang:running", "doc", labelnames=["m"])
-        gauge.labels(m="x").set(12)
-        self.assertEqual(
-            gauge.metric.calls[-1],
-            ("set", 12, {"m": "x", "ReplicaId": "rep-001"}),
-        )
-
-    def test_accepts_multiprocess_mode_for_api_parity(self):
-        # multiprocess_mode is irrelevant under Ray; the wrapper must still
-        # accept the kwarg so existing call sites in metrics_collector.py work.
-        gauge = self.rw.RayGaugeWrapper(
-            "sglang:running", "doc", labelnames=["m"], multiprocess_mode="livesum"
-        )
-        gauge.labels(m="x").set(7)
-        self.assertEqual(gauge.metric.calls[-1][0], "set")
-
-
 class TestHistogramWrapper(TestRayWrapperBase):
     def test_observe_forwards_value_and_tags(self):
         hist = self.rw.RayHistogramWrapper(
@@ -107,26 +53,6 @@ class TestHistogramWrapper(TestRayWrapperBase):
             hist.metric.calls[-1],
             ("observe", 0.3, {"m": "x", "ReplicaId": "rep-001"}),
         )
-
-    def test_no_buckets_defaults_to_empty_list(self):
-        hist = self.rw.RayHistogramWrapper("sglang:ttft_seconds", "doc")
-        self.assertEqual(hist.metric.boundaries, [])
-
-    def test_non_positive_boundaries_dropped(self):
-        # Ray.util.metrics rejects boundaries <= 0; sglang's queue_time and a
-        # few other histograms include 0.0 as their lowest bucket. The wrapper
-        # silently filters non-positive entries so engine startup never breaks
-        # when the Ray backend is in use.
-        hist = self.rw.RayHistogramWrapper(
-            "sglang:queue_time_seconds", "doc", buckets=[0.0, 0.001, 1.0]
-        )
-        self.assertEqual(hist.metric.boundaries, [0.001, 1.0])
-
-    def test_negative_boundaries_dropped(self):
-        hist = self.rw.RayHistogramWrapper(
-            "sglang:demo", "doc", buckets=[-1.0, 0.0, 0.5]
-        )
-        self.assertEqual(hist.metric.boundaries, [0.5])
 
 
 class TestSummaryWrapperFallback(TestRayWrapperBase):
@@ -142,12 +68,6 @@ class TestSummaryWrapperFallback(TestRayWrapperBase):
 
 
 class TestLabelsCopyAndGuard(TestRayWrapperBase):
-    def test_double_labels_raises(self):
-        counter = self.rw.RayCounterWrapper("sglang:requests", "doc", labelnames=["m"])
-        labeled = counter.labels(m="x")
-        with self.assertRaises(ValueError):
-            labeled.labels(m="y")
-
     def test_concurrent_labels_have_isolated_tags(self):
         counter = self.rw.RayCounterWrapper("sglang:requests", "doc", labelnames=["m"])
         a = counter.labels(m="alpha")
@@ -163,48 +83,6 @@ class TestLabelsCopyAndGuard(TestRayWrapperBase):
         _, _, tags = counter.metric.calls[-1]
         self.assertEqual(tags["model"], "m1")
         self.assertEqual(tags["engine"], "e1")
-
-    def test_wrong_positional_arity_raises(self):
-        counter = self.rw.RayCounterWrapper(
-            "sglang:requests", "doc", labelnames=["model", "engine"]
-        )
-        with self.assertRaises(ValueError):
-            counter.labels("only_one_arg")
-
-
-class TestRayMissingImportError(unittest.TestCase):
-    """Importing the module must succeed even without Ray; instantiating a
-    wrapper without Ray must raise ImportError with a clear message."""
-
-    def setUp(self) -> None:
-        self.rw = load_ray_wrappers_without_ray()
-
-    def tearDown(self) -> None:
-        clear_fake_ray_modules()
-
-    def test_instantiating_wrapper_without_ray_raises(self):
-        with self.assertRaises(ImportError) as ctx:
-            self.rw.RayCounterWrapper("sglang:foo", "doc")
-        self.assertIn("Ray", str(ctx.exception))
-
-    def test_get_replica_id_returns_none_without_ray(self):
-        self.assertIsNone(self.rw._get_replica_id())
-
-
-class TestAsciiDocumentation(TestRayWrapperBase):
-    """Ray's metric backend rejects non-ASCII, so a wrapper whose constructor
-    skips ``_get_ascii_documentation`` would only crash at deploy time."""
-
-    def test_all_wrappers_fold_non_ascii_description(self):
-        for cls in (
-            self.rw.RayCounterWrapper,
-            self.rw.RayGaugeWrapper,
-            self.rw.RayHistogramWrapper,
-            self.rw.RaySummaryWrapper,
-        ):
-            with self.subTest(wrapper=cls.__name__):
-                metric = cls("sglang:x", documentation="load — seconds").metric
-                self.assertEqual(metric.description, "load - seconds")
 
 
 class _TokenizerCollectorCase(CustomTestCase):

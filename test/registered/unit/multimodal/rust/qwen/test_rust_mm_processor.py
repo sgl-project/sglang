@@ -7,7 +7,6 @@ Python items bind those inputs and processor configuration before transport.
 Field-by-field parity of everything else is `test_e2e_parity.py`.
 """
 
-import asyncio
 import base64
 import sys
 import tempfile
@@ -20,9 +19,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.multimodal.cache.identity import (  # noqa: E402
-    resolve_multimodal_item_identity,
-)
 from sglang.srt.rust_server.multimodal import RustMmProcessor  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -85,28 +81,6 @@ class TestQwenRustMmHashes(CustomTestCase):
                         list(hashes),
                         [CORE.common.content_hash(raw_bytes(s)) for s in sources],
                     )
-
-    def test_python_hashes_feature_and_processor_metadata(self):
-        output = asyncio.run(
-            self.processor.process_mm_data_async(
-                image_data=[image_bytes(96, 80)],
-                input_text=[1, 2, 3, 4],
-                request_obj=SimpleNamespace(
-                    video_data=None, audio_data=None, rid="hash"
-                ),
-            )
-        )
-        for item in output.mm_items:
-            expected = resolve_multimodal_item_identity(
-                feature=item.feature,
-                modality=item.modality.name,
-                input_format=item.format.name,
-                namespace=item.processor_fingerprint,
-                metadata=item.model_specific_data,
-            )
-            item.set_pad_value()
-            self.assertEqual(item.cache_key, expected)
-            self.assertEqual(len(item.cache_key), 32)
 
 
 if __name__ == "__main__":

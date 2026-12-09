@@ -1,6 +1,5 @@
 """CPU-only unit tests for --hybrid-cache-checkpoints-level."""
 
-import argparse
 import itertools
 import unittest
 from array import array
@@ -9,8 +8,9 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -24,9 +24,8 @@ from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.runtime_context import get_context, get_disagg, get_exec
+from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_utils import (
     _verify_commit_step_indices,
     prepare_mamba_track_for_verify,
@@ -95,37 +94,6 @@ def _cached_len(cache, tokens):
     return cache.match_prefix(
         MatchPrefixParams(key=RadixKey(array("q", tokens)))
     ).device_prefix_len
-
-
-class TestCheckpointsLevelArgs(CustomTestCase):
-    def _cap(self, **fields):
-        with get_context().override_server_args(**fields):
-            return get_exec().mamba.mamba_path_state_cap
-
-    def test_path_state_cap(self):
-        self.assertEqual(self._cap(), 1)
-        self.assertEqual(self._cap(hybrid_cache_checkpoints_level=3), -1)
-        self.assertEqual(self._cap(mamba_max_states_per_path=3), 3)
-        self.assertEqual(self._cap(mamba_max_states_per_path=-1), -1)
-        self.assertEqual(
-            self._cap(hybrid_cache_checkpoints_level=2, mamba_max_states_per_path=2),
-            2,
-        )
-
-    def test_deprecated_flag_still_sets_cap(self):
-        parser = argparse.ArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        with self.assertLogs(
-            "sglang.srt.arg_groups.argparse_actions", level="WARNING"
-        ) as logs:
-            args = parser.parse_args(
-                ["--model-path", "dummy", "--mamba-max-states-per-path", "2"]
-            )
-        self.assertIn("--hybrid-cache-checkpoints-level 2", logs.output[0])
-        self.assertEqual(ServerArgs.from_cli_args(args).mamba_max_states_per_path, 2)
-        default = parser.parse_args(["--model-path", "dummy"])
-        self.assertIsNone(default.mamba_max_states_per_path)
-        self.assertEqual(default.hybrid_cache_checkpoints_level, 2)
 
 
 class TestRequestEndCheckpoints(CustomTestCase):

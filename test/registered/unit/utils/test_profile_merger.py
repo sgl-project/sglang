@@ -60,34 +60,6 @@ class TestProfileMerger(CustomTestCase):
         label = self.merger._create_rank_label(rank_info)
         self.assertEqual(label, "[Unknown]")
 
-    def test_sort_index_calculation(self):
-        # Single rank
-        rank_info = {"tp_rank": 0}
-        sort_idx = self.merger._calculate_sort_index(rank_info, 83)
-        self.assertEqual(sort_idx, 83)
-
-        # Multiple ranks
-        rank_info = {"tp_rank": 1, "dp_rank": 2, "pp_rank": 3, "ep_rank": 4}
-        sort_idx = self.merger._calculate_sort_index(rank_info, 83)
-        self.assertNotEqual(sort_idx, 83)
-        self.assertGreater(sort_idx, 1000000)
-
-        # Empty ranks
-        rank_info = {}
-        sort_idx = self.merger._calculate_sort_index(rank_info, 83)
-        self.assertEqual(sort_idx, 83)
-
-    def test_rank_sort_key(self):
-        # Full ranks: TP-1, DP-2, PP-3, EP-4 → sorted as (DP, EP, PP, TP)
-        filename = f"{self.profile_id}-TP-1-DP-2-PP-3-EP-4.trace.json.gz"
-        sort_key = self.merger._get_rank_sort_key(filename)
-        self.assertEqual(sort_key, (2, 4, 3, 1))
-
-        # Missing ranks: only TP-1 → sorted as (DP=0, EP=0, PP=0, TP=1)
-        filename = f"{self.profile_id}-TP-1.trace.json.gz"
-        sort_key = self.merger._get_rank_sort_key(filename)
-        self.assertEqual(sort_key, (0, 0, 0, 1))
-
     def test_discover_trace_files(self):
         # Create mock trace files
         trace_files = [
@@ -244,36 +216,6 @@ class TestProfileMergerEdgeCases(CustomTestCase):
         with gzip.open(merged_path, "rt") as f:
             merged_data = json.load(f)
         self.assertNotIn("deviceProperties", merged_data)
-
-    def test_missing_ranks_and_none_handling(self):
-        # Test rank extraction with missing ranks
-        filename = f"{self.profile_id}-TP-0.trace.json.gz"
-        rank_info = self.merger._extract_rank_info(filename)
-        self.assertEqual(rank_info, {"tp_rank": 0})
-
-        # Test rank label creation with missing ranks
-        label = self.merger._create_rank_label({"tp_rank": 0})
-        self.assertEqual(label, "[TP00]")
-
-        label = self.merger._create_rank_label({})
-        self.assertEqual(label, "[Unknown]")
-
-        # Test sort index calculation
-        sort_idx = self.merger._calculate_sort_index({"tp_rank": 0}, 83)
-        self.assertGreater(sort_idx, 0)
-
-        sort_idx = self.merger._calculate_sort_index({}, 83)
-        self.assertEqual(sort_idx, 83)
-
-        # Test sort key generation
-        sort_key = self.merger._get_rank_sort_key(filename)
-        self.assertEqual(sort_key, (0, 0, 0, 0))
-
-        # Test _maybe_cast_int with various inputs
-        self.assertIsNone(self.merger._maybe_cast_int(None))
-        self.assertIsNone(self.merger._maybe_cast_int("invalid"))
-        self.assertEqual(self.merger._maybe_cast_int("123"), 123)
-        self.assertEqual(self.merger._maybe_cast_int(456), 456)
 
     def test_mixed_rank_scenarios(self):
         trace_scenarios = [

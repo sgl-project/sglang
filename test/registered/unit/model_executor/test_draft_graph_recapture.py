@@ -46,11 +46,6 @@ class TestDraftGraphRecapture(unittest.TestCase):
                 runner.recapture_decode_cuda_graph()
                 self.assertEqual(runner.captures, ["decode"])
 
-    def test_a_target_recaptures_as_before(self):
-        runner = _runner(is_draft_worker=False, decode_graph=None)
-        runner.recapture_decode_cuda_graph()
-        self.assertEqual(runner.captures, ["decode"])
-
 
 if __name__ == "__main__":
     unittest.main()

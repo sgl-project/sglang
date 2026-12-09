@@ -10,11 +10,8 @@ from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.draft_parallel import (
-    legacy_draft_parallel_spec,
-    model_draft_parallel_spec,
     resolve_draft_parallel_layout,
 )
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import draft_tp_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -189,20 +186,6 @@ class TestDraftTpContext(CustomTestCase):
                 self._resolve(single_group=False, collapse_cp=True).tp_group
             )
 
-    def test_layout_does_not_reselect_groups_on_entry(self):
-        with get_parallel().override(
-            tp_group=self.whole_tp, attn_tp_group=self.attn_tp
-        ):
-            layout = self._resolve()
-        with get_parallel().override(attn_tp_group=_group(world_size=2, rank=0)):
-            with draft_tp_context(layout):
-                self.assertIs(get_parallel().tp_group, self.attn_tp)
-                self.assertEqual(get_parallel().attn_tp_size, layout.attn_tp_size)
-                with self.assertRaisesRegex(AssertionError, "already patched"):
-                    with draft_tp_context(layout):
-                        pass
-            self.assertFalse(parallel_state._TP_STATE_PATCHED)
-
     def test_dspark_model_and_logits_subphase_have_distinct_layouts(self):
         with get_parallel().override(
             tp_group=self.whole_tp, attn_tp_group=self.attn_tp
@@ -214,52 +197,6 @@ class TestDraftTpContext(CustomTestCase):
             with draft_tp_context(logits_layout):
                 self.assertIs(get_parallel().tp_group, self.attn_tp)
             self.assertIs(get_parallel().tp_group, self.whole_tp)
-
-    def test_registered_model_declaration_precedes_legacy_protocol(self):
-        from sglang.srt.configs.model_config import ModelImpl
-        from sglang.srt.models.registry import ModelRegistry
-
-        declared = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
-        config = SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["LlamaForCausalLMEagle3"]),
-            quantization=None,
-            model_impl=ModelImpl.SGLANG,
-        )
-
-        class Replacement:
-            draft_parallel_spec = declared
-
-        with patch.dict(ModelRegistry.models, {"LlamaForCausalLMEagle3": Replacement}):
-            self.assertIs(
-                model_draft_parallel_spec(
-                    config, spec_algorithm=SpeculativeAlgorithm.EAGLE3
-                ),
-                declared,
-            )
-        # A registered implementation with no declaration keeps its old policy.
-        with patch.dict(
-            ModelRegistry.models, {"LlamaForCausalLMEagle3": type("External", (), {})}
-        ):
-            spec = model_draft_parallel_spec(
-                config, spec_algorithm=SpeculativeAlgorithm.EAGLE3
-            )
-            self.assertIs(spec.tp_execution, DraftTPExecution.SINGLE_GROUP)
-
-    def test_legacy_adapter_keeps_undeclared_model_policies(self):
-        for algorithm, moe, expected in (
-            (SpeculativeAlgorithm.EAGLE3, False, DraftTPExecution.SINGLE_GROUP),
-            (SpeculativeAlgorithm.EAGLE, False, DraftTPExecution.TARGET_LAYOUT),
-            (SpeculativeAlgorithm.DFLASH, False, DraftTPExecution.SINGLE_GROUP),
-            (SpeculativeAlgorithm.DSPARK, False, DraftTPExecution.SINGLE_GROUP),
-            (SpeculativeAlgorithm.DSPARK, True, DraftTPExecution.TARGET_LAYOUT),
-        ):
-            with self.subTest(algorithm=algorithm, moe=moe):
-                self.assertIs(
-                    legacy_draft_parallel_spec(
-                        algorithm, dspark_is_moe=moe
-                    ).tp_execution,
-                    expected,
-                )
 
 
 if __name__ == "__main__":

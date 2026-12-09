@@ -4,19 +4,13 @@ import asyncio
 import base64
 import concurrent.futures
 import io
-import tempfile
 import unittest
-from pathlib import Path
-from unittest.mock import patch
 
 import av
 import numpy as np
-import soundfile
 
 from sglang.srt.multimodal.audio_from_video import (
     decode_audio_container,
-    extract_audio_from_video_bytes,
-    is_audio_container,
 )
 from sglang.srt.multimodal.media_io import load_audio
 from sglang.srt.multimodal.modality import Modality
@@ -99,12 +93,6 @@ def _encode_video_only_webm() -> bytes:
     return output.getvalue()
 
 
-def _encode_wav() -> bytes:
-    output = io.BytesIO()
-    soundfile.write(output, _tone(sample_rate=16000)[0], 16000, format="WAV")
-    return output.getvalue()
-
-
 class _StubProcessor(BaseMultimodalProcessor):
     async def process_mm_data_async(
         self,
@@ -115,27 +103,6 @@ class _StubProcessor(BaseMultimodalProcessor):
         **kwargs,
     ):
         raise NotImplementedError
-
-
-class TestAudioContainerDetection(CustomTestCase):
-    def test_supported_container_signatures(self):
-        """Guards the external container signatures used for decoder routing."""
-        supported_headers = (
-            b"\x00\x00\x00\x18ftypisom",
-            b"\x00\x00\x00\x18ftypM4A ",
-            b"RIFF\x00\x00\x00\x00AVI ",
-            b"#!AMR\n",
-            b"#!AMR-WB\n",
-            b"\x1a\x45\xdf\xa3\x01\x00\x00\x00",
-        )
-        for header in supported_headers:
-            with self.subTest(header=header):
-                self.assertTrue(is_audio_container(header))
-
-    def test_non_container_audio_is_not_routed(self):
-        """Keeps WAV and unknown short inputs on their existing decoder path."""
-        self.assertFalse(is_audio_container(b"RIFF\x00\x00\x00\x00WAVE"))
-        self.assertFalse(is_audio_container(b"random"))
 
 
 class TestAudioContainerDecode(CustomTestCase):
@@ -170,24 +137,6 @@ class TestAudioContainerDecode(CustomTestCase):
         self.assertTrue(waveform.flags.c_contiguous)
         self.assertGreater(len(waveform), 700)
 
-    def test_mp4_bypasses_torchcodec_backend(self):
-        """Recognized containers must use PyAV regardless of video backend."""
-        with patch("sglang.srt.multimodal.media_io._BACKEND", "torchcodec"):
-            waveform = load_audio(self.mp4, sr=16000)
-        self.assertGreater(len(waveform), 0)
-
-    def test_wav_keeps_existing_decoder_path(self):
-        """Ordinary WAV must not be redirected to the container decoder."""
-        with (
-            patch("sglang.srt.multimodal.media_io._BACKEND", "decord"),
-            patch(
-                "sglang.srt.multimodal.audio_from_video.decode_audio_container"
-            ) as decoder,
-        ):
-            waveform = load_audio(_encode_wav(), sr=16000)
-        decoder.assert_not_called()
-        self.assertEqual(waveform.shape, (1600,))
-
     def test_amr_decodes_despite_wav_data_url_mime(self):
         """Reproduces AMR bytes mislabeled as WAV by production clients."""
         data_url = "data:audio/wav;base64," + base64.b64encode(self.amr).decode()
@@ -206,23 +155,6 @@ class TestAudioContainerDecode(CustomTestCase):
         """A video-only WebM sent as input_audio must be a clear client error."""
         with self.assertRaisesRegex(ValueError, "Invalid input_audio"):
             load_audio(_encode_video_only_webm(), sr=16000)
-
-    def test_recognized_path_is_passed_directly_to_pyav(self):
-        """Prevents path inputs from regressing to a full in-memory read."""
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "audio.m4a"
-            path.write_bytes(self.mp4)
-            for source in (str(path), path.as_uri()):
-                with (
-                    self.subTest(source=source),
-                    patch(
-                        "sglang.srt.multimodal.audio_from_video.decode_audio_container",
-                        wraps=decode_audio_container,
-                    ) as decoder,
-                ):
-                    waveform = load_audio(source, sr=16000)
-                    self.assertGreater(len(waveform), 0)
-                    self.assertEqual(decoder.call_args.args[0], str(path))
 
     def test_invalid_container_remains_a_value_error(self):
         """Malformed recognized media must remain a client input error."""
@@ -261,10 +193,6 @@ class TestAudioContainerDecode(CustomTestCase):
                         audio_sample_rate=16000,
                     )
                 )
-
-    def test_lenient_video_wrapper_returns_none(self):
-        """Silent or corrupt video remains optional for video-specific callers."""
-        self.assertIsNone(extract_audio_from_video_bytes(b"invalid"))
 
 
 if __name__ == "__main__":

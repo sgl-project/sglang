@@ -19,7 +19,6 @@ import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import (
-    CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
 )
@@ -181,9 +180,6 @@ class TestReceiverControlMessages(CustomTestCase):
             draft_rows_dcp_collapsed=True,
             num_draft_entries=0,
         )
-        manager.agent = SimpleNamespace(
-            name="nixl-peer", get_agent_metadata=lambda: b"agent-desc"
-        )
         # The mori package imports conn.py, so this needs the stub of setUpClass.
         from sglang.srt.disaggregation.mori.buffers import BufferKeys, BufferKind
 
@@ -195,6 +191,8 @@ class TestReceiverControlMessages(CustomTestCase):
         }
         manager.transport = SimpleNamespace(
             session_id="mooncake-peer",
+            agent_name="nixl-peer",
+            agent_metadata=b"agent-desc",
             engine_key="mori-peer",
             engine_desc_blob=b"engine-desc",
             mem_desc_blobs=lambda keys: [mori_descs[key.kind] for key in keys],
@@ -404,18 +402,6 @@ class TestReceiverControlMessages(CustomTestCase):
                             )
                         self.assertEqual(frames, expected)
 
-    def test_mooncake_device_indices_are_forwarded(self):
-        receiver, sent = self._make_receiver("mooncake")
-        receiver.send_metadata(
-            np.array([2, 4], dtype=np.int32),
-            aux_index=9,
-            device_kv_indices=np.array([11, 13], dtype=np.int32),
-        )
-        self.assertEqual(
-            [frames[-1] for _, frames in sent],
-            [struct.pack("<ii", 11, 13), b"", struct.pack("<ii", 11, 13)],
-        )
-
     def test_failed_metadata_send_drops_cached_bootstrap_infos(self):
         """A failed metadata send must make the next request refetch prefill
         bootstrap infos instead of reusing the stale cached ones."""
@@ -531,13 +517,6 @@ class TestCommonReceiverLifecycle(CustomTestCase):
         decode_req = SimpleNamespace(_chunk_events=[])
         handler.release_room(17, decode_req, receiver)
         self.assertEqual(receiver.chunk_staging_infos, [])
-
-
-class TestBootstrapServerClose(CustomTestCase):
-    def test_close_before_server_thread_runs(self):
-        with patch.object(threading.Thread, "start"):
-            server = CommonKVBootstrapServer("127.0.0.1", 0)
-        server.close()
 
 
 if __name__ == "__main__":

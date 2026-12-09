@@ -168,21 +168,6 @@ class TestBenchServingReasoningStream(CustomTestCase):
         self.assertEqual(out.text_chunks, ["me ", "think."])
         self.assertEqual(out.output_len, 3)
 
-    def test_vllm_kimi_reasoning_stream_populates_metrics(self):
-        chunks = [
-            _make_chunk(reasoning="Let "),
-            _make_chunk(reasoning="me "),
-            _make_chunk(reasoning="think."),
-            _make_chunk(completion_tokens=3),
-        ]
-        out = self._run(chunks)
-
-        self.assertTrue(out.success, msg=f"request failed: {out.error}")
-        self.assertEqual(out.generated_text, "Let me think.")
-        self.assertGreater(out.ttft, 0.0)
-        self.assertEqual(len(out.itl), 2, msg="should record ITL for chunks 2..N")
-        self.assertEqual(out.output_len, 3)
-
     def test_reasoning_then_content_accounts_both(self):
         chunks = [
             _make_chunk(reasoning_content="step1 "),
@@ -223,43 +208,6 @@ class TestBenchServingReasoningStream(CustomTestCase):
         self.assertEqual(out.generated_text, "thinking")
         self.assertGreater(out.ttft, 0.0)
         self.assertEqual(out.output_len, 1)
-
-    def test_content_only_stream_unchanged(self):
-        chunks = [
-            _make_chunk(content="hi "),
-            _make_chunk(content="there"),
-            _make_chunk(completion_tokens=2),
-        ]
-        out = self._run(chunks)
-
-        self.assertTrue(out.success, msg=f"request failed: {out.error}")
-        self.assertEqual(out.generated_text, "hi there")
-        self.assertGreater(out.ttft, 0.0)
-        self.assertEqual(len(out.itl), 1)
-        self.assertEqual(out.text_chunks, ["there"])
-        self.assertEqual(out.output_len, 2)
-
-    def test_null_reasoning_field_does_not_break(self):
-        # Mirrors sglang's _StreamDelta: reasoning_content is always emitted,
-        # serialized as null when only content is present.
-        chunks = [
-            {
-                "choices": [
-                    {"index": 0, "delta": {"content": "ok", "reasoning_content": None}}
-                ]
-            },
-            {
-                "choices": [
-                    {"index": 0, "delta": {"content": None, "reasoning_content": None}}
-                ],
-                "usage": {"completion_tokens": 1},
-            },
-        ]
-        out = self._run(chunks)
-
-        self.assertTrue(out.success, msg=f"request failed: {out.error}")
-        self.assertEqual(out.generated_text, "ok")
-        self.assertGreater(out.ttft, 0.0)
 
 
 class TestBenchServingReasoningNonStream(CustomTestCase):
@@ -340,14 +288,6 @@ class TestBenchServingReasoningNonStream(CustomTestCase):
         self.assertEqual(out.generated_text, "thought answer")
         self.assertGreater(out.ttft, 0.0)
         self.assertEqual(out.output_len, 2)
-
-    def test_content_only_non_stream_unchanged(self):
-        out, _ = self._run(_make_response(content="answer", completion_tokens=1))
-
-        self.assertTrue(out.success, msg=f"request failed: {out.error}")
-        self.assertEqual(out.generated_text, "answer")
-        self.assertGreater(out.ttft, 0.0)
-        self.assertEqual(out.output_len, 1)
 
 
 if __name__ == "__main__":

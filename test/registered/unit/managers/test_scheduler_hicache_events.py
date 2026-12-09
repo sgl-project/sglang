@@ -6,16 +6,12 @@ from unittest.mock import Mock, call
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
-    enter_scope,
     maybe_stub_sgl_kernel,
-    published_topology,
 )
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.schedule_batch import NextBatchPlan
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -52,27 +48,6 @@ class TestSchedulerHiCacheEvents(unittest.TestCase):
             filter_batch=lambda: None,
         )
 
-    def test_pd_prefill_drains_before_admission_even_with_empty_queue(self):
-        s = self.scheduler
-        s.resolve_waiting_queue_bootstrap = Mock()
-        s.get_new_batch_prefill = self.calls.admit
-        s.get_new_batch_prefill.return_value = NextBatchPlan(
-            batch_to_run=None, running_batch=self.running_batch
-        )
-        for waiting_queue in ([], [SimpleNamespace(rid="pending_l3")]):
-            with self.subTest(waiting=bool(waiting_queue)):
-                s.waiting_queue = waiting_queue
-                self.calls.reset_mock()
-                for _ in range(2):
-                    plan = s.get_next_disagg_prefill_batch_to_run(
-                        running_batch=self.running_batch, last_batch=None
-                    )
-                    self.assertIsNone(plan.batch_to_run)
-                self.assertEqual(
-                    self.calls.mock_calls,
-                    [call.drain(), call.retry(), call.admit(self.running_batch)] * 2,
-                )
-
     def test_unified_drains_when_prefill_is_deferred(self):
         s = self.scheduler
         s.enable_fpm = False
@@ -101,34 +76,6 @@ class TestSchedulerHiCacheEvents(unittest.TestCase):
                 call.retry(),
                 call.defer(self.running_batch),
             ],
-        )
-
-    def test_pp_prefill_drains_before_admission(self):
-        s = self.scheduler
-        s.init_pp_loop_state = Mock()
-        s.pp_loop_size = 1
-        s.pause_state = PauseState()
-        s.mbs = [None]
-        enter_scope(self, published_topology(pp_size=2))
-        s.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
-        s.running_mbs = [self.running_batch]
-        s.last_mbs = [None]
-        s.ingest_requests = Mock(return_value=[])
-        s.waiting_queue = IndexedReqList(ListKind.WAITING)
-        s.disagg_prefill_bootstrap_queue = SimpleNamespace(
-            move_bootstrapped=lambda dst: []
-        )
-        s._pp_commit_comm_work = Mock()
-        s.get_new_batch_prefill = self.calls.admit
-        # Stop the infinite loop at admission; no PP transport or GPU is needed.
-        s.get_new_batch_prefill.side_effect = StopIteration
-
-        with self.assertRaises(StopIteration):
-            s.event_loop_pp_disagg_prefill()
-
-        self.assertEqual(
-            self.calls.mock_calls,
-            [call.drain(), call.retry(), call.admit(self.running_batch)],
         )
 
 

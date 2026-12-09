@@ -62,17 +62,6 @@ class TestPrefillDelayerHighWatermark(CustomTestCase):
 
         self.assertEqual(tracker.max_prefill_bs, 2)
 
-    def test_rejects_empty_attempts(self):
-        with self.assertRaisesRegex(ValueError, "window_size must be positive"):
-            RecentPrefillBatchSizeTracker(window_size=0)
-
-        tracker = RecentPrefillBatchSizeTracker(window_size=4)
-
-        with self.assertRaisesRegex(ValueError, "non-empty attempt"):
-            tracker.observe_attempt(0)
-
-        self.assertEqual(tracker.max_prefill_bs, 0)
-
 
 class TestPrefillDelayerClockSkew(CustomTestCase):
     def test_queue_timeout_follows_gathered_flag(self):

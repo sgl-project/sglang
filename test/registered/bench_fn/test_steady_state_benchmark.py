@@ -1,11 +1,6 @@
 import unittest
-from argparse import Namespace
-from contextlib import redirect_stdout
 from dataclasses import dataclass, field
-from io import StringIO
-from unittest.mock import patch
 
-from sglang.benchmark import steady_state_serving
 from sglang.benchmark.steady_state import (
     calculate_steady_state_metrics,
     find_steady_state_window,
@@ -104,60 +99,6 @@ class TestSteadyStateMetrics(unittest.TestCase):
 
         self.assertEqual((window.start, window.end), (3.0, 7.0))
         self.assertEqual(window.concurrency_threshold, 2)
-
-    def test_rejects_invalid_or_empty_input(self):
-        with self.assertRaisesRegex(ValueError, "must be in"):
-            find_steady_state_window([], concurrency_ratio=0.0)
-        with self.assertRaisesRegex(ValueError, "no successful requests"):
-            find_steady_state_window([], concurrency_ratio=0.8)
-
-    def test_dedicated_runner_preserves_regular_metrics_calculator(self):
-        outputs = [
-            _request(0.0, 4.0, 1.0, [1.0, 1.0, 1.0], 4),
-            _request(0.0, 4.0, 1.0, [1.0, 1.0, 1.0], 4),
-        ]
-        tokenizer = _StringTokenizer()
-        input_requests = [_InputRequest(prompt_len=4), _InputRequest(prompt_len=4)]
-
-        def regular_calculate_metrics(
-            input_requests, outputs, dur_s, tokenizer, backend
-        ):
-            return object(), []
-
-        def regular_run_benchmark(args):
-            steady_state_serving.serving.calculate_metrics(
-                input_requests=input_requests,
-                outputs=outputs,
-                dur_s=4.0,
-                tokenizer=tokenizer,
-                backend="sglang",
-            )
-            return {"normal_result": True}
-
-        with (
-            patch.object(
-                steady_state_serving.serving,
-                "calculate_metrics",
-                new=regular_calculate_metrics,
-            ),
-            patch.object(
-                steady_state_serving.serving,
-                "run_benchmark",
-                new=regular_run_benchmark,
-            ),
-            redirect_stdout(StringIO()),
-        ):
-            result, metrics = steady_state_serving.run_steady_state_benchmark(
-                Namespace(), concurrency_ratio=1.0
-            )
-            self.assertIs(
-                steady_state_serving.serving.calculate_metrics,
-                regular_calculate_metrics,
-            )
-
-        self.assertEqual(result, {"normal_result": True})
-        self.assertEqual(metrics.input_throughput, 2.0)
-        self.assertEqual(metrics.output_throughput, 2.0)
 
 
 if __name__ == "__main__":

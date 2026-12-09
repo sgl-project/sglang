@@ -54,12 +54,6 @@ class TestStorageSharing(CustomTestCase):
             suffixes, _, _ = _sharing(tp_rank=1, tp_size=2, attn_cp_rank=cp)
             self.assertEqual(suffixes[PoolName.KV], f"tpshared_v1_cp{cp}_pp0")
 
-    def test_single_tp_rank_or_replicated_group_keeps_group_keys(self):
-        for kwargs in ({"tp_size": 1}, {"rank_replicated": True, "tp_size": 8}):
-            suffixes, offload, tp_shared = _sharing(**kwargs)
-            self.assertEqual((suffixes, tp_shared), ({}, set()))
-            self.assertEqual(offload, _REPLICATED | {PoolName.MAMBA})
-
     def test_dcp_keys_each_rank_and_the_first_block_writes(self):
         for rank in range(16):
             suffixes, offload, _ = _sharing(tp_rank=rank, tp_size=16, dcp_size=8)

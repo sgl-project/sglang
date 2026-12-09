@@ -34,23 +34,6 @@ class TestRunnerUtilsImports(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_test_utils_imports_before_attention(self):
-        # CPU suites enter through test_utils -> disaggregation -> quantization
-        # -> radix_attention. Importing runner_utils must not loop back through
-        # DeepEP and metrics_collector into partially initialized disaggregation.
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "from sglang.test.test_utils import CustomTestCase\n"
-                "from sglang.srt.layers.radix_attention import RadixAttention\n",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -165,6 +165,9 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
     vocab_size: int
     # The rank's slice of a TP-sharded vocab; None when the vocab is whole.
     vocab_shard: Optional[VocabShard] = None
+    # Applied to ``base_logits + bias`` before sampling, for a drafter trained
+    # with a logit activation after the Markov refine; None samples the sum.
+    step_logits_activation: Optional[Callable[[torch.Tensor], torch.Tensor]] = None
 
     def init_state(
         self, hidden_states: Optional[torch.Tensor]
@@ -189,6 +192,12 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
     def greedy_w2_weight(self) -> Optional[torch.Tensor]:
         """The w2 weight when the bias is exactly the GEMV of the previous
         token's embedding, for the fused greedy kernel; otherwise None."""
+        return None
+
+    def step_fold(self, prev_tokens, *, hidden_states, state):
+        """(latents, (weight, bias), next state) when the step bias is
+        torch.addmm(bias, latents, weight.T) over the rank's vocab shard, for the
+        sampling kernel to compute it; otherwise None."""
         return None
 
     # Step logits = softcap(base + bias), masked from step_vocab_limit on.

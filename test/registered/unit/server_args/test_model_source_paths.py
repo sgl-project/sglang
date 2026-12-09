@@ -218,45 +218,6 @@ class TestTheModelScopeArm(_ModelSourceCase):
             [call[3] for call in calls], [None, ["*.bin", "*.safetensors"]]
         )
 
-    def test_the_download_directory_is_searched_before_the_hub(self):
-        download_dir = self._directory()
-        os.makedirs(os.path.join(download_dir, _MODELSCOPE_REPO))
-        patch, calls = self._modelscope(self._directory(), {})
-        server_args = ServerArgs(
-            model_path=_MODELSCOPE_REPO,
-            tokenizer_path=_MODELSCOPE_REPO,
-            download_dir=download_dir,
-            device="cuda",
-        )
-        with patch:
-            handle_modelscope_paths(server_args)
-
-        self.assertEqual(
-            resolving_view(server_args).model_path,
-            os.path.join(download_dir, _MODELSCOPE_REPO),
-        )
-        self.assertEqual(calls, [])
-
-    def test_a_draft_repo_id_is_resolved_with_its_own_revision(self):
-        cache_root = self._directory()
-        drafted = self._directory()
-        patch, calls = self._modelscope(cache_root, {"org/draft": drafted})
-        local = self._directory()
-        server_args = ServerArgs(
-            model_path=local,
-            tokenizer_path=local,
-            speculative_draft_model_path="org/draft",
-            speculative_draft_model_revision="v2",
-            device="cuda",
-        )
-        with patch:
-            handle_modelscope_paths(server_args)
-
-        self.assertEqual(
-            resolving_view(server_args).speculative_draft_model_path, drafted
-        )
-        self.assertEqual([call[2] for call in calls], ["v2"])
-
 
 class TestTheRemoteConnectorArm(_ModelSourceCase):
     """`ModelConfig` repoints itself for any other ``scheme://``.

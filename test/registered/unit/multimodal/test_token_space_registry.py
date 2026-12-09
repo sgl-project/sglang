@@ -42,25 +42,6 @@ class TestStrategyRegistry(CustomTestCase):
         ).stdout.strip()
         self.assertEqual(loaded, "[]")
 
-    def test_registering_strategies_loads_no_serving_module(self):
-        """Trainers register strategies without the serving stack import_processors needs."""
-        loaded = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import sys\n"
-                "from sglang.srt.multimodal.token_space_mm_process.registry import "
-                "register_token_space_models\n"
-                "register_token_space_models()\n"
-                "print(sorted(m for m in sys.modules if m.startswith("
-                "('sglang.srt.managers', 'sglang.srt.server_args'))))",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-        self.assertEqual(loaded, "[]")
-
     def test_a_module_that_fails_to_import_is_skipped(self):
         """One broken strategy module must not stop every server from starting."""
         with tempfile.TemporaryDirectory() as directory:

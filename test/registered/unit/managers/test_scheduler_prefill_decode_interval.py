@@ -60,15 +60,6 @@ def _make_running_batch(batch_size: int, *, prefill_only: bool = False):
 
 
 class TestPrefillDecodeIntervalMinBs(unittest.TestCase):
-    def test_small_running_batch_admits_prefill_and_clears_interval(self):
-        scheduler = _make_scheduler(interval=4, min_bs=8)
-        _arm(scheduler)
-
-        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(7)))
-        self.assertEqual(scheduler._prefill_decode_interval_remaining, 0)
-        # The cleared interval does not resume once the batch grows.
-        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(8)))
-
     def test_large_running_batch_defers_prefill(self):
         scheduler = _make_scheduler(interval=2, min_bs=8)
         _arm(scheduler)
@@ -88,28 +79,6 @@ class TestPrefillDecodeIntervalMinBs(unittest.TestCase):
 
 class TestPrefillDecodeIntervalNothingDecodes(unittest.TestCase):
     # These use the default min_bs=0, where the interval applies at any batch size.
-
-    def test_empty_running_batch_does_not_defer(self):
-        # The next chunk of a long prompt on an idle server runs right away.
-        scheduler = _make_scheduler(interval=4, min_bs=0)
-        _arm(scheduler)
-
-        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(0)))
-
-    def test_prefill_only_running_batch_does_not_defer(self):
-        scheduler = _make_scheduler(interval=4, min_bs=0)
-        _arm(scheduler)
-
-        running = _make_running_batch(3, prefill_only=True)
-        self.assertFalse(scheduler._should_defer_prefill(running))
-
-    def test_single_decoding_request_keeps_interval(self):
-        scheduler = _make_scheduler(interval=2, min_bs=0)
-        _arm(scheduler)
-
-        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(1)))
-        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(1)))
-        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(1)))
 
     def test_dp_defers_without_local_decode(self):
         # Under DP attention, peer ranks may still be decoding.

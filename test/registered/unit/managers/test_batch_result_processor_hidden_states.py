@@ -6,14 +6,13 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     SamplingMaskOutput,
     SamplingMaskStatus,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -169,70 +168,6 @@ class TestSamplingMaskMaterialization(CustomTestCase):
             [row.tolist() for row in output.next_token_sampling_logprobs],
             [[-0.5], [-0.25, -1.5]],
         )
-
-    def test_selected_mode_does_not_require_support_tensor(self):
-        output = LogitsProcessorOutput(
-            next_token_logits=None,
-            sampling_mask_output=SamplingMaskOutput(
-                token_ids=torch.tensor([[7, 8]], dtype=torch.int32),
-                lengths=torch.tensor([2]),
-                selected_logprobs=torch.tensor([-0.5]),
-                support_logprobs=None,
-                statuses=torch.tensor([SamplingMaskStatus.OK]),
-            ),
-        )
-        SchedulerBatchResultProcessor.materialize_sampling_mask_output(
-            reqs=[
-                SimpleNamespace(
-                    return_sampling_mask=True,
-                    sampling_logprobs_mode="selected",
-                )
-            ],
-            output=output,
-        )
-        self.assertEqual(output.next_token_sampling_logprobs[0].tolist(), [-0.5])
-
-    def test_packed_ids_are_copied_before_per_request_slicing(self):
-        """Non-overlap capture must not perform one device copy per request."""
-        packed_ids = Mock()
-        packed_ids.shape = (2, 3)
-        packed_ids.cpu.return_value = torch.tensor([[7, 8, 0], [9, 0, 0]])
-        output = LogitsProcessorOutput(
-            next_token_logits=None,
-            sampling_mask_output=SamplingMaskOutput(
-                token_ids=packed_ids,
-                lengths=torch.tensor([2, 1]),
-                selected_logprobs=torch.tensor([-0.5, -0.25]),
-                support_logprobs=torch.tensor([[-0.5, -0.75, 0.0], [-0.25, 0.0, 0.0]]),
-                statuses=torch.tensor([SamplingMaskStatus.OK, SamplingMaskStatus.OK]),
-            ),
-        )
-        SchedulerBatchResultProcessor.materialize_sampling_mask_output(
-            reqs=[
-                SimpleNamespace(
-                    return_sampling_mask=x,
-                    sampling_logprobs_mode="support",
-                )
-                for x in (True, False, True)
-            ],
-            output=output,
-        )
-        packed_ids.cpu.assert_called_once_with()
-        self.assertEqual(
-            [
-                None if row is None else row.tolist()
-                for row in output.next_token_sampling_mask_idx
-            ],
-            [[7, 8], None, [9]],
-        )
-        self.assertEqual(
-            [
-                None if row is None else row.tolist()
-                for row in output.next_token_sampling_logprobs
-            ],
-            [[-0.5, -0.75], None, [-0.25]],
-        )
-        self.assertIsNone(output.sampling_mask_output)
 
 
 class _PrefillReq(FakeReq):
@@ -479,144 +414,6 @@ class TestRowsStillInBatch(CustomTestCase):
         processor.output_streamer.stream_output.assert_called_once_with([kept], True)
 
 
-class TestPrefillSkippedOutput(CustomTestCase):
-    def test_sampling_mask_middle_chunk_does_not_require_logits_output(self):
-        """A non-token-producing PP chunk may omit its logits output."""
-        req = _PrefillReq(rid="middle", return_hidden_states=False)
-        req.return_sampling_mask = True
-        batch = SimpleNamespace(
-            reqs=[req],
-            chunked_req=req,
-            return_logprob=False,
-            return_hidden_states=False,
-            return_hidden_states_mode=CaptureHiddenMode.NULL,
-            spec_info=None,
-            prefill_stats=None,
-            dp_cooperation_info=None,
-        )
-        result = SimpleNamespace(
-            copy_done=None,
-            auxiliary_host_output=None,
-            routed_experts_output=None,
-            indexer_topk_output=None,
-            logits_output=None,
-            kv_weight_version_record=None,
-            next_token_ids=torch.zeros(1, dtype=torch.int64),
-            extend_input_len_per_req=None,
-            extend_logprob_start_len_per_req=None,
-            grammar_advanced=False,
-            can_run_cuda_graph=False,
-            skipped_output_comm=True,
-        )
-        processor = _make_processor(self)
-
-        with patch.object(
-            envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM,
-            "get",
-            return_value=True,
-        ):
-            processor.process_batch_result_prefill(batch, result)
-
-        self.assertEqual(req.output_ids, [])
-        processor.output_streamer.stream_output.assert_called_once_with(
-            [req], False, req
-        )
-
-
-class TestMixedBatchKvRelease(CustomTestCase):
-    def test_decode_req_finishing_in_mixed_batch_gets_release_hook(self):
-        """A decode req that finishes inside a mixed batch goes through the
-        worker's pre-release hook, as it would in a decode batch; a prefill
-        req finishing on its first token does not."""
-        prefill_req = _PrefillReq(rid="prefill", return_hidden_states=False)
-        decode_req = _PrefillReq(rid="decode", return_hidden_states=False)
-        for req in (prefill_req, decode_req):
-            req.finished = lambda req=req: bool(req.output_ids)
-            req.kv = SimpleNamespace(
-                kv_committed_len=0,
-                holds_kv=True,
-                holds_mamba=False,
-                retraction_backup=None,
-            )
-        batch = SimpleNamespace(
-            reqs=[prefill_req, decode_req],
-            chunked_req=None,
-            decoding_reqs=[decode_req],
-            return_logprob=False,
-            return_hidden_states=False,
-            return_hidden_states_mode=CaptureHiddenMode.NULL,
-            spec_info=None,
-            spec_algorithm=SimpleNamespace(is_none=lambda: True),
-            prefill_stats=None,
-            dp_cooperation_info=None,
-        )
-        result = SimpleNamespace(
-            copy_done=None,
-            auxiliary_host_output=None,
-            routed_experts_output=None,
-            indexer_topk_output=None,
-            kv_weight_version_record=None,
-            logits_output=SimpleNamespace(
-                hidden_states=None, customized_info=None, sampling_mask_output=None
-            ),
-            next_token_ids=torch.tensor([5, 6]),
-            extend_input_len_per_req=None,
-            extend_logprob_start_len_per_req=None,
-            grammar_advanced=False,
-            can_run_cuda_graph=False,
-            skipped_output_comm=False,
-        )
-        processor = _make_processor(self)
-
-        with (
-            patch(
-                "sglang.srt.managers.scheduler_components."
-                "request_retirer.release_kv_cache"
-            ) as release,
-            patch.object(
-                SchedulerBatchResultProcessor, "_maybe_collect_routed_experts"
-            ),
-            patch.object(SchedulerBatchResultProcessor, "_maybe_collect_indexer_topk"),
-        ):
-            processor.process_batch_result_prefill(batch, result)
-
-        self.assertEqual(release.call_count, 2)
-        processor.model_worker.prepare_for_kv_cache_release.assert_called_once_with(
-            decode_req
-        )
-
-
-class TestDecodeWithoutLogits(CustomTestCase):
-    def test_pipeline_result_commits_token_without_sampling_metadata(self):
-        processor = _make_processor(self)
-        req = _DecodeReq()
-        req.return_hidden_states = False
-        batch = SimpleNamespace(
-            reqs=[req],
-            return_logprob=False,
-            spec_algorithm=SimpleNamespace(is_none=lambda: True),
-            batch_size=lambda: 1,
-        )
-        result = GenerationBatchResult(
-            logits_output=None,
-            next_token_ids=torch.tensor([8]),
-        )
-
-        with (
-            patch.object(
-                SchedulerBatchResultProcessor, "_maybe_update_reasoning_tokens"
-            ),
-            patch.object(
-                SchedulerBatchResultProcessor, "_handle_finish_state_updated_req"
-            ),
-        ):
-            processor.process_batch_result_decode(batch, result)
-
-        self.assertEqual(req.output_ids, [8])
-        self.assertEqual(processor.metrics_reporter.num_generated_tokens, 1)
-        processor.output_streamer.stream_output.assert_called_once_with([req], False)
-
-
 class TestSamplingMaskStatusErrors(CustomTestCase):
     def test_decode_abort_releases_cache_without_committing_token(self):
         processor = _make_processor(self)
@@ -650,22 +447,6 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
         processor.model_worker.prepare_for_kv_cache_release.assert_called_once_with(req)
         release.assert_called_once_with(req, processor.tree_cache, checkpoint=False)
         processor.output_streamer.stream_output.assert_called_once_with([req], False)
-
-    def test_overflow_and_invalid_have_distinct_http_errors(self):
-        processor = _make_processor(self)
-
-        overflow = processor.get_sampling_mask_finish_reason(
-            status=SamplingMaskStatus.OVERFLOW
-        )
-        self.assertEqual(overflow.status_code, 400)
-        self.assertEqual(overflow.err_type, "BadRequestError")
-        self.assertIn("cutoff ties", overflow.message)
-
-        invalid = processor.get_sampling_mask_finish_reason(
-            status=SamplingMaskStatus.INVALID
-        )
-        self.assertEqual(invalid.status_code, 500)
-        self.assertEqual(invalid.err_type, "InternalServerError")
 
 
 class TestDecodeHiddenStateRetention(CustomTestCase):

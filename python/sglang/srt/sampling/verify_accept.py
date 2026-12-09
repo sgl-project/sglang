@@ -1,15 +1,11 @@
-"""What a speculative verify accepted, and its commit to per-request sampling state."""
+"""What a speculative verify accepted."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 import msgspec
 import torch
-
-if TYPE_CHECKING:
-    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-    from sglang.srt.sampling.watermarking.interface import VerifyWatermark
 
 
 class VerifyAccept(msgspec.Struct, frozen=True):
@@ -37,17 +33,17 @@ class VerifyAccept(msgspec.Struct, frozen=True):
         return positions < self.accept_lens[:, None]
 
 
-def commit_verify_accept(
-    sampling_info: SamplingBatchInfo,
-    accept: VerifyAccept,
-    *,
-    watermark: Optional[VerifyWatermark],
-) -> None:
-    """Commit the accepted tokens to the penalty history and the watermark context."""
-    if sampling_info.step_penalties is not None:
-        # Guarded here: building the arguments launches device work.
-        sampling_info.step_penalties.commit(
-            accept.accept_tokens(), accept_mask=accept.accept_mask()
-        )
-    if watermark is not None:
-        watermark.commit(accept)
+class ChainAccept(msgspec.Struct):
+    """A chain verify's (DFlash, DSpark) accept, per request: the first
+    ``correct_len`` drafts match the target, ``bonus`` follows them, and the
+    first ``commit_lens`` tokens of ``out_tokens`` [bs, width] commit:
+    ``correct_len + 1``, or one for a request that
+    ``VerifyStep.restrict_chain_accept_to_first_row`` cuts."""
+
+    correct_len: torch.Tensor
+    bonus: torch.Tensor
+    commit_lens: torch.Tensor
+    out_tokens: torch.Tensor
+    new_seq_lens: torch.Tensor
+    # The accepted drafts a planned verify length cut; None without a cutoff.
+    cap_trim_lens: Optional[torch.Tensor] = None

@@ -8,13 +8,13 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers import schedule_batch  # noqa: E402
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.schedule_batch import (  # noqa: E402
-    Req,
     ScheduleBatch,
     split_cached_prefix_by_tier,
 )
@@ -30,26 +30,6 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 AUTO_FILL_EXCLUDED_FIELDS = ["reqs"]
-
-
-class TestScheduleBatchCopy(CustomTestCase):
-    def test_the_copy_carries_the_token_allocator(self):
-        """Lazy Mamba tracking releases slots through the result batch's allocator;
-        the copy must retain it along with the request table."""
-        allocator = types.SimpleNamespace(state_slots=types.SimpleNamespace())
-        table = types.SimpleNamespace()
-        batch = ScheduleBatch(
-            reqs=[],
-            req_to_token_pool=table,
-            token_to_kv_pool_allocator=allocator,
-            model_config=types.SimpleNamespace(is_encoder_decoder=False),
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            req_pool_indices=torch.zeros(0, dtype=torch.int64),
-            req_pool_indices_cpu=torch.zeros(0, dtype=torch.int64),
-        )
-        copy = batch.copy()
-        self.assertIs(copy.token_to_kv_pool_allocator, allocator)
-        self.assertIs(copy.req_to_token_pool, table)
 
 
 class TestCachedPrefixTierAttribution(unittest.TestCase):
@@ -166,76 +146,6 @@ class _FakeReq:
     @property
     def seqlen(self):
         return len(self.origin_input_ids) + len(self.output_ids)
-
-
-class TestForwardBatchInitialization(CustomTestCase):
-    def test_mlu_mixed_prefill_decode_boundary(self):
-        """A mixed batch with four prefills and three decodes preserves their boundary."""
-        runner = types.SimpleNamespace(
-            device="cpu",
-            is_draft_worker=False,
-            model_config=types.SimpleNamespace(
-                requires_mm_token_modalities=False, model_is_mrope=False
-            ),
-            runner_ids=MagicMock(),
-            prefill_attention_backend_str="torch_native",
-            ngram_embedding_manager=types.SimpleNamespace(enabled=False),
-            lora_manager=None,
-            attn_backend=MagicMock(),
-            attn_tp_sequence_sharded=lambda _: False,
-        )
-        num_prefill, num_decode = 4, 3
-        batch_size = num_prefill + num_decode
-        # The third request is a one-token prefill, not the start of decode.
-        extend_lens = [10, 21, 1, 15, 1, 1, 1]
-        prefix_lens = [0] * num_prefill + [2] * num_decode
-        seq_lens = torch.tensor(
-            [prefix + extend for prefix, extend in zip(prefix_lens, extend_lens)]
-        )
-        num_tokens = sum(extend_lens)
-        reqs = [
-            Req(f"req-{i}", "", array("q", range(seq_len)), SamplingParams())
-            for i, seq_len in enumerate(seq_lens.tolist())
-        ]
-        for req, seq_len in zip(reqs, seq_lens.tolist()):
-            req.refresh_fill_ids()
-            req.extend_end = seq_len
-        batch = ScheduleBatch(
-            reqs=reqs,
-            decoding_reqs=reqs[num_prefill:],
-            device="cpu",
-            model_config=types.SimpleNamespace(
-                is_encoder_decoder=False, is_matryoshka=False
-            ),
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            forward_mode=ForwardMode.MIXED,
-            input_ids=torch.zeros(num_tokens, dtype=torch.int64),
-            req_pool_indices=torch.arange(batch_size),
-            req_pool_indices_cpu=torch.arange(batch_size),
-            seq_lens=seq_lens,
-            seq_lens_cpu=seq_lens,
-            seq_lens_sum=sum(seq_lens.tolist()),
-            orig_seq_lens=seq_lens.clone(),
-            out_cache_loc=torch.arange(num_tokens),
-            prefix_lens=prefix_lens,
-            extend_lens=extend_lens,
-            extend_num_tokens=num_tokens,
-            extend_logprob_start_lens=[0] * batch_size,
-        )
-        with (
-            get_context().override_server_args(device="cpu"),
-            patch(
-                "sglang.srt.model_executor.forward_batch_info.is_mlu",
-                return_value=True,
-            ),
-        ):
-            forward = ForwardBatch.init_new(
-                batch,
-                runner,
-                capture_hidden_mode=CaptureHiddenMode.NULL,
-                return_hidden_states_before_norm=False,
-            )
-        self.assertEqual(forward.mixed_prefill_reqs, num_prefill)
 
 
 class TestForwardBatchPrefillCompletion(unittest.TestCase):

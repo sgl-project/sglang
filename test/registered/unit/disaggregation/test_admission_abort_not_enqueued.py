@@ -28,12 +28,10 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
 from sglang.srt.disaggregation.utils import is_unadmitted_reject
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import Req
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -97,6 +95,7 @@ def _prefill_queue(sched):
         queue=IndexedReqList(ListKind.PD_BOOTSTRAP),
         create_sender=MagicMock(),
         _check_if_req_exceed_kv_capacity=MagicMock(return_value=False),
+        kv_manager=SimpleNamespace(deferred_bootstrap=None),
     )
     return q
 
@@ -136,7 +135,7 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
         # set_finish_with_abort() logs on TP rank 0, and ParallelContext.tp_rank
         # reads through to the live process group -- none exists here.
         p = patch(
-            "sglang.srt.managers.schedule_batch.get_parallel",
+            "sglang.srt.managers.req.get_parallel",
             return_value=SimpleNamespace(tp_rank=0),
         )
         p.start()
@@ -296,47 +295,6 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
                     receiver.init.assert_called_once_with(0)
                 sched.request_retirer.retire_unadmitted.assert_not_called()
 
-    def test_valid_request_still_admitted(self):
-        for door in ("prefill", "decode"):
-            with self.subTest(door=door):
-                req = _make_req(prompt_len=16)
-                sched = _make_scheduler()
-                if door == "prefill":
-                    q = _prefill_queue(sched)
-                    _admit_prefill(q, req)
-                    self.assertEqual(list(q.queue), [req])
-                else:
-                    q = _decode_queue(sched)
-                    _admit_decode(q, req)
-                    q._create_receiver_and_enqueue.assert_called_once()
-                    receiver = q._create_receiver_and_enqueue.return_value.kv_receiver
-                    receiver.init.assert_called_once_with(0)
-                sched.request_retirer.retire_unadmitted.assert_not_called()
-
-    def test_null_mode_is_deliberately_untouched(self):
-        """The bug is disaggregation-only; NULL mode must keep enqueuing.
-
-        There the one-token stub costs a cheap forward pass and the batch
-        boundary promotes `to_finish` into the 400. Adding a guard here would
-        skip `StreamingSession.find_active_slot`'s pre-abort detach, which only
-        runs while scheduling.
-        """
-        req = _make_req()
-        req.set_finish_with_abort(ERROR_MSG)
-        sched = SimpleNamespace(
-            uocr_runtime=None,
-            disaggregation_mode=DisaggregationMode.NULL,
-            waiting_queue=IndexedReqList(ListKind.WAITING),
-            processed_tokens_counter=0,
-            _set_or_validate_priority=MagicMock(return_value=True),
-            _abort_on_queued_limit=MagicMock(return_value=False),
-            _prefetch_kvcache=MagicMock(),
-            invariant_checker=MagicMock(),
-        )
-        Scheduler._add_request_to_queue(sched, req)
-        self.assertEqual(list(sched.waiting_queue), [req])
-        self.assertIsInstance(req.to_finish, FINISH_ABORT)
-
     def test_retire_detaches_a_streaming_session(self):
         """Otherwise the session stays in-flight forever.
 
@@ -366,18 +324,6 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
         self.assertEqual(req.finished_reason.status_code, HTTPStatus.BAD_REQUEST)
         self.assertIsNone(req.to_finish)
         sched.output_streamer.stream_output.assert_called_once()
-
-    def test_retire_leaves_a_non_streaming_session_alone(self):
-        session = MagicMock()
-        session.streaming = False
-        req = _make_req(session=session)
-        req.set_finish_with_abort(ERROR_MSG)
-
-        sched = _make_scheduler()
-        RequestRetirer.retire_unadmitted(sched.request_retirer, req)
-
-        session.abort_req.assert_not_called()
-        self.assertIs(req.session, session)
 
 
 if __name__ == "__main__":

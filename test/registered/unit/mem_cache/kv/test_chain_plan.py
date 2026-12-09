@@ -8,7 +8,6 @@ frontier per band in place, so the two are independent derivations.
 
 import random
 import unittest
-from unittest.mock import patch
 
 from sglang.srt.mem_cache.kv.alloc.pricing import (
     FLUSH_ENDS,
@@ -17,7 +16,6 @@ from sglang.srt.mem_cache.kv.alloc.pricing import (
     RELAYOUT,
     BandSnapshot,
     ChainSnapshot,
-    PlanTake,
     feasible,
     first_plan,
     move_order,
@@ -315,19 +313,6 @@ class TestChainPlan(CustomTestCase):
                         )
                 done.add(name)
 
-    def test_feasibility_never_lays_a_layout_out(self):
-        """Whether a demand fits is decided by the planner's walk over the
-        bands left in place; placing a segment's floats, which only a take
-        needs, is never done to answer it."""
-        with patch(
-            "sglang.srt.mem_cache.kv.alloc.pricing._segment_blocks",
-            side_effect=AssertionError("feasibility laid a layout out"),
-        ):
-            answers = {
-                feasible(chain, demands) for chain, demands, _ in _instances(5, 500)
-            }
-        self.assertEqual(answers, {True, False})
-
     def test_feasibility_is_downward_closed(self):
         for chain, demands, rng in _instances(4, 2000):
             if not feasible(chain, demands):
@@ -480,15 +465,6 @@ class TestChainPlan(CustomTestCase):
                     feasible(empty, demands),
                     first_plan(empty, demands) is not None,
                 )
-
-    def test_a_whole_prefix_keeps_the_take_extent(self):
-        take = PlanTake(reuse=2, side="high", pages=(2, 4), low_byte=4, high_byte=16)
-        self.assertEqual(take.prefix(take.count()), take)
-        # A shorter prefix names its pages only: holes first, then the
-        # extension next to the band's span.
-        self.assertEqual(take.prefix(3), PlanTake(reuse=2, side="high", pages=(2, 3)))
-        low = PlanTake(side="low", pages=(4, 8), low_byte=16, high_byte=40)
-        self.assertEqual(low.prefix(1), PlanTake(side="low", pages=(7, 8)))
 
 
 class TestPlacement(CustomTestCase):

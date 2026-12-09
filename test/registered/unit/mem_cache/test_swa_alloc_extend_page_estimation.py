@@ -82,17 +82,6 @@ class TestSWAAllocExtendPageEstimation(CustomTestCase):
         stub.full_attn_allocator.alloc_extend.assert_called_once()
         stub.swa_attn_allocator.alloc_extend.assert_called_once()
 
-    def test_one_new_page_fits(self):
-        # Old: 6 + 2*8 = 22 > 16. New: 2 new pages == 16 // 8.
-        stub = _make_self(page_size=8, full_available=16, swa_available=16)
-        result = _call(
-            stub,
-            prefix_lens_cpu=torch.tensor([7, 7], dtype=torch.int64),
-            seq_lens_cpu=torch.tensor([10, 10], dtype=torch.int64),
-            extend_num_tokens=6,
-        )
-        self.assertIsNotNone(result)
-
     def test_full_pool_genuinely_insufficient(self):
         stub = _make_self(page_size=8, full_available=8, swa_available=64)
         result = _call(

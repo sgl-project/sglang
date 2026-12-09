@@ -80,6 +80,8 @@ class TestUnifiedMambaRadixCache(UnifiedRadixTreeTestMixin, CustomTestCase):
 class TestUnifiedMambaHiCache(UnifiedRadixTreeTestMixin, CustomTestCase):
     """Mamba hybrid + HiCache L2 + UnifiedRadixCache."""
 
+    # Leave room for the few-shot prompt in the deliberately small KV pool.
+    gsm8k_max_new_tokens = 9000
     kl_threshold = 0.005
     prefill_cache_assert = staticmethod(
         make_mamba_prefill_assert(chunk_size=MAMBA_CHUNK_SIZE)

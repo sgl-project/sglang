@@ -37,7 +37,7 @@ This section provides deployment configurations optimized for AMD MI300X, MI325X
 
 ### 3.1 Basic Configuration
 
-The Qwen2.5-VL series offers models in various sizes. The following configurations have been verified on AMD MI300X, MI325X and MI355X GPUs as well as Intel Xeon CPUs.
+The Qwen2.5-VL series offers models in various sizes. The following configurations have been verified on AMD MI300X, MI325X and MI355X GPUs as well as Intel Xeon CPUs and Arc Pro B-Series GPUs(codename: BMG (Battlemage)).
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform and model size.
 

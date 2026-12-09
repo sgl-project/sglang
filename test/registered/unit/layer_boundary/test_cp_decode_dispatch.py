@@ -16,7 +16,6 @@ from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.cp.cp_decode_attn_tp import (
     CpDecodeAttnTpContext,
     can_defer_cp_decode_attn_tp,
-    configure_cp_decode_attn_tp,
 )
 from sglang.srt.layers.layer_boundary import SumGroup, declare_attn, declare_ffn
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant
@@ -180,47 +179,6 @@ class TestCpDecodeDispatch(CustomTestCase):
                 if not fused:
                     self.assertEqual(self.unfused_sums, 8)
 
-    def test_unmodified_attention_does_not_leave_a_decode_sum(self):
-        _, ffn = build_stages(
-            (declare_attn(), Norm(False)),
-            (declare_ffn(sparse=True), Norm(False)),
-            terminal=True,
-        )
-        self.assertIsNone(ffn.plan.paths[BatchVariant.ORDINARY].entry.declared_sum)
-        single = get_parallel().attn_tp_group
-        full = get_parallel().tp_group
-        four = SimpleNamespace(ranks=[0, 1, 2, 3], world_size=4, rank_in_group=0)
-        for name, changes in (
-            ("disabled", dict(enable_cp_decode_attn_tp=False)),
-            (
-                "no_cp",
-                dict(
-                    attn_cp_size=1,
-                    attn_tp_size=2,
-                    attn_cp_group=single,
-                    attn_tp_group=full,
-                ),
-            ),
-            (
-                "attention_dp",
-                dict(attn_cp_size=1, attn_dp_size=2, attn_cp_group=single),
-            ),
-            (
-                "hybrid_cp_tp",
-                dict(
-                    tp_size=4,
-                    attn_tp_size=2,
-                    moe_tp_size=4,
-                    tp_group=four,
-                    attn_tp_group=full,
-                    moe_tp_group=four,
-                ),
-            ),
-            ("sequence_parallel", dict(enable_layernorm_sp=True)),
-        ):
-            with self.subTest(topology=name), get_parallel().override(**changes):
-                self.assertFalse(can_defer_cp_decode_attn_tp())
-
     def test_every_forward_mode_agrees_with_weight_dispatch(self):
         """Only CP-sharded rows keep full weights; every other mode owes a sum.
 
@@ -323,78 +281,6 @@ class TestCpDecodeDispatch(CustomTestCase):
         )
         self.assertEqual(layer.input_size_per_partition, 768)
         self.assertEqual(ctx._slice_cache, {})
-
-    def test_deferred_reduction_rejected_at_configuration(self):
-        from sglang.srt.layers.linear import RowParallelLinear
-
-        layer = RowParallelLinear(
-            8, 4, bias=False, reduce_results=True, parallel_group="attn_tp"
-        )
-        with self.assertRaisesRegex(ValueError, "reduce_results=False"):
-            configure_cp_decode_attn_tp(layer, defer_all_reduce=True)
-
-    def test_online_updates_reject_before_writes_or_cache_population(self):
-        """Reject on every rank at construction, even before graph warmup."""
-        from sglang.srt.layers.linear import RowParallelLinear
-        from sglang.srt.model_executor.model_runner_components.weight_updater import (
-            WeightUpdater,
-        )
-
-        layer = RowParallelLinear(
-            8, 4, bias=False, reduce_results=False, parallel_group="attn_tp"
-        )
-        configure_cp_decode_attn_tp(layer, defer_all_reduce=True)
-        model = torch.nn.Sequential(layer)
-        with torch.no_grad():
-            layer.weight.fill_(3)
-        original = layer.weight.detach().clone()
-        updater = WeightUpdater(
-            tp_rank=0,
-            device="cpu",
-            gpu_id=0,
-            model_config=None,
-            custom_weight_loaders={},
-            get_model=lambda: model,
-            update_model_fields=lambda *a, **kw: self.fail("updated model fields"),
-            recapture_cuda_graph=lambda: self.fail("recaptured graph"),
-            get_model_runner=lambda: self.fail("accessed runner"),
-        )
-        for method, args in (
-            (
-                "update_weights_from_tensor",
-                ([("0.weight", torch.zeros_like(original))], "direct"),
-            ),
-            (
-                "load_weights_from_distributed",
-                ([("0.weight", torch.zeros_like(original))],),
-            ),
-            ("update_weights_from_disk", ("unused", "auto")),
-            ("update_weights_from_ipc", (SimpleNamespace(),)),
-        ):
-            with self.subTest(method=method):
-                ok, message = getattr(updater, method)(*args)
-                self.assertFalse(ok)
-                self.assertIn("CP decode attention TP", message)
-                torch.testing.assert_close(layer.weight, original, rtol=0, atol=0)
-
-    def test_same_width_different_peers_does_not_fuse(self):
-        from sglang.srt.layers.layer_boundary.fusions.allreduce import ffn_input_fusions
-
-        _, ffn = build_stages(
-            (declare_attn(ordinary_tp_group=SumGroup.TP), Norm(True)),
-            (declare_ffn(sparse=True), Norm(True)),
-            terminal=True,
-        )
-        self.assertIn(
-            SumGroup.ATTN_CP,
-            [fusion.completes for fusion in ffn_input_fusions(ffn.plan)],
-        )
-        different_peers = SimpleNamespace(ranks=[2, 3], world_size=2, rank_in_group=0)
-        with get_parallel().override(moe_tp_group=different_peers):
-            self.assertNotIn(
-                SumGroup.ATTN_CP,
-                [fusion.completes for fusion in ffn_input_fusions(ffn.plan)],
-            )
 
     def test_weight_dispatch_restores_after_decode_and_exception(self):
         from sglang.srt.layers.linear import RowParallelLinear

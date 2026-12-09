@@ -124,7 +124,9 @@ BINDINGS: dict[str, WorkerMember] = {
     ),
     "accept_block": WorkerMember("_accept_block", Callable),
     # the stock round's phases, for a runtime that composes its round from both
-    "draft_sampler": WorkerMember("_draft_sampler", object),  # set by init_cuda_graphs
+    "draft_sampler": WorkerMember(
+        "_unwrapped_draft_sampler", object
+    ),  # set by init_cuda_graphs
     "append_target_hidden_decode": WorkerMember(
         "_append_target_hidden_decode", Callable
     ),

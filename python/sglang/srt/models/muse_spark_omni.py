@@ -36,7 +36,7 @@ from sglang.srt.multimodal.mm_utils import (
     get_dp_encoder_lb_assignment,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_forward, get_mm, get_parallel
 from sglang.srt.utils import is_cpu
 
 logger = logging.getLogger(__name__)
@@ -285,9 +285,11 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
         inputs = [
             value.to(device=parameter.device, dtype=parameter.dtype) for value in inputs
         ]
-        output, _ = self.model.vision_projection(
-            self.model.vision_adapter(self.model.vision_tower(inputs))
-        )
+        # Vision inputs are replicated token rows, independent of language-model SP.
+        with get_forward().scoped(sp_active=False):
+            output, _ = self.model.vision_projection(
+                self.model.vision_adapter(self.model.vision_tower(inputs))
+            )
         if self.perception_emb_norm is not None:
             output = self.perception_emb_norm(output)
         return output

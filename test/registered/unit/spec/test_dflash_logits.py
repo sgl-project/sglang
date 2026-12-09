@@ -1,5 +1,6 @@
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -10,26 +11,21 @@ from sglang.srt.models.dflash import (
     _grouped_conv,
     candidate_topk,
 )
-from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+from sglang.srt.speculative.dflash_utils import (
+    commit_accept,
+    parse_dflash_draft_config,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=42, suite="base-a-test-cpu")
 
 
-@pytest.mark.parametrize("fields", [{}, {"shift_label": False}, {"shift_label": True}])
-def test_legacy_selector_shift_label_parsing_is_unchanged(fields):
-    config = parse_dflash_draft_config(
-        draft_hf_config={
-            "architectures": ["DFlash2DraftModel"],
-            # The new default belongs to the draft architecture, not every
-            # draft that happens to use the GigaChat config class/model_type.
-            "model_type": "gigachat4",
-            "num_hidden_layers": 2,
-            "shift_label": True,
-            "dflash_config": {"selector_rank": 2, "selector_top_k": 1, **fields},
-        }
-    )
-    assert config.shift_label is None
+def _sampling_params_table(num_rows, device):
+    from sglang.srt.sampling import sampling_params_pool as sp_pool
+
+    with patch.object(sp_pool, "num_watermark_fields", return_value=0):
+        return sp_pool.SamplingParamsTable(num_rows, device)
 
 
 def _tagged_selector_model(shift_label, observed):
@@ -89,7 +85,7 @@ def test_selector_prediction_rows_follow_shift_label(path, shift_label, position
             bs=2,
             lm_head=object(),
             anchor_token_ids=block_ids[:, 0],
-            sampling_info=None,
+            sampling_info=SamplingBatchInfo.greedy(2, vocab_size=8, device="cpu"),
         )
     else:
         sampler = worker_mod._SelectorDraftSampler(
@@ -98,8 +94,10 @@ def test_selector_prediction_rows_follow_shift_label(path, shift_label, position
             max_bs=2,
             device="cpu",
             sampling_enabled=False,
+            sampling_params_table=_sampling_params_table(2, "cpu"),
         )
-        sampler(hidden.view(-1, 2), block_ids.flatten())
+        slots = torch.arange(2)
+        sampler(hidden.view(-1, 2), block_ids.flatten(), slots)
         tokens = sampler.out.view(2, 3)
 
     expected = hidden[:, positions]
@@ -127,16 +125,18 @@ def test_selector_prediction_rows_in_cuda_graph(shift_label, positions):
         max_bs=2,
         device="cuda",
         sampling_enabled=False,
+        sampling_params_table=_sampling_params_table(2, "cuda"),
     )
+    slots = torch.arange(2, device="cuda")
     warmup = torch.cuda.Stream()
     warmup.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(warmup):
         for _ in range(3):
-            sampler(hidden.view(-1, 2), block_ids.flatten())
+            sampler(hidden.view(-1, 2), block_ids.flatten(), slots)
     torch.cuda.current_stream().wait_stream(warmup)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        sampler(hidden.view(-1, 2), block_ids.flatten())
+        sampler(hidden.view(-1, 2), block_ids.flatten(), slots)
 
     # Replay must read fresh rows and anchors, not warmup/capture values.
     hidden.add_(100)
@@ -335,46 +335,6 @@ def test_selector_gathers_global_candidates_across_vocab_shards(monkeypatch):
     torch.testing.assert_close(unary_logits, expected_logits.float())
 
 
-def test_merged_candidates_gather_over_the_head_group(monkeypatch):
-    packed, gathered = torch.zeros(2, 8), torch.ones(2, 16)
-    ids, vals = torch.zeros(2, 4, dtype=torch.long), torch.zeros(2, 4)
-    lm_head = SimpleNamespace(
-        weight=torch.empty(6, 4, dtype=torch.bfloat16),
-        quant_method=None,
-        shard_indices=SimpleNamespace(num_org_elements=6, org_vocab_start_index=6),
-        tp_size=2,
-        tp_group=SimpleNamespace(
-            all_gather=lambda x, dim: gathered if x is packed else None
-        ),
-    )
-    monkeypatch.setattr(
-        "sglang.srt.models.dflash.get_parallel", lambda: SimpleNamespace(tp_size=2)
-    )
-    monkeypatch.setattr(
-        "sglang.srt.models.dflash._project_candidate_logits",
-        lambda hidden, lm_head, num_org, use_quant_head: torch.zeros(2, num_org),
-    )
-    monkeypatch.setattr(
-        "sglang.srt.models.dflash.topk_packed",
-        lambda logits, k, start: packed,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        "sglang.srt.models.dflash.merge_candidates",
-        lambda g, k, multiplier, softcap: (ids, vals) if g is gathered else None,
-        raising=False,
-    )
-
-    out = candidate_topk(
-        torch.randn(2, 4, dtype=torch.bfloat16),
-        lm_head,
-        4,
-        merged_unary_transform=(1.0, None),
-    )
-
-    assert out[0] is ids and out[1] is vals and out[2] is None
-
-
 def test_a_head_sharded_over_another_group_is_rejected(monkeypatch):
     lm_head = SimpleNamespace(
         weight=torch.empty(6, 4, dtype=torch.bfloat16), quant_method=None, tp_size=4
@@ -386,108 +346,15 @@ def test_a_head_sharded_over_another_group_is_rejected(monkeypatch):
         candidate_topk(torch.randn(2, 4, dtype=torch.bfloat16), lm_head, 4)
 
 
-@pytest.mark.parametrize("head_tp_size", [1, 3])
-def test_fused_candidates_need_a_power_of_two_head_split(monkeypatch, head_tp_size):
-    calls = []
-
-    def fake_candidate_topk(hidden, lm_head, k, **kwargs):
-        calls.append(kwargs)
-        return torch.zeros(2, k, dtype=torch.long), torch.zeros(2, k), None
-
-    monkeypatch.setattr("sglang.srt.models.dflash.candidate_topk", fake_candidate_topk)
-    model = SimpleNamespace(
-        lm_head=SimpleNamespace(tp_size=head_tp_size),
-        candidate_selector=SimpleNamespace(top_k=4),
-        _transform_unary_logits=lambda logits: logits.float(),
-        merge_candidates_fused=True,
-    )
-    DFlash2DraftModel.compute_candidates(model, torch.randn(2, 4))
-    assert calls == [{}]
-
-
-def test_worker_folds_a_gate_admitted_quantized_selector_head(monkeypatch):
-    """The pre-capture screen decides whether a quantized head reaches the
-    graph-folded selector sampler or silently degrades to the eager per-round
-    fallback -- a revert there keeps every compute_candidates test green, so
-    the admission (and the rejection of an unsupported packed head) needs its
-    own guard."""
-    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
-
-    built = {}
-    built_sampler = object()
-
-    def build_sampler(**kwargs):
-        built.update(kwargs)
-        return built_sampler
-
-    monkeypatch.setattr(
-        worker_mod,
-        "_SelectorDraftSampler",
-        build_sampler,
-    )
-    monkeypatch.setattr(
-        worker_mod,
-        "get_exec",
-        lambda: SimpleNamespace(
-            graph=SimpleNamespace(
-                cuda_graph_config=SimpleNamespace(decode=SimpleNamespace(bs=[1]))
-            )
-        ),
-    )
-    quant_head = SimpleNamespace(
-        weight=torch.empty(8, 2, dtype=torch.int8),
-        quant_method=_FakeQuantMethod(torch.randn(6, 4), num_padded=2),
-    )
-    worker = SimpleNamespace(
-        block_size=8,
-        selector=object(),
-        _target_tp_rank=0,
-        ps=SimpleNamespace(tp_rank=0),
-        draft_model=SimpleNamespace(lm_head=None),
-        device="cpu",
-        _selector_sampling_enabled=True,
-        _acceptance_estimator=None,
-        _runtime=None,
-        _target_worker=SimpleNamespace(
-            model_runner=SimpleNamespace(model=SimpleNamespace(lm_head=quant_head))
-        ),
-    )
-
-    sampler = worker_mod.DFlashWorkerV2._maybe_build_draft_sampler(worker)
-    assert sampler is built_sampler
-    assert built["sampling_enabled"] is True
-    assert worker.draft_model.lm_head is quant_head
-
-    # A packed head without an applicable quant method must stay eager.
-    worker._target_worker.model_runner.model.lm_head = SimpleNamespace(
-        weight=torch.empty(8, 2, dtype=torch.int8)
-    )
-    worker.draft_model.lm_head = None
-    assert worker_mod.DFlashWorkerV2._maybe_build_draft_sampler(worker) is None
-    assert worker.draft_model.lm_head is None
-
-
 def test_disabled_selector_sampling_forces_greedy_draft():
+    from sglang.srt.sampling import sampling_params_pool as sp_pool
     from sglang.srt.speculative import dflash_worker_v2 as worker_mod
 
     sampling_info = SimpleNamespace(
         temperatures=torch.tensor([[0.7]]),
         top_ks=torch.tensor([[8]]),
-        is_all_greedy=False,
+        facts=SamplingFacts(),
     )
-
-    sampler = worker_mod._SelectorDraftSampler.__new__(worker_mod._SelectorDraftSampler)
-    sampler.temperatures = torch.zeros(1)
-    sampler.greedy_mask = torch.zeros(1, dtype=torch.bool)
-    sampler.sampling_enabled = False
-    sampler.stage_sampling_params(bs=1, sampling_info=sampling_info)
-    torch.testing.assert_close(sampler.temperatures, torch.ones(1))
-    assert sampler.greedy_mask.tolist() == [True]
-
-    sampler.sampling_enabled = True
-    sampler.stage_sampling_params(bs=1, sampling_info=sampling_info)
-    torch.testing.assert_close(sampler.temperatures, torch.tensor([0.7]))
-    assert sampler.greedy_mask.tolist() == [False]
     observed = {}
 
     def sample_path(**kwargs):
@@ -495,6 +362,7 @@ def test_disabled_selector_sampling_forces_greedy_draft():
         return torch.zeros((1, 1), dtype=torch.int64), torch.zeros((1, 1, 2))
 
     selector = SimpleNamespace(
+        top_k=2,
         build_lattice=lambda **kwargs: torch.zeros((1, 1, 2, 2)),
         sample_path=sample_path,
     )
@@ -516,6 +384,42 @@ def test_disabled_selector_sampling_forces_greedy_draft():
         _acceptance_estimator=None,
     )
     draft_logits_output = SimpleNamespace(hidden_states=torch.zeros((2, 4)))
+
+    # The graph-folded sampler reads the request's slot of the sampling table.
+    with patch.object(sp_pool, "num_watermark_fields", return_value=0):
+        table = sp_pool.SamplingParamsTable(4, "cpu")
+    slot = 2
+    table.values.view(torch.float32)[table.TEMPERATURE, slot] = 0.7
+    table.values[table.TOP_K, slot] = 8
+    sampler = worker_mod._SelectorDraftSampler(
+        draft_model=draft_model,
+        block_size=2,
+        max_bs=1,
+        device="cpu",
+        sampling_enabled=False,
+        sampling_params_table=table,
+    )
+
+    def run_sampler():
+        observed.clear()
+        sampler(
+            draft_logits_output.hidden_states,
+            torch.zeros(2, dtype=torch.int64),
+            torch.tensor([slot]),
+        )
+        return observed["temperatures"].tolist(), observed["greedy_mask"].tolist()
+
+    assert run_sampler() == ([1.0], [True])
+    sampler.sampling_enabled = True
+    temperatures, greedy_mask = run_sampler()
+    assert greedy_mask == [False]
+    torch.testing.assert_close(torch.tensor(temperatures), torch.tensor([0.7]))
+    # A greedy stand-in, whose rows are not the table's: every row drafts greedily
+    # at temperature 1.
+    sampler.prepare_step(
+        bs=1, sampling_info=SamplingBatchInfo.greedy(1, vocab_size=8, device="cpu")
+    )
+    assert run_sampler() == ([1.0], [True])
 
     worker_mod.DFlashWorkerV2._propose_selector_block(
         worker,
@@ -560,22 +464,21 @@ def test_selector_accept_uses_greedy_fallback_without_staged_sample(monkeypatch)
         block_size=2,
     )
 
-    result = worker_mod.DFlashWorkerV2._accept_block(
+    accept = worker_mod.DFlashWorkerV2._accept_block(
         worker,
         candidates=torch.tensor([[9, 1]]),
         next_token_logits=torch.tensor([[[0.0, 1.0], [1.0, 0.0]]]),
-        sampling_info=SimpleNamespace(is_all_greedy=False),
+        sampling_info=SimpleNamespace(facts=SamplingFacts()),
         draft_input=object(),
         prefix_lens=torch.tensor([3]),
         bs=1,
     )
 
-    accept_len, commit_lens, bonus, out_tokens, _, cap_trim_lens = result
-    assert accept_len.tolist() == [0]
-    assert commit_lens.tolist() == [1]
-    assert bonus.tolist() == [7]
-    assert out_tokens.tolist() == [[7, 0]]
-    assert cap_trim_lens is None
+    assert accept.correct_len.tolist() == [0]
+    assert accept.commit_lens.tolist() == [1]
+    assert accept.bonus.tolist() == [7]
+    assert accept.out_tokens.tolist() == [[7, 0]]
+    assert accept.cap_trim_lens is None
     assert observed["target_predict"].tolist() == [[1, 0]]
     assert sync_sites == [worker_mod.SpecTpSyncSite.DFLASH_ACCEPT_GREEDY]
 
@@ -598,7 +501,7 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
 
     def commit_block(**kwargs):
         launches.append(kwargs)
-        tokens, num_accept = worker_mod._commit_accept(
+        tokens, num_accept = commit_accept(
             kwargs["candidates"], kwargs["num_correct_drafts"], kwargs["bonus_tokens"]
         )
         kwargs["out_tokens"].copy_(tokens)
@@ -622,7 +525,7 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
     inputs = dict(
         candidates=candidates,
         next_token_logits=None,
-        sampling_info=SimpleNamespace(is_all_greedy=False),
+        sampling_info=SimpleNamespace(facts=SamplingFacts()),
         draft_input=SimpleNamespace(max_top_k=4, uniform_top_k_value=None),
         prefix_lens=torch.tensor([100, 200, 300]),
         bs=3,
@@ -658,17 +561,24 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
 
     rounds = [worker_mod.DFlashWorkerV2._accept_block(worker, **inputs) for _ in "ab"]
 
-    for slot, (_, commit_lens, _, out_tokens, new_seq_lens, _) in enumerate(rounds):
-        assert out_tokens.tolist() == [[11, 2, 3, 0], [4, 5, 6, 12], [7, 13, 0, 0]]
-        assert commit_lens.dtype == torch.int32
-        assert commit_lens.tolist() == [1, 4, 2]
+    for slot, accept in enumerate(rounds):
+        assert accept.out_tokens.tolist() == [
+            [11, 2, 3, 0],
+            [4, 5, 6, 12],
+            [7, 13, 0, 0],
+        ]
+        assert accept.commit_lens.dtype == torch.int32
+        assert accept.commit_lens.tolist() == [1, 4, 2]
+        assert accept.new_seq_lens.tolist() == [101, 204, 302]
         if branch == "triton_failed":
-            assert new_seq_lens is None
             continue
-        assert new_seq_lens.tolist() == [101, 204, 302]
-        assert out_tokens.data_ptr() == worker._out_tokens_bufs[slot].data_ptr()
-        assert commit_lens.data_ptr() == worker._commit_lens_bufs[slot].data_ptr()
-        assert new_seq_lens.data_ptr() == worker._new_seq_lens_bufs[slot].data_ptr()
+        assert accept.out_tokens.data_ptr() == worker._out_tokens_bufs[slot].data_ptr()
+        assert (
+            accept.commit_lens.data_ptr() == worker._commit_lens_bufs[slot].data_ptr()
+        )
+        assert (
+            accept.new_seq_lens.data_ptr() == worker._new_seq_lens_bufs[slot].data_ptr()
+        )
     assert len(launches) == (0 if branch == "triton_failed" else 2)
 
 

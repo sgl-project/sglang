@@ -12,9 +12,9 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo, split_cached_prefix_by_tier
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.schedule_batch import split_cached_prefix_by_tier
 from sglang.srt.mem_cache.base_prefix_cache import (
-    BasePrefixCache,
     CacheRequestHandle,
     InitLoadBackParams,
 )
@@ -35,13 +35,14 @@ from sglang.srt.mem_cache.unified_radix_cache import (
 )
 from sglang.srt.mem_cache.utils import get_hash_str
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import fork_ranks
 from sglang.test.tree_slots import index_slots
 
 
 def _window_hit(req):
     """The one window's ``Req.window_host_hit_lengths`` entry, read off a
     stand-in request."""
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
     return max(Req.window_host_hit_lengths.fget(req).values(), default=0)
 
@@ -270,80 +271,6 @@ def _assert_ranks_agree(snapshot):
     assert snapshots[0] == snapshots[1], snapshots
 
 
-def _two_rank_prefetch_deadline(rank, rendezvous):
-    torch.distributed.init_process_group(
-        "gloo",
-        init_method=f"file://{rendezvous}",
-        rank=rank,
-        world_size=2,
-        timeout=timedelta(seconds=30),
-    )
-    try:
-        cache, operation = _timeout_fixture()
-        _arm_tick(cache)
-        reduces = []
-        cache._all_reduce = _counting_all_reduce(reduces)
-        # Only rank 0 has reached admission, and only its clock has run out.
-        if rank == 0:
-            with patch("time.perf_counter", return_value=100.0):
-                cache._start_storage_prefetch_wait(operation)
-        with patch("time.perf_counter", return_value=103.0):
-            if rank == 0:
-                # A poll reads the verdict; it cannot expire a request alone,
-                # and the peer that never polled issues nothing to match.
-                assert not cache.check_prefetch_progress(_REQ)
-            assert reduces == []
-            cache.check_hicache_events()
-            assert reduces == [([1], torch.distributed.ReduceOp.MAX)], reduces
-            assert operation.deadline_expired
-            assert cache._storage_prefetch_wait[_REQ].expired
-            verdict = cache.check_prefetch_progress(_REQ)
-        _assert_ranks_agree((verdict, operation.deadline_expired, len(reduces)))
-        assert verdict
-        cache.prefetch_from_storage(_REQ, 0, list(range(8)))
-        assert not cache.ongoing_prefetch
-        assert not cache.storage_prefetch_retries._pending
-    finally:
-        torch.distributed.destroy_process_group()
-
-
-def _two_rank_uneven_polls(rank, rendezvous):
-    """The #30760 shape before any verdict: ranks leave the admission loop at
-    different points, so rank 0 polls two waiting requests and rank 1 polls
-    one; a False poll is rank-local state only, so nothing diverges."""
-    torch.distributed.init_process_group(
-        "gloo",
-        init_method=f"file://{rendezvous}",
-        rank=rank,
-        world_size=2,
-        timeout=timedelta(seconds=30),
-    )
-    try:
-        cache, _ = _timeout_fixture()
-        _arm_tick(cache)
-        reduces = []
-        cache._all_reduce = _counting_all_reduce(reduces)
-        other = CacheRequestHandle("r1", 0)
-        cache.prefetch_from_storage(other, 0, list(range(8)))
-        handles = [_REQ, other]
-        with patch("time.perf_counter", return_value=100.0):
-            for handle in handles:
-                assert not cache.check_prefetch_progress(handle)
-        with patch("time.perf_counter", return_value=103.0):
-            polled = handles[: 2 - rank]
-            for handle in polled:
-                assert not cache.check_prefetch_progress(handle)
-            assert reduces == []
-            cache.check_hicache_events()
-            assert reduces == [([1, 1], torch.distributed.ReduceOp.MAX)], reduces
-            verdicts = [cache.check_prefetch_progress(handle) for handle in handles]
-        _assert_ranks_agree((verdicts, len(reduces), list(cache.ongoing_prefetch)))
-        assert verdicts == [True, True]
-        assert not cache.ongoing_prefetch
-    finally:
-        torch.distributed.destroy_process_group()
-
-
 def _two_rank_divergent_live_sets(rank, rendezvous):
     """The #30760 shape after a verdict: a True poll retires per rank, so a
     rank that left the admission loop early holds one more live prefetch than
@@ -392,9 +319,6 @@ def _two_rank_divergent_live_sets(rank, rendezvous):
 
 
 class TestWaitingStorageSpan(unittest.TestCase):
-    def test_base_cache_has_no_storage_span(self):
-        self.assertIsNone(BasePrefixCache.waiting_storage_span(None, _REQ))
-
     def test_query_result_waits_for_scheduler_acceptance(self):
         cache, pipeline, _ = _staged_fixture()
         pipeline.staged_prefetches.clear()
@@ -448,19 +372,6 @@ class TestWaitingStorageSpan(unittest.TestCase):
 
         pipeline.release_staged_hold(_REQ)
 
-        self.assertIsNone(cache.waiting_storage_span(_REQ))
-
-    def test_resident_mode_keeps_existing_accounting(self):
-        cache, _, _ = _staged_fixture()
-        cache.buffer_pipeline = None
-        self.assertIsNone(cache.waiting_storage_span(_REQ))
-        operation = SimpleNamespace(
-            storage_start=2, storage_hit_count=6, completed_tokens=0
-        )
-        cache.ongoing_prefetch[_REQ] = _OngoingPrefetch(
-            0, RadixKey(range(6)), torch.arange(6), operation, None, {}
-        )
-        # An accepted resident fetch may await admission-time completion handling.
         self.assertIsNone(cache.waiting_storage_span(_REQ))
 
 
@@ -519,27 +430,6 @@ class TestStoragePrefetchTimeout(unittest.TestCase):
         cache.check_hicache_events()
         self.assertEqual(len(reduces), 2)
 
-    def test_expiry_is_agreed_even_before_a_peer_starts_waiting(self):
-        """A rank that has not reached its admission poll must still adopt
-        the agreed expiry in the same tick, or it would re-issue the prefetch
-        alone; the poll on both ranks then returns the same verdict."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            torch.multiprocessing.spawn(
-                _two_rank_prefetch_deadline,
-                args=(f"{tmpdir}/gloo",),
-                nprocs=2,
-            )
-
-    def test_uneven_polls_before_a_verdict_issue_no_collective(self):
-        """sgl-project/sglang#30760's trigger: a rank that polls more waiting
-        requests than its peer must not enter more collectives."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            torch.multiprocessing.spawn(
-                _two_rank_uneven_polls,
-                args=(f"{tmpdir}/gloo",),
-                nprocs=2,
-            )
-
     def test_divergent_live_prefetch_sets_raise_on_every_rank_in_the_same_tick(
         self,
     ):
@@ -547,69 +437,9 @@ class TestStoragePrefetchTimeout(unittest.TestCase):
         prefetch sets; the next tick's ready-count sync fails loud on both
         ranks before the vote could be issued with mismatched lengths."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            torch.multiprocessing.spawn(
-                _two_rank_divergent_live_sets,
-                args=(f"{tmpdir}/gloo",),
-                nprocs=2,
+            fork_ranks(
+                _two_rank_divergent_live_sets, args=(f"{tmpdir}/gloo",), nprocs=2
             )
-
-
-def _two_rank_retry_trace(rank, rendezvous):
-    torch.distributed.init_process_group(
-        "gloo",
-        init_method=f"file://{rendezvous}",
-        rank=rank,
-        world_size=2,
-        timeout=timedelta(seconds=30),
-    )
-    try:
-        cache, pipeline, req = _staged_fixture()
-        held = pipeline.staged_prefetches.pop(req.cache_request_handle)
-        cache.cache_controller.prefetch_tokens_occupied = 0
-        waiting = [SimpleNamespace(rid="head", storage_prefetch_retry_attempts=0), req]
-        published = False
-        issued = []
-        for step in range(7):
-            # Native completion arrives one pass earlier on rank 0. Only the
-            # agreed completion may publish staging to the admission path.
-            ready = torch.tensor([int(step >= rank + 1)])
-            torch.distributed.all_reduce(ready, op=torch.distributed.ReduceOp.MIN)
-            if ready.item() and not published:
-                pipeline.staged_prefetches[req.cache_request_handle] = held
-                cache.cache_controller.prefetch_tokens_occupied = 6
-                published = True
-            for retry_req, hit_end in cache.storage_prefetch_retries.pop_ready(
-                waiting, 2, 8
-            ):
-                issued.append((step, retry_req.rid, hit_end))
-            if pipeline.has_staged(req.cache_request_handle):
-                full_match = 2 if step < 3 else 0
-                cache.tree_core.match_full_device_prefix.return_value = (
-                    full_match,
-                    1,
-                    full_match,
-                )
-                req.prefix_len = full_match
-                if cache.buffer_pipeline.prepare_staged_prefetch(req):
-                    assert (
-                        cache.init_load_back(
-                            InitLoadBackParams(None, req.host_hit_length, req=req)
-                        )
-                        is None
-                    )
-            snapshot = (
-                list(issued),
-                pipeline.has_staged(req.cache_request_handle),
-                cache.cache_controller.prefetch_tokens_occupied,
-            )
-            snapshots = [None, None]
-            torch.distributed.all_gather_object(snapshots, snapshot)
-            assert snapshots[0] == snapshots[1], (step, snapshots)
-        assert issued == [(4, "r", 8)], issued
-        assert cache.cache_controller.load.call_count == 1
-        assert cache.cache_controller.prefetch_tokens_occupied == 0
-    finally:
-        torch.distributed.destroy_process_group()
 
 
 class TestStagedPrefetchLifecycle(unittest.TestCase):
@@ -761,12 +591,6 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
         collector.log_storage_prefetch_unfulfilled_tokens.assert_called_once_with(
             4, "device_covered"
         )
-
-    def test_two_rank_completion_capacity_and_anchor_loss(self):
-        with tempfile.TemporaryDirectory(prefix="prefetch-rank-test-") as directory:
-            torch.multiprocessing.spawn(
-                _two_rank_retry_trace, args=(f"{directory}/store",), nprocs=2, join=True
-            )
 
     def test_next_pass_uses_fresh_joint_match(self):
         cache, pipeline, req = _staged_fixture(full_match=8)

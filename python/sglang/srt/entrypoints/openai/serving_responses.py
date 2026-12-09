@@ -176,61 +176,6 @@ def _holds_function_tools(members: Any) -> bool:
     )
 
 
-def _defer_tool_loading(
-    tools: list[ResponseTool], items: list
-) -> tuple[list[dict[str, Any]], list]:
-    """`tools` without those that defer loading, and `items` whose
-    `tool_search_output` entries naming a deferred tool, or a namespace with one,
-    take the fields they leave out from its declaration, so a search result loads
-    it where it returns. recipe's Responses conversion renders a deferred tool up
-    front, where no search result can load it again."""
-    deferred: dict[tuple[Optional[str], str], dict[str, Any]] = {}
-    namespaces: dict[str, dict[str, Any]] = {}
-    shown = []
-    for tool in (tool.model_dump(exclude_unset=True) for tool in tools):
-        if tool["type"] == "namespace":
-            members = []
-            for member in tool["tools"]:
-                if tool.get("defer_loading") or member.get("defer_loading"):
-                    deferred[(tool["name"], member["name"])] = member
-                    namespaces[tool["name"]] = tool
-                else:
-                    members.append(member)
-            if members:
-                shown.append({**tool, "tools": members})
-        elif tool["type"] in ("function", "custom") and tool.get("defer_loading"):
-            deferred[(None, tool["name"])] = tool
-        else:
-            shown.append(tool)
-
-    def loaded(tool: dict[str, Any], namespace: Optional[str] = None) -> dict:
-        if tool["type"] == "namespace":
-            members = [loaded(member, tool["name"]) for member in tool["tools"]]
-            declared = {
-                k: v
-                for k, v in namespaces.get(tool["name"], {}).items()
-                if k not in ("tools", "defer_loading")
-            }
-            return (
-                declared
-                | {k: v for k, v in tool.items() if v is not None}
-                | {"tools": members}
-            )
-        declared = deferred.get((namespace, tool["name"]), {})
-        return declared | {k: v for k, v in tool.items() if v is not None}
-
-    if deferred:
-        items = [
-            (
-                {**item, "tools": [loaded(tool) for tool in item["tools"]]}
-                if isinstance(item, dict) and item.get("type") == "tool_search_output"
-                else item
-            )
-            for item in items
-        ]
-    return shown, items
-
-
 def _rendered_tool(tool: dict[str, Any]) -> dict[str, Any]:
     """`tool` as the served encoding can render it: a custom tool other than
     apply_patch, which it renders itself, as the single-string function shim."""
@@ -244,6 +189,7 @@ def _rendered_tool(tool: dict[str, Any]) -> dict[str, Any]:
         ),
         "parameters": custom_tool_parameters(),
         "strict": tool.get("strict"),
+        "defer_loading": tool.get("defer_loading"),
     }
     return {k: v for k, v in shim.items() if v is not None}
 
@@ -1656,20 +1602,40 @@ class OpenAIServingResponses(OpenAIServingChat):
         """Render the request's own wire form into `chat_request`, whose tools and
         choice become the ones the history has loaded."""
         choice = request.effective_tool_choice()
-        tools, history = self._loaded_history(request)
+        history = self._response_input_history(request)
+        stored = len(self.msg_store.get(request.previous_response_id) or [])
         calls = self.call_store.get(request.previous_response_id) or {}
-        request._continued = history, calls
-        items = [
-            item for item in map(self._native_input_item, history) if item is not None
-        ]
-        body = {"input": items, "tools": [_rendered_tool(tool) for tool in tools]}
+        items, history_indices = [], []
+        for index, item in enumerate(history):
+            item = self._native_input_item(item)
+            if item is not None:
+                items.append(item)
+                history_indices.append(index)
+        body = {
+            "input": items,
+            "tools": [
+                _rendered_tool(tool.model_dump(exclude_unset=True))
+                for tool in request.tools
+            ],
+        }
         if request.instructions:
             body["instructions"] = request.instructions
         if choice == "none":
             body["tool_choice"] = "none"
+        resolved_prefix = sum(index < stored for index in history_indices)
         prompt = self.prepare_native_prompt(
-            chat_request, protocol="responses", body=body
+            chat_request,
+            protocol="responses",
+            body=body,
+            resolved_input_prefix=resolved_prefix,
         )
+        canonical = list(history)
+        for input_index, tools in prompt.resolved_search_results.items():
+            index = history_indices[input_index]
+            item = dict(canonical[index])
+            item["tools"] = tools
+            canonical[index] = item
+        request._continued = canonical, calls
         replay_error = self._stored_calls_error(calls, prompt)
         if replay_error is not None:
             raise _ReplayedCallError(replay_error)
@@ -1763,17 +1729,6 @@ class OpenAIServingResponses(OpenAIServingChat):
             name in request._tool_state.names
         ):
             request._called_tool_names[call_id] = name
-
-    def _loaded_history(
-        self, request: ResponsesRequest
-    ) -> tuple[list[dict[str, Any]], list]:
-        """The tools the request shows up front, and its history with the tools of
-        each search result it adds defined; a stored result keeps the definitions
-        it loaded, whatever the request declares."""
-        history = self._response_input_history(request)
-        stored = len(self.msg_store.get(request.previous_response_id) or [])
-        tools, added = _defer_tool_loading(request.tools, history[stored:])
-        return tools, history[:stored] + added
 
     @staticmethod
     def _stored_calls_error(
@@ -3607,18 +3562,16 @@ class OpenAIServingResponses(OpenAIServingChat):
             if hasattr(sampling_params, "max_new_tokens") or isinstance(
                 sampling_params, dict
             ):
-                context_len = getattr(
-                    self.tokenizer_manager.model_config, "context_len", 4096
-                )
-                num_reserved_tokens = self.tokenizer_manager.num_reserved_tokens
-                remaining_tokens = (
-                    context_len - len(prompt_token_ids) - num_reserved_tokens
+                context_max_new_tokens = (
+                    self.tokenizer_manager.max_req_len
+                    - len(prompt_token_ids)
+                    - self.tokenizer_manager.num_reserved_tokens
                 )
 
                 if isinstance(sampling_params, dict):
-                    sampling_params["max_new_tokens"] = max(remaining_tokens, 1)
+                    sampling_params["max_new_tokens"] = max(context_max_new_tokens, 1)
                 else:
-                    sampling_params.max_new_tokens = max(remaining_tokens, 1)
+                    sampling_params.max_new_tokens = max(context_max_new_tokens, 1)
 
             # Slightly reduce priority for subsequent tool calls
             priority = orig_priority - 1

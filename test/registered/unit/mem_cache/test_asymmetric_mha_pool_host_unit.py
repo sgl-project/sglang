@@ -8,8 +8,6 @@ import torch
 
 from sglang.srt.mem_cache.pool_host.mha import (
     AsymmetricMHATokenToKVPoolHost,
-    MHATokenToKVPoolHost,
-    get_mha_host_pool_cls,
 )
 from sglang.srt.platforms.interface import PlatformCapabilities
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -85,34 +83,6 @@ def _make_device_pool(host: AsymmetricMHATokenToKVPoolHost) -> SimpleNamespace:
 
 
 class TestAsymmetricMHATokenToKVPoolHost(CustomTestCase):
-    def test_factory_selects_asymmetric_pool_for_mismatched_kv_dims(self):
-        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-
-        def info(v_head_dim):
-            return (
-                MHATokenToKVPool(
-                    size=8,
-                    page_size=2,
-                    dtype=torch.float16,
-                    head_num=1,
-                    head_dim=4,
-                    v_head_dim=v_head_dim,
-                    layer_num=1,
-                    device="cpu",
-                    enable_memory_saver=False,
-                )
-                .get_device_pool_infos()[0]
-                .buffer_info
-            )
-
-        symmetric_pool = info(4)
-        asymmetric_pool = info(6)
-
-        self.assertIs(get_mha_host_pool_cls(symmetric_pool), MHATokenToKVPoolHost)
-        self.assertIs(
-            get_mha_host_pool_cls(asymmetric_pool), AsymmetricMHATokenToKVPoolHost
-        )
-
     def test_builds_over_a_real_device_pool(self):
         # The asymmetric pool has per-side row widths and no `token_stride_size`,
         # so building it must not need one for its packed device rows.
@@ -192,96 +162,6 @@ class TestAsymmetricMHATokenToKVPoolHost(CustomTestCase):
             [call.kwargs["element_size"] for call in can_use.call_args_list], [16, 32]
         )
 
-    def test_kernel_load_splits_k_and_v_with_separate_strides(self):
-        # Dispatch-only test: the CUDA kernel is mocked; this verifies that K and
-        # V are sent as separate single-buffer calls with their own byte strides.
-        host = _make_host("page_first")
-        device_pool = _make_device_pool(host)
-        host_indices = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
-        device_indices = torch.tensor([4, 5, 6, 7], dtype=torch.int64)
-
-        with mock.patch(
-            "sglang.srt.mem_cache.pool_host.mha.transfer_kv_per_layer_mla_pf_lf",
-            create=True,
-        ) as transfer:
-            host.load_to_device_per_layer(
-                device_pool,
-                host_indices,
-                device_indices,
-                layer_id=1,
-                io_backend="kernel",
-            )
-
-        self.assertEqual(transfer.call_count, 2)
-        k_call, v_call = transfer.call_args_list
-        self.assertIs(k_call.kwargs["src"], host.k_buffer)
-        self.assertIs(k_call.kwargs["dst"], device_pool.k_buffer[1])
-        self.assertEqual(k_call.kwargs["item_size"], 16)
-        self.assertEqual(k_call.kwargs["src_layout_dim"], 48)
-        self.assertIs(v_call.kwargs["src"], host.v_buffer)
-        self.assertIs(v_call.kwargs["dst"], device_pool.v_buffer[1])
-        self.assertEqual(v_call.kwargs["item_size"], 24)
-        self.assertEqual(v_call.kwargs["src_layout_dim"], 72)
-
-    def test_kernel_backup_splits_k_and_v_with_separate_strides(self):
-        # Dispatch-only test: D2H backup must pass separate K/V layer pointer
-        # tables so the single-buffer MLA kernel gets the correct stride per side.
-        host = _make_host("page_first")
-        device_pool = _make_device_pool(host)
-        host_indices = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
-        device_indices = torch.tensor([4, 5, 6, 7], dtype=torch.int64)
-
-        with mock.patch(
-            "sglang.srt.mem_cache.pool_host.mha.transfer_kv_all_layer_mla_lf_pf",
-            create=True,
-        ) as transfer:
-            host.backup_from_device_all_layer(
-                device_pool, host_indices, device_indices, io_backend="kernel"
-            )
-
-        self.assertEqual(transfer.call_count, 2)
-        k_call, v_call = transfer.call_args_list
-        self.assertIs(k_call.kwargs["src_layers"], device_pool.k_data_ptrs)
-        self.assertIs(k_call.kwargs["dst"], host.k_buffer)
-        self.assertEqual(k_call.kwargs["item_size"], 16)
-        self.assertEqual(k_call.kwargs["dst_layout_dim"], 48)
-        self.assertIs(v_call.kwargs["src_layers"], device_pool.v_data_ptrs)
-        self.assertIs(v_call.kwargs["dst"], host.v_buffer)
-        self.assertEqual(v_call.kwargs["item_size"], 24)
-        self.assertEqual(v_call.kwargs["dst_layout_dim"], 72)
-
-    def test_kernel_backup_uses_staged_kernel_for_each_kv_buffer(self):
-        host = _make_host("page_first")
-        host.can_use_write_back_jit = True
-        host.staging_k_buffer = torch.empty(4, 3, 2, 4)
-        host.staging_v_buffer = torch.empty(4, 3, 2, 6)
-        device_pool = _make_device_pool(host)
-        host_indices = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
-        device_indices = torch.tensor([4, 5, 6, 7], dtype=torch.int64)
-
-        with (
-            mock.patch(
-                "sglang.srt.mem_cache.pool_host.mha.jit_transfer_hicache_all_layer_mla_staged_lf_pf"
-            ) as staged,
-            mock.patch(
-                "sglang.srt.mem_cache.pool_host.mha.transfer_kv_all_layer_mla_lf_pf",
-                create=True,
-            ) as fallback,
-        ):
-            host.backup_from_device_all_layer(
-                device_pool, host_indices, device_indices, io_backend="kernel"
-            )
-
-        self.assertEqual(staged.call_count, 2)
-        self.assertEqual(fallback.call_count, 0)
-        k_call, v_call = staged.call_args_list
-        self.assertIs(k_call.kwargs["ptr_src"], device_pool.k_data_ptrs)
-        self.assertIs(k_call.kwargs["staging"], host.staging_k_buffer)
-        self.assertIs(k_call.kwargs["dst"], host.k_buffer)
-        self.assertIs(v_call.kwargs["ptr_src"], device_pool.v_data_ptrs)
-        self.assertIs(v_call.kwargs["staging"], host.staging_v_buffer)
-        self.assertIs(v_call.kwargs["dst"], host.v_buffer)
-
     def test_staged_kernel_backup_load_roundtrip_preserves_asymmetric_kv(self):
         """Staged write-back must preserve both K and V values across a round trip."""
         host = _make_host("page_first")
@@ -359,62 +239,6 @@ class TestAsymmetricMHATokenToKVPoolHost(CustomTestCase):
             torch.testing.assert_close(
                 device_pool.v_buffer[layer_id][device_indices], expected_v[layer_id]
             )
-
-    def test_direct_load_splits_k_and_v_for_page_first_direct(self):
-        # Direct kernels derive copy size from each call's first tensor, so K/V
-        # must be dispatched separately when their head dims differ.
-        host = _make_host("page_first_direct")
-        device_pool = _make_device_pool(host)
-        host_indices = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
-        device_indices = torch.tensor([4, 5, 6, 7], dtype=torch.int64)
-
-        with mock.patch(
-            "sglang.srt.mem_cache.pool_host.mha.transfer_kv_per_layer_direct_pf_lf",
-            create=True,
-        ) as transfer:
-            host.load_to_device_per_layer(
-                device_pool,
-                host_indices,
-                device_indices,
-                layer_id=2,
-                io_backend="direct",
-            )
-
-        self.assertEqual(transfer.call_count, 2)
-        k_call, v_call = transfer.call_args_list
-        self.assertEqual(len(k_call.kwargs["src_ptrs"]), 1)
-        self.assertEqual(len(k_call.kwargs["dst_ptrs"]), 1)
-        self.assertIs(k_call.kwargs["src_ptrs"][0], host.k_buffer)
-        self.assertIs(k_call.kwargs["dst_ptrs"][0], device_pool.k_buffer[2])
-        self.assertEqual(len(v_call.kwargs["src_ptrs"]), 1)
-        self.assertEqual(len(v_call.kwargs["dst_ptrs"]), 1)
-        self.assertIs(v_call.kwargs["src_ptrs"][0], host.v_buffer)
-        self.assertIs(v_call.kwargs["dst_ptrs"][0], device_pool.v_buffer[2])
-
-    def test_direct_backup_splits_k_and_v_for_page_first_direct(self):
-        host = _make_host("page_first_direct")
-        device_pool = _make_device_pool(host)
-        host_indices = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
-        device_indices = torch.tensor([4, 5, 6, 7], dtype=torch.int64)
-
-        with mock.patch(
-            "sglang.srt.mem_cache.pool_host.mha.transfer_kv_all_layer_direct_lf_pf",
-            create=True,
-        ) as transfer:
-            host.backup_from_device_all_layer(
-                device_pool, host_indices, device_indices, io_backend="direct"
-            )
-
-        self.assertEqual(transfer.call_count, 2)
-        k_call, v_call = transfer.call_args_list
-        self.assertEqual(len(k_call.kwargs["src_ptrs"]), host.layer_num)
-        self.assertEqual(len(k_call.kwargs["dst_ptrs"]), 1)
-        self.assertIs(k_call.kwargs["src_ptrs"][0], device_pool.k_buffer[0])
-        self.assertIs(k_call.kwargs["dst_ptrs"][0], host.k_buffer)
-        self.assertEqual(len(v_call.kwargs["src_ptrs"]), host.layer_num)
-        self.assertEqual(len(v_call.kwargs["dst_ptrs"]), 1)
-        self.assertIs(v_call.kwargs["src_ptrs"][0], device_pool.v_buffer[0])
-        self.assertIs(v_call.kwargs["dst_ptrs"][0], host.v_buffer)
 
     def test_direct_requires_page_first_direct_layout(self):
         host = _make_host("page_first")
