@@ -224,6 +224,98 @@ def _exchange(stage, pp_rank, next_first_rank_mb_id, next_mb_id, mbs, metas, que
         )
 
 
+class _LoopStage(mock.Mock):
+    """A stage in the PD prefill loop: the launch and the output exchange are the
+    real ones, every other step is a no-op."""
+
+
+for _step in (
+    "event_loop_pp_disagg_prefill",
+    "_pp_launch_batch",
+    "_pp_commit_send_output_work_and_preprocess_output_tensors",
+    "_pp_send_recv_and_preprocess_output_tensors",
+    "_pp_send_output_to_next_stage",
+    "_pp_pd_local_result",
+    "_pp_make_local_result",
+    "_pp_make_skip_output_result",
+    "_pp_result_done_event",
+):
+    setattr(_LoopStage, _step, getattr(SchedulerPPMixin, _step))
+
+
+def _run_loop(is_last_rank, kv_writes):
+    """One micro-batch off the output ring through a PP2 stage's loop: launched in
+    slot 0, processed an iteration later. Its forward queues ``kv_writes`` on the
+    stream it runs on. Returns the stage, that stream, and what the host did, in
+    order: the event it synchronized, "result", then "release" once the transfer
+    queue holds a request to release."""
+    stage = _LoopStage()
+    device = stage.device_module = _Device()
+    forward_stream, copy_stream = _Stream("forward"), _Stream("copy")
+    copy_stream.wait_stream = lambda stream: None
+    stage.forward_stream_ctx = device.stream(forward_stream)
+    stage.copy_stream, stage.copy_stream_ctx = copy_stream, device.stream(copy_stream)
+    stage.pp_group = SimpleNamespace(is_last_rank=is_last_rank, cpu_group=None)
+    stage.pp_loop_size = 2
+    stage.mbs, stage.mb_metadata = [None, None], [None, None]
+    stage.running_mbs, stage.last_mbs = [mock.Mock(), mock.Mock()], [None, None]
+    stage.last_rank_comm_queue, stage._pp_local_outputs = deque(), {}
+    stage.pp_outputs = stage._pp_skip_output_stream = None
+    stage.enable_staging = False
+    # A receive no send matches, or a send no stage receives, hangs the ring.
+    stage._pp_recv_dict_from_prev_stage.side_effect = AssertionError
+    stage._pp_send_dict_to_next_stage.side_effect = AssertionError
+    stage._pp_recv_proxy_tensors.return_value = None
+    stage.increment_scheduler_iterations.side_effect = [None, None, StopIteration]
+    stage.pause_state.may_launch.side_effect = [True, False]
+    stage.get_new_batch_prefill.return_value = SimpleNamespace(
+        batch_to_run=_local_batch(spec_algorithm=SpeculativeAlgorithm.NONE),
+        running_batch=mock.Mock(),
+    )
+    stage.dp_attn_adapter.maybe_prepare_mlp_sync_batch.side_effect = lambda batch: batch
+
+    def forward(batch, pp_proxy_tensors):
+        device.current_stream().waited.extend(kv_writes)
+        return _forward_result()
+
+    stage.run_batch = forward
+    token_ids = torch.tensor([7])
+    stage._pp_prepare_tensor_dict.return_value = {"next_token_ids": token_ids}
+    stage._pp_prep_batch_result.return_value = SimpleNamespace(next_token_ids=token_ids)
+    order, transfer_queue = [], []
+
+    def process_result(batch, result):
+        order.append("result")
+        transfer_queue.extend(batch.reqs)
+
+    def poll_transfers():
+        if transfer_queue:
+            order.append("release")
+            transfer_queue.clear()
+
+    stage._pp_process_batch_result.side_effect = process_result
+    stage.process_disagg_prefill_transfer_queue.side_effect = poll_transfers
+    parallel = SimpleNamespace(
+        pp_rank=int(is_last_rank), pp_size=2, pp_async_batch_depth=0
+    )
+    with (
+        mock.patch.object(scheduler_pp_mixin, "get_parallel", return_value=parallel),
+        mock.patch.object(scheduler_pp_mixin, "_is_npu", False),
+        mock.patch(
+            "torch.distributed.all_gather_object",
+            side_effect=lambda votes, vote, group: votes.__setitem__(
+                slice(None), [(False, True)] * 2
+            ),
+        ),
+        mock.patch.object(
+            _Event, "synchronize", lambda event: order.append(event), create=True
+        ),
+        contextlib.suppress(StopIteration),
+    ):
+        stage.event_loop_pp_disagg_prefill()
+    return stage, forward_stream, order
+
+
 class TestLocalResult(CustomTestCase):
     """SGLANG_ENABLE_PP_PD_LOCAL_RESULT: a PD prefill micro-batch's result stays on
     each stage, so no stage posts an output send or receive for it."""
@@ -300,6 +392,34 @@ class TestLocalResult(CustomTestCase):
                 self.assertIs(ready.stream, forward_stream)
                 self.assertEqual(outputs["next_token_ids"].tolist(), [7])
                 self.assertEqual(outputs["next_token_ids"] is token_ids, not local)
+
+    def test_last_stage_host_waits_for_the_forwards_last_kv_write(self):
+        """The last stage sends a micro-batch's last KV chunk from its result.
+        What its host synchronizes before that follows every KV write of the
+        forward, the draft layers' and the indexer's included."""
+        kv_writes = ["target layers", "draft layers", "indexer"]
+        stage, forward_stream, order = _run_loop(True, kv_writes)
+        completion = order[0]
+        self.assertEqual(order[1:], ["result", "release"])
+        self.assertIs(completion.stream, stage.copy_stream)
+        ready, forward_done = completion.after
+        self.assertIs(forward_done, stage.mb_metadata[0].forward_done)
+        for event in (ready, forward_done):
+            self.assertIs(event.stream, forward_stream)
+            self.assertEqual(event.after, kv_writes)
+
+    def test_earlier_stage_host_waits_for_its_own_forward(self):
+        """An earlier stage completes the micro-batch alone. Its host synchronizes
+        this stage's own forward of it, then processes the result, which queues
+        the requests' transfers; a finished transfer's release, which frees the
+        rows that forward read, can only come after."""
+        stage, forward_stream, order = _run_loop(False, ["this stage's layers"])
+        completion = order[0]
+        self.assertEqual(order[1:], ["result", "release"])
+        (forward_done,) = completion.after
+        self.assertIs(forward_done, stage.mb_metadata[0].forward_done)
+        self.assertIs(forward_done.stream, forward_stream)
+        self.assertEqual(forward_done.after, ["this stage's layers"])
 
     def test_stage_votes_against_it_where_an_earlier_stage_needs_the_ring(self):
         defaults = dict(
