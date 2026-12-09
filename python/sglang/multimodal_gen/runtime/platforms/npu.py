@@ -192,3 +192,24 @@ class NPUPlatformBase(Platform):
     def enable_dit_layerwise_offload_by_default(cls) -> bool:
         """Whether automatic DiT layerwise offload is enabled on this platform."""
         return False
+
+    @classmethod
+    def optimize_vae(cls, vae: torch.nn.Module) -> torch.nn.Module:
+        """Install Ascend 950 (arch35) TileLang VAE fast paths when available.
+
+        No-op on non-arch35 NPUs (Atlas A2/A3 / 910B) or when `tilelang` is not
+        installed. Requests with quality="exact" bypass the gated VideoVAE fast
+        path and run the unmodified decoder path bit-for-bit.
+        """
+        try:
+            from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_arch35_opt import (
+                maybe_optimize_minimax_h3_vae_npu_arch35,
+            )
+
+            vae = maybe_optimize_minimax_h3_vae_npu_arch35(vae)
+        except Exception:
+            logger.warning(
+                "Failed to apply Ascend arch35 VAE optimizations; using the unmodified VAE.",
+                exc_info=True,
+            )
+        return vae
