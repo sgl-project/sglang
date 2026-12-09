@@ -320,6 +320,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     _hist_topk = None
     fp4_index_k = False
     rocm_nope_prologue = None
+    # gfx950 prefill top-k without the logits matrix (filter_topk_usable)
+    _filter_topk = False
     # One measured budget per device for the process lifetime.
     _mqa_logits_budget_bytes: Dict[int, int] = {}
 

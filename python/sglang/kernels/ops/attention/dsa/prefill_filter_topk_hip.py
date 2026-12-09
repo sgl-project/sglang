@@ -5,12 +5,14 @@ A strided sample of each row's scores sets a per-row threshold; one scoring laun
 then keeps only the keys that reach it and a select launch takes the exact top-k of
 those. A row the threshold served badly is redone by its select block, exactly and
 slowly, so nothing is read back. The scores are bit-identical to AITER's FlyDSL
-``fp8_mqa_logits`` (the mfma32x32x64 variants), so the selected positions are those
-of the dense path.
+``fp8_mqa_logits`` (the mfma32x32x64 variants it picks for 32 heads), so the selected
+scores are those of the dense path; equal scores at the k-th place go to the lowest
+positions.
 """
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -42,6 +44,12 @@ _MIN_SPLIT_TILES = 8
 # threads of a threshold / select block
 _THRESHOLD_THREADS = 256
 _SELECT_THREADS = 512
+_ROWS_PER_WAVE = 4
+# FlyDSL's picks for 32 heads (_auto_variant), which the scores are tested against
+_FLYDSL_VARIANTS = (
+    "mfma32x32x64_bkv64_r2_w2_lds3",
+    "mfma32x32x64_bkv64_r2_w4_lds3",
+)
 # contract=off: the scores must round exactly as FlyDSL fp8_mqa_logits does;
 # no-honor-nans: one v_max per relu instead of two
 _SCORE_CFLAGS = [
@@ -88,6 +96,20 @@ def _select_module() -> Module:
     )
 
 
+def matches_prefill_logits(logits_fn) -> bool:
+    """Whether ``logits_fn`` (the dense prefill logits) scores as this kernel does:
+    FlyDSL fp8_mqa_logits on its own variant pick, not the Triton fallback."""
+    return getattr(logits_fn, "__name__", None) == "flydsl_fp8_mqa_logits" and (
+        os.environ.get("FLYDSL_FP8_MQA_LOGITS_VARIANT", "") in ("",) + _FLYDSL_VARIANTS
+    )
+
+
+def build() -> None:
+    """Compile the JIT modules prefill_filter_topk uses."""
+    _score_module(_ROWS_PER_WAVE)
+    _select_module()
+
+
 def _splits(blocks: int, keys: int) -> int:
     """Shares of the key window per row group, a block each."""
     want = -(-_TARGET_BLOCKS // max(blocks, 1))
@@ -105,7 +127,7 @@ def prefill_filter_topk(
     out: torch.Tensor,
     offsets: Optional[torch.Tensor] = None,
     *,
-    rows_per_wave: int = 4,
+    rows_per_wave: int = _ROWS_PER_WAVE,
     splits: Optional[int] = None,
     sigmas: float = SIGMAS,
 ) -> None:

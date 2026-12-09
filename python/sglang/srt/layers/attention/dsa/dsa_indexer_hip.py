@@ -242,6 +242,12 @@ def init_indexer_hip(indexer, config) -> None:
     indexer._hist_topk = hist_topk_workspace(indexer, config)
     # pick the prefill logits kernel now, not inside a graph capture
     _prefill_mqa_logits_fn()
+    indexer._filter_topk = _filter_topk_supported(indexer)
+    if indexer._filter_topk:
+        from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip
+
+        # build the JIT modules at load, not in the first long prefill
+        prefill_filter_topk_hip.build()
 
 
 def hist_topk_paged(
@@ -592,19 +598,16 @@ def ragged_mqa_logits(
 
 
 # Prefill extends whose rows all see at least this many keys take the filter top-k:
-# below it the dense path costs little.
+# the MI355X break-even with FlyDSL logits + v2 top-k is ~16K keys at 1088 rows a chunk
 _FILTER_TOPK_MIN_KEYS = 16384
 
 
-def filter_topk_usable(indexer, metadata, forward_batch) -> bool:
-    """Whether this extend's ragged top-k can come from prefill_filter_topk_hip
-    (gfx950, fp8 index K): the positions fast_topk_transform_ragged_fused selects
-    from FlyDSL fp8_mqa_logits, without the logits matrix."""
+def _filter_topk_supported(indexer) -> bool:
+    """The indexer's fixed half of filter_topk_usable: gfx950, fp8 index K of the
+    kernel's shape, and FlyDSL prefill logits, whose scores the filter reproduces."""
     from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
-    from sglang.srt.environ import envs
-    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 
-    if not (
+    return (
         _is_gfx95
         and not indexer.fp4_index_k
         and indexer.n_heads == filter_hip.NUM_HEADS
@@ -612,6 +615,19 @@ def filter_topk_usable(indexer, metadata, forward_batch) -> bool:
         and indexer.index_topk == filter_hip.TOPK
         and indexer.num_init_tokens == 0
         and indexer.num_local_tokens == 0
+        and filter_hip.matches_prefill_logits(_prefill_mqa_logits_fn())
+    )
+
+
+def filter_topk_usable(indexer, metadata, forward_batch) -> bool:
+    """Whether this extend's ragged top-k can come from prefill_filter_topk_hip: the
+    top-k of the FlyDSL fp8_mqa_logits scores the dense path ranks, without the
+    logits matrix. Equal scores at the k-th place go to the lowest positions."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    if not (
+        indexer._filter_topk
         and envs.SGLANG_DSA_FUSE_TOPK.get()
         and metadata.topk_backend.is_sgl_kernel()
         and not metadata.force_unfused_topk
