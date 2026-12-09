@@ -1,7 +1,4 @@
-"""Code outside the draft runner's forward that calls into a speculative draft
-model runs in the draft's model scope, so it reads the draft's per-model values
-(MoE choices, shared-expert layout, linear-attention kernels) rather than the
-target's."""
+"""Calls into a draft model outside its runner must enter ``draft_model_scope``."""
 
 import ast
 import pathlib
