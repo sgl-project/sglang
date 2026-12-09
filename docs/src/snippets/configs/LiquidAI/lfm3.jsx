@@ -19,7 +19,7 @@ export const config = {
   ],
 
   hardware: [
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
   ],
 
   variants: [
