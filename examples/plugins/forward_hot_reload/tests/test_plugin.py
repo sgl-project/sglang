@@ -189,6 +189,18 @@ class TestPublicHelpers(unittest.TestCase):
         value = plugin.restore_forward(engine)
         self.assertEqual(value["method"], "plugin_restore_forward")
 
+    def test_recapture_shapes_use_namespaced_method(self):
+        engine = FakeEngine()
+        plugin.set_recapture_shapes(engine, decode_bs=(8, 1))
+        plugin.set_recapture_shapes(engine)
+        self.assertEqual(
+            [(method, kwargs["decode_bs"]) for method, kwargs in engine.calls],
+            [
+                ("plugin_set_recapture_shapes", [8, 1]),
+                ("plugin_set_recapture_shapes", None),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
