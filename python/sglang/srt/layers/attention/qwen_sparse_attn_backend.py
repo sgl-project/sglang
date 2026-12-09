@@ -192,6 +192,33 @@ def _resolve_flydsl_sparse_decode():
     return qsa_flydsl
 
 
+def _packed_decode_uses_generic_triton(
+    q: torch.Tensor,
+    packed_k: torch.Tensor,
+    packed_v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_k: int,
+) -> bool:
+    """Whether the packed K/V decode should run the generic Triton GQA kernel.
+
+    ROCm always does. On SM121 the only varlen kernel is the KDA Qwen3.8 one,
+    which raises outside its contract (e.g. more than 128 rows), so those calls
+    take the generic kernel instead of failing.
+    """
+    from sglang.srt.utils import is_sm121
+
+    if is_hip():
+        return True
+    if not is_sm121():
+        return False
+    from sglang.kernels.ops.attention import can_use_kda_qwen38_qsa_sm121
+
+    return not can_use_kda_qwen38_qsa_sm121(
+        q, packed_k, packed_v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k
+    )
+
+
 @lru_cache(maxsize=1)
 def _resolve_flash_attn_varlen_func():
     from sglang.srt.utils import is_hip, is_sm121
@@ -2449,7 +2476,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
-        if is_hip():
+        if _packed_decode_uses_generic_triton(
+            q, packed_k, packed_v, cu_seqlens_q, cu_seqlens_k, topk
+        ):
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)

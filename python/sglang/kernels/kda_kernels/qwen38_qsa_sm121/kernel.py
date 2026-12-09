@@ -229,6 +229,9 @@ def qwen38_qsa_sm121(
     partial_max, partial_sum, partial_acc, counters = _get_scratch(q.device)
     batch, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
+    # The scratch holds _MAX_KV_HEADS slots per row and one CTA covers a whole
+    # GQA group in its _BLOCK_M-row tile.
+    assert num_kv_heads <= _MAX_KV_HEADS and num_q_heads // num_kv_heads <= _BLOCK_M
 
     # Measured schedule. The TP1 q_rows=4 shape stays on BK64 on purpose:
     # its short and saturated rows cannot be told apart from the host.

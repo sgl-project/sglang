@@ -147,8 +147,8 @@ def qwen38_qsa_sm121_varlen(
         q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k
     ):
         raise ValueError(
-            "unsupported SM121 QSA call: expected BF16 D=256, 12:1 GQA, "
-            "TP1 24Q/2KV or TP2 12Q/1KV, bs<=128, and selected KV<=2055"
+            "unsupported SM121 QSA call: expected BF16 D=256, at most 16 query "
+            "heads per KV head over 1 or 2 KV heads, bs<=128, and selected KV<=2055"
         )
     return get_kernel("attention.kda_qwen38_qsa_sm121", KernelBackend.KDA)(
         q,

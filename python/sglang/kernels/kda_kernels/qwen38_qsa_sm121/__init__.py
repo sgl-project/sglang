@@ -9,11 +9,24 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-_SUPPORTED_HEAD_TOPOLOGIES = frozenset({(12, 1), (24, 2)})
+# The kernel puts every query head that shares a KV head in one CTA and masks
+# the unused rows of its 16-row tile, so any GQA group of at most 16 heads over
+# one or two KV heads per rank is served by the same code path. Qwen3.8 has
+# 24Q/2KV: TP1 runs 24Q/2KV and TP2 12Q/1KV (the KDA-qualified shapes); TP4 and
+# TP8 replicate the single KV head and run 6Q/1KV and 3Q/1KV.
+_MAX_QUERIES_PER_KV = 16
+_MAX_KV_HEADS = 2
 # Largest batch qualified by the extended GB10 baseline sweep.
 _MAX_BATCH = 128
 _MAX_SELECTED_KV = 2055
 _logged_fast_path = False
+
+
+def is_supported_head_topology(num_q_heads: int, num_kv_heads: int) -> bool:
+    """Return whether the per-rank head layout fits the kernel's GQA tile."""
+    if not 0 < num_kv_heads <= _MAX_KV_HEADS or num_q_heads % num_kv_heads:
+        return False
+    return 0 < num_q_heads // num_kv_heads <= _MAX_QUERIES_PER_KV
 
 
 def can_use_qwen38_qsa_sm121(
@@ -33,7 +46,7 @@ def can_use_qwen38_qsa_sm121(
     if k.ndim != 3 or v.shape != k.shape or k.dtype != q.dtype or v.dtype != q.dtype:
         return False
     num_kv_heads = k.shape[1]
-    if (num_q_heads, num_kv_heads) not in _SUPPORTED_HEAD_TOPOLOGIES:
+    if not is_supported_head_topology(num_q_heads, num_kv_heads):
         return False
     if k.shape[2] != head_dim or not (0 < max_seqlen_k <= _MAX_SELECTED_KV):
         return False
@@ -77,4 +90,8 @@ def qwen38_qsa_sm121(
     return run_kernel(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale)
 
 
-__all__ = ["can_use_qwen38_qsa_sm121", "qwen38_qsa_sm121"]
+__all__ = [
+    "can_use_qwen38_qsa_sm121",
+    "is_supported_head_topology",
+    "qwen38_qsa_sm121",
+]

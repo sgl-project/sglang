@@ -175,13 +175,71 @@ def test_qsa_sm121_resolves_kda_varlen_kernel(monkeypatch):
         resolver.cache_clear()
 
 
-def test_qsa_sm121_compaction_and_attention_match_sparse_reference():
+@pytest.mark.parametrize(
+    "num_q_heads,num_kv_heads,expected",
+    [
+        (24, 2, True),  # TP1
+        (12, 1, True),  # TP2
+        (6, 1, True),  # TP4, KV head replicated
+        (3, 1, True),  # TP8, KV head replicated
+        (32, 2, True),
+        (17, 1, False),  # GQA group larger than the 16-row tile
+        (48, 2, False),
+        (8, 4, False),  # more KV heads than the scratch holds
+        (7, 2, False),  # not a whole GQA group
+        (0, 1, False),
+        (6, 0, False),
+    ],
+)
+def test_qsa_sm121_head_topology_gate(num_q_heads, num_kv_heads, expected):
+    from sglang.kernels.kda_kernels.qwen38_qsa_sm121 import (
+        is_supported_head_topology,
+    )
+
+    assert is_supported_head_topology(num_q_heads, num_kv_heads) is expected
+
+
+@pytest.mark.parametrize(
+    "hip,sm121,kda_ok,expected",
+    [
+        (True, False, False, True),
+        (False, False, False, False),
+        (False, True, True, False),
+        (False, True, False, True),
+    ],
+)
+def test_qsa_packed_decode_generic_triton_fallback(
+    monkeypatch, hip, sm121, kda_ok, expected
+):
+    monkeypatch.setattr(qsa_backend_module, "is_hip", lambda: hip)
+    monkeypatch.setattr("sglang.srt.utils.is_sm121", lambda: sm121)
+    monkeypatch.setattr(
+        "sglang.kernels.ops.attention.can_use_kda_qwen38_qsa_sm121",
+        lambda *args: kda_ok,
+    )
+    tensor = torch.empty(0)
+    assert (
+        qsa_backend_module._packed_decode_uses_generic_triton(
+            tensor, tensor, tensor, tensor, tensor, FINAL_TOPK
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "num_q_heads,num_kv_heads",
+    [(24, 2), (12, 1), (6, 1), (3, 1)],
+    ids=["tp1", "tp2", "tp4", "tp8"],
+)
+def test_qsa_sm121_compaction_and_attention_match_sparse_reference(
+    num_q_heads, num_kv_heads
+):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1):
         pytest.skip("SM121-only kernel")
     torch.manual_seed(2028)
     device = torch.device("cuda")
     batch, topk = 3, FINAL_TOPK
-    num_q_heads, num_kv_heads, head_dim = 24, 2, 256
+    head_dim = 256
     sequence_lengths = torch.tensor([17, 1050, 4096], dtype=torch.int32)
     valid_counts_cpu = [17, 911, topk]
     max_sequence_length = int(sequence_lengths.max())
