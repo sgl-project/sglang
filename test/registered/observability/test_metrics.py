@@ -182,6 +182,7 @@ class TestEnableMetrics(CustomTestCase):
             "sglang:token_usage",
             "sglang:gen_throughput",
             "sglang:num_queue_reqs",
+            "sglang:num_waiting_uncached_tokens",
             "sglang:num_grammar_queue_reqs",
             "sglang:cache_hit_rate",
             "sglang:spec_accept_length",
