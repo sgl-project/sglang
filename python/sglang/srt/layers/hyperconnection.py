@@ -25,6 +25,7 @@ from sglang.srt.layers.hc_mix_flydsl import (
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.log_utils import print_info_once
 
 _is_hip = is_hip()
 _use_aiter = use_aiter()
@@ -392,7 +393,21 @@ class GatedResidual(nn.Module):
         ):
             return
         if not refresh_only and self._sm100_mix_ok:
-            self._sm100_mix_ok = all(p.is_cuda for p in self.parameters())
+            packed = (
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                *(
+                    (self.block_inject_weight.weight,)
+                    if self.block_inject_weight is not None
+                    else ()
+                ),
+            )
+            if not all(w.is_cuda for w in packed):
+                self._sm100_mix_ok = False
+                print_info_once(
+                    "Disabling SM100 tcgen05 hc_mix on CPU-offloaded "
+                    "HyperConnection layers."
+                )
         if getattr(self, "_jit_mix_ok", False) and hasattr(self, "input_mix_weight_up"):
             w_up = self.input_mix_weight_up.weight
             if (

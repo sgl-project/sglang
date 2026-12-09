@@ -167,10 +167,6 @@ def _normalize_gate_logits(gate_logits: torch.Tensor, hc_count: int) -> torch.Te
     return gate_logits.reshape(-1, hc_count).contiguous()
 
 
-def _out_2d(out: Optional[torch.Tensor], r: torch.Tensor) -> torch.Tensor:
-    return torch.empty_like(r) if out is None else out.reshape_as(r)
-
-
 def hc_combine_logits(
     block_output: torch.Tensor,
     residual: torch.Tensor,
@@ -183,7 +179,7 @@ def hc_combine_logits(
     y = block_output.reshape(-1, hidden_size)
     r = residual.reshape(-1, hc_count * hidden_size)
     g = _normalize_gate_logits(gate_logits, hc_count)
-    out_2d = _out_2d(out, r)
+    out_2d = torch.empty_like(r) if out is None else out.reshape_as(r)
     if r.shape[0] > 0:
         _jit_hc_combine_logits_module(
             hc_count, hidden_size, residual.dtype
@@ -207,7 +203,12 @@ def hc_combine_logits_norm(
     r = residual.reshape(-1, hc_count * hidden_size)
     g = _normalize_gate_logits(gate_logits, hc_count)
     w = norm_weight.reshape(hc_count * hidden_size)
-    combined, normalized = _out_2d(combined_out, r), _out_2d(normalized_out, r)
+    combined = (
+        torch.empty_like(r) if combined_out is None else combined_out.reshape_as(r)
+    )
+    normalized = (
+        torch.empty_like(r) if normalized_out is None else normalized_out.reshape_as(r)
+    )
     if r.shape[0] > 0:
         _jit_hc_combine_logits_module(
             hc_count, hidden_size, residual.dtype
