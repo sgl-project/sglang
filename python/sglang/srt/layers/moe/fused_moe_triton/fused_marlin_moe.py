@@ -43,7 +43,7 @@ def _situ_and_mul_kernel(
     BLOCK_N: tl.constexpr,
     HAS_LINEAR_BETA: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
+    pid_m = tl.program_id(0).to(tl.int64)
     pid_n = tl.program_id(1)
     offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     mask = offs < N
