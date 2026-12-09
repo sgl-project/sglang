@@ -453,7 +453,7 @@ class OpenAIServingChat(OpenAIServingBase):
             hasattr(self.tokenizer_manager.model_config, "hf_config")
             and hasattr(self.tokenizer_manager.model_config.hf_config, "model_type")
             and self.tokenizer_manager.model_config.hf_config.model_type
-            in ("gemma4", "gemma4_unified")
+            in ("gemma4", "gemma4_text", "gemma4_unified")
         )
         self.is_minimax_m3 = (
             hasattr(self.tokenizer_manager.model_config, "hf_config")
@@ -3639,7 +3639,7 @@ class OpenAIServingChat(OpenAIServingBase):
             request.skip_special_tokens = False
         elif self.reasoning_parser == "inkling":
             request.skip_special_tokens = False
-        elif self.reasoning_parser == "muse":
+        elif self.reasoning_parser in ("muse", "qwen4"):
             request.skip_special_tokens = False
         elif self.reasoning_parser == "gigachat4" and request.separate_reasoning:
             request.skip_special_tokens = False
