@@ -228,9 +228,9 @@ class Parallel(msgspec.Struct):
     ] = None
     lm_head_vp_size: A[
         int,
-        "Shard the LM head over contiguous groups of this many ranks (DeepSeek-V4 "
-        "only). Must divide the TP size and be a divisor or multiple of the "
-        "attention replica size (attention TP x CP); a group wider than one "
+        "Shard the LM head over contiguous groups of this many ranks (currently "
+        "DeepSeek-V4 only). Must divide the TP size and be a divisor or multiple "
+        "of the attention replica size (attention TP x CP); a group wider than one "
         "replica gathers hidden states from the other replicas. 1 disables it.",
     ] = 1
     enable_attn_tp_input_scattered: A[

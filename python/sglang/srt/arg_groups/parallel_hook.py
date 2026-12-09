@@ -273,11 +273,11 @@ def handle_lm_head_vp(server_args: Any):
         )
     if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
         raise ValueError(
-            "--lm-head-vp-size requires a DeepSeek-V4 model configuration."
+            "--lm-head-vp-size currently requires a DeepSeek-V4 model configuration."
         )
     model_arch = model_config_of(server_args).hf_config.architectures[0]
     if model_arch != "DeepseekV4ForCausalLM":
-        raise ValueError("--lm-head-vp-size is only supported for DeepSeek-V4.")
+        raise ValueError("--lm-head-vp-size currently supports only DeepSeek-V4.")
 
 
 _KDA_DWDP_LOAD_FORMATS_REFUSED = (
