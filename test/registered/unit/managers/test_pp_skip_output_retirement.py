@@ -464,9 +464,11 @@ class TestLocalResult(CustomTestCase):
                     kv_layer_ids=case["layer_ids"],
                 ),
             )
-            kv_manager.kv_layout_shows_pulled_layers = functools.partial(
-                MooncakeKVManager.kv_layout_shows_pulled_layers, kv_manager
-            )
+            # Only the Mooncake manager has the layout check.
+            if case["backend"] == "mooncake":
+                kv_manager.kv_layout_shows_pulled_layers = functools.partial(
+                    MooncakeKVManager.kv_layout_shows_pulled_layers, kv_manager
+                )
             stage.disagg_prefill_bootstrap_queue = SimpleNamespace(
                 kv_manager=kv_manager
             )
