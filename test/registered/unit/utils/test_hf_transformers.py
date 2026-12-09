@@ -17,7 +17,9 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import torch
 from PIL import Image
-from transformers import PretrainedConfig
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import Glm5NextProcessor, PretrainedConfig, PreTrainedTokenizerFast
 from transformers.image_processing_backends import PilBackend
 from transformers.image_processing_utils import BaseImageProcessor
 
@@ -28,6 +30,7 @@ from sglang.srt.configs.speculators import (
 )
 from sglang.srt.hf_transformers.common import (
     _patch_text_config,
+    attach_additional_stop_token_ids,
     check_gguf_file,
     get_hf_text_config,
     resolve_hf_gguf_reference,
@@ -40,7 +43,7 @@ from sglang.srt.utils import hf_transformers_patches
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestSpeculatorsDsparkConfig(CustomTestCase):
@@ -148,6 +151,114 @@ class TestSpeculatorsDsparkConfig(CustomTestCase):
 
 
 class TestGetProcessor(CustomTestCase):
+    def test_glm5_next_keeps_media_with_separate_tokenizer_path(self):
+        """A tokenizer-only override must still load the model's media processors."""
+        with tempfile.TemporaryDirectory() as path:
+            model_path = Path(path, "model")
+            model_path.mkdir()
+            (model_path / "config.json").write_text(
+                json.dumps({"model_type": "glm5_next"})
+            )
+            (model_path / "processor_config.json").write_text(
+                json.dumps(
+                    {
+                        "processor_class": "Glm5NextProcessor",
+                        "image_processor": {
+                            "image_processor_type": "Glm5NextImageProcessor",
+                            "max_image_tokens": 64,
+                        },
+                        "video_processor": {
+                            "video_processor_type": "Glm5NextVideoProcessor",
+                            "fps": 4,
+                        },
+                    }
+                )
+            )
+            model_template = "Model: {{ messages[0].content }}"
+            (model_path / "chat_template.jinja").write_text(model_template)
+            for index, tokenizer_template in enumerate(
+                (None, "Tokenizer: {{ messages[0].content }}")
+            ):
+                with self.subTest(tokenizer_template=tokenizer_template):
+                    tokenizer_path = Path(path, f"tokenizer-{index}")
+                    tokenizer = PreTrainedTokenizerFast(
+                        tokenizer_object=Tokenizer(
+                            WordLevel({"[UNK]": 0, "split_token": 1}, unk_token="[UNK]")
+                        ),
+                        unk_token="[UNK]",
+                        chat_template=tokenizer_template,
+                    )
+                    tokenizer.save_pretrained(tokenizer_path)
+
+                    processor = processor_utils.get_processor(
+                        str(tokenizer_path),
+                        model_name=str(model_path),
+                        local_files_only=True,
+                    )
+
+                    self.assertIsInstance(processor, Glm5NextProcessor)
+                    self.assertEqual(processor.tokenizer.encode("split_token"), [1])
+                    self.assertEqual(
+                        processor.chat_template, tokenizer_template or model_template
+                    )
+                    self.assertEqual(processor.image_processor.max_image_tokens, 64)
+                    self.assertEqual(processor.video_processor.fps, 4)
+
+    def test_phi4mm_missing_audio_args_uses_manual_processor(self):
+        config = SimpleNamespace(model_type="phi4mm", auto_map={})
+        loaded_processor = SimpleNamespace(tokenizer=MagicMock(chat_template="x"))
+        auto_config = MagicMock()
+        auto_config.from_pretrained.return_value = config
+        auto_processor = MagicMock()
+        auto_processor.from_pretrained.side_effect = TypeError(
+            "Phi4MMAudioFeatureExtractor.__init__() missing 3 required "
+            "positional arguments: 'audio_compression_rate', "
+            "'audio_downsample_rate', and 'audio_feat_stride'"
+        )
+        manual_processor = MagicMock(return_value=loaded_processor)
+
+        with patch.multiple(
+            processor_utils,
+            AutoConfig=auto_config,
+            AutoProcessor=auto_processor,
+            _build_phi4mm_processor=manual_processor,
+            get_tokenizer_from_processor=lambda processor: processor.tokenizer,
+            _install_tokenizer_warnings_filter=MagicMock(),
+            patch_mistral_common_tokenizer=MagicMock(),
+            _fix_special_tokens_pattern=MagicMock(),
+            _fix_added_tokens_encoding=MagicMock(),
+            attach_additional_stop_token_ids=MagicMock(),
+        ):
+            processor = processor_utils.get_processor(
+                "test-phi4mm", trust_remote_code=True
+            )
+
+        self.assertIs(processor, loaded_processor)
+        manual_processor.assert_called_once_with("test-phi4mm", True, None)
+
+    def test_phi4mm_unrelated_type_error_is_not_masked(self):
+        config = SimpleNamespace(model_type="phi4mm", auto_map={})
+        auto_config = MagicMock()
+        auto_config.from_pretrained.return_value = config
+        auto_processor = MagicMock()
+        auto_processor.from_pretrained.side_effect = TypeError("unrelated failure")
+        manual_processor = MagicMock()
+
+        with patch.multiple(
+            processor_utils,
+            AutoConfig=auto_config,
+            AutoProcessor=auto_processor,
+            _build_phi4mm_processor=manual_processor,
+        ):
+            with self.assertRaisesRegex(TypeError, "unrelated failure"):
+                processor_utils.get_processor("test-phi4mm")
+
+        manual_processor.assert_not_called()
+
+    def test_phi4mm_manual_processor_requires_trust_remote_code(self):
+        with self.assertRaisesRegex(ValueError, "trust-remote-code"):
+            processor_utils._build_phi4mm_processor("test-phi4mm", False, None)
+
     def test_applies_v5_bos_eos_fix_to_processor_tokenizer(self):
         class ProcessorTokenizer:
             chat_template = "template"
@@ -653,9 +764,208 @@ class TestGetHfTextConfig(CustomTestCase):
 # ---------------------------------------------------------------------------
 
 
+class TestAttachAdditionalStopTokenIds(CustomTestCase):
+    """Cover model turn boundaries that can be missing from checkpoint EOS metadata."""
+
+    @staticmethod
+    def _tokenizer(added, chat_template=None):
+        return SimpleNamespace(
+            get_added_vocab=lambda: added,
+            chat_template=chat_template,
+        )
+
+    def test_glm53_assistant_turn_marker_ends_generation(self):
+        # A generated assistant turn opener can start a duplicate answer (#50119).
+        template = (
+            "[gMASK]<sop>Reasoning Effort: {{ reasoning_effort }}"
+            "<tool_call><arg_key><arg_value>"
+        )
+        tokenizer = self._tokenizer({"<|assistant|>": 154828}, template)
+
+        attach_additional_stop_token_ids(tokenizer)
+
+        self.assertEqual(tokenizer.additional_stop_token_ids, {154828})
+
+    def test_glm45_assistant_turn_marker_keeps_existing_behavior(self):
+        template = (
+            "[gMASK]<sop>{% if enable_thinking %}{% endif %}"
+            "<tool_call><arg_key><arg_value>"
+        )
+        tokenizer = self._tokenizer({"<|assistant|>": 151337}, template)
+
+        attach_additional_stop_token_ids(tokenizer)
+
+        self.assertIsNone(tokenizer.additional_stop_token_ids)
+
+
 # ---------------------------------------------------------------------------
 # _fix_special_tokens_pattern
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# _fix_v5_tokenizer_components
+# ---------------------------------------------------------------------------
+
+# A tokenizer.json whose declared normalizer has one step more than the class builds:
+# "collapse runs of 2+ spaces". XLM-R checkpoints ship this shape with a Precompiled
+# first element; a BertNormalizer keeps the fixture small (a real charsmap is ~240 KB)
+# while exercising the same repair.
+_WHITESPACE_COLLAPSING_TOKENIZER_JSON = {
+    "version": "1.0",
+    "truncation": None,
+    "padding": None,
+    "added_tokens": [
+        {
+            "id": i,
+            "content": tok,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": True,
+        }
+        for i, tok in enumerate(("[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"))
+    ],
+    "normalizer": {
+        "type": "Sequence",
+        "normalizers": [
+            {
+                "type": "BertNormalizer",
+                "clean_text": True,
+                "handle_chinese_chars": True,
+                "strip_accents": None,
+                "lowercase": False,
+            },
+            {"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "},
+        ],
+    },
+    "pre_tokenizer": {
+        "type": "Metaspace",
+        "replacement": "\u2581",
+        "add_prefix_space": True,
+        "prepend_scheme": "always",
+        "split": True,
+    },
+    "post_processor": None,
+    "decoder": {
+        "type": "Metaspace",
+        "replacement": "\u2581",
+        "add_prefix_space": True,
+        "prepend_scheme": "always",
+        "split": True,
+    },
+    "model": {
+        "type": "WordPiece",
+        "unk_token": "[UNK]",
+        "continuing_subword_prefix": "##",
+        "max_input_chars_per_word": 100,
+        "vocab": {
+            "[PAD]": 0,
+            "[UNK]": 1,
+            "[CLS]": 2,
+            "[SEP]": 3,
+            "[MASK]": 4,
+            "\u2581": 5,
+            "\u2581a": 6,
+            "\u2581b": 7,
+        },
+    },
+}
+
+# A Llama-2 shaped tokenizer.json: it declares a sentencepiece normalizer but no
+# pre_tokenizer, and the loaded LlamaTokenizer has no normalizer.
+_LLAMA_STYLE_TOKENIZER_JSON = {
+    "version": "1.0",
+    "truncation": None,
+    "padding": None,
+    "added_tokens": [
+        {
+            "id": i,
+            "content": tok,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": True,
+        }
+        for i, tok in enumerate(("<unk>", "<s>", "</s>"))
+    ],
+    "normalizer": {
+        "type": "Sequence",
+        "normalizers": [
+            {"type": "Prepend", "prepend": "\u2581"},
+            {"type": "Replace", "pattern": {"String": " "}, "content": "\u2581"},
+        ],
+    },
+    "pre_tokenizer": None,
+    "post_processor": None,
+    "decoder": None,
+    "model": {
+        "type": "BPE",
+        "dropout": None,
+        "unk_token": "<unk>",
+        "continuing_subword_prefix": None,
+        "end_of_word_suffix": None,
+        "fuse_unk": False,
+        "byte_fallback": False,
+        "ignore_merges": False,
+        "vocab": {
+            "<unk>": 0,
+            "<s>": 1,
+            "</s>": 2,
+            "\u2581": 3,
+            "\u2581a": 4,
+            "\u2581b": 5,
+            "\u2581padded": 6,
+            "a": 7,
+            "b": 8,
+            "\u2581\u2581": 9,
+        },
+        "merges": [],
+    },
+}
+
+
+def _write_tokenizer_dir(model_path, tokenizer_json, tokenizer_class):
+    Path(model_path, "tokenizer.json").write_text(json.dumps(tokenizer_json))
+    Path(model_path, "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": tokenizer_class})
+    )
+
+
+class TestFixV5TokenizerComponents(CustomTestCase):
+    def test_restores_normalizer_the_class_dropped(self):
+        """The declared whitespace-collapsing normalizer survives the v5 class rebuild."""
+        from tokenizers import Tokenizer
+
+        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+
+        with tempfile.TemporaryDirectory() as model_path:
+            _write_tokenizer_dir(
+                model_path, _WHITESPACE_COLLAPSING_TOKENIZER_JSON, "BertTokenizer"
+            )
+            declared = Tokenizer.from_file(str(Path(model_path, "tokenizer.json")))
+            self.assertEqual(declared.encode("a  b").ids, [6, 7])
+
+            tokenizer = get_tokenizer(model_path)
+            self.assertEqual(
+                tokenizer("a  b", add_special_tokens=False)["input_ids"], [6, 7]
+            )
+
+    def test_leaves_a_checkpoint_without_a_declared_pre_tokenizer_alone(self):
+        """A tokenizer.json with no pre_tokenizer is left as the class built it."""
+        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+
+        with tempfile.TemporaryDirectory() as model_path:
+            _write_tokenizer_dir(
+                model_path, _LLAMA_STYLE_TOKENIZER_JSON, "LlamaTokenizer"
+            )
+            tokenizer = get_tokenizer(model_path)
+            self.assertIsNone(tokenizer._tokenizer.normalizer)
+            self.assertEqual(
+                type(tokenizer._tokenizer.pre_tokenizer).__name__, "Metaspace"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -824,6 +1134,43 @@ class TestGemma4AttentionOverrides(CustomTestCase):
         )
         text_config.update(text_overrides)
         return Gemma4Config(text_config=text_config)
+
+    def test_text_only_config_preserves_full_and_sliding_attention_shapes(self):
+        config = self._make_config().text_config
+        with tempfile.TemporaryDirectory() as directory:
+            config.save_pretrained(directory)
+            parsed = get_config(directory, trust_remote_code=False)
+
+        self.assertEqual(parsed.head_dim, 256)
+        self.assertEqual(parsed.num_key_value_heads, 4)
+        self.assertEqual(parsed.swa_head_dim, 128)
+        self.assertEqual(parsed.swa_num_key_value_heads, 2)
+        self.assertFalse(parsed.is_heterogeneous)
+
+    def test_gguf_preserves_shared_kv_layers_and_logit_softcap(self):
+        """Preserve the metadata used by the Bolt E4B Q4_K_M checkpoint."""
+        import os
+
+        import gguf
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "gemma4.gguf")
+            writer = gguf.GGUFWriter(path, "gemma4")
+            writer.add_block_count(6)
+            writer.add_embedding_length(64)
+            writer.add_feed_forward_length(128)
+            writer.add_head_count(4)
+            writer.add_head_count_kv(2)
+            writer.add_uint32("gemma4.attention.shared_kv_layers", 2)
+            writer.add_float32("gemma4.final_logit_softcapping", 30.0)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            config = get_config(path, trust_remote_code=False)
+
+        self.assertEqual(config.num_kv_shared_layers, 2)
+        self.assertEqual(config.final_logit_softcapping, 30.0)
 
     def test_unflattenable_per_layer_attribute_is_rejected(self):
         """An attribute the parser does not flatten would otherwise revert to

@@ -9,7 +9,12 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
@@ -18,7 +23,7 @@ from sglang.srt.disaggregation.utils import TransferBackend, prepare_abort
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -27,7 +32,7 @@ from sglang.srt.speculative.spec_sampling_mask import (
 )
 from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _handle_pd_request(
@@ -38,7 +43,6 @@ def _handle_pd_request(
     scheduler.model_config = SimpleNamespace(
         hf_eos_token_id={1}, vocab_size=128, token_id_vocab_size=120
     )
-    scheduler.disaggregation_mode = mode
     scheduler.transfer_backend = backend
     scheduler.disagg_metadata_buffers = SimpleNamespace(
         enable_sampling_mask=enable_sampling_mask
@@ -98,6 +102,7 @@ def _handle_pd_request(
     if isinstance(req, MagicMock):
         req.kv.holds_kv = req.kv.holds_mamba = False
     with (
+        get_disagg().override(disaggregation_mode=mode.value),
         patch(
             "sglang.srt.managers.scheduler.BeamCoordinator.request_beam_width",
             return_value=1,
@@ -113,9 +118,7 @@ def _handle_pd_request(
 
 class TestSchedulerSamplingMaskValidation(CustomTestCase):
     def setUp(self):
-        override = get_context().override_server_args(tp_size=1)
-        override.install()
-        self.addCleanup(override.restore)
+        enter_scope(self, published_topology())
 
     def test_decode_sampling_mask_requires_a_real_prefill_source(self):
         """Zero output must not bypass backend and peer checks before queueing."""
@@ -275,6 +278,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
 
     def test_rejected_streaming_turn_leaves_session_idle(self):
         """A turn rejected after `create_req` must not wedge its streaming session."""
+        enter_scope(self, published_topology())
         for name in ("sampling_mask", "dllm"):
             with self.subTest(rejection=name):
                 scheduler = Scheduler.__new__(Scheduler)
@@ -282,7 +286,6 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 scheduler.model_config = SimpleNamespace(
                     hf_eos_token_id={1}, vocab_size=128, token_id_vocab_size=128
                 )
-                scheduler.disaggregation_mode = DisaggregationMode.NULL
                 scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
                 scheduler.tokenizer = None
                 scheduler.dllm_config = None
@@ -329,6 +332,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                         offset=None,
                         replace=False,
                         drop_previous_output=False,
+                        share_history=None,
                     ),
                     # The default top_k is invalid together with a sampling mask.
                     sampling_params=SamplingParams(max_new_tokens=8),

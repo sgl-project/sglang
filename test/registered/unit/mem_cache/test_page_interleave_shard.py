@@ -41,6 +41,9 @@ Pins the pure arithmetic that rotated owner-classed allocation hangs on:
    owner-classed host slots, the per-rank narrowing of a transfer, an N-rank
    backup -> evict -> load-back round trip, and the layer-load waits.
 
+10. HiCache storage: rank-free keys, each rank reading and writing only its
+    own pages, and prefetched chains stamped with a rotation base.
+
 The real MLA/MHA/MTP gathers (multicast and NCCL) and their fallbacks live in
 ``test_page_interleave_gather_multi_gpu.py``; ``MulticastAllGather`` itself is
 checked against NCCL in
@@ -52,10 +55,13 @@ import ctypes
 import gc
 import math
 import shutil
+import tempfile
+import threading
 import unittest
 import unittest.mock
 from array import array
 from contextlib import contextmanager, nullcontext
+from itertools import product
 from types import SimpleNamespace
 
 import numpy as np
@@ -68,6 +74,8 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     allocate_symmetric_buffer,
 )
 from sglang.srt.environ import envs
+from sglang.srt.managers import cache_controller as cache_controller_module
+from sglang.srt.managers.cache_controller import HiCacheController
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache import page_interleave
 from sglang.srt.mem_cache.allocator.page_interleave import (
@@ -82,7 +90,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import _evict_until_allocatable
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import (
+    PoolName,
+    PoolTransfer,
+)
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
@@ -107,11 +118,14 @@ from sglang.srt.mem_cache.page_interleave_pool import (
     _symmetric_scratch_layout,
 )
 from sglang.srt.mem_cache.pool_host import PoolEntry
+from sglang.srt.mem_cache.pool_host.base import HostKVCache
+from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.page_interleave import (
     PageInterleaveHostPool,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.storage import StorageBackendFactory
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_parallel
@@ -121,7 +135,7 @@ from sglang.test.mem_cache_utils import finish_req
 from sglang.test.test_utils import CustomTestCase, enter_scope
 from sglang.test.tree_slots import tree_slots_of
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 N = 4  # shard size
 PS = 16  # physical page size
@@ -311,23 +325,23 @@ class TestSymmetricBufferFailureCleanup(CustomTestCase):
             comm.nccl.ncclMemFree.assert_called_once_with(1234)
 
 
-def _make_spec(shard_rank=0, max_prefix_groups=64, chunk_pages=32):
+def _make_spec(shard_rank=0, max_prefix_groups=64, chunk_pages=32, *, shard_size=N):
     return PageShardSpec(
         shard_rank=shard_rank,
-        shard_size=N,
+        shard_size=shard_size,
         page_size=PS,
-        max_prefix_tokens=max_prefix_groups * GS,
+        max_prefix_tokens=max_prefix_groups * shard_size * PS,
         chunk_tokens=chunk_pages * PS,
     )
 
 
-def _make_allocator(pages_per_rank=32, need_sort=False):
+def _make_allocator(pages_per_rank=32, need_sort=False, device="cpu"):
     return PageInterleavePoolAllocator(
         size=pages_per_rank * PS,  # physical token slots of one rank
         physical_page_size=PS,
         shard_size=N,
         dtype=torch.bfloat16,
-        device="cpu",
+        device=device,
         kvcache=None,
         need_sort=need_sort,
     )
@@ -645,6 +659,226 @@ class TestClassedAllocator(CustomTestCase):
         self.assertEqual(len(torch.unique(free_pages)), free_pages.numel())
         alloc.debug_check_classes()
 
+    @staticmethod
+    def _class_page_sets(alloc):
+        return [
+            sorted(
+                torch.cat((alloc.class_free_pages[r], *alloc.class_staged_pages[r]))
+                .cpu()
+                .tolist()
+            )
+            for r in range(N)
+        ]
+
+    def test_rotation_base_free_matches_loc_owners(self):
+        """The row's host rotation base types every freed page's owner, so the
+        sync-free split frees exactly the pages, per class, that the
+        loc-derived split would: aligned and mid-page tails, runs shorter and
+        longer than one rotation, alone or grouped."""
+        cases = [
+            (0, 6 * PS),
+            (2 * PS, 9 * PS + 3),
+            (PS, 2 * PS),
+            (3 * PS, 3 * PS + 9),
+            (4 * PS, 11 * PS),
+        ]
+        for need_sort, grouped, (start, end) in product(
+            (False, True), (False, True), cases
+        ):
+            with self.subTest(
+                need_sort=need_sort, grouped=grouped, start=start, end=end
+            ):
+                typed, reference = (
+                    _make_allocator(need_sort=need_sort) for _ in range(2)
+                )
+                typed_row, reference_row = (
+                    _alloc_extend(alloc, 0, 11 * PS, rotation_base=3)
+                    for alloc in (typed, reference)
+                )
+                real_free_pages = typed._free_pages
+
+                def typed_only(pages, start_class=None):
+                    assert start_class is not None, "loc-derived owners"
+                    return real_free_pages(pages, start_class)
+
+                with unittest.mock.patch.object(
+                    typed, "_free_pages", side_effect=typed_only
+                ):
+                    if grouped:
+                        typed.free_group_begin()
+                    typed.free_segment(
+                        typed_row[start:end], start_pos=start, rotation_base=3
+                    )
+                    if grouped:
+                        typed.free_group_end()
+                reference.free_segment(reference_row[start:end], start_pos=start)
+                typed.debug_check_classes()
+                self.assertEqual(
+                    typed.class_free_page_counts(), reference.class_free_page_counts()
+                )
+                self.assertEqual(
+                    self._class_page_sets(typed), self._class_page_sets(reference)
+                )
+
+    def test_grouped_rotation_base_frees_hold_until_group_end(self):
+        for need_sort in (False, True):
+            with self.subTest(need_sort=need_sort):
+                alloc = _make_allocator(need_sort=need_sort)
+                row = _alloc_extend(alloc, 0, 6 * PS, rotation_base=1)
+                other = _alloc_extend(alloc, 0, 3 * PS + 5, rotation_base=2)
+                untyped = _alloc_extend(alloc, 0, 2 * PS, rotation_base=0)
+                before = alloc.class_free_page_counts()
+                alloc.free_group_begin()
+                alloc.free_segments(
+                    [(row[: 2 * PS], 0), (row[2 * PS :], 2 * PS)], rotation_base=1
+                )
+                alloc.free_segment(other, start_pos=0, rotation_base=2)
+                alloc.free_segment(untyped, start_pos=0)
+                self.assertEqual(alloc.class_free_page_counts(), before)
+                # The pages were taken at the call: rewriting the rows is safe.
+                for t in (row, other, untyped):
+                    t.zero_()
+                alloc.free_group_end()
+                self.assertEqual(alloc.class_free_page_counts(), [32] * N)
+                free_pages = alloc.get_all_free_pages()
+                self.assertEqual(len(torch.unique(free_pages)), free_pages.numel())
+                alloc.debug_check_classes()
+
+    def test_stale_rotation_base_fails_loud_in_debug(self):
+        alloc = _make_allocator()
+        alloc.debug_mode = True
+        row = _alloc_extend(alloc, 0, 2 * PS, rotation_base=2)
+        with self.assertRaisesRegex(AssertionError, "another owner"):
+            alloc.free_segment(row, start_pos=0, rotation_base=3)
+
+
+class TestReleaseByRotationBase(CustomTestCase):
+    """Request releases pass the row's host rotation base down to the sharded
+    allocator, so freeing the row's own pages reads nothing back."""
+
+    def _tree(self, device="cpu"):
+        allocator = _make_allocator(pages_per_rank=8, device=device)
+        req_pool = ReqToTokenPool(
+            size=8, row_width=256, device=device, enable_memory_saver=False
+        )
+        tree = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=req_pool,
+                token_to_kv_pool_allocator=allocator,
+                page_size=PS,
+                eviction_policy="lru",
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+                tree_core_backend="python",
+            )
+        )
+        return tree, allocator
+
+    def _row(self, tree, allocator, n, base):
+        req = _GraftReq(range(n))
+        req.kv_rotation_base = base
+        tree.req_to_token_pool.req_to_token[0, :n] = _alloc_extend(
+            allocator, 0, n, rotation_base=base
+        )
+        return req
+
+    def test_free_kv_row_types_pages_by_the_rotation_base(self):
+        tree, allocator = self._tree()
+        n = 3 * PS + 5
+        req = self._row(tree, allocator, n, base=2)
+        real_free_pages = allocator._free_pages
+        start_classes = []
+
+        def spy(pages, start_class=None):
+            start_classes.append(start_class)
+            return real_free_pages(pages, start_class)
+
+        with unittest.mock.patch.object(allocator, "_free_pages", side_effect=spy):
+            tree.free_kv_row(req.kv, [(PS, n)], rotation_base=req.kv_rotation_base)
+        # Position-page 1 of a base-2 chain is owned by class 3.
+        self.assertEqual(start_classes, [3])
+        # Page 0 (class 2) is still held; pages 1-3 are back with classes 3, 0, 1.
+        self.assertEqual(allocator.class_free_page_counts(), [8, 8, 7, 8])
+        allocator.debug_check_classes()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+    def test_free_kv_row_issues_no_host_sync(self):
+        tree, allocator = self._tree("cuda")
+        n = 3 * PS + 5
+        req = self._row(tree, allocator, n, base=1)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            tree.free_kv_row(req.kv, [(0, n)], rotation_base=req.kv_rotation_base)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        self.assertEqual(allocator.class_free_page_counts(), [8] * N)
+        allocator.debug_check_classes()
+
+    def test_release_rejects_a_base_out_of_sync_with_last_node(self):
+        from sglang.srt.mem_cache.common import release_kv_cache
+
+        tree, allocator = self._tree()
+        tokens = list(range(2 * PS))
+        _insert(
+            tree,
+            tokens,
+            rotation_base=1,
+            value=_alloc_extend(allocator, 0, len(tokens), rotation_base=1),
+        )
+        matched = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
+        req = _GraftReq(tokens + [7] * 4)
+        req.last_node = matched.last_device_node
+        req.kv_rotation_base = 2
+        req.kv.set_row_len(len(req.fill_ids))
+        req.owned_kv_len = lambda: len(req.fill_ids)
+        req.skip_radix_cache_insert = False
+        with self.assertRaisesRegex(AssertionError, "out of sync"):
+            release_kv_cache(req, tree, checkpoint=False)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+class TestRotationBaseFreeNoHostSync(CustomTestCase):
+    """A host sync in the free path waits on the scheduler stream, which may
+    be queued behind an in-flight forward; with the row's rotation base the
+    free reads nothing back from the device."""
+
+    @contextmanager
+    def _sync_debug_error(self):
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            yield
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+
+    def _row(self, need_sort):
+        alloc = _make_allocator(need_sort=need_sort, device="cuda")
+        row = _alloc_extend(alloc, 0, 7 * PS + 3, rotation_base=2)
+        torch.cuda.synchronize()
+        return alloc, row
+
+    def test_rotation_base_free_issues_no_host_sync(self):
+        for need_sort, grouped in product((False, True), (False, True)):
+            with self.subTest(need_sort=need_sort, grouped=grouped):
+                alloc, row = self._row(need_sort)
+                with self._sync_debug_error():
+                    if grouped:
+                        alloc.free_group_begin()
+                    alloc.free_segments(
+                        [(row[: 3 * PS], 0), (row[3 * PS :], 3 * PS)],
+                        rotation_base=2,
+                    )
+                    if grouped:
+                        alloc.free_group_end()
+                self.assertEqual(alloc.class_free_page_counts(), [32] * N)
+                alloc.debug_check_classes()
+
+    def test_loc_derived_free_syncs(self):
+        # Control: the check above catches the sync of the untyped path.
+        alloc, row = self._row(need_sort=False)
+        with self.assertRaises(RuntimeError), self._sync_debug_error():
+            alloc.free_segment(row, start_pos=0)
+
 
 class TestEvictUntilAllocatable(CustomTestCase):
     """The evict-then-allocate contract under min-class accounting: one
@@ -878,7 +1112,9 @@ class _GraftReq:
         self.output_ids = array("q", [])
         self.kv = ReqKvInfo(req_pool_idx=req_pool_idx)
         self.extra_key = None
+        self.bidir_prefix_len = -1
         self.cache_salt = None
+        self.media_prefix_identity = None
         self._user_cache_salt = None
         self.prefix_len = 0
         self.last_node = None
@@ -928,13 +1164,13 @@ class TestRotationGraftDecline(_TreeCoreBackendCase):
         real_free_segments = allocator.free_segments
         real_free_segment = allocator.free_segment
 
-        def spy_segments(segments):
+        def spy_segments(segments, **kwargs):
             freed.extend(torch.as_tensor(seg).clone() for seg, _start in segments)
-            return real_free_segments(segments)
+            return real_free_segments(segments, **kwargs)
 
-        def spy_segment(free_index, start_pos):
+        def spy_segment(free_index, start_pos, **kwargs):
             freed.append(torch.as_tensor(free_index).clone())
-            return real_free_segment(free_index, start_pos=start_pos)
+            return real_free_segment(free_index, start_pos=start_pos, **kwargs)
 
         allocator.free_segments = spy_segments
         allocator.free_segment = spy_segment
@@ -1483,20 +1719,39 @@ class TestShardSendFilter(CustomTestCase):
 # ---- HiCache host offload ------------------------------------------------------
 
 
-def _host_pool(shard_rank, device_pages=32):
-    """A real MLA host pool (CPU, unpinned) striped for ``shard_rank``."""
-    device_pool = MLATokenToKVPool(
+def _host_pool(
+    shard_rank, device_pages=32, *, shard_size=N, layout="layer_first", is_mla=True
+):
+    """A real host pool (CPU, unpinned) striped for the given rank."""
+    device_args = dict(
         size=device_pages * PS,
         page_size=PS,
         dtype=torch.float16,
-        kv_lora_rank=8,
-        qk_rope_head_dim=4,
         layer_num=2,
         start_layer=0,
         end_layer=2,
         device="cpu",
         enable_memory_saver=False,
     )
+    if is_mla:
+        device_pool = MLATokenToKVPool(
+            **device_args,
+            kv_lora_rank=8,
+            qk_rope_head_dim=8 if layout == "page_unified" else 4,
+        )
+        host_pool_type = MLATokenToKVPoolHost
+        host_args = {"target_layer_num": device_pool.layer_num}
+    else:
+        device_pool = MHATokenToKVPool(
+            **device_args,
+            head_num=2,
+            head_dim=8,
+            enable_alt_stream=False,
+            kv_cache_layout="nhd",
+        )
+        host_pool_type = MHATokenToKVPoolHost
+        host_args = {"head_group_num": 2}
+
     # These tiny CPU fixtures test ownership, not the machine's free-RAM budget.
     with (
         unittest.mock.patch(
@@ -1507,23 +1762,25 @@ def _host_pool(shard_rank, device_pages=32):
             "sglang.srt.mem_cache.pool_host.common.alloc_mmap",
             side_effect=lambda dims, dtype: torch.empty(dims, dtype=dtype),
         ),
+        unittest.mock.patch.object(HostKVCache, "_init_page_unified_staging"),
     ):
-        host_pool = MLATokenToKVPoolHost(
+        host_pool = host_pool_type(
             device_pool.get_device_pool_infos()[0].buffer_info,
             host_to_device_ratio=2.0,
             host_size=0,
             page_size=PS,
-            layout="layer_first",
+            layout=layout,
             pin_memory=False,
             device="cpu",
             device_capacity_tokens=device_pool.size,
             start_layer=device_pool.start_layer,
             end_layer=device_pool.end_layer,
-            target_layer_num=device_pool.layer_num,
+            **host_args,
         )
 
     return PageInterleaveHostPool(
-        host_pool, PageInterleavePlacement(_make_spec(shard_rank=shard_rank))
+        host_pool,
+        PageInterleavePlacement(_make_spec(shard_rank, shard_size=shard_size)),
     )
 
 
@@ -1656,6 +1913,477 @@ class TestOwnedRows(CustomTestCase):
         self.assertTrue(torch.equal(h_rows, expected[0]))
         self.assertTrue(torch.equal(d_rows, expected[1]))
         self.assertEqual(h_rows.numel(), PS)  # classes 0,1,2,3,0,1: one 2
+
+
+class TestShardedStorageAttach(CustomTestCase):
+    def _controller(
+        self,
+        rank,
+        host_memory_mode="cache",
+        *,
+        sidecar=False,
+        is_mla=True,
+        shard_size=2,
+        layout="page_unified",
+        sharded=True,
+    ):
+        pool = _host_pool(
+            rank, device_pages=2, shard_size=shard_size, layout=layout, is_mla=is_mla
+        )
+        if not sharded:
+            pool = pool.host_pool
+        controller = object.__new__(HiCacheController)
+        controller.mem_pool_host = pool
+        if sidecar:
+            controller.mem_pool_host = SimpleNamespace(
+                entries=[
+                    SimpleNamespace(name=PoolName.KV, host_pool=pool),
+                    SimpleNamespace(name=PoolName.INDEXER, host_pool=object()),
+                ]
+            )
+        controller.storage_host_pool = pool
+        device_pool_type = MLATokenToKVPool if is_mla else MHATokenToKVPool
+        controller.mem_pool_device = object.__new__(device_pool_type)
+        controller.mem_pool_device.dtype = pool.dtype
+        controller.page_size = PS
+        controller.host_memory_mode = host_memory_mode
+        controller.enable_storage = False
+        controller.enable_storage_metrics = False
+        controller.storage_stop_event = threading.Event()
+        controller._stop_storage_threads = unittest.mock.Mock()
+        controller._create_sync_groups = unittest.mock.Mock(return_value=[])
+        controller._start_storage_threads = unittest.mock.Mock()
+        return controller
+
+    def _attach(
+        self,
+        controller,
+        rank=0,
+        storage_backend="file",
+        *,
+        key_scheme="unified",
+        extra_config=None,
+        cp_rank=0,
+        cp_size=1,
+        attn_tp_size=2,
+    ):
+        parallel = SimpleNamespace(
+            tp_rank=cp_rank * attn_tp_size + rank,
+            tp_size=cp_size * attn_tp_size,
+            pp_rank=0,
+            pp_size=1,
+            attn_tp_rank=rank,
+            attn_tp_size=attn_tp_size,
+            attn_dcp_size=1,
+            attn_dcp_rank=0,
+        )
+        controller.get_attn_cp_rank_and_size = lambda: (cp_rank, cp_size)
+        with (
+            unittest.mock.patch.object(
+                cache_controller_module, "get_parallel", return_value=parallel
+            ),
+            unittest.mock.patch.object(
+                cache_controller_module, "is_dp_attention_enabled", return_value=False
+            ),
+            unittest.mock.patch.object(
+                cache_controller_module,
+                "get_memory",
+                return_value=SimpleNamespace(
+                    hicache_storage_key_scheme=key_scheme,
+                    hicache_storage_head_partition=1,
+                    hicache_storage_layer_partition=1,
+                ),
+            ),
+        ):
+            controller.attach_storage_backend(
+                storage_backend=storage_backend,
+                prefetch_threshold=PS,
+                model_name="model",
+                storage_backend_extra_config=dict(extra_config or {}),
+            )
+
+    def test_attach_rejects_unsupported_storage_before_creating_a_backend(self):
+        for backend, mode, layout, key_scheme, error, message in (
+            (
+                "dynamic",
+                "cache",
+                "layer_first",
+                "rank-suffix",
+                ValueError,
+                "dynamic",
+            ),
+            (
+                "fast_file",
+                "cache",
+                "page_unified",
+                "unified",
+                NotImplementedError,
+                "fast_file",
+            ),
+            (
+                "file",
+                "buffer_only",
+                "page_unified",
+                "unified",
+                ValueError,
+                "host-memory-mode cache",
+            ),
+            (
+                "file",
+                "cache",
+                "layer_first",
+                "rank-suffix",
+                ValueError,
+                "key-scheme unified",
+            ),
+            (
+                "file",
+                "cache",
+                "layer_first",
+                "unified",
+                NotImplementedError,
+                "single page_unified KV pool",
+            ),
+        ):
+            with (
+                self.subTest(
+                    backend=backend,
+                    mode=mode,
+                    layout=layout,
+                    key_scheme=key_scheme,
+                ),
+                unittest.mock.patch.object(
+                    StorageBackendFactory, "create_backend"
+                ) as create_backend,
+                self.assertRaisesRegex(error, message),
+            ):
+                self._attach(
+                    self._controller(0, mode, layout=layout),
+                    storage_backend=backend,
+                    key_scheme=key_scheme,
+                )
+            create_backend.assert_not_called()
+
+    def test_writer_election(self):
+        topologies = (
+            (True, 1, {0, 1}),
+            (True, 2, {0, 2}),
+            (False, 2, {0, 1, 2, 3}),
+        )
+        for backend, (is_mla, cp_size, writers) in product(
+            ("file", "mooncake"), topologies
+        ):
+            for cp_rank, tp_rank in product(range(cp_size), range(2)):
+                with (
+                    self.subTest(
+                        backend=backend,
+                        is_mla=is_mla,
+                        cp_rank=cp_rank,
+                        tp_rank=tp_rank,
+                    ),
+                    unittest.mock.patch.object(StorageBackendFactory, "create_backend"),
+                ):
+                    owner = cp_rank if cp_size > 1 else tp_rank
+                    controller = self._controller(owner, is_mla=is_mla)
+                    self._attach(
+                        controller,
+                        tp_rank,
+                        cp_rank=cp_rank,
+                        cp_size=cp_size,
+                        storage_backend=backend,
+                    )
+                    config = controller.storage_config
+                    self.assertTrue(config.kv_sharded_store)
+                    self.assertEqual(config.model_name, "model-dtype_float16")
+                    self.assertEqual(
+                        config.is_storage_writer, cp_rank * 2 + tp_rank in writers
+                    )
+                    chunk_count = 2 if is_mla else 4
+                    self.assertEqual(len(config.unified_suffixes), chunk_count)
+                    self.assertEqual(len(config.unified_chunk_spans), chunk_count)
+
+    def test_mooncake_sharded_and_unsharded_use_the_same_unified_keys(self):
+        sharded = self._controller(1, is_mla=False)
+        unsharded = self._controller(0, is_mla=False, sharded=False)
+        with unittest.mock.patch.object(StorageBackendFactory, "create_backend"):
+            self._attach(sharded, 1, storage_backend="mooncake", cp_rank=1, cp_size=2)
+            self._attach(unsharded, 1, storage_backend="mooncake")
+        source = sharded.storage_config
+        reader = unsharded.storage_config
+        self.assertNotEqual(source.tp_rank, reader.tp_rank)
+        self.assertEqual(source.model_name, reader.model_name)
+        self.assertEqual(source.unified_suffixes, reader.unified_suffixes)
+        self.assertEqual(source.unified_chunk_spans, reader.unified_chunk_spans)
+
+    def _check_owner_rotation(self, is_mla):
+        cp_size = 1 if is_mla else 2
+        keys = ["page-0", "page-1"]
+        operation = SimpleNamespace(request_id="test", is_terminated=lambda: False)
+        controllers = {}
+        expected = {}
+        extra_config = {"max_size": 0, "min_free_space": 0}
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(directory),
+        ):
+            for cp_rank, tp_rank in product(range(cp_size), range(2)):
+                owner = tp_rank if is_mla else cp_rank
+                head = 0 if is_mla else tp_rank
+                controller = self._controller(owner, is_mla=is_mla)
+                self._attach(
+                    controller,
+                    tp_rank,
+                    cp_rank=cp_rank,
+                    cp_size=cp_size,
+                    extra_config=extra_config,
+                )
+                self.assertFalse(controller.backup_skip)
+                pool = controller.storage_host_pool
+                source = pool.alloc(len(keys) * PS, start_owner=0)
+                row = pool.placement.local_index(source[owner * PS])
+                page = torch.full_like(
+                    pool.get_dummy_flat_data_page(), 10 * head + owner + 1
+                )
+                pool.set_from_flat_data_page(row, page)
+                self.assertTrue(controller.page_set_func(keys, source))
+                pool.free(source)
+                pool.kv_buffer.zero_()
+                controllers[head, owner] = controller
+                expected[head, owner] = page
+
+            for (head, owner), controller in controllers.items():
+                pool = controller.storage_host_pool
+                target = pool.alloc(len(keys) * PS, start_owner=1)
+                self.assertEqual(
+                    controller.storage_backend.batch_exists(keys), len(keys)
+                )
+                self.assertEqual(
+                    controller.page_get_func(operation, keys, target), len(keys)
+                )
+                position = (owner - 1) % len(keys)
+                row = pool.placement.local_index(target[position * PS])
+                torch.testing.assert_close(
+                    pool.get_data_page(row), expected[head, position]
+                )
+                missing_keys = keys.copy()
+                missing_keys[position] = "missing-page"
+                self.assertEqual(
+                    controller.page_get_func(operation, missing_keys, target), position
+                )
+
+            reader = self._controller(0, is_mla=is_mla, sharded=False)
+            self._attach(
+                reader, attn_tp_size=1 if is_mla else 2, extra_config=extra_config
+            )
+            pool = reader.storage_host_pool
+            rows = pool.alloc(len(keys) * PS)
+            self.assertEqual(reader.page_get_func(operation, keys, rows), len(keys))
+            for position, row in enumerate(rows[::PS]):
+                torch.testing.assert_close(
+                    pool.get_data_page(row), expected[0, position]
+                )
+
+    def test_file_reads_plain_tp_mla_pages_after_owner_rotation(self):
+        self._check_owner_rotation(is_mla=True)
+
+    def test_file_reads_gqa_head_partitions_after_cp_owner_rotation(self):
+        self._check_owner_rotation(is_mla=False)
+
+    def test_attach_rejects_sidecars_before_creating_a_backend(self):
+        for backend in ("file", "mooncake"):
+            with (
+                self.subTest(backend=backend),
+                unittest.mock.patch.object(
+                    StorageBackendFactory, "create_backend"
+                ) as create_backend,
+                self.assertRaisesRegex(
+                    NotImplementedError, "composite and sidecar pools"
+                ),
+            ):
+                self._attach(self._controller(0, sidecar=True), storage_backend=backend)
+            create_backend.assert_not_called()
+
+    def test_mooncake_attach_rejects_unsupported_configs_before_creating_backend(self):
+        for controller_args, attach_args, error, message in (
+            (
+                {"host_memory_mode": "buffer_only"},
+                {},
+                ValueError,
+                "host-memory-mode cache",
+            ),
+            (
+                {"layout": "page_first"},
+                {"key_scheme": "rank-suffix"},
+                ValueError,
+                "key-scheme unified",
+            ),
+            ({}, {"extra_config": {"tp_lcm_size": 8}}, ValueError, "tp_lcm_size"),
+            (
+                {"layout": "page_first", "is_mla": False},
+                {},
+                NotImplementedError,
+                "single page_unified KV pool",
+            ),
+        ):
+            with (
+                self.subTest(controller_args=controller_args, attach_args=attach_args),
+                unittest.mock.patch.object(
+                    StorageBackendFactory, "create_backend"
+                ) as create_backend,
+                self.assertRaisesRegex(error, message),
+            ):
+                self._attach(
+                    self._controller(0, **controller_args),
+                    storage_backend="mooncake",
+                    **attach_args,
+                )
+            create_backend.assert_not_called()
+
+    def test_mooncake_prefetch_acknowledges_all_batches_after_failure_or_cancel(self):
+        page_count = 6
+        for failure, prefix in (("read", PS), ("cancel", 2 * PS)):
+            with (
+                self.subTest(failure=failure),
+                unittest.mock.patch.object(
+                    cache_controller_module, "STORAGE_BATCH_SIZE", 2
+                ),
+                unittest.mock.patch.object(StorageBackendFactory, "create_backend"),
+            ):
+                streams = []
+                for rank in range(N):
+                    controller = self._controller(rank, shard_size=N)
+                    self._attach(
+                        controller,
+                        rank,
+                        attn_tp_size=N,
+                        storage_backend="mooncake",
+                    )
+                    rows = controller.storage_host_pool.alloc(
+                        page_count * PS, start_owner=1
+                    )
+                    controller.storage_backend.batch_get_v1.side_effect = (
+                        IOError("failed read")
+                        if failure == "read" and rank == 2
+                        else lambda keys, *args: [True] * len(keys)
+                    )
+                    acks = []
+                    controller.prefetch_sync_queue = SimpleNamespace(put=acks.append)
+                    operation = SimpleNamespace(
+                        request_id="request",
+                        prefix_keys=None,
+                        hash_value=[f"k{i}" for i in range(page_count)],
+                        host_indices=rows,
+                        is_terminated=(
+                            unittest.mock.Mock(side_effect=[False, True])
+                            if failure == "cancel" and rank == 2
+                            else lambda: False
+                        ),
+                    )
+                    controller._page_transfer(operation)
+                    streams.append([ack.completed_tokens for ack in acks])
+                self.assertEqual([len(stream) for stream in streams], [3] * N)
+                self.assertEqual([min(acks) for acks in zip(*streams)], [prefix] * 3)
+
+    def test_mooncake_write_exception_is_reported_as_failure(self):
+        controller = self._controller(1)
+        with unittest.mock.patch.object(StorageBackendFactory, "create_backend"):
+            self._attach(controller, 1, storage_backend="mooncake")
+        controller.storage_backend.batch_set_v1.side_effect = IOError("failed write")
+        rows = controller.storage_host_pool.alloc(PS, start_owner=1)
+        self.assertFalse(controller.page_set_func(["page"], rows))
+
+    def test_registered_backend_keeps_its_storage_config_and_io(self):
+        controller = self._controller(
+            1, host_memory_mode="buffer_only", layout="layer_first"
+        )
+        pool = controller.storage_host_pool
+        pool.host_pool.storage_format_tag = "external-format"
+        with (
+            unittest.mock.patch(
+                "sglang.srt.arg_groups.kv_shard_hook._KV_SHARD_STORAGE_BACKENDS",
+                {"file", "mooncake", "dynamic"},
+            ),
+            unittest.mock.patch.object(
+                StorageBackendFactory, "create_backend"
+            ) as create_backend,
+        ):
+            self._attach(
+                controller, 1, storage_backend="dynamic", key_scheme="rank-suffix"
+            )
+
+        config = controller.storage_config
+        create_backend.assert_called_once_with("dynamic", config, pool)
+        self.assertEqual(config.model_name, "model-external-format-dtype_float16")
+        self.assertFalse(config.kv_sharded_store)
+        self.assertTrue(controller.backup_skip)
+        self.assertEqual(controller.page_get_func, controller._generic_page_get)
+        self.assertEqual(controller.page_set_func, controller._generic_page_set)
+
+
+@parameterized_class(("tree_core_backend",), [("python",), ("rust",)])
+class TestPrefetchRotation(_TreeCoreBackendCase):
+    """An L3 prefetch lands host-only nodes: their host pages are drawn in the
+    chain's owner phase and the nodes carry the chain's rotation base."""
+
+    def test_root_prefetch_adopts_a_chain_or_seeds_a_new_one(self):
+        """A root-anchored prefetch whose prefix a chain took since issue must
+        draw that chain's base, or insert_host declines the whole read."""
+        tree = _unified_tree()
+        _insert(tree, list(range(8)), rotation_base=1)
+        allocator = _make_allocator()
+        allocator.alloc_cyclic(start_class=0, need_size=3 * PS)  # classes 0,1,2 used
+        cache = SimpleNamespace(
+            token_to_kv_pool_allocator=allocator,
+            tree_core=tree.tree_core,
+            _uses_sharded_storage=lambda: True,
+        )
+        root = tree.tree_core.root_node_handle()
+        anchor = tree.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", list(range(8)))))
+        ).last_device_node
+
+        def base_of(node, tokens):
+            key = RadixKey(array("q", tokens))
+            return UnifiedRadixCache._prefetch_rotation_base(cache, node, key)
+
+        self.assertEqual(base_of(root, list(range(4)) + [7] * 8), 1)  # adopted
+        self.assertEqual(base_of(root, [9] * 8), 3)  # least-full class
+        self.assertEqual(base_of(anchor, [9] * 8), 1)  # the anchor chain's base
+
+    def test_insert_host_stamps_and_declines_a_cross_base_graft(self):
+        tree = _unified_tree()
+        core = tree.tree_core
+        root = core.root_node_handle()
+        existing = _insert(tree, list(range(8)), rotation_base=1).last_device_node
+
+        def host(tokens):
+            return torch.arange(len(tokens), dtype=torch.int64)
+
+        tokens = list(range(100, 108))
+        result = core.insert_host(
+            root,
+            RadixKey(array("q", tokens)),
+            host(tokens),
+            ["a", "b"],
+            rotation_base=2,
+        )
+        self.assertEqual(core.rotation_base_of(result.inserted_host_node), 2)
+
+        # Same first page as the base-1 chain, other base: declined untouched.
+        sizes_before = core.total_size()
+        tokens = list(range(4)) + [7, 7, 7, 7]
+        result = core.insert_host(
+            root,
+            RadixKey(array("q", tokens)),
+            host(tokens),
+            ["c", "d"],
+            rotation_base=3,
+        )
+        self.assertTrue(result.host_insert_dropped)
+        self.assertEqual(result.prefix_len, 0)
+        self.assertEqual(_match_len(tree, list(range(8))), 8)
+        self.assertEqual(core.rotation_phase_of(existing), 1)
+        self.assertEqual(core.total_size(), sizes_before)
 
 
 class TestOwnerMatchedLoadBack(CustomTestCase):
