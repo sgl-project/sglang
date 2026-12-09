@@ -117,30 +117,26 @@ class TestDSAIndexerHip(CustomTestCase):
         table = table.view(rows, pages).int()
         q = torch.randn(rows, HEADS, HEAD_DIM, generator=gen, device="cuda")
         q = q.to(torch.float8_e4m3fn)
-        w = torch.randn(rows, HEADS, generator=gen, device="cuda")
-        out = []
-        for knobs in ({}, grid):
-            sched = dsa_indexer_hip.paged_logits_persistent_schedule(
-                SimpleNamespace(), 0, lens, pages * PAGE, **knobs
+        weights = torch.randn(rows, HEADS, generator=gen, device="cuda")
+
+        def paged_logits(chunk_k=None, waves_per_eu=None):
+            schedule = dsa_indexer_hip.paged_logits_persistent_schedule(
+                SimpleNamespace(), 0, lens, pages * PAGE, chunk_k, waves_per_eu
             )
-            out.append(
-                aiter_paged_mqa_logits(
-                    q,
-                    cache,
-                    w,
-                    lens,
-                    table,
-                    pages * PAGE,
-                    preshuffle=True,
-                    kv_block_size=PAGE,
-                    persistent_schedule=sched,
-                    **knobs,
-                )  # fmt: skip
+            return aiter_paged_mqa_logits(
+                q, cache, weights, lens, table, pages * PAGE, preshuffle=True,
+                kv_block_size=PAGE, persistent_schedule=schedule, chunk_k=chunk_k,
+                waves_per_eu=waves_per_eu,
+            )  # fmt: skip
+
+        ref = paged_logits().view(torch.int32)
+        got = paged_logits(**grid).view(torch.int32)
+        for row in range(rows):
+            row_len = int(lens[row])
+            self.assertTrue(
+                torch.equal(got[row, :row_len], ref[row, :row_len]),
+                f"row {row} of length {row_len}",
             )
-        for r in range(rows):
-            n = int(lens[r])
-            got, ref = out[1][r, :n].view(torch.int32), out[0][r, :n].view(torch.int32)
-            self.assertTrue(torch.equal(got, ref), f"row {r} of length {n}")
 
 
 def _exact_linear(x, weight):
