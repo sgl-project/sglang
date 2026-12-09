@@ -1209,6 +1209,23 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
         super().__init__(quant_config=None)
         self.matmul = GroupedMatmul()
 
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        # In-place weight reloads (e.g. RL weight updates from frameworks
+        # such as slime) write ND-linear bytes into the existing w13/w2
+        # storage. If that storage is currently tagged FRACTAL_NZ (set by
+        # process_weights_after_loading), restore the tag to ND first:
+        # MoE kernels would otherwise interpret the new bytes with the NZ
+        # layout and every expert weight would be corrupted. The post-update
+        # process_weights_after_loading re-packs the weights to NZ again.
+        from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
+
+        for prefix in ("w13", "w2"):
+            weight = getattr(layer, f"{prefix}_weight", None)
+            if weight is not None:
+                weight.data = torch.ops.npu.npu_format_cast(
+                    weight.data, NPUACLFormat.ACL_FORMAT_ND.value
+                )
+
     def process_weights_after_loading(
         self, layer: torch.nn.Module, weight_prefix: str
     ) -> None:
