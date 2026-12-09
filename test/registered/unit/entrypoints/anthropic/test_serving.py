@@ -1279,6 +1279,63 @@ class TestAnthropicServing(unittest.TestCase):
             serving._convert_to_chat_completion_request(request)
         self.assertIn("tool_choice", str(ctx.exception))
 
+    # Built-in tool types the anthropic SDK's ToolUnionParam accepts but that
+    # have no dedicated model in protocol.py.
+    UNMODELED_BUILTIN_TOOLS = [
+        {"type": "memory_20250818", "name": "memory"},
+        {"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 3},
+        {"type": "code_execution_20250825", "name": "code_execution"},
+        {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
+        {"type": "tool_search_tool_bm25", "name": "tool_search_tool_bm25"},
+        {"type": "computer_toolset_20260801"},
+        {"type": "browser_toolset_20260801", "configs": {}},
+    ]
+
+    def test_unmodeled_builtin_tools_are_skipped(self):
+        """SDK-valid built-in tools must be skipped, not fail the request with a 400."""
+        serving = self._serving()
+        custom = {
+            "name": "lookup",
+            "input_schema": {"type": "object", "properties": {}},
+        }
+        for tool in self.UNMODELED_BUILTIN_TOOLS:
+            with self.subTest(tool_type=tool["type"]):
+                request = self._anthropic_request(stream=False, tools=[tool, custom])
+                chat_request = serving._convert_to_chat_completion_request(request)
+                self.assertEqual(
+                    [t.function.name for t in chat_request.tools], ["lookup"]
+                )
+
+    def test_unmodeled_builtin_tools_only_with_tool_choice_any_raises_400(self):
+        """Skipped built-in tools leave nothing for tool_choice=any to call."""
+        serving = self._serving()
+        request = self._anthropic_request(
+            stream=False,
+            tools=self.UNMODELED_BUILTIN_TOOLS,
+            tool_choice={"type": "any"},
+        )
+        with self.assertRaises(ValueError) as ctx:
+            serving._convert_to_chat_completion_request(request)
+        self.assertIn("tool_choice", str(ctx.exception))
+
+    def test_unknown_tool_type_still_rejected(self):
+        """A type that is not an Anthropic built-in is still checked as a custom tool."""
+        from pydantic import ValidationError
+
+        for tool_type in ("function", "custm", "bash"):
+            with self.subTest(tool_type=tool_type):
+                with self.assertRaises(ValidationError):
+                    self._anthropic_request(
+                        stream=False,
+                        tools=[
+                            {
+                                "type": tool_type,
+                                "name": "get_weather",
+                                "input_schema": {"type": "object"},
+                            }
+                        ],
+                    )
+
     def test_tool_choice_named_custom_tool_is_resolved(self):
         """tool_choice={type:'tool', name:'X'} where X is a custom tool wires through."""
         serving = self._serving()
