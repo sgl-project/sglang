@@ -3608,12 +3608,15 @@ def configure_layerwise_offload_modules(
             )
         ]
     else:
-        selected_pipeline_component_names = (
-            get_layerwise_offload_component_names_for_pipeline(
+        required_resident = getattr(server_args, "_required_resident_components", ())
+        selected_pipeline_component_names = [
+            component_name
+            for component_name in get_layerwise_offload_component_names_for_pipeline(
                 modules,
                 normalized_component_names,
             )
-        )
+            if component_name not in required_resident
+        ]
 
     if (
         warn_missing

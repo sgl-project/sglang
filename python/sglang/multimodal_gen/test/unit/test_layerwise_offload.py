@@ -446,6 +446,28 @@ def test_layerwise_pipeline_selection_uses_dit_group(monkeypatch):
     assert is_layerwise_offloaded_module(layerwise_module)
 
 
+def test_configure_layerwise_offload_skips_required_resident_components(monkeypatch):
+    monkeypatch.setattr(
+        layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
+    )
+    monkeypatch.setattr(layerwise_offload_mod.current_platform, "device_type", "cpu")
+
+    text_encoder = _NestedEncoderDummyModel()
+    transformer = _NestedDummyModel()
+    modules = {"text_encoder": text_encoder, "transformer": transformer}
+    args = _server_args(_required_resident_components={"text_encoder"})
+
+    configured = configure_layerwise_offload_modules(
+        modules,
+        args,
+        component_names=["text_encoder", "transformer"],
+    )
+
+    assert configured == ["transformer"]
+    assert not is_layerwise_offloaded_module(text_encoder)
+    assert is_layerwise_offloaded_module(transformer)
+
+
 def test_pin_budget_ranks_by_steps_resolved_from_model_index(monkeypatch):
     monkeypatch.setattr(
         layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule

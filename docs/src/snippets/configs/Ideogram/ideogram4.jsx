@@ -34,6 +34,16 @@ export const config = (() => {
         flags.push("--component-residency all=resident");
       }
     }
+    if (s.hw === "rtx5090" && ["dev46", "dev46fp8", "dev46nf4"].includes(s.checkpoint)) {
+      if (s.checkpoint === "dev46") {
+        flags.push("--component-residency dit=resident text_encoder=layerwise-offload vae=resident");
+      } else if (s.checkpoint === "dev46fp8") {
+        env.push("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0");
+        flags.push("--component-residency all=resident");
+      } else {
+        flags.push("--component-residency all=resident");
+      }
+    }
     if (s.checkpoint === "nvfp4" && s.hw !== "b200")
       errors.push("The documented NVFP4 recipe requires Blackwell; select B200.");
     if (s.checkpoint?.startsWith("dev46") && ["xeon", "arc_b"].includes(s.hw))
@@ -96,6 +106,10 @@ export const config = (() => {
             ...defaults, hw, checkpoint, id: hw + "-" + checkpoint,
             default: checkpoint === "nf4",
           }))),
+          ...["dev46", "dev46fp8", "dev46nf4"].map((checkpoint) => ({
+            ...defaults, hw: "rtx5090", checkpoint, id: "rtx5090-" + checkpoint,
+            default: false,
+          })),
         ],
         autoTopology: (s) => plan(s).topology,
         validateTopology: (s, t) => {
@@ -124,7 +138,9 @@ export const config = (() => {
             : p.topology;
         const errors = config.commandBuilder.resource.validateTopology(s, topology);
         const verified =
-          errors.length === 0 && ["h200", "rtx5090"].includes(s.hw) && ["fp8", "nf4"].includes(s.checkpoint);
+          errors.length === 0 &&
+          ((["h200", "rtx5090"].includes(s.hw) && ["fp8", "nf4"].includes(s.checkpoint)) ||
+            (s.hw === "rtx5090" && ["dev46", "dev46fp8", "dev46nf4"].includes(s.checkpoint)));
         const status = errors.length ? "error" : verified ? "verified" : "unverified";
         const flags = [...p.flags];
         if (!flags.some((flag) => flag.startsWith("--port "))) flags.push("--port {{PORT}}");
