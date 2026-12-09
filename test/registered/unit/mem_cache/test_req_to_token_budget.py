@@ -90,6 +90,7 @@ def _run_resolve(
     max_running_requests: int | None = None,
     max_total_tokens: int | None = None,
     enable_unified_memory: bool = False,
+    prefill_only_disable_kv_cache: bool = False,
     disagg_mode: str = "null",
     decode_extra_slots: int = 0,
     decode_ahead: int = 16,
@@ -100,6 +101,7 @@ def _run_resolve(
         max_running_requests=max_running_requests,
         max_total_tokens=max_total_tokens,
         mem_fraction_static=mem_fraction_static,
+        prefill_only_disable_kv_cache=prefill_only_disable_kv_cache,
     )
     disagg = SimpleNamespace(
         disaggregation_mode=disagg_mode,
@@ -169,7 +171,8 @@ class TestReqToTokenBudgetDeduction(CustomTestCase):
         expected_kv_budget = available_bytes - expected_req_bytes
         expected_tokens = (expected_kv_budget // cell_size) // 16 * 16
 
-        self.assertEqual(pool_cfg.budgets_seen, [available_bytes, expected_kv_budget])
+        self.assertEqual(pool_cfg.budgets_seen[0], available_bytes)
+        self.assertEqual(pool_cfg.budgets_seen[-1], expected_kv_budget)
         self.assertEqual(config.max_total_num_tokens, expected_tokens)
         self.assertEqual(config.max_running_requests, 2048)
         self.assertLessEqual(
@@ -202,8 +205,85 @@ class TestReqToTokenBudgetDeduction(CustomTestCase):
         expected_req_bytes = expected_rows * (context_len + decode_ahead) * 4
         expected_kv_budget = available_bytes - expected_req_bytes
 
-        self.assertEqual(pool_cfg.budgets_seen, [available_bytes, expected_kv_budget])
+        self.assertEqual(pool_cfg.budgets_seen[0], available_bytes)
+        self.assertEqual(pool_cfg.budgets_seen[-1], expected_kv_budget)
         self.assertEqual(config.max_running_requests, 256)
+
+    def test_coupled_sizing_succeeds_when_provisional_rows_exceed_budget(self):
+        # At 5.15 GiB and 1M context, the provisional 2049-row table needs ~7.71 GiB,
+        # yet smaller token capacities shrink resolve_max_num_reqs via T // 2 so
+        # both capped (--max-total-tokens 2048) and uncapped launches fit.
+        context_len = 1_010_000
+        decode_ahead = 1
+        cell_size = 56 * 1024
+        available_bytes = int(5.15 * (1 << 30))
+        row_width = context_len + decode_ahead
+
+        cfg_capped = _make_kvc(context_len=context_len)
+        config_capped, _ = _run_resolve(
+            cfg_capped,
+            available_bytes=available_bytes,
+            pool_cfg=_StubPoolConfigurator(cell_size=cell_size),
+            page_size=1,
+            max_total_tokens=2048,
+            decode_ahead=decode_ahead,
+            mem_fraction_static=0.65,
+        )
+        self.assertEqual(config_capped.max_total_num_tokens, 2048)
+        self.assertEqual(config_capped.max_running_requests, 1024)
+
+        cfg_uncapped = _make_kvc(context_len=context_len)
+        config_uncapped, _ = _run_resolve(
+            cfg_uncapped,
+            available_bytes=available_bytes,
+            pool_cfg=_StubPoolConfigurator(cell_size=cell_size),
+            page_size=1,
+            decode_ahead=decode_ahead,
+            mem_fraction_static=0.65,
+        )
+        self.assertGreaterEqual(
+            config_uncapped.max_total_num_tokens,
+            config_capped.max_total_num_tokens,
+        )
+        self.assertEqual(
+            config_uncapped.max_running_requests,
+            config_uncapped.max_total_num_tokens // 2,
+        )
+        total_used = (
+            config_uncapped.max_total_num_tokens * cell_size
+            + (config_uncapped.max_running_requests + 1) * row_width * 4
+        )
+        self.assertLessEqual(total_used, available_bytes)
+        # Adding two more tokens (+1 request row) would exceed available_bytes.
+        next_tokens = config_uncapped.max_total_num_tokens + 2
+        next_used = next_tokens * cell_size + (next_tokens // 2 + 1) * row_width * 4
+        self.assertGreater(next_used, available_bytes)
+
+    def test_coupled_sizing_recovers_budget_when_deduction_lowers_max_reqs(self):
+        # At 7.80 GiB, subtracting the provisional 2049-row table (~7.71 GiB)
+        # leaves ~0.09 GiB (~1,685 tokens -> 842 reqs -> 3.17 GiB), wasting
+        # >4 GiB unless tokens and request rows are sized jointly.
+        context_len = 1_010_000
+        decode_ahead = 1
+        cell_size = 56 * 1024
+        available_bytes = int(7.80 * (1 << 30))
+        row_width = context_len + decode_ahead
+
+        cfg = _make_kvc(context_len=context_len)
+        config, _ = _run_resolve(
+            cfg,
+            available_bytes=available_bytes,
+            pool_cfg=_StubPoolConfigurator(cell_size=cell_size),
+            page_size=1,
+            decode_ahead=decode_ahead,
+        )
+        naive_tokens = (available_bytes - 2049 * row_width * 4) // cell_size
+        self.assertGreater(config.max_total_num_tokens, naive_tokens * 2)
+        total_used = (
+            config.max_total_num_tokens * cell_size
+            + (config.max_running_requests + 1) * row_width * 4
+        )
+        self.assertLessEqual(total_used, available_bytes)
 
     def test_skips_deduction_when_req_to_token_pool_already_exists(self):
         cfg = _make_kvc(context_len=1_048_576, req_to_token_pool=object())
@@ -246,20 +326,96 @@ class TestReqToTokenBudgetDeduction(CustomTestCase):
         unified_fn.assert_called_once_with(available_bytes, cap_tokens=None)
         self.assertEqual(pool_cfg.budgets_seen, [])
 
-    def test_raises_actionable_error_when_req_to_token_exceeds_budget(self):
-        cfg = _make_kvc(context_len=1_048_576)
-        pool_cfg = _StubPoolConfigurator(cell_size=24_576)
-        # 6 GiB < ~8.00 GiB required by 2049 rows at 1M context.
-        available_bytes = 6 * (1 << 30)
+    def test_prefill_only_disable_kv_cache_keeps_logical_admission_limit(self):
+        # 7 GiB / 56 KiB = 131,072 (128 Ki) logical tokens; req_to_token at
+        # 128 Ki context is ~1 GiB (fits easily in 7 GiB). NoOpMHATokenToKVPool
+        # allocates no physical KV buffers, so logical capacity must stay 128 Ki.
+        context_len = 131_072
+        cell_size = 56 * 1024
+        available_bytes = 7 * (1 << 30)
 
+        cfg = _make_kvc(context_len=context_len)
+        pool_cfg = _StubPoolConfigurator(cell_size=cell_size)
+
+        config, _ = _run_resolve(
+            cfg,
+            available_bytes=available_bytes,
+            pool_cfg=pool_cfg,
+            page_size=16,
+            prefill_only_disable_kv_cache=True,
+        )
+        self.assertEqual(pool_cfg.budgets_seen, [available_bytes])
+        self.assertEqual(config.max_total_num_tokens, 131_072)
+        self.assertEqual(config.max_running_requests, 2048)
+
+    def test_prefill_only_disable_kv_cache_bounds_physical_table_separately(self):
+        context_len = 1_010_000
+        decode_ahead = 1
+        cell_size = 56 * 1024
+        row_width = context_len + decode_ahead
+        available_bytes = int(5.15 * (1 << 30))
+
+        # Logical admission limit stays intact while max_running_requests is
+        # capped so the physical req_to_token table fits in available_bytes.
+        cfg = _make_kvc(context_len=context_len)
+        pool_cfg = _StubPoolConfigurator(cell_size=cell_size)
+        config, _ = _run_resolve(
+            cfg,
+            available_bytes=available_bytes,
+            pool_cfg=pool_cfg,
+            page_size=1,
+            decode_ahead=decode_ahead,
+            prefill_only_disable_kv_cache=True,
+        )
+        self.assertEqual(pool_cfg.budgets_seen, [available_bytes])
+        self.assertEqual(config.max_total_num_tokens, available_bytes // cell_size)
+        expected_max_reqs = available_bytes // (row_width * 4) - 1
+        self.assertEqual(config.max_running_requests, expected_max_reqs)
+        self.assertLessEqual(
+            (config.max_running_requests + 1) * row_width * 4, available_bytes
+        )
+
+        # When even a single live row (+ padding) exceeds available_bytes, fail fast.
         with self.assertRaisesRegex(
             ValueError,
-            r"req_to_token pool requires .* GB .* --mem-fraction-static=0\.85",
+            r"req_to_token pool requires at least .* GB .* --mem-fraction-static=0\.65",
         ):
             _run_resolve(
-                cfg,
-                available_bytes=available_bytes,
-                pool_cfg=pool_cfg,
+                _make_kvc(context_len=context_len),
+                available_bytes=5 * (1 << 20),
+                pool_cfg=_StubPoolConfigurator(cell_size=cell_size),
+                page_size=1,
+                decode_ahead=decode_ahead,
+                prefill_only_disable_kv_cache=True,
+                mem_fraction_static=0.65,
+            )
+
+    def test_raises_actionable_error_when_even_minimum_table_exceeds_budget(self):
+        # 5 MiB < ~8 MiB required for even 1 live row + 1 padding row at 1M context.
+        with self.assertRaisesRegex(
+            ValueError,
+            r"req_to_token pool requires at least .* GB .* --mem-fraction-static=0\.85",
+        ):
+            _run_resolve(
+                _make_kvc(context_len=1_048_576),
+                available_bytes=5 * (1 << 20),
+                pool_cfg=_StubPoolConfigurator(cell_size=24_576),
+                page_size=1,
+                mem_fraction_static=0.85,
+            )
+
+        # PD decode with 128 pre-alloc rows needs at least 130 rows (~520 MiB) > 400 MiB.
+        with self.assertRaisesRegex(
+            ValueError,
+            r"req_to_token pool requires at least .* GB \(130 rows .* --mem-fraction-static=0\.85",
+        ):
+            _run_resolve(
+                _make_kvc(context_len=1_048_576),
+                available_bytes=400 * (1 << 20),
+                pool_cfg=_StubPoolConfigurator(cell_size=24_576),
+                page_size=1,
+                disagg_mode="decode",
+                decode_extra_slots=128,
                 mem_fraction_static=0.85,
             )
 
