@@ -53,6 +53,54 @@ def handle_mlu_backends(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.device != "mlu":
         return
+    graph_config = cfg.cuda_graph_config
+    if (
+        graph_config.decode.backend != Backend.DISABLED
+        and envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get()
+    ):
+        raise ValueError(
+            "SGLANG_ENABLE_METADATA_GLUE_GRAPH is not supported for MLU decode. "
+            "Unset it or set it to 0."
+        )
+    if graph_config.decode.backend not in (Backend.FULL, Backend.DISABLED):
+        raise ValueError(
+            "MLU decode graph backend must be full or disabled; "
+            f"got {graph_config.decode.backend!r}."
+        )
+    if graph_config.prefill.backend not in (
+        Backend.DISABLED,
+        Backend.BREAKABLE,
+    ):
+        raise ValueError(
+            "MLU prefill graph requires the breakable backend; "
+            f"got {graph_config.prefill.backend!r}."
+        )
+    graph_enabled = any(
+        phase.backend != Backend.DISABLED
+        for phase in (graph_config.prefill, graph_config.decode)
+    )
+    if (
+        graph_config.prefill.backend == Backend.BREAKABLE
+        and envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE.get()
+    ):
+        raise ValueError(
+            "MLU breakable prefill graphs do not support graph pool pre-carve. "
+            "Unset SGLANG_ENABLE_GRAPH_POOL_PRECARVE or set it to 0."
+        )
+    if graph_enabled and envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
+        raise ValueError("MLU graph deduplication is not supported.")
+    # Embedding probes also run inside breakable prefill graph segments.
+    if graph_enabled and envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
+        logger.warning(
+            "SGLANG_ENABLE_ASYNC_ASSERT=1 uses torch._assert_async, which falls "
+            "back to CPU on MLU. Disabling decode and prefill graphs and "
+            "running eagerly."
+        )
+        for phase in Phase.ALL:
+            graph_config = with_phase(graph_config, phase, backend=Backend.DISABLED)
+        declare_resolution(
+            server_args, "handle_mlu_backends", cuda_graph_config=graph_config
+        )
     if cfg.quantization is not None:
         raise NotImplementedError(
             "MLU inference currently requires unquantized weights."
@@ -67,6 +115,10 @@ def handle_mlu_backends(server_args: Any):
         )
     if cfg.page_size is None:
         declare_resolution(server_args, "handle_mlu_backends", page_size=16)
+    # MLU does not support CustomAllReduce.
+    declare_resolution(
+        server_args, "handle_mlu_backends", disable_custom_all_reduce=True
+    )
 
 
 def handle_mlu_attention_backend_compatibility(server_args: Any):
@@ -250,12 +302,57 @@ def handle_xpu_backends(server_args: Any):
             )
 
 
+def _disable_sail_unsupported_mhc_paths() -> None:
+    """Pin the MHC pre-norm engines SAIL does not implement off.
+
+    The DeepGEMM TF32 pre-norm GEMM and the FlashInfer MHC pre-norm are
+    NVIDIA kernels; SAIL serves the pre-norm from its own MHC ops. The model
+    reads both switches directly, so they are forced here instead of being
+    re-checked at every dispatch site. Only an explicit opt-in is worth a
+    warning -- the DeepGEMM one defaults to on, and that default is not a
+    choice anybody made.
+    """
+    for name, var in (
+        ("SGLANG_OPT_DEEPGEMM_HC_PRENORM", envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM),
+        ("SGLANG_OPT_USE_FLASHINFER_MHC", envs.SGLANG_OPT_USE_FLASHINFER_MHC),
+    ):
+        if var.get():
+            if var.is_set():
+                logger.warning("%s is not supported on SAIL; disabling it.", name)
+            var.set(False)
+
+
 def handle_sail_backends(server_args: Any):
     if not get_platform().is_sail:
         return
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
+    _disable_sail_unsupported_mhc_paths()
+
+    if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
+        envs.SGLANG_SAIL_DEEPGEMM_DENSE.set(True)
+    if not envs.SGLANG_SAIL_DEEPGEMM_MOE.is_set():
+        envs.SGLANG_SAIL_DEEPGEMM_MOE.set(True)
+
     cfg = resolving_view(server_args)
+    if cfg.moe_a2a_backend == "megamoe":
+        raise ValueError(
+            "SAIL does not support MegaMoE; please use --moe-a2a-backend none."
+        )
+    valu_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.get()
+    mma_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.get()
+    # The flags are not published yet, so hand the guard the values being
+    # resolved. Its hardware half stays with the quant method: probing the device
+    # or the DeepGEMM build here would fail before the model is even built.
+    from sglang.srt.hardware_backend.sail.quantization.mxfp4 import validate_w4a16_modes
+
+    validate_w4a16_modes(
+        valu_enabled,
+        mma_enabled,
+        runner_backend=cfg.moe_runner_backend,
+        a2a_backend=cfg.moe_a2a_backend,
+        check_hardware=False,
+    )
     # A captured prefill graph pins MLA to the absorbed path, which hands the
     # backend a non-None q_v; the SAIL FA3 interface rejects that argument, so
     # MLA prefill must stay eager on SAIL. DSA models keep their own policy.
