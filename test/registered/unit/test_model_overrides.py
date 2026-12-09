@@ -243,6 +243,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "dsa_decode_backend",
                     "dsv4_attn_backend",
                     "enable_decoder_swa_bounded_replay",
+                    "enable_encoder_swa_bounded_replay",
                     "dsa_topk_backend",
                     "enable_dsa_fused_indexer",
                     "enable_fused_qk_norm_rope",

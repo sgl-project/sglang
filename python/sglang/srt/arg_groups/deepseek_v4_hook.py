@@ -323,122 +323,88 @@ def validate_deepseek_v41_encoder_replay_budget(server_args: ServerArgs) -> None
         )
 
 
-def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
-    from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
-        is_unified_kv_triton,
+def _resolve_deepseek_v41_encoder_replay(server_args: ServerArgs, cfg) -> None:
+    incompatible = (
+        (
+            "hardware other than CUDA or gfx950",
+            not (
+                get_platform().is_cuda
+                or (get_platform().is_hip and is_gfx95_supported())
+            ),
+        ),
+        (
+            "prefill CUDA graphs other than breakable",
+            cfg.cuda_graph_config.prefill.backend
+            not in (Backend.DISABLED, Backend.BREAKABLE),
+        ),
+        # ROCm replays hits in a forward of their own, outside the graph.
+        (
+            "the prefill CUDA graph on ROCm",
+            cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
+            and get_platform().is_hip,
+        ),
+        # attn_cp_size is derived from --enable-prefill-cp only after this check
+        # (validate_deepseek_v4_cp), so read the flag too.
+        ("context parallelism", cfg.enable_prefill_cp or cfg.attn_cp_size > 1),
+        # ROCm replays hits in a forward of their own, which only the hitting
+        # attention-DP ranks would enter; CUDA folds them into the extend.
+        ("DP attention on ROCm", get_platform().is_hip and attn_dp_enabled_of(cfg)),
+        ("unified memory", cfg.enable_unified_memory),
+        # Decode receives the last SWA window from prefill and never replays.
+        ("PD decode", cfg.disaggregation_mode == "decode"),
+        # On ROCm the draft keeps paged SWA, so it cannot share the window's pages.
+        (
+            "PD prefill on ROCm",
+            cfg.disaggregation_mode == "prefill" and get_platform().is_hip,
+        ),
+        ("mixed prefill/decode", cfg.enable_mixed_chunk),
+        # --lora-paths turns enable_lora on only in a later hook (check_lora_server_args).
+        (
+            "LoRA",
+            cfg.enable_lora or (cfg.enable_lora is None and bool(cfg.lora_paths)),
+        ),
+        ("radix sessions", cfg.enable_session_radix_cache),
+        ("the TRT-LLM attention backend", cfg.dsv4_attn_backend == "trtllm"),
+        # Replayed rows carry no weight version.
+        ("prefill weight versions", cfg.enable_prefill_weight_versions),
     )
-
-    cfg = resolving_view(server_args)
-    if model_config_of(server_args).hf_config.model_type != "deepseek_v41":
-        if cfg.enable_encoder_swa_bounded_replay:
-            raise ValueError(
-                "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
-            )
-        return
-    if (
-        cfg.dsv4_attn_backend == "trtllm"
-        and cfg.cuda_graph_config.prefill.backend
-        not in (Backend.DISABLED, Backend.BREAKABLE)
-    ):
-        raise ValueError(
-            "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
-            "disabled or breakable"
-        )
     if cfg.enable_encoder_swa_bounded_replay:
-        incompatible = (
-            (
-                "hardware other than CUDA or gfx950",
-                not (
-                    get_platform().is_cuda
-                    or (get_platform().is_hip and is_gfx95_supported())
-                ),
-            ),
-            (
-                "prefill CUDA graphs other than breakable",
-                cfg.cuda_graph_config.prefill.backend
-                not in (Backend.DISABLED, Backend.BREAKABLE),
-            ),
-            # ROCm replays hits in a forward of their own, outside the graph.
-            (
-                "the prefill CUDA graph on ROCm",
-                cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
-                and get_platform().is_hip,
-            ),
-            ("context parallelism", cfg.attn_cp_size > 1),
-            # ROCm replays hits in a forward of their own, which only the hitting
-            # attention-DP ranks would enter; CUDA folds them into the extend.
-            ("DP attention on ROCm", get_platform().is_hip and attn_dp_enabled_of(cfg)),
-            ("unified memory", cfg.enable_unified_memory),
-            # Decode receives the last SWA window from prefill and never replays.
-            ("PD decode", cfg.disaggregation_mode == "decode"),
-            # On ROCm the draft keeps paged SWA, so it cannot share the window's pages.
-            (
-                "PD prefill on ROCm",
-                cfg.disaggregation_mode == "prefill" and get_platform().is_hip,
-            ),
-            ("mixed prefill/decode", cfg.enable_mixed_chunk),
-            ("LoRA", cfg.enable_lora),
-            ("radix sessions", cfg.enable_session_radix_cache),
-        )
         for feature, enabled in incompatible:
             if enabled:
                 raise ValueError(
                     f"--enable-encoder-swa-bounded-replay does not support {feature} yet"
                 )
+        return
 
-    unsupported = (
-        (
-            "speculative decoding other than DSpark",
-            cfg.speculative_algorithm is not None
-            and str(cfg.speculative_algorithm).upper() != "DSPARK",
-        ),
-        ("HiSparse", cfg.enable_hisparse),
-        ("the unified KV layout", is_unified_kv_triton()),
-        (
-            "TRT-LLM with encoder SWA bounded replay",
-            cfg.dsv4_attn_backend == "trtllm" and cfg.enable_encoder_swa_bounded_replay,
-        ),
-        ("two-batch overlap", cfg.enable_two_batch_overlap),
-        ("pipeline parallelism", cfg.pp_size > 1),
+    if cfg.enable_encoder_swa_bounded_replay is False:
+        return
+
+    blockers = [feature for feature, enabled in incompatible if enabled]
+    # The chunk floor validate_deepseek_v41_encoder_replay_budget enforces.
+    min_chunk = 128 + (cfg.page_size or 1)
+    if not cfg.chunked_prefill_size or cfg.chunked_prefill_size < min_chunk:
+        blockers.append(
+            f"a prefill chunk below {min_chunk} tokens per attention DP rank"
+        )
+    # Off CUDA, encoder replay refuses image requests.
+    if not get_platform().is_cuda:
+        blockers.append("image requests off CUDA")
+    enabled = not blockers
+    declare_resolution(
+        server_args,
+        "validate_deepseek_v41_features",
+        enable_encoder_swa_bounded_replay=enabled,
     )
-    for feature, enabled in unsupported:
-        if enabled:
-            raise ValueError(
-                f"DeepSeek-V4.1 does not support {feature} yet; disable it to "
-                "serve this model."
-            )
-
-    if cfg.disaggregation_mode != "null" and cfg.speculative_algorithm is not None:
-        from sglang.srt.speculative.ragged_verify import (
-            RaggedVerifyMode,
-            read_ragged_verify_mode,
+    if enabled:
+        logger.info("DeepSeek-V4.1 encoder SWA bounded replay resolved to True")
+    else:
+        logger.info(
+            "DeepSeek-V4.1 encoder SWA bounded replay resolved to False: %s",
+            "; ".join(blockers),
         )
 
-        # CP size may still be implicit here; validate_deepseek_v4_cp resolves it.
-        supported_prefill_cp = (
-            cfg.disaggregation_mode == "prefill"
-            and cfg.enable_prefill_cp
-            and cfg.cp_strategy == "interleave"
-        )
-        if (
-            read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
-            or cfg.disaggregation_transfer_backend
-            not in ("mooncake", "nixl", "mori", "ascend")
-            or (
-                (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
-                and not supported_prefill_cp
-            )
-            or cfg.dcp_size != 1
-        ):
-            raise ValueError(
-                "DeepSeek-V4.1 DSpark PD requires static verify, Mooncake, NIXL, "
-                "MoRI, or Ascend, DCP=1, and CP=1 "
-                "on decode. Prefill CP requires "
-                "--enable-prefill-cp with the interleave strategy. "
-                "DP attention is supported when "
-                "both servers use the same block size and target/draft KV layout."
-            )
 
+def _resolve_deepseek_v41_decoder_replay(server_args: ServerArgs, cfg) -> None:
     incompatible = (
         (
             "prefill CP with the prefill CUDA graph",
@@ -493,3 +459,77 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         enable_decoder_swa_bounded_replay=enabled,
     )
     logger.info("DeepSeek-V4.1 decoder SWA bounded replay resolved to %s", enabled)
+
+
+def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
+    from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+        is_unified_kv_triton,
+    )
+
+    cfg = resolving_view(server_args)
+    if model_config_of(server_args).hf_config.model_type != "deepseek_v41":
+        if cfg.enable_encoder_swa_bounded_replay:
+            raise ValueError(
+                "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
+            )
+        return
+    if (
+        cfg.dsv4_attn_backend == "trtllm"
+        and cfg.cuda_graph_config.prefill.backend
+        not in (Backend.DISABLED, Backend.BREAKABLE)
+    ):
+        raise ValueError(
+            "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
+            "disabled or breakable"
+        )
+    unsupported = (
+        (
+            "speculative decoding other than DSpark",
+            cfg.speculative_algorithm is not None
+            and str(cfg.speculative_algorithm).upper() != "DSPARK",
+        ),
+        ("HiSparse", cfg.enable_hisparse),
+        ("the unified KV layout", is_unified_kv_triton()),
+        ("two-batch overlap", cfg.enable_two_batch_overlap),
+        ("pipeline parallelism", cfg.pp_size > 1),
+    )
+    for feature, enabled in unsupported:
+        if enabled:
+            raise ValueError(
+                f"DeepSeek-V4.1 does not support {feature} yet; disable it to "
+                "serve this model."
+            )
+
+    if cfg.disaggregation_mode != "null" and cfg.speculative_algorithm is not None:
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        # CP size may still be implicit here; validate_deepseek_v4_cp resolves it.
+        supported_prefill_cp = (
+            cfg.disaggregation_mode == "prefill"
+            and cfg.enable_prefill_cp
+            and cfg.cp_strategy == "interleave"
+        )
+        if (
+            read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+            or cfg.disaggregation_transfer_backend
+            not in ("mooncake", "nixl", "mori", "ascend")
+            or (
+                (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
+                and not supported_prefill_cp
+            )
+            or cfg.dcp_size != 1
+        ):
+            raise ValueError(
+                "DeepSeek-V4.1 DSpark PD requires static verify, Mooncake, NIXL, "
+                "MoRI, or Ascend, DCP=1, and CP=1 "
+                "on decode. Prefill CP requires "
+                "--enable-prefill-cp with the interleave strategy. "
+                "DP attention is supported when "
+                "both servers use the same block size and target/draft KV layout."
+            )
+
+    _resolve_deepseek_v41_encoder_replay(server_args, cfg)
+    _resolve_deepseek_v41_decoder_replay(server_args, cfg)

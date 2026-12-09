@@ -213,10 +213,15 @@ class ExecFeatures(msgspec.Struct):
         "Enable returning indexer topk indices of layers with indexer with responses.",
     ] = False
     enable_encoder_swa_bounded_replay: A[
-        bool,
-        "DeepSeek-V4.1 encoder SWA bounded replay: cache Main KV and Indexer keys only, "
-        "rebuild request-owned SWA windows on prefix hits. Experimental; CUDA and gfx950.",
-    ] = False
+        Optional[bool],
+        Arg(
+            help="Enable DeepSeek-V4.1 encoder SWA bounded replay: cache Main KV "
+            "and Indexer keys only, rebuild request-owned SWA windows on prefix "
+            "hits. Defaults on for supported CUDA configurations.",
+            action=argparse.BooleanOptionalAction,
+            resolvable=True,
+        ),
+    ] = None
     enable_decoder_swa_bounded_replay: A[
         Optional[bool],
         Arg(
