@@ -134,12 +134,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
             (TransferBackend.MOONCAKE, None, 0, True, "bootstrap_host"),
             (TransferBackend.MOONCAKE, None, 1, True, "bootstrap_host"),
         ):
-            with (
-                self.subTest(backend=backend, host=host, budget=budget),
-                get_context().override_server_args(
-                    disaggregation_transfer_backend=backend.value
-                ),
-            ):
+            with self.subTest(backend=backend, host=host, budget=budget):
                 req = Req(
                     rid="fake-capture",
                     origin_input_text="",
