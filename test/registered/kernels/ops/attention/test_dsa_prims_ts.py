@@ -140,7 +140,7 @@ class TestShardedDcpPrimsTs(CustomTestCase):
         heads, max_rows = 96, _EXACT_PLAN_MAX_ROWS + 1
         runner = PrimsTSSparseMLA(torch.device("cuda"))
         runner.prepare(heads=heads, max_rows=max_rows, width=TOPK)
-        misses = mla_decode._get_compiled_mla_decode.cache_info().misses
+        misses = mla_decode.get_compiled_mla_decode.cache_info().misses
         gen = torch.Generator(device="cuda").manual_seed(5)
         kv = (torch.randn(4096, DIM, generator=gen, device="cuda") * 0.5).to(FP8)
         for rows in (1, 5, 24, 153, _EXACT_PLAN_MAX_ROWS, max_rows):
@@ -154,9 +154,7 @@ class TestShardedDcpPrimsTs(CustomTestCase):
                 sm_scale=SM_SCALE,
                 kv_scale=1.0,
             )
-        self.assertEqual(
-            mla_decode._get_compiled_mla_decode.cache_info().misses, misses
-        )
+        self.assertEqual(mla_decode.get_compiled_mla_decode.cache_info().misses, misses)
 
 
 class TestPrimsTsDcpLseBase(CustomTestCase):
