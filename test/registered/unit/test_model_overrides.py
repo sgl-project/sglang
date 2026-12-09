@@ -667,6 +667,8 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 moe_dp_size=1,
                 ep_size=1,
                 attn_dp_size=1,
+                ep_join_mode=None,
+                ep_join_rank_offset=0,
                 moe_a2a_backend="none",
                 kv_cache_dtype=kv_cache_dtype,
                 page_size=page_size,
