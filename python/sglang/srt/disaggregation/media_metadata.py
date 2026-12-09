@@ -1,10 +1,8 @@
-"""Image-only Qwen-VL metadata for the two opt-in P/D experiments.
+"""Transfer Qwen-VL image metadata alongside disaggregated KV.
 
-``request`` accepts grid-only image refs at decode. ``transfer`` accepts an
-already expanded token prompt and restores metadata from prefill's registered
-metadata buffers. Neither path may use a decode prefix cache: a caller's grid
-is not proof of content identity, and the transfer identity arrives after KV
-allocation. Ordinary serving keeps its existing behavior.
+Decode takes an expanded token prompt and restores positions and media
+identity from Prefill. Decode prefix caching is disabled because allocation
+precedes receipt of the identity.
 """
 
 from __future__ import annotations
@@ -20,7 +18,7 @@ from sglang.srt.environ import envs
 
 def media_mode() -> str:
     mode = envs.SGLANG_PD_MEDIA_METADATA_MODE.get()
-    if mode not in ("original", "request", "transfer"):
+    if mode not in ("original", "transfer"):
         raise ValueError(f"Unknown P/D media metadata mode: {mode}")
     return mode
 
@@ -59,30 +57,6 @@ def grid_row(value, *, merge_size: int) -> tuple[int, int, int]:
     return t, h, w
 
 
-def expand_image_prompt(ids, grids, image_token_id: int, merge_size: int, limit: int):
-    """Expand exactly one placeholder per image, with a bounded allocation."""
-    counts = [t * h * w // merge_size**2 for t, h, w in grids]
-    if sum(x == image_token_id for x in ids) != len(grids):
-        raise ValueError("Image placeholder count does not match metadata items")
-    size = len(ids) - len(grids) + sum(counts)
-    if size >= limit:
-        raise ValueError(
-            f"Expanded image prompt ({size} tokens) exceeds context limit {limit}"
-        )
-    expanded, spans = [], []
-    next_item = 0
-    for token in ids:
-        if token != image_token_id:
-            expanded.append(int(token))
-            continue
-        count = counts[next_item]
-        start = len(expanded)
-        expanded.extend([image_token_id] * count)
-        spans.append((start, start + count - 1))
-        next_item += 1
-    return expanded, spans
-
-
 def image_mrope(length: int, grids, spans, merge_size: int):
     """Qwen image-only position rule, independent of pixel preprocessing."""
     import torch
@@ -106,50 +80,6 @@ def image_mrope(length: int, grids, spans, merge_size: int):
         cursor = end + 1
     positions[:, cursor:] = torch.arange(base, base + length - cursor)
     return positions, torch.tensor([[base - cursor]], dtype=torch.int64)
-
-
-def request_image_metadata(image_data, input_ids, *, image_token_id, merge_size, limit):
-    """Return None for normal media; reject mixed metadata/pixel requests."""
-    items = image_data if isinstance(image_data, list) else [image_data]
-    metadata = [
-        isinstance(x, dict) and not x.get("url") and "image_grid_thw" in x
-        for x in items
-    ]
-    if not any(metadata):
-        return None
-    if not all(metadata):
-        raise ValueError("Cannot mix metadata-only and full-media image items")
-    from sglang.srt.managers.req_types import (
-        MultimodalDataItem,
-        MultimodalProcessorOutput,
-    )
-    from sglang.srt.multimodal.modality import Modality
-
-    grids = [grid_row(x["image_grid_thw"], merge_size=merge_size) for x in items]
-    ids, spans = expand_image_prompt(
-        input_ids, grids, image_token_id, merge_size, limit
-    )
-    positions, delta = image_mrope(len(ids), grids, spans, merge_size)
-    mm_items = []
-    for grid, span in zip(grids, spans):
-        item = MultimodalDataItem(
-            modality=Modality.IMAGE,
-            offsets=[span],
-            model_specific_data={"image_grid_thw": [list(grid)]},
-        )
-        # This identity namespaces geometry only. The decode cache is disabled
-        # for this mode, so it cannot authorize content reuse.
-        item.set_identity(
-            hashlib.sha256(b"pd-grid-only-v1" + msgspec.msgpack.encode(grid)).digest()
-        )
-        mm_items.append(item)
-    return MultimodalProcessorOutput(
-        input_ids=ids,
-        mm_items=mm_items,
-        im_token_id=image_token_id,
-        mrope_positions=positions,
-        mrope_position_delta=delta,
-    )
 
 
 class ImageMetadata(msgspec.Struct, forbid_unknown_fields=True):

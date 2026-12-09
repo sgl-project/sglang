@@ -6,14 +6,13 @@ import torch
 
 from sglang.srt.disaggregation.media_metadata import (
     MediaMetadata,
-    expand_image_prompt,
     export_metadata,
     grid_row,
     image_mrope,
     import_metadata,
-    request_image_metadata,
 )
-from sglang.srt.managers.req_types import MultimodalInputs
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -42,38 +41,26 @@ def test_bad_grids_are_rejected(grid):
         grid_row(grid, merge_size=2)
 
 
-def test_expansion_has_bounded_allocation_and_exact_item_count():
-    assert expand_image_prompt([7, 99, 8], [(1, 4, 6)], 99, 2, 20) == (
-        [7] + [99] * 6 + [8],
-        [(1, 6)],
-    )
-    with pytest.raises(ValueError, match="context"):
-        expand_image_prompt([99], [(1, 100000, 100000)], 99, 2, 8192)
-    with pytest.raises(ValueError, match="count"):
-        expand_image_prompt([99, 99], [(1, 4, 6)], 99, 2, 20)
-
-
 def make_prefill():
-    output = request_image_metadata(
-        [{"image_grid_thw": [[1, 4, 6]]}],
-        [7, 99, 8],
-        image_token_id=99,
-        merge_size=2,
-        limit=100,
+    grid, span = (1, 4, 6), (1, 6)
+    ids = [7] + [99] * 6 + [8]
+    positions, delta = image_mrope(len(ids), [grid], [span], 2)
+    item = MultimodalDataItem(
+        modality=Modality.IMAGE,
+        offsets=[span],
+        model_specific_data={"image_grid_thw": [list(grid)]},
     )
-    item = output.mm_items[0]
-    # A real prefill identity hashes pixels and processor config, not just grid.
     item.set_identity(bytes(range(32)))
     padded = [7] + item.padding_sequence(6) + [8]
     mm = MultimodalInputs(
         mm_items=[item],
         im_token_id=99,
-        mrope_positions=output.mrope_positions,
-        mrope_position_delta=output.mrope_position_delta,
+        mrope_positions=positions,
+        mrope_position_delta=delta,
     )
     return SimpleNamespace(
         origin_input_ids=padded, multimodal_inputs=mm
-    ), output.input_ids
+    ), ids
 
 
 def make_decode(ids):
@@ -124,17 +111,6 @@ def test_empty_transfer_cannot_silently_drop_image_metadata():
     req = make_decode([1, 2])
     import_metadata(b"", req, merge_size=2, image_token_id=99)
     assert req.multimodal_inputs is None
-
-
-def test_request_metadata_rejects_mixed_input():
-    with pytest.raises(ValueError, match="mix"):
-        request_image_metadata(
-            [{"image_grid_thw": [[1, 4, 6]]}, "data:image/png;base64,AA=="],
-            [99, 99],
-            image_token_id=99,
-            merge_size=2,
-            limit=100,
-        )
 
 
 def test_registered_metadata_buffers_roundtrip_and_slot_reuse():
