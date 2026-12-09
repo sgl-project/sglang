@@ -706,6 +706,9 @@ class MultimodalInputs:
     has_causal_image_positions: bool = True
     causal_media_prefix: bool = False
 
+    # LLaVA models: the start position of each padded image
+    image_offsets: Optional[List[int]] = None
+
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.
         if self.mrope_position_delta_device_cache is None:
@@ -855,6 +858,9 @@ class MultimodalInputs:
     def merge(self, other: MultimodalInputs):
         self.has_causal_image_positions &= other.has_causal_image_positions
         self.causal_media_prefix &= other.causal_media_prefix
+
+        if other.image_offsets is not None:
+            self.image_offsets = (self.image_offsets or []) + other.image_offsets
 
         # args needed to be merged
         optional_args = [
