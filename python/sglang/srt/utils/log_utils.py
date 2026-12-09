@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+import atexit
 import functools
 import json
 import logging
 import logging.config
 import os
+import queue
 import re
 import socket
 import sys
 import warnings
 from datetime import datetime
-from logging.handlers import TimedRotatingFileHandler
+from logging.handlers import QueueHandler, QueueListener, TimedRotatingFileHandler
 from multiprocessing import parent_process
 from typing import List, Optional, Union
 
@@ -266,6 +268,44 @@ def configure_logger(server_args, prefix: str = ""):
         from flashinfer.jit.core import logger as flashinfer_logger
 
         flashinfer_logger.setLevel(logging.ERROR)
+
+
+class _BoundedQueueHandler(QueueHandler):
+    """Drops records while `max_queued` are waiting, so a stuck sink cannot grow memory."""
+
+    def __init__(self, records: queue.SimpleQueue, max_queued: int):
+        super().__init__(records)
+        self.max_queued = max_queued
+        self.dropped = 0
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        if self.queue.qsize() >= self.max_queued:
+            self.dropped += 1
+            return
+        self.queue.put_nowait(record)
+
+
+def enable_async_logging(max_queued: int = 50000) -> None:
+    """Hand the root logger's handlers to a background thread.
+
+    The calling thread only enqueues; the record's time, process and message
+    are fixed at enqueue, so the output is the same. At exit the handlers go
+    back to the root logger and the queue is drained.
+    """
+    root = logging.getLogger()
+    handlers = [h for h in root.handlers if not isinstance(h, QueueHandler)]
+    if not handlers:
+        return
+    records = queue.SimpleQueue()
+    listener = QueueListener(records, *handlers, respect_handler_level=True)
+    listener.start()
+    root.handlers = [_BoundedQueueHandler(records, max_queued)]
+
+    def _stop() -> None:
+        root.handlers = handlers
+        listener.stop()
+
+    atexit.register(_stop)
 
 
 @functools.lru_cache(None)

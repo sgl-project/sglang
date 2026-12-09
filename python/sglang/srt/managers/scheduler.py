@@ -464,6 +464,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.device import is_confidential_compute, is_npu
 from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapter
+from sglang.srt.utils.log_utils import enable_async_logging
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.weight_versions import record_weight_version_events
@@ -7943,6 +7944,10 @@ def configure_scheduler_process(
         numa_node = get_numa_node_if_available(server_args, gpu_id)
         if numa_node is not None:
             numa_bind_to_node(numa_node)
+    # A slow log sink must not stall the loop: the other ranks would wait for
+    # this one in their next collective.
+    if get_observability().enable_scheduler_async_logging:
+        enable_async_logging()
 
 
 def run_scheduler_process(
