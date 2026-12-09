@@ -371,6 +371,14 @@ class TestEplbIsScopedToNvfp4MegaMoe(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "moe_runner_backend=marlin"):
             _resolve(_NVFP4_QUANT_CONFIG, dict(is_sm90=True))
 
+    def test_nvfp4_megamoe_on_non_sm100_blackwell_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "SM100"):
+            _resolve(
+                _NVFP4_QUANT_CONFIG,
+                dict(is_blackwell=True, is_sm100=False),
+                moe_a2a_backend="megamoe",
+            )
+
     def test_unsupported_configs_still_resolve_without_eplb(self):
         for quant_config, platform, options in (
             (

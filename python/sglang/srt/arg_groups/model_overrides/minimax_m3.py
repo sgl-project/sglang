@@ -65,19 +65,19 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
 
 
 def _validate_eplb(cfg: Any, quant_resolved: str | None, overrides: dict) -> None:
-    # EPLB moves each expert's tensors between ranks, and only the Blackwell
+    # EPLB moves each expert's tensors between ranks, and only the SM100
     # NVFP4 MegaMoE layouts are checked to hand it every one of them.
     a2a_resolved = overrides.get("moe_a2a_backend", cfg.moe_a2a_backend)
     if (
         quant_resolved == "minimax_m3_nvfp4"
         and a2a_resolved == "megamoe"
-        and get_platform().is_blackwell
+        and get_platform().is_sm100
     ):
         return
     runner_resolved = overrides.get("moe_runner_backend", cfg.moe_runner_backend)
     raise ValueError(
         "MiniMax-M3 supports --enable-eplb only for the NVFP4 checkpoint on "
-        "Blackwell with --moe-a2a-backend megamoe, got "
+        "SM100 (B200/B300/GB200/GB300) with --moe-a2a-backend megamoe, got "
         f"quantization={quant_resolved}, moe_runner_backend={runner_resolved}, "
         f"moe_a2a_backend={a2a_resolved}"
     )
