@@ -35,6 +35,7 @@ from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     fold_u64,
     get_shm_exchange,
 )
+from sglang.srt.mem_cache import exclusive_l3
 from sglang.srt.mem_cache.allocator.page_interleave import (
     page_interleave_shard_size,
 )
@@ -67,6 +68,7 @@ from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
+    HiCacheStorageExtraInfo,
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
@@ -78,6 +80,9 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     PPPrefetchDecision,
     PrefetchOperation,
 )
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    StorageOperation as HybridStorageOperation,
+)
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.plan import (
@@ -86,6 +91,7 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_TOKEN,
     TREE_WINDOW,
 )
+from sglang.srt.mem_cache.l3_settle import SettleWindow
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
@@ -143,6 +149,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import get_device_module
+from sglang.srt.utils.log_utils import log_info_on_rank0
 from sglang.srt.utils.poll_timer import PollTimer
 
 if TYPE_CHECKING:
@@ -158,6 +165,9 @@ if TYPE_CHECKING:
     )
     from sglang.srt.mem_cache.l2_transfer import TransferCompletion
     from sglang.srt.mem_cache.pool_host import PoolEntry
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+        StorageBackupSpec,
+    )
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import DocReuse
 
@@ -195,6 +205,9 @@ device_module = get_device_module()
 # A drain is an object gather over the attention groups whatever its size,
 # so residency events coalesce this long instead of gathering every step.
 _STORAGE_KV_EVENT_DRAIN_INTERVAL_S = 0.1
+# Exclusive L3 move on reload removes a reload's L3 copy this long past the
+# backend's read lease; arbitrary, covers other ranks' reads landing later.
+_L3_MOVE_LEASE_MARGIN_S = 1.0
 
 
 class _OngoingWriteThrough(NamedTuple):
@@ -218,6 +231,17 @@ class _StoragePrefetchWait(msgspec.Struct):
     timeout_s: float = 0.0
     # Rank-agreed verdict of the per-tick vote; admission polls only read it.
     expired: bool = False
+
+
+class _PendingL3Move(NamedTuple):
+    """A reloaded node whose L3 copy is removed once the read lease expired."""
+
+    due: float
+    node_id: NodeId
+    keys: list[str]
+    pool_transfers: Optional[list[PoolTransfer]]
+    extra_info: HiCacheStorageExtraInfo
+    tokens: int
 
 
 class _OngoingPrefetch(NamedTuple):
@@ -264,6 +288,22 @@ class UnifiedRadixCache(BasePrefixCache):
     _storage_event_groups: Optional[list] = None
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
+    # Exclusive L3 under write_back (--enable-hicache-exclusive-l3); built by
+    # init_hicache when the configuration can use it, None otherwise.
+    _exclusive_l3: Optional[exclusive_l3.ExclusiveL3Tracker] = None
+    # Whether this rank logs the exclusive L3 summary (TP rank 0 of its stage).
+    _exclusive_l3_reports: bool = False
+    # Exclusive L3 move on reload (--enable-hicache-exclusive-l3-move-on-reload)
+    # and its reloads waiting for their L3 copy's removal, oldest first.
+    _l3_moves_on_reload: bool = False
+    _l3_pending_moves: Optional[deque] = None
+    _l3_move_delay_s: float = 0.0
+    # PP0 miss settling (--enable-hicache-l3-settle-miss-at-pp0), on every rank.
+    _settle: Optional[SettleWindow] = None
+    # Whether this rank logs the settle summary (TP rank 0 of its stage).
+    _settle_reports: bool = False
+    # The settle window this tick's ready-count exchange relayed.
+    _settle_relayed: Optional[list[int]] = None
 
     def __init__(
         self,
@@ -591,6 +631,13 @@ class UnifiedRadixCache(BasePrefixCache):
         # ongoing_backup: the ack drain settles every write at a rank-agreed
         # written prefix of this span (buffer mode reads it from its entry).
         self._backup_requested_tokens: dict[int, int] = {}
+        if self._exclusive_l3 is not None:
+            self._exclusive_l3.reset()
+        if self._settle is not None:
+            # The controller restarts its issue numbering in the reset below.
+            self._settle.reset()
+            self._prefetch_handles_by_seq.clear()
+            self._settled_prefetch_seqs.clear()
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.reset()
             # The dropped writes' content no longer reaches a storage ack.
@@ -750,6 +797,129 @@ class UnifiedRadixCache(BasePrefixCache):
                 enable_storage_metrics=self._enable_metrics_flag,
                 extra_metric_labels=self.extra_metric_labels,
             )
+        if get_memory().enable_hicache_exclusive_l3:
+            self._init_exclusive_l3()
+        if get_memory().enable_hicache_exclusive_l3_move_on_reload:
+            self._init_l3_move_on_reload()
+        if get_memory().enable_hicache_l3_settle_miss_at_pp0:
+            self._init_l3_settle()
+
+    def _init_l3_settle(self) -> None:
+        cc = self.cache_controller
+        if cc is None or not (self.enable_storage and cc.settle_miss_at_pp0):
+            logger.warning(
+                "--enable-hicache-l3-settle-miss-at-pp0: set but inactive "
+                "(needs a storage backend with --hicache-host-memory-mode cache "
+                "and pipeline parallelism)"
+            )
+            return
+        self._settle = SettleWindow()
+        # Lookups still registered, by issue number; settled ones awaiting
+        # their drain.
+        self._prefetch_handles_by_seq: dict[int, CacheRequestHandle] = {}
+        self._settled_prefetch_seqs: set[int] = set()
+        self._settle_reports = (
+            self.tp_world_size == 1
+            or torch.distributed.get_rank(group=self.tp_group) == 0
+        )
+        cc.keeps_local_hits = cc.query_ahead
+        log_info_on_rank0(
+            logger,
+            "--enable-hicache-l3-settle-miss-at-pp0: engaged (every stage "
+            "admits a lookup that PP0's own query misses at the next tick, with no "
+            f"re-issue; window {self._settle.width} lookups per tick; PP0 queries "
+            "ahead of the cross-stage reduce)",
+        )
+
+    def _disengage_l3_settle(self) -> None:
+        if self._settle is None:
+            return
+        self._settle = None
+        self.cache_controller.keeps_local_hits = False
+        logger.warning("HiCache L3 miss settling at PP0 off: storage detached.")
+
+    def _exclusive_l3_inactive_reason(self) -> Optional[str]:
+        if not (self.is_write_back and self.host_memory_mode == "cache"):
+            return "needs --hicache-host-memory-mode cache with write_back"
+        if not self.enable_storage:
+            return "needs a storage backend"
+        anchor_pool = self.cache_controller.mem_pool_host.get_entry().host_pool
+        if anchor_pool.logical_page_size != self.page_size:
+            return "needs the host pool page size to equal the tree page size"
+        return None
+
+    def _init_exclusive_l3(self) -> None:
+        reason = self._exclusive_l3_inactive_reason()
+        if reason is not None:
+            logger.warning(
+                "--enable-hicache-exclusive-l3: set but inactive (%s)", reason
+            )
+            return
+        self._exclusive_l3 = exclusive_l3.ExclusiveL3Tracker(
+            host_tokens=self.cache_controller.mem_pool_host.logical_size,
+            page_size=self.page_size,
+            watermark=exclusive_l3.WATERMARK,
+            max_inflight_tokens=exclusive_l3.MAX_INFLIGHT_TOKENS,
+        )
+        tracker = self._exclusive_l3
+        self._exclusive_l3_reports = (
+            self.tp_world_size == 1
+            or torch.distributed.get_rank(group=self.tp_group) == 0
+        )
+        log_info_on_rank0(
+            logger,
+            "--enable-hicache-exclusive-l3: engaged (no L3 write at host "
+            "insert; the oldest host-only pages are written ahead of host "
+            f"eviction from {tracker.start_used_tokens} of {tracker.host_tokens} "
+            f"host tokens used, until {tracker.reserve_tokens} host tokens are "
+            f"in L3 or {tracker.max_inflight_tokens} tokens are in flight)",
+        )
+        if not get_memory().enable_hicache_write_back_device_anchor_lookup:
+            log_info_on_rank0(
+                logger,
+                "--enable-hicache-exclusive-l3: without "
+                "--enable-hicache-write-back-device-anchor-lookup a prefix "
+                "still on device never looks up its evicted continuation in L3",
+            )
+        if self.metrics_collector is not None:
+            self.metrics_collector.increment_dropped_tokens(
+                num_tokens=0, reason="exclusive_l3_unstored", pool=PoolName.KV.value
+            )
+
+    def _init_l3_move_on_reload(self) -> None:
+        backend = self.cache_controller.storage_backend
+        if self._exclusive_l3 is None:
+            reason = "needs --enable-hicache-exclusive-l3 engaged"
+        elif not backend.supports_batch_remove():
+            reason = f"{type(backend).__name__} cannot remove pages"
+        else:
+            reason = None
+        if reason is not None:
+            logger.warning(
+                "--enable-hicache-exclusive-l3-move-on-reload: set but inactive (%s)",
+                reason,
+            )
+            return
+        self._l3_moves_on_reload = True
+        self._l3_pending_moves = deque()
+        self._l3_move_delay_s = backend.read_lease_s() + _L3_MOVE_LEASE_MARGIN_S
+        log_info_on_rank0(
+            logger,
+            "--enable-hicache-exclusive-l3-move-on-reload: engaged (a page "
+            "reloaded from L3 is host-only, written again ahead of host eviction, "
+            f"and its L3 copy is removed {self._l3_move_delay_s:g} s after the "
+            "reload unless the page left the tree or was written again)",
+        )
+
+    def _disengage_exclusive_l3(self, reason: str) -> None:
+        if self._exclusive_l3 is None:
+            return
+        self._exclusive_l3 = None
+        self._l3_moves_on_reload = False
+        self._l3_pending_moves = None
+        logger.warning(
+            "HiCache exclusive L3 off: %s; host inserts write to L3 again.", reason
+        )
 
     def register_sidecar_pool(
         self, spec: SidecarPoolSpec, entry: Optional[PoolEntry] = None
@@ -1323,6 +1493,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 reason="write_through_unbacked_eviction",
             )
         self._accumulate_tracker(tracker, result.tracker)
+        if result.backup_kv is None and self._exclusive_l3 is not None:
+            # Under write_back a leaf with no copy to make is demoted.
+            self._note_host_only(node_id)
         return result.backup_kv
 
     def _demote(self, node_id: NodeId, tracker: dict[ComponentType, int]) -> None:
@@ -1330,6 +1503,72 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.tree_core.demote(node_id)
         self._apply_eviction_result(result)
         self._accumulate_tracker(tracker, result.tracker)
+        if self._exclusive_l3 is not None:
+            self._note_host_only(node_id)
+
+    def _note_host_only(self, node_id: NodeId) -> None:
+        # The tree core hands out a node's host slots only in a backup spec.
+        spec = self.tree_core.build_storage_backup_spec(node_id, False)
+        self._exclusive_l3.on_demote(node_id, spec.host_value)
+
+    def _note_l3_reload(
+        self, operation, insert_result, host_indices, completed_tokens: int
+    ) -> None:
+        """Exclusive L3 beliefs for the pages a prefetch just inserted into host
+        (the rank-agreed span past what host already held). Move on reload makes
+        them host-only, written again ahead of host eviction, and parks their L3
+        copy's removal until the read lease expired; otherwise they stay believed
+        stored."""
+        reloaded = host_indices[insert_result.prefix_len : completed_tokens]
+        node_id = insert_result.inserted_host_node
+        if not self._l3_moves_on_reload or node_id is None or len(reloaded) == 0:
+            self._exclusive_l3.on_prefetch_insert(reloaded)
+            return
+        self._note_host_only(node_id)
+        first = insert_result.prefix_len // self.page_size
+        last = completed_tokens // self.page_size
+        prefix_keys = operation.prefix_keys
+        if prefix_keys is not None:
+            prefix_keys = list(prefix_keys) + list(operation.hash_value[:first])
+        self._l3_pending_moves.append(
+            _PendingL3Move(
+                due=time.monotonic() + self._l3_move_delay_s,
+                node_id=node_id,
+                keys=list(operation.hash_value[first:last]),
+                pool_transfers=(
+                    operation.pool_transfers
+                    if isinstance(operation, HybridStorageOperation)
+                    else None
+                ),
+                extra_info=HiCacheStorageExtraInfo(prefix_keys=prefix_keys),
+                tokens=len(reloaded),
+            )
+        )
+
+    def _remove_due_l3_copies(self) -> None:
+        """Queue the removal of each due reload's L3 copy behind this stage's
+        pending writes, unless the node left the tree (the copy is then the only
+        one) or was written again meanwhile (the copy is the stored one)."""
+        pending, tracker = self._l3_pending_moves, self._exclusive_l3
+        now = time.monotonic()
+        while pending and pending[0].due <= now:
+            move = pending.popleft()
+            if not self._l3_copy_duplicates_tree(move.node_id):
+                tracker.counters.move_cancelled_tokens += move.tokens
+                continue
+            self.cache_controller.remove_storage_pages(
+                move.keys,
+                pool_transfers=move.pool_transfers,
+                extra_info=move.extra_info,
+            )
+            tracker.counters.moved_tokens += move.tokens
+
+    def _l3_copy_duplicates_tree(self, node_id: NodeId) -> bool:
+        tracker = self._exclusive_l3
+        if not self._tree_has_node(node_id) or tracker.has_write_in_flight(node_id):
+            return False
+        spec = self.tree_core.build_storage_backup_spec(node_id, False)
+        return spec is None or not tracker.is_stored(spec.host_value)
 
     def _drop_subtree_no_host(
         self, node_id: NodeId, tracker: dict[ComponentType, int]
@@ -1622,7 +1861,7 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def _record_dropped_tokens(self, dropped_tokens: int, reason: str) -> None:
-        """Record logical KV tokens irreversibly dropped without a host backup."""
+        """Record logical KV tokens irreversibly dropped without a lower-tier copy."""
         if self.metrics_collector is None or dropped_tokens <= 0:
             return
         self.metrics_collector.increment_dropped_tokens(
@@ -2223,7 +2462,29 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> None:
         # Free per component host-pool slots, consuming each entry as it frees.
         for ct in list(host_frees):
-            self.components[ct].free_host_values(host_frees.pop(ct))
+            host_values = host_frees.pop(ct)
+            if ct == BASE_COMPONENT_TYPE and self._exclusive_l3 is not None:
+                self._count_exclusive_l3_losses(host_values)
+            self.components[ct].free_host_values(host_values)
+
+    def _count_exclusive_l3_losses(self, host_values: list[torch.Tensor]) -> None:
+        lost_tokens = 0
+        for host_value in host_values:
+            for owner, tokens in self._exclusive_l3.on_free(host_value).items():
+                # A live owner is a device duplicate whose host copy was
+                # reclaimed; a host-only page goes only with its node.
+                if not self._tree_has_node(owner):
+                    lost_tokens += tokens
+        if lost_tokens:
+            self._exclusive_l3.record_lost(lost_tokens)
+            self._record_dropped_tokens(lost_tokens, reason="exclusive_l3_unstored")
+
+    def _tree_has_node(self, node_id: NodeId) -> bool:
+        try:
+            self.tree_core.is_full_device_evicted(node_id)
+        except KeyError:
+            return False
+        return True
 
     def evict_host(
         self, num_tokens: int, component_type: ComponentType = BASE_COMPONENT_TYPE
@@ -2765,7 +3026,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self.tree_core.finish_write_through(publish_node_ids, ack_id)
         if lock_params is not None:
             self.dec_lock_ref(lock_node_id, lock_params)
-        if self.enable_storage:
+        # Exclusive L3 writes a page when it is about to leave host, not here.
+        if self.enable_storage and self._exclusive_l3 is None:
             # Back up each fragment: after a split, lock_node only holds the
             # suffix; the prefix fragment must be persisted as well.
             for node_id in publish_node_ids:
@@ -2879,6 +3141,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Commit the loaded KV back onto the node + apply its emitted actions.
         self._commit_load_back(node_id, device_indices, kv_xfer, comp_xfers)
+        if self._exclusive_l3 is not None:
+            self._exclusive_l3.on_load_back(kv_xfer.host_indices)
         self.name_loaded_window_rows_by_owner(aux_xfers)
 
         receipt = _OngoingLoadBack(
@@ -2985,7 +3249,11 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         if spec is None:
             return
+        self._write_storage_spec(node_id, spec)
 
+    def _write_storage_spec(self, node_id: NodeId, spec: StorageBackupSpec) -> int:
+        """Queue the storage write of ``spec``, host-locking ``node_id`` until
+        its ack; returns the operation id."""
         kv_xfer = PoolTransfer(
             name=PoolName.KV,
             host_indices=spec.host_value,
@@ -3016,6 +3284,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self._backup_requested_tokens[operation_id] = (
             len(spec.hash_value) * self.page_size
         )
+        return operation_id
 
     def is_backuped(self, node_id: NodeId) -> bool:
         return self.tree_core.is_backuped(node_id)
@@ -3329,6 +3598,8 @@ class UnifiedRadixCache(BasePrefixCache):
             anchor_lock_params,
             comp_xfers,
         )
+        if self._settle is not None:
+            self._prefetch_handles_by_seq[operation.prefetch_seq] = request
         if buffer_mode:
             # The query reads no tree state; pinning across it would hold the
             # anchor cap for a storage round trip, so the pin waits for IO commit.
@@ -3429,13 +3700,17 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _hicache_sync_digest(self) -> int:
         """Value piggybacked on the ready-count MIN sync: equal on every rank
-        iff the write_back reclaim victim order matched and, when the deadline
-        vote reads it, so did the live prefetch set (`ongoing_prefetch` in
-        insertion order). The admission polls retire per request, so a rank
+        iff the write_back reclaim victim order, the exclusive L3 write order
+        (when engaged) and, when the deadline vote reads it, the live prefetch
+        set (`ongoing_prefetch` in insertion order) matched. The admission
+        polls retire per request, so a rank
         that left the loop earlier than its peers (#30760) is caught here, in
         the same tick on every rank, instead of hanging in a vote of a
         different length. Fits int64: 42-bit digest * 1000003 + crc32."""
         digest = self.tree_core.write_back_duplicate_reclaim_digest
+        if self._exclusive_l3 is not None:
+            # Both 42-bit, so the XOR keeps the int64 budget below.
+            digest ^= self._exclusive_l3.digest
         if (
             self.enable_storage
             and self.prefetch_stop_policy == "timeout"
@@ -3677,6 +3952,10 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller.mem_pool_host.free(
                 host_indices[: insert_result.prefix_len]
             )
+            if self._exclusive_l3 is not None:
+                self._note_l3_reload(
+                    operation, insert_result, host_indices, completed_tokens
+                )
             loaded_from_storage = completed_tokens - insert_result.prefix_len
             # Cache mode has only completed L3 -> L2 here. Keep the usable
             # storage span unresolved until admission proves that L2 -> L1
@@ -4411,6 +4690,13 @@ class UnifiedRadixCache(BasePrefixCache):
                         break
                     parked.popleft()
             for operation in _drain_queue(cc.prefetch_hit_queue, n_storage_hit):
+                if self._settle is not None:
+                    # Every drained lookup leaves the issue-number map; a settled
+                    # one was already revoked and only gets counted.
+                    self._prefetch_handles_by_seq.pop(operation.prefetch_seq, None)
+                    if operation.prefetch_seq in self._settled_prefetch_seqs:
+                        self._account_settled_lookup(operation)
+                        continue
                 self._invalidate_absent_from_hit_query(operation)
                 request = operation.handle
                 hit_tokens = operation.storage_hit_count
@@ -4501,16 +4787,15 @@ class UnifiedRadixCache(BasePrefixCache):
             # (dropped by reset or detach) or a buffer-mode write of another
             # pool, which carries no KV pages and settles whole.
             requested = [self._backup_requested_tokens_of(op.id) for op in acked]
-            if cc.backup_skip:
-                # Not the KV writer (replicated MLA KV): this rank's
-                # completed_tokens carries no KV evidence, so it vouches for
-                # the whole span; its own rank-sharded sidecars are written
-                # whole or logged by the controller.
-                written = [req or 0 for req in requested]
-            else:
+            written = [
+                self._kv_written_tokens(op, req or 0)
+                for op, req in zip(acked, requested)
+            ]
+            if self._exclusive_l3 is not None:
+                # Exclusive L3 believes a page stored only when its sidecars are.
                 written = [
-                    min(op.completed_tokens, req or 0)
-                    for op, req in zip(acked, requested)
+                    self._sidecar_written_tokens(op, kv_tokens=w)
+                    for op, w in zip(acked, written)
                 ]
             if n_backup is not None:
                 # n_backup is the rank-agreed count, so this tensor has the
@@ -4622,6 +4907,12 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             self._backup_requested_tokens.pop(operation.id, None)
             entry = self.ongoing_backup.pop(operation.id, None)
+            if self._exclusive_l3 is not None and requested_tokens is not None:
+                self._settle_exclusive_l3_write(
+                    operation,
+                    requested_tokens=requested_tokens,
+                    agreed_tokens=agreed_tokens,
+                )
             if entry is not None:
                 node_id, lock_params = entry
                 self.dec_host_lock_ref(node_id, lock_params)
@@ -4650,6 +4941,91 @@ class UnifiedRadixCache(BasePrefixCache):
                 collector.log_storage_backup_failed_tokens(
                     requested_tokens - agreed_tokens
                 )
+
+    def _kv_written_tokens(self, operation, requested_tokens: int) -> int:
+        if self.cache_controller.backup_skip:
+            # Not the KV writer (replicated MLA KV): this rank's
+            # completed_tokens carries no KV evidence, so it vouches for the
+            # whole span; its own rank-sharded sidecars are written whole or
+            # logged by the controller.
+            return requested_tokens
+        return min(operation.completed_tokens, requested_tokens)
+
+    def _sidecar_written_tokens(self, operation, *, kv_tokens: int) -> int:
+        """``kv_tokens`` cut at the first page a KV-keyed sidecar pool of the
+        write missed on this rank."""
+        if not isinstance(operation, HybridStorageOperation):
+            return kv_tokens
+        pool_pages = operation.pool_storage_result.extra_pool_hit_pages
+        sidecar_pages = [
+            pool_pages[transfer.name]
+            for transfer in operation.pool_transfers or ()
+            if transfer.indices_from_pool == PoolName.KV and transfer.name in pool_pages
+        ]
+        return min([kv_tokens, *(pages * self.page_size for pages in sidecar_pages)])
+
+    def _settle_exclusive_l3_write(
+        self, operation, *, requested_tokens: int, agreed_tokens: int
+    ) -> None:
+        tracker = self._exclusive_l3
+        node_id = tracker.on_write_ack(operation.id, agreed_tokens)
+        if node_id is None:
+            return
+        kv_written = self._kv_written_tokens(operation, requested_tokens)
+        tracker.record_write_outcome(
+            requested=requested_tokens,
+            kv_written=kv_written,
+            written=self._sidecar_written_tokens(operation, kv_tokens=kv_written),
+            agreed=agreed_tokens,
+        )
+        # The host-only parent goes next: host eviction reaches it once this
+        # node is gone, and a prefix split off this node has no demote of its own.
+        (path,) = self.tree_core.collect_path_info([node_id])
+        if len(path) > 1 and path[-2].full_value_len is None:
+            tracker.queue_next(path[-2].node_id)
+
+    def _write_oldest_host_pages_to_l3(self) -> None:
+        """Exclusive L3: write the oldest host-only nodes ahead of their host
+        eviction, without waiting for the writes."""
+        tracker = self._exclusive_l3
+        if self._l3_pending_moves:
+            self._remove_due_l3_copies()
+        tracker.compact_queue(keep=self._is_host_only)
+        host_pool = self.cache_controller.mem_pool_host
+        used_tokens = host_pool.logical_size - host_pool.available_size()
+        while tracker.wants_write(used_tokens=used_tokens):
+            node_id = tracker.pop_oldest()
+            if tracker.has_write_in_flight(node_id) or not self._is_host_only(node_id):
+                # Back on device: its next demote queues it again.
+                continue
+            spec = self.tree_core.build_storage_backup_spec(
+                node_id, self.hicache_storage_pass_prefix_keys
+            )
+            if spec is None or tracker.is_stored(spec.host_value):
+                continue
+            tracker.on_write_issued(
+                self._write_storage_spec(node_id, spec), node_id, spec.host_value
+            )
+        self._report_exclusive_l3_summary()
+
+    def _is_host_only(self, node_id: NodeId) -> bool:
+        try:
+            return self.tree_core.is_full_device_evicted(node_id)
+        except KeyError:
+            # Evicted from host since it was queued.
+            return False
+
+    def _report_exclusive_l3_summary(self) -> None:
+        # TP rank 0 of every PP stage: each stage writes and loses its own pages.
+        tracker = self._exclusive_l3
+        if self._l3_moves_on_reload:
+            tracker.counters.remove_misses = self.cache_controller.storage_remove_misses
+        if self._exclusive_l3_reports and tracker.take_summary(now=time.monotonic()):
+            logger.info(
+                tracker.counters.summary(
+                    stage=self.pp_rank, moves=self._l3_moves_on_reload
+                )
+            )
 
     def drain_storage_control_queues(self) -> None:
         cc = self.cache_controller
@@ -4738,7 +5114,11 @@ class UnifiedRadixCache(BasePrefixCache):
         """Detach (disable) the HiCache storage backend at runtime."""
         if self._storage_attachment is None:
             return False, "HiCache storage backend is not initialized."
-        return self._storage_attachment.detach()
+        ok, message = self._storage_attachment.detach()
+        if ok:
+            self._disengage_exclusive_l3("the storage backend was detached")
+            self._disengage_l3_settle()
+        return ok, message
 
     def shutdown(self) -> None:
         """Best-effort auto-detach of the storage backend on process shutdown."""
@@ -4753,6 +5133,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # L3 is empty now: every storage-presence belief is stale, and a
             # retained positive would skip that page's backup forever.
             self.storage_existence_cache.clear()
+            self._disengage_exclusive_l3("the storage backend was cleared")
         return ok
 
     # ---- HiCache: Async Event Management ----
@@ -4831,12 +5212,15 @@ class UnifiedRadixCache(BasePrefixCache):
                 if event_column and mins[counts_end] == 0:
                     self._drain_storage_kv_events()
                 return mins[0], mins[1], tuple(mins[2:counts_end]), extra_pool_names
+        # Settle engages only with PP, so never on the shared-memory path above.
+        settle_slots = self._settle_window_slots() if self._settle is not None else []
         ready_counts = torch.tensor(
             [
                 write_acks,
                 load_acks,
                 *storage_queue_sizes,
                 *event_column,
+                *settle_slots,
                 digest,
                 -digest,
             ],
@@ -4855,12 +5239,74 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         if event_column and count_values[counts_end] == 0:
             self._drain_storage_kv_events()
+        if settle_slots:
+            settle_start = counts_end + len(event_column)
+            self._settle_relayed = count_values[
+                settle_start : settle_start + len(settle_slots)
+            ]
         return (
             count_values[0],
             count_values[1],
             tuple(count_values[2:counts_end]),
             extra_pool_names,
         )
+
+    def _settle_window_slots(self) -> list[int]:
+        """This rank's part of the settle window: PP0's own query results from
+        the window base on; other stages' slots are overwritten by the relay."""
+        if self.pp_rank != 0:
+            return self._settle.slots([], overflow=False, threshold=0)
+        own_hits, overflow = self.cache_controller.take_local_hits(
+            base=self._settle.base, width=self._settle.width
+        )
+        return self._settle.slots(
+            own_hits, overflow=overflow, threshold=self.prefetch_threshold
+        )
+
+    def _apply_settle_window(self) -> None:
+        """Settle, on every rank alike, the lookups the relayed window flags."""
+        relayed, self._settle_relayed = self._settle_relayed, None
+        for seq in self._settle.apply(relayed):
+            self._settle_prefetch_miss(seq)
+        if self.pp_rank == 0:
+            self.cache_controller.drop_local_hits_below(self._settle.base)
+
+    def _settle_prefetch_miss(self, seq: int) -> None:
+        handle = self._prefetch_handles_by_seq.pop(seq, None)
+        info = None if handle is None else self.ongoing_prefetch.get(handle)
+        if info is None or info.operation.prefetch_seq != seq:
+            # Already drained or revoked, or the handle moved on to a new lookup.
+            return
+        self._settled_prefetch_seqs.add(seq)
+        self._settle.counts.settled += 1
+        self._settle.counts.settled_tokens += len(info.prefetch_key)
+        self.storage_prefetch_retries.cancel(handle.rid)
+        self.revoke_pending_prefetch(handle)
+
+    def _account_settled_lookup(self, operation) -> None:
+        """The drain of a settled lookup: the below-threshold drain's accounting
+        of its reduced count."""
+        self._settled_prefetch_seqs.discard(operation.prefetch_seq)
+        self._invalidate_absent_from_hit_query(operation)
+        self._account_prefetch_outcome(operation, revoked=True)
+        hit_tokens = operation.storage_hit_count
+        if (
+            hit_tokens > 0
+            and self.enable_storage_metrics
+            and self.storage_metrics_collector is not None
+        ):
+            collector = self.storage_metrics_collector
+            collector.log_storage_prefetch_hit_tokens(hit_tokens)
+            collector.log_storage_prefetch_unfulfilled_tokens(
+                hit_tokens, "below_threshold"
+            )
+
+    def _report_settle_summary(self) -> None:
+        # TP rank 0 of every PP stage: each stage settles the same lookups.
+        counts = self._settle.counts
+        counts.query_ahead_failures = self.cache_controller.query_ahead_failures
+        if self._settle_reports and self._settle.take_summary(now=time.perf_counter()):
+            logger.info(counts.summary(stage=self.pp_rank))
 
     def _shm_count_exchange(self) -> Optional[ShmTagExchange]:
         # Only the single-group, single-stage layout; anything else keeps the gloo reduce.
@@ -5282,6 +5728,9 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_queue_sizes,
             extra_pool_names,
         ) = self._sync_hicache_ready_counts()
+        if self._settle is not None:
+            # Before the drains below and this step's admission.
+            self._apply_settle_window()
         self.writing_check(finish_count=write_finish_count)
         self.loading_check(finish_count=load_finish_count)
 
@@ -5302,8 +5751,12 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.enable_storage:
             # After the drain: a prefetch it retired is not voted on.
             self._vote_prefetch_deadlines()
+            if self._exclusive_l3 is not None:
+                self._write_oldest_host_pages_to_l3()
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.flush_pending_writes()
+        if self._settle is not None:
+            self._report_settle_summary()
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
             storage_metrics = self.cache_controller.storage_backend.get_stats()
             if storage_metrics is None:
