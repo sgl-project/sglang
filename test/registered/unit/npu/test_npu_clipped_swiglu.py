@@ -141,6 +141,52 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
             torch.equal(vit_out.as_subclass(torch.Tensor), _ref_vit_swiglu_clamped(raw, 7.0))
         )
 
+    def test_missing_aclnn_symbol_in_old_cann_caches_and_falls_back(self):
+        from sglang.srt.models.glm5_next import swiglu_clamped as _swiglu_clamped
+        swiglu_clamped = getattr(_swiglu_clamped, "__wrapped__", _swiglu_clamped)
+
+        raw = torch.randn((4, 16), dtype=torch.bfloat16) * 5.0
+        x_npu = _FakeNpuTensor(raw)
+
+        for err_msg in (
+            (
+                "aclnnClippedSwiglu or aclnnClippedSwigluGetWorkspaceSize not in "
+                "libopapi.so, or libopapi.so not found.\n"
+                "[ERROR] 2026-12-09-17:00:00 (PID:1234, Device:0, RankID:0)"
+            ),
+            "aclnnClippedSwigluGetWorkspaceSize not in libopapi.so",
+            "Get aclnnClippedSwigluGetWorkspaceSize failed",
+            "aclnnClippedSwiglu function not found.",
+        ):
+            with self.subTest(err_msg=err_msg):
+                _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
+                call_count = 0
+
+                def missing_symbol_op(*args, **kwargs):
+                    nonlocal call_count
+                    call_count += 1
+                    raise RuntimeError(err_msg)
+
+                fake_ops = SimpleNamespace(npu_clipped_swiglu=missing_symbol_op)
+                with patch.object(torch.ops, "npu", fake_ops, create=True):
+                    act = NPUSwigluWithLimit(limit=7.0)
+                    out1, scale1 = act._apply_activation(x_npu)
+                    out2, scale2 = act._apply_activation(x_npu)
+                    vit_out = swiglu_clamped(x_npu, 7.0)
+
+                self.assertEqual(call_count, 1)
+                self.assertIs(_NPU_CLIPPED_SWIGLU_SUPPORT.get((0, torch.bfloat16)), False)
+                self.assertIsNone(scale1)
+                self.assertIsNone(scale2)
+                self.assertTrue(torch.equal(out1, _ref_clipped_swiglu(raw, limit=7.0)))
+                self.assertTrue(torch.equal(out2, _ref_clipped_swiglu(raw, limit=7.0)))
+                self.assertTrue(
+                    torch.equal(
+                        vit_out.as_subclass(torch.Tensor),
+                        _ref_vit_swiglu_clamped(raw, 7.0),
+                    )
+                )
+
     def test_oom_and_device_errors_are_reraised_not_swallowed(self):
         raw = torch.randn((4, 16), dtype=torch.bfloat16)
         act = NPUSwigluWithLimit(limit=7.0)
@@ -152,7 +198,19 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
             RuntimeError("stream not found"),
             RuntimeError("aclnnClippedSwiglu: stream not found"),
             RuntimeError("aclnnClippedSwiglu failed, error code 161001"),
+            RuntimeError(
+                "aclnnClippedSwiglu failed, error code 161001: input shape is nullptr"
+            ),
             RuntimeError("aclnnClippedSwiglu failed, error code 161002"),
+            RuntimeError(
+                "aclnnClippedSwiglu failed, error code 161002\n"
+                "[ERROR] 2026-12-09-17:00:00 (PID:1234, Device:0, RankID:0) "
+                "ERR01100 OPS call acl api failed"
+            ),
+            RuntimeError(
+                "aclnnClippedSwiglu failed: invalid param, error code 161002\n"
+                "[ERROR] DeviceID:0, Rank ID: 0"
+            ),
         ):
             with self.subTest(err=repr(err)):
                 _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
@@ -210,6 +268,10 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
             RuntimeError("aclnnClippedSwiGlu unsupported shape"),
             NotImplementedError("unsupported shape"),
             RuntimeError("aclnnClippedSwiGlu dim out of range, error code 161002"),
+            RuntimeError(
+                "aclnnClippedSwiGlu failed, error code 161002: unsupported rank 4\n"
+                "[ERROR] PID:1234, Device:0, RankID:0"
+            ),
         ):
             with self.subTest(shape_err=repr(shape_err)):
                 _NPU_CLIPPED_SWIGLU_SUPPORT.clear()
