@@ -172,11 +172,6 @@ class AscendRunnerCore(MoeRunnerCore):
         if envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get() and isinstance(
             w13_kernel, int8_methods
         ):
-            if get_moe_a2a_backend().is_ascend_fuseep():
-                raise RuntimeError(
-                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 is incompatible "
-                    "with ascend_fuseep, which executes its own expert GEMMs"
-                )
             if not (
                 isinstance(kernel, int8_methods)
                 and config.activation == "silu"
@@ -338,7 +333,7 @@ class AscendRunnerCore(MoeRunnerCore):
 
         swiglu_limit = self._fused_int8_swiglu_limit
         if swiglu_limit is not None:
-            hidden_states, pertoken_scale = w13_kernel.apply_fused_int8_gmm1_swiglu(
+            fused_output = w13_kernel.apply_fused_int8_gmm1_swiglu(
                 quant_info,
                 x,
                 expert_tokens,
@@ -346,6 +341,10 @@ class AscendRunnerCore(MoeRunnerCore):
                 group_list_type=group_list_type,
                 swiglu_limit=swiglu_limit,
             )
+            if fused_output is None:
+                # This rank received no tokens but must still participate in combine.
+                return AscendRunnerOutput(x.new_empty(x.shape, dtype=original_dtype))
+            hidden_states, pertoken_scale = fused_output
         elif _uses_fused_gmm1(w13_kernel, self.config):
             # --- w13 projection + activation, fused into one kernel ---
             # The fused gmm1 returns activations already requantised for gmm2,
@@ -560,6 +559,8 @@ def _pre_permute_alltoallv(
         .reshape(-1)
     )
     local_ids = torch.repeat_interleave(local_ids, local_counts).view(-1, 1)
+    if received.shape[0] == 0 and local_ids.numel() != 0:
+        raise RuntimeError("Empty AllToAllV receive requires all-zero expert counts")
 
     if quant_mode not in (-1, INT8_QUANT_MODE) and received_scale is not None:
         received_scale = _reshape_received_scale(received_scale)
@@ -648,6 +649,8 @@ def pre_permute_deepep_normal_to_ascend(
         topk_weights,
         num_recv_tokens_per_expert,
     ) = dispatch_output
+    if hidden_states.shape[0] == 0 and any(num_recv_tokens_per_expert):
+        raise RuntimeError("Empty DeepEP receive requires all-zero expert counts")
     group_list = torch.tensor(
         num_recv_tokens_per_expert,
         dtype=torch.int64,

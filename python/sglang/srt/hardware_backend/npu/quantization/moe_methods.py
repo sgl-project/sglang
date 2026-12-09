@@ -669,7 +669,8 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
         pertoken_scale: Optional[torch.Tensor],
         group_list_type: int,
         swiglu_limit: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """Return requantized activations and scales, or None for an empty rank."""
         w4a8 = isinstance(self, NPUW4A8Int8MoEMethod)
         fused = get_grouped_matmul_swiglu_quant(require_w4a8=w4a8)
         if fused is None:
@@ -681,9 +682,9 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
                 f"{quantization} operator."
             )
         device = hidden_states.device
-        if hidden_states.ndim != 2 or hidden_states.shape[0] == 0:
+        if hidden_states.ndim != 2:
             raise RuntimeError(
-                "grouped_matmul_swiglu_quant requires a nonempty 2D activation "
+                "grouped_matmul_swiglu_quant requires a 2D activation "
                 f"tensor, got shape {tuple(hidden_states.shape)}"
             )
         if (
@@ -790,15 +791,14 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
                 f"w13_scale_bias present={compensation is not None}"
             )
 
+        rows = hidden_states.shape[0]
         if pertoken_scale is None:
             if hidden_states.dtype not in (torch.float16, torch.bfloat16):
                 raise RuntimeError(
                     "grouped_matmul_swiglu_quant requires FP16/BF16 activations "
                     f"when per-token scales are absent, got {hidden_states.dtype}"
                 )
-            hidden_states, pertoken_scale = self.hidden_states_quantizer(hidden_states)
         else:
-            rows = hidden_states.shape[0]
             if (
                 hidden_states.dtype != torch.int8
                 or pertoken_scale.dtype != torch.float32
@@ -814,6 +814,12 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
                 )
             if pertoken_scale.ndim == 2:
                 pertoken_scale = pertoken_scale.squeeze(-1)
+
+        if rows == 0:
+            return None
+
+        if pertoken_scale is None:
+            hidden_states, pertoken_scale = self.hidden_states_quantizer(hidden_states)
 
         group_list = expert_tokens.cumsum(0) if group_list_type == 1 else expert_tokens
         return fused(
