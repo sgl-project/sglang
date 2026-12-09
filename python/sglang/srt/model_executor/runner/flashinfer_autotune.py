@@ -27,6 +27,11 @@ import torch
 from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
@@ -79,6 +84,87 @@ def _serves_block_fp8_as_mxfp8_on_flashinfer(model_runner: ModelRunner) -> bool:
     return False
 
 
+def is_solo_elastic_ep_joiner_warmup(model_runner: ModelRunner) -> bool:
+    """Whether an elastic-EP offset joiner warms up outside cohort recapture.
+
+    With decode CUDA graphs enabled (``Backend.FULL``), a target joiner defers
+    warmup until ``_recapture_elastic_cuda_graphs``, where primary and joiner
+    ranks run the autotune dummy forward together. Otherwise the joiner runs
+    ``EagerRunner.warmup`` alone while the primary is not calling NIXL
+    ``connect_ranks``, so an autotune dummy forward would deadlock the NIXL
+    rendezvous.
+    """
+    if not get_exec().moe.is_ep_offset_joiner:
+        return False
+    parallel = get_parallel()
+    defer_to_recapture = (
+        not getattr(model_runner, "is_draft_worker", False)
+        and get_exec().moe.elastic_ep_backend is not None
+        and parallel.max_ep_size is not None
+        and parallel.max_ep_size > parallel.tp_size
+        and check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
+    )
+    return not defer_to_recapture
+
+
+def maybe_load_flashinfer_autotune_cache(model_runner: ModelRunner) -> bool:
+    """Load persisted per-rank FlashInfer tactics without running a warmup forward.
+
+    Used when a solo elastic-EP joiner skips the autotune dummy forward to avoid
+    an unmatched NIXL rendezvous; if a matching cache file already exists on
+    disk (for example in a shared cache directory), its tactics are still loaded
+    into ``AutoTuner`` before serving.
+    """
+    mr = model_runner
+    if (
+        mr.device != "cuda"
+        or get_parallel().enable_kv_cache_sharding
+        or get_exec().kernel.disable_flashinfer_autotune
+        or get_exec().deterministic.enable_deterministic_inference
+        or not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
+        or not _kernels_take_flashinfer_tactics(
+            mr, for_speculative_draft=getattr(mr, "is_draft_worker", False)
+        )
+    ):
+        return False
+
+    cache_path = flashinfer_autotune_cache_path(mr, create_dir=False)
+    if not cache_path.is_file():
+        logger.info(
+            "Skipping FlashInfer autotune warmup forward on elastic-EP joiner "
+            "(no cached tactics at %s; serving with defaults).",
+            cache_path,
+        )
+        return False
+
+    from flashinfer.autotuner import AutoTuner
+
+    try:
+        loaded = AutoTuner.get().load_configs(str(cache_path))
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "Skipping FlashInfer autotune warmup forward on elastic-EP joiner; "
+            "failed to load cached tactics from %s (%s); serving with defaults.",
+            cache_path,
+            exc,
+        )
+        return False
+    if loaded is False:
+        logger.info(
+            "Skipping FlashInfer autotune warmup forward on elastic-EP joiner; "
+            "cached tactics at %s did not match the current environment; "
+            "serving with defaults.",
+            cache_path,
+        )
+        return False
+    logger.info(
+        "Skipping FlashInfer autotune warmup forward on elastic-EP joiner; "
+        "loaded cached tactics from %s.",
+        cache_path,
+    )
+    return True
+
+
 def should_run_flashinfer_autotune(
     model_runner: ModelRunner, *, for_speculative_draft: bool = False
 ) -> bool:
@@ -96,6 +182,11 @@ def should_run_flashinfer_autotune(
     if get_exec().deterministic.enable_deterministic_inference:
         # Tuned configs are per problem shape, so the reduction order would follow
         # the batch shape.
+        return False
+    if is_solo_elastic_ep_joiner_warmup(mr):
+        # An offset joiner without deferred decode-graph recapture runs warmup
+        # alone; a dummy forward would dispatch through NIXL before the primary
+        # enters connect_ranks and deadlock the rendezvous.
         return False
     return _kernels_take_flashinfer_tactics(
         mr, for_speculative_draft=for_speculative_draft
@@ -194,7 +285,9 @@ def flashinfer_tactics_cache_for_persistence(
     return str(flashinfer_autotune_cache_path(mr))
 
 
-def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
+def flashinfer_autotune_cache_path(
+    model_runner: ModelRunner, *, create_dir: bool = True
+) -> Path:
     import flashinfer
 
     mr = model_runner
@@ -232,7 +325,8 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
         / arch
         / cache_key
     )
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    if create_dir:
+        cache_dir.mkdir(parents=True, exist_ok=True)
     rank_key = _rank_key()
     if (
         get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
