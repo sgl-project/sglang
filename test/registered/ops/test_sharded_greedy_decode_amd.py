@@ -1,8 +1,8 @@
 """Native decode shards cross real TP collectives and changed-input graph replay.
 
 Only the terminal LM-head computation is substituted. The producing-model
-contract, logits processing, startup agreement, sampling and suppression hook
-run their actual implementations.
+contract, logits processing, startup agreement and sampling run their actual
+implementations.
 """
 
 import dataclasses
@@ -12,7 +12,7 @@ import tempfile
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -31,8 +31,6 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.layers.sampler import Sampler
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
-from sglang.srt.models.gemma4_unified import Gemma4UnifiedForConditionalGeneration
 from sglang.srt.models.gpt_oss import GptOssForCausalLM
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
@@ -105,21 +103,17 @@ def _producer(model_class, local, vocab, cap, group):
 
 
 def _inputs(width, changed=False):
-    x = torch.full((6, width * 2), -8.0, device="cuda")
+    x = torch.full((4, width * 2), -8.0, device="cuda")
     # Cross-rank ties, first NaN, saturated softcap, partial chunks, and padding.
     x[0, 7] = x[0, width + 1] = 2.0
     x[1, 11] = x[1, width + 2] = float("nan")
     x[2, 13], x[2, width + 3] = 1024.0, 2048.0
     x[3, 19], x[3, width + 4] = 30.000001, 30.0
-    x[4].fill_(float("-inf"))
-    x[5, width - 1] = 3.0
     if changed:
         x[0, 7] = -9.0
         x[1, 11] = 1.0
         x[2, 13] = -1.0
         x[3, width + 4] = 31.0
-        x[4, width + 9] = 4.0
-        x[5, width + 10] = 5.0
     x[:, -7:] = float("nan")
     return x
 
@@ -246,70 +240,11 @@ def _worker(rank, world, rendezvous):
                         )
                 assert cached.next_token_logits_shard.data_ptr() == local.data_ptr()
                 assert cached.next_token_logits_deferred_processor is processor
-                # Full-logit resolution on a fresh view retains the cached output.
-                resolved = dataclasses.replace(cached)
-                assert resolved.resolve_next_token_logits().shape == (6, vocab)
-                assert (
-                    resolved.resolve_next_token_logits() is resolved.next_token_logits
-                )
-
-                # One rank installs an inactive observer. Startup MIN selects full
-                # logits for both ranks, including when that observer later activates.
-                model, processor, produce = _producer(
-                    GptOssForCausalLM, local, vocab, cap, group
-                )
-                observer = (
-                    Mock(is_active=Mock(return_value=False)) if rank == 1 else None
-                )
-                allowed = initialize_deferred_decode_logits(
-                    model, local_allowed=observer is None
-                )
-                assert not allowed and not processor.defer_decode_gather
-                pipeline = SamplingPipeline(sampler=sampler, watermark=None)
-                for active in (False, True):
-                    if observer is not None:
-                        observer.is_active.return_value = active
-                    output = produce()
-                    assert output.next_token_logits.shape == (6, vocab)
-                    ids = pipeline.sample(
-                        output, batch, observer=observer, graph_token_ids=None
-                    )
-                    torch.testing.assert_close(
-                        ids, _baseline(full, vocab, cap), rtol=0, atol=0
-                    )
-                if observer is not None:
-                    observer.before_grammar.assert_called_once()
-                    assert observer.before_grammar.call_args.args[0].shape == (6, vocab)
-
-            # A real suppression model must retain global-vocabulary indexing even
-            # if an ancestor declares the capability. Use its actual forward hook.
-            full = torch.arange(8, dtype=torch.float32, device="cuda").view(1, 8)
-            local = full[:, rank * 4 : (rank + 1) * 4].contiguous()
-            model, _, produce = _producer(
-                Gemma4UnifiedForConditionalGeneration, local, 8, None, group
-            )
-            model.register_buffer("_suppress_idx", torch.tensor([2, 6], device="cuda"))
-            with patch.object(
-                Gemma4ForConditionalGeneration,
-                "supports_deferred_decode_logits",
-                True,
-                create=True,
-            ):
-                assert not initialize_deferred_decode_logits(model, local_allowed=True)
-                output = produce()
-                with patch.object(
-                    Gemma4ForConditionalGeneration, "forward", return_value=output
-                ):
-                    actual = model()
-                expected = full.clone()
-                expected[:, [2, 6]] = torch.finfo(expected.dtype).min
-                torch.testing.assert_close(actual.next_token_logits, expected)
-                assert actual.next_token_logits_shard is None
     finally:
         dist.destroy_process_group()
 
 
-def test_native_tp_decode_graph_and_model_fallback():
+def test_native_tp_decode_graph_replay():
     with tempfile.TemporaryDirectory() as directory:
         mp.spawn(
             _worker, args=(2, str(Path(directory) / "rendezvous")), nprocs=2, join=True

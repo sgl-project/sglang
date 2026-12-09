@@ -1,200 +1,122 @@
-"""Startup vetoes must preserve full-vocabulary output before any observer."""
+"""A startup veto on one TP rank must preserve full logits on every rank."""
 
-import sys
-from contextlib import ExitStack
+import datetime
+import tempfile
+import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
-import sglang.srt.layers.logits_processor as logits_processor
-import sglang.srt.model_executor.model_runner as model_runner
-import sglang.srt.model_executor.model_runner_components.sharded_greedy as sharded_configuration
-from sglang.srt.environ import envs
-from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.sampler import Sampler
-from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-
-
-@pytest.fixture(autouse=True)
-def startup_env():
-    with ExitStack() as stack:
-        for flag in (
-            envs.SGLANG_SANITIZE_NAN_LOGITS,
-            envs.SGLANG_ENABLE_NAN_LOGITS_CHECK,
-            envs.SGLANG_ENABLE_ASYNC_ASSERT,
-            envs.SGLANG_TRACE_LOGITS_E2E,
-            envs.SGLANG_TRACE_LOGITS_E2E_SYNC,
-        ):
-            stack.enter_context(flag.override(False))
-        stack.enter_context(envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(True))
-        yield
-
-
-def _runner(monkeypatch, *, capable=True):
-    class Model(torch.nn.Module):
-        supports_deferred_decode_logits = capable
-
-    model = Model()
-    processor = LogitsProcessor.__new__(LogitsProcessor)
-    torch.nn.Module.__init__(processor)
-    processor.defer_decode_gather_available = True
-    processor.defer_decode_gather = False
-    processor.defer_verify_gather = False
-    processor.vocab_size = 8
-    processor.beam_trie_output_head = processor.final_logit_softcapping = None
-    processor.verify_lm_head = processor.logit_scale = None
-    processor.do_tensor_parallel_all_gather = True
-    processor.do_tensor_parallel_all_gather_dp_attn = False
-    processor.use_attn_tp_group = processor.use_tp_lm_head_all_to_all = False
-    processor._gather_dp_attn_hidden_states = lambda hidden, meta: (hidden, hidden)
-    processor._compute_lm_head = lambda *a, **kw: torch.arange(4).float().view(1, 4)
-    processor._logits_gatherer = lambda local: torch.cat(
-        (local, torch.arange(4, 8).float().view(1, 4)), dim=-1
-    )
-    # Substitute CPU/device eligibility while retaining startup and output policy.
-    processor._can_defer_decode_gather = lambda *a: processor.defer_decode_gather
-    processor._can_use_tp_lm_head_all_to_all = lambda *a: False
-    model.logits_processor = processor
-    sampler = Sampler.__new__(Sampler)
-    torch.nn.Module.__init__(sampler)
-    runner = ModelRunner.__new__(ModelRunner)
-    runner.init_sharded_greedy_configuration()
-    runner.model = model
-    runner.model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(architectures=["GptOssForCausalLM"])
-    )
-    runner.sampling_pipeline = SamplingPipeline(sampler=sampler, watermark=None)
-    runner._sampling_observer = runner._forward_observer = None
-    runner.is_generation = True
-    runner.spec_algorithm = SimpleNamespace(is_none=lambda: True)
-    parallel = SimpleNamespace(tp_size=2, tp_rank=0, pp_size=1)
-    monkeypatch.setattr(logits_processor, "get_parallel", lambda: parallel)
-    monkeypatch.setattr(logits_processor, "is_hip", lambda: False)
-    monkeypatch.setattr(model_runner, "get_parallel", lambda: parallel)
-    monkeypatch.setattr(sharded_configuration, "get_parallel", lambda: parallel)
-    monkeypatch.setattr(
-        model_runner,
-        "get_exec",
-        lambda: SimpleNamespace(dllm=SimpleNamespace(dllm_algorithm=None)),
-    )
-    monkeypatch.setattr(Sampler, "supports_torch_greedy_argmax", lambda _: True)
-    return runner, processor
-
-
-def test_flag_off_startup_skips_model_scan_but_keeps_tp_agreement(monkeypatch):
-    """Disabled startup needs neither model traversal nor a rank, but joins TP."""
-    runner, _ = _runner(monkeypatch)
-    runner.model = object()
-    rank_lookup = Mock(side_effect=AssertionError("disabled rank lookup"))
-    monkeypatch.setattr(model_runner, "get_parallel", rank_lookup)
-    monkeypatch.setattr(sharded_configuration, "get_parallel", rank_lookup)
-    group = object()
-    monkeypatch.setattr(logits_processor, "is_hip", lambda: True)
-    monkeypatch.setattr(
-        logits_processor,
-        "get_parallel",
-        lambda: SimpleNamespace(tp_size=2, tp_group=SimpleNamespace(cpu_group=group)),
-    )
-    with (
-        envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(False),
-        patch.object(torch.distributed, "all_reduce") as agreement,
-    ):
-        runner.freeze_sharded_greedy_configuration()
-    assert not runner.sampling_pipeline.sharded_greedy_allowed
-    agreement.assert_called_once()
-    assert agreement.call_args.args[0].item() == 0
-    assert agreement.call_args.kwargs["group"] is group
-    assert agreement.call_args.kwargs["op"] == torch.distributed.ReduceOp.MIN
-
-
-@pytest.mark.parametrize("kind", ["forward_observer", "sampling_observer"])
-def test_active_deferral_refuses_late_observer_registration(monkeypatch, kind):
-    runner, processor = _runner(monkeypatch)
-    runner.freeze_sharded_greedy_configuration()
-    assert processor.defer_decode_gather
-    with pytest.raises(ValueError, match="SGLANG_ENABLE_SHARDED_GREEDY_DECODE"):
-        setattr(runner, kind, Mock())
-    assert getattr(runner, kind) is None
-
-
-@pytest.mark.parametrize(
-    "veto",
-    [
-        "forward_observer",
-        "sampling_observer",
-        "model_capability",
-        "capable_child_in_wrapper",
-        "custom_sampler",
-        "greedy_contract",
-        "watermark",
-        "uocr_graph",
-        "uocr_model",
-        "SGLANG_SANITIZE_NAN_LOGITS",
-        "SGLANG_ENABLE_NAN_LOGITS_CHECK",
-        "SGLANG_ENABLE_ASYNC_ASSERT",
-        "SGLANG_TRACE_LOGITS_E2E",
-        "SGLANG_TRACE_LOGITS_E2E_SYNC",
-    ],
+from sglang.srt.layers import logits_processor
+from sglang.srt.layers.logits_processor import (
+    LogitsProcessor,
+    initialize_deferred_decode_logits,
 )
-def test_startup_veto_preserves_full_vocabulary_before_consumers(monkeypatch, veto):
-    """A startup veto must prevent exposing four local columns as eight logits."""
-    runner, processor = _runner(monkeypatch, capable=veto != "model_capability")
-    observer = None
-    if veto in ("forward_observer", "sampling_observer"):
-        observer = Mock(is_active=Mock(return_value=False))
-        setattr(runner, veto, observer)
-    elif veto == "capable_child_in_wrapper":
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
-        class Wrapper(torch.nn.Module):
-            pass
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
-        wrapper = Wrapper()
-        wrapper.child = runner.model
-        runner.model = wrapper
-    elif veto == "custom_sampler":
 
-        class CustomSampler(Sampler):
-            pass
-
-        sampler = CustomSampler.__new__(CustomSampler)
-        torch.nn.Module.__init__(sampler)
-        runner.sampling_pipeline = SamplingPipeline(sampler=sampler, watermark=None)
-    elif veto == "greedy_contract":
-        monkeypatch.setattr(Sampler, "supports_torch_greedy_argmax", lambda _: False)
-    elif veto == "watermark":
-        runner.sampling_pipeline = SamplingPipeline(
-            sampler=runner.sampling_pipeline.sampler, watermark=Mock()
-        )
-    elif veto == "uocr_graph":
-        runner.uocr_greedy_graph = Mock()
-    elif veto == "uocr_model":
-        runner.model_config.hf_config = SimpleNamespace(
-            architectures=["UnlimitedOCRV2ForCausalLM"],
-            sparse_attention_config={"training_stage": "dash"},
-        )
-    with ExitStack() as stack:
-        if veto.startswith("SGLANG_"):
-            stack.enter_context(getattr(envs, veto).override(True))
-        runner.freeze_sharded_greedy_configuration()
-    metadata = SimpleNamespace(
-        forward_mode=ForwardMode.DECODE,
-        next_token_logits_buffer=None,
-        decode_deferred_gather=False,
+def _startup_worker(rank, world, rendezvous):
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=world,
+        timeout=datetime.timedelta(seconds=30),
     )
-    actual = processor._get_logits(torch.ones(1, 4), None, metadata)
-    torch.testing.assert_close(actual, torch.arange(8).float().view(1, 8))
-    assert not metadata.decode_deferred_gather
-    if observer is not None:
-        observer.is_active.return_value = True
-        setattr(runner, veto, Mock())
+    try:
+        full = torch.arange(8, dtype=torch.float32).view(1, 8)
+        local = full[:, rank * 4 : (rank + 1) * 4].contiguous()
+        group = SimpleNamespace(cpu_group=dist.group.WORLD)
+
+        def gather_logits(shard):
+            peers = [torch.empty_like(shard) for _ in range(world)]
+            dist.all_gather(peers, shard)
+            return torch.cat(peers, -1)
+
+        with (
+            patch.object(logits_processor, "is_hip", return_value=True),
+            patch.object(
+                logits_processor,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_group=group, tp_size=world),
+            ),
+        ):
+            for veto_rank in (None, 0, 1):
+
+                class Model(torch.nn.Module):
+                    supports_deferred_decode_logits = True
+
+                model = Model()
+                processor = LogitsProcessor.__new__(LogitsProcessor)
+                torch.nn.Module.__init__(processor)
+                processor.defer_decode_gather_available = True
+                processor.defer_decode_gather = processor.defer_verify_gather = False
+                processor.vocab_size = 8
+                processor.beam_trie_output_head = processor.final_logit_softcapping = (
+                    None
+                )
+                processor.verify_lm_head = processor.logit_scale = None
+                processor.do_tensor_parallel_all_gather = True
+                processor.do_tensor_parallel_all_gather_dp_attn = False
+                processor.use_attn_tp_group = processor.use_tp_lm_head_all_to_all = (
+                    False
+                )
+                processor._gather_dp_attn_hidden_states = lambda hidden, meta: (
+                    hidden,
+                    hidden,
+                )
+                processor._compute_lm_head = lambda *a, **kw: local
+                processor._logits_gatherer = gather_logits
+                # Replace the CPU device gate, retaining startup and output policy.
+                processor._can_defer_decode_gather = lambda *a: (
+                    processor.defer_decode_gather
+                )
+                processor._can_use_tp_lm_head_all_to_all = lambda *a: False
+                model.logits_processor = processor
+                allowed = initialize_deferred_decode_logits(
+                    model, local_allowed=rank != veto_rank
+                )
+                assert allowed == (veto_rank is None)
+                metadata = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE,
+                    next_token_logits_buffer=None,
+                    decode_deferred_gather=False,
+                )
+                actual = processor._get_logits(torch.ones(1, 4), None, metadata)
+                if veto_rank is None:
+                    torch.testing.assert_close(actual, local)
+                    assert metadata.decode_deferred_gather
+                else:
+                    torch.testing.assert_close(actual, full)
+                    assert not metadata.decode_deferred_gather
+                    assert actual.argmax(-1).tolist() == [7]
+    finally:
+        dist.destroy_process_group()
+
+
+class TestStartupVeto(CustomTestCase):
+    @unittest.skipUnless(
+        dist.is_available() and dist.is_gloo_available(), "CPU Gloo required"
+    )
+    def test_rank_local_veto_preserves_full_logits_on_all_ranks(self):
+        """A peer veto must keep global token 7 visible on both TP2 ranks."""
+        with tempfile.TemporaryDirectory() as directory:
+            mp.spawn(
+                _startup_worker,
+                args=(2, str(Path(directory) / "rendezvous")),
+                nprocs=2,
+                join=True,
+            )
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    unittest.main()

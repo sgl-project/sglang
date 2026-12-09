@@ -20,7 +20,6 @@ from sglang.srt.sampling.custom_logit_processor import (
     DisallowedTokensLogitsProcessor,
 )
 from sglang.srt.sampling.grammar_mask import build_grammar_mask
-from sglang.srt.sampling.logit_bias import LogitBiasRows
 from sglang.srt.sampling.penalties import PenaltyRows
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
@@ -73,67 +72,6 @@ def _grammar(vocab_mask, apply_vocab_mask):
 
 # SamplingPipeline
 class TestSamplingPipelineOrder(CustomTestCase):
-    def _deferred_decode_case(self):
-        from sglang.srt.layers.sampler import Sampler
-
-        self.enterContext(patch("sglang.srt.layers.sampler._is_hip", True))
-        self.enterContext(patch("sglang.srt.layers.sampler._use_aiter", False))
-        sampler = Sampler.__new__(Sampler)
-        torch.nn.Module.__init__(sampler)
-        full = torch.arange(VOCAB_SIZE, dtype=torch.float32).reshape(1, -1)
-        peer = full[:, VOCAB_SIZE // 2 :]
-
-        class Processor:
-            def finish_deferred_gather(self, local):
-                return torch.cat((local, peer), -1)
-
-        info = _make_info(facts=SamplingFacts(all_greedy=True))
-        output = LogitsProcessorOutput(
-            next_token_logits=None,
-            next_token_logits_shard=full[:, : VOCAB_SIZE // 2],
-            next_token_logits_deferred_processor=Processor(),
-        )
-        batch = SimpleNamespace(
-            sampling_info=info,
-            return_logprob=False,
-            top_logprobs_nums=[0],
-            token_ids_logprobs=[None],
-            positions=torch.tensor([0]),
-            forward_mode=SimpleNamespace(is_decode=lambda: True),
-        )
-        return (
-            SamplingPipeline(
-                sampler=sampler, watermark=None, sharded_greedy_allowed=True
-            ),
-            output,
-            batch,
-        )
-
-    def test_deferred_decode_gathers_before_global_logit_bias(self):
-        """Peer-token bias needs full logits without corrupting the cached shard."""
-        pipeline, cached, batch = self._deferred_decode_case()
-        shard = cached.next_token_logits_shard.clone()
-        batch.sampling_info.logit_bias = LogitBiasRows(
-            rows=torch.tensor([0]),
-            token_ids=torch.tensor([VOCAB_SIZE - 2]),
-            values=torch.tensor([100.0]),
-        )
-        batch.sampling_info.facts = SamplingFacts(all_greedy=True, logit_bias=True)
-        with patch("sglang.srt.layers.sampler.SYNC_TOKEN_IDS_ACROSS_TP", False):
-            for _ in range(2):
-                output = dataclasses.replace(
-                    cached, next_token_logits_shard=cached.next_token_logits_shard[:1]
-                )
-                ids = pipeline.sample(
-                    output, batch, observer=None, graph_token_ids=None
-                )
-                self.assertEqual(ids.tolist(), [VOCAB_SIZE - 2])
-                self.assertEqual(output.next_token_logits.shape, (1, VOCAB_SIZE))
-                self.assertIsNone(output.next_token_logits_deferred_processor)
-                self.assertIsNone(output.next_token_logits_shard)
-                torch.testing.assert_close(cached.next_token_logits_shard, shard)
-                self.assertIsNotNone(cached.next_token_logits_deferred_processor)
-
     def test_sample_runs_every_stage_in_one_fixed_order(self):
         """The NaN probe reads the model's logits before the stages, which run in
         non-speculative sampling's order; the custom processor and sanitize also

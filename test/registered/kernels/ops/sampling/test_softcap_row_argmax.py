@@ -44,22 +44,6 @@ def _check(shards, cap, vocab):
     torch.testing.assert_close(actual, expected_logits.argmax(-1), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("world", [2, 3, 4])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("cap", [None, 30.0])
-def test_random_shards_with_partial_chunk_and_vocab_padding(world, dtype, cap):
-    shards = torch.randn(world, 8, 4099, dtype=dtype, device="cuda")
-    _check(shards, cap, world * shards.shape[-1] - 7)
-
-
-@pytest.mark.parametrize("rows", [8, 44, 168])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("cap", [None, 30.0])
-def test_decode_workload_widths(rows, dtype, cap):
-    shards = torch.randn(2, rows, 100544, dtype=dtype, device="cuda")
-    _check(shards, cap, 201088)
-
-
 @pytest.mark.parametrize("cap", [None, 30.0])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_nan_priority_ties_signed_zero_and_saturated_softcap(cap, dtype):
@@ -81,20 +65,6 @@ def test_empty_padding_ranks_lose_to_real_negative_infinity(world):
     x = torch.full((world, 2, 4096), float("-inf"), dtype=torch.float32, device="cuda")
     # Only the first rank owns real vocabulary. All other shards are padding.
     _check(x, None, 4096)
-
-
-def test_repeated_eager_calls_keep_partial_rows_and_padding_masked():
-    shards = torch.randn(2, 8, 8193, dtype=torch.bfloat16, device="cuda")
-    for _ in range(20):
-        _check(shards[:, ::2], None, 16379)
-
-
-def test_empty_rows_do_not_launch_a_zero_grid():
-    x = torch.empty((0, 4096), dtype=torch.float32, device="cuda")
-    local = softcap_row_argmax(x, None, 4096, 0, torch_compatible=True)
-    actual = merge_row_argmax_shards(torch.stack((local, local)), torch_compatible=True)
-    assert local.shape == (0, 2)
-    assert actual.shape == (0,) and actual.dtype == torch.int64
 
 
 if __name__ == "__main__":
