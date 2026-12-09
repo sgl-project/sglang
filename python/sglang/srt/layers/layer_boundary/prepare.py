@@ -482,6 +482,39 @@ def _attn_tp_reduce_scatter_update_read(
     of the read's ``read_fusions`` that takes the batch does all of this
     instead."""
     _no_quantized_read(quant_format, "_attn_tp_reduce_scatter_update_read")
+    if (
+        read.is_plain_norm
+        and update.is_plain_add
+        and not quant_format
+        and residual is not None
+    ):
+        from sglang.srt.layers.layer_boundary.mla_comm_runtime import (
+            try_lamport_rs_add_norm,
+        )
+
+        _mla_rs = try_lamport_rs_add_norm(
+            hidden_states, residual, norm, scatters_residual=scatters_residual
+        )
+        if _mla_rs is not None:
+            return _mla_rs
+        from sglang.srt.layers.layer_boundary.lamport_tp4 import (
+            try_lamport_4rank_rs_res_rmsnorm,
+        )
+
+        _lamp = try_lamport_4rank_rs_res_rmsnorm(
+            hidden_states, residual, norm, scatters_residual=scatters_residual
+        )
+        if _lamp is not None:
+            return _lamp
+        from sglang.srt.layers.layer_boundary.lamport_tp2 import (
+            try_lamport_2rank_rs_res_rmsnorm,
+        )
+
+        _lamp2 = try_lamport_2rank_rs_res_rmsnorm(
+            hidden_states, residual, norm, scatters_residual=scatters_residual
+        )
+        if _lamp2 is not None:
+            return _lamp2
     result = _run_read_fusions(
         read_fusions,
         hidden_states,

@@ -375,7 +375,7 @@ class CustomAllReduceV2:
             # clip() below only ever lowers thresholds)
             if _FORCE_PULL_SIZE_KB is not None:
                 heuristic = heuristic._replace(two_shot_pull_threshold=max_pull_size)
-            if _FORCE_PUSH_SIZE_KB is not None:
+            if _FORCE_PUSH_SIZE_KB is not None and self.world_size <= 16:
                 heuristic = heuristic._replace(one_shot_push_threshold=max_push_size)
             return heuristic
 

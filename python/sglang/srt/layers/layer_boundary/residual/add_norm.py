@@ -334,6 +334,28 @@ class Fp8Input(Enum):
     TUPLE_AND_BF16 = auto()
 
 
+def _lamport_gathering_read(hidden_states, residual, norm):
+    from sglang.srt.layers.layer_boundary.mla_comm_runtime import (
+        try_qa_push_at_boundary,
+    )
+
+    _qa_res = try_qa_push_at_boundary(hidden_states, residual, norm)
+    if _qa_res is not None:
+        return _qa_res
+    from sglang.srt.layers.layer_boundary.lamport_tp4 import (
+        try_lamport_4rank_res_rmsnorm_ag,
+    )
+
+    _res4 = try_lamport_4rank_res_rmsnorm_ag(hidden_states, residual, norm)
+    if _res4 is not None:
+        return _res4
+    from sglang.srt.layers.layer_boundary.lamport_tp2 import (
+        try_lamport_2rank_res_rmsnorm_ag,
+    )
+
+    return try_lamport_2rank_res_rmsnorm_ag(hidden_states, residual, norm)
+
+
 @dataclass(frozen=True)
 class NormQuantReadout:
     """The input is the residual's norm, fused with the quantization the
@@ -349,7 +371,7 @@ class NormQuantReadout:
 
     is_plain_norm = True
     completing_fusions = ()
-    gathering_reads = ()
+    gathering_reads = (_lamport_gathering_read,)
     reads_before_dp_gather: bool = False
     reads_after_attn_tp_gather = False
     fp8_input: Optional[Fp8Input] = None
@@ -391,7 +413,7 @@ class NormReadout:
 
     is_plain_norm = True
     completing_fusions = ()
-    gathering_reads = ()
+    gathering_reads = (_lamport_gathering_read,)
     reads_before_dp_gather: bool = False
     reads_after_attn_tp_gather = False
 

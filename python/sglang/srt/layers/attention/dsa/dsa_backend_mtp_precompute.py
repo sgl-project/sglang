@@ -120,7 +120,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         seq_lens_cpu: torch.Tensor,
     ) -> PrecomputedMetadata:
         """Precompute metadata for normal decode mode."""
-        max_len = self.decode_cuda_graph_metadata[bs].page_table_1.shape[1]
+        max_len = self._graph_page_table_width(self.decode_cuda_graph_metadata[bs])
         seq_lens = self._with_draft_chain(seq_lens)
 
         if (
@@ -128,8 +128,10 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         ) or self.experimental_kpool_metadata_fusion:
             cache_seqlens = torch.empty(bs, dtype=torch.int32, device=self.device)
             cu_seqlens_k = torch.empty(bs + 1, dtype=torch.int32, device=self.device)
-            page_indices = torch.empty(
-                (bs, max_len), dtype=torch.int32, device=self.device
+            page_indices = (
+                None
+                if self.dsa_drop_wide_page_table
+                else torch.empty((bs, max_len), dtype=torch.int32, device=self.device)
             )
             dsa_cache_seqlens = torch.empty(bs, dtype=torch.int32, device=self.device)
             dsa_cu_seqlens_k = torch.empty(
@@ -243,7 +245,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         seq_lens_cpu: torch.Tensor,
     ) -> PrecomputedMetadata:
         """Precompute metadata for target verify mode."""
-        max_seqlen_k = self.decode_cuda_graph_metadata[bs].page_table_1.shape[1]
+        max_seqlen_k = self._graph_page_table_width(self.decode_cuda_graph_metadata[bs])
         seqlens_expanded_size = bs * self.speculative_num_draft_tokens
 
         if (
@@ -251,10 +253,14 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         ) or self.experimental_kpool_metadata_fusion:
             cache_seqlens = torch.empty(bs, dtype=torch.int32, device=self.device)
             cu_seqlens_k = torch.empty(bs + 1, dtype=torch.int32, device=self.device)
-            page_indices = torch.empty(
-                (seqlens_expanded_size, max_seqlen_k),
-                dtype=torch.int32,
-                device=self.device,
+            page_indices = (
+                None
+                if self.dsa_drop_wide_page_table
+                else torch.empty(
+                    (seqlens_expanded_size, max_seqlen_k),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
             )
             seqlens_expanded = torch.empty(
                 seqlens_expanded_size, dtype=torch.int32, device=self.device

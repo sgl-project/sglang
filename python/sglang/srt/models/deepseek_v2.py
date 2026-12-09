@@ -1425,10 +1425,24 @@ class DeepseekV2MoE(nn.Module):
                 shared_output,
             )
         else:
+            from sglang.srt.layers.layer_boundary import (
+                mla_comm_runtime as _mla_rt,
+            )
+
+            _defer_shared = (
+                _mla_rt.MLA_COMM_SHARED_DEFER
+                and _mla_rt.MLA_COMM_QA_PUSH
+                and not self._shared_expert_tp1
+                and not self.reduce_results
+                and shared_output is not None
+                and _mla_rt.maybe_defer_shared_add(
+                    shared_output, getattr(self, "layer_id", -1)
+                )
+            )
             final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
                 self.experts,
                 final_hidden_states,
-                None if self._shared_expert_tp1 else shared_output,
+                None if (self._shared_expert_tp1 or _defer_shared) else shared_output,
                 self.routed_scaling_factor,
             )
         if self.reduce_results:
@@ -3107,28 +3121,47 @@ class DeepseekV2DecoderLayer(nn.Module):
         next_full_attention_layer_id: Optional[int] = None,
     ) -> torch.Tensor:
         hidden_states_orig = residual_access.buffer(hidden_states)
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            capture_gathered=captured_last_layer_outputs,
-            quant_format=self._resolve_gfx95_quant_format(),
+        from sglang.srt.layers.layer_boundary import (
+            mla_comm_runtime as _mla_rt,
         )
 
-        with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
-            if getattr(self.self_attn, "defer_cp_decode_attn_tp", False):
-                assert get_cp_decode_attn_tp_ctx().use_decode_attn_tp == (
-                    self.attn_boundary.plan.variant_for(forward_batch)
-                    is BatchVariant.ORDINARY
-                ), "CP decode weight dispatch disagrees with the boundary sum"
-            hidden_states = self.self_attn(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
-                zero_allocator=zero_allocator,
-                llama_4_scaling=llama_4_scaling,
-                input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
-                prev_topk_indices=prev_topk_indices,
+        if _mla_rt.MLA_COMM_QA_PUSH:
+            _mla_rt.prebuild_qa_idx_weights(self.self_attn)
+            if self.layer_id == 0:
+                _mla_rt.flush_deferred_shared()
+            _mla_rt.arm_qa_push(self.self_attn)
+        try:
+            hidden_states = self.attn_boundary.prepare(
+                hidden_states,
+                forward_batch,
+                capture_gathered=captured_last_layer_outputs,
+                quant_format=self._resolve_gfx95_quant_format(),
             )
+        finally:
+            if _mla_rt.MLA_COMM_QA_PUSH:
+                _mla_rt.clear_qa_push_arm()
+
+        if _mla_rt.MLA_COMM_OPROJ_PUSH:
+            _mla_rt.arm_oproj_push(self.self_attn)
+        try:
+            with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+                if getattr(self.self_attn, "defer_cp_decode_attn_tp", False):
+                    assert get_cp_decode_attn_tp_ctx().use_decode_attn_tp == (
+                        self.attn_boundary.plan.variant_for(forward_batch)
+                        is BatchVariant.ORDINARY
+                    ), "CP decode weight dispatch disagrees with the boundary sum"
+                hidden_states = self.self_attn(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                    zero_allocator=zero_allocator,
+                    llama_4_scaling=llama_4_scaling,
+                    input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
+                    prev_topk_indices=prev_topk_indices,
+                )
+        finally:
+            if _mla_rt.MLA_COMM_OPROJ_PUSH:
+                _mla_rt.disarm_oproj_push()
         if isinstance(hidden_states, tuple):
             hidden_states, topk_indices = hidden_states
         else:
