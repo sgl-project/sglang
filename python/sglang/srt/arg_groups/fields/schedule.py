@@ -133,7 +133,7 @@ class Schedule(msgspec.Struct):
     ] = 10.0
     enable_uniboost_gamma_ada: A[
         bool,
-        "Adapt --uniboost-gamma online to the observed latency tail (gamma-Ada): a heavy tail lowers gamma, a flat tail raises it.",
+        "Adapt --uniboost-gamma online to the observed latency tail (gamma-Ada): a heavy tail lowers gamma, a flat tail raises it. Incompatible with --enable-priority-scheduling.",
     ] = False
     shortest_prefill_boundary_halving_chunks: A[
         float,
@@ -153,7 +153,7 @@ class Schedule(msgspec.Struct):
     ] = None
     enable_priority_scheduling: A[
         bool,
-        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof and lpm.",
+        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof, lpm and uniboost.",
     ] = False
     disable_priority_preemption: A[
         bool,

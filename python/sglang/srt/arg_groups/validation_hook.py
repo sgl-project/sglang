@@ -461,6 +461,10 @@ def check_server_args(server_args: Any):
             f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm' or 'uniboost'. "
             f"'{cfg.schedule_policy}' is not supported."
         )
+        if cfg.enable_uniboost_gamma_ada:
+            raise ValueError(
+                "--enable-uniboost-gamma-ada is incompatible with --enable-priority-scheduling"
+            )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(
                 "--enable-unified-memory turns priority preemption off: a "

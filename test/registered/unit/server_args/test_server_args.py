@@ -6085,6 +6085,29 @@ class TestRustServerPrefillReplicaDp(CustomTestCase):
                 args(**kwargs).check_server_args()
 
 
+class TestUniBoostPriorityArgs(CustomTestCase):
+    def test_priority_scheduling_requires_fixed_gamma(self):
+        for priority, adaptive in ((True, False), (False, True), (True, True)):
+            with self.subTest(priority=priority, adaptive=adaptive):
+                args = ServerArgs(
+                    model_path="dummy",
+                    served_model_name="dummy",
+                    page_size=1,
+                    chunked_prefill_size=4096,
+                    schedule_policy="uniboost",
+                    enable_priority_scheduling=priority,
+                    enable_uniboost_gamma_ada=adaptive,
+                )
+                if priority and adaptive:
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "gamma-ada is incompatible with --enable-priority-scheduling",
+                    ):
+                        args.check_server_args()
+                else:
+                    args.check_server_args()
+
+
 class TestShortestPrefillLoadScalingArgs(CustomTestCase):
     def check(self, **kwargs):
         ServerArgs(
