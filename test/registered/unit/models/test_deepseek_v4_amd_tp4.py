@@ -89,6 +89,10 @@ def _layer(group):
     norm_weight = torch.ones(5120, device="cuda", dtype=torch.bfloat16)
     layer = SimpleNamespace(
         config=SimpleNamespace(model_type="deepseek_v41"),
+        # read by DeepseekV4PlatformDecoderLayer._run_moe_ffn_dp_sync; matches
+        # model_boundary_reduction() for deepseek_v41 on ROCm, where
+        # SGLANG_DP_USE_REDUCE_SCATTER defaults to on.
+        boundary_reduction="rs+rsv",
         dsa_enable_prefill_cp=False,
         hc_pre_from_prev_sublayer=False,
         hc_cfg=mhc.HcConfig(
