@@ -101,6 +101,12 @@ class WatermarkPrefill(Protocol):
 class WatermarkEngine(Protocol):
     """Per-server device state, owned by the target ModelRunner (``model_runner.watermark``)."""
 
+    def handoff_settings(
+        self, features: ExecFeatures, context_len: int
+    ) -> dict[str, object]:
+        """Canonical algorithm settings used to compare prefill and decode policies."""
+        ...
+
     def snapshot_history(self, req: Req) -> list[int]:
         """Committed history that decode cannot reconstruct from token IDs."""
 

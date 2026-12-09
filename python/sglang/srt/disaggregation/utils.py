@@ -475,40 +475,43 @@ def pre_alloc_fill_len(req: Req) -> int:
 def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
     """Validate the landed metadata before the existing MIN vote across TP ranks."""
     for i, (status, decode_req) in enumerate(zip(polls, decode_reqs)):
-        if status != KVPoll.Success or decode_req.handoff_token is not None:
+        if status != KVPoll.Success:
             continue
         req = decode_req.req
-        idx = decode_req.metadata_buffer_index
+        handoff = metadata_buffers.watermark_handoff
         if _is_fake_transfer(req):
-            # Health checks have no prefill write. Their reused row belongs to
-            # an earlier request; commit generates the synthetic token itself.
-            token, header = 0, [0] * 5
-        else:
-            room = metadata_buffers.bootstrap_room[idx, 0].item()
-            if room == 0:
-                polls[i] = KVPoll.Transferring
+            # There is no prefill write. Never interpret a previous user's row.
+            if handoff is not None and not decode_req.is_rebootstrap:
+                try:
+                    handoff.seed_fake(req)
+                except ValueError as exc:
+                    logger.error(
+                        "Invalid fake handoff for request %s: %s", req.rid, exc
+                    )
+                    polls[i] = KVPoll.Failed
+            continue
+        idx = decode_req.metadata_buffer_index
+        if metadata_buffers.bootstrap_room[idx, 0].item() == 0:
+            polls[i] = KVPoll.Transferring
+            continue
+        if handoff is None:
+            if metadata_buffers.output_ids[idx, 1].item() == 0:
                 continue
-            if room != req.bootstrap_room:
-                decode_req.metadata_error = (
-                    "Metadata corruption detected - bootstrap_room mismatch"
-                )
-                polls[i] = KVPoll.Failed
-                continue
-            # Cache the first token here so checking the header adds no D2H
-            # synchronization and a peer still waiting does not repeat the read.
-            token, *header = metadata_buffers.output_ids[idx, :6].tolist()
-        try:
-            WatermarkHandoff.receive(
-                req,
-                metadata_buffers.watermark_handoff,
-                header,
-                rebootstrap=decode_req.is_rebootstrap,
+            reason = (
+                "active watermark handoff received with decode watermarking disabled"
             )
-        except WatermarkHandoffError as exc:
-            decode_req.metadata_error = str(exc)
-            polls[i] = KVPoll.Failed
         else:
-            decode_req.handoff_token = token
+            try:
+                handoff.receive(
+                    req,
+                    metadata_buffers.output_ids[idx, 1:6].tolist(),
+                    rebootstrap=decode_req.is_rebootstrap,
+                )
+                continue
+            except WatermarkHandoffError as exc:
+                reason = str(exc)
+        decode_req.kv_receiver.kv_mgr.record_failure(req.bootstrap_room, reason)
+        polls[i] = KVPoll.Failed
 
 
 def kv_layout_signature(kv_args: KVArgs) -> int:

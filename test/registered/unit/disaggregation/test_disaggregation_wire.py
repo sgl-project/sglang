@@ -3126,13 +3126,13 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
                 )
 
-                transfer = DecodeRequest(
-                    req=req, kv_receiver=Mock(), metadata_buffer_index=0
+                queue._commit_transfer_to_req(
+                    DecodeRequest(
+                        req=req,
+                        kv_receiver=SimpleNamespace(clear=lambda: None),
+                        metadata_buffer_index=0,
+                    )
                 )
-                polls = [KVPoll.Success]
-                _apply_metadata_gate(polls, [transfer], buffers)
-                self.assertEqual(polls, [KVPoll.Success])
-                queue._commit_transfer_to_req(transfer)
 
                 self.assertEqual(req.output_ids, [101])
                 self.assertEqual(
@@ -3141,6 +3141,24 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     ),
                     ([[7, 8, 9]], expected),
                 )
+
+    def test_delayed_transfer_rechecks_room_before_committing_metadata(self):
+        queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+        queue.scheduler = Mock(kv_checksum_computer=None)
+        queue.metadata_buffers = self._make_buffers()
+        req = Mock(bootstrap_host="127.0.0.1", bootstrap_room=9, return_logprob=False)
+        receiver = Mock()
+        transfer = DecodeRequest(req=req, kv_receiver=receiver, metadata_buffer_index=0)
+        queue.metadata_buffers.bootstrap_room[0, 0] = req.bootstrap_room
+        polls = [KVPoll.Success]
+        _apply_metadata_gate(polls, [transfer], queue.metadata_buffers)
+        self.assertEqual(polls, [KVPoll.Success])
+
+        queue.metadata_buffers.bootstrap_room[0, 0] = req.bootstrap_room + 1
+        queue._commit_transfer_to_req(transfer)
+        req.finish_outside_step.assert_called_once()
+        receiver.clear.assert_called_once()
+        queue.scheduler.batch_result_processor.commit_handoff_token.assert_not_called()
 
     def test_fake_health_transfer_ignores_stale_watermark_header(self):
         queue = DecodeTransferQueue.__new__(DecodeTransferQueue)

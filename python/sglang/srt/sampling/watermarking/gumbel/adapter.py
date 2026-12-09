@@ -258,6 +258,22 @@ class GumbelEngine:
     def __init__(self, state: WatermarkState) -> None:
         self.state = state
 
+    def handoff_settings(
+        self, features: ExecFeatures, context_len: int
+    ) -> dict[str, object]:
+        key = features.watermark_key
+        return {
+            "key": parse_watermark_key(key) if key is not None else None,
+            "key_b": self.state.default_key_b,
+            "context_window": self.state.context_window,
+            "mixing_threshold": self.state.mixing_threshold,
+            "max_probability": float(self.state.max_probability),
+            # A request cannot consume the allocator's extra speculative lookahead.
+            "context_budget": min(
+                context_len, self.state.watermarked_context_hashes.shape[1]
+            ),
+        }
+
     def snapshot_history(self, req: Req) -> list[int]:
         slot = req.kv.req_pool_idx
         n = int(self.state.num_watermarked_contexts[slot].item())

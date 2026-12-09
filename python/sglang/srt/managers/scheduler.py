@@ -1786,7 +1786,7 @@ class Scheduler(
             and get_exec().features.enable_watermark
         ):
             self.pd_watermark = make_watermark_handoff(
-                self.tp_worker.model_runner.watermark, self.req_to_token_pool.row_width
+                self.tp_worker.model_runner.watermark, self.model_config.context_len
             )
             self.request_retirer.save_watermark_for_retraction = (
                 self.pd_watermark.save_for_retraction

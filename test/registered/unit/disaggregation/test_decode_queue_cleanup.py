@@ -127,7 +127,7 @@ class _GateReceiver:
 
 
 def _gated_decode_req(poll, restore_status):
-    return DecodeRequest(
+    return SimpleNamespace(
         req=FakeReq(rid="r", bootstrap_room=7, return_logprob=False),
         kv_receiver=_GateReceiver(poll),
         metadata_buffer_index=3,

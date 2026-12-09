@@ -18,6 +18,7 @@ from sglang.srt.sampling.watermarking.synthid import adapter as synthid
 from sglang.srt.sampling.watermarking.synthid.algorithm import SynthIDConfig
 from sglang.srt.sampling.watermarking.synthid.watermark import SynthIDWatermark
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
@@ -34,18 +35,41 @@ def _req(slot, tokens=()):
     )
 
 
-def _gumbel(**kwargs):
+def _gumbel(*, key="123", context_len=32, row_width=32, **kwargs):
     features = ExecFeatures(
         enable_watermark=True,
         watermark_default_enabled=True,
-        watermark_key="123",
+        watermark_key=key,
         watermark_max_probability=0.9,
         **kwargs,
     )
     engine = gumbel.make_engine(
-        features, max_num_reqs=2, max_contexts_per_req=32, vocab_size=16, device="cpu"
+        features,
+        max_num_reqs=2,
+        max_contexts_per_req=row_width,
+        vocab_size=16,
+        device="cpu",
     )
-    return WatermarkHandoff(features, engine, gumbel, 32)
+    return WatermarkHandoff(features, engine, gumbel, context_len)
+
+
+def _synthid(keys=(1, 2, 3, 4), **settings):
+    features = ExecFeatures(
+        enable_watermark=True,
+        watermark_default_enabled=True,
+        watermark_algorithm="synthid",
+        watermark_keys=list(keys),
+        **settings,
+    )
+    with patch.object(synthid, "get_parallel", return_value=SimpleNamespace(tp_size=1)):
+        engine = synthid.make_engine(
+            features,
+            max_num_reqs=1,
+            max_contexts_per_req=32,
+            vocab_size=16,
+            device="cpu",
+        )
+    return WatermarkHandoff(features, engine, synthid, 32)
 
 
 def _check_tp_transfer(rank, store):
@@ -77,30 +101,87 @@ def _check_tp_transfer(rank, store):
         token = 4
         header = handoff.encode(req)
         buffers.output_ids[0, :6] = torch.tensor([token, *header])
-        for corrupt in (False, True):
-            transfer = DecodeRequest(
-                req=req, kv_receiver=Mock(), metadata_buffer_index=0
+        transfer = DecodeRequest(req=req, kv_receiver=Mock(), metadata_buffer_index=0)
+        receiver = transfer.kv_receiver
+        receiver.poll.return_value = KVPoll.Success
+
+        def poll():
+            return poll_and_all_reduce(
+                [receiver], dist.group.WORLD, [transfer], buffers
             )
-            transfer.kv_receiver.poll.return_value = KVPoll.Success
-            if corrupt and rank == 1:
-                buffers.output_ids[0, 2] ^= 1
-            polls = poll_and_all_reduce(
-                [transfer.kv_receiver], dist.group.WORLD, [transfer], buffers
+
+        assert poll() == [KVPoll.Success]
+        assert req.pd_watermark_history == []
+        # Rank 1 has seen a valid header but its peer is still waiting.
+        if rank == 0:
+            buffers.bootstrap_room[0, 0] = 0
+        assert poll() == [KVPoll.Transferring]
+        buffers.bootstrap_room[0, 0] = req.bootstrap_room
+        if rank == 1:
+            buffers.output_ids[0, 2] ^= 1
+        assert poll() == [KVPoll.Failed]
+        if rank == 1:
+            receiver.kv_mgr.record_failure.assert_called_once_with(
+                req.bootstrap_room,
+                "watermark handoff does not match the decode request policy",
             )
-            assert polls == [KVPoll.Failed if corrupt else KVPoll.Success]
-            assert bool(transfer.metadata_error) == (corrupt and rank == 1)
-            if not corrupt:
-                assert transfer.handoff_token == token
+            buffers.output_ids[0, 2] ^= 1
+            buffers.watermark_handoff = None
+        else:
+            receiver.kv_mgr.record_failure.assert_not_called()
+        # A disabled decode worker must also reject an active header.
+        assert poll() == [KVPoll.Failed]
+        buffers.watermark_handoff = None
+        buffers.output_ids[0, 1:6] = 0
+        assert poll() == [KVPoll.Success]
     finally:
         dist.destroy_process_group()
 
 
-class TestWatermarkHandoff(unittest.TestCase):
+class TestWatermarkHandoff(CustomTestCase):
     def test_one_corrupt_header_fails_the_transfer_on_both_ranks(self):
         with tempfile.TemporaryDirectory() as directory:
             torch.multiprocessing.spawn(
                 _check_tp_transfer, args=(directory + "/store",), nprocs=2
             )
+
+    def test_fake_transfer_seeds_only_fresh_active_requests(self):
+        from sglang.srt.disaggregation.base.conn import KVPoll
+        from sglang.srt.disaggregation.decode import DecodeRequest
+        from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+        from sglang.srt.disaggregation.utils import _apply_metadata_gate
+
+        for handoff in (_gumbel(), _synthid()):
+            # No metadata tensor is available for a synthetic prefill.
+            buffers = SimpleNamespace(watermark_handoff=handoff)
+            for top_k, opt_out, rebootstrap, expected in (
+                (4, False, False, []),
+                (1, False, False, None),
+                (4, True, False, None),
+                (4, False, True, [17, 23]),
+            ):
+                with self.subTest(
+                    method=handoff.features.watermark_algorithm,
+                    top_k=top_k,
+                    opt_out=opt_out,
+                    rebootstrap=rebootstrap,
+                ):
+                    req = _req(0)
+                    req.bootstrap_host = FAKE_BOOTSTRAP_HOST
+                    req.sampling_params.top_k = top_k
+                    if opt_out:
+                        req.sampling_params.watermark = WatermarkRequestConfig(
+                            enabled=False
+                        )
+                    if rebootstrap:
+                        req.pd_watermark_history = [17, 23]
+                    transfer = DecodeRequest(
+                        req=req, kv_receiver=Mock(), is_rebootstrap=rebootstrap
+                    )
+                    polls = [KVPoll.Success]
+                    _apply_metadata_gate(polls, [transfer], buffers)
+                    self.assertEqual(polls, [KVPoll.Success])
+                    self.assertEqual(req.pd_watermark_history, expected)
 
     def test_all_unmarked_eagle_admissions_remain_nonblocking(self):
         from sglang.srt.disaggregation import decode
@@ -174,7 +255,7 @@ class TestWatermarkHandoff(unittest.TestCase):
                 sender.output_ids = receiver.output_ids = array("q", token.tolist())
                 header = handoff.encode(sender)
                 self.assertEqual(header[3], 0 if peaked else 1)
-                handoff.receive(receiver, handoff, header, rebootstrap=False)
+                handoff.receive(receiver, header, rebootstrap=False)
                 handoff.restore([receiver])
                 self.assertEqual(
                     engine.snapshot_history(receiver), engine.snapshot_history(sender)
@@ -192,7 +273,7 @@ class TestWatermarkHandoff(unittest.TestCase):
         handoff.save_for_retraction(receiver)
         # A rebootstrap computes a replacement first token, but decode already
         # committed its own output and must restore it into the new slot.
-        handoff.receive(receiver, handoff, header, rebootstrap=True)
+        handoff.receive(receiver, header, rebootstrap=True)
         receiver.kv.req_pool_idx = 0
         handoff.restore([receiver])
         self.assertEqual(engine.snapshot_history(receiver), history)
@@ -203,7 +284,7 @@ class TestWatermarkHandoff(unittest.TestCase):
         state = handoff.engine.state
         state.init_from_prompt(torch.tensor([0, 1]), [[1], [8]], [[7], [88, 99]])
         sender, waiter = _req(0, [3]), _req(1, [3])
-        handoff.receive(waiter, handoff, handoff.encode(sender), rebootstrap=False)
+        handoff.receive(waiter, handoff.encode(sender), rebootstrap=False)
         handoff.save_for_retraction(waiter)
         self.assertEqual(waiter.pd_watermark_history, [7])
         handoff.restore([waiter])
@@ -215,24 +296,54 @@ class TestWatermarkHandoff(unittest.TestCase):
         handoff.save_for_retraction(waiter)
         self.assertEqual(waiter.pd_watermark_history, [7, 11])
 
+    def test_gumbel_equivalent_keys_and_lookahead(self):
+        sender = _gumbel(key="0x0A", watermark_key_b="0x0B", row_width=33)
+        req = _req(0)
+        header = sender.encode(req)
+        receiver = _gumbel(key="a", watermark_key_b="b", row_width=40)
+        receiver.receive(req, header, rebootstrap=False)
+        self.assertEqual(req.pd_watermark_history, [])
+        # A different reachable history limit still changes which tokens can be marked.
+        limited = _gumbel(key="a", watermark_key_b="b", row_width=40, context_len=16)
+        with self.assertRaises(WatermarkHandoffError):
+            limited.receive(req, header, rebootstrap=False)
+
+    def test_synthid_policy_uses_resolved_defaults_and_ordered_keys(self):
+        req = _req(0)
+        header = _synthid().encode(req)
+        explicit = _synthid(
+            watermark_ngram_len=5,
+            watermark_num_candidates=1024,
+            watermark_context_history_size=1024,
+            watermark_skip_first_ngram_calls=False,
+        )
+        explicit.receive(req, header, rebootstrap=False)
+        for other in (
+            _synthid(keys=(2, 1, 3, 4)),
+            _synthid(watermark_ngram_len=3),
+            _synthid(watermark_enforce_all=True),
+        ):
+            with self.assertRaises(WatermarkHandoffError):
+                other.receive(req, header, rebootstrap=False)
+
     def test_policy_must_match_even_on_rebootstrap(self):
         handoff = _gumbel()
         req = _req(0)
         header = handoff.encode(req)
-        for other in (None, _gumbel(watermark_key_b="bb")):
-            for retry in (False, True):
-                with self.assertRaisesRegex(WatermarkHandoffError, "policy"):
-                    WatermarkHandoff.receive(req, other, header, rebootstrap=retry)
+        other = _gumbel(watermark_key_b="bb")
+        for retry in (False, True):
+            with self.assertRaisesRegex(WatermarkHandoffError, "policy"):
+                other.receive(req, header, rebootstrap=retry)
         req.sampling_params.watermark = WatermarkRequestConfig(key="456")
         with self.assertRaises(WatermarkHandoffError):
-            handoff.receive(req, handoff, header, rebootstrap=False)
+            handoff.receive(req, header, rebootstrap=False)
         req.sampling_params.watermark = WatermarkRequestConfig(enabled=False)
         unmarked = handoff.encode(req)
         self.assertEqual(unmarked, (0,) * 5)
-        handoff.receive(req, None, unmarked, rebootstrap=False)
+        handoff.receive(req, unmarked, rebootstrap=False)
         self.assertIsNone(req.pd_watermark_history)
         with self.assertRaises(WatermarkHandoffError):
-            handoff.receive(req, handoff, header, rebootstrap=False)
+            handoff.receive(req, header, rebootstrap=False)
 
     def test_synthid_restores_generated_tokens_on_first_admission_and_retry(self):
         for skip in (False, True):
@@ -256,9 +367,7 @@ class TestWatermarkHandoff(unittest.TestCase):
                 state.commit(torch.tensor([0]), torch.tensor([token]))
                 receiver.output_ids.append(token)
                 if len(receiver.output_ids) == 1:
-                    handoff.receive(
-                        receiver, handoff, handoff.encode(sender), rebootstrap=False
-                    )
+                    handoff.receive(receiver, handoff.encode(sender), rebootstrap=False)
                 state.seed(torch.tensor([1]), [[99] * 11])
                 handoff.restore([receiver])
                 for field in (

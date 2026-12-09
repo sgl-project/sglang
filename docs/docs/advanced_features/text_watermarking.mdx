@@ -351,7 +351,9 @@ A detector written from scratch instead of reusing this package must implement t
 | Embedded Rust API server | Rejected | Startup validation fails closed. |
 | Non-CUDA devices | Rejected | Startup validation fails closed. |
 
-For a rolling PD upgrade, update all decode workers before enabling watermarking on prefill. When rolling back, disable watermarking on prefill before downgrading any decode workers. Older decoders ignore the watermark header.
+Keep watermarking disabled on both workers during a rolling binary upgrade. Enable the same policy on a matched prefill/decode pool before routing marked traffic to it. An older decoder ignores active headers, and a decoder expecting a mark rejects an unmarked handoff.
+
+To roll back, stop routing new requests to the marked pool and drain its in-flight requests. Disable watermarking on both roles before downgrading either worker.
 
 In speculative decoding, verification clones the target logits before forcing, so target-model log-probability computation still sees the pre-watermark distribution. Each draft node gets its own context, rebuilt from its ancestors in the verify tree. Repeated-context admission is conservative across the whole tree: once a context hash appears in an earlier row, later rows with the same hash are not forced, even on sibling branches. This keeps duplicate entries out of the history, but reconvergent wide trees may carry less signal.
 

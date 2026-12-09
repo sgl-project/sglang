@@ -190,6 +190,13 @@ class SynthIDEngine:
         self.watermark = watermark
         self.allow_fused_sample = allow_fused_sample
 
+    def handoff_settings(
+        self, features: ExecFeatures, context_len: int
+    ) -> dict[str, object]:
+        return {
+            name: getattr(self.watermark.config, name) for name in SYNTHID_CONFIG_FIELDS
+        }
+
     def snapshot_history(self, req: Req) -> list[int]:
         # SynthID's history and call count replay exactly from emitted tokens.
         return []

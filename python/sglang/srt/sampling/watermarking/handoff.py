@@ -7,8 +7,6 @@ import json
 import struct
 from typing import TYPE_CHECKING, Sequence
 
-from .config import ALGORITHM_CONFIG_FIELDS
-
 if TYPE_CHECKING:
     from sglang.srt.arg_groups.fields.exec_ import ExecFeatures
     from sglang.srt.managers.req import Req
@@ -28,18 +26,20 @@ class WatermarkHandoff:
         features: ExecFeatures,
         engine: WatermarkEngine,
         adapter: WatermarkAdapter,
-        context_budget: int,
+        context_len: int,
     ):
         self.features = features
         self.engine = engine
         self.adapter = adapter
-        algorithm = features.watermark_algorithm
-        settings = {
-            field: getattr(features, f"watermark_{field}")
-            for field in ALGORITHM_CONFIG_FIELDS[algorithm]
-        }
+        settings = engine.handoff_settings(features, context_len)
         policy = json.dumps(
-            [algorithm, settings, context_budget], sort_keys=True
+            [
+                features.watermark_algorithm,
+                features.watermark_default_enabled or features.watermark_enforce_all,
+                features.watermark_enforce_all,
+                settings,
+            ],
+            sort_keys=True,
         ).encode()
         self._policy = hashlib.blake2b(policy, person=b"sglang-pd-wm-v1", digest_size=8)
 
@@ -64,17 +64,16 @@ class WatermarkHandoff:
             raise WatermarkHandoffError("watermark handoff expected one prefill sample")
         return (1, *signature, len(history), history[0] if history else 0)
 
-    @staticmethod
     def receive(
+        self,
         req: Req,
-        handoff: WatermarkHandoff | None,
         header: list[int],
         *,
         rebootstrap: bool,
     ) -> None:
         active, lo, hi, count, context = header
         try:
-            expected = handoff._signature(req) if handoff is not None else None
+            expected = self._signature(req)
         except ValueError as exc:
             raise WatermarkHandoffError(str(exc)) from exc
         if not active and expected is None:
@@ -87,6 +86,12 @@ class WatermarkHandoff:
         # keep the already committed history saved when releasing the old slot.
         if not rebootstrap:
             req.pd_watermark_history = [context] if count else []
+
+    def seed_fake(self, req: Req) -> None:
+        # A synthetic prefill did not watermark its first token.
+        active, _ = self.adapter.pool_values(req, features=self.features)
+        if active:
+            req.pd_watermark_history = []
 
     def restore(self, reqs: Sequence[Req]) -> None:
         marked = [req for req in reqs if req.pd_watermark_history is not None]

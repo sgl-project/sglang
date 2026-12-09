@@ -474,7 +474,7 @@ def _make_decode_req(room, idx, mgr, n_prefill_ranks=1):
         is_abort_release_safe=lambda: mgr.is_abort_release_safe(room, n_prefill_ranks),
         clear=lambda: None,
     )
-    return decode_mod.DecodeRequest(
+    return SimpleNamespace(
         req=FakeReq(bootstrap_room=room, rid=str(room), return_logprob=False),
         host_staged=False,
         hicache_restore_status=HiCacheRestoreResult.READY,
@@ -793,7 +793,7 @@ def _make_failed_req(mgr, room, idx, abort_notified, notifiable=True):
 
     receiver.force_arm_calls = []
     receiver.ensure_abort_notified = ensure
-    return decode_mod.DecodeRequest(
+    return SimpleNamespace(
         req=FakeReq(
             bootstrap_room=room,
             rid=f"r{room}",
