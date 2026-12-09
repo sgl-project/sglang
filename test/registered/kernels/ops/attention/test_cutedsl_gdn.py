@@ -555,5 +555,25 @@ def test_cutedsl_decode_rejects_uncompiled_constants(kernel: str, override: dict
         )
 
 
+@pytest.mark.parametrize(
+    ("N", "HV", "V", "state_dtype", "expected"),
+    [
+        (1, 32, 128, torch.float32, 4),
+        (1, 48, 128, torch.float32, 8),
+        (4, 32, 128, torch.float32, 16),
+        (8, 32, 128, torch.float32, 32),
+        (1, 32, 128, torch.bfloat16, 8),
+        (4, 32, 128, torch.bfloat16, 16),
+        (8, 32, 128, torch.bfloat16, 32),
+        (16, 32, 128, torch.bfloat16, 64),
+        (8, 48, 128, torch.float16, 64),
+        (1, 32, 16, torch.float32, 4),
+        (1, 32, 16, torch.bfloat16, 8),
+    ],
+)
+def test_cutedsl_gdn_select_tile_v(N, HV, V, state_dtype, expected):
+    assert cutedsl_gdn._select_tile_v(N, HV, V, state_dtype) == expected
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

@@ -18,21 +18,24 @@ _SUPPORTED_INDEX_DTYPES = (torch.int32, torch.int64)
 
 TILE_K = 128
 TILE_V = 16
-TILE_V_LARGE = 64
 WARPS_PER_BLOCK = 4
 NUM_THREADS = WARPS_PER_BLOCK * 32
+TARGET_CTAS = 768
 
 
 def _select_tile_v(N: int, HV: int, V: int, state_dtype: torch.dtype) -> int:
-    # 16-bit state pools process 2 V-rows per warp per iteration, so larger
-    # batches benefit from amortizing Q/K loads and gate math across 64 V-rows.
-    if (
-        state_dtype in (torch.bfloat16, torch.float16)
-        and N * HV >= 256
-        and V % TILE_V_LARGE == 0
-    ):
-        return TILE_V_LARGE
-    return TILE_V
+    """Pick the largest valid tile_v that keeps at least TARGET_CTAS active."""
+    # Each CTA processes 4 V-rows/iter for FP32 (1/warp) and 8 V-rows/iter for
+    # 16-bit states (2/warp), so candidate tile sizes scale with rows/iter.
+    candidates = (
+        (64, 32, 16, 8)
+        if state_dtype in (torch.bfloat16, torch.float16)
+        else (32, 16, 8, 4)
+    )
+    for tile_v in candidates:
+        if V % tile_v == 0 and N * HV * (V // tile_v) >= TARGET_CTAS:
+            return tile_v
+    return candidates[-1]
 
 
 def _define_kernels():
