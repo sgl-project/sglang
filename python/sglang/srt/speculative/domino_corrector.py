@@ -551,12 +551,14 @@ class CorrectorContext:
         if not _is_hip:
             return
         device = self.kv.device
-        req = torch.zeros(max_bs, dtype=torch.int64, device=device)
+        req_pool_indices = torch.zeros(max_bs, dtype=torch.int64, device=device)
         positions = torch.zeros(max_bs, block_size, dtype=torch.int64, device=device)
-        for len_dtype in (torch.int32, torch.int64):
-            lens = torch.ones(max_bs, dtype=len_dtype, device=device)
+        for lens_dtype in (torch.int32, torch.int64):
+            commit_lens = torch.ones(max_bs, dtype=lens_dtype, device=device)
             for bs in range(1, max_bs + 1):
-                self.verify_locs(req[:bs], positions[:bs], lens[:bs])
+                self.verify_locs(
+                    req_pool_indices[:bs], positions[:bs], commit_lens[:bs]
+                )
 
     def write(self, locs: torch.Tensor, context_kv: torch.Tensor) -> None:
         self.kv[locs] = context_kv

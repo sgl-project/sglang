@@ -1120,14 +1120,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         if get_spec().speculative_dflash_draft_kv_ring:
             self._init_draft_kv_ring()
         if self.corrector is not None:
+            req_to_token_rows = len(self.model_runner.req_to_token_pool.req_to_token)
             self.corrector_context = CorrectorContext(
                 self.corrector,
                 pool=self.draft_model_runner.token_to_kv_pool,
-                req_pool_rows=self.model_runner.req_to_token_pool.req_to_token.shape[0],
+                req_pool_rows=req_to_token_rows,
             )
             self.corrector_context.warm_verify_locs(
-                min(self.model_runner.req_to_token_pool.req_to_token.shape[0], 64),
-                int(self.block_size),
+                min(req_to_token_rows, 64), int(self.block_size)
             )
 
     def _init_draft_kv_ring(self) -> None:
