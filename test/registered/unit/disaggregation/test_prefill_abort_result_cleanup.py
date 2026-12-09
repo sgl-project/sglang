@@ -8,7 +8,11 @@ import torch
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.disaggregation.utils import MetadataBuffers, TransferBackend
+from sglang.srt.disaggregation.utils import (
+    LOCAL_RESULT_NEEDS_NO_PP_DECODE,
+    MetadataBuffers,
+    TransferBackend,
+)
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -320,8 +324,16 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-    def _process_result(self, early_sent, tree_cache, early_send_on=True, result=None):
+    def _process_result(
+        self,
+        early_sent,
+        tree_cache,
+        early_send_on=True,
+        result=None,
+        decode_pulls_last=None,
+    ):
         scheduler = _Scheduler()
+        scheduler.model_config = SimpleNamespace(num_hidden_layers=4)
         del scheduler.send_kv  # the real one, over a stub transfer
         scheduler._send_kv = Mock()
         scheduler.kv_checksum_computer = None
@@ -337,8 +349,14 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         req.bootstrap_host = "10.0.0.1"
         req.disagg_kv_sender = SimpleNamespace(
             supports_host_tensor_indices=True,
+            bootstrap_room=7,
+            abort=Mock(),
             kv_mgr=SimpleNamespace(
-                kv_shard_size=1, enable_all_cp_ranks_for_transfer=False
+                kv_shard_size=1,
+                enable_all_cp_ranks_for_transfer=False,
+                # No transfer infos: the room already failed.
+                transfer_infos={} if decode_pulls_last is None else {7: {}},
+                decode_pulls_last_pp_stage=Mock(return_value=decode_pulls_last),
             ),
         )
         req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
@@ -350,7 +368,9 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         )
         self.assertIn(req, scheduler.disagg_prefill_transfer_queue)
         # A stage that did not send early sends the last chunk from the result.
-        self.assertEqual(scheduler._send_kv.called, not early_sent)
+        self.assertEqual(
+            scheduler._send_kv.called, not early_sent and decode_pulls_last is not False
+        )
         self.assertFalse(scheduler.disagg_prefill_early_sent_rids)
         return scheduler, req
 
@@ -378,6 +398,36 @@ class TestEarlySentLastChunkResult(CustomTestCase):
                 scheduler._send_kv.assert_called_once_with(
                     req, len(req.origin_input_ids), send_aux=send_aux
                 )
+
+    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
+    def test_result_off_the_output_ring_fails_a_request_whose_decode_runs_pp(self, _):
+        """No stage sends the aux of a decode rank that does not pull the last
+        prefill stage: the request fails with the cause instead of timing out."""
+        for decode_pulls_last in (True, False):
+            with self.subTest(decode_pulls_last=decode_pulls_last):
+                placeholder = GenerationBatchResult(
+                    next_token_ids=torch.zeros(1, dtype=torch.int64),
+                    skipped_output_comm=True,
+                )
+                scheduler, req = self._process_result(
+                    False,
+                    Mock(spec=RadixCache),
+                    early_send_on=False,
+                    result=placeholder,
+                    decode_pulls_last=decode_pulls_last,
+                )
+                req.disagg_kv_sender.kv_mgr.decode_pulls_last_pp_stage.assert_called_once_with(
+                    7, range(4)
+                )
+                if decode_pulls_last:
+                    req.disagg_kv_sender.abort.assert_not_called()
+                    scheduler._send_kv.assert_called_once_with(
+                        req, len(req.origin_input_ids), send_aux=False
+                    )
+                else:
+                    req.disagg_kv_sender.abort.assert_called_once_with(
+                        LOCAL_RESULT_NEEDS_NO_PP_DECODE
+                    )
 
     def test_stages_that_disagree_on_early_send_hold_and_free_alike(self):
         # Stage A sent the last chunk early, stage B kept the result path (e.g. a

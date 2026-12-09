@@ -48,6 +48,7 @@ from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_PEER,
+    LOCAL_RESULT_NEEDS_NO_PP_DECODE,
     CustomizedInfoError,
     KVClassType,
     MetadataBuffers,
@@ -81,6 +82,7 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
+from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import get_cp_sharded_padded_cache_transfer_indices
@@ -1519,12 +1521,16 @@ class SchedulerDisaggregationPrefillMixin:
                         disaggregation_mode=self.disaggregation_mode,
                         transfer_backend=self.transfer_backend,
                     ):
-                        if result.skipped_output_comm:
+                        if not result.skipped_output_comm:
+                            self.send_kv(req)
+                        elif self._decode_reads_aux_from_this_pp_stage(req):
+                            # Fail it here: decode would wait for an aux no stage
+                            # sends until the client gives up.
+                            req.disagg_kv_sender.abort(LOCAL_RESULT_NEEDS_NO_PP_DECODE)
+                        else:
                             # Off the PP output ring the token is a placeholder;
                             # the last stage alone writes decode's aux.
                             self.send_kv(req, send_aux=False)
-                        else:
-                            self.send_kv(req)
                     else:
                         held_final_sends.append(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
@@ -2111,6 +2117,24 @@ class SchedulerDisaggregationPrefillMixin:
         if frees is not None:
             del self.disagg_prefill_deferred_frees[req]
             self.tree_cache.apply_deferred_frees(frees)
+
+    def _decode_reads_aux_from_this_pp_stage(self: Scheduler, req: Req) -> bool:
+        """Whether a decode rank of req does not pull the last prefill PP stage
+        (decode runs PP) and so reads its aux from this stage."""
+        if req.rid in self.disagg_prefill_early_sent_rids:
+            # The early send already saw every decode rank pull the last stage.
+            return False
+        sender = req.disagg_kv_sender
+        # A room that lost its transfer infos failed already; that cause stands.
+        if sender.bootstrap_room not in sender.kv_mgr.transfer_infos:
+            return False
+        pp_size = get_parallel().pp_size
+        last_stage_layers = range(
+            *get_pp_indices(self.model_config.num_hidden_layers, pp_size - 1, pp_size)
+        )
+        return not sender.kv_mgr.decode_pulls_last_pp_stage(
+            sender.bootstrap_room, last_stage_layers
+        )
 
     def _forget_early_sent_last_chunk(self: Scheduler, req: Req) -> bool:
         """Whether req's last chunk already left at forward end."""

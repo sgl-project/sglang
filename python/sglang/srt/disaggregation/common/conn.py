@@ -3111,7 +3111,7 @@ class CommonKVSender(BaseKVSender):
             reason = self.kv_mgr.failure_records.get(self.bootstrap_room)
         return is_abort_failure_reason(reason)
 
-    def abort(self):
+    def abort(self, failure_reason: str = ABORT_REASON_REQUEST):
         if self.kv_mgr.deferred_bootstrap is not None and not self._owns_bootstrap_room:
             return
         # A landed transfer stays Success. A nonzero count means a chunk can still
@@ -3128,7 +3128,7 @@ class CommonKVSender(BaseKVSender):
             )
         ):
             return
-        self.kv_mgr.record_failure(self.bootstrap_room, ABORT_REASON_REQUEST)
+        self.kv_mgr.record_failure(self.bootstrap_room, failure_reason)
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
         if self.kv_mgr.deferred_bootstrap is None:
             # clear() drops the decode targets without telling decode, which would
@@ -3137,7 +3137,7 @@ class CommonKVSender(BaseKVSender):
                 targets=self.kv_mgr._room_notify_targets(self.bootstrap_room),
                 bootstrap_room=self.bootstrap_room,
                 status=KVPoll.Failed,
-                failure_reason="Aborted by AbortReq.",
+                failure_reason=failure_reason,
             )
         self.conclude_state = KVPoll.Failed
         # Some abort paths release the request without ever clearing the
