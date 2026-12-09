@@ -53,7 +53,7 @@ from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import DEFAULT_MODEL_NAME_FOR_TEST, CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
 
-register_cuda_ci(est_time=418, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=518, stage="extra-a", runner_config="2-gpu-large")
 
 
 FORCE_RETRY_PROB = 0.1
@@ -257,6 +257,9 @@ class TestOptimisticPrefillL3BufferWriteThrough(
     retries wait for decode, so retries that recover the prefix from L3 run
     under real load; the gsm8k score is the correctness check."""
 
+    hicache_host_memory_mode = "buffer_only"
+    hicache_write_policy = "write_through"
+
     # 32 layers x K/V x 16 fragmented pages produce at most 1024 transfer blocks,
     # keeping each synchronous batch within the TCP fallback admission budget.
     extra_prefill_env = {"SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES": "16"}
@@ -286,9 +289,9 @@ class TestOptimisticPrefillL3BufferWriteThrough(
             "--hicache-size",
             "4",
             "--hicache-host-memory-mode",
-            "buffer_only",
+            cls.hicache_host_memory_mode,
             "--hicache-write-policy",
-            "write_through",
+            cls.hicache_write_policy,
             "--hicache-storage-backend",
             "file",
             "--hicache-storage-prefetch-policy",
@@ -324,13 +327,21 @@ class TestOptimisticPrefillL3BufferWriteThrough(
         metrics = self.assert_retry_counter_increases(lambda: run_sgl_eval(args))
         print(f"Evaluation metrics: {metrics}")
         self.assertGreater(metrics["score"], 0.62)
-        # Write-through published prefixes to L3; report what retries fetched back.
+        # Prefixes reached L3; report what retries fetched back.
         self.assertGreater(self._get_counter_total("sglang:backuped_tokens"), 0)
         print(
             "L3 prefetch hit tokens: "
             f"{self._get_counter_total('sglang:storage_prefetch_hit_tokens')}"
         )
         time.sleep(1)  # trigger memory check
+
+
+class TestOptimisticPrefillL3CacheWriteBack(TestOptimisticPrefillL3BufferWriteThrough):
+    """The same retries over cache-mode L3 with write_back, where only device
+    eviction backs a prefix up to host and from there to L3."""
+
+    hicache_host_memory_mode = "cache"
+    hicache_write_policy = "write_back"
 
 
 class TestOptimisticPrefillMambaAdmission(CustomTestCase):
