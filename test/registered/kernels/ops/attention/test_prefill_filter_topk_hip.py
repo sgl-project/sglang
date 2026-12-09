@@ -10,6 +10,7 @@ from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_t
 from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
 
+# backend-specific: gfx950-only kernel, bit-exact against AITER FlyDSL fp8_mqa_logits.
 register_amd_ci(est_time=40, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 TOPK = 2048
@@ -51,10 +52,12 @@ def _windows(rows: int, keys: int, shape: str):
     return ks.to(torch.int32).cuda(), ke.to(torch.int32).cuda()
 
 
-def _dense_logits(q, weights, kv, scale, ks, ke):
+def _dense_logits(q, weights, kv, scale, ks, ke, variant=None):
     from aiter.ops.flydsl import flydsl_fp8_mqa_logits
 
-    logits = flydsl_fp8_mqa_logits(q, kv, scale, weights, ks, ke, clean_logits=False)
+    logits = flydsl_fp8_mqa_logits(
+        q, kv, scale, weights, ks, ke, clean_logits=False, variant=variant
+    )
     col = torch.arange(kv.shape[0], device=q.device)[None, :]
     return logits, (col >= ks[:, None]) & (col < ke[:, None])
 
@@ -74,15 +77,17 @@ def _run(q, weights, kv, scale, ks, ke, offsets=None, **kwargs):
     return out
 
 
+@pytest.mark.parametrize("variant", filter_topk._FLYDSL_VARIANTS)
 @pytest.mark.parametrize("rows_per_wave", [2, 4])
 @pytest.mark.parametrize("shape", ["causal", "two-requests"])
-def test_scores_are_bitwise_flydsl(rows_per_wave, shape):
+def test_scores_are_bitwise_flydsl(variant, rows_per_wave, shape):
     """The filter compares the scores the dense path ranks: every in-window score
-    equals FlyDSL fp8_mqa_logits bit for bit (stride 1 writes them all out)."""
+    equals FlyDSL fp8_mqa_logits bit for bit, on each variant FlyDSL picks for 32
+    heads (stride 1 writes them all out)."""
     rows, keys = 203, 9001
     q, weights, kv, scale = _inputs(rows, keys, seed=1)
     ks, ke = _windows(rows, keys, shape)
-    logits, window = _dense_logits(q, weights, kv, scale, ks, ke)
+    logits, window = _dense_logits(q, weights, kv, scale, ks, ke, variant=variant)
     mine = torch.full(
         (rows, -(-keys // 32) * 32), float("nan"), dtype=torch.float32, device="cuda"
     )
@@ -97,7 +102,9 @@ def test_scores_are_bitwise_flydsl(rows_per_wave, shape):
 
 @pytest.mark.parametrize("shape", ["causal", "two-requests"])
 @pytest.mark.parametrize(
-    "rows,keys,splits", [(301, 40000, None), (64, 150001, 16), (130, 70000, 1)]
+    "rows,keys,splits",
+    # the last shape is not streaming (keys <= 2 * rows): FlyDSL picks r2_w4 there
+    [(301, 40000, None), (64, 150001, 16), (130, 70000, 1), (4200, 8400, None)],
 )
 def test_selects_the_dense_path_topk(shape, rows, keys, splits):
     """The selected positions are exactly the top-2048 of the dense logits, plus the
@@ -115,8 +122,10 @@ def test_selects_the_dense_path_topk(shape, rows, keys, splits):
 def test_equal_scores_resolve_to_the_lowest_positions():
     """Every score has 16 copies, so the k-th place falls inside a run of equal
     scores: the copies at the lowest positions are selected, and the selected scores
-    are those of the dense path's own top-k kernel."""
-    from sgl_kernel import fast_topk_transform_ragged_fused
+    are those of the top-k the dense path runs (_topk_transform_v2_ragged)."""
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+        _topk_transform_v2_ragged,
+    )
 
     rows, keys = 96, 65536
     q, weights, kv, scale = _inputs(rows, keys, seed=7, distinct_keys=keys // 16)
@@ -127,15 +136,10 @@ def test_equal_scores_resolve_to_the_lowest_positions():
     out = _run(q, weights, kv, scale, ks, ke)
     assert torch.equal(out.long().sort(dim=1).values, want.sort(dim=1).values)
 
-    dense = fast_topk_transform_ragged_fused(
-        score=logits,
-        lengths=ke - ks,
-        topk_indices_offset=torch.zeros_like(ks),
-        topk=TOPK,
-        row_starts=ks,
-    )
+    # v2 masks a few columns ahead of each window in place: give it its own copy
+    dense = _topk_transform_v2_ragged(logits.clone(), ke - ks, TOPK, ks, ks)
     picked = torch.gather(logits, 1, out.long() + ks[:, None]).sort(dim=1).values
-    dense_picked = torch.gather(logits, 1, dense.long() + ks[:, None])
+    dense_picked = torch.gather(logits, 1, dense.long())
     assert torch.equal(picked, dense_picked.sort(dim=1).values)
 
 
