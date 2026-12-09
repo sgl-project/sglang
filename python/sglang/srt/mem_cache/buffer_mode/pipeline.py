@@ -945,12 +945,24 @@ class BufferModePipeline:
         states = self._refresh_pending_backup_intents()
         # Loads have priority (writes are deferrable): the write window is
         # the pool minus prefetch occupancy minus a 10% margin, floored at
-        # the configured fraction.
+        # the configured fraction. When a confirmed hit is parked waiting for
+        # staging, reserve at least its head span so write refills cannot
+        # starve hits larger than the 10% margin, while still letting writes
+        # use surplus staging when parking is due to anchor-cap pressure.
         pool_tokens = cc.mem_pool_host.size
-        live_cap = max(
-            int(HICACHE_WRITE_STAGING_POOL_FRACTION * pool_tokens),
-            pool_tokens - cc.prefetch_tokens_occupied - pool_tokens // 10,
-        )
+        if self.pending_hit_allocs:
+            parked_need = max(0, self.pending_hit_allocs[0].storage_hit_count)
+            live_cap = max(
+                0,
+                pool_tokens
+                - cc.prefetch_tokens_occupied
+                - max(pool_tokens // 10, parked_need),
+            )
+        else:
+            live_cap = max(
+                int(HICACHE_WRITE_STAGING_POOL_FRACTION * pool_tokens),
+                pool_tokens - cc.prefetch_tokens_occupied - pool_tokens // 10,
+            )
         while self.pending_write_queue:
             intent = self.pending_write_queue[0]
             snapshot = intent.snapshot

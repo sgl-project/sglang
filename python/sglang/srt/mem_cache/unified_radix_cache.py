@@ -4566,11 +4566,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 drained[pool_name] = (len(host_indices_list), released_tokens)
             return drained
 
-        _drain_and_alloc_storage_hit()
-        _drain_ack_prefetch()
         _drain_backup()
         _drain_release()
         _drain_extra_release()
+        _drain_and_alloc_storage_hit()
+        _drain_ack_prefetch()
 
     def _all_reduce_storage_drain(self, data: torch.Tensor) -> None:
         """MIN-reduce a per-drain tensor over the ranks whose storage drain
