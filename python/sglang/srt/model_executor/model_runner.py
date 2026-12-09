@@ -470,6 +470,8 @@ class ModelRunner:
         self.capture_tail_hooks = []
         # Called as hook(graph_runner, forward_batch) first inside each decode graph capture.
         self.capture_head_hooks = []
+        # A DecodeCudaGraphRunner subclass a megakernel runtime installs for its graphs.
+        self.decode_graph_runner_cls = None
         self.page_size = get_schedule().page_size
         self.req_to_token_pool = req_to_token_pool
         # Set with req_to_token_pool by alloc_memory_pool; a draft runner's is the
@@ -1869,6 +1871,9 @@ class ModelRunner:
 
         Subclasses can override this to install specialized decode graph runners.
         """
+        if self.decode_graph_runner_cls is not None:
+            return self.decode_graph_runner_cls
+
         if self.spec_algorithm.is_uno():
             from sglang.srt.speculative.uno_cuda_graph_runner import (
                 UnoDecodeCudaGraphRunner,
