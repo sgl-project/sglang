@@ -76,7 +76,6 @@ export const config = {
   // not baked into the cells. Both ids are registered in the SGLang parser
   // registries and match the model's Qwen3.5 chat template.
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
     parsers: {
       items: [
         { id: "reasoning", label: "Reasoning Parser", flag: "--reasoning-parser qwen3" },

@@ -72,10 +72,6 @@ export const config = {
     cookbookModel: "ornith-ai/Ornith-1.5",
   },
 
-  playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
-  },
-
   cells: [
     {
       match: { hw: "h100", variant: "122b", quant: "bf16", strategy: "balanced", nodes: "single" },
@@ -270,6 +266,40 @@ export const config = {
         "--tool-call-parser qwen3_coder",
         "--reasoning-parser qwen3",
         "--tp 6",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "xeon", variant: "122b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path ornith-ai/Ornith-1.5-122B",
+        "--served-model-name {{MODEL_NAME}}",
+        "--device cpu",
+        "--disable-overlap-schedule",
+        "--tp 6",
+        "--mem-fraction-static 0.80",
+        "--tool-call-parser qwen3_coder",
+        "--reasoning-parser qwen3",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "xeon", variant: "397b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path ornith-ai/Ornith-1.5-397B",
+        "--served-model-name {{MODEL_NAME}}",
+        "--device cpu",
+        "--disable-overlap-schedule",
+        "--tp 6",
+        "--mem-fraction-static 0.85",
+        "--tool-call-parser qwen3_coder",
+        "--reasoning-parser qwen3",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
