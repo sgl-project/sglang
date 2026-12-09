@@ -22,6 +22,8 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+const IDLE_CAPABILITY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
 pub(crate) fn error(code: &str, reason: impl ToString) -> Value {
     json!({"success":false,"error":{"code":code,"reason":reason.to_string()}})
 }
@@ -305,7 +307,7 @@ impl Actor {
         };
         if !workers.iter().any(|url| self.caps(url).is_some()) {
             for url in &workers {
-                self.discover(url);
+                self.discover(url, Duration::from_millis(self.config.poll_ms));
             }
             if !self.discovery_ready(&workers) {
                 if self.pending.len() < self.config.queue_capacity {
@@ -398,7 +400,7 @@ impl Actor {
         self.dispatch();
     }
 
-    fn discover(&mut self, url: &str) {
+    fn discover(&mut self, url: &str, interval: Duration) {
         if !self.owners.contains_key(url) && self.owners.len() >= self.config.max_workers {
             let Some(idle) = self
                 .owners
@@ -421,7 +423,7 @@ impl Actor {
         if owner.discovering
             || owner
                 .discovery
-                .is_some_and(|last| last.elapsed() < Duration::from_millis(self.config.poll_ms))
+                .is_some_and(|last| last.elapsed() < interval)
         {
             return;
         }
@@ -552,19 +554,23 @@ impl Actor {
 
     fn pump(&mut self) {
         self.reap(false);
-        let workers: BTreeSet<_> = self
-            .candidates(None)
-            .into_iter()
-            .chain(
-                self.intents
-                    .values()
-                    .flat_map(|i| &i.jobs)
-                    .filter(|j| !j.done())
-                    .map(|j| j.url.clone()),
-            )
+        let active: BTreeSet<_> = self
+            .intents
+            .values()
+            .flat_map(|i| &i.jobs)
+            .filter(|j| !j.done())
+            .map(|j| j.url.clone())
             .collect();
-        for url in workers {
-            self.discover(&url);
+        let interval = Duration::from_millis(self.config.poll_ms);
+        for url in self.candidates(None) {
+            if !active.contains(&url) {
+                // Capabilities RPCs run on the Engine scheduler, even when no
+                // application has submitted a control action.
+                self.discover(&url, interval.max(IDLE_CAPABILITY_POLL_INTERVAL));
+            }
+        }
+        for url in active {
+            self.discover(&url, interval);
         }
         self.dispatch();
     }
@@ -1116,5 +1122,40 @@ impl Actor {
             "known_scope":intent.known_scope,"admission_gaps":intent.admission_gaps,
             "released":intent.released,"quiescent":intent.jobs.iter().all(Job::quiescent),
             "operations":intent.jobs.iter().map(Job::view).collect::<Vec<_>>()})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_discovery_is_slower_than_control_polling() {
+        let url = "http://worker";
+        let config: OrchestrationConfig = serde_json::from_value(json!({
+            "caller_id": "test", "control_bearer": "test", "queue_capacity": 4,
+            "max_operations": 4, "max_workers": 1, "max_engine_bytes": 8192,
+            "rpc_timeout_ms": 500, "poll_ms": 10, "operation_ttl_ms": 2000,
+            "limits": {
+                "max_sessions": 4, "max_branches": 4, "max_requests": 4,
+                "max_token_material_bytes": 8192, "max_claims": 4, "max_intents": 4,
+                "max_identifier_bytes": 128, "max_components": 4,
+            },
+        }))
+        .unwrap();
+        let mut actor = Actor::new(
+            config,
+            Box::new(move || vec![url.into()]),
+            None,
+            Arc::new(AtomicU64::new(0)),
+        );
+        actor.owners.entry(url.into()).or_default().discovery =
+            Some(Instant::now() - Duration::from_millis(50));
+        actor.pump();
+        assert!(actor.polls.is_empty());
+
+        // A foreground discovery uses the control poll interval.
+        actor.discover(url, Duration::from_millis(10));
+        assert_eq!(actor.polls.len(), 1);
     }
 }
