@@ -10,6 +10,7 @@ from sglang.kernels.ops.speculative.gather_spec_extras import gather_spec_extras
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_exec,
+    get_schedule,
     get_spec,
 )
 from sglang.srt.utils import is_cuda, is_hip, is_npu
@@ -148,7 +149,10 @@ def resolve_forward_inputs(
                 batch.mix_running_indices.record_stream(
                     torch.get_device_module(batch.device).current_stream()
                 )
-            if batch.enable_overlap and not batch.spec_algorithm.is_none():
+            if (
+                not batch.spec_algorithm.is_none()
+                and get_schedule().launches_before_result
+            ):
                 future_map.resolve_mixed_spec_tails(batch)
             decode_gpu = future_map.output_tokens_buf[batch.mix_running_indices]
             if _DEBUG_ASSERT:
@@ -171,7 +175,7 @@ def resolve_forward_inputs(
 
     # Only the overlap path relays spec extras through the future_map; the
     # synchronous (non-overlap) V2 path installs next_draft_input directly.
-    if batch.enable_overlap and not batch.spec_algorithm.is_none():
+    if not batch.spec_algorithm.is_none() and get_schedule().launches_before_result:
         future_map._resolve_spec_extras(batch)
     return False
 
@@ -531,9 +535,18 @@ class FutureMap:
     def make_staged_spec_input(self, future_indices: torch.Tensor):
         """Build the relay handle for a request leaving HiSparse staging."""
         self.flush_deferred_relay()
+        if self.spec_algo.is_dspark():
+            from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+
+            # The prefill already injected the draft KV and published the
+            # lengths; the relay restores the bonus token.
+            spec_input = DFlashDraftInputV2.create_idle_input(self.device)
+            spec_input.future_indices = future_indices
+            return spec_input
         if not (self.spec_algo.is_eagle() or self.spec_algo.is_standalone()):
             raise RuntimeError(
-                "HiSparse staging only supports EAGLE-family speculative inputs."
+                "HiSparse staging only supports EAGLE-family and DSPARK speculative "
+                "inputs."
             )
 
         from sglang.srt.model_executor.forward_mode import CaptureHiddenMode

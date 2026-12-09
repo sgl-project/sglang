@@ -70,6 +70,7 @@ def _window_storage(windows, *, cuda, page_size=4):
             state_slots=0,
             max_running_requests=3,
             context_len=16 * page_size,
+            req_to_token_row_width=16 * page_size,
             alignment=1,
         ),
     )
@@ -84,7 +85,6 @@ def _window_storage(windows, *, cuda, page_size=4):
                 enable_memory_saver=False,
                 need_sort=False,
                 max_num_reqs=3,
-                model_context_len=16 * page_size,
                 lazy_compaction=True,
             ),
         )
