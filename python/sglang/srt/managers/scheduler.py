@@ -7946,7 +7946,7 @@ def configure_scheduler_process(
             numa_bind_to_node(numa_node)
     # A slow log sink must not stall the loop: the other ranks would wait for
     # this one in their next collective.
-    if server_args.enable_scheduler_async_logging:
+    if get_observability().enable_scheduler_async_logging:
         enable_async_logging()
 
 
