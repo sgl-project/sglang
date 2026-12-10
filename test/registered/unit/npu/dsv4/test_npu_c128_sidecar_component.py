@@ -448,7 +448,9 @@ class TestEviction(CustomTestCase):
     def test_apply_action_rejects_unknown(self):
         comp, _ = self._comp(_node(1))
         with self.assertRaises(AssertionError):
-            comp.apply_component_action(FreeComponentHostSlot([], component_type=CT))
+            # Host frees route through the cache controller, so only an action
+            # this component never emits reaches the reject branch.
+            comp.apply_component_action(SWARebuild(0, None))
 
     def test_eviction_priority(self):
         comp, _ = self._comp(_node(1))
@@ -474,27 +476,41 @@ class TestLocksAndHostFree(CustomTestCase):
                 node = _node(1)
                 node.component_data[CT].host_value = host_val
                 comp, tree = self._comp(node, is_write_back=write_back)
-                res = comp.acquire_component_lock(node, "res", lock_host=lock_host)
-                self.assertEqual(res, "res")
+                res = MagicMock()
+                out = comp.acquire_component_lock(node, res, lock_host=lock_host)
+                self.assertIs(out, res)
                 self.assertEqual(node.component_data[CT].host_lock_ref, exp_ref)
                 self.assertEqual(tree._update_evictable_leaf_sets.call_count, exp_calls)
+                if exp_ref:
+                    res.set_lock_uuid.assert_called_once_with(CT, None, lock_host=True)
+                else:
+                    res.set_lock_uuid.assert_not_called()
 
     def test_release_decrements(self):
         node = _node(1)
         node.component_data[CT].host_value = torch.tensor([1])
         node.component_data[CT].host_lock_ref = 2
         comp, tree = self._comp(node)
-        comp.release_component_lock(node, None, lock_host=True)
+        params = SimpleNamespace(component_host_lock_uuids={CT})
+        comp.release_component_lock(node, params, lock_host=True)
         self.assertEqual(node.component_data[CT].host_lock_ref, 1)
         tree._update_evictable_leaf_sets.assert_called_once()
 
-    def test_release_skips_unlocked_or_absent_host(self):
+    def test_release_skips_when_uuid_absent(self):
         node = _node(1)
-        comp, tree = self._comp(node)
-        comp.release_component_lock(node, None, lock_host=True)
-        self.assertEqual(node.component_data[CT].host_lock_ref, 0)
+        node.component_data[CT].host_value = torch.tensor([1])
         node.component_data[CT].host_lock_ref = 1
-        comp.release_component_lock(node, None, lock_host=True)
+        comp, tree = self._comp(node)
+        # The lock UUID set records what this path locked; without an entry the
+        # release must not touch the refcount.
+        comp.release_component_lock(
+            node, SimpleNamespace(component_host_lock_uuids=set()), lock_host=True
+        )
+        self.assertEqual(node.component_data[CT].host_lock_ref, 1)
+        # The device path never took a host lock either.
+        comp.release_component_lock(
+            node, SimpleNamespace(component_host_lock_uuids={CT}), lock_host=False
+        )
         self.assertEqual(node.component_data[CT].host_lock_ref, 1)
         tree._update_evictable_leaf_sets.assert_not_called()
 
@@ -620,7 +636,9 @@ class TestPrefetchStaging(CustomTestCase):
 class TestCommitPrefetch(CustomTestCase):
     def setUp(self):
         self.root = _root()
-        self.node = _node(1, parent=self.root)
+        # The host-inserted leaf spans exactly one C128 block from the root, so
+        # its endpoint is a block boundary and publishing reuses this node.
+        self.node = _node(1, key=tuple(range(PAGE)), parent=self.root)
         self.tree = _tree_core(self.root, {0: self.root, 1: self.node})
         self.comp = _component(self.tree)
         self.insert_result = SimpleNamespace(inserted_host_node=1)
@@ -633,7 +651,7 @@ class TestCommitPrefetch(CustomTestCase):
 
     def _commit(self, transfers, actions, insert_result=None, storage_result=None):
         self.comp.commit_hicache_transfer(
-            self.node,
+            self.root,
             CacheTransferPhase.PREFETCH,
             transfers,
             cache_actions=actions,
@@ -658,7 +676,7 @@ class TestCommitPrefetch(CustomTestCase):
             ("partial_hit", None, self.insert_result, _storage_result(0)),
             ("missing_target", None, None, _storage_result(1)),
             (
-                "existing_host_value",
+                "already_published_page",
                 torch.tensor([5]),
                 self.insert_result,
                 _storage_result(1),
@@ -678,11 +696,11 @@ class TestCommitPrefetch(CustomTestCase):
             [self._transfer()], actions, self.insert_result, _storage_result(1)
         )
         self.assertEqual(actions, [])
+        # The page lands on the block endpoint, which is this node itself.
+        self.tree._split_node.assert_not_called()
         stored = self.node.component_data[CT].host_value
         self.assertTrue(torch.equal(stored, torch.arange(PAGE)))
         self.tree.host_lru_lists[CT].insert_mru.assert_called_once_with(self.node)
-        self.tree._update_evictable_leaf_sets.assert_any_call(self.node)
-        self.tree._update_evictable_leaf_sets.assert_any_call(self.root)
 
 
 class TestExpandPageIndices(CustomTestCase):
