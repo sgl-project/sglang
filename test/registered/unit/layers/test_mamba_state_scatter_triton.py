@@ -258,8 +258,10 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
     def test_conv_window_scatter_raw_indices_match_cast_path(self):
         """int64 and int32 indices read uncast, scratch rows implicit or given, land
         the rows the cast path lands."""
-        if fused_conv_window_scatter_with_mask is None:
-            self.skipTest(f"import failed: {_FUSED_IMPORT_ERROR}")
+        from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+            fused_conv_window_scatter_with_mask,
+        )
+
         torch.manual_seed(11)
         device = torch.device("cuda")
         layers, slots, dim, km1, B, D = 3, 9, 40, 3, 5, 4
