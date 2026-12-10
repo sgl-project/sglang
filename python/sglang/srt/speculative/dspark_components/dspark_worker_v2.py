@@ -83,7 +83,6 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
-    accept_split_group,
     draft_folds_static_commit,
     target_model_type,
 )
@@ -598,7 +597,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
-            accept_split_group=accept_split_group(),
         )
 
         self._need_mamba_verify_commit = False
@@ -1256,28 +1254,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
-        # Deferred layout: only the split accept reads the vocab shards.
-        # Resolve before verify.adjust so any logits-editing stage sees the full layout.
-        shards_only = self._verify_executor.is_deferred_layout(
-            logits_output.next_token_logits
-        )
-        if shards_only and not (
-            self._verify_executor.splits_accept(
-                bs=bs,
-                sampling_info=sampling_info,
-                draft_block=draft_block,
-                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
-            )
-            and simulate_bonus_sampling_info is None
-            and not facts.edits_logits
-            # These read the full logits after the accept.
-            and not batch.return_logprob
-            and sampling_info.sampling_mask_batch_indices is None
-            and self._simulate_acc_len <= 0
-            and not self._observers.reads_target_logits
-        ):
-            self._verify_executor.finish_deferred_layout(logits_output)
-            shards_only = False
         epilogue = self._verify_executor.verify_epilogue
         folded_accept = (
             fold_eligible
@@ -1334,8 +1310,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             )
         accept = verify.commit(accept, logits_output=logits_output)
-        if shards_only:
-            logits_output.next_token_logits = None
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_lens(
                 batch, accept.accept_lens
