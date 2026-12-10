@@ -37,6 +37,13 @@ pub(super) fn generate_stream(
         let mut cumulative: Vec<CoreOutput> =
             calls.iter().map(|_| CoreOutput::default()).collect();
         let index = |i: usize| options.with_index.then_some(i as u32);
+        let accumulate = |acc: &mut CoreOutput, delta: &CoreOutput| {
+            if options.stream && options.incremental {
+                acc.accumulate_stream_counts(delta);
+            } else {
+                acc.append_delta(delta);
+            }
+        };
 
         // Poll all receivers concurrently; re-arm a receiver's future after each
         // non-terminal event so its stream keeps flowing.
@@ -73,7 +80,7 @@ pub(super) fn generate_stream(
             for event in events {
                 match event {
                     CoreEvent::Delta(delta) => {
-                        acc.append_delta(&delta);
+                        accumulate(acc, &delta);
                         if !options.stream {
                             continue;
                         }
@@ -85,7 +92,7 @@ pub(super) fn generate_stream(
                         }
                     }
                     CoreEvent::Finished(delta) => {
-                        acc.append_delta(&delta);
+                        accumulate(acc, &delta);
                         terminal = Some(delta);
                     }
                     CoreEvent::Failed(error) => failed = Some(error),
@@ -128,6 +135,7 @@ fn frame_item(
     e2e_latency: Option<f64>,
 ) -> api::GenerateStreamItem {
     api::GenerateStreamItem {
+        sequence: 0,
         item: Some(api::generate_stream_item::Item::Frame(output.frame(
             public_id,
             index,
@@ -140,6 +148,7 @@ fn frame_item(
 /// HTTP status, as on the SSE error frame.
 fn error_item(error: &CoreError, index: Option<u32>) -> api::GenerateStreamItem {
     api::GenerateStreamItem {
+        sequence: 0,
         item: Some(api::generate_stream_item::Item::Error(
             error.stream_error(index),
         )),

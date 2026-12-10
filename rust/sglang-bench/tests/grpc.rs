@@ -29,6 +29,21 @@ type ItemStream = ItemStreamOf<api::GenerateStreamItem>;
 #[tonic::async_trait]
 impl SglangService for Mock {
     type GenerateStream = ItemStream;
+    type ResumeGenerateStream = ItemStream;
+
+    async fn resume_generate(
+        &self,
+        _: Request<api::ResumeGenerateRequest>,
+    ) -> Result<Response<Self::ResumeGenerateStream>, Status> {
+        Err(Status::unimplemented("resume_generate"))
+    }
+
+    async fn ack_generation(
+        &self,
+        _: Request<api::AckGenerationRequest>,
+    ) -> Result<Response<api::AckGenerationResponse>, Status> {
+        Err(Status::unimplemented("ack_generation"))
+    }
 
     async fn generate(
         &self,
@@ -48,6 +63,7 @@ impl SglangService for Mock {
             }
             let done = ids.len() == want;
             frames.push(Ok(api::GenerateStreamItem {
+                sequence: 0,
                 item: Some(api::generate_stream_item::Item::Frame(
                     api::GenerateResponse {
                         text: String::new(),

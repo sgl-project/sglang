@@ -109,6 +109,47 @@ pub mod sglang_service_client {
                 .insert(GrpcMethod::new("sglang.api.v1.SglangService", "Generate"));
             self.inner.server_streaming(req, path, codec).await
         }
+        /// Attach to an existing execution on its original Decode listener. Never
+        /// creates another request. An obsolete subscription ends with ABORTED.
+        pub async fn resume_generate(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ResumeGenerateRequest>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::GenerateStreamItem>>,
+            tonic::Status,
+        > {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path =
+                http::uri::PathAndQuery::from_static("/sglang.api.v1.SglangService/ResumeGenerate");
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new(
+                "sglang.api.v1.SglangService",
+                "ResumeGenerate",
+            ));
+            self.inner.server_streaming(req, path, codec).await
+        }
+        /// Confirm the highest contiguous frame committed by the current subscriber.
+        pub async fn ack_generation(
+            &mut self,
+            request: impl tonic::IntoRequest<super::AckGenerationRequest>,
+        ) -> std::result::Result<tonic::Response<super::AckGenerationResponse>, tonic::Status>
+        {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path =
+                http::uri::PathAndQuery::from_static("/sglang.api.v1.SglangService/AckGeneration");
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new(
+                "sglang.api.v1.SglangService",
+                "AckGeneration",
+            ));
+            self.inner.unary(req, path, codec).await
+        }
         /// `/health_generate`: fires a 1-token probe and watches the response
         /// heartbeat. UNAVAILABLE on a stalled pipeline.
         pub async fn health_check(
@@ -282,8 +323,9 @@ pub mod sglang_service_client {
         /// Cancel by the native rid used by HTTP `/generate` or gRPC Generate, or
         /// cancel all active frontend generations with abort_all. HTTP chat/completion
         /// response IDs are not supported as rid selectors.
-        /// Duplicate native IDs cancel all matching generations. A later reuse of the
-        /// ID is unaffected. Internal control/detokenization requests are not targeted.
+        /// Duplicate native IDs cancel all matching ordinary generations. Resumable
+        /// executions require the current lease. A later reuse of the ID is unaffected.
+        /// Internal control/detokenization requests are not targeted.
         pub async fn abort(
             &mut self,
             request: impl tonic::IntoRequest<super::AbortRequest>,
@@ -1524,6 +1566,22 @@ pub mod sglang_service_server {
             &self,
             request: tonic::Request<super::GenerateRequest>,
         ) -> std::result::Result<tonic::Response<Self::GenerateStream>, tonic::Status>;
+        /// Server streaming response type for the ResumeGenerate method.
+        type ResumeGenerateStream: tonic::codegen::tokio_stream::Stream<
+                Item = std::result::Result<super::GenerateStreamItem, tonic::Status>,
+            > + std::marker::Send
+            + 'static;
+        /// Attach to an existing execution on its original Decode listener. Never
+        /// creates another request. An obsolete subscription ends with ABORTED.
+        async fn resume_generate(
+            &self,
+            request: tonic::Request<super::ResumeGenerateRequest>,
+        ) -> std::result::Result<tonic::Response<Self::ResumeGenerateStream>, tonic::Status>;
+        /// Confirm the highest contiguous frame committed by the current subscriber.
+        async fn ack_generation(
+            &self,
+            request: tonic::Request<super::AckGenerationRequest>,
+        ) -> std::result::Result<tonic::Response<super::AckGenerationResponse>, tonic::Status>;
         /// `/health_generate`: fires a 1-token probe and watches the response
         /// heartbeat. UNAVAILABLE on a stalled pipeline.
         async fn health_check(
@@ -1572,8 +1630,9 @@ pub mod sglang_service_server {
         /// Cancel by the native rid used by HTTP `/generate` or gRPC Generate, or
         /// cancel all active frontend generations with abort_all. HTTP chat/completion
         /// response IDs are not supported as rid selectors.
-        /// Duplicate native IDs cancel all matching generations. A later reuse of the
-        /// ID is unaffected. Internal control/detokenization requests are not targeted.
+        /// Duplicate native IDs cancel all matching ordinary generations. Resumable
+        /// executions require the current lease. A later reuse of the ID is unaffected.
+        /// Internal control/detokenization requests are not targeted.
         async fn abort(
             &self,
             request: tonic::Request<super::AbortRequest>,
@@ -2020,6 +2079,91 @@ pub mod sglang_service_server {
                                 max_encoding_message_size,
                             );
                         let res = grpc.server_streaming(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sglang.api.v1.SglangService/ResumeGenerate" => {
+                    #[allow(non_camel_case_types)]
+                    struct ResumeGenerateSvc<T: SglangService>(pub Arc<T>);
+                    impl<T: SglangService>
+                        tonic::server::ServerStreamingService<super::ResumeGenerateRequest>
+                        for ResumeGenerateSvc<T>
+                    {
+                        type Response = super::GenerateStreamItem;
+                        type ResponseStream = T::ResumeGenerateStream;
+                        type Future =
+                            BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ResumeGenerateRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as SglangService>::resume_generate(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ResumeGenerateSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.server_streaming(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sglang.api.v1.SglangService/AckGeneration" => {
+                    #[allow(non_camel_case_types)]
+                    struct AckGenerationSvc<T: SglangService>(pub Arc<T>);
+                    impl<T: SglangService> tonic::server::UnaryService<super::AckGenerationRequest>
+                        for AckGenerationSvc<T>
+                    {
+                        type Response = super::AckGenerationResponse;
+                        type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::AckGenerationRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as SglangService>::ack_generation(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = AckGenerationSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
                         Ok(res)
                     };
                     Box::pin(fut)
