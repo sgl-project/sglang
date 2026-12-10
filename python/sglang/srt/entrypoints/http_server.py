@@ -350,10 +350,7 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Add prometheus middleware
     if get_observability().enable_metrics:
-        add_prometheus_middleware(
-            app,
-            cache_ttl_ms=get_observability().metrics_scrape_cache_ttl_ms,
-        )
+        add_prometheus_middleware(app)
         enable_func_timer()
         init_http_request_metrics()
 

@@ -78,10 +78,6 @@ class Observability(msgspec.Struct):
         bool,
         "Enable --enable-metrics-for-all-schedulers when you want schedulers on all TP ranks (not just TP 0) to record request metrics separately. This is especially useful when dp_attention is enabled, as otherwise all metrics appear to come from TP 0.",
     ] = False
-    metrics_scrape_cache_ttl_ms: A[
-        float,
-        "TTL in milliseconds for caching Prometheus /metrics responses off the Python asyncio event loop (via asyncio.to_thread with single-flight coalescing). Set to a positive value (e.g., 100) to coalesce high-frequency scrapes; 0 disables caching and preserves legacy in-loop behavior. No-op when using the Rust HTTP frontend.",
-    ] = 0.0
     load_snapshot_publish_interval: A[
         int,
         "Publish load snapshot to shared memory every N decode iterations. Prefill and idle always publish immediately.",
