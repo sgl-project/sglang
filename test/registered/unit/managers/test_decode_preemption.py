@@ -343,8 +343,8 @@ class TestDecodePreemptor(CustomTestCase):
         pre.on_preempted(_plan([waiter], [victim], have=0), [victim], now_s=100.0)
         queue = [victim, waiter]
         for _ in range(RESERVE_MAX_PASSES):
-            self.assertEqual(pre.promote_target(queue), [waiter, victim])
-        self.assertEqual(pre.promote_target(queue), queue)
+            self.assertEqual([r.rid for r in pre.promote_target(queue)], ["w", "v"])
+        self.assertEqual([r.rid for r in pre.promote_target(queue)], ["v", "w"])
 
 
 class TestPreemptDecodeRelease(CustomTestCase):
