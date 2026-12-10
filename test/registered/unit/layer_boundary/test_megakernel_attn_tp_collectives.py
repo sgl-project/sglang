@@ -11,7 +11,7 @@ import torch
 from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
 from sglang.srt.layers.layer_boundary import ops, prepare
 from sglang.srt.layers.layer_boundary.adapters import attention
-from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READOUT
+from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READOUT, PLAIN_ADD
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_forward, get_parallel
@@ -177,6 +177,70 @@ class TestAttentionOutputReachesTheFusedEntry(CustomTestCase):
                 )
                 self.assertIs(hidden, output)
                 self.assertIs(given_residual, residual)
+
+
+class TestAttentionInputOnSlices(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+        self.addCleanup(attention.get_attn_tp_context().clear_attn_inputs)
+
+    def _attention_input(self, slots, *, first):
+        """The input a sparse layer's attention gets under DP attention with an a2a
+        MoE (attention TP 2, 4 rows of the DP group), and whether it gathered."""
+        gathered = torch.zeros(4, 8)
+        gather = MagicMock(return_value=gathered)
+        with (
+            fixture.planning(fixture.parallel_of(attn_dp=2, attn_tp=2), a2a=True),
+            patch.object(ops, "attn_tp_gather", gather),
+        ):
+            stages = fixture.make_test_stages(
+                attention_norm=fixture.Norm(),
+                ffn_norm=fixture.Norm(),
+                first=first,
+                sparse=True,
+                previous_sparse=True,
+                next_layer_sparse=True,
+                qkv_latent_func=lambda hidden_states, forward_batch: hidden_states,
+            )
+            stream = ResidualStream(None if first else torch.ones(2, 8))
+            forward_batch = SimpleNamespace(
+                forward_mode=ForwardMode.DECODE, residual_stream=stream
+            )
+            hidden = (
+                torch.ones(4, 8)
+                if first
+                else stream.record(torch.full((2, 8), 3.0), PLAIN_ADD)
+            )
+            with get_forward().scoped(megakernel_slots=slots):
+                hidden = stages.attn.prepare(hidden, forward_batch)
+                on_slices = attention.get_attn_tp_context().attn_input_on_slices
+        return hidden, gather.called, on_slices
+
+    def test_a_covered_step_leaves_the_attention_input_on_the_slice(self):
+        covered = MegakernelSlots(attn_input_on_slices=True)
+        hidden, gathered, on_slices = self._attention_input(covered, first=False)
+        self.assertFalse(gathered)
+        self.assertTrue(on_slices)
+        self.assertTrue(torch.equal(hidden, torch.full((2, 8), 8.0)))  # 2 * (3 + 1)
+        # Only the slot may project the slice; SGLang's own projection raises.
+        with self.assertRaisesRegex(RuntimeError, "attention-TP slice"):
+            get_forward().attn_inputs.fetch_qkv_latent()
+
+        hidden, gathered, on_slices = self._attention_input(
+            MegakernelSlots(), first=False
+        )
+        self.assertTrue(gathered)
+        self.assertFalse(on_slices)
+        self.assertEqual(hidden.shape, (4, 8))
+
+        # The stack's first layer reads full rows; nothing gathers, nothing is sliced.
+        hidden, gathered, on_slices = self._attention_input(covered, first=True)
+        self.assertFalse(gathered)
+        self.assertFalse(on_slices)
+        self.assertEqual(hidden.shape, (4, 8))
 
 
 if __name__ == "__main__":

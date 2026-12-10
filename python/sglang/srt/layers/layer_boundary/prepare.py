@@ -261,11 +261,18 @@ def _attn_input_default(
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch,
     qkv_latent_func: Optional[Callable],
+    *,
+    on_attn_tp_slices: bool = False,
 ) -> torch.Tensor:
     """Give the attention's QKV hook the attention input."""
     if qkv_latent_func is not None:
         get_attn_tp_context().set_attn_inputs(
-            AttentionInputs(hidden_states, forward_batch, qkv_latent_func)
+            AttentionInputs(
+                hidden_states,
+                forward_batch,
+                qkv_latent_func,
+                on_attn_tp_slices=on_attn_tp_slices,
+            )
         )
     return hidden_states
 
