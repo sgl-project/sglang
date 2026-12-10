@@ -387,7 +387,16 @@ def test_host_rejects_bad_arguments(case):
     big = torch.zeros(
         mw.MAX_BS + 1, walker.gamma, walker.vocab, dtype=torch.bfloat16, device=DEV
     )
+    # attn-DP + dp-lm-head gather layout: a [bs, steps, dp, V] buffer cropped
+    # on the last axis -> strided view with dp*V row stride. The host must
+    # reject it (never a device fault); the caller passes .contiguous().
+    dp = 8
+    strided = torch.zeros(
+        bs, walker.gamma, dp, walker.vocab, dtype=torch.bfloat16, device=DEV
+    )[:, :, 0, :]
+    assert not strided.is_contiguous()
     bad_calls = [
+        dict(base_logits=strided),
         dict(num_steps=mw.MAX_STEPS + 1),
         dict(num_steps=walker.gamma + 1),
         dict(valid_rows=walker.vocab + 8),
@@ -405,6 +414,22 @@ def test_host_rejects_bad_arguments(case):
             launch(**over)
     launch()
     assert torch.equal(tokens.view(bs, -1), ref.greedy(base, anchor))
+    # the contiguous copy of the same strided view walks identically to the
+    # dense reference (the DSpark sampler now does exactly this copy)
+    tokens_strided = torch.empty(
+        bs * walker.gamma, dtype=torch.int64, device=DEV
+    )
+    mw.markov_walk(
+        weights=w,
+        state=walker.state,
+        base_logits=strided.contiguous(),
+        anchor=anchor,
+        temps=temps,
+        tokens_out=tokens_strided,
+        corrected_out=None,
+        seed=1,
+    )
+    assert torch.equal(tokens_strided.view(bs, -1), tokens.view(bs, -1))
 
 
 if __name__ == "__main__":
