@@ -55,6 +55,8 @@ _GEMM_AG_NUM_TOKENS = (
 )
 _MB = 1024 * 1024
 _SP_TUNING = sp_collective.Tuning(num_blocks=1, block_size=256)
+# A fail-stop deadline far above any wait here: the bounded build must match the default.
+_SP_WAIT_TIMEOUT_NS = 20_000_000_000
 
 
 def _device():
@@ -188,8 +190,9 @@ def test_all_reduce_push():
     torch.testing.assert_close(x, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("wait_timeout_ns", [0, _SP_WAIT_TIMEOUT_NS])
 @torch.inference_mode()
-def test_sequence_parallel_collectives():
+def test_sequence_parallel_collectives(wait_timeout_ns):
     _require_sm100()
     comm = _init_comm()
     rank, world_size = dist.get_rank(), comm.world_size
@@ -223,6 +226,7 @@ def test_sequence_parallel_collectives():
         reduce_output,
         residual,
         tuning=_SP_TUNING,
+        wait_timeout_ns=wait_timeout_ns,
     )
 
     gather_input = torch.randn(
@@ -249,11 +253,21 @@ def test_sequence_parallel_collectives():
         gather_input,
         gather_output,
         tuning=_SP_TUNING,
+        wait_timeout_ns=wait_timeout_ns,
+    )
+    push_output = torch.empty_like(expected_gather)
+    sp_collective.all_gather_push(
+        world_size,
+        gather_input,
+        push_output,
+        tuning=_SP_TUNING,
+        wait_timeout_ns=wait_timeout_ns,
     )
     torch.cuda.synchronize()
 
     torch.testing.assert_close(reduce_output, expected_reduce, rtol=2e-2, atol=3e-2)
     torch.testing.assert_close(gather_output, expected_gather, rtol=0, atol=0)
+    torch.testing.assert_close(push_output, expected_gather, rtol=0, atol=0)
 
 
 @cache_once
@@ -469,6 +483,7 @@ def _precompile(num_gpus):
     for world_size in num_gpus:
         nvlink_comm._jit_push_module(torch.bfloat16, world_size)
         sp_collective._jit_module(world_size)
+        sp_collective._jit_module(world_size, _SP_WAIT_TIMEOUT_NS)
         if world_size in gemm_ag.WORLD_SIZES:
             gemm_ag._jit_module(world_size)
         if has_sm100:
