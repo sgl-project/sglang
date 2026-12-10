@@ -619,5 +619,52 @@ class TestKimiK3Glue(CustomTestCase):
                     fake.clear_front.assert_called_once_with(attn)
 
 
+class TestPrologueDraftExtend(CustomTestCase):
+    """Draft extend never takes the fused index prep, so the prologue skips it."""
+
+    def _run(self, mode_name):
+        from sglang.srt.layers.attention.dsa import indexer_prologue_hip as nope_hip
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        nope = nope_hip.RocmNoPEPrologue(allow_draft_extend_v2=True)
+        nope.fused_index_prep, nope.index_layer = True, "layer"
+        heads, dim = 4, 8
+        indexer = SimpleNamespace(
+            _mono_pre={
+                "k": torch.zeros(2, dim),
+                "w": torch.zeros(2, heads),
+                "q": torch.zeros(2, heads * dim),
+            },
+            _store_index_k_cache=mock.Mock(),
+            k_norm=lambda k: k,
+            fp4_index_k=False,
+            n_heads=heads,
+            head_dim=dim,
+            softmax_scale=1.0,
+            scale_fmt="ue8m0",
+        )
+        batch = SimpleNamespace(forward_mode=getattr(ForwardMode, mode_name))
+        with (
+            mock.patch.object(prologue, "index_qk_prep", return_value="fused") as fused,
+            mock.patch.object(
+                nope_hip, "indexer_q_quant_head_gate", return_value="stock"
+            ),
+        ):
+            out = nope.forward(indexer, None, None, batch, 0, None)
+        return out, fused, indexer._store_index_k_cache
+
+    def test_draft_extend_skips_the_fused_prep(self):
+        out, fused, store = self._run("DRAFT_EXTEND_V2")
+        fused.assert_not_called()
+        store.assert_called_once()
+        self.assertEqual(out, "stock")
+
+    def test_decode_takes_the_fused_prep(self):
+        out, fused, store = self._run("DECODE")
+        fused.assert_called_once()
+        store.assert_not_called()
+        self.assertEqual(out, "fused")
+
+
 if __name__ == "__main__":
     unittest.main()

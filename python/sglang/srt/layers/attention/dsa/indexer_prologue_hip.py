@@ -125,8 +125,14 @@ class RocmNoPEPrologue:
         # a monokernel plugin that already ran wk, weights_proj and wq_b hands
         # their outputs in (_mono_pre)
         pre = indexer.__dict__.get("_mono_pre")
-        front, self.front_key_gate = self.front_key_gate, None
-        front_kv, self.front_kv = self.front_kv, None
+        # run_front and arm_front set these in decode / target verify only; consumed
+        # by this forward
+        front = self.front_key_gate
+        if front is not None:
+            self.front_key_gate = None
+        front_kv = self.front_kv
+        if front_kv is not None:
+            self.front_kv = None
         if pre is not None:
             key, gate, query = pre["k"], pre["w"], pre["q"]
         elif front is not None:
@@ -153,17 +159,20 @@ class RocmNoPEPrologue:
             )
             if fused is not None:
                 return fused
-        else:
-            if self.fused_index_prep:
-                if self.index_layer is None:
-                    self.index_layer = dsa_prologue_hip.index_layer(indexer)
-                    self.fused_index_prep = self.index_layer is not None
-                if self.index_layer is not None:
-                    fused = dsa_prologue_hip.index_qk_prep(
-                        self.index_layer, forward_batch, layer_id, query, gate, key
-                    )
-                    if fused is not None:
-                        return fused
+        # the fused index prep takes decode / target verify only, never draft extend
+        elif (
+            self.fused_index_prep
+            and not forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            if self.index_layer is None:
+                self.index_layer = dsa_prologue_hip.index_layer(indexer)
+                self.fused_index_prep = self.index_layer is not None
+            if self.index_layer is not None:
+                fused = dsa_prologue_hip.index_qk_prep(
+                    self.index_layer, forward_batch, layer_id, query, gate, key
+                )
+                if fused is not None:
+                    return fused
         if fuse_k_norm:
             # key is k_norm's input; the fused store applies k_norm
             dsa_indexer_hip.store_index_k_prenorm(indexer, forward_batch, layer_id, key)
