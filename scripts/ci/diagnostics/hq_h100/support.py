@@ -78,7 +78,7 @@ def pins(side, repo, out):
     )
 
 
-def verify(side, repo, pins_path):
+def verify(side, repo, pins_path, device):
     import torch
 
     import sglang
@@ -106,6 +106,11 @@ def verify(side, repo, pins_path):
         "wrong Torch/visibility",
     )
     require(torch.cuda.get_device_name() == "NVIDIA H100 80GB HBM3", "wrong GPU")
+    require(
+        str(torch.cuda.get_device_properties(0).uuid).lower().removeprefix("gpu-")
+        == device.lower().removeprefix("gpu-"),
+        "CUDA ordinal does not select the allocated physical board",
+    )
     print(json.dumps(got, sort_keys=True))
 
 
@@ -126,13 +131,28 @@ def space(path, needed):
     )
 
 
+def snapshot_specs():
+    # gpu_cases constructs the two-GPU MOVA case while importing the one-GPU
+    # suite, before pytest filters by node ID. Only its public index is needed.
+    return [
+        *load(HERE / "hf-snapshots.json"),
+        {
+            "id": "OpenMOSS-Team/MOVA-360p",
+            "rev": "eab4aa91d6d5eb515e259a0c8533c90062b117a5",
+            "files": [
+                ("model_index.json", 874, "c66a1919267bc821aac6cdc0bf3d0ea214f1dd2d")
+            ],
+        },
+    ]
+
+
 def seed():
     # No hub client ever sees the shared directory. Copy/reflink only verified
     # regular files under the named model cache. Never link to a runner inode.
     shared = Path(os.environ["HQ_INPUT_HUB"]).resolve()
     hub = Path(os.environ["HF_HUB_CACHE"])
     hub.mkdir(parents=True)
-    models = load(HERE / "hf-snapshots.json")
+    models = snapshot_specs()
     space(hub, sum(size for m in models for _, size, _ in m["files"]) + (110 << 30))
     for m in models:
         name = "models--" + m["id"].replace("/", "--")
@@ -206,14 +226,18 @@ def view(src, dst, allowed):
                 shutil.copyfile(p, dest / f)
 
 
-def arm_cache(root, label):
-    root = Path(root)
+def arm_hub(root):
     src = root / "state/hf/hub"
     target = Path(os.environ["HF_HUB_CACHE"])
-    for m in load(HERE / "hf-snapshots.json"):
+    for m in snapshot_specs():
         model = "models--" + m["id"].replace("/", "--")
         for sub in ("refs", "snapshots"):
             view(src / model / sub, target / model / sub, src)
+
+
+def arm_cache(root, label):
+    root = Path(root)
+    arm_hub(root)
     if label != "A":
         materialized = root / "state/work/A/diffusion/materialized_models"
         candidates = list(materialized.glob("Lightricks__LTX-2.3-*"))
@@ -312,10 +336,16 @@ def pytest_status(xml, rc, phases=None):
 def verdict(root, label, trace, rc, revision, uuid):
     root = Path(root)
     work = root / "state/work" / label
+    rc = int(rc)
+    phases = work / "artifacts/diffusion-test-summary.json"
+    if rc not in (0, 1) or not phases.is_file() or not (work / "junit.xml").is_file():
+        raise SystemExit(rc or 1)
+    records = load(phases)
+    require(isinstance(records, list), "expected native pytest phase records")
     status = pytest_status(
         work / "junit.xml",
-        int(rc),
-        load(work / "artifacts/diffusion-test-summary.json"),
+        rc,
+        records,
     )
     p = root / "private" / trace
     summary, worker = load(p / "summary.json"), load(p / "worker.json")
@@ -394,6 +424,42 @@ def failure(root, phase, rc):
         hits = re.findall(r"(?<![\w./-])([a-z0-9][a-z0-9-]+)==[0-9]", tail)
         package = next((n for n in reversed(hits) if n in names), "")
     data = dict(phase=phase, exit=int(rc), category=category, package_hint=package)
+    if phase in {"A", "B", "B-replay", "A-from-B"}:
+        work = root / "state/work" / phase
+        status = work / "pytest.exit"
+        if status.is_file() and re.fullmatch(r"[0-9]{1,3}\n?", status.read_text()):
+            pytest_rc = int(status.read_text())
+            phases = (work / "artifacts/diffusion-test-summary.json").is_file()
+            junit = (work / "junit.xml").is_file()
+            data.update(
+                pytest_exit=pytest_rc, phases_present=phases, junit_present=junit
+            )
+            data["category"] = {
+                2: "pytest_interrupted",
+                3: "pytest_internal_error",
+                4: "pytest_usage_or_collection",
+                5: "pytest_no_tests",
+            }.get(pytest_rc, "pytest_evidence_rejected")
+            data["detail_id"] = (
+                "missing_phase_summary" if not phases else "unclassified"
+            )
+            log = work / "pytest.log"
+            if log.is_file():
+                with log.open("rb") as f:
+                    f.seek(max(0, log.stat().st_size - 65536))
+                    tail = f.read().decode(errors="replace")
+                if re.search(
+                    r"^E\s+ValueError:[^\n]*OpenMOSS-Team/MOVA-360p[^\n]*download=False",
+                    tail,
+                    re.M,
+                ):
+                    data["detail_id"] = "offline_mova_index_missing"
+                elif re.search(
+                    r"^E\s+ValueError: invalid literal for int\(\) with base 10: 'G'$",
+                    tail,
+                    re.M,
+                ):
+                    data["detail_id"] = "native_port_requires_numeric_device"
     save(root / "report" / "driver-failure.json", data)
     print("HQ failure: " + json.dumps(data), file=sys.stderr)
 

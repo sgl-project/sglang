@@ -67,8 +67,30 @@ setup() (
     chmod 700 "$venv/bin/sglang"
 )
 
+select_device() {
+    local visible spec=(--query-gpu=uuid "--format=csv,noheader")
+    [[ -z $HQ_DEVICE ]] || spec+=(-i "$HQ_DEVICE")
+    device=$(nvidia-smi "${spec[@]}")
+    [[ $device =~ ^GPU-[0-9a-fA-F-]{36}$ ]] || die 'need exactly one allocated physical GPU (CUDA_VISIBLE_DEVICES)'
+    # The native CI port allocator parses the first character as a digit. A
+    # container exposing one board numbers it 0 even if the host index differs.
+    visible=$(nvidia-smi --query-gpu=uuid --format=csv,noheader)
+    if [[ $visible == "$device" ]]; then
+        CUDA_VISIBLE_DEVICES=0
+    else
+        CUDA_VISIBLE_DEVICES=$(nvidia-smi -i "$device" --query-gpu=index --format=csv,noheader,nounits)
+    fi
+    [[ $CUDA_VISIBLE_DEVICES =~ ^[0-9]+$ ]] || die 'invalid GPU ordinal'
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES
+}
+
 board() {
-    nvidia-smi -i "$CUDA_VISIBLE_DEVICES" --query-gpu=uuid,name,driver_version --format=csv,noheader
+    nvidia-smi -i "$device" --query-gpu=uuid,name,driver_version --format=csv,noheader
+}
+
+pytest_hq() {
+    local node='sglang/multimodal_gen/test/server/test_server_1_gpu.py::TestDiffusionServerOneGpu::test_diffusion_generation[ltx_2_3_hq_pipeline]'
+    "$py" -m pytest "$@" -p no:cacheprovider -p hq_endpoint --junitxml="$work/junit.xml" "$repo/python/$node"
 }
 
 arm() (
@@ -89,23 +111,28 @@ arm() (
     export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$repo/python:$here"
     [[ $(git -C "$repo" rev-parse HEAD) == "$revision" && $(board) == "$physical" ]] || die 'source/board changed'
     git -C "$repo" diff --quiet HEAD -- python || die 'tracked Python source differs from scratch HEAD'
-    busy=$(nvidia-smi -i "$CUDA_VISIBLE_DEVICES" --query-compute-apps=pid --format=csv,noheader,nounits)
+    busy=$(nvidia-smi -i "$device" --query-compute-apps=pid --format=csv,noheader,nounits)
     [[ -z $busy ]] || die "reserved board has an active compute process before $label"
     "$py" -I "$here/support.py" arm-cache "$root" "$label"
-    "$py" "$here/support.py" verify "$side" "$repo" "$root/state/work/$side.pins" > "$work/environment.json"
+    "$py" "$here/support.py" verify "$side" "$repo" "$root/state/work/$side.pins" "$device" > "$work/environment.json"
     export HQ_TRACE_DIR="$root/private/$trace" HQ_TRACE_MODE=capture
     unset HQ_REPLAY_DIR HQ_REPLAY_KEY
     if [[ $trace == BB || $trace == AB ]]; then
         export HQ_TRACE_MODE=replay HQ_REPLAY_DIR="$root/private/B" HQ_REPLAY_KEY="$selector"
     fi
     export PYTHONPATH="$HQ_PROBE_PATH:$PYTHONPATH"
-    node='sglang/multimodal_gen/test/server/test_server_1_gpu.py::TestDiffusionServerOneGpu::test_diffusion_generation[ltx_2_3_hq_pipeline]'
     cd "$work"
     rc=0
-    "$py" -m pytest -q -s -p no:cacheprovider -p hq_endpoint --junitxml="$work/junit.xml" \
-        "$repo/python/$node" > "$work/pytest.log" 2>&1 || rc=$?
+    pytest_hq -q -s > "$work/pytest.log" 2>&1 || rc=$?
     printf '%s\n' "$rc" > "$work/pytest.exit"
-    "$py" -I "$here/support.py" verdict "$root" "$label" "$trace" "$rc" "$revision" "$CUDA_VISIBLE_DEVICES"
+    verdict_rc=0
+    "$py" -I "$here/support.py" verdict "$root" "$label" "$trace" "$rc" "$revision" "$device" \
+        > "$work/verdict.log" 2>&1 || verdict_rc=$?
+    if (( verdict_rc != 0 )); then
+        # The outer EXIT trap emits only the allowlisted identifier and exit codes.
+        (( rc == 0 )) || return "$rc"
+        return "$verdict_rc"
+    fi
 )
 
 private_run() {
@@ -124,11 +151,7 @@ private_run() {
     export SGLANG_DIFFUSION_CACHE_ROOT="$root/state/diffusion"
     "$base" -I -B -c 'import sys; assert sys.version_info[:2] == (3,12)'
     revision=$(git rev-parse HEAD)
-    spec=(--query-gpu=uuid "--format=csv,noheader")
-    [[ -z $HQ_DEVICE ]] || spec+=(-i "$HQ_DEVICE")
-    device=$(nvidia-smi "${spec[@]}")
-    [[ $device =~ ^GPU-[0-9a-fA-F-]{36}$ ]] || die 'need exactly one allocated physical GPU (CUDA_VISIBLE_DEVICES)'
-    export CUDA_VISIBLE_DEVICES="$device"
+    select_device
     physical=$(board)
     [[ $physical == "$device, NVIDIA H100 80GB HBM3, "* ]] || die 'not an H100 80GB HBM3'
     printf '%s\n' "$physical" > "$root/state/board"
