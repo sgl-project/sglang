@@ -348,6 +348,7 @@ class TestAdmission(_AdderCase):
         self.adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
 
         self.assertEqual(self.adder.can_run_list, [req])
+        self.assertLess(req.extend_end - req.prefix_len, 32)
         self.assertTrue(self._finish(allocator, req, prefix[-8:], chunk=32))
 
     def test_ignore_eos_admission_selects_the_chunk_as_every_admission(self):
@@ -481,12 +482,18 @@ class TestMemoryClip(_AdderCase):
         its own length, never the target model's window parameter."""
         only = _storage(state=True, fused_draft=_draft_window(8)).allocator
         self.assertEqual(only._ceiling_windows(63), {"draft_swa": 8})
+        # Before retention binds, the stated length still wins; once bound, the
+        # retained length does.
+        with patch.object(only, "retained_windows", None):
+            self.assertEqual(only._ceiling_windows(63), {"draft_swa": 8})
+        with patch.object(only, "retained_windows", {"draft_swa": 16}):
+            self.assertEqual(only._ceiling_windows(63), {"draft_swa": 16})
         kwargs = dict(token_capacity=64, sliding_window_size=63, chunk_size=None)
-        own = only.max_new_tokens_for_memory(16, 46, **kwargs, **RETIRE_AT_ONCE)
+        own = only.max_new_tokens_for_memory(16, 100, **kwargs, **RETIRE_AT_ONCE)
         with patch.object(only, "retained_windows", {"draft_swa": 63}):
-            target = only.max_new_tokens_for_memory(16, 46, **kwargs, **RETIRE_AT_ONCE)
+            target = only.max_new_tokens_for_memory(16, 100, **kwargs, **RETIRE_AT_ONCE)
         self.assertIsNotNone(own)
-        self.assertGreaterEqual(own, target or 0)
+        self.assertGreater(own, target or 0)
 
 
 class TestHostHitChargedAlike(CustomTestCase):
@@ -494,6 +501,11 @@ class TestHostHitChargedAlike(CustomTestCase):
     (page-ceiled with the extend): admission passes nothing the check refuses."""
 
     def test_both_checks_agree_on_every_fill(self):
+        for extend, host_hit in ((15, 2), (4, 10), (1, 14), (8, 8), (20, 12)):
+            with self.subTest(extend=extend, host_hit=host_hit):
+                self._check_every_fill(extend, host_hit)
+
+    def _check_every_fill(self, extend, host_hit):
         from sglang.srt.mem_cache.capacity import create_prefill_budget
 
         setup_allocator_context()
@@ -515,7 +527,9 @@ class TestHostHitChargedAlike(CustomTestCase):
             window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
         )
-        page, extend, host_hit, max_new = 16, 15, 2, 4
+        page, max_new = 16, 4
+        tree = _tree_cache(window=None)
+        tree.supports_prefix_sharing.return_value = True
         overhead = page
         verdicts = set()
         held = []
@@ -538,6 +552,23 @@ class TestHostHitChargedAlike(CustomTestCase):
             )
             with self.subTest(available=allocator.full_available_size()):
                 self.assertEqual(admitted, fits)
+                req = _req("host", extend + host_hit, max_new_tokens=max_new)
+                req.host_hit_length = host_hit
+                adder = PrefillAdder(
+                    page_size=page,
+                    tree_cache=tree,
+                    token_to_kv_pool_allocator=allocator,
+                    running_batch=SimpleNamespace(reqs=[]),
+                    new_token_ratio=1.0,
+                    rem_input_tokens=10000,
+                    rem_chunk_tokens=None,
+                )
+                # The adder's own shape check admits exactly what admission did.
+                with patch.object(adder, "_commit_prefill_admission") as commit:
+                    adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                self.assertEqual(commit.called, admitted)
             verdicts.add(admitted)
             ids = allocator.alloc(page)
             if ids is None:
