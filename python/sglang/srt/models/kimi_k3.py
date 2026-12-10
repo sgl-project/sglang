@@ -4393,6 +4393,8 @@ class KimiK3LinearForCausalLM(nn.Module):
                 # MI355X, 140k keys: ~0.6 ms/layer unsplit at 512 rows vs ~0.16 ms at 64
                 layer.self_attn.indexer.tp_split_min_rows = 64 if _is_gfx95 else 1024
 
+        k3_sp_collective.finalize_buffers()
+
         for layer in self.model.layers:
             if isinstance(layer, PPMissingLayer) or not isinstance(
                 layer.self_attn, KimiK3DeltaAttention
@@ -4415,10 +4417,6 @@ class KimiK3LinearForCausalLM(nn.Module):
             ):
                 rank0_log("Precompiled the Kimi-K3 KDA prefill kernel.")
             break
-
-        # After the front merges above, which request the MoE buffers.
-        if layernorm_sp.layernorm_sp_enabled():
-            k3_sp_collective.finalize_buffers()
 
 
 class KimiK3ForConditionalGeneration(nn.Module):

@@ -550,7 +550,10 @@ def request_partial(name: str, width: int) -> k3_ar_fusion.SymmBuffer:
 
 
 def finalize_buffers() -> None:
-    """Bind the requested K3 buffers now; the SP ones only when they would be read."""
+    """Under LayerNorm SP, bind the requested K3 buffers before the KV cache is
+    sized; the SP ones only when they would be read."""
+    if not layernorm_sp.layernorm_sp_enabled():
+        return
     k3_ar_fusion.finalize_buffers()
     if _sp_multicast():
         k3_ar_fusion.bind_fallback_buffers()
