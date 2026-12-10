@@ -286,6 +286,9 @@ class MRotaryEmbedding(RotaryEmbedding):
         key: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         assert self.mrope_section
+        if query.shape[0] == 0:
+            # Padding-only micro-batches must not launch a zero-sized grid.
+            return query, key
         self._match_cos_sin_cache_dtype(query)
         triton_mrope_fused(
             query,

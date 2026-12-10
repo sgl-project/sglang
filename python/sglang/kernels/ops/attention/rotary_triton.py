@@ -33,13 +33,13 @@ def _triton_mrope_forward_fused(
     is_neox_style: tl.constexpr,
     axis_map_ptr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     q_ptr = q_ptr + pid * q_stride
     k_ptr = k_ptr + pid * k_stride
     half_rd = rd // 2
-    t = tl.load(positions_ptr + 0 * positions_stride + pid)
-    h = tl.load(positions_ptr + 1 * positions_stride + pid)
-    w = tl.load(positions_ptr + 2 * positions_stride + pid)
+    t = tl.load(positions_ptr + 0 * positions_stride + pid).to(tl.int64)
+    h = tl.load(positions_ptr + 1 * positions_stride + pid).to(tl.int64)
+    w = tl.load(positions_ptr + 2 * positions_stride + pid).to(tl.int64)
     t_cos = cos_sin_cache_ptr + t * rd
     h_cos = cos_sin_cache_ptr + h * rd
     w_cos = cos_sin_cache_ptr + w * rd
@@ -47,16 +47,27 @@ def _triton_mrope_forward_fused(
     h_sin = h_cos + half_rd
     w_sin = w_cos + half_rd
     cos_offsets = tl.arange(0, pad_hd // 2)
+    # Lanes past the real rotary width must never be loaded: the axis map and the
+    # cos/sin row are only ``rd`` wide while the block is padded to ``pad_hd``.
+    valid_rd = cos_offsets < half_rd
     if is_interleaved:
         if is_interleaved_glm:
-            axes = tl.load(axis_map_ptr + cos_offsets, mask=cos_offsets < (pad_hd // 2))
-            t_mask = axes == 0
-            h_mask = axes == 1
-            w_mask = axes == 2
+            axes = tl.load(axis_map_ptr + cos_offsets, mask=valid_rd, other=-1)
+            t_mask = (axes == 0) & valid_rd
+            h_mask = (axes == 1) & valid_rd
+            w_mask = (axes == 2) & valid_rd
         else:
-            h_mask = ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h)
-            w_mask = ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w)
-            t_mask = ~(h_mask | w_mask)
+            h_mask = (
+                ((cos_offsets % 3) == 1)
+                & (cos_offsets <= 3 * mrope_section_h)
+                & valid_rd
+            )
+            w_mask = (
+                ((cos_offsets % 3) == 2)
+                & (cos_offsets <= 3 * mrope_section_w)
+                & valid_rd
+            )
+            t_mask = valid_rd & ~(h_mask | w_mask)
     else:
         t_end = mrope_section_t
         h_end = t_end + mrope_section_h
@@ -122,6 +133,17 @@ def triton_mrope_fused(
     axis_map: torch.Tensor,
 ) -> None:
     num_tokens, n_q_dim = q.shape
+    if mrope_interleaved_glm:
+        # The axis map names one axis per rotary lane; a shorter map would be
+        # read past its end for the real (non-padded) lanes.
+        assert axis_map is not None and axis_map.numel() >= rotary_dim // 2, (
+            f"axis_map of {None if axis_map is None else axis_map.numel()} lanes "
+            f"cannot cover rotary_dim // 2 = {rotary_dim // 2}"
+        )
+    if num_tokens == 0:
+        # Zero-token batches (e.g. padding-only micro-batches) must not launch a
+        # zero-sized grid.
+        return
     n_k_dim = k.shape[1]
     n_qh = n_q_dim // head_size
     n_kh = n_k_dim // head_size
