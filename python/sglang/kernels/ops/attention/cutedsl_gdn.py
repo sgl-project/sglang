@@ -328,16 +328,13 @@ def _get_jit_function():
     return _jit_function
 
 
-def _get_compiled_kernel(
-    N, H, HV, K, V, h0_source, q_flat, k_flat, v_flat, tensor_dtypes, tile_v
-):
-    """Get or compile the kernel for given dimensions, tensor dtypes, and strides.
+def _get_compiled_kernel(N, H, HV, K, V, h0_source, tensor_dtypes, tile_v):
+    """Get or compile the kernel for given dimensions and tensor dtypes.
 
-    ``h0_source``, ``q_flat``, ``k_flat``, and ``v_flat`` are the caller's real
-    tensors so ``from_dlpack`` bakes their exact dtypes and static strides
-    (including non-FP32 state pools, envelope-strided pools, and packed
-    ``mixed_qkv`` slices) into the compiled kernel with zero dynamic-stride
-    register overhead.
+    ``h0_source`` is the caller's real state pool (``[pool_size, HV, V, K]``):
+    ``from_dlpack`` bakes its exact dtype and strides into the compiled kernel,
+    so non-FP32 state pools (BF16/FP16) and envelope-strided pools compile
+    against their true layout.
     """
     global _compiled_kernels
 
@@ -346,19 +343,14 @@ def _get_compiled_kernel(
     device = h0_source.device
     (
         q_dtype,
-        _k_dtype,
-        _v_dtype,
+        k_dtype,
+        v_dtype,
         a_dtype,
         b_dtype,
         A_log_dtype,
         dt_bias_dtype,
         indices_dtype,
     ) = tensor_dtypes
-    qkv_strides = (
-        tuple(q_flat.stride()),
-        tuple(k_flat.stride()),
-        tuple(v_flat.stride()),
-    )
     key = (
         N,
         H,
@@ -367,7 +359,6 @@ def _get_compiled_kernel(
         V,
         pool_size,
         tuple(h0_source.stride()),
-        qkv_strides,
         state_dtype,
         tensor_dtypes,
         tile_v,
@@ -378,6 +369,9 @@ def _get_compiled_kernel(
 
     # CuTe launches skip dtype checks; compiling with mismatched dtypes causes
     # silent bit reinterpretation (or OOB writes for state_dtype / indices_dtype).
+    q = torch.zeros(N, H, K, dtype=q_dtype, device=device)
+    k = torch.zeros(N, H, K, dtype=k_dtype, device=device)
+    v = torch.zeros(N, HV, V, dtype=v_dtype, device=device)
     a = torch.zeros(N, HV, dtype=a_dtype, device=device)
     b = torch.zeros(N, HV, dtype=b_dtype, device=device)
     o = torch.zeros(N, HV, V, dtype=q_dtype, device=device)
@@ -390,9 +384,9 @@ def _get_compiled_kernel(
 
     compiled_kernel = cute.compile(
         kernel_func,
-        from_dlpack(q_flat.detach(), assumed_align=16),
-        from_dlpack(k_flat.detach(), assumed_align=16),
-        from_dlpack(v_flat.detach(), assumed_align=16),
+        from_dlpack(q, assumed_align=16),
+        from_dlpack(k, assumed_align=16),
+        from_dlpack(v, assumed_align=16),
         from_dlpack(a, assumed_align=16),
         from_dlpack(b, assumed_align=16),
         from_dlpack(A_log, assumed_align=16),
@@ -439,42 +433,6 @@ def _check_compiled_constants(
         )
 
 
-def _as_strided_or_contiguous_3d(
-    t: torch.Tensor, N: int, num_heads: int, head_dim: int
-) -> torch.Tensor:
-    """Return a 3D ``(N, num_heads, head_dim)`` view without copying when safe.
-
-    Accepts ``(1, N, H, D)``, ``(N, 1, H, D)``, or ``(N, H, D)`` views (such as
-    slices from packed ``mixed_qkv``) provided the inner dims are compact,
-    non-broadcast strides are positive, and every row start is 16B-aligned for
-    128-bit vectorized loads. Otherwise falls back to a 16B-aligned contiguous
-    copy.
-    """
-    t3: Optional[torch.Tensor] = None
-    if t.ndim == 4:
-        if t.shape == (N, 1, num_heads, head_dim):
-            t3 = t.squeeze(1)
-        elif t.shape == (1, N, num_heads, head_dim):
-            t3 = t.squeeze(0)
-    elif t.ndim == 3 and t.shape == (N, num_heads, head_dim):
-        t3 = t
-
-    if (
-        t3 is not None
-        and t3.stride(2) == 1
-        and (t3.stride(1) == head_dim if num_heads > 1 else t3.stride(1) > 0)
-        and t3.stride(0) > 0
-        and (N <= 1 or (t3.stride(0) * t3.element_size() % 16 == 0))
-        and t3.data_ptr() % 16 == 0
-    ):
-        return t3
-
-    t_contig = t.contiguous().reshape(N, num_heads, head_dim)
-    if t_contig.data_ptr() % 16 != 0:
-        t_contig = t_contig.clone()
-    return t_contig
-
-
 def cutedsl_fused_sigmoid_gating_delta_rule_update(
     A_log: torch.Tensor,
     dt_bias: torch.Tensor,
@@ -490,7 +448,6 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
     use_qk_l2norm_in_kernel: bool = True,
     softplus_beta: float = 1.0,
     softplus_threshold: float = 20.0,
-    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """CuTe DSL implementation of fused sigmoid gating delta rule update.
 
@@ -500,40 +457,12 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
     """
     del cu_seqlens
 
+    B_q, T_q, H, K = q.shape
+    HV = v.shape[2]
+    V = v.shape[3]
     N = initial_state_indices.shape[0]
-    if q.ndim == 4:
-        if k.ndim != 4 or v.ndim != 4:
-            raise ValueError(
-                "CuTe DSL GDN decode expects matching q, k, v ranks; "
-                f"got q.ndim={q.ndim}, k.ndim={k.ndim}, v.ndim={v.ndim}"
-            )
-        B_q, T_q, H, K = q.shape
-        HV = v.shape[2]
-        V = v.shape[3]
-        if (B_q, T_q) not in ((N, 1), (1, N)):
-            raise ValueError(
-                "CuTe DSL GDN decode expects one token per sequence in [N, 1] or [1, N] layout; "
-                f"got q.shape={tuple(q.shape)}, N={N}"
-            )
-        o_shape = (B_q, T_q, HV, V)
-    elif q.ndim == 3:
-        if k.ndim != 3 or v.ndim != 3:
-            raise ValueError(
-                "CuTe DSL GDN decode expects matching q, k, v ranks; "
-                f"got q.ndim={q.ndim}, k.ndim={k.ndim}, v.ndim={v.ndim}"
-            )
-        N_q, H, K = q.shape
-        HV, V = v.shape[1], v.shape[2]
-        if N_q != N:
-            raise ValueError(
-                f"CuTe DSL GDN decode expects q.shape[0] == N; got q.shape={tuple(q.shape)}, N={N}"
-            )
-        o_shape = (N, HV, V)
-    else:
-        raise ValueError(
-            f"CuTe DSL GDN decode expects 3D or 4D q/k/v; got q.shape={tuple(q.shape)}"
-        )
 
+    is_varlen_decode = B_q == 1 and T_q == N and N > 1
     _check_compiled_constants(
         K=K,
         scale=scale,
@@ -548,6 +477,12 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
             f"and HV % H == 0; got H={H}, HV={HV}, K={K}, V={V}"
         )
 
+    if (B_q, T_q) not in ((N, 1), (1, N)):
+        raise ValueError(
+            "CuTe DSL GDN decode expects one token per sequence in [N, 1] or [1, N] layout; "
+            f"got q.shape={tuple(q.shape)}, N={N}"
+        )
+
     if initial_state_source.dtype not in _SUPPORTED_STATE_DTYPES:
         raise ValueError(
             "CuTe DSL GDN decode only supports initial_state_source dtypes "
@@ -560,21 +495,9 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
             f"{_SUPPORTED_INDEX_DTYPES}; got {initial_state_indices.dtype}"
         )
 
-    if out is not None:
-        if (
-            tuple(out.shape) != o_shape
-            or out.dtype != q.dtype
-            or out.device != q.device
-            or not out.is_contiguous()
-            or out.data_ptr() % 16 != 0
-        ):
-            raise ValueError(
-                f"CuTe DSL GDN decode expects contiguous 16B-aligned out with shape {o_shape}, "
-                f"dtype {q.dtype}, device {q.device}; got shape={tuple(out.shape)}, "
-                f"dtype={out.dtype}, device={out.device}, contiguous={out.is_contiguous()}"
-            )
+    o_shape = (1, N, HV, V) if is_varlen_decode else (N, 1, HV, V)
     if N == 0:
-        return out if out is not None else q.new_empty(o_shape)
+        return q.new_empty(o_shape)
 
     slot_elems = HV * V * K
     if initial_state_source.dim() == 1:
@@ -615,16 +538,20 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
             f"got A_log.shape={tuple(A_log.shape)}, dt_bias.shape={tuple(dt_bias.shape)}"
         )
 
-    q_flat = _as_strided_or_contiguous_3d(q, N, H, K)
-    k_flat = _as_strided_or_contiguous_3d(k, N, H, K)
-    v_flat = _as_strided_or_contiguous_3d(v, N, HV, V)
+    q_flat = q.contiguous().reshape(N, H, K)
+    if q_flat.data_ptr() % 16 != 0:
+        q_flat = q_flat.clone()
+    k_flat = k.contiguous().reshape(N, H, K)
+    if k_flat.data_ptr() % 16 != 0:
+        k_flat = k_flat.clone()
+    v_flat = v.contiguous().reshape(N, HV, V)
     a_flat = a.contiguous().reshape(N, HV)
     b_flat = b.contiguous().reshape(N, HV)
     A_log_flat = A_log.contiguous().reshape(HV)
     dt_bias_flat = dt_bias.contiguous().reshape(HV)
     indices_flat = initial_state_indices.contiguous()
 
-    o = out if out is not None else q.new_empty(o_shape)
+    o = q.new_empty(o_shape)
     o_flat = o.view(N, HV, V)
 
     tensor_dtypes = (
@@ -641,7 +568,7 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
         N, HV, V, h0_source.dtype, sm_major=_get_sm_major(h0_source.device)
     )
     compiled_kernel = _get_compiled_kernel(
-        N, H, HV, K, V, h0_source, q_flat, k_flat, v_flat, tensor_dtypes, tile_v
+        N, H, HV, K, V, h0_source, tensor_dtypes, tile_v
     )
 
     stream = cuda.CUstream(torch.cuda.current_stream(h0_source.device).cuda_stream)
