@@ -82,6 +82,7 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         model_config=target_cfg,
         model=object(),
         capture_tail_hooks=[],
+        decode_graph_runner_cls=None,
         spec_aux_config=SimpleNamespace(draft_model_config=None),
         spec_algorithm=SpeculativeAlgorithm.DSPARK,
     )
