@@ -42,7 +42,6 @@ from sglang.srt.disaggregation.common.messages import (
     Watermark,
     WireAuxData,
     WireChunkReady,
-    WireError,
     WireRegister,
     WireStagingReq,
     WireStagingRsp,
@@ -3860,28 +3859,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             accept_abort_ack=self.enable_deferred_decode_kv_release,
             parse_kv_status=self.parse_legacy_kv_status,
         )
-
-    def _serve_control_messages(self, recv, parse, handle) -> None:
-        """Parse and handle each control message until teardown."""
-        while not self._stopped:
-            msg = recv()
-            if msg is None:
-                continue
-            try:
-                parsed = parse(msg)
-            except ValueError as e:
-                # WireError, msgspec.DecodeError, and the UnicodeDecodeError
-                # msgspec before 0.23 raises for a str field that is not
-                # UTF-8. Only the parse is guarded, so a handler's own
-                # ValueError still surfaces.
-                logger.error("Dropping a PD control message: %s", e)
-                continue
-            if parsed is None:
-                continue
-            try:
-                handle(parsed)
-            except WireError as e:
-                logger.error("Dropping a PD control message: %s", e)
 
     def _on_register(self, decode_kv_args: KVArgsRegisterInfo) -> None:
         mooncake_session_id = decode_kv_args.mooncake_session_id
