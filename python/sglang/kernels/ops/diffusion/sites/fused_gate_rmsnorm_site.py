@@ -15,6 +15,11 @@ fused-linear-GELU precedent, sites are therefore mounted only for
 ``quality="high"`` requests at batch boundaries; the default ``"exact"`` path
 keeps the unmodified reference chain bit-for-bit.
 
+``FUSED_GATE_RMSNORM_FP32`` marks the same sites for the kernels' FP32 contract
+(FP32 statistics and modulation, one BF16 rounding per output). That keeps the
+reference precision and only drops intermediate roundings, so it mounts from
+``quality="lossless"``.
+
 Mounting is all-or-nothing per transformer: if any marked site fails the
 static guards (non-bf16 norm weight, hidden size above the kernel limit, ...)
 every site on that transformer stays on the reference path.
@@ -34,14 +39,22 @@ _MAX_HIDDEN_SIZE = 8192
 
 
 def fused_rmsnorm_scale(
-    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, eps: float
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    eps: float,
+    fp32_math: bool = False,
 ) -> torch.Tensor | None:
-    """``RMSNorm(x, weight, eps) * scale`` in one Triton kernel (or None)."""
+    """``RMSNorm(x, weight, eps) * scale`` in one Triton kernel (or None).
+
+    With ``fp32_math``, ``scale`` is the raw adaLN scale and the kernel applies
+    ``1 + scale`` in FP32.
+    """
     from sglang.kernels.ops.diffusion.norm.native_bf16_rmsnorm_triton import (
         rmsnorm_scale,
     )
 
-    return rmsnorm_scale(x, weight, scale, eps)
+    return rmsnorm_scale(x, weight, scale, eps, fp32_math=fp32_math)
 
 
 def fused_rmsnorm_tanh_residual(
@@ -50,13 +63,29 @@ def fused_rmsnorm_tanh_residual(
     residual: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
-) -> torch.Tensor | None:
-    """``residual + tanh(gate) * RMSNorm(x, weight, eps)`` fused (or None)."""
+    scale_weight: torch.Tensor | None = None,
+    scale: torch.Tensor | None = None,
+    fp32_math: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+    """``residual + tanh(gate) * RMSNorm(x, weight, eps)`` fused (or None).
+
+    With ``scale``, also the next ``fused_rmsnorm_scale`` of the result under
+    ``scale_weight``, from the same pass.
+    """
     from sglang.kernels.ops.diffusion.norm.native_bf16_rmsnorm_triton import (
         rmsnorm_tanh_residual,
     )
 
-    return rmsnorm_tanh_residual(x, gate, residual, weight, eps)
+    return rmsnorm_tanh_residual(
+        x,
+        gate,
+        residual,
+        weight,
+        eps,
+        scale_weight=scale_weight,
+        scale=scale,
+        fp32_math=fp32_math,
+    )
 
 
 def _static_reject_reason(site: nn.Module) -> str | None:
@@ -65,7 +94,10 @@ def _static_reject_reason(site: nn.Module) -> str | None:
         import_module("triton")
     except ImportError:
         return "triton unavailable"
-    for attr in FUSED_GATE_RMSNORM.metadata(site, ()):
+    attrs = FUSED_GATE_RMSNORM.metadata(site, ()) or FUSED_GATE_RMSNORM_FP32.metadata(
+        site, ()
+    )
+    for attr in attrs:
         norm = getattr(site, attr, None)
         weight = getattr(norm, "weight", None)
         if weight is None or weight.dim() != 1:
@@ -82,5 +114,11 @@ FUSED_GATE_RMSNORM = QualityGatedFusion(
     name="fused gate RMSNorm",
     marker_attr="_sgl_fused_gate_rmsnorm_norm_attrs",
     enabled_attr="_sgl_fused_gate_rmsnorm_enabled",
+    reject_reason=_static_reject_reason,
+)
+FUSED_GATE_RMSNORM_FP32 = QualityGatedFusion(
+    name="fused gate RMSNorm (FP32)",
+    marker_attr="_sgl_fused_gate_rmsnorm_fp32_norm_attrs",
+    enabled_attr="_sgl_fused_gate_rmsnorm_fp32_enabled",
     reject_reason=_static_reject_reason,
 )

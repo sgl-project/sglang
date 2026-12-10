@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
     FUSED_GATE_RMSNORM,
+    FUSED_GATE_RMSNORM_FP32,
     BitExactFusionGate,
     fused_rmsnorm_scale,
     fused_rmsnorm_tanh_residual,
@@ -364,6 +365,10 @@ class Ideogram4MLP(nn.Module):
         return self.w2(_ideogram_swiglu(self.w1(x), self.w3(x)))
 
 
+def _norm_weight(norm: Ideogram4RMSNorm, x: torch.Tensor) -> torch.Tensor:
+    return norm.weight.data.to(device=x.device, dtype=x.dtype).contiguous()
+
+
 def _norm_scale(
     x: torch.Tensor,
     scale: torch.Tensor,
@@ -464,9 +469,9 @@ class Ideogram4TransformerBlock(nn.Module):
         # collapses into one Triton kernel (Z-Image bf16-native suite). Off by
         # default (bit-exact reference path); mounted per batch by the
         # denoising stage.
-        FUSED_GATE_RMSNORM.mark(
-            self, ("attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2")
-        )
+        norm_attrs = ("attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2")
+        FUSED_GATE_RMSNORM.mark(self, norm_attrs)
+        FUSED_GATE_RMSNORM_FP32.mark(self, norm_attrs)
         self.adaln_modulation = _linear(
             adaln_dim,
             4 * hidden_size,
@@ -483,6 +488,19 @@ class Ideogram4TransformerBlock(nn.Module):
         enable_fused = (
             FUSED_GATE_RMSNORM.is_enabled(self) and not torch.compiler.is_compiling()
         )
+        if (
+            not enable_fused
+            and FUSED_GATE_RMSNORM_FP32.is_enabled(self)
+            and not torch.compiler.is_compiling()
+        ):
+            return self._forward_fp32_fused(
+                x,
+                cos=cos,
+                sin=sin,
+                modulation=(scale_msa, gate_msa, scale_mlp, gate_mlp),
+                attn_mask=attn_mask,
+                attn_mask_meta=attn_mask_meta,
+            )
         attn_out = self.attention(
             _norm_scale(x, scale_msa, self.attention_norm1, enable_fused),
             cos=cos,
@@ -495,6 +513,55 @@ class Ideogram4TransformerBlock(nn.Module):
             _norm_scale(x, scale_mlp, self.ffn_norm1, enable_fused)
         )
         return _gate_residual(ffn_out, gate_mlp, x, self.ffn_norm2, enable_fused)
+
+    def _forward_fp32_fused(self, x, *, cos, sin, modulation, attn_mask, attn_mask_meta):
+        """The block with FP32-math norm fusions: three passes around the GEMMs.
+
+        The attention gate-residual and the FFN norm-scale share one pass. A
+        fused call that declines its operands falls back to the reference chain.
+        """
+        scale_msa, gate_msa, scale_mlp, gate_mlp = modulation
+        attn_in = fused_rmsnorm_scale(
+            x,
+            _norm_weight(self.attention_norm1, x),
+            scale_msa,
+            self.attention_norm1.eps,
+            fp32_math=True,
+        )
+        if attn_in is None:
+            attn_in = _norm_scale(x, scale_msa, self.attention_norm1, False)
+        attn_out = self.attention(
+            attn_in, cos=cos, sin=sin, attn_mask=attn_mask, attn_mask_meta=attn_mask_meta
+        )
+        fused = None
+        if self.attention_norm2.eps == self.ffn_norm1.eps:
+            fused = fused_rmsnorm_tanh_residual(
+                attn_out,
+                gate_msa,
+                x,
+                _norm_weight(self.attention_norm2, x),
+                self.attention_norm2.eps,
+                scale_weight=_norm_weight(self.ffn_norm1, x),
+                scale=scale_mlp,
+                fp32_math=True,
+            )
+        if fused is None:
+            x = _gate_residual(attn_out, gate_msa, x, self.attention_norm2, False)
+            ffn_in = _norm_scale(x, scale_mlp, self.ffn_norm1, False)
+        else:
+            x, ffn_in = fused
+        ffn_out = self.feed_forward(ffn_in)
+        out = fused_rmsnorm_tanh_residual(
+            ffn_out,
+            gate_mlp,
+            x,
+            _norm_weight(self.ffn_norm2, x),
+            self.ffn_norm2.eps,
+            fp32_math=True,
+        )
+        if out is None:
+            out = _gate_residual(ffn_out, gate_mlp, x, self.ffn_norm2, False)
+        return out
 
 
 def _sinusoidal_embedding(t: torch.Tensor, dim: int, scale: float = 1e4):
