@@ -146,6 +146,7 @@ class TestDraftModelConfig(CustomTestCase):
             with self.subTest(architecture=architecture, is_draft_model=is_draft_model):
                 config = object.__new__(ModelConfig)
                 config.is_draft_model = is_draft_model
+                config.speculative_algorithm = None
                 config.disable_hybrid_swa_memory = False
                 config.hf_config = SimpleNamespace(architectures=[architecture])
                 config.hf_text_config = text_config

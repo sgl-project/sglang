@@ -18,6 +18,7 @@ from sglang.kernels.ops.speculative.dflash import (
 )
 from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
+from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
@@ -50,6 +51,7 @@ from sglang.srt.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
+from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention
 from sglang.srt.models.utils import keeps_no_quant_config
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.dflash_candidate_topk import (
@@ -645,6 +647,35 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
             )
 
 
+class DFlashKDAAttention(KimiK3DeltaAttention):
+    def __init__(
+        self, config, layer_id: int, quant_config=None, prefix: str = ""
+    ) -> None:
+        super().__init__(
+            layer_idx=layer_id,
+            hidden_size=config.hidden_size,
+            config=config,
+            quant_config=quant_config,
+            rms_norm_eps=config.rms_norm_eps,
+            prefix=prefix,
+        )
+        self.o_proj.reduce_results = True
+
+    def update_state(
+        self,
+        *,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> None:
+        self.forward(
+            hidden_states=hidden_states,
+            positions=positions,
+            forward_batch=forward_batch,
+            zero_allocator=None,
+        )
+
+
 class DFlashMLP(nn.Module):
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -1006,6 +1037,9 @@ class DFlashDraftModel(nn.Module):
                 )
             # No fused qkv_proj to slice.
             self.supports_fused_context_kv = False
+        kda_layer_ids = (
+            set(config.linear_layer_ids) if isinstance(config, KimiLinearConfig) else ()
+        )
         self.block_size = draft_config.resolve_block_size(default=16)
         self.candidate_selector: Optional[nn.Module] = None
         self.lilicorr: Optional[nn.Module] = None
@@ -1041,7 +1075,9 @@ class DFlashDraftModel(nn.Module):
                 self.decoder_layer_cls(
                     config=config,
                     layer_id=i,
-                    attention_cls=attention_cls,
+                    attention_cls=(
+                        DFlashKDAAttention if i in kda_layer_ids else attention_cls
+                    ),
                     attention_conv=grouped_conv(),
                     mlp_conv=grouped_conv(),
                     quant_config=quant_config,
@@ -1340,6 +1376,21 @@ class DFlashDraftModel(nn.Module):
             ("gate_up_proj", "up_proj", 1),
             ("fused_qkv_a_proj_with_mqa", "q_a_proj", 0),
             ("fused_qkv_a_proj_with_mqa", "kv_a_proj_with_mqa", 1),
+            ("fused_qkvbfg_a_proj", "q_proj", 0),
+            ("fused_qkvbfg_a_proj", "k_proj", 1),
+            ("fused_qkvbfg_a_proj", "v_proj", 2),
+            ("fused_qkvbfg_a_proj", "b_proj", 3),
+            ("fused_qkvbfg_a_proj", "f_a_proj", 4),
+            ("fused_qkvbfg_a_proj", "g_a_proj", 5),
+            ("fused_fg_b_proj", "f_b_proj", 0),
+            ("fused_fg_b_proj", "g_b_proj", 1),
+            ("fused_qkvg_proj", "q_proj", 0),
+            ("fused_qkvg_proj", "k_proj", 1),
+            ("fused_qkvg_proj", "v_proj", 2),
+            ("fused_qkvg_proj", "g_proj", 3),
+            ("qkv_conv1d", "q_conv1d", 0),
+            ("qkv_conv1d", "k_conv1d", 1),
+            ("qkv_conv1d", "v_conv1d", 2),
         ]
 
         params_dict = dict(self.named_parameters())
@@ -1368,8 +1419,11 @@ class DFlashDraftModel(nn.Module):
             return None
 
         domino_weights = ("prefix_gru.", "corrector.", "embed_proj.")
+        kda_conv_weights = (".q_conv1d.weight", ".k_conv1d.weight", ".v_conv1d.weight")
         for name, loaded_weight in weights:
             unprefixed_name = name.removeprefix("model.")
+            if name.endswith(kda_conv_weights):
+                loaded_weight = loaded_weight.reshape(loaded_weight.shape[0], 1, -1)
             if self.projector_type != "domino" and unprefixed_name.startswith(
                 domino_weights
             ):

@@ -1599,6 +1599,9 @@ class ModelConfig:
                     )
                 )
 
+        self.draft_swa_attention_layer_ids, self.draft_full_attention_layer_ids = (
+            self._get_draft_attention_layer_ids()
+        )
         self.has_attention_sinks = self._detect_attention_sinks()
 
         self.is_hybrid_swa_compress = self.hf_config.architectures[0] in [
@@ -1617,6 +1620,56 @@ class ModelConfig:
     @cached_property
     def linear_attn_registry_result(self) -> Any:
         return get_linear_attn_config(self.hf_config)
+
+    @cached_property
+    def draft_state_layer_ids(self) -> list[int]:
+        from sglang.srt.configs.hybrid_arch import mambaish_config
+
+        if not self._is_dflash_draft:
+            return []
+        state_config = mambaish_config(self)
+        return list(state_config.mamba2_cache_params.layers) if state_config else []
+
+    @property
+    def _is_dflash_draft(self) -> bool:
+        return self.is_draft_model and (
+            self.speculative_algorithm == "DFLASH"
+            or getattr(self.hf_config, "dflash_config", None) is not None
+        )
+
+    def _get_draft_attention_layer_ids(self) -> tuple[list[int], list[int]]:
+        """Return the SWA and full-attention layers the draft actually executes."""
+        if not self.is_draft_model:
+            return [], []
+        if not self._is_dflash_draft:
+            if _is_listed_hybrid_swa_model(
+                self.hf_config.architectures, self.hf_text_config
+            ):
+                swa_ids, full_ids = get_hybrid_layer_ids(
+                    self.hf_config.architectures, self.hf_text_config
+                )
+                if swa_ids is not None:
+                    return swa_ids, full_ids
+            return [], [0]
+
+        from sglang.srt.configs.hybrid_arch import mambaish_config
+        from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
+
+        state_config = mambaish_config(self)
+        full_attention_layer_ids = (
+            state_config.full_attention_layer_ids
+            if state_config is not None
+            else range(self.hf_text_config.num_hidden_layers)
+        )
+        # A KDA export can label even its recurrent layers "sliding_attention".
+        sliding = {
+            i
+            for i, kind in enumerate(get_dflash_layer_types(self.hf_config) or ())
+            if kind == "sliding_attention"
+        }
+        return [i for i in full_attention_layer_ids if i in sliding], [
+            i for i in full_attention_layer_ids if i not in sliding
+        ]
 
     @property
     def has_asymmetric_kv(self) -> bool:

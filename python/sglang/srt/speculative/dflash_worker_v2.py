@@ -2,7 +2,7 @@ import functools
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -61,6 +61,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_borrow_enabled,
 )
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
+from sglang.srt.models.dflash import DFlashKDAAttention
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -89,6 +90,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_is_paged,
     draft_kv_ring_rows_per_req_from_config,
 )
+from sglang.srt.speculative.dflash_draft_state import DFlashDraftState, NoDraftState
 from sglang.srt.speculative.dflash_fused_select import FusedSelect, build_fused_select
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -202,6 +204,24 @@ def _get_fused_kv_materialize_helper():
 
         _FusedKVMaterializeHelper = FusedKVMaterializeHelper
     return _FusedKVMaterializeHelper
+
+
+class MambaCommitSteps(NamedTuple):
+    last_correct_step_indices: torch.Tensor
+    mamba_steps_to_track: Optional[torch.Tensor]
+
+
+def _commit_mamba_state_after_verify(
+    model_runner: "ModelRunner", batch: ScheduleBatch, steps: MambaCommitSteps
+) -> None:
+    num_requests = steps.last_correct_step_indices.shape[0]
+    model_runner.attn_backend.update_mamba_state_after_mtp_verify(
+        last_correct_step_indices=steps.last_correct_step_indices,
+        mamba_track_indices=batch.mamba_track_indices,
+        mamba_steps_to_track=steps.mamba_steps_to_track,
+        model=model_runner.model,
+        req_pool_indices=batch.req_pool_indices[:num_requests],
+    )
 
 
 def _unit_scale_on_hip(scale):
@@ -672,6 +692,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        kda_layers = [
+            layer
+            for layer in self.draft_model.layers
+            if isinstance(layer.self_attn, DFlashKDAAttention)
+        ]
+        self._draft_full_attention_layers = [
+            layer for layer in self.draft_model.layers if layer not in kda_layers
+        ]
+        self._draft_owns_state = bool(kda_layers)
+        self._draft_state = (
+            DFlashDraftState(
+                draft_runner=self.draft_model_runner,
+                draft_model=self.draft_model,
+                kda_layers=kda_layers,
+            )
+            if kda_layers
+            else NoDraftState()
+        )
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -890,6 +928,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             is_cuda()
             and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
             and self.lilicorr is None
+            and not kda_layers
             and envs.SGLANG_OPT_DFLASH_AUX_GRAPH.get()
         )
         self._batched_small_copy = envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY.get()
@@ -2464,6 +2503,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         swa_cache_loc: Optional[torch.Tensor] = None,
         projected: bool = False,
         corrector_locs: Optional[torch.Tensor] = None,
+        state_forward_batch: Optional[ForwardBatch] = None,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
 
@@ -2473,6 +2513,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         `cache_loc_2d` plus `commit_lens`; the prefix-valid writer then commits
         only the live prefix rows without constructing masked/packed index tensors.
         `cache_loc_2d` holds the same ids as `cache_loc`, row-major.
+
+        `state_forward_batch` is the batch the draft's KDA layers update their state
+        with: the prefill batch, or at decode the draft block's batch.
         """
         if target_hidden is None:
             raise RuntimeError("DFLASH missing target hidden context features.")
@@ -2590,6 +2633,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                     extend_lens=extend_lens,
                     commit_lens=commit_lens,
                 )
+            self._draft_state.forward_update_state(
+                ctx_hidden=ctx_hidden,
+                positions=positions,
+                forward_batch=state_forward_batch,
+            )
 
             if cache_loc_2d is not None:
                 bs = int(commit_lens.shape[0])
@@ -2623,7 +2671,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     pool = self.draft_model_runner.token_to_kv_pool
                     ctx.write(pool, positions, ctx_hidden, cache_loc_2d, commit_lens)
                     return
-                for layer in self.draft_model.layers:
+                for layer in self._draft_full_attention_layers:
                     attn = layer.self_attn
                     layer_ctx_hidden = self.draft_model.prepare_context_hidden_for_kv(
                         layer, ctx_hidden
@@ -2705,6 +2753,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         commit_lens: torch.Tensor,
         swa_cache_loc: Optional[torch.Tensor] = None,
         corrector_locs: Optional[torch.Tensor] = None,
+        state_forward_batch: Optional[ForwardBatch] = None,
     ) -> None:
         # The aux graphs hold no sliding-window locations: such drafts append eagerly.
         if not self._use_aux_graph or swa_cache_loc is not None:
@@ -2716,6 +2765,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 commit_lens=commit_lens,
                 swa_cache_loc=swa_cache_loc,
                 corrector_locs=corrector_locs,
+                state_forward_batch=state_forward_batch,
             )
             return
         # A TP-split fc all-reduces, so project on the main stream in program order;
@@ -2799,7 +2849,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         ctx_cache_loc: torch.Tensor,
         ctx_swa_cache_loc: Optional[torch.Tensor] = None,
     ) -> None:
-        for layer in self.draft_model.layers:
+        for layer in self._draft_full_attention_layers:
             attn = layer.self_attn
             layer_ctx_hidden = self.draft_model.prepare_context_hidden_for_kv(
                 layer, ctx_hidden
@@ -2912,16 +2962,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         seq_lens_pre_verify: torch.Tensor,
         seq_lens_post_verify: torch.Tensor,
         commit_lens: torch.Tensor,
-    ) -> None:
+    ) -> Optional[MambaCommitSteps]:
         """Commit Mamba intermediate states for accepted verify steps.
 
         During TARGET_VERIFY, Mamba kernels run with `disable_state_update=True` and
         cache per-step intermediate states. After acceptance, we need to commit the
-        state corresponding to each request's last accepted step.
+        state corresponding to each request's last accepted step. Returns the
+        committed steps, which a draft with recurrent layers commits too.
         """
         if not self._need_mamba_verify_commit:
-            return
-        attn_backend = self.target_worker.model_runner.attn_backend
+            return None
 
         mamba_steps_to_track = None
         if self._use_commit_metadata:
@@ -2969,15 +3019,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     torch.full_like(to_track_ith, -1, dtype=torch.int64),
                 )
 
-        model_runner = self.target_worker.model_runner
-        if hasattr(attn_backend, "update_mamba_state_after_mtp_verify"):
-            attn_backend.update_mamba_state_after_mtp_verify(
-                last_correct_step_indices=last_correct_step_indices,
-                mamba_track_indices=batch.mamba_track_indices,
-                mamba_steps_to_track=mamba_steps_to_track,
-                model=model_runner.model,
-                req_pool_indices=batch.req_pool_indices[: commit_lens.shape[0]],
-            )
+        steps = MambaCommitSteps(last_correct_step_indices, mamba_steps_to_track)
+        _commit_mamba_state_after_verify(self.target_worker.model_runner, batch, steps)
+        return steps
 
     def _ensure_accept_bonus_buffers(self, bs: int) -> None:
         if self._accept_bonus_buffer_cap >= int(bs):
@@ -3386,6 +3430,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     )
                     if self.corrector is not None
                     else None
+                ),
+                state_forward_batch=self._draft_state.prepare_prefill_state_forward(
+                    batch, iteration_ids
                 ),
             )
 
@@ -4035,9 +4082,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 accept_lens=accept.accept_lens,
             )
 
+        mamba_commit_steps = None
         if self._need_mamba_verify_commit:
             assert seq_lens_pre_verify is not None
-            self._update_target_mamba_state_after_verify(
+            mamba_commit_steps = self._update_target_mamba_state_after_verify(
                 batch=batch,
                 seq_lens_pre_verify=seq_lens_pre_verify,
                 seq_lens_post_verify=accept.new_seq_lens,
@@ -4098,7 +4146,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                 if ring_block_locs is not None
                 else self._draft_write_ids(iteration_ids, IdSpaceKind.SLIDING_WINDOW)
             ),
+            state_forward_batch=self._draft_state.prepare_verify_state_forward(
+                forward_batch, batch
+            ),
         )
+        if self._draft_owns_state:
+            _commit_mamba_state_after_verify(
+                self.draft_model_runner, batch, mamba_commit_steps
+            )
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None

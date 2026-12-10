@@ -540,6 +540,15 @@ class KVCacheConfigurator:
         self.mambaish_config = mambaish_config(self.model_config)
         self.hybrid_gdn_config = hybrid_gdn_config(self.model_config)
         self.hybrid_kda_config = hybrid_kda_config(self.model_config)
+        draft_model_config = aux.draft_model_config
+        if draft_model_config is not None and draft_model_config.draft_state_layer_ids:
+            draft_state_bytes = mambaish_config(
+                draft_model_config
+            ).mamba2_cache_params.mamba_cache_per_req
+            self.extra_mamba_cache_bytes_per_req += draft_state_bytes
+            self.extra_mamba_cache_bytes_per_request_row += (
+                max_speculative_num_draft_tokens() * draft_state_bytes
+            )
         self._resolve_kv_shard()
         self.draft_owns_its_depth = self.layer_info.draft_owns_its_depth
         self.draft_swa_full_capacity = self.draft_owns_its_depth and bool(
@@ -967,23 +976,34 @@ class KVCacheConfigurator:
         else:
             # Draft worker shares req_to_token_pool with the target worker.
             assert self.is_draft_worker
-            # Each multi-layer EAGLE MTP head owns one transformer block at
-            # layer_id=draft_model_idx and needs its own sconv/mamba cache while
-            # sharing the target's request-to-token mapping.
-            draft_owns_state = (
-                self.draft_owns_its_depth and req_to_token_pool.holds_state_slots
+            # A draft runner's own state layers (one MTP depth of a multi-layer
+            # EAGLE head, or every KDA layer of a DFLASH draft) need their own
+            # sconv/mamba cache while sharing the target's request-to-token mapping.
+            from sglang.srt.mem_cache.unified_draft_pool import (
+                runner_state_layer_ids,
+            )
+
+            state_layer_ids = runner_state_layer_ids(
+                self.model_config, runner=self.draft_model_idx
+            )
+            draft_owns_state = req_to_token_pool.holds_state_slots and bool(
+                state_layer_ids
             )
             if draft_owns_state:
-                # speculative_num_draft_tokens=None: draft heads never run
-                # TARGET_VERIFY, so their pools skip the per-step intermediate
-                # (SpeculativeState) buffers only the target pool consumes.
+                # Per-step scratch is only for forwards in TARGET_VERIFY mode:
+                # MTP heads run none, a DFLASH draft runs its decode forwards so.
                 req_to_token_pool = req_to_token_pool.clone_with_new_mamba(
                     mamba_size=get_schedule().max_mamba_cache_size,
                     mamba_spec_state_size=sizes.max_running_requests,
                     cache_params=self.mambaish_config.mamba2_cache_params,
                     device=self.device,
                     enable_mamba_extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
-                    draft_model_idx=self.draft_model_idx,
+                    mamba_layer_ids=list(state_layer_ids),
+                    speculative_num_draft_tokens=(
+                        None
+                        if self.draft_owns_its_depth
+                        else max_speculative_num_draft_tokens()
+                    ),
                     speculative_eagle_topk=get_spec().speculative_eagle_topk,
                 )
 
@@ -2990,15 +3010,19 @@ class KVCacheConfigurator:
         mla_pool_class: type,
         dsa_pool_class: type,
     ) -> KVCache:
-        full_attention_layer_ids = (
-            [0]
+        model_full_attention_layer_ids = (
+            sorted(
+                self.model_config.draft_full_attention_layer_ids
+                + self.model_config.draft_swa_attention_layer_ids
+            )
             if self.is_draft_worker
-            else [
-                i
-                for i in self.mambaish_config.full_attention_layer_ids
-                if self.layer_info.start_layer <= i < self.layer_info.end_layer
-            ]
+            else self.mambaish_config.full_attention_layer_ids
         )
+        full_attention_layer_ids = [
+            layer_id
+            for layer_id in model_full_attention_layer_ids
+            if self.layer_info.start_layer <= layer_id < self.layer_info.end_layer
+        ]
         extra_args = {}
         if self.use_mla_backend:
             extra_args = {
@@ -3127,7 +3151,6 @@ class KVCacheConfigurator:
                 get_parallel().attn_tp_size, get_parallel().attn_dcp_size
             ),
             head_dim=self.model_config.head_dim,
-            # if draft worker, we only need 1 attention layer's kv pool
             full_attention_layer_ids=full_attention_layer_ids,
             device=self.device,
             mamba_pool=state_pool,
