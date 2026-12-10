@@ -72,6 +72,7 @@ from sglang.srt.managers.data_parallel_controller import (
     SCHEDULER_PIDS_ARG,
     run_data_parallel_controller_process,
     run_scheduler_process_with_init_pipe,
+    send_scheduler_inits,
 )
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.disagg_service import start_disagg_service_for_rust_server
@@ -930,6 +931,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 enable=get_exec().features.enable_memory_saver
             )
             scheduler_pipe_readers = []
+            scheduler_inits = []
 
             pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node = (
                 _calculate_rank_ranges(get_parallel().node_rank)
@@ -937,7 +939,7 @@ class Engine(EngineScoreMixin, EngineBase):
 
             for pp_rank in pp_rank_range:
                 for tp_rank in tp_rank_range:
-                    reader, writer = mp.Pipe(duplex=prelaunch_dp_schedulers)
+                    reader, writer = mp.Pipe(duplex=True)
                     gpu_id = compute_local_gpu_id(
                         pp_rank,
                         tp_rank,
@@ -948,27 +950,19 @@ class Engine(EngineScoreMixin, EngineBase):
                     )
 
                     with maybe_reindex_device_id(gpu_id) as gpu_id:
-                        if prelaunch_dp_schedulers:
-                            target = run_scheduler_process_with_init_pipe
-                            args = (run_scheduler_process_func, writer)
-                        else:
-                            target = run_scheduler_process_func
-                            args = (
-                                server_args,
-                                port_args,
-                                gpu_id,
-                                tp_rank,
-                                pp_rank,
-                                None,
-                                writer,
-                            )
-                        proc = mp.Process(target=target, args=args)
-                        with (
-                            memory_saver_adapter.configure_subprocess(),
-                            foundry_adapter.configure_subprocess(server_args),
-                            numa_utils.configure_subprocess(server_args, gpu_id),
-                        ):
-                            proc.start()
+                        proc = mp.Process(
+                            target=run_scheduler_process_with_init_pipe,
+                            args=(run_scheduler_process_func, writer),
+                        )
+                        try:
+                            with (
+                                memory_saver_adapter.configure_subprocess(),
+                                foundry_adapter.configure_subprocess(server_args),
+                                numa_utils.configure_subprocess(server_args, gpu_id),
+                            ):
+                                proc.start()
+                        finally:
+                            writer.close()
 
                     scheduler_procs.append(proc)
                     if envs.SGLANG_RUST_SERVER.get() and _rank_hosts_rust_listener(
@@ -977,9 +971,24 @@ class Engine(EngineScoreMixin, EngineBase):
                         rust_listener_procs.append(proc)
                     if prelaunch_dp_schedulers:
                         prelaunched_schedulers[pp_rank, tp_rank] = (proc.pid, reader)
-                        writer.close()
                     else:
                         scheduler_pipe_readers.append(reader)
+                        scheduler_inits.append(
+                            (
+                                reader,
+                                (
+                                    server_args,
+                                    port_args,
+                                    gpu_id,
+                                    tp_rank,
+                                    pp_rank,
+                                    None,
+                                ),
+                                (),
+                            )
+                        )
+
+            send_scheduler_inits(scheduler_inits)
 
         local_scheduler_procs = list(scheduler_procs)
         if use_dp_controller:

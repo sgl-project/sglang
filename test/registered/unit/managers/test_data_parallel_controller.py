@@ -14,9 +14,11 @@ dispatch table with `init_dispatcher`.
 """
 
 import importlib
+import multiprocessing as mp
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -36,6 +38,8 @@ from sglang.srt.managers.data_parallel_controller import (
     DPRoutingUnavailable,
     LoadBalanceMethod,
     WorkerPortHandshake,
+    run_scheduler_process_with_init_pipe,
+    send_scheduler_inits,
 )
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -50,6 +54,62 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def _report_scheduler_init(payload, pipe):
+    pipe.send(len(payload))
+
+
+def _delay_scheduler_init(gate, pipe):
+    if gate.wait(timeout=60):
+        run_scheduler_process_with_init_pipe(_report_scheduler_init, pipe)
+
+
+class TestSchedulerInitPipe(CustomTestCase):
+    def test_slow_reader_does_not_block_other_rank(self):
+        ctx = mp.get_context("spawn")
+        gate = ctx.Event()
+        payload = b"x" * (4 << 20)
+        slow_parent, slow_child = ctx.Pipe()
+        fast_parent, fast_child = ctx.Pipe()
+        slow = ctx.Process(target=_delay_scheduler_init, args=(gate, slow_child))
+        fast = ctx.Process(
+            target=run_scheduler_process_with_init_pipe,
+            args=(_report_scheduler_init, fast_child),
+        )
+        try:
+            for proc, child in ((slow, slow_child), (fast, fast_child)):
+                proc.start()
+                child.close()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                sent = pool.submit(
+                    send_scheduler_inits,
+                    [
+                        (slow_parent, (payload,), ()),
+                        (fast_parent, (payload,), ()),
+                    ],
+                )
+                try:
+                    self.assertTrue(fast_parent.poll(30), "fast rank did not get init")
+                    self.assertEqual(fast_parent.recv(), len(payload))
+                    self.assertFalse(sent.done())
+                finally:
+                    gate.set()
+                self.assertTrue(slow_parent.poll(30), "slow rank did not get init")
+                self.assertEqual(slow_parent.recv(), len(payload))
+                sent.result()
+            for proc in (slow, fast):
+                proc.join(timeout=10)
+                self.assertEqual(proc.exitcode, 0)
+        finally:
+            for pipe in (slow_parent, slow_child, fast_parent, fast_child):
+                pipe.close()
+            for proc in (slow, fast):
+                if proc.pid is not None:
+                    if proc.is_alive():
+                        proc.kill()
+                    proc.join()
 
 
 # Dispatch is asserted through worker.send_pyobj on SimpleNamespace reqs, which
