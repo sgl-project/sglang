@@ -34,9 +34,10 @@ class ForwardStateSlots(NamedTuple):
 
     working: torch.Tensor  # one slot per request
     track: Optional[torch.Tensor] = None  # prefix-cache checkpoint slots
-    # A request-scoped ReplaySSM ring's row per request: the request row, or its
-    # request sub-pool unit under unified memory.
-    ring: Optional[torch.Tensor] = None
+    # Each request's unit of request-scoped payload (a ReplaySSM ring row, verify
+    # scratch): the request row, or its request sub-pool unit under unified memory.
+    # -1 marks a padded request.
+    request_units: Optional[torch.Tensor] = None
 
 
 @dataclass(kw_only=True)
@@ -63,12 +64,16 @@ class ForwardMetadata:
     # state. Fires on EXACTLY the rows the radix track snapshots, i.e. the same
     # condition the track uses: seq_lens_cpu % mamba_track_interval == 0.
     replayssm_force_flush: Optional[torch.Tensor] = None
-    # KDA host-only ReplaySSM: ring rows are live requests (req_pool_idx),
-    # not mamba slots. None keeps the ring indexed by mamba_cache_indices.
-    replayssm_ring_indices: Optional[torch.Tensor] = None
-    # KDA fused-accept: request-table rows (0 for padding) that index the
-    # scratch and accept lengths; None unless fused-accept is on.
+    # Request-table rows (0 for padding); None unless the backend holds verify
+    # scratch or fused-accept lengths.
     request_rows: Optional[torch.Tensor] = None
+    # int32 units of request-scoped payload (ReplaySSM rings, verify scratch) per
+    # request; padded graph rows hold -1, which ring kernels skip. None unless a
+    # request-scoped ring or verify scratch exists.
+    request_units: Optional[torch.Tensor] = None
+    # request_units with padding sent to the sink unit 0, as request-scoped
+    # verify scratch is indexed. None without verify scratch.
+    verify_scratch_rows: Optional[torch.Tensor] = None
     # For topk > 1 eagle
     retrieve_next_token: Optional[torch.Tensor] = None
     retrieve_next_sibling: Optional[torch.Tensor] = None
@@ -241,6 +246,9 @@ class Mamba2Metadata(ForwardMetadata):
             track_ssm_end_locs=forward_metadata.track_ssm_end_locs,
             track_ssm_recompute_dst=forward_metadata.track_ssm_recompute_dst,
             has_mamba_track_mask=forward_metadata.has_mamba_track_mask,
+            request_rows=forward_metadata.request_rows,
+            request_units=forward_metadata.request_units,
+            verify_scratch_rows=forward_metadata.verify_scratch_rows,
             num_decodes=len(seq_lens),
             num_prefills=0,
             num_prefill_tokens=0,
@@ -343,6 +351,9 @@ class Mamba2Metadata(ForwardMetadata):
             has_mamba_track_mask=forward_metadata.has_mamba_track_mask,
             mamba_track_mask_indices=mamba_track_mask_indices,
             conv_states_mask_indices=conv_states_mask_indices,
+            request_rows=forward_metadata.request_rows,
+            request_units=forward_metadata.request_units,
+            verify_scratch_rows=forward_metadata.verify_scratch_rows,
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
             num_decodes=num_decodes,
