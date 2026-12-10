@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.storage.mooncake_store import (
 from sglang.srt.mem_cache.storage.mooncake_store import mooncake_store as store_module
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
+    _check_page_pack_staging,
     _largest_size_bin,
     _page_pack_layout,
 )
@@ -41,9 +42,9 @@ PAGES = 16
 # Bytes per page: two KV layers, one indexer layer, one draft layer.
 KV_BYTES, INDEXER_BYTES, DRAFT_BYTES = 5, 3, 2
 PAGE_BYTES = 2 * KV_BYTES + INDEXER_BYTES + PAGE * DRAFT_BYTES
-PACK_SUFFIX = "_cp0_pp0_pack1_k-indexer-draft"
+PACK_SUFFIX = "_cp0_pp0_pack1_k10-indexer3-draft4"
 # Two objects per page: the 17 bytes cut at 16, inside the draft buffer.
-SPLIT_SUFFIX = "_cp0_pp0_pack1s16_k-indexer-draft"
+SPLIT_SUFFIX = "_cp0_pp0_pack1s16_k10-indexer3-draft4"
 MISSING = -704
 
 
@@ -528,7 +529,7 @@ class TestPagePackedStagedLoads(CustomTestCase):
 
     def test_staged_load_opens_one_session_per_object(self):
         store, _, _, _ = self._restored(load_layer_wise, "split", 4096)
-        suffix = "_cp0_pp0_pack1s128_k-indexer-draft"
+        suffix = "_cp0_pp0_pack1s128_k80-indexer24-draft32"
         self.assertEqual(
             store.session_starts,
             [[f"{key}{suffix}_p{part}" for key in self.KEYS for part in range(2)]],
@@ -619,7 +620,7 @@ class TestPagePackLayout(CustomTestCase):
         shared = {PoolName.DRAFT: "tpshared_v1_cp0_pp0"}
         members, suffix, offsets, _, _ = _page_pack_layout(pools, shared, "tp1_cp0_pp0")
         self.assertEqual(members, (PoolName.KV, PoolName.INDEXER))
-        self.assertEqual(suffix, "_tp1_cp0_pp0_pack1_k-indexer")
+        self.assertEqual(suffix, "_tp1_cp0_pp0_pack1_k10-indexer3")
         self.assertEqual(offsets, {PoolName.KV: 0, PoolName.INDEXER: 10})
 
     def test_a_single_eligible_pool_keeps_today_s_keys(self):
@@ -638,7 +639,38 @@ class TestPagePackLayout(CustomTestCase):
         # A page whose size is a bin already (10 + 3 + 1 bytes) stays one object.
         pools[PoolName.DRAFT].buffer_meta[0][0] = (0, 0, 1)
         _, suffix, _, _, head = _page_pack_layout(pools, {}, "cp0_pp0", split=True)
-        self.assertEqual((suffix, head), (PACK_SUFFIX, 0))
+        self.assertEqual((suffix, head), ("_cp0_pp0_pack1_k10-indexer3-draft1", 0))
+
+    def test_pool_byte_sizes_are_part_of_the_key(self):
+        # Same pools, different KV bytes per page (e.g. a writer that packs
+        # draft KV into the KV pool and a reader that does not): the indexer
+        # starts at another offset, so the objects must not be shared.
+        pools = {entry.name: entry for entry in make_pools()}
+        shared = {PoolName.DRAFT: "tpshared_v1_cp0_pp0"}
+        members, suffix, _, _, _ = _page_pack_layout(pools, shared, "cp0_pp0")
+        ptr, stride, size = pools[PoolName.KV].buffer_meta[0][0]
+        pools[PoolName.KV].buffer_meta[0][0] = (ptr, stride, size + 2)
+        other_members, other, _, _, _ = _page_pack_layout(pools, shared, "cp0_pp0")
+        self.assertEqual(members, other_members)
+        self.assertEqual(suffix, "_cp0_pp0_pack1_k10-indexer3")
+        self.assertEqual(other, "_cp0_pp0_pack1_k12-indexer3")
+
+    def test_startup_refuses_staging_smaller_than_a_page_object(self):
+        mib = 1 << 20
+        # 3 MiB of KV and 1 MiB of indexer: one 4 MiB object per page.
+        with self.assertRaisesRegex(ValueError, "at least 4 "):
+            _check_page_pack_staging(3 * mib, 4 * mib, 0)
+        _check_page_pack_staging(4 * mib, 4 * mib, 0)
+        # Slots round up to 64 bytes.
+        with self.assertRaisesRegex(ValueError, "at least 5 "):
+            _check_page_pack_staging(4 * mib, 4 * mib + 1, 0)
+        # Split pages need room for the larger of the two objects.
+        page = 4_976_640
+        head = _largest_size_bin(page)
+        with self.assertRaisesRegex(ValueError, "at least 5 "):
+            _check_page_pack_staging(4 * mib, page, head)
+        _check_page_pack_staging(head, page, head)
+        _check_page_pack_staging(64, 17, 16)
 
     def test_size_bins_keep_a_four_bit_mantissa(self):
         for size, want in ((1, 1), (15, 15), (16, 16), (17, 16), (33, 32), (1000, 960)):

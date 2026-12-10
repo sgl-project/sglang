@@ -105,11 +105,13 @@ change the layout:
   bin already stays one object. Lookups require both objects.
 
 Both load modes and staged loads read the packed layouts. The layout is part of
-the object key (`..._pack1_<pools>` and `..._pack1s<bytes>_<pools>_p0/_p1`), so
+the object key (`..._pack1_<pools>` and `..._pack1s<bytes>_<pools>_p0/_p1`,
+where `<pools>` names each pool with its bytes per page), so
 engines with different settings can share a master without reading each
 other's objects, but they do not share cache hits: set the same options on
 every engine that should. Page packing requires PP=1 and no page-interleaved KV
-sharding.
+sharding. With `linker_load_staging_mb`, startup checks that the staging buffer
+holds the largest page object.
 
 ### Decode context parallelism (DCP)
 

@@ -1515,14 +1515,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         is_set: bool,
         session_id: Optional[str] = None,
     ):
-        members = [t for t in transfers if t.name in self.page_pack_pools]
-        if members:
-            # Page-packed pools travel as the page's object(s), on their own.
-            stored = self._page_pack_io(members, is_set, session_id)
-            rest = [t for t in transfers if t.name not in self.page_pack_pools]
-            results = self._batch_io_v2(rest, is_set, session_id) if rest else {}
-            results.update({t.name: list(stored) for t in members})
-            return results
+        if self.page_pack_pools:
+            members = [t for t in transfers if t.name in self.page_pack_pools]
+            if members:
+                # Page-packed pools travel as the page's object(s), on their own.
+                stored = self._page_pack_io(members, is_set, session_id)
+                rest = [t for t in transfers if t.name not in self.page_pack_pools]
+                results = self._batch_io_v2(rest, is_set, session_id) if rest else {}
+                results.update({t.name: list(stored) for t in members})
+                return results
 
         # Expand every pool first so one logical operation becomes one Mooncake
         # RPC rather than one RPC per hybrid-cache component.

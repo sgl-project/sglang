@@ -151,17 +151,33 @@ def _page_pack_layout(pools, pool_suffixes, storage_suffix: str, split: bool = F
     ]
     if len(members) < 2:
         return (), "", {}, 0, 0
-    names = "-".join("k" if name == PoolName.KV else str(name) for name in members)
-    offsets, total = {}, 0
+    offsets, total, tags = {}, 0, []
     for name in members:
         offsets[name] = total
-        total += sum(size for group in pools[name].buffer_meta for _, _, size in group)
+        pool_bytes = sum(s for group in pools[name].buffer_meta for _, _, s in group)
+        total += pool_bytes
+        # Each member's bytes are in the key: layouts whose pools differ in
+        # size (a writer with draft KV, a reader without) never share objects.
+        tags.append(f"{'k' if name == PoolName.KV else name}{pool_bytes}")
+    names = "-".join(tags)
     head = _largest_size_bin(total)
     if not split or head == total:
         return tuple(members), f"_{storage_suffix}_pack1_{names}", offsets, total, 0
     # The cut is part of the key: objects of another layout never match.
     suffix = f"_{storage_suffix}_pack1s{head}_{names}"
     return tuple(members), suffix, offsets, total, head
+
+
+def _check_page_pack_staging(capacity: int, page_bytes: int, head: int) -> None:
+    """Refuse a staging buffer that cannot hold one packed page object."""
+    largest = max(head, page_bytes - head) if head else page_bytes
+    # Staged loads place objects in 64-byte aligned slots.
+    slot = (largest + 63) // 64 * 64
+    if slot > capacity:
+        raise ValueError(
+            f"linker_load_staging_mb must be at least {(slot + (1 << 20) - 1) >> 20} to hold "
+            f"one packed page object ({slot} bytes)."
+        )
 
 
 def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> list[int]:
@@ -335,6 +351,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.page_pack_bytes,
                 self.page_pack_head,
             )
+            if self.staging is not None and self.page_pack_bytes:
+                _check_page_pack_staging(
+                    self.staging.numel(), self.page_pack_bytes, self.page_pack_head
+                )
         logger.info(
             "Mooncake direct linker storage topology: "
             "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s, "
@@ -582,12 +602,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 )
                 for t in transfers
             }
-            # Page-packed pools name the same object; open its session once.
-            keys = list(
-                dict.fromkeys(
-                    key for pool_keys, _ in batches.values() for key in pool_keys
-                )
-            )
+            keys = [key for pool_keys, _ in batches.values() for key in pool_keys]
+            if self.page_pack_pools:
+                # Page-packed pools name the same object; open its session once.
+                keys = list(dict.fromkeys(keys))
             # Ranged reads need a get session, like the layer-wise path.
             if list(self.storage.store.batch_get_session_start(keys)) != [0] * len(
                 keys
@@ -798,10 +816,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             if ready_event is not None:
                 ready_event.synchronize()
             # Track every submitted key: a failed batch can still open some sessions.
-            # Page-packed pools name the same object; open its session once.
-            session_keys = list(
-                dict.fromkeys(key for keys, _ in batches.values() for key in keys)
-            )
+            session_keys = [key for keys, _ in batches.values() for key in keys]
+            if self.page_pack_pools:
+                # Page-packed pools name the same object; open its session once.
+                session_keys = list(dict.fromkeys(session_keys))
             if session_keys:
                 result = self.storage.store.batch_get_session_start(session_keys)
                 if list(result) != [0] * len(session_keys):
