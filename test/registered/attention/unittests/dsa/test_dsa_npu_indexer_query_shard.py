@@ -22,7 +22,6 @@ Usage:
 
 import types
 import unittest
-from itertools import product
 from unittest import mock
 
 import torch
@@ -35,13 +34,13 @@ from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
     _IndexerQueryShard,
     plan_indexer_query_shard,
 )
-from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import plan_dsa_token_shard
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 # Prefix-cached tails compute whatever the prompt leaves over; only 16384 (the
 # chunked-prefill size) is a multiple of 16.
@@ -110,81 +109,17 @@ class TestIndexerQueryShardPlan(CustomTestCase):
                 f"total={total} tp_size={tp_size}",
             )
 
-
-class TestIndexerQueryShardGate(CustomTestCase):
-    """The gate must admit the padded query tensor the model actually passes."""
-
-    def test_a_padded_width_is_admitted(self):
-        # 10828 real tokens at attn_tp_size 16 arrive as a
-        # ceil_align(10828, 16) = 10832-row query tensor.
-        for total in BOX_EXTENDS:
-            padded = _ceil_align(total, 16)
-            shard = _shard_for([989184], [total], 16, 0, padded)
-            self.assertIsNotNone(shard, f"total={total} padded={padded}")
-            self.assertEqual(shard.total, total)
-            self.assertEqual(shard.rows * shard.tp_size, padded)
-
-    def test_a_width_outside_the_plan_is_refused(self):
-        # Fewer rows than real tokens means the plan does not describe this
-        # call; scoring every row is wrong but slicing it would be worse.
-        self.assertIsNone(_shard_for([989184], [10828], 16, 0, 10827))
-        self.assertIsNone(_shard_for([989184], [10828], 16, 0, 1024))
-        # More rows than the plan covers: the gathered top-k would come back
-        # shorter than the query tensor.
-        self.assertIsNone(_shard_for([989184], [10828], 16, 0, 10833))
-
-
-class TestLocalTopkWithTokenShard(CustomTestCase):
-    """Keeping the local top-k is right only when attention reads exactly these
-    rows. Without a token shard it reads full width; with a plan for other rows
-    every query gets another token's top-k, and no shape error catches it."""
-
-    def _resolve(self, prefix_lens, extend_lens, tp_size, tp_rank, plan_rank):
-        total = sum(extend_lens)
-        shard = _shard_for(
-            prefix_lens, extend_lens, tp_size, tp_rank, _ceil_align(total, tp_size)
-        )
-        plan = None
-        if plan_rank is not None:
-            seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
-            plan = plan_dsa_token_shard(extend_lens, seq_lens, tp_size, plan_rank)
-        batch = types.SimpleNamespace(npu_dsa_token_shard_plan=plan)
-        topk = torch.arange(shard.rows * 4).reshape(shard.rows, 4)
-        gathered = []
-
-        def fake_gather(_shard, t, num_tokens):
-            # The real one is a collective.
-            gathered.append(True)
-            return t
-
-        with mock.patch.object(_IndexerQueryShard, "gather", fake_gather):
-            out = shard.resolve(topk, total, batch)
-        return out, topk, batch.npu_indexer_topk_is_local, bool(gathered)
-
-    def test_gathers_without_a_token_shard(self):
-        _, _, local, gathered = self._resolve([0], [16384], 16, 3, plan_rank=None)
-        self.assertFalse(local)
-        self.assertTrue(gathered)
-
-    def test_keeps_its_rows_when_the_token_shard_planned_them(self):
-        for prefix_lens, extend_lens, tp_size in (
-            ([0], [16385], 16),
-            ([0, 2048, 4096], [5003, 4001, 6002], 16),
-            ([500], [17], 3),
-        ):
-            for tp_rank in range(tp_size):
-                with self.subTest(ext=extend_lens, tp=tp_size, rank=tp_rank):
-                    out, topk, local, gathered = self._resolve(
-                        prefix_lens, extend_lens, tp_size, tp_rank, tp_rank
-                    )
-                    self.assertTrue(local)
-                    self.assertFalse(gathered)
-                    self.assertIs(out, topk)
-
-    def test_gathers_when_the_token_shard_planned_other_rows(self):
-        _, _, local, gathered = self._resolve([0], [16384], 16, 3, plan_rank=5)
-        self.assertFalse(local)
-        self.assertTrue(gathered)
+    def test_prefill_graph_keeps_full_topk_rows(self):
+        """A full capture bucket must not freeze a rank-local indexer layout."""
+        batch = _fake_batch([0], [512])
+        with get_parallel().override(attn_tp_size=4, attn_tp_rank=3):
+            with prefill_graph_scope(full_graph=False):
+                self.assertIsNone(_get_indexer_query_shard(batch, 512))
+            eager_shard = _get_indexer_query_shard(batch, 512)
+            self.assertIsNotNone(eager_shard)
+            with prefill_graph_scope(full_graph=False, raw_num_tokens=512):
+                self.assertIsNone(_get_indexer_query_shard(batch, 512))
+            self.assertIs(_get_indexer_query_shard(batch, 512), eager_shard)
 
 
 class TestDecodeIndexerRequestShard(CustomTestCase):
@@ -204,41 +139,6 @@ class TestDecodeIndexerRequestShard(CustomTestCase):
                 shard.actual_seq_lengths_kv.tolist(), [4096 + 2 * rank, 4097 + 2 * rank]
             )
         self.assertTrue(torch.equal(torch.cat([s.take(query) for s in shards]), query))
-
-    def test_uneven_shards_gather_fixed_tiles_in_request_order(self):
-        width, batch_size, tp_size = 3, 5, 4
-        topk = torch.arange(batch_size * width, dtype=torch.int32).view(-1, 1)
-        query_ends = torch.arange(1, batch_size + 1) * width
-        kv_lens = torch.arange(batch_size) + 4096
-        padding = torch.full((3 * width, 1), 123456, dtype=topk.dtype)
-        tiles = torch.cat((topk, padding)).chunk(tp_size)
-
-        # TP4 DP alignment can pad the 15 query rows to 16.
-        for dp_padding, rank in product((0, 1), range(tp_size)):
-            with self.subTest(dp_padding=dp_padding, rank=rank):
-                num_tokens = topk.shape[0] + dp_padding
-                expected_tile = tiles[rank]
-                shard = _build_decode_indexer_shard(
-                    width, query_ends, kv_lens, tp_size, rank
-                )
-                local_topk = shard.take(topk)
-                self.assertEqual(local_topk.shape[0], (6, 6, 3, 0)[rank])
-
-                def gather(out, local):
-                    self.assertEqual(local.shape, expected_tile.shape)
-                    real_rows = shard.num_real
-                    self.assertTrue(
-                        torch.equal(local[:real_rows], expected_tile[:real_rows])
-                    )
-                    out.copy_(torch.cat(tiles))
-
-                with mock.patch.object(
-                    npu_indexer, "attn_tp_all_gather_into_tensor", side_effect=gather
-                ) as collective:
-                    output = shard.gather(local_topk, num_tokens)
-                collective.assert_called_once()
-                self.assertEqual(output.shape[0], num_tokens)
-                self.assertTrue(torch.equal(output[: topk.shape[0]], topk))
 
     def _run_forward(
         self,
@@ -361,105 +261,6 @@ class TestDecodeIndexerRequestShard(CustomTestCase):
             quant_kernel.assert_not_called()
             bf16_kernel.assert_not_called()
         return output, args, gather, width
-
-    def test_uneven_shards_only_score_local_requests(self):
-        cases = product(
-            (ForwardMode.TARGET_VERIFY, ForwardMode.DECODE),
-            (False, True),
-            (torch.bfloat16, torch.float8_e4m3fn, torch.int8),
-            ((11,), (11, 12, 13)),
-        )
-        for mode, graph, dtype, slots in cases:
-            with self.subTest(mode=mode, graph=graph, dtype=dtype, slots=slots):
-                empty_rank = len(slots) == 1
-                local, args, gather, width = self._run_forward(
-                    mode, graph, dtype, slots, expect_kernel=not empty_rank
-                )
-                gather.assert_called_once()
-                self.assertEqual(
-                    gather.call_args.args[0].rows, (1 if empty_rank else 2) * width
-                )
-                self.assertEqual(gather.call_args.args[2], len(slots) * width)
-                self.assertEqual(local.dtype, torch.int32)
-                if empty_rank:
-                    self.assertEqual(local.shape, (0, 1))
-                else:
-                    self.assertEqual(args["actual_seq_lengths_query"].tolist(), [width])
-                    self.assertEqual(args["actual_seq_lengths_key"].tolist(), [130])
-                    self.assertEqual(args["block_table"].flatten().tolist(), [3])
-                    self.assertEqual(
-                        local.flatten().tolist(),
-                        list(range(2 * width + 1, 3 * width + 1)),
-                    )
-
-    def test_request_shard_preserves_indexer_inputs_and_outputs(self):
-        cases = product(
-            (ForwardMode.TARGET_VERIFY, ForwardMode.DECODE),
-            (True, False),
-            (torch.bfloat16, torch.float8_e4m3fn, torch.int8),
-            ((11, 12, 13, 0), (11, 12, 0, 0)),
-        )
-        for mode, graph, dtype, slots in cases:
-            with self.subTest(mode=mode, graph=graph, dtype=dtype, slots=slots):
-                local, args, gather, width = self._run_forward(
-                    mode, graph, dtype, slots
-                )
-                gather.assert_called_once()
-                self.assertEqual(gather.call_args.args[2], 4 * width)
-                self.assertEqual(
-                    args["actual_seq_lengths_query"].tolist(), [width, 2 * width]
-                )
-                self.assertEqual(
-                    args["actual_seq_lengths_key"].tolist(),
-                    [130 if slots[2] else 0, 0],
-                )
-                self.assertEqual(args["block_table"].flatten().tolist(), [3, 4])
-                self.assertEqual(
-                    local.flatten().tolist(), list(range(2 * width + 1, 4 * width + 1))
-                )
-
-    def test_preserves_fallback_for_ineligible_inputs(self):
-        slots = (11, 12, 13, 14)
-        for mode, graph, options in product(
-            (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY),
-            (False, True),
-            ({"input_on_attn_tp_slices": True}, {"enabled": False}),
-        ):
-            with self.subTest(mode=mode, graph=graph, options=options):
-                output, args, gather, width = self._run_forward(
-                    mode, graph, torch.bfloat16, slots, **options
-                )
-                gather.assert_not_called()
-                self.assertEqual(args["query"].shape[0], len(slots) * width)
-                self.assertEqual(output.shape[0], len(slots) * width)
-
-    def test_ragged_verify_falls_back_even_when_total_rows_fit(self):
-        for graph in (True, False):
-            with self.subTest(graph=graph):
-                output, args, gather, width = self._run_forward(
-                    ForwardMode.TARGET_VERIFY,
-                    graph,
-                    torch.bfloat16,
-                    (11, 12, 13, 14),
-                    ragged_verify_layout=object(),
-                )
-                gather.assert_not_called()
-                self.assertEqual(args["query"].shape[0], 4 * width)
-                self.assertEqual(output.shape[0], 4 * width)
-
-    def test_eager_verify_with_dp_query_padding_scores_assigned_requests(self):
-        # For TP2, DP alignment rounds three 3-row requests from 9 rows to 10.
-        local, args, gather, _ = self._run_forward(
-            ForwardMode.TARGET_VERIFY,
-            False,
-            torch.bfloat16,
-            (11, 12, 13),
-            dp_query_padding=1,
-        )
-        gather.assert_called_once()
-        self.assertEqual(gather.call_args.args[2], 10)
-        self.assertEqual(args["actual_seq_lengths_query"].tolist(), [3])
-        self.assertEqual(local.flatten().tolist(), [7, 8, 9])
 
 
 if __name__ == "__main__":

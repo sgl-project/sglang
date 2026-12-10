@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import msgspec
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 
 
 class RetainedWindow(msgspec.Struct):

@@ -36,6 +36,7 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_sample_graph,
 )
 from sglang.kernels.ops.speculative.dspark.static_accept_tail import static_accept_tail
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.overlap_utils import (
@@ -45,8 +46,8 @@ from sglang.srt.managers.overlap_utils import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.sampling.sampling_batch_info import need_truncated_sampling
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
@@ -147,7 +148,7 @@ class TargetVerifyExecutor:
         tp_sync: SpecTpSync,
         verify_epilogue=None,
         simulate_acc_len: float = 0.0,
-        simulated_correct_len: Optional[torch.Tensor] = None,
+        simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         block_verification: bool = False,
         rejection_noise: Optional[RejectionNoise] = None,
     ) -> None:
@@ -165,12 +166,12 @@ class TargetVerifyExecutor:
         self._block_verification = block_verification
         # Block-wise rejection draws (blockwise_rejection.py); None keeps the classic kernel.
         self._rejection_noise = rejection_noise
-        self._simulated_correct_len = simulated_correct_len
+        self._simulated_num_correct_drafts = simulated_num_correct_drafts
         # SGLANG_SIMULATE_ACC_LEN: every TP rank draws the same correct length and
         # bonus seed from the server seed, whatever else reads the process RNG.
         self._simulated_acc_len_rng = (
             simulated_acc_len_generator(target_worker.random_seed)
-            if simulated_correct_len is not None
+            if simulated_num_correct_drafts is not None
             else None
         )
         self._simulated_bonus_seed: Optional[int] = None
@@ -184,13 +185,12 @@ class TargetVerifyExecutor:
         target_logits: Optional[torch.Tensor],
         draft_block: DraftBlockResult,
         sampling_info,
-        route: VerifyRoute,
         draft_input: DFlashDraftInputV2,
         layout: Optional[RaggedVerifyLayout],
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
-    ) -> AcceptOuts:
+    ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
         Folded path: the accept/finalize/out-token kernels already ran inside
@@ -206,7 +206,6 @@ class TargetVerifyExecutor:
             target_logits=target_logits,
             draft_block=draft_block,
             sampling_info=sampling_info,
-            route=route,
             draft_input=draft_input,
             gamma=self.gamma,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
@@ -214,15 +213,15 @@ class TargetVerifyExecutor:
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
         )
-        greedy_bonus = simulate_bonus_sampling_info is None and (
-            sampling_info is None or sampling_info.is_all_greedy
+        greedy_bonus = (
+            simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
         )
         sync_site = (
             SpecTpSyncSite.DSPARK_ACCEPT_GREEDY
             if greedy_bonus
             else SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE
         )
-        return build_accept_outs(
+        return build_block_accept(
             correct_len=correct_len,
             bonus=bonus,
             cap_trim_lens=cap_trim_lens,
@@ -232,7 +231,7 @@ class TargetVerifyExecutor:
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             tp_sync=self._tp_sync,
             sync_site=sync_site,
-            simulated_correct_len=self._simulated_correct_len,
+            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
@@ -241,13 +240,13 @@ class TargetVerifyExecutor:
     def begin_simulated_step(self) -> None:
         """Draw this step's SGLANG_SIMULATE_ACC_LEN correct length and bonus seed,
         before the target verify, so the folded accept in the graph applies them too."""
-        if self._simulated_correct_len is None:
+        if self._simulated_num_correct_drafts is None:
             return
         rng = self._simulated_acc_len_rng
         simulated_acc_len = sample_simulated_acc_len(
             self._simulate_acc_len, SIMULATE_ACC_METHOD, self.gamma + 1, generator=rng
         )
-        self._simulated_correct_len.fill_(simulated_acc_len - 1)
+        self._simulated_num_correct_drafts.fill_(simulated_acc_len - 1)
         self._simulated_bonus_seed = int(torch.randint(0, 2**31, (1,), generator=rng))
         if self.verify_epilogue is not None:
             self.verify_epilogue.sim_seed_buf.fill_(self._simulated_bonus_seed)
@@ -326,6 +325,8 @@ class TargetVerifyExecutor:
             iteration_ids=verify_window.iteration_ids,
         )
         batch.out_cache_loc = verify_cache_loc
+        if batch.hisparse_coordinator is not None and not batch.forward_mode.is_idle():
+            batch.hisparse_coordinator.prepare_spec_verify(batch)
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
         if (
@@ -567,15 +568,6 @@ class CommitInjectCtx(msgspec.Struct):
     resolve_engram_hasher: Optional[object] = None
 
 
-class AcceptOuts(msgspec.Struct):
-    correct_len: torch.Tensor
-    bonus: torch.Tensor
-    cap_trim_lens: torch.Tensor
-    commit_lens: torch.Tensor
-    new_seq_lens: torch.Tensor
-    out_tokens: torch.Tensor
-
-
 class StaticVerifyIO(msgspec.Struct, frozen=True):
     """A static verify graph's input and output tensors for one captured batch size."""
 
@@ -597,7 +589,7 @@ class DsparkVerifyEpilogue:
         device,
         tp_sync: SpecTpSync,
         commit_ctx: Optional[CommitInjectCtx] = None,
-        simulated_correct_len: Optional[torch.Tensor] = None,
+        simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         simulate_fold: bool = False,
         fused_accept_tail: bool = False,
         accept_tail_min_bs: int = 1,
@@ -614,9 +606,11 @@ class DsparkVerifyEpilogue:
         # stage its stores; the next draft forward runs them.
         self.deferred_draft_kv = deferred_draft_kv
         # SGLANG_SIMULATE_ACC_LEN with a sampled bonus inside the graph too: the bonus
-        # is drawn at the simulated correct_len from these buffers, which
+        # is drawn at the simulated num_correct_drafts from these buffers, which
         # begin_sim_bonus writes before replay (<= 0 temperature: argmax).
-        self.simulate_fold = bool(simulate_fold) and simulated_correct_len is not None
+        self.simulate_fold = (
+            bool(simulate_fold) and simulated_num_correct_drafts is not None
+        )
         self.sim_temperatures_buf = torch.zeros(
             (self.max_bs,), dtype=torch.float32, device=device
         )
@@ -635,14 +629,14 @@ class DsparkVerifyEpilogue:
         self.draft_tokens_buf = torch.zeros(
             (self.max_bs * self.gamma,), dtype=torch.int64, device=device
         )
-        self.correct_len_buf = torch.zeros(
+        self.num_correct_drafts_buf = torch.zeros(
             (self.max_bs,), dtype=torch.int64, device=device
         )
         self.bonus_buf = torch.zeros((self.max_bs,), dtype=torch.int64, device=device)
         self.cap_trim_lens_buf = torch.zeros(
             (self.max_bs,), dtype=torch.int32, device=device
         )
-        self.commit_lens_buf = torch.zeros(
+        self.accept_lens_buf = torch.zeros(
             (self.max_bs,), dtype=torch.int32, device=device
         )
         self.new_seq_lens_buf = torch.zeros(
@@ -670,7 +664,7 @@ class DsparkVerifyEpilogue:
             else None
         )
         # SGLANG_SIMULATE_ACC_LEN: the step's correct length, filled per step.
-        self.simulated_correct_len = simulated_correct_len
+        self.simulated_num_correct_drafts = simulated_num_correct_drafts
         self.strided_logits: Optional[torch.Tensor] = None
         self.strided_hidden: Optional[torch.Tensor] = None
         self._static_step_state: Optional[tuple[int, bool]] = None
@@ -765,11 +759,11 @@ class DsparkVerifyEpilogue:
         verify_lens = self.verify_lens_buf[:bs]
         folds = self.folds_static_commit
         gated_commit_lens = accept(io, verify_lens=verify_lens, gate=gate, gated=folds)
-        # Both accept branches leave the ungated commit lengths in commit_lens_buf.
+        # Both accept branches leave the ungated accept lengths in accept_lens_buf.
         committed_engram = self._commit_engram_history(
             io.candidates,
             io.req_pool_indices,
-            self.commit_lens_buf[:bs],
+            self.accept_lens_buf[:bs],
             verify_lens,
             gate,
         )
@@ -778,13 +772,14 @@ class DsparkVerifyEpilogue:
         if not folds:
             return committed_engram
         if self._draft_folds_static_commit:
-            self.commit_ctx.draft_model.store_verify_commit(
-                req_pool_indices=io.req_pool_indices,
-                verify_hidden=io.hidden,
-                commit_lens=self.commit_lens_buf[:bs],
-                stride=self.stride,
-                valid=gated_commit_lens > 0,
-            )
+            with draft_model_scope():
+                self.commit_ctx.draft_model.store_verify_commit(
+                    req_pool_indices=io.req_pool_indices,
+                    verify_hidden=io.hidden,
+                    commit_lens=self.accept_lens_buf[:bs],
+                    stride=self.stride,
+                    valid=gated_commit_lens > 0,
+                )
         cache_loc = io.out_cache_loc
         state_slot = None
         if self.commit_ctx.kv_injector.swa_ring_size is not None:
@@ -830,9 +825,9 @@ class DsparkVerifyEpilogue:
             block = self.read_block_accept_lens(bs)
             if block is not None:
                 # The static tail never cap-trims (it writes cap_trim_lens 0).
-                block.copy_(self.commit_lens_buf[:bs])
+                block.copy_(self.accept_lens_buf[:bs])
             return gated_commit_lens
-        commit_lens = self._accept(
+        accept_lens = self._accept(
             candidates=io.candidates,
             logits=io.logits,
             draft_tokens=io.candidates[:, 1:].contiguous(),
@@ -840,7 +835,7 @@ class DsparkVerifyEpilogue:
         )
         # Same staged locations as target verify; padded and fallback rows skip KV.
         return (
-            torch.minimum(commit_lens, verify_lens.to(torch.int32)) * gate
+            torch.minimum(accept_lens, verify_lens.to(torch.int32)) * gate
             if gated
             else None
         )
@@ -877,13 +872,13 @@ class DsparkVerifyEpilogue:
             seq_lens=seq_lens,
             verify_lens=verify_lens,
             gate=self.inject_gate_buf,
-            correct_len_out=self.correct_len_buf,
+            num_correct_drafts_out=self.num_correct_drafts_buf,
             bonus_out=self.bonus_buf,
             cap_trim_lens_out=self.cap_trim_lens_buf,
-            commit_lens_out=self.commit_lens_buf,
+            accept_lens_out=self.accept_lens_buf,
             new_seq_lens_out=self.new_seq_lens_buf,
             out_tokens_out=self.out_tokens_buf,
-            simulated_correct_len=self.simulated_correct_len,
+            simulated_num_correct_drafts=self.simulated_num_correct_drafts,
             bonus_parts=bonus_parts,
             gated_commit_lens_out=self.gated_commit_lens_buf if gated else None,
         )
@@ -893,7 +888,7 @@ class DsparkVerifyEpilogue:
         return dict(
             target_logits=logits,
             # One length for every request: a stride-0 view, no copy node in the graph.
-            correct_len=self.simulated_correct_len.expand(bs),
+            correct_len=self.simulated_num_correct_drafts.expand(bs),
             temperatures=self.sim_temperatures_buf[:bs],
             seed=self.sim_seed_buf,
             bs=bs,
@@ -920,7 +915,7 @@ class DsparkVerifyEpilogue:
         )
 
     def _commit_engram_history(
-        self, candidates, req_pool_indices, commit_lens, verify_lens, gate
+        self, candidates, req_pool_indices, accept_lens, verify_lens, gate
     ) -> bool:
         """The post-verify engram history commit, gated per row: padded rows
         (verify_lens 0) and steps the graph does not commit (gate 0) are skipped."""
@@ -931,7 +926,7 @@ class DsparkVerifyEpilogue:
             history,
             candidates,
             req_pool_indices,
-            commit_lens,
+            accept_lens,
             live_rows=verify_lens,
             gate=gate,
         )
@@ -955,18 +950,18 @@ class DsparkVerifyEpilogue:
         self.future_relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
         self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]
 
-    def read_accept(self, bs: int) -> AcceptOuts:
-        return AcceptOuts(
-            correct_len=self.correct_len_buf[:bs],
-            bonus=self.bonus_buf[:bs],
+    def read_accept(self, bs: int) -> BlockAccept:
+        return BlockAccept(
+            num_correct_drafts=self.num_correct_drafts_buf[:bs],
+            bonus_tokens=self.bonus_buf[:bs],
             cap_trim_lens=self.cap_trim_lens_buf[:bs],
-            commit_lens=self.commit_lens_buf[:bs],
+            accept_lens=self.accept_lens_buf[:bs],
             new_seq_lens=self.new_seq_lens_buf[:bs],
-            out_tokens=self.out_tokens_buf[:bs],
+            tokens=self.out_tokens_buf[:bs],
         )
 
     def read_block_accept_lens(self, bs: int) -> Optional[torch.Tensor]:
-        """commit_lens + cap_trim_lens from the in-graph accept, or None."""
+        """accept_lens + cap_trim_lens from the in-graph accept, or None."""
         if self.block_accept_lens_buf is None:
             return None
         return self.block_accept_lens_buf[:bs]
@@ -1044,7 +1039,7 @@ class DsparkVerifyEpilogue:
             stride=self.stride,
             fill_value=0,
         )
-        commit_lens = self._accept(
+        accept_lens = self._accept(
             candidates=candidates.view(bs, self.stride),
             logits=self.strided_logits[: bs * self.stride],
             draft_tokens=self.draft_tokens_buf[: bs * self.gamma].view(bs, self.gamma),
@@ -1053,7 +1048,7 @@ class DsparkVerifyEpilogue:
         )
         if self.folds_commit:
             self._commit_inject(
-                commit_lens, verify_lens, seq_lens, req_pool_indices, bs
+                accept_lens, verify_lens, seq_lens, req_pool_indices, bs
             )
 
     def _scatter(self, compact_logits, compact_hidden, verify_lens, bs: int) -> None:
@@ -1084,9 +1079,9 @@ class DsparkVerifyEpilogue:
             cutoff_verify_lens=cutoff_verify_lens,
         )
         if self.simulate_fold:
-            # Before the TP broadcast in build_accept_outs: every rank commits rank 0's draw.
+            # Before the TP broadcast in build_block_accept: every rank commits rank 0's draw.
             bonus = self.sim_bonus(logits, bs).to(bonus.dtype).view_as(bonus)
-        accept = build_accept_outs(
+        accept = build_block_accept(
             correct_len=correct_len,
             bonus=bonus,
             cap_trim_lens=cap_trim_lens,
@@ -1096,20 +1091,20 @@ class DsparkVerifyEpilogue:
             verify_num_draft_tokens=self.stride,
             tp_sync=self._tp_sync,
             sync_site=SpecTpSyncSite.DSPARK_ACCEPT_GRAPH,
-            simulated_correct_len=self.simulated_correct_len,
+            simulated_num_correct_drafts=self.simulated_num_correct_drafts,
             target_logits=None if self.simulate_fold else logits,
             out=self.read_accept(bs),
             block_accept_lens_out=self.read_block_accept_lens(bs),
         )
-        return accept.commit_lens
+        return accept.accept_lens
 
     def _commit_inject(
-        self, commit_lens, verify_lens, seq_lens, req_pool_indices, bs: int
+        self, accept_lens, verify_lens, seq_lens, req_pool_indices, bs: int
     ) -> None:
         ctx = self.commit_ctx
         pool = ctx.resolve_pool()
         gated_commit_lens = (
-            torch.minimum(commit_lens, verify_lens.to(torch.int32))
+            torch.minimum(accept_lens, verify_lens.to(torch.int32))
             * self.inject_gate_buf
         )
         if pool.swa_req_ring_size is not None:
@@ -1132,15 +1127,16 @@ class DsparkVerifyEpilogue:
                 stride=self.stride,
             )
         with torch.inference_mode():
-            ctx.draft_model.write_target_hidden_kv(
-                main_hidden=self.strided_hidden[: bs * self.stride],
-                swa_loc=inject_layout.swa_loc,
-                positions=inject_layout.positions,
-                pool=pool,
-            )
+            with draft_model_scope():
+                ctx.draft_model.write_target_hidden_kv(
+                    main_hidden=self.strided_hidden[: bs * self.stride],
+                    swa_loc=inject_layout.swa_loc,
+                    positions=inject_layout.positions,
+                    pool=pool,
+                )
 
 
-def build_accept_outs(
+def build_block_accept(
     *,
     correct_len: torch.Tensor,
     bonus: torch.Tensor,
@@ -1151,20 +1147,20 @@ def build_accept_outs(
     verify_num_draft_tokens: int,
     tp_sync: SpecTpSync,
     sync_site: SpecTpSyncSite,
-    simulated_correct_len: Optional[torch.Tensor] = None,
+    simulated_num_correct_drafts: Optional[torch.Tensor] = None,
     target_logits: Optional[torch.Tensor] = None,
     simulate_bonus_sampling_info=None,
     simulated_bonus_seed: Optional[int] = None,
-    out: Optional[AcceptOuts] = None,
+    out: Optional[BlockAccept] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
-) -> AcceptOuts:
+) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
-    ``block_accept_lens_out`` (with ``out``) gets commit_lens + cap_trim_lens.
+    ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
     ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
     bs = correct_len.shape[0]
-    if simulated_correct_len is not None:
+    if simulated_num_correct_drafts is not None:
         # The accept runs as served; only its length is replaced.
-        correct_len = simulated_correct_len.repeat(bs).to(correct_len.dtype)
+        correct_len = simulated_num_correct_drafts.repeat(bs).to(correct_len.dtype)
         if simulate_bonus_sampling_info is not None:
             assert target_logits is not None and simulated_bonus_seed is not None
             bonus = sample_simulated_bonus(
@@ -1202,24 +1198,24 @@ def build_accept_outs(
         verify_num_draft_tokens=verify_num_draft_tokens,
         gamma=gamma,
     )
-    accept = AcceptOuts(
-        correct_len=correct_len,
-        bonus=bonus,
+    accept = BlockAccept(
+        num_correct_drafts=correct_len,
+        bonus_tokens=bonus,
         cap_trim_lens=finalized.cap_trim_lens,
-        commit_lens=finalized.commit_lens,
+        accept_lens=finalized.commit_lens,
         new_seq_lens=finalized.new_seq_lens,
-        out_tokens=out_tokens,
+        tokens=out_tokens,
     )
     if out is not None:
-        out.correct_len.copy_(accept.correct_len)
-        out.bonus.copy_(accept.bonus)
+        out.num_correct_drafts.copy_(accept.num_correct_drafts)
+        out.bonus_tokens.copy_(accept.bonus_tokens)
         out.cap_trim_lens.copy_(accept.cap_trim_lens)
-        out.commit_lens.copy_(accept.commit_lens)
+        out.accept_lens.copy_(accept.accept_lens)
         out.new_seq_lens.copy_(accept.new_seq_lens)
-        out.out_tokens.copy_(accept.out_tokens)
+        out.tokens.copy_(accept.tokens)
         if block_accept_lens_out is not None:
             torch.add(
-                accept.commit_lens, accept.cap_trim_lens, out=block_accept_lens_out
+                accept.accept_lens, accept.cap_trim_lens, out=block_accept_lens_out
             )
         return out
     return accept
@@ -1237,7 +1233,7 @@ def sample_simulated_bonus(
 ) -> torch.Tensor:
     """The bonus token at the (simulated) correct_len row, drawn from the target
     distribution the sampling accept uses: temperature, then top-k / top-p / min-p."""
-    if need_truncated_sampling(sampling_info):
+    if sampling_info.facts.truncates:
         probs = build_speculative_verify_target_probs(
             next_token_logits=target_logits.index_select(
                 0, _simulated_rows(correct_len, verify_num_draft_tokens)
@@ -1268,7 +1264,7 @@ def _simulated_rows(correct_len: torch.Tensor, rows_per_request: int) -> torch.T
 
 
 def _accepts_on_shards(
-    draft_block: DraftBlockResult, route: VerifyRoute, block_verification: bool
+    draft_block: DraftBlockResult, facts: SamplingFacts, block_verification: bool
 ) -> bool:
     # The sharded accept is a Triton chain rule on temperature-only target
     # probabilities; block verification and truncated sampling need the whole vocab.
@@ -1278,7 +1274,7 @@ def _accepts_on_shards(
         shard is not None
         and not getattr(draft_block, "greedy_draft", False)
         and not block_verification
-        and not route.need_truncated_sampling
+        and not facts.truncates
     )
 
 
@@ -1305,14 +1301,12 @@ def _note_blockwise_rejection() -> None:
 
 def _blockwise_rejection_applies(
     *,
-    route: VerifyRoute,
+    facts: SamplingFacts,
     rejection_noise: Optional[RejectionNoise],
     block_verification: bool,
 ) -> bool:
     return (
-        rejection_noise is not None
-        and not block_verification
-        and not route.need_truncated_sampling
+        rejection_noise is not None and not block_verification and not facts.truncates
     )
 
 
@@ -1342,7 +1336,6 @@ def accept_draft_tokens(
     target_logits: torch.Tensor,
     draft_block: DraftBlockResult,
     sampling_info,
-    route: VerifyRoute,
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,
@@ -1352,15 +1345,14 @@ def accept_draft_tokens(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
-    all_greedy = sampling_info is None or sampling_info.is_all_greedy
-    if all_greedy:
+    if sampling_info.facts.all_greedy:
         return AcceptGreedy.execute(
             candidates=candidates,
             target_logits=target_logits,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
         )
-    if _accepts_on_shards(draft_block, route, block_verification):
+    if _accepts_on_shards(draft_block, sampling_info.facts, block_verification):
         # Block-wise rejection scans the whole draft vocab. This kernel is the
         # same chain rule and reads the draft logits on the local shard.
         shard = draft_block.vocab_shard
@@ -1377,7 +1369,7 @@ def accept_draft_tokens(
             verify_lens=cutoff_verify_lens,
         )
     elif _blockwise_rejection_applies(
-        route=route,
+        facts=sampling_info.facts,
         rejection_noise=rejection_noise,
         block_verification=block_verification,
     ):
@@ -1407,7 +1399,7 @@ def accept_draft_tokens(
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
         )
-    if not sampling_info.is_any_greedy:
+    if not sampling_info.facts.any_greedy:
         return sampled
     greedy_len, greedy_bonus, greedy_trim = AcceptGreedy.execute(
         candidates=candidates,

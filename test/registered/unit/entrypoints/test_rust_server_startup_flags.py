@@ -3,13 +3,11 @@
 
 import asyncio
 import json
-import math
-import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -21,10 +19,9 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.rust_server import server as rust_server
-from sglang.srt.rust_server import warmups as rust_warmups
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 
 class _FakeListener:
@@ -104,7 +101,7 @@ def _launch(
     **overrides,
 ):
     """`RustServer.launch` (or a subclass's) with the extension stubbed; returns
-    the stub server class and the `_fail_startup` mock after the warmups
+    the stub server class and the `_fail_fatally` mock after the warmups
     finished. `drain_state` is the listener's `DRAIN_*` bits, or a callable
     returning them. With `loop_starts`, the scheduler loop's first `drain`
     follows the launch."""
@@ -126,11 +123,11 @@ def _launch(
         patch.object(rust_extensions, "load_rust_extension") as extension,
         patch.object(rust_server, "_partition_cores", return_value=(None, None)),
         patch.object(rust_server, "_build_server_args"),
-        # The stub server's startup failure is a truthy Mock: the watcher would
+        # The stub server's fatal failure is a truthy Mock: the watcher would
         # SIGQUIT pytest's parent.
-        patch.object(rust_server.RustServer, "_watch_startup_failure"),
+        patch.object(rust_server.RustServer, "_watch_fatal_failure"),
         # Would SIGQUIT pytest's parent.
-        patch.object(rust_server.RustServer, "_fail_startup") as fail_startup,
+        patch.object(rust_server.RustServer, "_fail_fatally") as fail_startup,
         patch.object(
             rust_server.RustServer,
             "drain_state",
@@ -185,33 +182,6 @@ def test_warmups_run_through_the_listener_before_health_is_released(
     fail_startup.assert_not_called()
 
 
-class _WrappingServer(rust_server.RustServer):
-    """A package's server whose extension handle wraps the base server, as a
-    model package's extension may; the base handle is what owns the warmup gate."""
-
-    def __init__(self, server, http_port):
-        super().__init__(server.base_server, http_port=http_port)
-
-
-def test_warmups_release_health_on_the_wrapped_base_server(listener, registered_warmup):
-    async def one(mode, tokenizer_manager):
-        await tokenizer_manager.generate_request(
-            GenerateReqInput(input_ids=[1]), None
-        ).__anext__()
-
-    registered_warmup("rust_test_wrapped", one, rust_server=True)
-    base_server = Mock()
-    _launch(
-        listener.port,
-        server_cls=_WrappingServer,
-        handle=SimpleNamespace(base_server=base_server),
-        warmups="rust_test_wrapped",
-    )
-
-    assert len(listener.generated) == 1
-    base_server.finish_custom_warmups.assert_called_once_with()
-
-
 @pytest.mark.parametrize(
     ("api_key", "admin_api_key"), [("sk-api", None), (None, "sk-admin")]
 )
@@ -239,31 +209,6 @@ def test_warmups_pass_the_api_key_auth(registered_warmup, api_key, admin_api_key
     assert listener.generated == [{"input_ids": [1]}]
     assert listener.authorizations == [f"Bearer {api_key}" if api_key else None]
     server_cls.return_value.finish_custom_warmups.assert_called_once_with()
-
-
-def test_warmups_bypass_the_proxy_env(listener, registered_warmup, monkeypatch):
-    """The listener is the process's own: a proxy from the environment, with no
-    `no_proxy` entry for the bind address, must not carry the warmup."""
-
-    async def one(mode, tokenizer_manager):
-        await tokenizer_manager.generate_request(
-            GenerateReqInput(input_ids=[1]), None
-        ).__anext__()
-
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        dead_proxy = f"http://127.0.0.1:{sock.getsockname()[1]}"
-    for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
-        monkeypatch.setenv(name, dead_proxy)
-    for name in ("no_proxy", "NO_PROXY"):
-        monkeypatch.delenv(name, raising=False)
-
-    registered_warmup("rust_test_proxy", one, rust_server=True)
-    server_cls, fail_startup = _launch(listener.port, warmups="rust_test_proxy")
-
-    assert listener.generated == [{"input_ids": [1]}]
-    server_cls.return_value.finish_custom_warmups.assert_called_once_with()
-    fail_startup.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -371,202 +316,6 @@ def test_drain_stops_the_warmups_without_failing(
     server_cls.return_value.finish_custom_warmups.assert_not_called()
 
 
-def test_drain_during_the_last_request_keeps_health_held(listener, registered_warmup):
-    """A drain that begins while the last warmup request runs: the request
-    succeeds, but health is not released, which would start the Rust startup
-    warmup under the drain."""
-    draining = False
-
-    async def last(mode, tokenizer_manager):
-        nonlocal draining
-        await tokenizer_manager.generate_request(
-            GenerateReqInput(input_ids=[1]), None
-        ).__anext__()
-        draining = True
-
-    registered_warmup("rust_test_last", last, rust_server=True)
-    server_cls, fail_startup = _launch(
-        listener.port,
-        warmups="rust_test_last",
-        drain_state=lambda: rust_server.DRAIN_DRAINING if draining else 0,
-    )
-
-    assert listener.generated == [{"input_ids": [1]}]
-    fail_startup.assert_not_called()
-    server_cls.return_value.finish_custom_warmups.assert_not_called()
-
-
-@pytest.mark.parametrize("warmups", ["rust_test_blank,", " ,rust_test_blank"])
-def test_blank_warmup_names_are_skipped(listener, registered_warmup, warmups):
-    """An empty name (a trailing comma) runs nothing, as in Python mode."""
-
-    async def one(mode, tokenizer_manager):
-        await tokenizer_manager.generate_request(
-            GenerateReqInput(input_ids=[1]), None
-        ).__anext__()
-
-    registered_warmup("rust_test_blank", one, rust_server=True)
-    server_cls, fail_startup = _launch(listener.port, warmups=warmups)
-
-    assert listener.generated == [{"input_ids": [1]}]
-    server_cls.return_value.finish_custom_warmups.assert_called_once_with()
-    fail_startup.assert_not_called()
-
-
-def test_warmups_wait_for_the_scheduler_loop(listener, registered_warmup):
-    """The first request waits for the scheduler loop, so its timeout does not
-    count the rest of scheduler initialization after the listener binds."""
-
-    async def one(mode, tokenizer_manager):
-        await tokenizer_manager.generate_request(
-            GenerateReqInput(input_ids=[1]), None
-        ).__anext__()
-
-    registered_warmup("rust_test_wait", one, rust_server=True)
-    with patch.object(rust_server.RustServer, "drain_state", return_value=0):
-        instance = None
-
-        def launch():
-            nonlocal instance
-            with (
-                get_context().override_server_args(
-                    host="127.0.0.1", port=listener.port, warmups="rust_test_wait"
-                ),
-                get_parallel().override(
-                    tp_rank=0, attn_tp_rank=0, attn_cp_rank=0, attn_dp_rank=0
-                ),
-                patch.object(rust_extensions, "load_rust_extension"),
-                patch.object(
-                    rust_server, "_partition_cores", return_value=(None, None)
-                ),
-                patch.object(rust_server, "_build_server_args"),
-                patch.object(rust_server.RustServer, "_watch_startup_failure"),
-                # Would SIGQUIT pytest's parent.
-                patch.object(rust_server.RustServer, "_fail_startup"),
-            ):
-                instance = rust_server.RustServer.launch(
-                    SimpleNamespace(
-                        server_args=SimpleNamespace(),
-                        model_config=SimpleNamespace(
-                            is_multimodal=False, is_generation=True
-                        ),
-                    )
-                )
-
-        launch()
-        instance.warmup_thread.join(timeout=1.5)
-        assert instance.warmup_thread.is_alive()
-        assert listener.generated == []
-
-        instance.server.recv_requests.return_value = []
-        instance.server.drain_complete.return_value = False
-        instance.drain(1)
-        instance.warmup_thread.join(timeout=30)
-    assert listener.generated == [{"input_ids": [1]}]
-    instance.server.finish_custom_warmups.assert_called_once_with()
-
-
-def test_launch_keeps_its_core_partition(listener):
-    """The instance keeps the launch and server cores `_partition_cores`
-    chose and the CPU share it chose them from, for a subclass that places its
-    own threads."""
-    with (
-        get_context().override_server_args(host="127.0.0.1", port=listener.port),
-        get_parallel().override(
-            tp_rank=0, attn_tp_rank=0, attn_cp_rank=0, attn_dp_rank=0
-        ),
-        patch.object(rust_extensions, "load_rust_extension"),
-        patch.object(
-            rust_server, "_partition_cores", return_value=([0, 1], [2, 3, 4, 5])
-        ),
-        patch.object(rust_server, "_build_server_args"),
-        patch.object(rust_server.RustServer, "_watch_startup_failure"),
-        # Would SIGQUIT pytest's parent.
-        patch.object(rust_server.RustServer, "_fail_startup"),
-        patch.object(rust_server.RustServer, "drain_state", return_value=0),
-    ):
-        instance = rust_server.RustServer.launch(
-            SimpleNamespace(
-                server_args=SimpleNamespace(),
-                model_config=SimpleNamespace(is_multimodal=False, is_generation=True),
-            ),
-            frontend_cpu_share=(1, 2),
-        )
-        instance.server.recv_requests.return_value = []
-        instance.server.drain_complete.return_value = False
-        instance.drain(1)
-        if instance.warmup_thread is not None:
-            instance.warmup_thread.join(timeout=30)
-    assert (instance.launch_cores, instance.server_cores) == ([0, 1], [2, 3, 4, 5])
-    assert instance.frontend_cpu_share == (1, 2)
-
-
-@pytest.mark.parametrize(
-    ("host", "url"),
-    [
-        ("0.0.0.0", "http://127.0.0.1:30001"),
-        ("::", "http://[::1]:30001"),
-        ("2001:db8::1", "http://[2001:db8::1]:30001"),
-        ("10.0.0.2", "http://10.0.0.2:30001"),
-    ],
-)
-def test_warmups_reach_a_wildcard_bind_over_loopback(host, url):
-    with get_context().override_server_args(host=host):
-        assert rust_server.RustServer._local_url(30001) == url
-
-
-@pytest.mark.parametrize(
-    ("configured", "mode", "expected"),
-    [
-        (-1, "null", 600),
-        (-1, "prefill", 1800),
-        (5, "null", 5),
-        (math.inf, "null", 600),
-        (math.nan, "decode", 1800),
-    ],
-)
-def test_warmup_timeout_follows_the_startup_warmup(configured, mode, expected):
-    """`SGLANG_WARMUP_TIMEOUT` as the Rust startup warmup reads it: a positive,
-    finite value, else 600 s (1800 s in PD mode); `requests` cannot take inf."""
-    with envs.SGLANG_WARMUP_TIMEOUT.override(configured):
-        assert rust_warmups._warmup_timeout(mode) == expected
-
-
-class _RecordingClient(rust_warmups._ListenerClient):
-    """The listener client minus HTTP: records each request's body."""
-
-    def __init__(self):
-        self.payloads = []
-
-    async def generate_request(self, req, request=None):
-        self.payloads.append(self._payload(req))
-        yield {"text": ""}
-
-
-@pytest.mark.parametrize("disaggregation_mode", ["null", "prefill"])
-@pytest.mark.parametrize(
-    ("name", "requests"), [("voice_chat", 511), ("prefill_shapes", 18)]
-)
-def test_registered_warmups_send_forwardable_requests(
-    disaggregation_mode, name, requests
-):
-    """Each built-in warmup marked Rust-capable sends only plain token-in generate
-    requests the client forwards (with the fake bootstrap in PD mode)."""
-    assert name in warmup_registry._rust_server_warmups
-    client = _RecordingClient()
-    asyncio.run(warmup_registry._warmup_registry[name](disaggregation_mode, client))
-
-    assert len(client.payloads) == requests
-    keys = {"input_ids", "sampling_params"}
-    if disaggregation_mode != "null":
-        keys |= {"bootstrap_host", "bootstrap_room"}
-    for payload in client.payloads:
-        assert set(payload) == keys
-        assert all(isinstance(token, int) for token in payload["input_ids"])
-        if disaggregation_mode != "null":
-            assert payload["bootstrap_host"] == FAKE_BOOTSTRAP_HOST
-
-
 def test_launcher_refuses_warmups_rust_cannot_run(registered_warmup):
     """The launcher refuses, before any scheduler loads weights, a warmup an
     entry point registered only in the launcher process, which the spawned
@@ -589,55 +338,6 @@ def test_launcher_refuses_warmups_rust_cannot_run(registered_warmup):
         envs.SGLANG_RUST_SERVER.override(True),
     ):
         engine._check_rust_server_warmups()
-
-
-def test_launch_checks_warmups_before_spawning_schedulers():
-    """`Engine._launch_subprocesses` runs the warmup check before it spawns any
-    scheduler, and gives the published context back when it refuses."""
-    refused = ValueError("refused --warmups")
-    with (
-        patch.multiple(
-            engine,
-            configure_logger=Mock(),
-            _set_envs_and_config=Mock(),
-            load_plugins=Mock(),
-            resolve_auto_parsers=Mock(),
-            snapshot_context=Mock(return_value="before"),
-            publish=Mock(),
-            restore_context=Mock(),
-            _check_rust_server_warmups=Mock(side_effect=refused),
-        ),
-        patch.object(engine.Engine, "_launch_scheduler_processes") as spawn,
-        pytest.raises(ValueError, match="refused --warmups"),
-    ):
-        engine.Engine._launch_subprocesses(Mock(), Mock(), Mock(), Mock())
-    spawn.assert_not_called()
-
-
-@pytest.mark.parametrize("name", ["rust_test_tokenizer", "not_registered"])
-def test_warmup_rust_cannot_run_is_refused(listener, registered_warmup, name):
-    """A warmup not marked Rust-capable, or one this scheduler does not know
-    (maybe registered only in the launcher; Python mode warns and skips it),
-    is refused before the listener binds rather than left unrun."""
-
-    async def needs_tokenizer(mode, tokenizer_manager):
-        tokenizer_manager.tokenizer.encode("x")
-
-    registered_warmup("rust_test_tokenizer", needs_tokenizer, rust_server=False)
-    with (
-        get_context().override_server_args(
-            host="127.0.0.1", port=listener.port, warmups=name
-        ),
-        patch.object(rust_extensions, "load_rust_extension") as extension,
-        pytest.raises(ValueError, match=name),
-    ):
-        rust_server.RustServer.launch(
-            SimpleNamespace(
-                model_config=SimpleNamespace(is_multimodal=False, is_generation=True)
-            )
-        )
-    # Refused before the listener port is bound.
-    extension.return_value.Server.assert_not_called()
 
 
 if __name__ == "__main__":

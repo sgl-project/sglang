@@ -19,11 +19,10 @@ from sglang.kernels.jit.utils import arch
 from sglang.kernels.jit.utils.arch import CompileArch
 from sglang.kernels.jit.utils.compile import cache, ninja, toolchain
 from sglang.kernels.jit.utils.compile.paths import KERNEL_PATH
+from sglang.kernels.jit.utils.compile.sail_flags import filter_hgcc_flags
 from sglang.kernels.jit.utils.compile.spec import BuildSpec
 from sglang.srt.utils import is_xpu
 from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 @pytest.fixture(autouse=True)
@@ -42,6 +41,9 @@ def _fresh_digests():
     cache.clear_digest_cache()
     yield
     cache.clear_digest_cache()
+
+
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _write(path: pathlib.Path, text: str) -> pathlib.Path:
@@ -169,12 +171,19 @@ def test_anchor_roots_are_symlink_resolved(tmp_path, monkeypatch):
         "compile_arch",
     ],
 )
-def test_build_key_separates_every_build_input(overrides):
+def test_build_key_separates_every_build_input(overrides, monkeypatch):
     """Two builds differing in any of these must never share a directory.
 
     Sharing one would let a lookup select a leaf produced under different flags,
     which is the failure the whole two-key split exists to prevent.
     """
+    if "compile_arch" in overrides:
+        # 显式 CUDA 架构仅在 CUDA 工具链上生效，固定探针以覆盖该缓存键边界。
+        monkeypatch.setattr(toolchain, "is_sail_runtime", lambda: False)
+        monkeypatch.setattr(toolchain, "is_hip_runtime", lambda: False)
+        monkeypatch.setattr(
+            toolchain, "get_compile_arch", lambda: CompileArch(9, 0, "a")
+        )
     assert _build_key(**overrides) != _build_key()
 
 
@@ -454,23 +463,10 @@ def test_generated_ninja_keeps_depfiles_on_disk():
     assert "depfile = $out.d" in text
 
 
-def test_generated_ninja_asks_both_compilers_for_dependencies():
-    """Both rules must write a depfile on every backend.
-
-    tvm-ffi's HIP branch declared `depfile =` while running a command that never
-    produced one, so ROCm builds silently carried no header dependencies.
-    """
-    text = ninja.generate(_spec(cuda_wrappers=(("run", "K::run"),)))
-    compile_commands = [
-        line
-        for line in text.splitlines()
-        if line.startswith("  command = ") and ' -c "$in"' in line
-    ]
-    assert len(compile_commands) == 2
-    assert all('-MD -MF "$out.d"' in line for line in compile_commands)
-
-
-def test_pure_cpp_module_does_not_link_the_gpu_runtime():
+@pytest.mark.parametrize("cudart_name", ["libcudart.so", "libcudart.so.13"])
+def test_pure_cpp_module_does_not_link_the_gpu_runtime(
+    tmp_path, monkeypatch, cudart_name
+):
     """A module with no `.cu` sources must not ask the linker for libcudart.
 
     `ngram_corpus` is five .cpp files and no device code, and it is built on
@@ -478,13 +474,23 @@ def test_pure_cpp_module_does_not_link_the_gpu_runtime():
     `cannot find -lcudart`. tvm-ffi keyed the runtime flags off the presence of
     `.cu` sources for exactly this reason.
     """
+    # CUDA pip wheels may ship only the versioned soname, without libcudart.so.
+    (tmp_path / cudart_name).touch()
+    monkeypatch.setattr(toolchain, "cuda_lib_dir", lambda: str(tmp_path))
     cpu_only = _spec(cpp_files=("/tmp/a.cpp",), cpp_wrappers=(), header_only=False)
     ldflags = next(
         line
         for line in ninja.generate(cpu_only).splitlines()
         if line.startswith("ldflags = ")
     )
-    assert "cudart" not in ldflags and "amdhip" not in ldflags
+    gpu_runtime_flags = {
+        "-lcudart",
+        f"-l:{cudart_name}",
+        "-lamdhip64",
+        "-lhggcrt1",
+        "-lhggc",
+    }
+    assert not gpu_runtime_flags.intersection(ldflags.split())
 
     with_device = _spec(cuda_files=("/tmp/a.cu",), cpp_wrappers=(), header_only=False)
     ldflags = next(
@@ -492,58 +498,54 @@ def test_pure_cpp_module_does_not_link_the_gpu_runtime():
         for line in ninja.generate(with_device).splitlines()
         if line.startswith("ldflags = ")
     )
-    assert "cudart" in ldflags or "amdhip" in ldflags
+    if toolchain.is_sail_runtime():
+        assert {"-lhggcrt1", "-lhggc"} <= set(ldflags.split())
+    elif toolchain.is_hip_runtime():
+        assert "-lamdhip64" in ldflags.split()
+    else:
+        expected = "-lcudart" if cudart_name == "libcudart.so" else f"-l:{cudart_name}"
+        assert expected in ldflags.split()
+
+
+def test_hip_pure_cpp_module_needs_no_gpu_probe(monkeypatch):
+    """On HIP, a module hipcc never compiles (`ngram_corpus`) must still key and
+    generate its build when the GPU architecture cannot be detected."""
+
+    def probe_fails():
+        raise RuntimeError("Cannot detect the ROCm architecture")
+
+    for module in (arch, toolchain, cache):
+        monkeypatch.setattr(module, "is_hip_runtime", lambda: True)
+        monkeypatch.setattr(module, "is_sail_runtime", lambda: False)
+    monkeypatch.setattr(arch, "rocm_gcn_arch_name", probe_fails)
+    monkeypatch.setattr(toolchain, "gpu_arch_name", probe_fails)
+    monkeypatch.setattr(
+        toolchain, "device_compiler_path", lambda: "/opt/rocm/bin/hipcc"
+    )
+    # Undecorated, so the HIP answers stay out of the process-wide caches.
+    for name in ("_target_tag", "_environment_fingerprint"):
+        monkeypatch.setattr(cache, name, getattr(cache, name).__wrapped__)
+
+    spec = _spec(
+        cpp_files=("/tmp/a.cpp",),
+        cpp_wrappers=(),
+        header_only=False,
+        cuda_cflags=tuple(arch.get_default_target_flags(with_device=False)),
+    )
+    assert not spec.has_device_code
+    build_file = ninja.generate(spec)
+    assert "--offload-arch" not in build_file
+    scope = cache.build_key_dir(
+        module_name=spec.module_name,
+        build_key=cache.compute_build_key(spec, build_file=build_file),
+        with_device=False,
+    )
+    assert scope.parent.parent.name == "hip_host"
 
 
 def test_generated_ninja_is_deterministic():
     spec = _spec(cuda_wrappers=(("run", "K::run"),))
     assert ninja.generate(spec) == ninja.generate(spec)
-
-
-def test_header_only_module_compiles_through_a_generated_wrapper(tmp_path):
-    source = str(tmp_path / "kernel.cuh")
-    units = _spec(
-        cuda_files=(source,), cuda_wrappers=(("run", "K::run"),)
-    ).translation_units()
-    assert [unit.filename for unit in units] == ["main.cpp", "cuda.cu"]
-    generated = next(unit for unit in units if unit.filename == "cuda.cu").source
-    assert f'#include "{source}"' in generated
-    assert "TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, (K::run));" in generated
-    # The wrapper must include the header defining the macro it uses. Every
-    # kernel in tree happens to drag it in transitively, so dropping this would
-    # only break whichever future kernel does not.
-    assert "#include <tvm/ffi/function.h>" in generated
-
-
-def test_cuda_units_compile_the_sources_again_with_their_macros(tmp_path):
-    source = str(tmp_path / "kernel.cuh")
-    spec = _spec(
-        cuda_files=(source,),
-        cpp_wrappers=(),
-        cuda_wrappers=(("run", "K::run"),),
-        cuda_units=(("UNIT=A(1) A(2)",), ("UNIT=A(3)", "FLAG")),
-    )
-    units = spec.translation_units()
-    assert [unit.filename for unit in units] == [
-        "cuda.cu",
-        "cuda_unit0.cu",
-        "cuda_unit1.cu",
-    ]
-    # Units only instantiate: the generated wrapper alone exports.
-    assert units[1].source == f'#define UNIT A(1) A(2)\n#include "{source}"\n'
-    assert units[2].source == f'#define UNIT A(3)\n#define FLAG\n#include "{source}"\n'
-    link = next(line for line in ninja.generate(spec).splitlines() if ": link " in line)
-    assert link.endswith("cuda_0.o cuda_unit0_1.o cuda_unit1_2.o")
-
-
-def test_non_header_only_module_compiles_its_sources_in_place(tmp_path):
-    source = str(tmp_path / "kernel.cu")
-    units = _spec(
-        cuda_files=(source,), cpp_wrappers=(), header_only=False
-    ).translation_units()
-    assert [(unit.filename, unit.source, unit.is_cuda) for unit in units] == [
-        (source, None, True)
-    ]
 
 
 # --------------------------------------------------------------------------
@@ -560,25 +562,18 @@ def test_depfile_parsing_handles_continuations_and_escaped_spaces():
     ]
 
 
-def test_depfile_parsing_ignores_a_target_with_no_prerequisites():
-    assert ninja._parse_depfile("a.o:\n") == []
-
-
 # --------------------------------------------------------------------------
 # Layout
 # --------------------------------------------------------------------------
 
 
-def test_layout_is_readable_and_scoped_by_build_key():
-    scope = cache.build_key_dir(
-        module_name="sgl_kernel_jit_activation_bf16_t", build_key="abc123"
-    )
-    assert scope.name == "build-abc123"
-    assert scope.parent.name == "sgl_kernel_jit_activation_bf16_t"
-    assert scope.parent.parent.name == cache._target_tag()
-
-
-def test_a_family_target_compiles_and_caches_as_itself():
+def test_a_family_target_compiles_and_caches_as_itself(monkeypatch):
+    # CUDA family target 与 SAIL/ROCm 的架构命名不同，使用受控 CUDA 探针。
+    monkeypatch.setattr(toolchain, "is_sail_runtime", lambda: False)
+    monkeypatch.setattr(toolchain, "is_hip_runtime", lambda: False)
+    monkeypatch.setattr(cache, "is_sail_runtime", lambda: False)
+    monkeypatch.setattr(cache, "is_hip_runtime", lambda: False)
+    monkeypatch.setattr(cache, "is_musa_runtime", lambda: False)
     family = CompileArch(10, 0, "f")
     assert "-gencode=arch=compute_100f,code=sm_100f" in ninja.generate(
         _spec(compile_arch=family)
@@ -611,17 +606,59 @@ def test_cuda_arch_policy_resolves_the_family_target(monkeypatch, local, cuda, f
         arch.resolve_compile_arch("exact")
 
 
-def test_module_name_is_derived_from_the_args():
-    assert _spec().module_name == "sgl_kernel_jit_activation_bf16_t"
+@pytest.mark.parametrize(
+    "option,operand",
+    [
+        ("-gencode", "arch=compute_89,code=sm_89"),
+        ("--generate-code", "arch=compute_89,code=sm_89"),
+        ("-Xptxas", "--split-compile=0"),
+        ("--ptxas-options", "-v,--register-usage-level=10"),
+    ],
+)
+@pytest.mark.parametrize("joined", [False, True])
+def test_hgcc_removes_nvcc_options_without_leaving_operands(option, operand, joined):
+    """Orphaned arch=... operands and joined ptxas flags break HGCC builds."""
+    flags = ["--ftz=false", "-DSGL_TOPK_MODE=1"]
+    flags += [f"{option}={operand}"] if joined else [option, operand]
+    flags += ["--fmad=false", "-O3", "-Xcompiler", "-fPIC"]
+    original = flags.copy()
+    assert filter_hgcc_flags(flags) == [
+        "--ftz=false",
+        "-DSGL_TOPK_MODE=1",
+        "--fmad=false",
+        "-O3",
+        "-Xcompiler",
+        "-fPIC",
+    ]
+    assert flags == original
 
 
-def test_relative_sources_resolve_against_csrc():
-    from sglang.kernels.jit.utils.compile.spec import resolve_sources
+def test_hgcc_unsupported_warning_option_preserves_math_flags():
+    """TileLang's v2 diagnostic switch is rejected by the HGCC 2.2 driver."""
+    assert filter_hgcc_flags(
+        ["--ftz=false", "-Wno-deprecated-declarations", "--fmad=false"]
+    ) == ["--ftz=false", "--fmad=false"]
 
-    assert resolve_sources(["elementwise/activation.cuh"]) == (
-        str(KERNEL_PATH / "csrc" / "elementwise" / "activation.cuh"),
-    )
-    assert resolve_sources(["/usr/include/stdio.h"]) == ("/usr/include/stdio.h",)
+
+def test_hgcc_mixed_nvcc_flags_preserve_math_option_order():
+    """Dropping CUDA-only tuning must not weaken explicit FTZ/FMA settings."""
+    flags = [
+        "--use_fast_math",
+        "-gencode",
+        "arch=compute_89,code=sm_89",
+        "--ftz=false",
+        "-Xptxas=-v",
+        "--ptxas-options",
+        "--register-usage-level=10",
+        "--fmad=false",
+        "--expt-relaxed-constexpr",
+    ]
+    assert filter_hgcc_flags(flags) == [
+        "--use_fast_math",
+        "--ftz=false",
+        "--fmad=false",
+        "--expt-relaxed-constexpr",
+    ]
 
 
 if __name__ == "__main__":

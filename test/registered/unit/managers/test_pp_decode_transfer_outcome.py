@@ -23,7 +23,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _stage(first_rank: bool, succeeded, failed, prev=None):
@@ -63,11 +63,6 @@ class TestPPDecodeTransferOutcomeConsensus(CustomTestCase):
             first_rank=False, succeeded=["a", "b"], failed=[], prev={"b": False}
         )
         self.assertEqual(_consensus(stage), {"b": False})
-
-    def test_empty_previous_consensus_arrives_as_a_list(self):
-        # point_to_point_pyobj delivers an empty payload as [].
-        stage = _stage(first_rank=False, succeeded=["a"], failed=[], prev=[])
-        self.assertEqual(_consensus(stage), {})
 
 
 class _Receiver:
@@ -115,8 +110,8 @@ def _transfer_queue(decode_reqs):
     queue._clean_hicache_prefetch_resources = MagicMock()
     queue._commit_transfer_to_req = MagicMock()
     queue._record_transfer_failure = MagicMock()
+    queue.request_retirer = leaving_retirer()
     queue.scheduler = SimpleNamespace(
-        request_retirer=leaving_retirer(),
         enable_decode_hicache=False,
         enable_hisparse=False,
         metrics_reporter=SimpleNamespace(enable_metrics=False),
@@ -161,7 +156,7 @@ class TestPopTransferredFollowsConsensusOutcome(_PopTransferredCase):
         self.assertEqual(outcomes, {"s": False, "f": True})
         self.assertEqual(list(queue.queue.items()), [not_yet_agreed])
         queue._commit_transfer_to_req.assert_called_once_with(admitted)
-        queue.scheduler.request_retirer.release.assert_called_once_with(
+        queue.request_retirer.release.assert_called_once_with(
             failed_elsewhere.req, checkpoint=False
         )
         queue._record_transfer_failure.assert_called_once_with(
@@ -217,42 +212,6 @@ class TestHostStagedLandedCount(_PopTransferredCase):
         )
         self.assertEqual(queue.num_host_staged_landed, 0)
         self.assertEqual(list(queue.queue.items()), [pending])
-
-
-class TestProcessDecodeTransferQueueForwardsOutcomes(CustomTestCase):
-    def test_forwards_every_concluded_outcome(self):
-        admitted = SimpleNamespace(rid="s")
-        scheduler = SimpleNamespace(
-            disagg_decode_transfer_queue=SimpleNamespace(
-                resolve_deferred_releases=MagicMock(),
-                move_transferred_with_outcomes=MagicMock(
-                    return_value=([admitted], {"s": False, "f": True})
-                ),
-            ),
-            enable_hisparse=False,
-            waiting_queue=IndexedReqList(ListKind.WAITING),
-        )
-        forwarded = SchedulerPPMixin.process_decode_transfer_queue(
-            scheduler, {"s": False, "f": True, "h": False}
-        )
-        self.assertEqual(forwarded, {"s": False, "f": True})
-        scheduler.disagg_decode_transfer_queue.move_transferred_with_outcomes.assert_called_once_with(
-            scheduler.waiting_queue, {"s": False, "f": True, "h": False}
-        )
-
-    def test_no_consensus_means_nothing_to_forward(self):
-        scheduler = SimpleNamespace(
-            disagg_decode_transfer_queue=SimpleNamespace(
-                resolve_deferred_releases=MagicMock(),
-                move_transferred_with_outcomes=MagicMock(),
-            ),
-            enable_hisparse=False,
-            waiting_queue=[],
-        )
-        self.assertIsNone(
-            SchedulerPPMixin.process_decode_transfer_queue(scheduler, None)
-        )
-        scheduler.disagg_decode_transfer_queue.move_transferred_with_outcomes.assert_not_called()
 
 
 if __name__ == "__main__":

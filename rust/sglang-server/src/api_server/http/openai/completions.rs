@@ -21,14 +21,14 @@ use sglang_processor::dynamo_protocols::types::{
 use super::super::auth::DeclaredRoute;
 use super::pd_routing::{HintRoute, PDRoutingFields};
 use super::{
-    AppState, LoggedJson, MAX_OPENAI_CHOICES, collect_output, error_payload, indexed_decode_stream,
-    model_error, openai_error, submit_generation, unix_seconds_u32,
+    AppState, LoggedJson, MAX_OPENAI_CHOICES, batch_n_error, collect_output, error_payload,
+    indexed_decode_stream, model_error, n_error, openai_error, submit_generation, unix_seconds_u32,
 };
 use crate::api_server::core::{CoreError, CoreEvent, CoreOutput, OpenAiRequest};
 use crate::api_server::handlers::CoreCall;
 use crate::message::finish_reason::Matched;
 use crate::message::ids::Rid;
-use crate::message::request::{GenerateRequest, PromptTokenIdsSlot};
+use crate::message::request::{GenerateRequest, PromptTokenIdsSlot, max_batch_reqs_per_http_req};
 use crate::message::response::ChunkExtras;
 use crate::message::sampling::SamplingParams;
 use crate::message::types::{OneOrMany, TokenIds};
@@ -80,6 +80,9 @@ async fn completions(
     headers: HeaderMap,
     LoggedJson { body, raw }: LoggedJson<CompletionRequest>,
 ) -> Response {
+    if let Some(message) = raw.as_deref().and_then(n_error) {
+        return openai_error(StatusCode::BAD_REQUEST, message, false);
+    }
     let CompletionRequest {
         request,
         skip_special_tokens,
@@ -94,6 +97,7 @@ async fn completions(
     // Python logs the request once its model and `_validate_request` accept
     // it, so only the checks this server shares with them come first.
     if let Some(raw) = raw
+        && state.core.logs_openai_requests()
         && request.max_tokens != Some(0)
         && !python_empty_prompt(&request.prompt)
     {
@@ -136,8 +140,10 @@ async fn completions(
             false,
         );
     }
-    if request.n == Some(0) {
-        return openai_error(StatusCode::BAD_REQUEST, "n must be at least 1", false);
+    let batch_cap = max_batch_reqs_per_http_req();
+    let batch_n = u64::from(request.n.unwrap_or(1));
+    if let Some(message) = batch_n_error(batch_n, batch_cap) {
+        return openai_error(StatusCode::BAD_REQUEST, message, false);
     }
     let prompts = match completion_prompt_specs(&request.prompt) {
         Ok(prompts) => prompts,
@@ -761,8 +767,8 @@ pub(super) fn completion_logprobs(extras: Option<&ChunkExtras>, include_input: b
         );
         append_top_logprobs(
             &mut result,
-            &extras.in_top_val,
-            &extras.in_top_idx,
+            |j| extras.in_top_val.get(j),
+            |j| extras.in_top_idx.get(j),
             &extras.in_top_lens,
             &extras.in_top_txt,
         );
@@ -775,8 +781,8 @@ pub(super) fn completion_logprobs(extras: Option<&ChunkExtras>, include_input: b
     );
     append_top_logprobs(
         &mut result,
-        &extras.out_top_val,
-        &extras.out_top_idx,
+        |j| extras.out_top_val.get(j).copied(),
+        |j| extras.out_top_idx.get(j).copied(),
         &extras.out_top_lens,
         &extras.out_top_txt,
     );
@@ -800,10 +806,11 @@ fn append_selected_logprobs(result: &mut Logprobs, values: &[f32], ids: &[i32], 
     }
 }
 
+/// `value(j)` and `id(j)` read entry `j` of the ragged rows `lens` describes.
 fn append_top_logprobs(
     result: &mut Logprobs,
-    values: &[f32],
-    ids: &[i32],
+    value: impl Fn(usize) -> Option<f32>,
+    id: impl Fn(usize) -> Option<i32>,
     lens: &[u32],
     texts: &[String],
 ) {
@@ -816,7 +823,7 @@ fn append_top_logprobs(
         }
         let mut top = BTreeMap::new();
         for index in offset..offset.saturating_add(len) {
-            let (Some(&value), Some(&id)) = (values.get(index), ids.get(index)) else {
+            let (Some(value), Some(id)) = (value(index), id(index)) else {
                 continue;
             };
             top.insert(

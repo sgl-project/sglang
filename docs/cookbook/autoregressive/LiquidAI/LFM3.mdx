@@ -2,6 +2,7 @@
 title: LFM3
 description: "Deploy Liquid AI's LFM3 with SGLang — hybrid gated short conv + attention models: LFM3-1.7B text with 256K context and LFM3-VL-2B with native-resolution image and video input, on a single GPU."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment
