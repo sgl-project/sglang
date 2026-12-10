@@ -125,6 +125,27 @@ def _apply_learned_sink_kernel(
     )
 
 
+def _apply_learned_sink_torch(
+    query: torch.Tensor,
+    sink_key: torch.Tensor,
+    attn_output: torch.Tensor,
+    lse: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Correctness-first NPU implementation of the zero-value learned sink."""
+    tokens, heads, dim = query.shape
+    assert attn_output.shape == query.shape
+    assert lse.shape == (tokens, heads)
+    assert sink_key.ndim == 2 and sink_key.shape[1] == dim
+    kv_heads = sink_key.shape[0]
+    assert kv_heads > 0 and heads % kv_heads == 0
+    grouped_query = query.float().reshape(tokens, kv_heads, heads // kv_heads, dim)
+    sink = sink_key.to(query.dtype).float()[None, :, None, :]
+    logits = (grouped_query * sink).sum(-1).reshape(tokens, heads) * scale
+    factor = torch.sigmoid(lse.float() - logits)
+    return (attn_output.float() * factor.unsqueeze(-1)).to(attn_output.dtype)
+
+
 def _apply_learned_sink(
     query: torch.Tensor,
     sink_key: torch.Tensor,
@@ -137,6 +158,8 @@ def _apply_learned_sink(
     assert sink_key.ndim == 2 and sink_key.shape[1] == head_dim
     assert num_heads % sink_key.shape[0] == 0
     assert lse.shape == (num_tokens, num_heads)
+    if query.device.type == "npu":
+        return _apply_learned_sink_torch(query, sink_key, attn_output, lse, scale)
     result = torch.empty(query.shape, dtype=attn_output.dtype, device=query.device)
     if num_tokens == 0:
         return result

@@ -112,6 +112,12 @@ GROK_2_WEIGHTS_TOKENIZER_PATH = os.path.join(
 INTERNLM2_7B_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "Shanghai_AI_Laboratory/internlm2-7b"
 )
+# 808 GB BF16 checkpoint; hosts that keep it outside the ModelScope cache point
+# this at the local copy.
+IQUEST_Q1_WEIGHTS_PATH = os.environ.get(
+    "IQUEST_Q1_WEIGHTS_PATH",
+    os.path.join(MODEL_WEIGHTS_DIR, "IQuestLab/IQuest-Q1"),
+)
 KIMI_K2_THINKING_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "Kimi/Kimi-K2-Thinking")
 KIMI_K2_5_W4A8_MODEL_PATH = os.path.join(MODEL_WEIGHTS_DIR, "Eco-Tech/Kimi-K2.5-w4a8")
 KIMI_K2_5_EAGLE3_MODEL_PATH = os.path.join(

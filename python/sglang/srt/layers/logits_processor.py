@@ -1482,6 +1482,7 @@ class LogitsProcessor(nn.Module):
                 out = None
             use_mm_out_dtype = (
                 hidden_states.is_cuda
+                and not (_is_npu or _is_cpu)
                 and hidden_states.dtype == lm_head.weight.dtype
                 and hidden_states.dtype in (torch.float16, torch.bfloat16)
             )

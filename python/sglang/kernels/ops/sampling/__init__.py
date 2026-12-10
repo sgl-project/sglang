@@ -173,7 +173,7 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
         ):
             from sgl_kernel_npu.operators.sample import row_argmax
 
-            return row_argmax(logits)
+            return row_argmax(logits, impl="torch_native")
         return torch.argmax(logits, dim=-1)
 
     from sglang.kernels.ops.sampling import argmax_jit

@@ -16,10 +16,21 @@ def _iquest_q1_overrides(server_args: Any, hf_config: Any) -> dict:
         cfg.prefill_attention_backend,
         cfg.decode_attention_backend,
     )
-    if any(backend not in (None, "fa3") for backend in requested):
+    npu = cfg.device == "npu"
+    allowed = (None, "ascend") if npu else (None, "fa3")
+    default_backend = "ascend" if npu else "fa3"
+    if npu:
+        if cfg.speculative_algorithm is not None:
+            raise ValueError("IQuestQ1 Ascend LSE does not support speculative decoding yet.")
+        if not (cfg.disable_cuda_graph or cfg.disable_decode_cuda_graph) or not cfg.disable_prefill_cuda_graph:
+            raise ValueError(
+                "IQuestQ1 Ascend LSE requires --disable-decode-cuda-graph "
+                "and --disable-prefill-cuda-graph."
+            )
+    if any(backend not in allowed for backend in requested):
         raise ValueError(
             "IQuestQ1 applies its attention sink from the softmax LSE and "
-            "requires FA3 attention for both prefill and decode."
+            "requires Ascend on NPU or FA3 on CUDA for both prefill and decode."
         )
     if cfg.speculative_algorithm is not None:
         if cfg.speculative_algorithm.upper() not in ("EAGLE", "NEXTN"):
@@ -40,10 +51,10 @@ def _iquest_q1_overrides(server_args: Any, hf_config: Any) -> dict:
         raise ValueError("IQuest Q1 does not support pipeline parallelism.")
     overrides = {}
     if is_attention_backend_not_set(cfg):
-        overrides["attention_backend"] = "fa3"
+        overrides["attention_backend"] = default_backend
         return overrides
     if cfg.attention_backend is None and cfg.prefill_attention_backend is None:
-        overrides["prefill_attention_backend"] = "fa3"
+        overrides["prefill_attention_backend"] = default_backend
     if cfg.attention_backend is None and cfg.decode_attention_backend is None:
-        overrides["decode_attention_backend"] = "fa3"
+        overrides["decode_attention_backend"] = default_backend
     return overrides

@@ -2443,6 +2443,97 @@ class AscendAttnBackend(AttentionBackend):
             return gathered.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         return kv_cached, k_rope_cached
 
+    def _forward_mha_with_lse(
+        self, q, k, v, layer, forward_batch, save_kv_cache, **kwargs
+    ):
+        """Eager reference path: gather paged KV and request BSND FIA LSE.
+
+        Intentionally per-request, not graph-safe or intended for throughput.
+        Keep the ordinary optimized paths unchanged when LSE is not requested.
+        """
+        mode = forward_batch.forward_mode
+        if (
+            self.use_mla
+            or self.graph_mode
+            or self.use_quant_flash_attn
+            or self.use_alibi
+            or getattr(self, "attn_cp_size", 1) > 1
+            or getattr(self, "dcp_size", 1) > 1
+            or layer.is_cross_attention
+            or layer.attn_type == AttentionType.ENCODER_ONLY
+            or layer.logit_cap != 0
+            or layer.tp_k_head_num != layer.tp_v_head_num
+            or mode.is_target_verify()
+            or mode.is_draft_extend_v2()
+            or not (mode.is_extend() or mode.is_decode())
+            or any(value is not None for value in kwargs.values())
+        ):
+            raise NotImplementedError(
+                "Ascend MHA return_lse supports only eager, unquantized causal "
+                "self-attention without speculative decoding, ALiBi or softcap."
+            )
+        if save_kv_cache and k is not None and v is not None:
+            window_locs = window_write_locs(
+                self.runner_ids, self.forward_metadata.swa_out_cache_loc
+            )
+            self.token_to_kv_pool.set_kv_buffer(
+                layer, KVWriteLoc(forward_batch.out_cache_loc, window_locs=window_locs), k, v
+            )
+        key_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id).view(
+            -1, layer.tp_k_head_num, layer.qk_head_dim
+        )
+        value_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id).view(
+            -1, layer.tp_v_head_num, layer.v_head_dim
+        )
+        if key_cache.dtype != q.dtype or value_cache.dtype != q.dtype:
+            raise NotImplementedError("Ascend MHA LSE requires Q/K/V with identical dtype.")
+        query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
+        output = q.new_zeros((query.shape[0], layer.tp_q_head_num, layer.v_head_dim))
+        lse = torch.full(query.shape[:2], -torch.inf, device=q.device, dtype=torch.float32)
+        seq_lens = forward_batch.seq_lens.cpu().tolist()
+        query_lens = (
+            [1] * len(seq_lens) if mode.is_decode()
+            else list(forward_batch.extend_seq_lens_cpu)
+        )
+        req_indices = forward_batch.req_pool_indices.cpu().tolist()
+        if len(query_lens) != len(seq_lens) or sum(query_lens) > query.shape[0]:
+            raise ValueError("Inconsistent request/query lengths for Ascend MHA LSE.")
+        offset = 0
+        for req, seq_len, query_len in zip(req_indices, seq_lens, query_lens):
+            if query_len == 0:
+                continue
+            prefix = seq_len - query_len
+            if prefix < 0:
+                raise ValueError("Query length exceeds KV sequence length.")
+            window = layer.sliding_window_size
+            start = max(0, prefix - window) if window is not None and window >= 0 else 0
+            indices = self.req_to_token_pool.req_to_token[req, start:seq_len].long()
+            if self._is_swa_layer(layer):
+                indices = self.full_to_swa_index_mapping[indices].long()
+            keys = key_cache[indices].unsqueeze(0).contiguous()
+            values = value_cache[indices].unsqueeze(0).contiguous()
+            positions = torch.arange(prefix, seq_len, device=q.device)[:, None]
+            kv_positions = torch.arange(start, seq_len, device=q.device)[None, :]
+            mask = kv_positions > positions
+            if window is not None and window >= 0:
+                mask = mask | (kv_positions < positions - window)
+            result, row_lse = torch_npu.npu_fused_infer_attention_score(
+                query[offset:offset + query_len].unsqueeze(0).contiguous(),
+                keys, values,
+                num_heads=layer.tp_q_head_num,
+                num_key_value_heads=layer.tp_k_head_num,
+                input_layout="BSND", scale=layer.scaling,
+                atten_mask=mask.contiguous(), sparse_mode=0,
+                softmax_lse_flag=True,
+            )
+            expected = (1, layer.tp_q_head_num, query_len, 1)
+            if tuple(row_lse.shape) != expected:
+                raise RuntimeError(f"Unsupported FIA LSE layout {row_lse.shape}; expected {expected}.")
+            output[offset:offset + query_len] = result[0]
+            lse[offset:offset + query_len] = row_lse[0, :, :, 0].transpose(0, 1)
+            offset += query_len
+        return output, lse
+
     def forward_extend(
         self,
         q,
@@ -2460,6 +2551,12 @@ class AscendAttnBackend(AttentionBackend):
         q_descale: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        if kwargs.pop("return_lse", False) or (forward_batch.mha_return_lse and not self.use_mla):
+            return self._forward_mha_with_lse(
+                q, k, v, layer, forward_batch, save_kv_cache,
+                q_rope=q_rope, k_rope=k_rope, topk_indices=topk_indices,
+                sinks=sinks, slopes=slopes, q_descale=q_descale, **kwargs,
+            )
         if is_mla_preprocess_enabled() and self.use_mla:
             # DSA callers set save_kv_cache based on whether preprocessing was used.
             # Only override it for the existing non-sparse MLA path.
@@ -4371,6 +4468,12 @@ class AscendAttnBackend(AttentionBackend):
         slopes: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        if kwargs.pop("return_lse", False) or (forward_batch.mha_return_lse and not self.use_mla):
+            return self._forward_mha_with_lse(
+                q, k, v, layer, forward_batch, save_kv_cache,
+                q_rope=q_rope, k_rope=k_rope, topk_indices=topk_indices,
+                sinks=sinks, slopes=slopes, **kwargs,
+            )
         return_softmax_lse = kwargs.pop("return_softmax_lse", False)
         if is_mla_preprocess_enabled() and self.use_mla:
             # DSA callers set save_kv_cache based on whether preprocessing was used.
