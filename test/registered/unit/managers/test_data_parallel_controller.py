@@ -754,6 +754,33 @@ class TestTotalRequestsScheduler(CustomTestCase):
         )
 
 
+class TestLoadAwareSchedulersSkipInactiveRanks(CustomTestCase):
+    def test_rank_reported_inactive_is_not_picked(self):
+        """A rank the schedulers report inactive is gone, and a send to it blocks
+        the controller, however low its last load snapshot left its counters."""
+        for scheduler in ("total_requests_scheduler", "total_tokens_scheduler"):
+            with self.subTest(scheduler=scheduler):
+                ctl = _make_controller(num_dp_ranks=4)
+                ctl.dp_budget.total_requests = [3, 0, 3, 3]
+                ctl.dp_budget.total_tokens = [30, 0, 30, 30]
+                ctl.update_active_ranks(
+                    ActiveRanksOutput(status=[True, False, True, True])
+                )
+                for _ in range(6):
+                    getattr(ctl, scheduler)(_req(input_ids=[1, 2, 3]))
+                ctl.workers[1].send_pyobj.assert_not_called()
+                for i in (0, 2, 3):
+                    self.assertEqual(ctl.workers[i].send_pyobj.call_count, 2)
+
+    def test_no_active_rank_fails_the_request(self):
+        """With every rank inactive the request is refused, not sent to rank 0."""
+        ctl = _make_controller(num_dp_ranks=2)
+        ctl.update_active_ranks(ActiveRanksOutput(status=[False, False]))
+        with self.assertRaises(DPRoutingUnavailable):
+            ctl.total_requests_scheduler(_req())
+        ctl.workers[0].send_pyobj.assert_not_called()
+
+
 class TestUpdateActiveRanks(CustomTestCase):
     def test_refreshes_active_workers_and_masks_unprovisioned_slots(self):
         """Verify that status updates refresh the worker cache and preserve masking of

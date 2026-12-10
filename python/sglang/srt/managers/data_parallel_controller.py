@@ -128,7 +128,6 @@ class LoadBalanceMethod(Enum):
 
 class DPBudget:
     def __init__(self, num_dp_ranks: int):
-        self.num_dp_ranks = num_dp_ranks
         self.total_requests = [0] * num_dp_ranks
         self.total_tokens = [0] * num_dp_ranks
         self.last_timestamp = [0.0] * num_dp_ranks
@@ -144,14 +143,19 @@ class DPBudget:
             )
             self.total_tokens[load.dp_rank] = load.num_total_tokens
 
-    def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
+    def dispatch(
+        self,
+        method: LoadBalanceMethod,
+        *,
+        ranks: list[int],
+        estimated_tokens: int = 0,
+    ):
         if method == LoadBalanceMethod.TOTAL_REQUESTS:
-            target_rank = self.total_requests.index(min(self.total_requests))
+            target_rank = min(ranks, key=lambda i: self.total_requests[i])
         elif method == LoadBalanceMethod.TOTAL_TOKENS:
             # Use total_requests as a tie-breaker when total_tokens are equal
             target_rank = min(
-                range(self.num_dp_ranks),
-                key=lambda i: (self.total_tokens[i], self.total_requests[i]),
+                ranks, key=lambda i: (self.total_tokens[i], self.total_requests[i])
             )
         else:
             return None
@@ -985,8 +989,7 @@ class DataParallelController:
     def total_requests_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
-        target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
-        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+        self._send_to_least_loaded(req, LoadBalanceMethod.TOTAL_REQUESTS)
 
     def total_tokens_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
@@ -995,10 +998,24 @@ class DataParallelController:
         estimated_tokens = (
             len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
         )
-        target_worker = self.dp_budget.dispatch(
-            LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
+        self._send_to_least_loaded(
+            req, LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
-        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+
+    def _send_to_least_loaded(
+        self, req: Req, method: LoadBalanceMethod, *, estimated_tokens: int = 0
+    ) -> None:
+        # A rank reported inactive has no peer on its PUSH socket and a frozen
+        # counter; picking it would block this loop on the send.
+        ranks = self._routable_workers()
+        if not ranks:
+            raise DPRoutingUnavailable(
+                "No active DP workers are available for routing."
+            )
+        target_worker = self.dp_budget.dispatch(
+            method, ranks=ranks, estimated_tokens=estimated_tokens
+        )
+        sock_send(self.workers[target_worker], req)
 
     def _redirect_if_draining(self, slot: int) -> int:
         """Move a pick from the full worker set off a draining slot, round-robin."""
