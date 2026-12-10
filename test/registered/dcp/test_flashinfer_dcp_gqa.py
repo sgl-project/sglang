@@ -318,6 +318,19 @@ class TestFlashInferDCPGQA(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             backend.forward_extend(q, None, None, layer, SimpleNamespace())
 
+    def test_shared_context_beam_attention_disabled_under_dcp(self):
+        """Shared-context beam attention must report unsupported when DCP is enabled."""
+        from sglang.srt.beam_search.shared_context_attention import _unsupported_reason
+
+        runner = SimpleNamespace(decode_attention_backend_str="flashinfer")
+        with patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(dcp_enabled=True),
+        ):
+            reason = _unsupported_reason(runner)
+        self.assertIsNotNone(reason)
+        self.assertIn("decode context parallelism", reason)
+
 
 if __name__ == "__main__":
     unittest.main()

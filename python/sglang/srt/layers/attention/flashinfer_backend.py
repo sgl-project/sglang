@@ -29,7 +29,7 @@ from sglang.kernels.ops.attention.utils import (
 )
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
 from sglang.srt.configs.attention_execution import attention_dcp_size
-from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.configs.model_config import AttentionArch, is_qwen3_5
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -465,6 +465,21 @@ class FlashInferAttnBackend(AttentionBackend):
             raise NotImplementedError(
                 "FlashInfer GQA DCP does not support speculative decoding / target verification yet"
             )
+        if self.dcp_size > 1:
+            attn_tp_size = get_parallel().attn_tp_size
+            kv_head_layout_supported = is_qwen3_5(
+                model_runner.model_config.hf_config
+            ) or (
+                model_runner.model_config.get_num_kv_heads(attn_tp_size, self.dcp_size)
+                == model_runner.model_config.get_num_kv_heads(attn_tp_size)
+            )
+            if not kv_head_layout_supported:
+                raise NotImplementedError(
+                    f"FlashInfer GQA DCP (dcp_size={self.dcp_size}, "
+                    f"attn_tp_size={attn_tp_size}) requires each DCP rank to hold "
+                    "its DCP group's replicated KV heads, which this model's KV "
+                    "projection layout does not."
+                )
 
         self.decode_use_tensor_cores = should_use_tensor_core(
             kv_cache_dtype=self.flashinfer_kv_cache_dtype,
