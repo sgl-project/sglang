@@ -40,6 +40,9 @@ from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    ChunkedReqOutcome,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -195,6 +198,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
             send_abort=None,
         )
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        self.chunked_req_outcome = None
         self.decode_offload_manager = None
         self.hisparse_coordinator = None
         self.running_batch = ScheduleBatch(reqs=[])
@@ -803,6 +807,7 @@ class TestPrefillResultPolling(CustomTestCase):
                     def run_batch(self, batch):
                         end = int(batch.forward_iter)
                         req.extend_end = end
+                        self.chunked_req_outcome = ChunkedReqOutcome.RAN
                         dst = (
                             self.chunked_reqs
                             if end < 12
@@ -885,6 +890,7 @@ class TestPrefillResultPolling(CustomTestCase):
                     def run_batch(self, batch):
                         if req in batch.reqs:
                             req.extend_end = batch.forward_iter
+                            self.chunked_req_outcome = ChunkedReqOutcome.RAN
                             if req.owner_list is not self.chunked_reqs:
                                 move([req], self.chunked_reqs)
                             batch.chunked_req = req
@@ -1396,6 +1402,7 @@ class TestIntermediateChunkSend(CustomTestCase):
                 prefix_len=0, extend_end=128, disagg_kv_sender=SimpleNamespace()
             )
             scheduler.chunked_req = req
+            scheduler.chunked_req_outcome = ChunkedReqOutcome.RAN
             scheduler.checkpoint_disagg_prefill = Mock()
             scheduler.check_bootstrap = lambda req: True
             with (
@@ -1587,6 +1594,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.disagg_prefill_transfer_queue = _sending()
         self.waiting_queue = IndexedReqList(ListKind.WAITING)
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        self.chunked_req_outcome = None
         self.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         self.pause_state = PauseState()
         self.dp_attn_adapter = SimpleNamespace(
@@ -1712,6 +1720,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         )
         req.kv.set_row_len(end)
         req.extend_end = end
+        self.chunked_req_outcome = ChunkedReqOutcome.RAN
         still_chunking = end < input_len
         dst = self.chunked_reqs if still_chunking else self.prefill_launched_reqs
         if req.owner_list is not dst:

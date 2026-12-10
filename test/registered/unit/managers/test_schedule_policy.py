@@ -3,10 +3,14 @@ import unittest
 from array import array
 from unittest.mock import DEFAULT, patch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
-from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.schedule_policies.planner import (
+    FORCED_PARK_MAX_IN_A_ROW,
+    SchedulePlanner,
+)
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
@@ -319,9 +323,9 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         continuation = self.make_req("continuation", 16384)
 
         def limit(waiting, budget, planner=self.planner, processed_tokens=0):
-            return planner.chunked_req_limit(
+            return planner.plan_chunked_req(
                 continuation, waiting, budget, page, processed_tokens=processed_tokens
-            )
+            ).limit
 
         for works in ([512, 1024], [257], [3840]):
             with self.subTest(ranked_ahead=works):
@@ -355,6 +359,31 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             self.assertIsNone(
                 limit([fresh_short], 4096, planner=aging, processed_tokens=40000)
             )
+
+
+class TestForcedChunkPark(_ServerArgsTestCase):
+    def parks(self, planner, passes):
+        chunked = _make_req("chunked", "", list(range(64)))
+        return [
+            planner.plan_chunked_req(chunked, [], 4096, 16, processed_tokens=0).park
+            for _ in range(passes)
+        ]
+
+    def test_forced_parks_agree_across_ranks_and_end(self):
+        """Every rank draws the same passes, and a request parked
+        FORCED_PARK_MAX_IN_A_ROW passes in a row runs in the next."""
+        for prob in (0.5, 1.0):
+            with (
+                self.subTest(prob=prob),
+                envs.SGLANG_TEST_FORCE_PARK_CHUNK_PROB.override(prob),
+            ):
+                parks = self.parks(_make_planner("fcfs"), 64)
+                self.assertEqual(parks, self.parks(_make_planner("fcfs"), 64))
+                self.assertIn(True, parks)
+                runs = [
+                    len(list(g)) for parked, g in itertools.groupby(parks) if parked
+                ]
+                self.assertLessEqual(max(runs), FORCED_PARK_MAX_IN_A_ROW)
 
 
 class TestAdmissionMatchedPrefixTokens(CustomTestCase):

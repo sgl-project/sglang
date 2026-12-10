@@ -135,6 +135,10 @@ class TestAllPPLoras(CustomTestCase):
         adder = SimpleNamespace(
             can_run_list=[],
             preempt_list=[],
+            parked_chunked_prefill=None,
+            counted_reqs=[],
+            chunked_req_waits=False,
+            chunked_req_outcome=None,
             budget_state=lambda: AddReqResult.OTHER,
             memory_budget=SimpleNamespace(has_state_slots=False),
         )

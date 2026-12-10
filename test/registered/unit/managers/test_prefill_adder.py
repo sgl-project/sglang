@@ -298,6 +298,29 @@ class TestPrefillAdder(CustomTestCase):
                 if cap is not None and admitted == ["long"]:
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
 
+    def test_parked_chunked_prefill_holds_its_rest_from_later_requests(self):
+        """A chunk the planner parks runs nothing, yet its rest and decode stay
+        reserved: a request admitted after it may not take that KV, and one that
+        fits beside it is admitted."""
+        self.create_shortest_prefill_adder()
+        # The parked rest holds 5185 tokens and the short request needs 321 more.
+        for available, admitted in ((5400, []), (5600, ["short"])):
+            with self.subTest(available=available):
+                self.mock_token_allocator.available_size.return_value = available
+                long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
+                long_req.full_untruncated_fill_ids = list(range(6100))
+                long_req.prefix_len = 1024
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                short.full_untruncated_fill_ids = list(range(256))
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
+                )
+                adder.park_chunked_prefill(long_req)
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertEqual([r.rid for r in adder.can_run_list], admitted)
+
     def test_shortest_prefill_limit_leaves_room_for_waiting_requests(self):
         """The continuation's chunk limit leaves room for the shorter waiting
         requests, encoder replay rows of a hit included, so each is admitted
@@ -331,13 +354,13 @@ class TestPrefillAdder(CustomTestCase):
                         req.origin_input_ids = list(range(length))
                         req.full_untruncated_fill_ids = list(range(length))
                         req.num_matched_prefix_tokens = 0
-                adder.chunked_req_limit = planner.chunked_req_limit(
+                adder.chunked_req_limit = planner.plan_chunked_req(
                     continuation,
                     waiting,
                     adder.rem_chunk_tokens,
                     adder.page_size,
                     processed_tokens=0,
-                )
+                ).limit
                 self.assertIs(adder.add_chunked_req(continuation), continuation)
                 for req in waiting:
                     adder.add_one_req(

@@ -18,6 +18,9 @@ maybe_stub_sgl_kernel()
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import NextBatchPlan
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    ChunkedReqOutcome,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -68,7 +71,7 @@ def _make_tree_cache() -> BasePrefixCache:
     return MagicMock(spec=BasePrefixCache)
 
 
-def _scheduler_for_get_next_batch(*, tree_cache, chunked_req) -> Scheduler:
+def _scheduler_for_get_next_batch(*, tree_cache, chunked_req, outcome) -> Scheduler:
     s = Scheduler.__new__(Scheduler)
     s.scheduler_stage_metrics = None
     s.dllm_config = None
@@ -108,6 +111,7 @@ def _scheduler_for_get_next_batch(*, tree_cache, chunked_req) -> Scheduler:
     s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
     if chunked_req is not None:
         move([chunked_req], s.chunked_reqs)
+    s.chunked_req_outcome = outcome
     s._pending_chunked_abort_req = None
     s.running_reqs = KeyedReqList(ListKind.DECODING)
     s.invariant_checker = MagicMock()
@@ -115,14 +119,14 @@ def _scheduler_for_get_next_batch(*, tree_cache, chunked_req) -> Scheduler:
 
 
 class TestStashGatePreservesPrefix(CustomTestCase):
-    """The stash gate advances prefix_len iff `fill_len > prefix_len`, i.e. the
-    chunk computed new KV; a parked chunk must be left untouched."""
+    """The stash gate advances prefix_len iff the last pass ran the chunk, so it
+    computed new KV, and only once; a waiting chunk must be left untouched."""
 
     POOL_IDX = 4
     INITIAL_PREFIX_LEN = 8  # what was really cached last iter
     POST_RESET_FILL_LEN = 32  # length after init_next_round_input rebuilds
 
-    def _build(self, *, fill_len: int):
+    def _build(self, *, fill_len: int, outcome: ChunkedReqOutcome):
         enter_scope(self, published_topology())
         cache = _make_tree_cache()
         req = _make_req(
@@ -131,13 +135,17 @@ class TestStashGatePreservesPrefix(CustomTestCase):
             prefix_len=self.INITIAL_PREFIX_LEN,
             fill_len=fill_len,
         )
-        s = _scheduler_for_get_next_batch(tree_cache=cache, chunked_req=req)
+        s = _scheduler_for_get_next_batch(
+            tree_cache=cache, chunked_req=req, outcome=outcome
+        )
         return s, req
 
-    def test_parked_chunked_req_keeps_its_prefix(self):
-        # A parked chunk has fill_len == prefix_len: no new KV was computed,
-        # so the gate must skip stash and leave the prefix intact.
-        s, req = self._build(fill_len=self.INITIAL_PREFIX_LEN)
+    def test_waiting_chunked_req_keeps_its_prefix(self):
+        # A waiting chunk computed no new KV, so the gate must skip stash
+        # and leave the prefix intact.
+        s, req = self._build(
+            fill_len=self.INITIAL_PREFIX_LEN, outcome=ChunkedReqOutcome.WAITED
+        )
 
         Scheduler.get_next_batch_to_run(
             s, running_batch=s.running_batch, last_batch=s.last_batch
@@ -147,13 +155,16 @@ class TestStashGatePreservesPrefix(CustomTestCase):
         s.tree_cache.checkpoint.assert_not_called()
 
     def test_scheduled_chunked_req_advances_prefix_via_real_stash(self):
-        # Symmetric guard against over-gating: when fill_len has advanced past
-        # the cached prefix, stash must run and advance prefix_len.
-        s, req = self._build(fill_len=self.POST_RESET_FILL_LEN)
-
-        Scheduler.get_next_batch_to_run(
-            s, running_batch=s.running_batch, last_batch=s.last_batch
+        # Symmetric guard against over-gating: a chunk that ran is stashed and
+        # advances prefix_len, once even if no pass decides it in between.
+        s, req = self._build(
+            fill_len=self.POST_RESET_FILL_LEN, outcome=ChunkedReqOutcome.RAN
         )
+
+        for _ in range(2):
+            Scheduler.get_next_batch_to_run(
+                s, running_batch=s.running_batch, last_batch=s.last_batch
+            )
 
         self.assertEqual(req.prefix_len, self.POST_RESET_FILL_LEN)
         s.tree_cache.checkpoint.assert_called_once_with(

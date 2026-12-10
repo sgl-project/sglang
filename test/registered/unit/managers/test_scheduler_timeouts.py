@@ -254,6 +254,16 @@ class TestRunningTimeout(CustomTestCase):
             aborts = s._poll_timeout_aborts()
         self.assertEqual([a.rid for a in aborts], ["stale"])
 
+    def test_chunked_req_outside_any_batch_times_out(self):
+        """A chunked request that waits for memory pass after pass leaves every
+        batch; it still times out."""
+        stale = _req("stale", forward_entry=time.perf_counter() - 10)
+        s = _scheduler([])
+        move([stale], s.chunked_reqs)
+        with envs.SGLANG_REQ_RUNNING_TIMEOUT.override(1.0):
+            aborts = s._poll_timeout_aborts()
+        self.assertEqual([a.rid for a in aborts], ["stale"])
+
     def test_pending_abort_is_not_emitted_again_while_forward_is_running(self):
         stale = _req("stale", forward_entry=time.perf_counter() - 10)
         fresh = _req("fresh", forward_entry=time.perf_counter())

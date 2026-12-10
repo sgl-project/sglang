@@ -88,6 +88,9 @@ from sglang.srt.layers.cp.utils import get_cp_sharded_padded_cache_transfer_indi
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    ChunkedReqOutcome,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -942,15 +945,15 @@ class SchedulerDisaggregationPrefillMixin:
                 # pending and the post-forward check resolves it.
                 self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
 
-    def has_bootstrapped_parked_chunk(self: Scheduler) -> bool:
-        """A bootstrapped request between two chunks that got no chunk in the
-        last admission pass: its extend_end stays at prefix_len."""
+    def has_bootstrapped_waiting_chunk(self: Scheduler) -> bool:
+        """A bootstrapped request between two chunks whose next chunk found no
+        memory in the last admission pass."""
         req = self.chunked_req
         return (
             req is not None
+            and self.chunked_req_outcome == ChunkedReqOutcome.WAITED
             and not req.pending_bootstrap
             and not is_aborted(req)
-            and req.extend_end == req.prefix_len
         )
 
     def has_bootstrapped_waiting_req(self: Scheduler) -> bool:
@@ -1715,7 +1718,7 @@ class SchedulerDisaggregationPrefillMixin:
                     self.prefill_admission_no_token = False
                     if (
                         self.has_bootstrapped_waiting_req()
-                        or self.has_bootstrapped_parked_chunk()
+                        or self.has_bootstrapped_waiting_chunk()
                     ):
                         self.optimistic_release_and_requeue(req)
                 continue
@@ -2030,11 +2033,11 @@ class SchedulerDisaggregationPrefillMixin:
         if (req := self.chunked_req) is not None:
             reqs_to_exclude.add(req)
             if not hold_chunk:
-                # A parked chunk (add_chunked_req found no budget) leaves extend_end
-                # at prefix_len: it computed no new KV to checkpoint or send.
-                computed = req.extend_end > req.prefix_len
+                # Only a chunk that ran computed new KV to checkpoint or send.
+                computed = self.chunked_req_outcome == ChunkedReqOutcome.RAN
                 if computed:
                     self.checkpoint_disagg_prefill(req)
+                    self.chunked_req_outcome = None
 
                 if not self.check_bootstrap(req):
                     # A failed bootstrap released the request, emptying the slot.

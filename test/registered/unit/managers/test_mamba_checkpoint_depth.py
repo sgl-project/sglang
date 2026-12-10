@@ -288,9 +288,9 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 cache_request_handle=None,
                 arrival_processed_tokens=0,
             )
-            limit = planner.chunked_req_limit(
+            limit = planner.plan_chunked_req(
                 chunked, [arrival], 64, 16, processed_tokens=0
-            )
+            ).limit
             self.assertEqual(limit, 32)
             remaining = prompt - prefix
             limit = adder.grid_continuation_limit(limit, remaining)

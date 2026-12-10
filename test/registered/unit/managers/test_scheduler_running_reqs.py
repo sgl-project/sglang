@@ -245,9 +245,8 @@ class TestRunningReqsHooks(CustomTestCase):
         a, chunk, new, decoding = (_req(rid) for rid in ("a", "c", "n", "d"))
         s.running_batch = ScheduleBatch(reqs=[decoding])
         move([decoding], s.running_reqs)
+        # A chunk that waits: scheduling has no KV of it to stash.
         move([chunk], s.chunked_reqs)
-        # A parked chunk: scheduling has no KV of it to stash.
-        chunk.extend_end = chunk.prefix_len
         # As admission leaves them.
         move([a, new], s.prefill_launched_reqs)
 
@@ -386,6 +385,8 @@ class TestRunningReqsHooks(CustomTestCase):
                 self.running_batch = batch
                 self.can_run_list = []
                 self.preempt_list = []
+                self.parked_chunked_prefill = None
+                self.chunked_req_outcome = None
 
             def budget_state(self):
                 return AddReqResult.CONTINUE

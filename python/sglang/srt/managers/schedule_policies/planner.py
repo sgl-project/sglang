@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
 import torch
@@ -67,6 +69,18 @@ WAITING_QUEUE_PREFIX_MATCH_MAX = 128
 
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
+
+# Under SGLANG_TEST_FORCE_PARK_CHUNK_PROB, a chunked request parked this many
+# passes in a row runs in the next one.
+FORCED_PARK_MAX_IN_A_ROW = 4
+
+
+@dataclass(frozen=True)
+class ChunkedReqPlan:
+    # Cap on the request's next chunk; None leaves the chunk to admission.
+    limit: Optional[int]
+    # The request runs no chunk this pass but keeps its KV and row.
+    park: bool = False
 
 
 class SchedulePlanner:
@@ -191,6 +205,10 @@ class SchedulePlanner:
         self._fcfs_fallback = FcfsRanker()
         self._priority_fcfs = FcfsRanker(priority_sign)
         self._waiting_prefix_refresh_calls = 0
+        # Draws made by the forced-park hook, one per pass; every TP rank sees the
+        # same count.
+        self._forced_park_draws = 0
+        self._forced_parks_in_a_row = 0
 
         self._in_batch_prefix_tree = RadixCache.create_simulated()
 
@@ -491,7 +509,7 @@ class SchedulePlanner:
             [req.cache_request_handle for req in waiting_queue]
         )
 
-    def chunked_req_limit(
+    def plan_chunked_req(
         self,
         chunked_req: Req,
         waiting_queue: List[Req],
@@ -499,11 +517,15 @@ class SchedulePlanner:
         page_size: int,
         *,
         processed_tokens: int,
-    ) -> Optional[int]:
-        """Cap the active prefill chunk to reserve tokens for waiting requests
-        that rank ahead of it under shortest-prefill-first or UniBoost."""
+    ) -> ChunkedReqPlan:
+        """The decision for the unfinished chunked request this pass: a park
+        under SGLANG_TEST_FORCE_PARK_CHUNK_PROB, or, under shortest-prefill-first
+        or UniBoost, a cap on its chunk that reserves tokens for the waiting
+        requests ranked ahead of it."""
+        if self._force_park(chunked_req):
+            return ChunkedReqPlan(limit=None, park=True)
         if not self.ranker.ranks_by_prefill_work or budget < 2 * page_size:
-            return None
+            return ChunkedReqPlan(limit=None)
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         chunked_rank = self.ranker.prefill_rank(
             chunked_req, remaining, processed_tokens
@@ -524,6 +546,23 @@ class SchedulePlanner:
                 break
             reserved += charge
         if not reserved:
-            return None
+            return ChunkedReqPlan(limit=None)
         # Page alignment keeps continuation boundaries allocator-compatible.
-        return (budget - reserved) // page_size * page_size
+        return ChunkedReqPlan(limit=(budget - reserved) // page_size * page_size)
+
+    def _force_park(self, chunked_req: Req) -> bool:
+        """Test hook: park the chunked request at random passes. The draw hashes
+        the rid and the draw count, so every rank parks alike."""
+        prob = envs.SGLANG_TEST_FORCE_PARK_CHUNK_PROB.get()
+        if prob <= 0 or self._forced_parks_in_a_row >= FORCED_PARK_MAX_IN_A_ROW:
+            self._forced_parks_in_a_row = 0
+            return False
+        self._forced_park_draws += 1
+        digest = hashlib.sha256(
+            f"{chunked_req.rid}:{self._forced_park_draws}".encode()
+        ).digest()
+        if int.from_bytes(digest[:8], "big") >= prob * 2**64:
+            self._forced_parks_in_a_row = 0
+            return False
+        self._forced_parks_in_a_row += 1
+        return True
