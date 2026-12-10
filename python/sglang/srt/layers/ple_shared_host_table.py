@@ -234,25 +234,65 @@ def open_shared_host_table(
     return table
 
 
-def checkpoint_fingerprint(model_path: str) -> str:
-    """Names, sizes and mtimes of the checkpoint's safetensors files, hashed.
+def _hub_commit(
+    repo_id: str, revision: Optional[str], download_dir: Optional[str]
+) -> Optional[str]:
+    """The commit ``revision`` of hub repo ``repo_id`` resolves to in the local cache,
+    or None if it is not cached. The model config was fetched at this revision before
+    the model is built, so the lookup needs no network."""
+    from huggingface_hub import snapshot_download
 
-    Keys the shared directory so a re-downloaded or edited checkpoint never maps a
-    table published from the old one.
+    try:
+        snapshot = snapshot_download(
+            repo_id,
+            revision=revision,
+            cache_dir=download_dir,
+            allow_patterns=["config.json"],
+            local_files_only=True,
+        )
+    except (OSError, ValueError):  # not cached / not a repo id
+        return None
+    return os.path.basename(os.path.normpath(snapshot))
+
+
+def checkpoint_fingerprint(
+    model_path: str,
+    revision: Optional[str] = None,
+    download_dir: Optional[str] = None,
+) -> str:
+    """Keys the shared directory so a server never maps a table published from
+    another checkpoint.
+
+    A local directory hashes the names, sizes and mtimes of its safetensors files, so
+    a re-downloaded or edited checkpoint gets a new key. A hub repo id hashes the
+    commit ``revision`` resolves to, or the revision name if it is not cached, so two
+    revisions of one repo never share a table.
     """
     digest = hashlib.sha1()
-    files = sorted(glob.glob(os.path.join(str(model_path), "*.safetensors")))
-    for f in files:
-        st = os.stat(f)
-        digest.update(f"{os.path.basename(f)}:{st.st_size}:{st.st_mtime_ns}\n".encode())
-    if not files:
-        digest.update(str(model_path).encode())
+    if os.path.isdir(str(model_path)):
+        files = sorted(glob.glob(os.path.join(str(model_path), "*.safetensors")))
+        for f in files:
+            st = os.stat(f)
+            digest.update(
+                f"{os.path.basename(f)}:{st.st_size}:{st.st_mtime_ns}\n".encode()
+            )
+        if not files:
+            digest.update(str(model_path).encode())
+    else:
+        commit = _hub_commit(str(model_path), revision, download_dir)
+        digest.update(f"{model_path}@{commit or revision or 'main'}".encode())
     return digest.hexdigest()[:12]
 
 
-def default_ple_shared_dir(model_path: str, root: Optional[str] = None) -> str:
+def default_ple_shared_dir(
+    model_path: str,
+    root: Optional[str] = None,
+    revision: Optional[str] = None,
+    download_dir: Optional[str] = None,
+) -> str:
     """``<root>/<model path>-<checkpoint fingerprint>``; ``root`` defaults to /dev/shm/sglang-ple."""
-    name = f"{safe_model_dir_name(model_path)}-{checkpoint_fingerprint(model_path)}"
+    fingerprint = checkpoint_fingerprint(model_path, revision, download_dir)
+    name = f"{safe_model_dir_name(model_path)}-{fingerprint}"
     return os.path.join(os.path.expanduser(root or DEFAULT_PLE_SHARED_ROOT), name)
 
 

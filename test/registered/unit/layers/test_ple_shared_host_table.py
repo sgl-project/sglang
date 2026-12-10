@@ -138,6 +138,32 @@ class TestPleSharedMapping(CustomTestCase):
                 f.write(b"ab")
             self.assertNotEqual(first, default_ple_shared_dir(model, root=root))
 
+    def test_hub_directory_follows_the_resolved_commit(self):
+        commits = {"main": "a" * 40, "v2": "b" * 40}
+        with (
+            tempfile.TemporaryDirectory() as cache,
+            tempfile.TemporaryDirectory() as root,
+        ):
+            repo = os.path.join(cache, "models--org--m")
+            for ref, commit in commits.items():
+                os.makedirs(os.path.join(repo, "refs"), exist_ok=True)
+                with open(os.path.join(repo, "refs", ref), "w") as f:
+                    f.write(commit)
+                snapshot = os.path.join(repo, "snapshots", commit)
+                os.makedirs(snapshot)
+                with open(os.path.join(snapshot, "config.json"), "w") as f:
+                    f.write("{}")
+
+            def key(revision):
+                return default_ple_shared_dir(
+                    "org/m", root=root, revision=revision, download_dir=cache
+                )
+
+            self.assertNotEqual(key("main"), key("v2"))
+            self.assertEqual(key("main"), key(None))
+            self.assertEqual(key("main"), key(commits["main"]))
+            self.assertNotIn(key("uncached"), (key("main"), key("v2")))
+
 
 class TestPleSharedArgs(CustomTestCase):
     def test_backend_is_registered(self):
