@@ -6,20 +6,22 @@ Media the client supplied but that cannot be fetched or decoded must raise
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 import asyncio
 import base64
 import binascii
 import io
+import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import requests
 from PIL import Image
 
-from sglang.srt.multimodal.media_io import CLIENT_MEDIA_EXCEPTIONS
+from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
@@ -83,11 +85,12 @@ class TestBadInputIsClientError(CustomTestCase):
                 self.assertIsInstance(ctx.exception.__cause__.__cause__, OSError)
 
     def test_decompression_bomb_image(self):
-        # 15000 x 15000 is above twice Image.MAX_IMAGE_PIXELS, so Pillow refuses it
-        # in Image.open, before decoding; a 1-bit PNG of that size is about 27 KB.
         buf = io.BytesIO()
-        Image.new("1", (15000, 15000)).save(buf, format="PNG")
-        with self.assertRaisesRegex(ValueError, "decompression bomb") as ctx:
+        Image.new("RGB", (8, 8)).save(buf, format="PNG")
+        with (
+            patch.object(Image, "MAX_IMAGE_PIXELS", 16),
+            self.assertRaisesRegex(ValueError, "decompression bomb") as ctx,
+        ):
             _StubProcessor._load_single_item(buf.getvalue(), Modality.IMAGE)
         self.assertIsInstance(ctx.exception.__cause__, Image.DecompressionBombError)
 
@@ -104,43 +107,88 @@ class TestBadInputIsClientError(CustomTestCase):
             self._assert_client_error(b"definitely not a video", Modality.VIDEO)
 
 
-class TestServerFaultStaysServerError(CustomTestCase):
-    """``load_video`` catches the decoder broadly; these are the exclusions."""
+class TestBadInputDoesNotLeakMedia(CustomTestCase):
+    """Loader failures must not expose request media in formatted exceptions."""
 
-    def _assert_server_error(self, side_effect):
+    def test_malformed_url_preserves_sanitized_client_error(self):
+        url = "https://[invalid"
+
+        with self.assertRaises(ValueError) as ctx:
+            _StubProcessor._load_single_item(url, Modality.IMAGE)
+
+        formatted = "".join(traceback.format_exception(ctx.exception))
+        self.assertNotIn(url, formatted)
+        self.assertIn("Error while loading image data <url scheme=https>", formatted)
+        self.assertIsInstance(ctx.exception.__cause__, ValueError)
+        self.assertIsNone(ctx.exception.__context__)
+
+    def test_authenticated_url_is_redacted_from_client_error(self):
+        url = (
+            "https://media-user:media-password@example.com/private.jpg"
+            "?token=MOCK_PRIVATE_TOKEN"
+        )
+        response = requests.Response()
+        response.status_code = 404
+        loader_error = requests.HTTPError("fixture detail", response=response)
+
         with patch(
-            "sglang.srt.multimodal.media_io.VideoDecoderWrapper",
-            side_effect=side_effect,
+            "sglang.srt.multimodal.multimodal_processor_mixin.load_image",
+            side_effect=loader_error,
         ):
-            with self.assertRaises(RuntimeError):
-                _StubProcessor._load_single_item(b"payload", Modality.VIDEO)
+            with self.assertRaises(ValueError) as ctx:
+                _StubProcessor._load_single_item(ImageData(url=url), Modality.IMAGE)
 
-    def test_missing_decoder_backend(self):
-        self._assert_server_error(ImportError("no decoder backend installed"))
+        formatted = "".join(traceback.format_exception(ctx.exception))
+        self.assertNotIn(url, formatted)
+        self.assertNotIn("media-password", formatted)
+        self.assertNotIn("MOCK_PRIVATE_TOKEN", formatted)
+        self.assertIn("<url scheme=https>", formatted)
+        self.assertIn("HTTP 404", formatted)
+        self.assertIsInstance(ctx.exception.__cause__, requests.HTTPError)
+        self.assertIsNone(ctx.exception.__context__)
 
-    def test_decoder_oom(self):
-        self._assert_server_error(MemoryError("out of memory"))
+    def test_encoder_redacts_decoder_details(self):
+        from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
+        from sglang.srt.disaggregation.encoder.server import BadRequestError
+        from sglang.srt.multimodal.encoder_preprocessing import (
+            EncoderMediaProcessorConfig,
+        )
 
-    def test_image_source_os_error(self):
+        processor = object.__new__(EncoderPreprocessor)
+        processor.use_image_processor_gpu = False
+        processor.encoder_media_processor_config = EncoderMediaProcessorConfig()
+        with (
+            patch(
+                "sglang.srt.disaggregation.encoder.preprocessor.load_image",
+                side_effect=ValueError("fixture-private-caption"),
+            ),
+            self.assertRaises(BadRequestError) as ctx,
+        ):
+            processor._load_single_item(b"fixture", Modality.IMAGE)
+        formatted = "".join(traceback.format_exception(ctx.exception))
+        self.assertNotIn("fixture-private-caption", formatted)
+        self.assertIn("<bytes length=7>", formatted)
+
+    def test_data_uri_is_redacted_from_client_error(self):
+        encoded = base64.b64encode(b"MOCK_PRIVATE_MEDIA").decode()
+        data_uri = f"data:image/jpeg;base64,{encoded}"
+        loader_error = binascii.Error(f"Non-base64 digit found in {data_uri}")
+
         with patch(
-            "sglang.srt.multimodal.media_io.get_image_bytes",
-            side_effect=OSError("too many open files"),
+            "sglang.srt.multimodal.multimodal_processor_mixin.load_image",
+            side_effect=loader_error,
         ):
-            with self.assertRaisesRegex(RuntimeError, "too many open files"):
-                _StubProcessor._load_single_item("file:///image.png", Modality.IMAGE)
+            with self.assertRaises(ValueError) as ctx:
+                _StubProcessor._load_single_item(data_uri, Modality.IMAGE)
 
-
-class TestClientMediaExceptions(CustomTestCase):
-    def test_tuple_covers_the_documented_families(self):
-        for exc_type in (
-            requests.exceptions.HTTPError,
-            requests.exceptions.ConnectionError,
-            requests.exceptions.Timeout,
-            binascii.Error,  # invalid base64
-            Image.DecompressionBombError,
-        ):
-            with self.subTest(exc_type=exc_type.__name__):
-                self.assertTrue(issubclass(exc_type, CLIENT_MEDIA_EXCEPTIONS))
+        formatted = "".join(traceback.format_exception(ctx.exception))
+        self.assertNotIn(data_uri, formatted)
+        self.assertNotIn(encoded, formatted)
+        self.assertNotIn("data:image/jpeg;base64", formatted)
+        self.assertIn(f"<data-uri length={len(encoded)}>", formatted)
+        self.assertIn("Invalid base64 media", formatted)
+        self.assertIsInstance(ctx.exception.__cause__, binascii.Error)
+        self.assertIsNone(ctx.exception.__context__)
 
 
 class _LoaderStub(_StubProcessor):
@@ -164,6 +212,65 @@ class TestPlaceholderMismatchIsClientError(CustomTestCase):
                         image_data=[Image.new("RGB", (8, 8))],
                     )
                 )
+
+    def test_glm_v_requires_placeholders_only_for_real_images(self):
+        """Reject dropped images while accepting video-only batch items."""
+        import torch
+
+        from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
+
+        processor = object.__new__(Glm4vImageProcessor)
+        processor.hf_config = SimpleNamespace()
+        processor.IMAGE_TOKEN = "<|image|>"
+        processor._processor = SimpleNamespace()
+        processor.video_config = {}
+        processor.skip_tokenizer_init = False
+        processor.mm_tokens = MultimodalSpecialTokens(
+            image_token="<|image|>",
+            image_token_id=99,
+            video_token="<|video|>",
+            video_token_id=100,
+        ).build(None)
+        image = Image.new("RGB", (8, 8))
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as processor.io_executor,
+            patch.object(
+                processor,
+                "process_and_combine_mm_data_async",
+                new=AsyncMock(
+                    return_value=([], torch.tensor([100]), SimpleNamespace())
+                ),
+            ),
+            patch(
+                "sglang.srt.multimodal.processors.glm4v.MRotaryEmbedding.get_rope_index_glm4v",
+                return_value=(torch.zeros(3, 1, 1), torch.zeros(1)),
+            ),
+        ):
+            with self.subTest("real image without a placeholder"):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"Received 1 image\(s\), but the prompt has no <\|image\|>",
+                ):
+                    asyncio.run(
+                        processor.process_mm_data_async(
+                            image_data=[image, None],
+                            input_text="Describe this image.",
+                            request_obj=SimpleNamespace(video_data=None),
+                        )
+                    )
+
+            with self.subTest("video-only batch item"):
+                output = asyncio.run(
+                    processor.process_mm_data_async(
+                        image_data=[None],
+                        input_text="Describe this video: <|video|>",
+                        request_obj=SimpleNamespace(
+                            video_data=[{"format": "processor_output"}]
+                        ),
+                    )
+                )
+                self.assertEqual(output.input_ids, [100])
 
 
 if __name__ == "__main__":

@@ -36,9 +36,30 @@ import torch
 
 from sglang.kernels.ops.speculative.dflash_ring_locs import dflash_ring_block_locs
 from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
-from sglang.srt.runtime_context import get_parallel, get_schedule, get_spec
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_platform,
+    get_schedule,
+    get_spec,
+)
 
-DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa4")
+DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa3", "fa4")
+
+
+def dflash_dcp_mla_draft_backend() -> str:
+    """The draft backend of a DFLASH MLA draft under DCP; on gfx950, triton's
+    rank-local MLA window verify."""
+    return "triton" if get_platform().is_gfx95 else "cutedsl_mla"
+
+
+def dflash_draft_reads_rows_by_position(
+    draft_backend: Optional[str], dcp_size: int
+) -> bool:
+    """Whether an MLA draft on ``draft_backend`` reads its ``req_to_token`` rows by
+    absolute position, as the MLA-only backends do."""
+    return draft_backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS or (
+        dcp_size > 1 and draft_backend == dflash_dcp_mla_draft_backend()
+    )
 
 
 def draft_kv_ring_unsupported_reason(
@@ -51,13 +72,17 @@ def draft_kv_ring_unsupported_reason(
     enable_unified_memory: bool = False,
     dcp_size: int = 1,
     attn_cp_size: int = 1,
+    enable_cp_tp_group_sharing: bool = False,
     enable_dp_attention: bool = False,
     draft_window_size: Optional[int] = None,
     is_cuda: bool = True,
 ) -> Optional[str]:
     """Why a ring cannot serve this draft, or None. Loads the draft config only
     once the launch flags allow a ring."""
-    if disaggregation_mode != "null" and disaggregation_transfer_backend != "mooncake":
+    if disaggregation_mode != "null" and disaggregation_transfer_backend not in (
+        "mooncake",
+        "nixl",
+    ):
         return (
             f"the {disaggregation_transfer_backend} PD transfer backend does not "
             "send the ring"
@@ -70,13 +95,15 @@ def draft_kv_ring_unsupported_reason(
         return _mha_ring_unsupported_reason(
             load_draft_hf_config,
             draft_backend=draft_backend,
+            disaggregation_mode=disaggregation_mode,
             dcp_size=dcp_size,
             attn_cp_size=attn_cp_size,
+            enable_cp_tp_group_sharing=enable_cp_tp_group_sharing,
             enable_dp_attention=enable_dp_attention,
             draft_window_size=draft_window_size,
             is_cuda=is_cuda,
         )
-    if draft_backend not in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
+    if not dflash_draft_reads_rows_by_position(draft_backend, dcp_size):
         return f"draft backend {draft_backend!r} has no window index path"
     if draft_window_size is not None:
         return "--speculative-draft-window-size keeps the compact draft table"
@@ -105,16 +132,28 @@ def _mha_ring_unsupported_reason(
     load_draft_hf_config: Callable[[], Any],
     *,
     draft_backend: str,
+    disaggregation_mode: str,
     dcp_size: int,
     attn_cp_size: int,
+    enable_cp_tp_group_sharing: bool,
     enable_dp_attention: bool,
     draft_window_size: Optional[int],
     is_cuda: bool,
 ) -> Optional[str]:
     if not is_cuda:
         return f"draft backend {draft_backend!r} reads a paged ring only on CUDA"
-    if dcp_size > 1 or attn_cp_size > 1:
+    if dcp_size > 1:
         return "an MHA draft's ring has no context-parallel layout"
+    # Under CP-TP group sharing the draft runs plain TP over the CP group
+    # (draft_attn_parallel_group), and a PD prefill pairs CP rank r with decode
+    # TP rank r, so its ring rows hold the head shard a TP decode's ring holds.
+    if attn_cp_size > 1 and not (
+        enable_cp_tp_group_sharing and disaggregation_mode == "prefill"
+    ):
+        return (
+            "an MHA draft's ring has no context-parallel layout outside a "
+            "CP-TP group-sharing PD prefill"
+        )
     if enable_dp_attention:
         return "an MHA draft's ring is not supported with DP attention"
     if draft_window_size is not None:
