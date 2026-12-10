@@ -108,7 +108,11 @@ class ViTXpuGraphRunner(ViTCudaGraphRunner):
             warmup_input = self.block_input[graph_key].clone()
             warmup_y = None
             for layout in warmup_layouts:
-                warmup_y = vit.blocks[0](warmup_input, cu_seqlens=layout, **blk_kwargs)
+                warmup_y = vit.blocks[0](
+                    warmup_input,
+                    cu_seqlens=layout,
+                    **blk_kwargs,
+                )
             if (
                 self._deepstack_visual_indexes
                 and self._deepstack_merger_list is not None

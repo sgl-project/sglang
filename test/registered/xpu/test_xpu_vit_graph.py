@@ -346,6 +346,23 @@ class TestXPUViTGraph(CustomTestCase):
             )
             torch.testing.assert_close(cached_ref, eager_out1, rtol=1e-2, atol=1e-2)
 
+            # Non-matching grid size (6x6 vs 8x8 base grid) exercises position
+            # embedding interpolation parity between eager and graph paths.
+            self.assertFalse(vit_graph.align_corners)
+            x_interp = torch.randn(
+                36, 3 * 2 * 16 * 16, device="xpu", dtype=torch.bfloat16
+            )
+            grid_thw_interp = torch.tensor([[1, 6, 6]], dtype=torch.int32)
+            with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(True):
+                graph_out_interp = vit_graph(x_interp, grid_thw_interp)
+            with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False):
+                eager_out_interp = vit_eager(x_interp, grid_thw_interp)
+
+            self.assertEqual(graph_out_interp.shape, (9, 1536))
+            torch.testing.assert_close(
+                graph_out_interp, eager_out_interp, rtol=1e-2, atol=1e-2
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
