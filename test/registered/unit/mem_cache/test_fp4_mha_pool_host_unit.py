@@ -619,6 +619,11 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
             fast.register_mem_host_pool_v2(host, "draft")
             self.assertEqual(fast._log_key("draft", "k1"), "k1.draft.nvfp4")
             self.assertEqual(fast._log_key("kv", "k1"), "k1")
+            # An untagged sidecar keeps the key HiCacheFile writes.
+            self.assertEqual(
+                fast._log_key(PoolName.MAMBA, "k1"),
+                HiCacheFile._log_key(fast, PoolName.MAMBA, "k1"),
+            )
             # KV keys never take a sidecar tag; the namespace carries the KV format.
             fast.register_mem_host_pool_v2(host, PoolName.KV)
             self.assertNotIn(PoolName.KV, fast._sidecar_key_tags)
