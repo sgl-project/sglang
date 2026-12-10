@@ -554,7 +554,9 @@ class TestDSAMetadataKernels(CustomTestCase):
         )
 
 
-def _bounded_v2p_apply(vals: torch.Tensor, v2p, physical_page_size: int) -> torch.Tensor:
+def _bounded_v2p_apply(
+    vals: torch.Tensor, v2p, physical_page_size: int
+) -> torch.Tensor:
     """Reference for `_physical_token_ids`: unmapped/out-of-range -> 0."""
     if v2p is None:
         return vals
@@ -609,12 +611,12 @@ class TestDSADecodeMetadataBoundedPageStep(CustomTestCase):
         # permutation so an unapplied translation can never compare equal.
         num_v_pages = max(
             1,
-            triton.cdiv(
-                int(req_to_token.max().item()) + 1, physical_page_size
-            ),
+            triton.cdiv(int(req_to_token.max().item()) + 1, physical_page_size),
         )
-        v2p = ((torch.arange(num_v_pages, dtype=torch.int64, device=dev) * 7 + 3)
-               % num_v_pages).contiguous()
+        v2p = (
+            (torch.arange(num_v_pages, dtype=torch.int64, device=dev) * 7 + 3)
+            % num_v_pages
+        ).contiguous()
 
         fused_dsa_decode_metadata(
             seq_lens=seq_lens,
@@ -657,9 +659,10 @@ class TestDSADecodeMetadataBoundedPageStep(CustomTestCase):
             tok = req_to_token[:bs, :width].gather(
                 1, cols.clamp(max=width - 1).expand(bs, -1)
             )
-            expected_real = _bounded_v2p_apply(
-                tok.to(torch.int32), v2p, physical_page_size
-            ) // physical_page_size
+            expected_real = (
+                _bounded_v2p_apply(tok.to(torch.int32), v2p, physical_page_size)
+                // physical_page_size
+            )
             _assert_equal(
                 real_page_table[live_pages],
                 expected_real[live_pages],
