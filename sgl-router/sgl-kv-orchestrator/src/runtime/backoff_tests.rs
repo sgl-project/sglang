@@ -3,7 +3,8 @@ const READ: &str = "sglang.prefetch";
 fn actor() -> Actor {
     let workers = Box::new(|| vec!["a".into()]);
     let mut a = Actor::new(test_config(), workers, None, Arc::default());
-    let public = json!({"actions":{READ:["1.0"]},"paths":{READ:[["host","gpu"]]}});
+    let public = json!({"actions":{READ:["1.0"],"sglang.pin":["1.0"]},"paths":{READ:[["host","gpu"]]},
+        "pin_protections":[{"tier":"gpu","condition":"eviction_exclusion"}]});
     let owner = a.owners.entry("a".into()).or_default();
     owner.caps = Some(crate::client::tests::caps(public));
     owner.available = true;
@@ -72,4 +73,24 @@ fn active_discovery_and_idle_owner_replacement() {
     reply(&mut a, "completed", "");
     a.discover("new", tick);
     assert!(!a.owners.contains_key("a"));
+}
+
+#[test]
+fn route_change_requests_release_of_previous_workers_pin() {
+    let mut a = actor();
+    let pin = json!({"kind":"submit","session_id":"s","incarnation":"i","message_id":"pin",
+        "action":"sglang.pin","mode":"acquire","claim_id":"c","revision":1,"ttl_seconds":10,
+        "target":{"kind":"request","request_id":"1","request_incarnation":"i"}});
+    a.apply(&pin).unwrap();
+    let id = a.intents.keys().find(|id| id.id == "pin").unwrap().clone();
+    let job = &mut a.intents.get_mut(&id).unwrap().jobs[0];
+    job.claim = json!({"active":true,"revision":1}).into();
+    job.receipt =
+        json!({"ref":{"message_id":job.id},"update":{"status":"completed","quiescent":true}})
+            .into();
+
+    a.changed_route(&id.task, "a", Instant::now());
+    assert!(!a.intents[&id].jobs[0].cancel_requested);
+    a.changed_route(&id.task, "b", Instant::now());
+    assert!(a.intents[&id].jobs[0].cancel_requested);
 }

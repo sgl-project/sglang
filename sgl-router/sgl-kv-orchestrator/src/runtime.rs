@@ -646,7 +646,10 @@ impl Actor {
         for (id, intent) in &mut self.intents {
             if &id.task == task {
                 for job in &mut intent.jobs {
-                    if job.action == "sglang.prefetch" && job.url != worker && !job.done() {
+                    if matches!(job.action.as_str(), "sglang.prefetch" | "sglang.pin")
+                        && job.url != worker
+                        && !job.done()
+                    {
                         job.cancel_requested = true;
                     }
                 }

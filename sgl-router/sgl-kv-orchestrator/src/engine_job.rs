@@ -167,7 +167,7 @@ impl Job {
             } else if reply.get("update").is_some() {
                 self.update(&context, &json!({"results":[reply]}))?;
             }
-            if self.claim_id().is_none() || !self.terminal() {
+            if self.stopped || self.claim_id().is_none() || !self.terminal() {
                 return Ok(());
             }
         }
@@ -183,6 +183,9 @@ impl Job {
             let command = json!({"kind":"query", "context":context, "message_id":self.message().0, "include_claim_id":claim_id});
             let mut reply = client.command(&self.url, &command).await?;
             self.update(&context, &reply)?;
+            if self.stopped {
+                return Ok(());
+            }
             reply.as_object_mut().and_then(|r| r.remove("claim"))
         };
         let claim = match included {
@@ -297,7 +300,48 @@ impl Job {
         }) {
             self.released_revision = Some(revision);
             self.claim = Arc::new(self.receipt["public_result"]["claim"].clone());
+        } else if self.claim_id().is_some()
+            && self.message().1["mode"] != "release"
+            && self.claim.is_null()
+            && reply["claim"].is_null()
+            && self.terminal()
+            && matches!(
+                (
+                    self.receipt["update"]["status"].as_str(),
+                    self.receipt["update"]["code"].as_str()
+                ),
+                (Some("deferred" | "missing" | "unsupported"), _)
+                    | (Some("rejected"), Some("capacity" | "queue_pressure"))
+            )
+        {
+            self.stopped = true;
+            self.claim_observed = true;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_pin_finishes_without_a_claim_lookup() {
+        let caps = crate::client::tests::caps(json!({}));
+        let context = caps.context("router");
+        let mut job = Job::new(
+            "pin".into(),
+            "a".into(),
+            caps,
+            "sglang.pin".into(),
+            json!({"mode":"acquire","claim_id":"c","revision":1}),
+            Instant::now(),
+        );
+        let reply = json!({"results":[{"ref":{"context":context,"action_id":"transfer",
+            "message_id":"pin","operation_id":"op"},"sequence":1,
+            "update":{"status":"deferred","code":"queue_pressure","quiescent":true}}]});
+        job.update(&context, &reply).unwrap();
+        assert!(job.done());
+        assert!(!job.needs_poll());
     }
 }
