@@ -90,6 +90,11 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
     config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
     if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
         raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
+    if config.lookup == EngramLookup.PEER_READ and cfg.enable_memory_saver:
+        raise ValueError(
+            "--engram-config: lookup 'peer_read' is incompatible with "
+            "--enable-memory-saver (CUDA VMM peer shards cannot be paused)."
+        )
     if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
         cfg.attn_dp_size <= 1 or not get_platform().is_cuda
     ):
