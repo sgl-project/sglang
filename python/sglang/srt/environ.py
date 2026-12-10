@@ -893,6 +893,7 @@ class Envs:
     # Enable on both P and D with the same --sampling-mask-max-tokens value.
     SGLANG_ENABLE_DISAGG_SAMPLING_MASK = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT = EnvInt(300)
+    SGLANG_DISAGGREGATION_BOOTSTRAP_LISTEN_BACKLOG = EnvInt(4096)
     SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT = EnvInt(1)
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
@@ -2046,10 +2047,6 @@ class Envs:
     SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
-    # Capture the DFLASH aux append (draft KV) as CUDA graphs.
-    SGLANG_OPT_DFLASH_AUX_GRAPH = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
-    )
     # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
     SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
@@ -2666,6 +2663,9 @@ class Envs:
     SGLANG_ROCM_MUSE_EXTEND_SWA_GLUON = EnvBool(True)
     # Full-layer FP8 extend on the FlyDSL kernel; =0 keeps the Gluon kernel there.
     SGLANG_ROCM_MUSE_EXTEND_FLYDSL = EnvBool(True)
+    # gfx1250: FP8 extend (full and sliding layers) on the Triton port of the Gluon kernel; =0 keeps aiter's
+    # unified 2D kernel.
+    SGLANG_ROCM_MUSE_GFX1250_EXTEND = EnvBool(True)
     # gfx1250: prefix-free FP8 extends (full and sliding layers) on the FlyDSL m32x8 kernel over this step's K/V
     # gathered from the cache; =0 keeps the Triton kernel.
     SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY = EnvBool(True)
