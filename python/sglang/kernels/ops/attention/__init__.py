@@ -802,6 +802,26 @@ for _mod, _fn, _desc in _MUSE_SPARK_GFX950_KERNELS:
     )
 del _mod, _fn, _desc
 
+# Muse Spark on gfx950 (MI355X): TLX kernels of the same backends, each under the op of the
+# Triton kernel whose arguments and results it shares.
+for _op, _target in (
+    (
+        "qkv_proj_qk_norm_rope_cache",
+        "qkv_proj_qk_norm_rope_cache_fused:qkv_proj_qk_norm_rope_cache_fused_tlx",
+    ),
+    ("gqa_verify_splitkv_2kv", "muse_verify_tlx:muse_verify_tlx"),
+    ("muse_extend_attention", "muse_extend_tlx:muse_extend_attention_tlx"),
+):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_op}",
+            backend=KernelBackend.TLX,
+            target=f"sglang.kernels.ops.attention.{_target}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
+del _op, _target
+
 # Muse Spark on gfx950 (MI355X): FlyDSL kernels of the same backends.
 _MUSE_SPARK_GFX950_FLYDSL_KERNELS = [
     (

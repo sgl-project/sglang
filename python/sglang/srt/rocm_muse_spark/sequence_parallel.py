@@ -141,12 +141,10 @@ def sp_gather(shard: torch.Tensor, rows: int, push: bool = False) -> torch.Tenso
     ):
         staged = _symmetric_empty(shard.shape, shard)
         if _tlx_ws.offset(staged) is not None:
-            from sglang.kernels.ops.communication.tlx_collectives_all_gather import (
-                all_gather,
-            )
+            from sglang.kernels.ops.communication import tlx as tlx_comm
 
             staged.copy_(shard)
-            all_gather(staged, _tlx_ws, out)
+            tlx_comm.all_gather(staged, _tlx_ws, out)
             return out[:rows]
     group.all_gather_into_tensor(out, shard)
     return out[:rows]
@@ -271,12 +269,10 @@ def sp_reduce_scatter(
         # The expert output staged into the TLX workspace (one local copy) for the pulled reduce-scatter.
         staged = _symmetric_empty(full.shape, full)
         if _tlx_ws.offset(staged) is not None:
-            from sglang.kernels.ops.communication.tlx_collectives_reduce_scatter import (
-                reduce_scatter,
-            )
+            from sglang.kernels.ops.communication import tlx as tlx_comm
 
             staged.copy_(full)
-            reduce_scatter(staged, _tlx_ws, out)
+            tlx_comm.reduce_scatter(staged, _tlx_ws, out)
             return out
     group.reduce_scatter_tensor(out, full.contiguous())
     return out
@@ -683,13 +679,11 @@ def _make_tlx_workspace() -> None:
     inside a forward or a graph capture."""
     global _tlx_ws
     if _TLX_SP and _tlx_ws is None and torch.version.hip:
-        from sglang.kernels.ops.communication.tlx_collectives_all_reduce import (
-            Workspace,
-        )
+        from sglang.kernels.ops.communication import tlx as tlx_comm
 
         group = get_parallel().tp_group
-        # Workspace counts BF16 elements: 2**19 per MB of input.
-        _tlx_ws = Workspace(
+        # The workspace counts BF16 elements: 2**19 per MB of input.
+        _tlx_ws = tlx_comm.make_workspace(
             envs.SGLANG_TLX_SP_WORKSPACE_MB.get() << 19, group.device_group
         )
 
@@ -727,11 +721,9 @@ def _tlx_sendable(x: torch.Tensor) -> bool:
 
 
 def _tlx_all_to_all(x: torch.Tensor, out: torch.Tensor) -> None:
-    from sglang.kernels.ops.communication.tlx_collectives_all_to_all import (
-        all_to_all,
-    )
+    from sglang.kernels.ops.communication import tlx as tlx_comm
 
-    all_to_all(x, _tlx_ws, out)
+    tlx_comm.all_to_all(x, _tlx_ws, out)
 
 
 def _sp_comm_stream() -> torch.cuda.Stream:

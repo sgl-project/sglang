@@ -104,22 +104,7 @@ def _worker(rank, world, port):
     tlx = tlx_ar.CustomAllReduce(group, max_bytes=8 * 1024 * 1024)
 
     def one_stage_zc(x, out):
-        n = x.numel()
-        grid = (min(tlx_ar.ONE_STAGE_PROGRAMS, -(-n // (2 * 64 * tlx_ar.PACK))),)
-        tlx_ar._one_stage_kernel[grid](
-            x,
-            tlx._stages,
-            tlx._sigs,
-            tlx._self_sig,
-            tlx._one_ctr,
-            out,
-            tlx.rank,
-            n,
-            STAGE=tlx.max_bytes // 2,
-            NGPUS=tlx.world_size,
-            BLOCK=2 * 64 * tlx_ar.PACK,
-            num_warps=2,
-        )
+        tlx.one_stage(x.numel(), out.view(-1), inp=x.view(-1))
 
     def two_stage_cp(x, out):
         tlx.input_buffer(x.numel()).copy_(x.view(-1))

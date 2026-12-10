@@ -1,6 +1,6 @@
 """TLX one-stage all-reduce for gfx950 tensor-parallel groups (``SGLANG_USE_TLX_ALLREDUCE``).
 
-Runs the vendored ``tlx.ops`` one-stage kernel (``sglang.kernels.ops.communication.tlx_allreduce``) for bf16
+Runs ``sglang.kernels.ops.communication.tlx.all_reduce`` (the vendored ``tlx.ops`` one-stage kernel) for bf16
 messages up to ``SGLANG_TLX_ALLREDUCE_MAX_BYTES``; larger messages stay on aiter's custom all-reduce. Every rank copies
 its input into its own uncached staging bank, passes one per-program barrier and reads the message from every peer's
 bank, so a rank only ever reads its own input: the caller's tensor is passed straight to the kernel, with no copy into
@@ -14,64 +14,38 @@ from typing import Optional
 import torch
 from torch.distributed import ProcessGroup
 
+from sglang.kernels.ops.communication import tlx as tlx_comm
 from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
 
 class TlxAllReduce:
-    def __init__(self, group: ProcessGroup, device: torch.device):
-        from sglang.kernels.ops.communication import tlx_allreduce as kernels
-
-        self._kernels = kernels
+    def __init__(self, group: ProcessGroup):
         self.max_bytes = envs.SGLANG_TLX_ALLREDUCE_MAX_BYTES.get()
         # The staging buffer holds two banks of max_bytes; the vendored class also maps its two-stage buffers.
-        self._comm = kernels.CustomAllReduce(
+        self._state = tlx_comm.make_all_reduce_state(
             group, max_bytes=max(self.max_bytes, 64 * 1024)
         )
-        self.world_size = self._comm.world_size
+        self.world_size = self._state.world_size
         self.disabled = False
 
     @staticmethod
     def supported(world_size: int, device: torch.device) -> bool:
         props = torch.cuda.get_device_properties(device)
-        return world_size in (2, 4, 8) and "gfx950" in props.gcnArchName
+        return (
+            world_size in tlx_comm.ALL_REDUCE_WORLD_SIZES
+            and "gfx950" in props.gcnArchName
+        )
 
     def should_all_reduce(self, inp: torch.Tensor) -> bool:
-        n = inp.numel()
-        return (
-            not self.disabled
-            and inp.dtype == torch.bfloat16
-            and inp.is_contiguous()
-            and n % self._kernels.PACK == 0
-            and 0 < n * 2 <= self.max_bytes
-        )
+        return not self.disabled and tlx_comm.all_reduce_supported(inp, self.max_bytes)
 
     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
-        k = self._kernels
-        comm = self._comm
-        n = inp.numel()
-        out = torch.empty_like(inp)
-        block = 2 * 64 * k.PACK
-        grid = (min(k.ONE_STAGE_PROGRAMS, -(-n // block)),)
-        k._one_stage_kernel[grid](
-            inp,
-            comm._stages,
-            comm._sigs,
-            comm._self_sig,
-            comm._one_ctr,
-            out,
-            comm.rank,
-            n,
-            STAGE=comm.max_bytes // 2,
-            NGPUS=comm.world_size,
-            BLOCK=block,
-            num_warps=2,
-        )
-        return out
+        return tlx_comm.all_reduce(self._state, inp)
 
     def close(self):
-        self._comm.close()
+        self._state.close()
 
 
 def maybe_create_tlx_all_reduce(
@@ -82,7 +56,7 @@ def maybe_create_tlx_all_reduce(
     ):
         return None
     try:
-        comm = TlxAllReduce(group, device)
+        comm = TlxAllReduce(group)
     except Exception as e:  # noqa: BLE001  (no TLX all-reduce: aiter / NCCL stay in charge)
         logger.warning(f"[AR] TLX all-reduce setup failed, using aiter: {e}")
         return None

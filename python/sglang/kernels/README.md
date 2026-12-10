@@ -200,7 +200,7 @@ the header and the import edits listed here, and update its commit.
 | `layernorm/tlx_norm_residual_norm.py` | `kernels/fused/norm_residual_norm/gfx950.py` | `87abb3f5a` | none |
 | `attention/tlx_qk_norm_rope_kv_cache.py` | `kernels/fused/qk_norm_rope_kv_cache/gfx950.py` | `87abb3f5a` | none |
 | `moe/tlx_moe.py` | `kernels/moe/gfx950.py` | `2e8256a9b` | `_register_matmul_core` from `gemm/tlx_mm.py` |
-| `communication/tlx_allreduce.py` | `kernels/allreduce/gfx950.py` | `cd4203881` | `DevicePtr`, `IpcBuffer` and the allocation flags from `communication/tlx_allreduce_ipc.py` |
+| `communication/tlx_allreduce.py` | `kernels/allreduce/gfx950.py` | `cd4203881` | `DevicePtr`, `IpcBuffer` and the allocation flags from `communication/tlx_allreduce_ipc.py`; `one_stage` takes an optional `inp` read in place of the registered input, so `communication/tlx.py` reduces the caller's tensor without a copy |
 | `communication/tlx_allreduce_ipc.py` | `kernels/allreduce/_ipc.py` | `cd4203881` | none |
 | `attention/tlx_paged_attn_decode.py` | `kernels/paged_attn/gfx950_decode.py` | `3f8e042fe` | none |
 | `attention/tlx_paged_attn_prefill.py` | `kernels/paged_attn/gfx950_prefill.py` | `3f8e042fe` | none |

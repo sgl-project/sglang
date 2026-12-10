@@ -229,22 +229,31 @@ class CustomAllReduce:
             self.two_stage(n, out.view(-1))
         return out
 
-    def one_stage(self, n: int, out: torch.Tensor, *, max_blocks: int = ONE_STAGE_PROGRAMS):
-        """All-reduce the first ``n`` elements of every rank's input buffer into ``out``."""
+    def one_stage(self, n: int, out: torch.Tensor, *, max_blocks: int = ONE_STAGE_PROGRAMS,
+                  inp: torch.Tensor | None = None):
+        """All-reduce the first ``n`` elements of every rank's input buffer into ``out``.
+
+        ``inp``, if given, is read instead of this rank's input buffer, with no copy: the kernel stages its own rank's
+        input and peers only read the staging banks, so ``inp`` may be any contiguous bf16 tensor, even ``out``."""
         if n % PACK != 0 or n * 2 > self.max_bytes:
             raise ValueError("one_stage expects numel % 8 == 0 and fits max_bytes")
         if out.dtype != torch.bfloat16 or out.numel() < n or not out.is_contiguous():
             raise ValueError("one_stage needs a contiguous bf16 out holding at least n elements")
-        out_ptr, in_ptr = out.data_ptr(), self._input.ptrs[self.rank]
-        if out_ptr < in_ptr + n * 2 and in_ptr < out_ptr + n * 2:
-            raise ValueError("one_stage cannot write into this rank's input buffer: "
-                             "peers may still be reading it")
+        if inp is not None:
+            if inp.dtype != torch.bfloat16 or inp.numel() < n or not inp.is_contiguous():
+                raise ValueError("one_stage needs a contiguous bf16 inp holding at least n elements")
+        else:
+            out_ptr, in_ptr = out.data_ptr(), self._input.ptrs[self.rank]
+            if out_ptr < in_ptr + n * 2 and in_ptr < out_ptr + n * 2:
+                raise ValueError("one_stage cannot write into this rank's input buffer: "
+                                 "peers may still be reading it")
+            inp = self._input.local_tensor(n, torch.bfloat16)
         if not 1 <= max_blocks <= ONE_STAGE_PROGRAMS:
             raise ValueError(f"one_stage supports 1 to {ONE_STAGE_PROGRAMS} programs; got {max_blocks}")
         # Every launched program advances its own counter, and every rank launches the same grid on a given
         # call, so same-pid barriers and bank alternation stay in step. Two waves per program.
         grid = (min(max_blocks, triton.cdiv(n, 2 * 64 * PACK)), )
-        _one_stage_kernel[grid](self._input.local_tensor(n, torch.bfloat16), self._stages, self._sigs, self._self_sig,
+        _one_stage_kernel[grid](inp, self._stages, self._sigs, self._self_sig,
                                 self._one_ctr, out, self.rank, n, STAGE=self.max_bytes // 2, NGPUS=self.world_size,
                                 BLOCK=2 * 64 * PACK, num_warps=2)
 

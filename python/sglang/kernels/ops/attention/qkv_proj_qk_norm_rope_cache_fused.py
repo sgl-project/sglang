@@ -318,3 +318,8 @@ def qkv_proj_qk_norm_rope_cache_fused(
         matrix_instr_nonkdim=16,
     )
     return qo, ko, vo, go
+
+
+def qkv_proj_qk_norm_rope_cache_fused_tlx(*args, **kwargs):
+    """``qkv_proj_qk_norm_rope_cache_fused`` on the TLX split-K main loop (needs uTLX or fbtriton)."""
+    return qkv_proj_qk_norm_rope_cache_fused(*args, use_tlx=True, **kwargs)
