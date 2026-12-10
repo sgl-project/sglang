@@ -393,6 +393,10 @@ def swiglu_clamped(y: torch.Tensor, limit: float):
         fused = try_npu_clipped_swiglu(y, limit)
         if fused is not None:
             return fused
+        gate, up = y.float().chunk(2, dim=-1)
+        gate = gate.clamp(max=limit)
+        up = up.clamp(min=-limit, max=limit)
+        return (F.silu(gate) * up).to(y.dtype)
     gate, up = torch.chunk(y, 2, dim=-1)
     gate = torch.clamp(gate, max=limit)
     up = torch.clamp(up, min=-limit, max=limit)

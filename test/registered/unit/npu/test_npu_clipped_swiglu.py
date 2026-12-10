@@ -29,12 +29,6 @@ def _ref_clipped_swiglu(x: torch.Tensor, limit: float) -> torch.Tensor:
     return (F.silu(gate) * up).to(x.dtype)
 
 
-def _ref_vit_swiglu_clamped(y: torch.Tensor, limit: float) -> torch.Tensor:
-    gate, up = torch.chunk(y, 2, dim=-1)
-    gate = torch.clamp(gate, max=limit)
-    up = torch.clamp(up, min=-limit, max=limit)
-    return F.silu(gate) * up
-
 
 class _FakeNpuTensor(torch.Tensor):
     """Minimal CPU-backed tensor subclass reporting device.type == 'npu'."""
@@ -115,7 +109,7 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
         self.assertTrue(
             torch.equal(
                 out_zero.as_subclass(torch.Tensor),
-                _ref_vit_swiglu_clamped(raw_bf16, 0.0),
+                _ref_clipped_swiglu(raw_bf16, 0.0),
             )
         )
 
@@ -163,7 +157,7 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
                 self.assertTrue(
                     torch.equal(
                         vit_out.as_subclass(torch.Tensor),
-                        _ref_vit_swiglu_clamped(raw, 7.0),
+                        _ref_clipped_swiglu(raw, 7.0),
                     )
                 )
 
@@ -373,7 +367,7 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
         self.assertIsNone(scale)
         self.assertTrue(torch.equal(out, _ref_clipped_swiglu(raw, limit=7.0)))
 
-    def test_glm5_vit_swiglu_clamped_npu_dispatch(self):
+    def test_glm5_vit_swiglu_clamped_npu_dispatch_and_fallback_parity(self):
         from sglang.srt.models.glm5_next import swiglu_clamped as _swiglu_clamped
 
         swiglu_clamped = getattr(_swiglu_clamped, "__wrapped__", _swiglu_clamped)
@@ -385,14 +379,28 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
             captured["args"] = (alpha, limit, bias, interleaved)
             return _ref_clipped_swiglu(x.as_subclass(torch.Tensor), limit=limit)
 
+        # Fixed BF16 case (gate=-1, up=3.5, limit=7) where BF16-intermediate
+        # SiLU rounding (-0.9453125) differs from FP32-intermediate (-0.94140625).
+        fixed = torch.tensor([[-1.0, 3.5]], dtype=torch.bfloat16)
+        expected_fixed = torch.tensor([[-0.94140625]], dtype=torch.bfloat16)
         raw = torch.randn((4, 16), dtype=torch.bfloat16) * 5.0
-        fake_ops = SimpleNamespace(npu_clipped_swiglu=fake_clipped_swiglu)
 
+        fake_ops = SimpleNamespace(npu_clipped_swiglu=fake_clipped_swiglu)
         with patch.object(torch.ops, "npu", fake_ops, create=True):
-            out = swiglu_clamped(_FakeNpuTensor(raw), 7.0)
+            out_fused = swiglu_clamped(_FakeNpuTensor(raw), 7.0)
+            fixed_fused = swiglu_clamped(_FakeNpuTensor(fixed), 7.0)
+
+        with patch.object(torch.ops, "npu", SimpleNamespace(), create=True):
+            out_fallback = swiglu_clamped(_FakeNpuTensor(raw), 7.0)
+            fixed_fallback = swiglu_clamped(_FakeNpuTensor(fixed), 7.0)
 
         self.assertEqual(captured["args"], (1.0, 7.0, 0.0, False))
-        self.assertTrue(torch.equal(out, _ref_clipped_swiglu(raw, limit=7.0)))
+        self.assertTrue(torch.equal(out_fused, _ref_clipped_swiglu(raw, limit=7.0)))
+        self.assertTrue(torch.equal(out_fallback.as_subclass(torch.Tensor), out_fused))
+        self.assertTrue(torch.equal(fixed_fused, expected_fixed))
+        self.assertTrue(
+            torch.equal(fixed_fallback.as_subclass(torch.Tensor), expected_fixed)
+        )
 
 
 if __name__ == "__main__":
