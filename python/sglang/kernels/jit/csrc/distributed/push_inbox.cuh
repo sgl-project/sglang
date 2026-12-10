@@ -285,17 +285,45 @@ inline constexpr uint32_t kGatherEmpty = 0x80000001u;
 /// real marker word costs no extra trip; above, the extra loads cost bandwidth.
 inline constexpr uint32_t kGatherBatchMaskPacks = 128u * 1024;
 
-template <uint32_t kWorldSize, uint32_t kBlock, bool kBatchMasks, typename... Ptrs>
+/// kPairForward (partition pairs, rank 2g + h = partition h of accelerator g):
+/// a rank pushes its pack to its sibling and to partition h of every other
+/// accelerator, which forward it to their siblings, so each piece enters every
+/// other accelerator once instead of twice; the forward costs a hop on the
+/// pair link.
+/// kSplit: the grid holds kGatherRoles<kPairForward> copies of the blocks, one a
+/// role: senders (push this rank's packs), then receivers (poll and store), and
+/// with kPairForward forwarders (poll the same partition of the other
+/// accelerators, forward to the sibling) before the pair receivers (poll the
+/// sibling and its forwards). A load waits for the acknowledgements of the
+/// stores its own wave issued before it, so a sender wave never loads after its
+/// pushes and a receiver wave never stores to a peer before it polls. Waves of a
+/// role only wait on waves of earlier roles, which the dispatcher starts first.
+/// Each role counts its own rounds, `rounds` + role x (slot / kInboxWave); the
+/// combined kernel (!kSplit) moves every role's count, so the two forms can
+/// alternate. The last role re-arms.
+template <bool kPairForward>
+inline constexpr uint32_t kGatherRoles = kPairForward ? 3 : 2;
+inline constexpr uint32_t kGatherMaxRoles = 3;
+
+template <uint32_t kWorldSize, uint32_t kBlock, bool kBatchMasks, bool kPairForward, bool kSplit, typename... Ptrs>
 __global__ __launch_bounds__(kBlock, 1) void all_gather_inbox_kernel(
     const void* __restrict__ input, void* __restrict__ output, uint32_t num_vecs, SGL_INBOX_PARAMS) {
   using namespace device;
   using pack_t = AlignedVector<uint32_t, 4>;
+  static_assert(!kPairForward || (kWorldSize % 2 == 0 && kWorldSize >= 4), "pair forwarding needs 2+ partition pairs");
   constexpr uint32_t kMaskSet = 1u << 4;
-  const uint32_t vid = blockIdx.x * kBlock + threadIdx.x;
+  constexpr uint32_t kRoles = kSplit ? kGatherRoles<kPairForward> : 1;
+  // the role is uniform over a block: blocks [role x per_role, (role + 1) x per_role)
+  const uint32_t per_role = gridDim.x / kRoles;
+  const uint32_t role = kSplit ? blockIdx.x / per_role : 0;
+  const uint32_t vid = (blockIdx.x - role * per_role) * kBlock + threadIdx.x;
   const uint32_t wave = __builtin_amdgcn_readfirstlane(vid / kInboxWave);
   if (wave * kInboxWave >= num_vecs) return;
   const InboxTable<kWorldSize> tab{rank, w...};
-  const uint32_t round = rounds[wave];
+  const uint32_t role_rounds = slot / kInboxWave;
+  const uint32_t round = rounds[role * role_rounds + wave];
+  const bool sends = !kSplit || role == 0;
+  const bool last_role = !kSplit || role == kRoles - 1;
   const uint32_t rearm = (round + 2) % kInboxBuffers;
   const bool live = vid < num_vecs;
   const uint64_t escape_offset = static_cast<uint64_t>(kInboxBuffers * kWorldSize) * slot * sizeof(pack_t);
@@ -310,96 +338,174 @@ __global__ __launch_bounds__(kBlock, 1) void all_gather_inbox_kernel(
   };
   const auto out = static_cast<pack_t*>(output);
 
-  pack_t v;
-  v[0] = v[1] = v[2] = v[3] = 0;
-  if (live) v = static_cast<const pack_t*>(input)[vid];
-  uint32_t mask = 0;
+  if (sends) {
+    pack_t v;
+    v[0] = v[1] = v[2] = v[3] = 0;
+    if (live) v = static_cast<const pack_t*>(input)[vid];
+    uint32_t mask = 0;
 #pragma unroll
-  for (uint32_t w = 0; w < 4; ++w) {
-    mask |= (v[w] == kGatherEmpty ? 1u : 0u) << w;
-  }
-#pragma unroll
-  for (uint32_t i = 0; i < kWorldSize; ++i) {
-    if (i != rank && live) {
-      ptx::st_relaxed_16B(v, pack_ptr(tab.w[i], round, rank), 0);
-      if (mask) {
-        __hip_atomic_store(
-            escape_ptr(tab.w[i], round, rank), mask | kMaskSet, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-      }
+    for (uint32_t w = 0; w < 4; ++w) {
+      mask |= (v[w] == kGatherEmpty ? 1u : 0u) << w;
     }
-  }
-  if (live) out[rank * num_vecs + vid] = v;
-
-  // peers only, (rank + k) % kWorldSize for k = 1 .. kWorldSize - 1, picked by
-  // select so the loads stay in one batch
-  constexpr uint32_t kPeers = kWorldSize - 1;
-  uint32_t peer[kPeers];
 #pragma unroll
-  for (uint32_t k = 0; k < kPeers; ++k) {
-    const uint32_t p = rank + k + 1;
-    peer[k] = p >= kWorldSize ? p - kWorldSize : p;
-  }
-  pack_t got[kPeers];
-  uint32_t escape[kPeers] = {};
-  bool pending;
-  uint32_t spins = 0;
-  do {
-#pragma unroll
-    for (uint32_t k = 0; k < kPeers; ++k) {
-      inbox_detail::ld_poll_16B(got[k], pack_ptr(tab.own, round, peer[k]), 0);
-      if constexpr (kBatchMasks) {
-        escape[k] = __hip_atomic_load(escape_ptr(tab.own, round, peer[k]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-      }
-    }
-    __builtin_amdgcn_sched_barrier(0);
-    uint32_t markers[kPeers];
-    bool read_mask = false;
-#pragma unroll
-    for (uint32_t k = 0; k < kPeers; ++k) {
-      uint32_t z = 0;
-#pragma unroll
-      for (uint32_t w = 0; w < 4; ++w) {
-        z |= (got[k][w] == kGatherEmpty ? 1u : 0u) << w;
-      }
-      markers[k] = live ? z & ~escape[k] : 0u;
-      // an all-marker pack has most likely not landed yet: its mask is read only
-      // after a few polls, so data without marker words reads none
-      read_mask |= (markers[k] != 0) & ((markers[k] != 0xfu) | (spins >= kGatherMaskSpins));
-    }
-    if (!kBatchMasks && read_mask) {
-#pragma unroll
-      for (uint32_t k = 0; k < kPeers; ++k) {
-        if (markers[k]) {
-          escape[k] =
-              __hip_atomic_load(escape_ptr(tab.own, round, peer[k]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      // with kPairForward, only the sibling and the same partition of the other
+      // accelerators; their siblings get it forwarded
+      const bool to = i != rank && (!kPairForward || ((i ^ rank) & 1u) == 0 || i == (rank ^ 1u));
+      if (to && live) {
+        ptx::st_relaxed_16B(v, pack_ptr(tab.w[i], round, rank), 0);
+        if (mask) {
+          __hip_atomic_store(
+              escape_ptr(tab.w[i], round, rank), mask | kMaskSet, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         }
       }
     }
-    pending = false;
+    if (live) out[rank * num_vecs + vid] = v;
+  }
+
+  // polls this rank's slots from the ranks in `src` until none is pending, in
+  // one batch of loads a spin; the peers are picked by select so the loads stay
+  // in one batch
+  const auto poll = [&]<uint32_t kN>(const uint32_t (&src)[kN], pack_t(&got)[kN], uint32_t (&escape)[kN]) {
+    bool pending;
+    uint32_t spins = 0;
+    do {
 #pragma unroll
-    for (uint32_t k = 0; k < kPeers; ++k) {
-      pending |= (markers[k] & ~escape[k]) != 0;
-    }
-    ++spins;
-  } while (pending);
-  if (live) {
-#pragma unroll
-    for (uint32_t k = 0; k < kPeers; ++k) {
-      out[peer[k] * num_vecs + vid] = got[k];
-      if (escape[k]) {
-        __hip_atomic_store(escape_ptr(tab.own, round, peer[k]), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      for (uint32_t k = 0; k < kN; ++k) {
+        inbox_detail::ld_poll_16B(got[k], pack_ptr(tab.own, round, src[k]), 0);
+        if constexpr (kBatchMasks) {
+          escape[k] =
+              __hip_atomic_load(escape_ptr(tab.own, round, src[k]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
       }
+      __builtin_amdgcn_sched_barrier(0);
+      uint32_t markers[kN];
+      bool read_mask = false;
+#pragma unroll
+      for (uint32_t k = 0; k < kN; ++k) {
+        uint32_t z = 0;
+#pragma unroll
+        for (uint32_t w = 0; w < 4; ++w) {
+          z |= (got[k][w] == kGatherEmpty ? 1u : 0u) << w;
+        }
+        markers[k] = live ? z & ~escape[k] : 0u;
+        // an all-marker pack has most likely not landed yet: its mask is read only
+        // after a few polls, so data without marker words reads none
+        read_mask |= (markers[k] != 0) & ((markers[k] != 0xfu) | (spins >= kGatherMaskSpins));
+      }
+      if (!kBatchMasks && read_mask) {
+#pragma unroll
+        for (uint32_t k = 0; k < kN; ++k) {
+          if (markers[k]) {
+            escape[k] =
+                __hip_atomic_load(escape_ptr(tab.own, round, src[k]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+          }
+        }
+      }
+      pending = false;
+#pragma unroll
+      for (uint32_t k = 0; k < kN; ++k) {
+        pending |= (markers[k] & ~escape[k]) != 0;
+      }
+      ++spins;
+    } while (pending);
+  };
+  // stores what `poll` collected and frees the escape words it read
+  const auto finish = [&]<uint32_t kN>(
+                          const uint32_t (&src)[kN], const pack_t(&got)[kN], const uint32_t (&escape)[kN]) {
+    if (live) {
+#pragma unroll
+      for (uint32_t k = 0; k < kN; ++k) {
+        out[src[k] * num_vecs + vid] = got[k];
+        if (escape[k]) {
+          __hip_atomic_store(escape_ptr(tab.own, round, src[k]), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+      }
+    }
+  };
+  const auto wrap = [](uint32_t p) { return p >= kWorldSize ? p - kWorldSize : p; };
+
+  if constexpr (!kPairForward) {
+    if (!kSplit || role == 1) {
+      // every peer, (rank + k) % kWorldSize for k = 1 .. kWorldSize - 1
+      constexpr uint32_t kPeers = kWorldSize - 1;
+      uint32_t peer[kPeers];
+#pragma unroll
+      for (uint32_t k = 0; k < kPeers; ++k) {
+        peer[k] = wrap(rank + k + 1);
+      }
+      pack_t got[kPeers];
+      uint32_t escape[kPeers] = {};
+      poll(peer, got, escape);
+      finish(peer, got, escape);
+    }
+  } else {
+    // first the same partition of every other accelerator, which pushed here;
+    // those packs go on to the sibling, in the slots their owners would fill, so
+    // each slot keeps one writer. The sibling forwards the other half's the same
+    // way, so a thread waits on its sibling's forwards only after making its own.
+    const uint32_t sibling = rank ^ 1u;
+    if (!kSplit || role == 1) {
+      constexpr uint32_t kCross = kWorldSize / 2 - 1;
+      uint32_t cross[kCross];
+#pragma unroll
+      for (uint32_t k = 0; k < kCross; ++k) {
+        cross[k] = wrap(rank + 2 * (k + 1));
+      }
+      pack_t got_x[kCross];
+      uint32_t escape_x[kCross] = {};
+      poll(cross, got_x, escape_x);
+      uint8_t* sib = tab.w[0];
+#pragma unroll
+      for (uint32_t i = 1; i < kWorldSize; ++i) {
+        sib = i == sibling ? tab.w[i] : sib;
+      }
+      if (live) {
+#pragma unroll
+        for (uint32_t k = 0; k < kCross; ++k) {
+          ptx::st_relaxed_16B(got_x[k], pack_ptr(sib, round, cross[k]), 0);
+          if (escape_x[k]) {
+            __hip_atomic_store(
+                escape_ptr(sib, round, cross[k]), escape_x[k], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+          }
+        }
+      }
+      finish(cross, got_x, escape_x);
+    }
+    if (!kSplit || role == 2) {
+      // then the sibling's own pack and the other half's, forwarded by the sibling
+      constexpr uint32_t kPair = kWorldSize / 2;
+      uint32_t pair[kPair];
+#pragma unroll
+      for (uint32_t k = 0; k < kPair; ++k) {
+        pair[k] = wrap(sibling + 2 * k);
+      }
+      pack_t got_p[kPair];
+      uint32_t escape_p[kPair] = {};
+      poll(pair, got_p, escape_p);
+      finish(pair, got_p, escape_p);
     }
   }
 
-  // every lane of a running wave re-arms its previous buffer, whatever the size of this call
-  pack_t empty;
-  empty[0] = empty[1] = empty[2] = empty[3] = kGatherEmpty;
+  // every lane of a running wave of the last role re-arms its previous buffer,
+  // whatever the size of this call
+  if (last_role) {
+    pack_t empty;
+    empty[0] = empty[1] = empty[2] = empty[3] = kGatherEmpty;
 #pragma unroll
-  for (uint32_t i = 0; i < kWorldSize; ++i) {
-    if (i != rank) ptx::st_relaxed_16B(empty, pack_ptr(tab.own, rearm, i), 0);
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      if (i != rank) ptx::st_relaxed_16B(empty, pack_ptr(tab.own, rearm, i), 0);
+    }
   }
-  if (threadIdx.x % kInboxWave == 0) rounds[wave] = (round + 1) % kInboxBuffers;
+  // a role moves its own round count; the last role also those of the roles this
+  // form lacks (the combined kernel: every role's), so every form reads the same
+  if (threadIdx.x % kInboxWave == 0) {
+    const uint32_t next = (round + 1) % kInboxBuffers;
+    const uint32_t top = last_role ? kGatherMaxRoles - 1 : role;
+    for (uint32_t r = role; r <= top; ++r) {
+      rounds[r * role_rounds + wave] = next;
+    }
+  }
 }
 
 #undef SGL_INBOX_PARAMS

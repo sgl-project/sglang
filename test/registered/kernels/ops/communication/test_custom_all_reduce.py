@@ -602,7 +602,7 @@ def _gather_words(n: int, device: torch.device) -> torch.Tensor:
 @_GFX1250_ONLY
 @pytest.mark.parametrize("use_graph", USE_GRAPH_OPTIONS)
 @pytest.mark.parametrize("dtype", TEST_DTYPES)
-@pytest.mark.parametrize("nbytes", [16, 4096, 768 * 1024, 3 << 19, 3 << 20])
+@pytest.mark.parametrize("nbytes", [16, 4096, 96 * 1024, 768 * 1024, 3 << 19, 3 << 20])
 @torch.inference_mode()
 def test_all_gather(nbytes: int, dtype: torch.dtype, use_graph: bool) -> None:
     """gfx1250 all-gather (SPX, partition pairs), byte for byte: callers send

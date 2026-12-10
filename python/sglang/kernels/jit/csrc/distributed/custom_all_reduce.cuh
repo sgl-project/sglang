@@ -594,17 +594,22 @@ struct AllReduceKernel {
 
 #ifdef USE_ROCM
   /// All-gather along dim 0 into `out` over the gather inbox (push_inbox.cuh):
-  /// `inbox` holds every rank's gather inbox, `slot` the packs of a slot.
+  /// `inbox` holds every rank's gather inbox, `slot` the packs of a slot;
+  /// `pair_forward` forwards through the partition pairs (ranks 2g, 2g + 1 on
+  /// accelerator g, which the caller checked); `split` launches the role-split
+  /// form (senders, [forwarders,] receivers in blocks of their own).
   static void run_all_gather_inbox(
       const Tensor in,
       const Tensor out,
       const Tensor rounds,
       const tvm::ffi::Array<int64_t> inbox,
       int64_t slot,
-      int64_t rank) {
+      int64_t rank,
+      bool pair_forward,
+      bool split) {
     using namespace host;
-    if constexpr (kWorldSize > 8) {
-      CHECK_HOST(false) << "the gather inbox takes at most 8 ranks, got " << kWorldSize;
+    if constexpr (kWorldSize > 16) {
+      CHECK_HOST(false) << "the gather inbox takes at most 16 ranks, got " << kWorldSize;
     } else {
       CHECK_HOST(in.IsContiguous() && out.IsContiguous() && in.device().device_type == kDLGPU);
       CHECK_HOST(static_cast<int64_t>(inbox.size()) == kWorldSize) << inbox.size();
@@ -614,7 +619,9 @@ struct AllReduceKernel {
       CHECK_HOST(reinterpret_cast<intptr_t>(out.data_ptr()) % 16 == 0);
       const auto num_vecs = static_cast<uint32_t>(nbytes / 16);
       CHECK_HOST(num_vecs <= slot && slot % kInboxWave == 0) << num_vecs << " packs exceed a gather slot of " << slot;
-      CHECK_HOST(rounds.numel() * kInboxWave >= slot && is_type<int32_t>(rounds.dtype()));
+      CHECK_HOST(rounds.numel() * kInboxWave >= kGatherMaxRoles * slot && is_type<int32_t>(rounds.dtype()));
+      constexpr bool kCanForward = kWorldSize % 2 == 0 && kWorldSize >= 4;
+      CHECK_HOST(!pair_forward || kCanForward) << "pair forwarding needs 2+ partition pairs, got " << kWorldSize;
       if (num_vecs == 0) return;
       uint8_t* w[kInboxPtrs<kWorldSize>] = {};
       for (uint32_t i = 0; i < kWorldSize; ++i) {
@@ -627,10 +634,20 @@ struct AllReduceKernel {
       const auto s = static_cast<uint32_t>(slot);
       const auto rounds_ptr = static_cast<uint32_t*>(rounds.data_ptr());
       const auto launch = [&]<uint32_t kBlock, std::size_t... I>(std::index_sequence<I...>) {
-        const auto kernel = num_vecs <= kGatherBatchMaskPacks
-                                ? all_gather_inbox_kernel<kWorldSize, kBlock, true, inbox_ptr_t<I>...>
-                                : all_gather_inbox_kernel<kWorldSize, kBlock, false, inbox_ptr_t<I>...>;
-        LaunchKernel(blocks, kBlock, stream)(
+        const auto pick = [&]<bool kForward, bool kSplit>() {
+          return num_vecs <= kGatherBatchMaskPacks
+                     ? all_gather_inbox_kernel<kWorldSize, kBlock, true, kForward, kSplit, inbox_ptr_t<I>...>
+                     : all_gather_inbox_kernel<kWorldSize, kBlock, false, kForward, kSplit, inbox_ptr_t<I>...>;
+        };
+        auto kernel = split ? pick.template operator()<false, true>() : pick.template operator()<false, false>();
+        uint32_t roles = split ? kGatherRoles<false> : 1;
+        if constexpr (kCanForward) {
+          if (pair_forward) {
+            kernel = split ? pick.template operator()<true, true>() : pick.template operator()<true, false>();
+            roles = split ? kGatherRoles<true> : 1;
+          }
+        }
+        LaunchKernel(blocks * roles, kBlock, stream)(
             kernel, in.data_ptr(), out.data_ptr(), num_vecs, rounds_ptr, s, r, w[I]...);
       };
       constexpr auto ptrs = std::make_index_sequence<kInboxPtrs<kWorldSize>>{};

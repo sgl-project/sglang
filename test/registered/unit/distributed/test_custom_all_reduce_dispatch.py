@@ -157,12 +157,70 @@ class TestGfx1250InboxRanges(CustomTestCase):
     """Size-only decisions of the gfx1250 inbox and all-gather (no GPU)."""
 
     @staticmethod
-    def comm(world_size, gather_max=car_v2._GATHER_MAX):
+    def comm(world_size, gather_max=car_v2._GATHER_MAX, gather_min=0, ring_from=0):
         comm = object.__new__(car_v2.CustomAllReduceV2)
         comm.disabled = False
-        comm._inbox = SimpleNamespace(has_gather=True, gather_max=gather_max)
+        comm._inbox = SimpleNamespace(
+            has_gather=True, gather_min=gather_min, gather_max=gather_max
+        )
+        comm._ring_gather_from = ring_from
         comm.world_size = world_size
         return comm
+
+    def test_fabric_all_gather_split(self):
+        # TP12 / TP16 across nodes: RCCL, the gather inbox, (RCCL,) the hier ring
+        for world_size, (low, high, ring) in car_v2._FABRIC_PAIRS_GATHER.items():
+            comm = self.comm(world_size, high, low, ring)
+
+            def takes(nbytes):
+                return comm.should_custom_ag(
+                    torch.empty(nbytes // 2, dtype=torch.bfloat16)
+                )
+
+            self.assertFalse(takes(low))
+            self.assertTrue(takes(low + 16))
+            self.assertTrue(takes(high))
+            self.assertEqual(takes(high + 16), high + 16 > ring)
+            self.assertEqual(takes(ring), ring <= high)
+            self.assertTrue(takes(ring + 16))
+            self.assertTrue(takes(64 << 20))
+
+    def test_pairs_ring_all_gather_split(self):
+        # single-node partition pairs with a hier ring plane: the gather inbox up
+        # to the ring's floor, the hier ring all-gather above it, no RCCL
+        for world_size, ring in car_v2._PAIRS_RING_GATHER_FROM.items():
+            comm = self.comm(world_size, ring, ring_from=ring)
+            for nbytes in (16, ring, ring + 16, 64 << 20):
+                inp = torch.empty(nbytes // 2, dtype=torch.bfloat16)
+                self.assertTrue(comm.should_custom_ag(inp))
+                self.assertEqual(comm._gather_inbox(nbytes), nbytes <= ring)
+
+    def test_pairs_gather_forward_range(self):
+        # pair forwarding takes a band of the gather inbox below the ring
+        for world_size, forward in car_v2._PAIRS_GATHER_FORWARD_FROM.items():
+            self.assertGreater(forward, 0)
+            self.assertLess(forward, car_v2._PAIRS_RING_GATHER_FROM[world_size])
+        # across nodes: the top of the gather inbox range, up to the hier ring
+        for world_size, forward in car_v2._FABRIC_PAIRS_GATHER_FORWARD_FROM.items():
+            low, high, ring = car_v2._FABRIC_PAIRS_GATHER[world_size]
+            self.assertLess(low, forward)
+            self.assertLess(forward, high)
+            self.assertLessEqual(high, ring)
+
+    def test_gather_split_range(self):
+        # the role-split form takes a band of the gather inbox, below forwarding
+        # on one node and inside it across nodes
+        for world_size, (low, high) in car_v2._PAIRS_GATHER_SPLIT.items():
+            self.assertLess(low, high)
+            self.assertLessEqual(high, car_v2._PAIRS_GATHER_FORWARD_FROM[world_size])
+        for world_size, (low, high) in car_v2._FABRIC_PAIRS_GATHER_SPLIT.items():
+            gather_min, gather_max, _ = car_v2._FABRIC_PAIRS_GATHER[world_size]
+            self.assertLessEqual(
+                car_v2._FABRIC_PAIRS_GATHER_FORWARD_FROM[world_size], low
+            )
+            self.assertLess(gather_min, low)
+            self.assertLess(low, high)
+            self.assertLessEqual(high, gather_max)
 
     def test_all_gather_limit(self):
         limits = [(2, car_v2._GATHER_MAX), (4, car_v2._GATHER_MAX)]
