@@ -169,6 +169,11 @@ class K31SparseVerifyHostBinding(K31VerifyHostBinding):
                     forward_batch.out_cache_loc[: step.rows], size, rank
                 ),
             )
+        if full.topk_v2_plan is None:
+            raise ValueError(
+                "K3.1 sparse verify megakernel requires the sgl-kernel v2 top-k plan "
+                "(--dsa-topk-backend sgl-kernel with SGLANG_OPT_USE_TOPK_V2=1)."
+            )
         view = SparseVerifyStep(
             table,
             full.cache_seqlens_int32[:b],

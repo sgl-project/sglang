@@ -59,7 +59,12 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import 
     is_one_nvlink_clique,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
+from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+    DSATopKBackend,
+    _flashinfer_tie_break_value,
+)
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import print_info_once
@@ -399,8 +404,81 @@ def dcp_localize_compact(
     return out, lengths
 
 
+@triton.jit
+def _pack_candidates_kernel(
+    logits,
+    logits_stride,
+    local_idx,
+    local_idx_stride,
+    out,
+    WORLD: tl.constexpr,
+    RANK: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    in_row = offs < TOPK
+    idx = tl.load(
+        local_idx + row.to(tl.int64) * local_idx_stride + offs,
+        mask=in_row,
+        other=-1,
+    )
+    valid = in_row & (idx >= 0)
+    score = tl.load(
+        logits + row.to(tl.int64) * logits_stride + idx,
+        mask=valid,
+        other=0.0,
+    ).to(tl.float32)
+    dst = out + (row.to(tl.int64) * TOPK + offs) * 2
+    tl.store(dst, score.to(tl.int32, bitcast=True), mask=in_row)
+    tl.store(dst + 1, tl.where(valid, idx * WORLD + RANK, -1), mask=in_row)
+
+
+@triton.jit
+def _positions_to_slots_kernel(
+    positions,
+    positions_stride,
+    page_table,
+    page_table_stride,
+    out,
+    out_stride,
+    span,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    in_row = offs < TOPK
+    pos = tl.load(
+        positions + row.to(tl.int64) * positions_stride + offs,
+        mask=in_row,
+        other=-1,
+    )
+    valid = in_row & (pos >= 0)
+    page = tl.load(
+        page_table + row.to(tl.int64) * page_table_stride + (pos // span),
+        mask=valid,
+        other=0,
+    )
+    slot = tl.where(valid, page * span + (pos % span), -1)
+    tl.store(out + row.to(tl.int64) * out_stride + offs, slot, mask=in_row)
+
+
+def _use_dcp_v2(topk_backend: DSATopKBackend, force_unfused_topk: bool) -> bool:
+    return (
+        not force_unfused_topk
+        and envs.SGLANG_DSA_FUSE_TOPK.get()
+        and topk_backend.should_use_topk_v2()
+    )
+
+
 def _local_candidates(
-    logits: torch.Tensor, local_lens: torch.Tensor, topk: int
+    logits: torch.Tensor,
+    local_lens: torch.Tensor,
+    topk: int,
+    topk_backend: DSATopKBackend = DSATopKBackend.SGL_KERNEL,
+    force_unfused_topk: bool = False,
 ) -> torch.Tensor:
     # [rows, topk, 2] int32 (fp32 score bits, global position or -1); row i of
     # logits scores its request's local positions 0 .. local_lens[i]-1
@@ -412,15 +490,33 @@ def _local_candidates(
     if logits.shape[1] == 0:
         out[..., 1] = -1
         return out
-    # v2 ragged top-k with the candidate epilogue: local positions ascend
-    # with global ones, so its tie order matches the merge's
-    topk_transform_candidates_v2(
+    if _use_dcp_v2(topk_backend, force_unfused_topk):
+        # v2 ragged top-k with the candidate epilogue: local positions ascend
+        # with global ones, so its tie order matches the merge's
+        topk_transform_candidates_v2(
+            logits,
+            local_lens,
+            out_candidates=out,
+            dcp_size=parallel.attn_dcp_size,
+            dcp_rank=parallel.attn_dcp_rank,
+            deterministic=True,
+        )
+        return out
+    # Local index l maps monotonically to global index l * dcp_size + dcp_rank,
+    # so running the configured backend locally preserves both small-index and
+    # large-index tie-break semantics across shards.
+    local_idx = topk_backend.topk_func(logits, local_lens, topk)
+    block = min(1024, triton.next_power_of_2(max(topk, 1)))
+    _pack_candidates_kernel[(rows, triton.cdiv(topk, block))](
         logits,
-        local_lens,
-        out_candidates=out,
-        dcp_size=parallel.attn_dcp_size,
-        dcp_rank=parallel.attn_dcp_rank,
-        deterministic=True,
+        logits.stride(0),
+        local_idx,
+        local_idx.stride(0),
+        out,
+        WORLD=parallel.attn_dcp_size,
+        RANK=parallel.attn_dcp_rank,
+        TOPK=topk,
+        BLOCK=block,
     )
     return out
 
@@ -432,7 +528,9 @@ def dcp_global_topk(
     page_table: torch.Tensor,
     topk: int,
     page_size: int,
-    plan: torch.Tensor,
+    plan: Optional[torch.Tensor],
+    topk_backend: DSATopKBackend = DSATopKBackend.SGL_KERNEL,
+    force_unfused_topk: bool = False,
 ) -> torch.Tensor:
     """Decode: global top-k over the DCP group as widened KV slots, -1 padded.
 
@@ -441,8 +539,8 @@ def dcp_global_topk(
     rank's physical page ids, which are the widened page ids of the request:
     global position p maps to slot ``page_table[p // span] * span + p % span``
     with span ``page_size * dcp_size``. ``plan``: the v2 top-k plan of
-    ``global_lens``. Every rank must call this with the same number of rows,
-    also when it has no local keys.
+    ``global_lens`` (None when v2 is not active). Every rank must call this with
+    the same number of rows, also when it has no local keys.
 
     With ``DcpTopKMerge`` the result holds only this rank's slots, which is all
     ``dcp_localize_compact`` keeps.
@@ -450,17 +548,25 @@ def dcp_global_topk(
     parallel = get_parallel()
     rows = local_lens.shape[0]
     span = page_size * parallel.attn_dcp_size
-    global_lens = global_lens.to(torch.int32)
+    global_lens = global_lens.to(torch.int32).clamp_min(0).contiguous()
     out = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
     if rows == 0:
         return out
-    if _TOPK_MERGE is not None and _TOPK_MERGE.usable(rows):
-        candidates = _local_candidates(logits, local_lens, topk)
+    use_v2 = _use_dcp_v2(topk_backend, force_unfused_topk)
+    if use_v2 and _TOPK_MERGE is not None and _TOPK_MERGE.usable(rows):
+        candidates = _local_candidates(
+            logits,
+            local_lens,
+            topk,
+            topk_backend=topk_backend,
+            force_unfused_topk=force_unfused_topk,
+        )
         _TOPK_MERGE(candidates, global_lens, page_table, out, span)
         return out
     workspace = _CANDIDATE_ALL_GATHER
     compact_prefix = (
-        workspace is not None
+        use_v2
+        and workspace is not None
         and workspace.prefix_handle is not None
         and rows <= workspace.max_rows
         and topk == workspace.topk
@@ -476,6 +582,9 @@ def dcp_global_topk(
     # and the all-gather, which run on a side stream. The fill is captured
     # first so that a CUDA graph continues on this stream after the join.
     width = triton.cdiv(page_table.shape[1] * span, 4) * 4
+    if width == 0:
+        out.fill_(-1)
+        return out
     dense = (
         workspace.merge_scores(rows, width)
         if workspace is not None
@@ -486,7 +595,13 @@ def dcp_global_topk(
     side.wait_stream(stream)
     _fill_visible_kernel[(rows, 16)](dense, dense.stride(0), global_lens, BLOCK=2048)
     with torch.cuda.stream(side):
-        candidates = _local_candidates(logits, local_lens, topk)
+        candidates = _local_candidates(
+            logits,
+            local_lens,
+            topk,
+            topk_backend=topk_backend,
+            force_unfused_topk=force_unfused_topk,
+        )
         gathered = all_gather(candidates)
     stream.wait_stream(side)
     block = 1024
@@ -501,9 +616,44 @@ def dcp_global_topk(
         TOPK=topk,
         BLOCK=block,
     )
-    topk_transform_paged_v2(
-        dense, global_lens, page_table, out, span, plan, deterministic=True
-    )
+    if use_v2:
+        topk_transform_paged_v2(
+            dense, global_lens, page_table, out, span, plan, deterministic=True
+        )
+    elif (
+        topk_backend.is_flashinfer()
+        and not force_unfused_topk
+        and envs.SGLANG_DSA_FUSE_TOPK.get()
+        and span > 0
+        and (span & (span - 1)) == 0
+    ):
+        import flashinfer
+
+        flashinfer.top_k_page_table_transform(
+            dense,
+            page_table[:rows],
+            global_lens,
+            topk,
+            deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
+            tie_break=_flashinfer_tie_break_value(),
+            dsa_graph_safe=True,
+            page_size=span,
+            out=out,
+        )
+    else:
+        global_pos = topk_backend.topk_func(dense, global_lens, topk)
+        slot_block = min(1024, triton.next_power_of_2(max(topk, 1)))
+        _positions_to_slots_kernel[(rows, triton.cdiv(topk, slot_block))](
+            global_pos,
+            global_pos.stride(0),
+            page_table,
+            page_table.stride(0),
+            out,
+            out.stride(0),
+            span,
+            TOPK=topk,
+            BLOCK=slot_block,
+        )
     return out
 
 
@@ -514,19 +664,35 @@ def dcp_local_topk(
     page_table: torch.Tensor,
     topk: int,
     page_size: int,
-    plan: torch.Tensor,
+    plan: Optional[torch.Tensor],
     out_len: torch.Tensor,
+    topk_backend: DSATopKBackend = DSATopKBackend.SGL_KERNEL,
+    force_unfused_topk: bool = False,
 ) -> torch.Tensor:
     """Decode: what DCP decode attention reads, this rank's keys of the global
     top-k as local KV slots compacted to the front (-1 after); their counts go
     to ``out_len`` [rows]. Arguments otherwise as for ``dcp_global_topk``."""
     rows = local_lens.shape[0]
     assert out_len.shape[0] == rows, (out_len.shape, rows)
-    if _FUSED_TOPK is not None and 0 < rows and _FUSED_TOPK.usable(rows):
+    use_fused = _use_dcp_v2(topk_backend, force_unfused_topk) or (
+        get_platform().is_gfx95
+        and not force_unfused_topk
+        and envs.SGLANG_DSA_FUSE_TOPK.get()
+        and topk_backend.is_sgl_kernel()
+    )
+    if use_fused and _FUSED_TOPK is not None and 0 < rows and _FUSED_TOPK.usable(rows):
         slots = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
         return _FUSED_TOPK(logits, local_lens, global_lens, page_table, slots, out_len)
     slots = dcp_global_topk(
-        logits, local_lens, global_lens, page_table, topk, page_size, plan
+        logits,
+        local_lens,
+        global_lens,
+        page_table,
+        topk,
+        page_size,
+        plan,
+        topk_backend=topk_backend,
+        force_unfused_topk=force_unfused_topk,
     )
     return dcp_localize_compact(slots, out_len)[0]
 

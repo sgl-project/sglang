@@ -1,5 +1,6 @@
 import unittest
 from itertools import product
+from types import SimpleNamespace
 from typing import List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
@@ -700,9 +701,12 @@ class TestDSAIndexer(CustomTestCase):
         )
         for row in range(topk_test.shape[0]):
             test_row = topk_test[row]
-            valid_test = test_row[test_row >= 0]
             expected_k = int(expected_valid[row].item())
-            self.assertEqual(valid_test.numel(), expected_k)
+            # Downstream DSA backends (Prims-TS, trtllm, flashmla_kv) read the
+            # prefix [:min(length, topk)] and require -1 padding in the tail.
+            self.assertTrue(torch.all(test_row[:expected_k] >= 0))
+            self.assertTrue(torch.all(test_row[expected_k:] == -1))
+            valid_test = test_row[:expected_k]
             if expected_k == 0:
                 continue
             start = int(starts[row].item())
@@ -1623,6 +1627,223 @@ class TestDSAIndexer(CustomTestCase):
                     backend.decode_cuda_graph_metadata["page_table"] is None,
                     should_use_topk_v2,
                 )
+
+    def test_flashinfer_paged_tie_break_and_prefill_lite_gate(self):
+        """K3.1 PAGED prefill/decode honors FlashInfer tie-break and skips prefill-lite."""
+        topk, page_size = 2048, 64
+        i32 = dict(dtype=torch.int32, device=self.device)
+        # Two requests with unaligned key bases and tied boundary scores.
+        requests = [
+            (0, 3203, [1500, 3203]),
+            (3203, 5000, [1500, 3000, 5000]),
+        ]
+        num_cols = sum(keys for _, keys, _ in requests)
+        row_starts = torch.tensor([b for b, _, ws in requests for _ in ws], **i32)
+        lengths = torch.tensor([w for _, _, ws in requests for w in ws], **i32)
+        token_to_batch_idx = torch.tensor(
+            [q for q, (_, _, ws) in enumerate(requests) for _ in ws], **i32
+        )
+        keys = torch.tensor([n for _, n, _ in requests], **i32)
+        num_rows = lengths.shape[0]
+        num_pages = [-(-n // page_size) for _, n, _ in requests]
+        pool = torch.randperm(2 * sum(num_pages), device=self.device).to(torch.int32)
+        real_page_table = torch.full((len(requests), max(num_pages)), -1, **i32)
+        page_table_1 = torch.full((len(requests), int(keys.max())), -1, **i32)
+        used = 0
+        for q, (_, n, _) in enumerate(requests):
+            real_page_table[q, : num_pages[q]] = pool[used : used + num_pages[q]]
+            used += num_pages[q]
+            pos = torch.arange(n, **i32)
+            page_table_1[q, :n] = (
+                real_page_table[q, pos // page_size] * page_size + pos % page_size
+            )
+
+        def cumsum(x):
+            return torch.nn.functional.pad(
+                torch.cumsum(x, 0, dtype=torch.int32), (1, 0)
+            )
+
+        q_lens = torch.bincount(token_to_batch_idx, minlength=len(requests)).to(
+            torch.int32
+        )
+        clipped = torch.clamp(lengths, max=topk)
+        metadata = DSAIndexerMetadata(
+            attn_metadata=DSAMetadata(
+                page_size=page_size,
+                cache_seqlens_int32=keys,
+                max_seq_len_q=int(q_lens.max()),
+                max_seq_len_k=int(keys.max()),
+                cu_seqlens_q=cumsum(q_lens),
+                cu_seqlens_k=cumsum(keys),
+                page_table_1=page_table_1,
+                real_page_table=real_page_table,
+                dsa_cache_seqlens_int32=clipped,
+                dsa_cu_seqlens_q=torch.arange(num_rows + 1, **i32),
+                dsa_cu_seqlens_k=cumsum(clipped),
+                dsa_extend_seq_lens_list=q_lens.tolist(),
+                dsa_seqlens_expanded=lengths,
+                token_to_batch_idx=token_to_batch_idx,
+            ),
+            topk_transform_method=TopkTransformMethod.PAGED,
+            topk_backend=DSATopKBackend.FLASHINFER,
+            packed_extend_topk=True,
+        )
+
+        # Put 100 strict winners in the middle and tie all remaining positions at 1.0.
+        scores = torch.full(
+            (num_rows, num_cols), -999.0, dtype=torch.float32, device=self.device
+        )
+        for row in range(num_rows):
+            s, n = int(row_starts[row]), int(lengths[row])
+            scores[row, s : s + n] = 1.0
+            if n > topk:
+                scores[row, s + 500 : s + 600] = 2.0
+
+        chunk = slice(1, 4)
+        chunk_kwargs = dict(
+            cu_seqlens_q=torch.ones(3, **i32),
+            ke_offset=lengths[chunk],
+            batch_idx_list=token_to_batch_idx[chunk],
+        )
+
+        for fuse_topk in (True, False):
+            for deterministic in (False, True):
+                for tie_break in ("small", "large"):
+                    for name, rows, kwargs in (
+                        ("whole", slice(None), {}),
+                        ("chunk", chunk, chunk_kwargs),
+                    ):
+                        with (
+                            self.subTest(
+                                fuse=fuse_topk,
+                                deterministic=deterministic,
+                                tie_break=tie_break,
+                                call=name,
+                            ),
+                            envs.SGLANG_DSA_FUSE_TOPK.override(fuse_topk),
+                            envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.override(
+                                deterministic
+                            ),
+                            envs.SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK.override(
+                                tie_break
+                            ),
+                        ):
+                            out = metadata.topk_transform(
+                                scores[rows], topk, ks=row_starts[rows], **kwargs
+                            )
+                            row_ids = list(range(num_rows))[rows]
+                            for out_i, r in enumerate(row_ids):
+                                n = int(lengths[r])
+                                k = min(n, topk)
+                                self.assertTrue(torch.all(out[out_i, :k] >= 0))
+                                self.assertTrue(torch.all(out[out_i, k:] == -1))
+                                if n <= topk:
+                                    expected_pos = list(range(n))
+                                else:
+                                    winners = list(range(500, 600))
+                                    tied = [p for p in range(n) if not (500 <= p < 600)]
+                                    need = topk - len(winners)
+                                    picked = (
+                                        tied[:need]
+                                        if tie_break == "small"
+                                        else tied[-need:]
+                                    )
+                                    expected_pos = sorted(winners + picked)
+                                if fuse_topk:
+                                    req = int(token_to_batch_idx[r])
+                                    expected_vals = sorted(
+                                        page_table_1[req, expected_pos].tolist()
+                                    )
+                                else:
+                                    expected_vals = expected_pos
+                                self.assertEqual(
+                                    sorted(out[out_i, :k].tolist()), expected_vals
+                                )
+
+        # SGLANG_OPT_USE_PREFILL_LITE_TOPK must not bypass non-sgl-kernel backends.
+        with patch(
+            "sglang.srt.layers.attention.dsa.dsa_indexer.resolve_num_sms",
+            return_value=132,
+        ):
+            indexer = self._create_indexer()
+        indexer.use_prefill_lite_topk = True
+        seq_len = 8 * indexer.index_topk
+        q_fp8 = torch.zeros(
+            (2, indexer.n_heads, indexer.head_dim),
+            dtype=torch.float8_e4m3fn,
+            device=self.device,
+        )
+        weights = torch.ones((2, indexer.n_heads, 1), device=self.device)
+        ks = torch.zeros((2,), **i32)
+        ke = torch.tensor([seq_len - 1, seq_len], **i32)
+        pt_64 = torch.zeros((1, seq_len // 64), **i32)
+        pt_1 = torch.arange(seq_len, **i32).unsqueeze(0)
+        seq_t = torch.tensor([seq_len], **i32)
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            seq_lens_cpu=torch.tensor([seq_len], dtype=torch.int32),
+            extend_seq_lens_cpu=[2],
+            attn_cp_metadata=None,
+        )
+        fake_pool = SimpleNamespace(
+            index_page_size=64,
+            get_index_k_scale_buffer=lambda *a, **kw: (
+                torch.zeros(
+                    (seq_len, indexer.head_dim), dtype=torch.uint8, device=self.device
+                ),
+                torch.ones((seq_len, 1), dtype=torch.float32, device=self.device),
+            ),
+        )
+        for backend_kind, expect_lite in (
+            (DSATopKBackend.FLASHINFER, False),
+            (DSATopKBackend.TORCH, False),
+            (DSATopKBackend.SGL_KERNEL, True),
+        ):
+            attn_meta = DSAMetadata(
+                page_size=64,
+                cache_seqlens_int32=seq_t,
+                max_seq_len_q=2,
+                max_seq_len_k=seq_len,
+                cu_seqlens_q=torch.tensor([0, 2], **i32),
+                cu_seqlens_k=torch.tensor([0, seq_len], **i32),
+                page_table_1=pt_1,
+                real_page_table=pt_64,
+                dsa_cache_seqlens_int32=torch.full((2,), indexer.index_topk, **i32),
+                dsa_cu_seqlens_q=torch.arange(3, **i32),
+                dsa_cu_seqlens_k=torch.tensor(
+                    [0, indexer.index_topk, 2 * indexer.index_topk], **i32
+                ),
+                dsa_extend_seq_lens_list=[2],
+                dsa_seqlens_expanded=ke,
+                indexer_k_start_end=(ks, ke),
+                indexer_seq_lens_cpu=torch.tensor([seq_len], dtype=torch.int32),
+                indexer_seq_lens=seq_t,
+                token_to_batch_idx=torch.zeros((2,), **i32),
+            )
+            idx_meta = DSAIndexerMetadata(
+                attn_metadata=attn_meta,
+                topk_transform_method=TopkTransformMethod.PAGED,
+                topk_backend=backend_kind,
+            )
+            with (
+                self.subTest(prefill_lite_backend=backend_kind.value),
+                envs.SGLANG_DSA_FUSE_TOPK.override(
+                    backend_kind != DSATopKBackend.TORCH
+                ),
+                patch(
+                    "sglang.srt.layers.attention.dsa.dsa_indexer.get_token_to_kv_pool",
+                    return_value=fake_pool,
+                ),
+                patch.object(indexer, "_prefill_lite_topk") as mock_lite,
+                patch.object(
+                    indexer,
+                    "_mqa_logits",
+                    return_value=torch.zeros((2, seq_len), device=self.device),
+                ),
+                patch.object(indexer, "_indexer_tp_split", return_value=None),
+            ):
+                indexer._get_topk_ragged(fb, 0, q_fp8, weights, idx_meta)
+                self.assertEqual(mock_lite.call_count, int(expect_lite))
 
     # TODO: enable this test after indexer accuracy aligned
     # @patch("sglang.srt.layers.attention.dsa.dsa_indexer.deep_gemm")

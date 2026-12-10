@@ -75,18 +75,29 @@ class DSATopKBackend(Enum):
         if self.is_flashinfer():
             import flashinfer
 
-            return _topk_unfused(
-                score,
-                lengths,
+            batch_size, max_score_len = score.shape
+            if batch_size == 0 or topk == 0 or max_score_len == 0:
+                return score.new_full((batch_size, topk), -1, dtype=torch.int32)
+            lengths_i32 = (
+                lengths.to(dtype=torch.int32, device=score.device)
+                .clamp_min(0)
+                .contiguous()
+            )
+            offsets = torch.zeros_like(lengths_i32)
+            row_starts_i32 = (
+                None
+                if row_starts is None
+                else row_starts.to(dtype=torch.int32, device=score.device).contiguous()
+            )
+            return flashinfer.top_k_ragged_transform(
+                score.contiguous(),
+                offsets,
+                lengths_i32,
                 topk,
-                row_starts=row_starts,
-                topk_op=flashinfer.top_k,
-                topk_op_kwargs={
-                    "sorted": False,
-                    "deterministic": envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
-                    "tie_break": _flashinfer_tie_break_value(),
-                    "dsa_graph_safe": True,
-                },
+                deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
+                tie_break=_flashinfer_tie_break_value(),
+                dsa_graph_safe=True,
+                row_starts=row_starts_i32,
             )
         raise RuntimeError(f"Unsupported {self = }.")
 
@@ -230,26 +241,48 @@ class DSATopKBackend(Enum):
         if self.is_flashinfer():
             import flashinfer
 
+            if logits.shape[0] == 0 or topk == 0 or logits.shape[1] == 0:
+                return logits.new_full((logits.shape[0], topk), -1, dtype=torch.int32)
+
+            lengths_i32 = (
+                lengths.to(dtype=torch.int32, device=logits.device)
+                .clamp_min(0)
+                .contiguous()
+            )
+            row_starts_i32 = (
+                None
+                if row_starts is None
+                else row_starts.to(dtype=torch.int32, device=logits.device).contiguous()
+            )
             if topk_transform_method == TopkTransformMethod.PAGED:
                 row_to_batch, page_table_row_starts = _build_flashinfer_paged_args(
                     attn_metadata=attn_metadata,
-                    row_starts=row_starts,
+                    row_starts=row_starts_i32,
                     cu_seqlens_q_topk=cu_seqlens_q_topk,
                     batch_idx_list=batch_idx_list,
                     device=logits.device,
                     num_rows=logits.shape[0],
                 )
+                src_page_table = attn_metadata.page_table_1
+                if row_to_batch is None and src_page_table.shape[0] > logits.shape[0]:
+                    src_page_table = src_page_table[: logits.shape[0]]
                 return flashinfer.top_k_page_table_transform(
                     logits.contiguous(),
-                    attn_metadata.page_table_1.contiguous(),
-                    lengths.contiguous(),
+                    src_page_table.contiguous(),
+                    lengths_i32,
                     topk,
                     row_to_batch=row_to_batch,
                     deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
                     tie_break=_flashinfer_tie_break_value(),
                     dsa_graph_safe=True,
-                    row_starts=row_starts,
-                    page_table_row_starts=page_table_row_starts,
+                    row_starts=row_starts_i32,
+                    page_table_row_starts=(
+                        None
+                        if page_table_row_starts is None
+                        else page_table_row_starts.to(
+                            dtype=torch.int32, device=logits.device
+                        ).contiguous()
+                    ),
                 )
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 if topk_indices_offset is None:
@@ -259,13 +292,15 @@ class DSATopKBackend(Enum):
                     )
                 return flashinfer.top_k_ragged_transform(
                     logits.contiguous(),
-                    topk_indices_offset.contiguous(),
-                    lengths.contiguous(),
+                    topk_indices_offset.to(
+                        dtype=torch.int32, device=logits.device
+                    ).contiguous(),
+                    lengths_i32,
                     topk,
                     deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
                     tie_break=_flashinfer_tie_break_value(),
                     dsa_graph_safe=True,
-                    row_starts=row_starts,
+                    row_starts=row_starts_i32,
                 )
             raise RuntimeError(f"Unsupported {topk_transform_method = }.")
 

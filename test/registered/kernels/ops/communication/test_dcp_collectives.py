@@ -373,5 +373,206 @@ def test_token_packing_after_dcp_gather():
             torch.cuda.synchronize()
 
 
+def test_dcp_topk_flashinfer_and_tie_break():
+    """Sharded DCP top-k honors flashinfer/torch, tie-break, and graph replay."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa import dsa_dcp_sharded as dsa_dcp
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+
+    fixture._init_world()
+    group = ps._WORLD
+    world, rank = group.world_size, group.rank_in_group
+    topk, page_size = 2048, 64
+    span = page_size * world
+    device = torch.device("cuda", rank)
+
+    # Row lengths cover empty, short (< world, < topk), boundary, and > world * topk
+    # (so local_lens > topk exercises tied selection at BOTH local and global stages).
+    lens = [0, 1, 7, 2047, 2048, 2049, 5000, world * topk + 512]
+    rows = len(lens)
+    max_len = max(lens)
+    pages = (max_len + span - 1) // span
+    gen = torch.Generator().manual_seed(42)
+    page_table = torch.stack(
+        [torch.randperm(4 * pages, generator=gen)[:pages] for _ in range(rows)]
+    ).to(dtype=torch.int32, device=device)
+    global_lens = torch.tensor(lens, dtype=torch.int32, device=device)
+    local_lens = torch.tensor(
+        [max((n - rank + world - 1) // world, 0) for n in lens],
+        dtype=torch.int32,
+        device=device,
+    )
+    local_width = max(int(local_lens.max().item()), 1)
+
+    # Build identical global tied scores across ranks, then shard each rank's slice.
+    # Fill columns >= local_len with +inf garbage to verify out-of-range masking.
+    local_logits = torch.full((rows, local_width), float("inf"), device=device)
+    global_rows = []
+    for i, n in enumerate(lens):
+        g = torch.full((n,), 1.0)
+        if n > topk:
+            # 100 strictly-higher winners placed in the middle; rest tied at 1.0.
+            g[300:400] = 2.0
+        global_rows.append(g)
+        shard = g[rank::world]
+        local_logits[i, : shard.numel()] = shard.to(device)
+
+    def _expected_local_slots(tie_break: str):
+        out_slots, out_counts = [], []
+        for i, n in enumerate(lens):
+            if n <= topk:
+                picked = list(range(n))
+            else:
+                winners = list(range(300, 400))
+                tied = [p for p in range(n) if not (300 <= p < 400)]
+                need = topk - len(winners)
+                picked = sorted(
+                    winners + (tied[:need] if tie_break == "small" else tied[-need:])
+                )
+            mine = [p for p in picked if p % world == rank]
+            pt = page_table[i].cpu().tolist()
+            slots = [(pt[p // span] * span + p % span) // world for p in mine]
+            out_slots.append(sorted(slots))
+            out_counts.append(len(slots))
+        return out_slots, out_counts
+
+    class _ForbidMerge:
+        def usable(self, _rows: int) -> bool:
+            return True
+
+        def __call__(self, *args, **kwargs):
+            raise AssertionError(
+                "sgl-kernel DCP merge/fused fast path must be bypassed"
+            )
+
+    workspace = dsa_dcp.DcpCandidateAllGather(group, max_rows=rows, topk=topk)
+    with (
+        published_topology(tp_size=world, dcp_size=world),
+        get_parallel().override(dcp_group=group, dcp_rank=rank, attn_dcp_rank=rank),
+        patch.object(dsa_dcp, "_CANDIDATE_ALL_GATHER", workspace),
+        patch.object(dsa_dcp, "_TOPK_MERGE", _ForbidMerge()),
+        patch.object(dsa_dcp, "_FUSED_TOPK", _ForbidMerge()),
+    ):
+        for tie_break in ("small", "large"):
+            expect_slots, expect_counts = _expected_local_slots(tie_break)
+            for fuse_topk in (True, False):
+                for deterministic in (False, True):
+                    out_len = torch.empty(rows, dtype=torch.int32, device=device)
+                    with (
+                        envs.SGLANG_DSA_FUSE_TOPK.override(fuse_topk),
+                        envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.override(
+                            deterministic
+                        ),
+                        envs.SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK.override(tie_break),
+                    ):
+                        local_slots = dsa_dcp.dcp_local_topk(
+                            local_logits,
+                            local_lens,
+                            global_lens,
+                            page_table,
+                            topk,
+                            page_size,
+                            None,
+                            out_len,
+                            topk_backend=DSATopKBackend.FLASHINFER,
+                        )
+                    torch.cuda.synchronize()
+                    assert out_len.cpu().tolist() == expect_counts, (
+                        rank,
+                        tie_break,
+                        fuse_topk,
+                        deterministic,
+                    )
+                    for i, n_mine in enumerate(expect_counts):
+                        row_slots = local_slots[i].cpu()
+                        assert sorted(row_slots[:n_mine].tolist()) == expect_slots[i]
+                        assert bool((row_slots[n_mine:] == -1).all())
+
+        # Torch backend (unfused) also works through dcp_local_topk on non-tied rows.
+        out_len = torch.empty(rows, dtype=torch.int32, device=device)
+        with envs.SGLANG_DSA_FUSE_TOPK.override(False):
+            torch_slots = dsa_dcp.dcp_local_topk(
+                local_logits,
+                local_lens,
+                global_lens,
+                page_table,
+                topk,
+                page_size,
+                None,
+                out_len,
+                topk_backend=DSATopKBackend.TORCH,
+            )
+        torch.cuda.synchronize()
+        for i, n in enumerate(lens):
+            n_mine = int(out_len[i].item())
+            assert bool((torch_slots[i, :n_mine] >= 0).all())
+            assert bool((torch_slots[i, n_mine:] == -1).all())
+
+        # CUDA graph capture + replay with FlashInfer small & large tie-breaks and
+        # changing lengths (including shrinking below topk) reusing merge_buffer.
+        for tie_break in ("small", "large"):
+            g_logits = local_logits.clone()
+            g_local = local_lens.clone()
+            g_global = global_lens.clone()
+            g_out_len = torch.empty(rows, dtype=torch.int32, device=device)
+            with (
+                envs.SGLANG_DSA_FUSE_TOPK.override(True),
+                envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.override(True),
+                envs.SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK.override(tie_break),
+            ):
+                for _ in range(2):
+                    dsa_dcp.dcp_local_topk(
+                        g_logits,
+                        g_local,
+                        g_global,
+                        page_table,
+                        topk,
+                        page_size,
+                        None,
+                        g_out_len,
+                        topk_backend=DSATopKBackend.FLASHINFER,
+                    )
+                scratch_ptr = workspace.merge_buffer.data_ptr()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    g_slots = dsa_dcp.dcp_local_topk(
+                        g_logits,
+                        g_local,
+                        g_global,
+                        page_table,
+                        topk,
+                        page_size,
+                        None,
+                        g_out_len,
+                        topk_backend=DSATopKBackend.FLASHINFER,
+                    )
+            for replay_len in (513, max_len, 4097):
+                g_logits.fill_(1.0)
+                g_global.fill_(replay_len)
+                g_local.fill_(max((replay_len - rank + world - 1) // world, 0))
+                graph.replay()
+                torch.cuda.synchronize()
+                assert workspace.merge_buffer.data_ptr() == scratch_ptr
+                picked = (
+                    list(range(replay_len))
+                    if replay_len <= topk
+                    else (
+                        list(range(topk))
+                        if tie_break == "small"
+                        else list(range(replay_len - topk, replay_len))
+                    )
+                )
+                mine = [p for p in picked if p % world == rank]
+                for i in range(rows):
+                    pt = page_table[i].cpu().tolist()
+                    want = sorted(
+                        (pt[p // span] * span + p % span) // world for p in mine
+                    )
+                    assert int(g_out_len[i].item()) == len(want)
+                    row_slots = g_slots[i].cpu()
+                    assert sorted(row_slots[: len(want)].tolist()) == want
+                    assert bool((row_slots[len(want) :] == -1).all())
+
+
 if __name__ == "__main__":
     multigpu_pytest_main(__name__, __file__, num_gpus=(4, 8))
