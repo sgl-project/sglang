@@ -7,11 +7,13 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Dict,
     List,
     Literal,
     Optional,
+    Protocol,
     Tuple,
     TypeVar,
     Union,
@@ -353,6 +355,47 @@ def _flashmla_v41_splits_kv(
 ) -> bool:
     extra_topk = 0 if extra_indices is None else extra_indices.shape[-1]
     return indices.shape[-1] + extra_topk >= min_topk
+
+
+class LowRatioCompressorOps(Protocol):
+    """Plugin overrides for fused decode / static-verify low-ratio compression.
+
+    Each method returns a replacement result (or ``True`` when it handled the
+    store) and falls back to SGLang's stock op when it returns ``None`` /
+    ``False``.
+    """
+
+    def project(self, layer: Any, x: torch.Tensor) -> Optional[torch.Tensor]: ...
+
+    def fused_compress_and_index_k(
+        self,
+        *,
+        layer: Any,
+        projected: torch.Tensor,
+        freqs_cis: torch.Tensor,
+        pos: torch.Tensor,
+        req: torch.Tensor,
+        raw_out_loc: torch.Tensor,
+        out_loc: torch.Tensor,
+        kv_cache: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        page_size: int,
+        kv_layout: KVLayout,
+        kv_score: Optional[torch.Tensor],
+        ring_size: int,
+        draft_len: int,
+    ) -> bool: ...
+
+    def fused_index_k(
+        self,
+        *,
+        layer: Any,
+        latent: torch.Tensor,
+        freqs_cis: torch.Tensor,
+        pos: torch.Tensor,
+        out_loc: torch.Tensor,
+        index_k_cache: torch.Tensor,
+    ) -> bool: ...
 
 
 def _low_ratio_source_projections(
@@ -3621,6 +3664,7 @@ class DeepseekV4AttnBackend(
         run_compressor: bool = True,
         run_indexer: bool = True,
         index_q: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        compressor_ops: Optional[LowRatioCompressorOps] = None,
     ) -> None:
         """Runs on every ratio 1/2 layer before its attention. ``index_q`` holds the
         decode indexer's projected queries for the rows of
@@ -3712,7 +3756,9 @@ class DeepseekV4AttnBackend(
                         )
             return
         if run_compressor and layer.compressor is not None:
-            self._low_ratio_compress(layer, x, req, pos, forward_batch)
+            self._low_ratio_compress(
+                layer, x, req, pos, forward_batch, compressor_ops=compressor_ops
+            )
         if run_indexer and layer.indexer is not None:
             self._low_ratio_index_topk(
                 layer, x, q_lora, req, pos, forward_batch, index_q=index_q
@@ -3789,9 +3835,20 @@ class DeepseekV4AttnBackend(
                 rows_per_request=q_lens_cpu,
             )
 
-    def _low_ratio_compress(self, layer, x, req, pos, forward_batch) -> None:
+    def _low_ratio_compress(
+        self,
+        layer,
+        x,
+        req,
+        pos,
+        forward_batch,
+        *,
+        compressor_ops: Optional[LowRatioCompressorOps] = None,
+    ) -> None:
         if forward_batch.forward_mode.is_decode():
-            self._low_ratio_compress_decode(layer, x, req, pos)
+            self._low_ratio_compress_decode(
+                layer, x, req, pos, compressor_ops=compressor_ops
+            )
         elif (
             forward_batch.forward_mode.is_target_verify()
             and not self.is_dspark_draft
@@ -3805,7 +3862,12 @@ class DeepseekV4AttnBackend(
         ):
             # Static verify is request-major with consecutive positions.
             self._low_ratio_compress_fused(
-                layer, x, req, pos, draft_len=self.speculative_num_draft_tokens
+                layer,
+                x,
+                req,
+                pos,
+                draft_len=self.speculative_num_draft_tokens,
+                compressor_ops=compressor_ops,
             )
         elif (
             forward_batch.forward_mode.is_target_verify()
@@ -3863,10 +3925,20 @@ class DeepseekV4AttnBackend(
             and not in_replay_tail_graph()
         )
 
-    def _low_ratio_compress_decode(self, layer, x, req, pos) -> None:
+    def _low_ratio_compress_decode(
+        self,
+        layer,
+        x,
+        req,
+        pos,
+        *,
+        compressor_ops: Optional[LowRatioCompressorOps] = None,
+    ) -> None:
         # Projection layout and fused-write support are fixed together at load time.
         if layer.compressor.use_fused_compress:
-            self._low_ratio_compress_fused(layer, x, req, pos)
+            self._low_ratio_compress_fused(
+                layer, x, req, pos, compressor_ops=compressor_ops
+            )
             return
         if layer.compress_ratio == 1:
             core = self.forward_metadata.core_metadata
@@ -3916,7 +3988,16 @@ class DeepseekV4AttnBackend(
         )
 
     def _low_ratio_compress_fused(
-        self, layer, x, req, pos, *, draft_len=1, extend_offsets=None, projected=None
+        self,
+        layer,
+        x,
+        req,
+        pos,
+        *,
+        draft_len=1,
+        extend_offsets=None,
+        projected=None,
+        compressor_ops: Optional[LowRatioCompressorOps] = None,
     ) -> None:
         """Decode or target-verify; an extend batch passes ``extend_offsets``, the int32
         (first row, row count) of each request. ``projected`` is the compressor's
@@ -3946,10 +4027,51 @@ class DeepseekV4AttnBackend(
         )
         assert kv_cache is not None
 
+        plugin_ops = compressor_ops if extend_offsets is None else None
+        if projected is None and plugin_ops is not None:
+            projected = plugin_ops.project(layer, x)
+
+        if layer.compress_ratio == 1:
+            proj = compressor.wkv(x) if projected is None else projected
+            out_loc = core.c1_out_loc
+            state = None
+        else:
+            state = pool.get_attention_compress_states(layer_id)
+            proj = compressor.project_fused(x) if projected is None else projected
+            out_loc = core.c2_out_loc
+
+        indexer = layer.indexer
+        owns_k = indexer is not None and indexer.owns_k
+        split_index_k = owns_k and pool.low_ratio_index_k_is_split(layer_id)
+        index_k_cache = (
+            pool.get_index_k_with_scale_buffer(layer_id)
+            if owns_k and not split_index_k
+            else None
+        )
+        if plugin_ops is not None and index_k_cache is not None:
+            assert out_loc is not None
+            if plugin_ops.fused_compress_and_index_k(
+                layer=layer,
+                projected=proj,
+                freqs_cis=freqs_cis,
+                pos=pos,
+                req=req,
+                raw_out_loc=core.raw_out_loc,
+                out_loc=out_loc,
+                kv_cache=kv_cache,
+                index_k_cache=index_k_cache,
+                page_size=page_size,
+                kv_layout=kv_layout,
+                kv_score=state.kv_score_buffer.kv_score if state is not None else None,
+                ring_size=state.ring_size if state is not None else 1,
+                draft_len=draft_len,
+            ):
+                return
+
         if layer.compress_ratio == 1:
             # At ratio 1, c1_out_loc equals the int64 raw_out_loc supplied by the scheduler.
             latent = c1_decode_norm_rope_store(
-                compressor.wkv(x) if projected is None else projected,
+                proj,
                 compressor.norm.weight.data,
                 pos,
                 core.raw_out_loc,
@@ -3959,13 +4081,12 @@ class DeepseekV4AttnBackend(
                 page_size=page_size,
                 layout=kv_layout,
             )
-            out_loc = core.c1_out_loc
         else:
             # CompressStatePool stores each request's pending pairs in a position ring.
             # KVAndScore rows use | kv | score |, addressed as req * ring_size + pos % ring_size.
-            state = pool.get_attention_compress_states(layer_id)
+            assert state is not None
             args = (
-                compressor.project_fused(x) if projected is None else projected,
+                proj,
                 state.kv_score_buffer.kv_score,
                 compressor.norm.weight.data,
                 pos,
@@ -3991,14 +4112,12 @@ class DeepseekV4AttnBackend(
                     ring_size=state.ring_size,
                     layout=kv_layout,
                 )
-            out_loc = core.c2_out_loc
 
-        indexer = layer.indexer
-        if indexer is not None and indexer.owns_k:
+        if owns_k:
             # out_loc is -1 for an incomplete group and 0 for padding;
             # the kernel suppresses both stores.
             assert out_loc is not None
-            if pool.low_ratio_index_k_is_split(layer_id):
+            if split_index_k:
                 # ROCm keeps the index-K payload and scales in two buffers
                 from sglang.srt.layers.attention.dsv4.low_ratio_backend_hip import (
                     store_index_k_split,
@@ -4007,6 +4126,15 @@ class DeepseekV4AttnBackend(
                 return store_index_k_split(
                     pool, layer, indexer, latent, freqs_cis, pos, out_loc, layer_id
                 )
+            if plugin_ops is not None and plugin_ops.fused_index_k(
+                layer=layer,
+                latent=latent,
+                freqs_cis=freqs_cis,
+                pos=pos,
+                out_loc=out_loc,
+                index_k_cache=index_k_cache,
+            ):
+                return
             index_k_norm_rope_pack_store(
                 indexer.forward_wk(latent),
                 indexer.k_norm.weight.data,
@@ -4014,7 +4142,7 @@ class DeepseekV4AttnBackend(
                 freqs_cis,
                 pos,
                 out_loc,
-                pool.get_index_k_with_scale_buffer(layer_id),
+                index_k_cache,
                 ratio=layer.compress_ratio,
             )
 
