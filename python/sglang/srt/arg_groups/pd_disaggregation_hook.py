@@ -5,6 +5,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from sglang.srt.arg_groups.arg_utils import record_fields
+from sglang.srt.arg_groups.hicache_hook import hicache_storage_write_back_enabled
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -238,11 +239,16 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         cfg.disaggregation_decode_enable_radix_cache or cfg.enable_hierarchical_cache
     ):
         unsupported.append("decode radix cache or decode HiCache")
+    # Under storage write-back, L3 reads only pinned host copies, never the
+    # request KV this policy holds and frees.
     if (
         cfg.disaggregation_mode == "prefill"
         and cfg.enable_hierarchical_cache
         and (
-            cfg.hicache_storage_backend is not None
+            (
+                cfg.hicache_storage_backend is not None
+                and not hicache_storage_write_back_enabled(cfg)
+            )
             or cfg.hicache_write_policy != "write_back"
         )
     ):

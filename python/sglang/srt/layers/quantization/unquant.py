@@ -175,6 +175,7 @@ _BF16_SM107_FUSED_A_SPLITK_KEYS = frozenset(
 )
 _use_sm107_splitk_tactics = False
 _enable_bf16_splitk_heuristic = False
+_enable_bf16_splitk_wide_m = False
 _heuristic_warp_splitk_default_tactic = None
 _run_heuristic_warp_splitk = None
 _run_tgv_splitk = None
@@ -212,6 +213,14 @@ _BF16_SPLITK_HEURISTIC_M_RANGES = {
     (24576, 6144): ((33, 64), (128, 128)),  # dense MLP gate_up
 }
 _BF16_SPLITK_HEURISTIC_MAX_M = 128
+# SGLANG_BF16_SPLITK_GEMM_WIDE_M: o_proj and dense MLP down above 128 rows, TGV with a
+# 192-row token tile (tactic 29 = (64, 192, 5)), measured 25.3 / 20.5 us vs cuBLAS 34.2 / 28.0 at M 132.
+_BF16_SPLITK_WIDE_M_RANGES = {
+    (6144, 16384): ((129, 176),),  # o_proj
+    (6144, 12288): ((129, 176),),  # dense MLP down
+}
+_BF16_SPLITK_WIDE_MAX_M = 176
+_TGV_WIDE_LADDER = ((128, ((192, 29),)),)
 # dense_bf16_gemm_warp_splitk serves M <= 32.
 _BF16_WARP_SPLITK_MAX_M = 32
 # TGV 2-CTA tactics by rows per CTA pair, as (cta_n, tactic id) with cta_n >= M:
@@ -234,19 +243,24 @@ class Bf16SplitKRoute(NamedTuple):
 
 
 def bf16_splitk_heuristic_route(
-    m: int, n: int, k: int, num_sms: int
+    m: int, n: int, k: int, num_sms: int, wide_m: bool = False
 ) -> Optional[Bf16SplitKRoute]:
     """For a listed (N, K) and M: warp split-K up to M = 32; above, TGV with one
     token tile covering M and K split over its batch axis while the grid fits
     one wave; else None."""
-    if not 1 <= m <= _BF16_SPLITK_HEURISTIC_MAX_M or n % 16 or k % 256:
+    wide = m > _BF16_SPLITK_HEURISTIC_MAX_M
+    if wide and not wide_m:
         return None
-    m_ranges = _BF16_SPLITK_HEURISTIC_M_RANGES.get((n, k), ())
+    if not 1 <= m <= _BF16_SPLITK_WIDE_MAX_M or n % 16 or k % 256:
+        return None
+    m_ranges = (
+        _BF16_SPLITK_WIDE_M_RANGES if wide else _BF16_SPLITK_HEURISTIC_M_RANGES
+    ).get((n, k), ())
     if not any(m_lo <= m <= m_hi for m_lo, m_hi in m_ranges):
         return None
     if m <= _BF16_WARP_SPLITK_MAX_M:
         return Bf16SplitKRoute(kernel="warp", tactic=None, split_k=1)
-    for pair_rows, tactics in _TGV_SPLITK_LADDER:
+    for pair_rows, tactics in _TGV_WIDE_LADDER if wide else _TGV_SPLITK_LADDER:
         ctas = 2 * -(n // -pair_rows)
         if ctas > num_sms:
             continue
@@ -270,7 +284,11 @@ def _resolve_bf16_splitk_heuristic_route(
     m: int, n: int, k: int
 ) -> Optional[Bf16SplitKRoute]:
     route = bf16_splitk_heuristic_route(
-        m=m, n=n, k=k, num_sms=get_device_core_count(torch.cuda.current_device())
+        m=m,
+        n=n,
+        k=k,
+        num_sms=get_device_core_count(torch.cuda.current_device()),
+        wide_m=_enable_bf16_splitk_wide_m,
     )
     if route is not None and route.kernel == "warp":
         try:
@@ -279,8 +297,8 @@ def _resolve_bf16_splitk_heuristic_route(
             )
         except ValueError:
             route = None
-    if route is not None and (n, k, route.kernel) not in _bf16_splitk_heuristic_logged:
-        _bf16_splitk_heuristic_logged.add((n, k, route.kernel))
+    if route is not None and (n, k, route.kernel, route.tactic) not in _bf16_splitk_heuristic_logged:
+        _bf16_splitk_heuristic_logged.add((n, k, route.kernel, route.tactic))
         logger.info(f"BF16 split-K heuristic: M={m} N={n} K={k} -> {route}")
     return route
 
@@ -347,7 +365,7 @@ def bf16_linear_splitk_partials(
 
 
 def _init_bf16_splitk_heuristic() -> None:
-    global _enable_bf16_splitk_heuristic
+    global _enable_bf16_splitk_heuristic, _enable_bf16_splitk_wide_m
     global _heuristic_warp_splitk_default_tactic, _run_heuristic_warp_splitk
     global _run_tgv_splitk, _run_tgv_splitk_partials
 
@@ -365,6 +383,11 @@ def _init_bf16_splitk_heuristic() -> None:
     _run_tgv_splitk = tgv_splitk_bf16_gemm_out
     _run_tgv_splitk_partials = tgv_splitk_bf16_gemm_partials
     _enable_bf16_splitk_heuristic = True
+    _enable_bf16_splitk_wide_m = envs.SGLANG_BF16_SPLITK_GEMM_WIDE_M.get()
+    if _enable_bf16_splitk_wide_m:
+        logger.info(
+            f"BF16 split-K WIDE_M on: {_BF16_SPLITK_WIDE_M_RANGES} -> TGV tactic 29 split 2"
+        )
     logger.info(
         "BF16 split-K heuristic enabled for (N, K) -> M ranges "
         f"{_BF16_SPLITK_HEURISTIC_M_RANGES}"

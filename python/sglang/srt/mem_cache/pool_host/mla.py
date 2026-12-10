@@ -49,6 +49,13 @@ from sglang.srt.mem_cache.pool_host.npu_memfabric import (
     track_pinned_staging,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
+from sglang.srt.mem_cache.pool_host.pagewise_l2 import (
+    chunk_pages,
+    copy_page_runs_to_stage,
+    copy_stage_to_host_pages,
+    layer_runs,
+    pagewise_enabled,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_mps, is_npu, is_xpu
 
@@ -57,6 +64,15 @@ _is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_mps = is_mps()
+_HAS_TRITON = False
+if _is_cuda:
+    try:
+        import triton
+        import triton.language as tl
+
+        _HAS_TRITON = True
+    except ImportError:
+        pass
 if _is_cuda or _is_hip:
     from sgl_kernel.kvcacheio import (
         transfer_kv_all_layer_direct_lf_pf,
@@ -81,6 +97,74 @@ if _is_npu:
     from sgl_kernel_npu.kvcacheio import TransferDirection, transfer_kv_dim_exchange
 
 logger = logging.getLogger(__name__)
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _mla_paged_stage_transfer_i64_kernel(
+        stage_ptr,
+        dev_ptrs_ptr,
+        idx_ptr,
+        n_tokens,
+        stage_page_stride,
+        stage_layer_stride,
+        stage_tok_stride,
+        dev_row_stride,
+        PAGE_SIZE: tl.constexpr,
+        ROW_ELEMS: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        IS_LOAD: tl.constexpr,
+    ):
+        """Fused multi-layer scatter (IS_LOAD=True: stage -> device KV buffers) or
+        gather (IS_LOAD=False: device KV buffers -> stage) for page-major staging
+        tensor [n_pages, nseg, page_size, row_i64] in a single kernel launch."""
+        pid_t = tl.program_id(0)
+        pid_l = tl.program_id(1)
+
+        t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_valid = t < n_tokens
+        t64 = t.to(tl.int64)
+        page = t64 // PAGE_SIZE
+        off_in_page = t64 % PAGE_SIZE
+
+        dev_row = tl.load(idx_ptr + t64, mask=t_valid, other=0).to(tl.int64)
+        dev_base = tl.load(dev_ptrs_ptr + pid_l).to(tl.pointer_type(tl.int64))
+
+        stage_row_base = (
+            page * stage_page_stride
+            + pid_l.to(tl.int64) * stage_layer_stride
+            + off_in_page * stage_tok_stride
+        )
+        dev_row_base = dev_row * dev_row_stride
+
+        for c_start in tl.static_range(0, ROW_ELEMS, BLOCK_C):
+            c = c_start + tl.arange(0, BLOCK_C)
+            c_valid = c < ROW_ELEMS
+            mask = t_valid[:, None] & c_valid[None, :]
+            c64 = c.to(tl.int64)
+            if IS_LOAD:
+                vals = tl.load(
+                    stage_ptr + stage_row_base[:, None] + c64[None, :],
+                    mask=mask,
+                    other=0,
+                )
+                tl.store(
+                    dev_base + dev_row_base[:, None] + c64[None, :],
+                    vals,
+                    mask=mask,
+                )
+            else:
+                vals = tl.load(
+                    dev_base + dev_row_base[:, None] + c64[None, :],
+                    mask=mask,
+                    other=0,
+                )
+                tl.store(
+                    stage_ptr + stage_row_base[:, None] + c64[None, :],
+                    vals,
+                    mask=mask,
+                )
 
 
 class MLAHostAllocation(msgspec.Struct, frozen=True, kw_only=True):
@@ -297,7 +381,38 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         )
         if self._native_buffers is None:
             self._init_device_row_stride(self.device_kv_buffers)
+        self._init_pagewise_dev_ptrs()
         self._init_write_back_staging_buffers(write_back_staging)
+
+    def _init_pagewise_dev_ptrs(self) -> None:
+        self._host_layer_dev_ptrs = None
+        self._host_layer_dev_bufs = None
+        self._host_layer_dev_ptrs_aligned8 = False
+        if (
+            not _is_cuda
+            or self._is_dummy
+            or self._layer_shard_enabled
+            or self._native_buffers is not None
+            or not self.device_kv_buffers
+            or len(self.device_kv_buffers) != self.layer_num
+        ):
+            return
+        ptrs = [0] * self.layer_num
+        bufs = [None] * self.layer_num
+        seen = 0
+        for ctrl_layer, host_layer in self._host_layer_by_controller.items():
+            buf_idx = self._buffer_index_by_layer[ctrl_layer]
+            buf = self.device_kv_buffers[buf_idx]
+            ptrs[host_layer] = buf.data_ptr()
+            bufs[host_layer] = buf
+            seen += 1
+        if seen != self.layer_num or any(p == 0 for p in ptrs):
+            return
+        self._host_layer_dev_ptrs = torch.tensor(
+            ptrs, dtype=torch.int64, device=self._transfer_device
+        )
+        self._host_layer_dev_bufs = tuple(bufs)
+        self._host_layer_dev_ptrs_aligned8 = all(p % 8 == 0 for p in ptrs)
 
     def get_contiguous_buf_infos(self):
         """Return (data_ptrs, data_lens, item_lens) in the same format as device pool,
@@ -872,6 +987,169 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         else:
             raise ValueError(f"Unsupported IO backend: {io_backend}")
 
+    def pagewise_load_ok(self, io_backend) -> bool:
+        return (
+            _is_cuda
+            and io_backend == "direct"
+            and self.layout == "page_first_direct"
+            and not self._is_dummy
+            and not self._layer_shard_enabled
+            and self.dcp_size == 1
+            and self._native_buffers is None
+            and self.kv_buffer is not None
+            and self.kv_buffer.is_contiguous()
+            and getattr(self, "_host_layer_dev_ptrs", None) is not None
+            and self.device_rows_packed
+            and self.kv_buffer.stride(1) * self.kv_buffer.element_size()
+            == self.page_size * self.device_row_stride_bytes
+        )
+
+    def prepare_transfer_indices(self, host_indices, device_indices, io_backend):
+        if pagewise_enabled() and self.pagewise_load_ok(io_backend):
+            if device_indices.device != self._transfer_device:
+                device_indices = device_indices.pin_memory().to(
+                    self._transfer_device, non_blocking=True
+                )
+        return host_indices, device_indices
+
+    def _transfer_stage_device_rows(
+        self,
+        stage: torch.Tensor,
+        device_indices: torch.Tensor,
+        first_host_layer: int,
+        nseg: int,
+        *,
+        is_load: bool,
+    ) -> None:
+        n, _, units, row_bytes = stage.shape
+        n_tokens = n * units
+        if n_tokens == 0 or nseg == 0:
+            return
+        if not device_indices.is_contiguous():
+            device_indices = device_indices.contiguous()
+        dev_row_stride_bytes = self.device_row_stride_bytes
+        if (
+            _HAS_TRITON
+            and self._host_layer_dev_ptrs is not None
+            and self._host_layer_dev_ptrs_aligned8
+            and row_bytes % 8 == 0
+            and dev_row_stride_bytes % 8 == 0
+            and stage.data_ptr() % 8 == 0
+        ):
+            stage_i64 = stage.view(torch.int64)
+            row_i64 = row_bytes // 8
+            block_t = 4
+            block_c = min(256, triton.next_power_of_2(row_i64))
+            grid = (triton.cdiv(n_tokens, block_t), nseg)
+            _mla_paged_stage_transfer_i64_kernel[grid](
+                stage_i64,
+                self._host_layer_dev_ptrs[first_host_layer : first_host_layer + nseg],
+                device_indices,
+                n_tokens,
+                stage_i64.stride(0),
+                stage_i64.stride(1),
+                stage_i64.stride(2),
+                dev_row_stride_bytes // 8,
+                PAGE_SIZE=units,
+                ROW_ELEMS=row_i64,
+                BLOCK_T=block_t,
+                BLOCK_C=block_c,
+                IS_LOAD=is_load,
+                num_warps=4,
+            )
+            return
+        for k in range(nseg):
+            dev_u8 = self._host_layer_dev_bufs[first_host_layer + k].view(torch.uint8)
+            dev_rows = dev_u8.view(dev_u8.shape[0], -1)
+            if is_load:
+                dev_rows.index_copy_(
+                    0, device_indices, stage[:, k].reshape(n_tokens, row_bytes)
+                )
+            else:
+                stage[:, k].copy_(
+                    dev_rows.index_select(0, device_indices).view(n, units, row_bytes)
+                )
+
+    def load_to_device_layers_pagewise(
+        self, device_pool, host_indices, device_indices, layer_ids, *, is_draft=False
+    ):
+        """Page-wise H2D load for consecutive host layers via a GPU staging buffer
+        and a single fused multi-layer scatter kernel (no device_indices.cpu() sync)."""
+        assert not self._is_dummy, "load on a dummy (non-src MLA) host pool"
+        ids = [l for l in layer_ids if is_draft or l in self._target_layer_indices]
+        if not ids or host_indices.numel() == 0:
+            return
+        units = self.page_size
+        if host_indices.device.type != "cpu":
+            host_indices = host_indices.cpu()
+        if device_indices.device != self._transfer_device:
+            device_indices = device_indices.to(self._transfer_device, non_blocking=True)
+        assert host_indices.numel() % units == 0, (
+            f"page-wise MLA load requires page-aligned indices, got {host_indices.numel()} % {units}"
+        )
+        host_pages = host_indices[::units] // units
+        buf = self.kv_buffer
+        layer_bytes = buf.stride(1) * buf.element_size()
+        row_bytes = layer_bytes // units
+        host_layers = [self._host_layer_by_controller[l] for l in ids]
+        if not getattr(self, "_pagewise_logged", False):
+            self._pagewise_logged = True
+            logger.info(
+                "HiCache FP8 MLA page-wise L2 path active: layout=%s, layers=%d, "
+                "row_bytes=%d, page_size=%d, triton=%s",
+                self.layout,
+                self.layer_num,
+                row_bytes,
+                units,
+                _HAS_TRITON
+                and self._host_layer_dev_ptrs_aligned8
+                and row_bytes % 8 == 0,
+            )
+        for first, nseg, _ in layer_runs(host_layers):
+            step = chunk_pages(nseg * layer_bytes)
+            for start in range(0, host_pages.numel(), step):
+                pages = host_pages[start : start + step]
+                n = pages.numel()
+                d = device_indices[start * units : (start + n) * units]
+                stage = torch.empty(
+                    (n, nseg, units, row_bytes), dtype=torch.uint8, device=d.device
+                )
+                copy_page_runs_to_stage(buf, pages, first, nseg, stage)
+                self._transfer_stage_device_rows(
+                    stage, d, first, nseg, is_load=True
+                )
+                del stage  # free before the next chunk's stage, so the peak stays one stage
+
+    def _backup_pagewise(self, host_indices, device_indices) -> None:
+        """Page-wise D2H write-back: gather every layer into a GPU stage in one
+        fused kernel launch, then copy whole contiguous pages to host DRAM."""
+        if host_indices.numel() == 0:
+            return
+        units = self.page_size
+        if host_indices.device.type != "cpu":
+            host_indices = host_indices.cpu()
+        if device_indices.device != self._transfer_device:
+            device_indices = device_indices.to(self._transfer_device, non_blocking=True)
+        assert host_indices.numel() % units == 0, (
+            f"page-wise MLA backup requires page-aligned indices, got {host_indices.numel()} % {units}"
+        )
+        host_pages = host_indices[::units] // units
+        buf = self.kv_buffer
+        layer_bytes = buf.stride(1) * buf.element_size()
+        row_bytes = layer_bytes // units
+        layers = self.layer_num
+        step = chunk_pages(layers * layer_bytes)
+        for start in range(0, host_pages.numel(), step):
+            pages = host_pages[start : start + step]
+            n = pages.numel()
+            d = device_indices[start * units : (start + n) * units]
+            stage = torch.empty(
+                (n, layers, units, row_bytes), dtype=torch.uint8, device=d.device
+            )
+            self._transfer_stage_device_rows(stage, d, 0, layers, is_load=False)
+            copy_stage_to_host_pages(stage, buf, pages)
+            del stage
+
     def _backup_from_device_per_layer(
         self,
         host_indices,
@@ -1032,6 +1310,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         self, device_pool, host_indices, device_indices, io_backend
     ):
         assert not self._is_dummy, "backup on a dummy (non-src MLA) host pool"
+        if pagewise_enabled() and self.pagewise_load_ok(io_backend):
+            self._backup_pagewise(host_indices, device_indices)
+            return
         host_indices = maybe_dcp_kernel_indices(
             host_indices, self.dcp_size, self.dcp_rank
         )

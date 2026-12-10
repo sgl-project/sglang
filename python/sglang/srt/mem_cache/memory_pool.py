@@ -85,12 +85,13 @@ from sglang.srt.mem_cache.layout.token_major import (
 )
 from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_flags, get_parallel, get_platform
+from sglang.srt.runtime_context import get_flags, get_memory, get_parallel, get_platform
 from sglang.srt.utils import (
     ceil_align,
     cpu_has_amx_support,
     is_cpu,
     is_cuda,
+    is_float4_e2m1fn_x2,
     is_gfx95_supported,
     is_hip,
     is_npu,
@@ -109,6 +110,9 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_P_ROW_CHECK = [int(os.environ.get("SGLANG_DSA_P_ROW_CHECK", "0"))]
+# SGLANG_DSA_P_RECORDS_FUSED_Q: the first fused write in this process logs once (gates grep the line).
+_P_RECORDS_FUSED_Q_LOGGED = [False]
 
 # Debug-only invariant in the Mamba slot-donation path calls tensor.item(), which
 # forces a per-request cudaStreamSynchronize on the scheduler thread and can stall
@@ -4231,7 +4235,16 @@ class HybridLinearKVPool(KVCache):
             DSAPoolClass = (
                 full_kv_pool_class
                 if full_kv_pool_class is not None
-                else DSATokenToKVPool
+                else (
+                    DSANVFP4TokenToKVPool
+                    if is_float4_e2m1fn_x2(dtype)
+                    else DSATokenToKVPool
+                )
+            )
+            dsa_quant_kwargs = (
+                {"quant_method": quant_method}
+                if issubclass(DSAPoolClass, DSANVFP4TokenToKVPool)
+                else {}
             )
             self.full_kv_pool = DSAPoolClass(
                 size=size,
@@ -4251,6 +4264,7 @@ class HybridLinearKVPool(KVCache):
                 skip_topk_layers=skip_topk_layers,
                 kv_scale_ue8m0=kv_scale_ue8m0,
                 use_fp4_indexer=use_fp4_indexer,
+                **dsa_quant_kwargs,
             )
         else:
             MLAPoolClass = (
@@ -4439,6 +4453,11 @@ class HybridLinearKVPool(KVCache):
         self._wait_for_layer(layer_id)
         layer_id = self._transfer_full_attention_id(layer_id)
         return self.full_kv_pool.get_raw_kv_buffer(layer_id)
+
+    def get_nvfp4_mla_buffers(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        self._wait_for_layer(layer_id)
+        layer_id = self._transfer_full_attention_id(layer_id)
+        return self.full_kv_pool.get_nvfp4_mla_buffers(layer_id)
 
     def get_dequant_workspace(self) -> tuple[torch.Tensor, torch.Tensor]:
         return self.full_kv_pool.get_dequant_workspace()
@@ -5736,6 +5755,1075 @@ class DSATokenToKVPool(MLATokenToKVPool):
         for index_k_cache in self.index_k_with_scale_buffer:
             kv_size_bytes += get_tensor_size_bytes(index_k_cache)
         return kv_size_bytes
+
+
+class DSATRTRowNVFP4TokenToKVPool(DSATokenToKVPool):
+    """PD-decode DSA pool (SGLANG_DSA_D_NVFP4_TRTROW=1): each token's 576-wide MLA row
+    (target or MTP draft) is TensorRT-LLM's NVFP4 row from trtrow-core (360 content
+    bytes at a 368 B stride, fixed global scale); the indexer cache keeps its FP8 layout.
+
+    Rows move as opaque bytes (move_kv_cache, retraction copies, PD pages). The DSA
+    backend writes them with the fused RoPE/quant writer and reads them through the
+    per-request dedup gather into compact FP8.
+    """
+
+    def _create_buffers(self):
+        from sglang.kernels.ops.attention.dsa.nvfp4_mla_row360_layout import (
+            GLOBAL_DEQUANT_SCALE,
+            GLOBAL_QUANT_SCALE,
+            HEAD_DIM,
+            row_stride,
+        )
+
+        assert self.kv_lora_rank + self.qk_rope_head_dim == HEAD_DIM
+        self.nvfp4_row_stride = row_stride()
+        self.kv_cache_dim = self.nvfp4_row_stride
+        self.store_dtype = torch.uint8
+        super()._create_buffers()
+        self.kv_global_dequant_scale = torch.full(
+            (1,), GLOBAL_DEQUANT_SCALE, dtype=torch.float32, device=self.device
+        )
+        self.kv_global_quant_scale = torch.full(
+            (1,), GLOBAL_QUANT_SCALE, dtype=torch.float32, device=self.device
+        )
+
+    def set_mla_kv_buffer(
+        self,
+        layer: RadixAttention,
+        loc_info,
+        cache_k_nope: torch.Tensor,
+        cache_k_rope: torch.Tensor,
+        layer_id_override: Optional[int] = None,
+    ):
+        from sglang.kernels.ops.attention.dsa.nvfp4_mla_row360 import quantize_write
+
+        loc, _, _ = unwrap_write_loc(loc_info)
+        self._check_physical_write_loc(loc_info, "set_mla_kv_buffer (DSA TRT row)")
+        layer_id = (
+            layer_id_override if layer_id_override is not None else layer.layer_id
+        )
+        quantize_write(
+            self.kv_buffer[layer_id - self.start_layer],
+            loc,
+            cache_k_nope,
+            cache_k_rope,
+            self.kv_global_quant_scale,
+        )
+
+    def get_nvfp4_mla_buffers(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """One layer's rows as [slots, row_stride] uint8 and the global dequant scale [1]."""
+        if self.layer_transfer_counter is not None:
+            self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        rows = self.kv_buffer[layer_id - self.start_layer]
+        return rows.view(rows.shape[0], self.nvfp4_row_stride), self.kv_global_dequant_scale
+
+
+class DSAFp8RopeRecordTokenToKVPool(DSATRTRowNVFP4TokenToKVPool):
+    """SGLANG_DSA_D576_INPLACE: the TRT-row decode pool with 352-byte nvfp4.fp8rope
+    records (no global scale) instead of 368-byte TRT rows, target and MTP draft alike.
+    The fused D writer fills them and FlashInfer PrimTS reads them in place; the
+    indexer cache is unchanged. Rows still move as opaque bytes."""
+
+    def _create_buffers(self):
+        from sglang.srt.mem_cache.dsa_trtrow_d import FP8ROPE_RECORD_BYTES
+
+        assert self.kv_lora_rank + self.qk_rope_head_dim == 576
+        self.nvfp4_row_stride = FP8ROPE_RECORD_BYTES
+        self.kv_cache_dim = FP8ROPE_RECORD_BYTES
+        self.store_dtype = torch.uint8
+        DSATokenToKVPool._create_buffers(self)
+        # Records carry no global scale; the writer takes this one and ignores it.
+        self.kv_global_dequant_scale = None
+        self.kv_global_quant_scale = torch.ones(1, dtype=torch.float32, device=self.device)
+        logger.info(
+            f"DSA_D576_INPLACE pool rows={self.size + self.page_size} "
+            f"bytes_per_row={FP8ROPE_RECORD_BYTES} layers={self.layer_num}"
+        )
+
+    def _refuse(self, *args, **kwargs):
+        from sglang.srt.mem_cache.dsa_trtrow_d import refuse_d576
+
+        refuse_d576("a raw MLA KV read or combined-row write")
+
+    set_mla_kv_buffer = _refuse
+    set_kv_buffer = _refuse
+    get_mla_kv_buffer = _refuse
+
+
+def move_kv_cache_native(
+    k_buffer: List[torch.Tensor],
+    v_buffer: List[torch.Tensor],
+    tgt_loc: torch.Tensor,
+    src_loc: torch.Tensor,
+):
+    """Move token-granular K/V rows from ``src_loc`` to ``tgt_loc``.
+
+    Buffers are the per-layer 3-D ``[max_slots, head_num, head_dim]`` pools;
+    direct advanced indexing on dim 0.
+    """
+    if tgt_loc.numel() == 0:
+        return
+
+    tgt_loc_flat = tgt_loc.view(-1).long()
+    src_loc_flat = src_loc.view(-1).long()
+    for k_cache, v_cache in zip(k_buffer, v_buffer):
+        k_cache[tgt_loc_flat] = k_cache[src_loc_flat]
+        v_cache[tgt_loc_flat] = v_cache[src_loc_flat]
+
+
+@triton.jit
+def masked_set_kv_buffer_kernel(
+    k_ptr,
+    v_ptr,
+    k_buffer_ptr,
+    v_buffer_ptr,
+    loc_ptr,
+    mask_ptr,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    CHUNK: tl.constexpr,
+    k_stride_B: tl.constexpr,
+    k_stride_H: tl.constexpr,
+    v_stride_B: tl.constexpr,
+    v_stride_H: tl.constexpr,
+    k_buffer_stride: tl.constexpr,
+    v_buffer_stride: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid >= N:
+        return
+
+    do_write = tl.load(mask_ptr + pid) != 0
+    if not do_write:
+        return
+
+    loc = tl.load(loc_ptr + pid)
+    total = H * D
+    num_chunks = tl.cdiv(total, CHUNK)
+
+    for c in range(num_chunks):
+        offs = tl.arange(0, CHUNK)
+        idx = c * CHUNK + offs
+        mask = idx < total
+        row = idx // D
+        col = idx % D
+
+        key = tl.load(k_ptr + pid * k_stride_B + row * k_stride_H + col, mask=mask)
+        tl.store(k_buffer_ptr + loc * k_buffer_stride + idx, key, mask=mask)
+
+        value = tl.load(v_ptr + pid * v_stride_B + row * v_stride_H + col, mask=mask)
+        tl.store(v_buffer_ptr + loc * v_buffer_stride + idx, value, mask=mask)
+
+
+class MHATokenToKOnlyPool(KVCache):
+    """K-only pool for MiniMax sparse layers whose index branch never reads V
+    (``sparse_disable_index_value``); allocating V would waste memory."""
+
+    def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
+        from sglang.srt.mem_cache.device_pool_info import (
+            DevicePoolInfo,
+            IndexKeyBufferInfo,
+            IndexKeyLayout,
+        )
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        return (
+            DevicePoolInfo(
+                pool_name=PoolName.INDEXER,
+                indices_from_pool=PoolName.KV,
+                layer_ids=self.model_layer_ids,
+                buffer_info=IndexKeyBufferInfo(
+                    page_size=self.page_size,
+                    compress_ratio=1,
+                    key_layout=IndexKeyLayout.KEY_ROWS,
+                    # NPU stores these rows with an explicit physical page axis.
+                    buffers=tuple(
+                        buffer.view(-1, self.head_num, self.head_dim)
+                        for buffer in self.k_buffer
+                    ),
+                ),
+            ),
+        )
+
+    def __init__(
+        self,
+        size: int,
+        page_size: int,
+        dtype: torch.dtype,
+        head_num: int,
+        head_dim: int,
+        layer_num: int,
+        device: str,
+        enable_memory_saver: bool,
+        start_layer: Optional[int] = None,
+        end_layer: Optional[int] = None,
+    ):
+        super().__init__(
+            size,
+            page_size,
+            dtype,
+            layer_num,
+            device,
+            enable_memory_saver,
+            start_layer,
+            end_layer,
+        )
+        self.model_layer_ids = tuple(
+            range(self.start_layer, self.start_layer + self.layer_num)
+        )
+        self.head_num = head_num
+        self.head_dim = head_dim
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            with (
+                torch.cuda.use_mem_pool(self.custom_mem_pool)
+                if self.enable_custom_mem_pool
+                else nullcontext()
+            ):
+                self.k_buffer = [
+                    torch.zeros(
+                        (size + page_size, head_num, head_dim),
+                        dtype=self.store_dtype,
+                        device=device,
+                    )
+                    for _ in range(layer_num)
+                ]
+        self._finalize_allocation_log(size)
+
+    def _get_key_buffer(self, layer_id: int):
+        if self.store_dtype != self.dtype:
+            return self.k_buffer[layer_id - self.start_layer].view(self.dtype)
+        return self.k_buffer[layer_id - self.start_layer]
+
+    def register_layer_transfer_counter(
+        self, layer_transfer_counter: LayerDoneCounter
+    ) -> None:
+        self.layer_transfer_counter = layer_transfer_counter
+
+    def get_key_buffer(self, layer_id: int):
+        if self.layer_transfer_counter is not None:
+            self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        return self._get_key_buffer(layer_id)
+
+    def set_k_buffer(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+    ) -> None:
+        if cache_k.dtype != self.dtype:
+            cache_k = cache_k.to(self.dtype)
+        if self.store_dtype != self.dtype:
+            cache_k = cache_k.view(self.store_dtype)
+        self.k_buffer[layer_id][loc] = cache_k
+
+    def move_k_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
+        """Copy K rows to new token slots in every layer."""
+        if self.layer_num == 0 or tgt_loc.numel() == 0:
+            return
+        size_limit = self.size + self.page_size
+        maybe_detect_oob(tgt_loc, 0, size_limit, "move_k_cache tgt_loc")
+        maybe_detect_oob(src_loc, 0, size_limit, "move_k_cache src_loc")
+
+        tgt_loc = tgt_loc.reshape(-1).long()
+        src_loc = src_loc.reshape(-1).long()
+        for k_cache in self.k_buffer:
+            k_cache[tgt_loc] = k_cache[src_loc]
+
+    def get_value_buffer(self, layer_id: int) -> torch.Tensor:
+        raise NotImplementedError("MHATokenToKOnlyPool does not allocate V")
+
+    def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        raise NotImplementedError("MHATokenToKOnlyPool does not allocate V")
+
+    def set_kv_buffer(
+        self,
+        layer: RadixAttention,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        k_scale: Optional[float] = None,
+        v_scale: Optional[float] = None,
+        layer_id_override: Optional[int] = None,
+    ) -> None:
+        # Routed through MiniMaxSparseKVPool.set_index_k_buffer instead.
+        raise NotImplementedError(
+            "MHATokenToKOnlyPool: use set_index_k_buffer on the parent "
+            "MiniMaxSparseKVPool — this pool does not store V"
+        )
+
+    def get_kv_size_bytes(self):
+        k_size_bytes = sum(get_tensor_size_bytes(k) for k in self.k_buffer)
+        return k_size_bytes, 0
+
+
+def get_minimax_sparse_index_dtype(
+    *, fp8_attn_gemm: bool, kv_cache_dtype: torch.dtype, model_dtype: torch.dtype
+) -> torch.dtype:
+    """Return the index-K cache dtype; the pool's cell-size estimate must match it."""
+    # fp8 attn-GEMM mode runs the indexer GEMMs in fp8 too. On Hopper, fp8_e4m3 KV
+    # also stores the index K in fp8 for the fp16-widened Triton decode; elsewhere
+    # plain fp8 KV keeps the index K in the model dtype.
+    if fp8_attn_gemm or (
+        _is_cuda and get_platform().is_sm90 and kv_cache_dtype == torch.float8_e4m3fn
+    ):
+        return kv_cache_dtype
+    if _is_gfx95_supported and envs.SGLANG_OPT_MINIMAX_M3_FP8_INDEX_CACHE.get():
+        return torch.float8_e4m3fn
+    return model_dtype
+
+
+class MiniMaxSparseKVPool(KVCache):
+    def __init__(
+        self,
+        size: int,
+        page_size: int,
+        dtype: torch.dtype,
+        head_num: int,
+        head_dim: int,
+        idx_head_dim: int,
+        dense_layer_ids: List[int],
+        sparse_layer_ids: List[int],
+        device: str,
+        disable_value_sparse_layer_ids: Optional[List[int]] = None,
+        enable_memory_saver: bool = False,
+        index_dtype: Optional[torch.dtype] = None,
+        start_layer: Optional[int] = None,
+        end_layer: Optional[int] = None,
+        main_pool_cls=MHATokenToKVPool,
+        index_kv_pool_cls=MHATokenToKVPool,
+        index_k_pool_cls=MHATokenToKOnlyPool,
+        enable_hisparse: bool = False,
+        host_to_device_ratio: int = 2,
+    ):
+        # Do not call super().__init__() — delegate to sub-pools instead.
+        self.size = size
+        self.page_size = page_size
+        self.dtype = dtype
+        self.device = device
+        self.use_minimax_fused_kv_index_store = (
+            envs.SGLANG_OPT_USE_MINIMAX_FUSED_KV_INDEX_STORE.get()
+        )
+
+        local_dense_layer_ids = [
+            lid for lid in dense_layer_ids if start_layer <= lid < end_layer
+        ]
+        local_sparse_layer_ids = [
+            lid for lid in sparse_layer_ids if start_layer <= lid < end_layer
+        ]
+
+        index_dtype = index_dtype if index_dtype is not None else dtype
+        index_pool_size = size * host_to_device_ratio if enable_hisparse else size
+
+        # Split sparse layers by V policy: kv_sparse (index_kv_pool holds K+V) vs
+        # k_only_sparse (index_k_pool holds only K; V is never read).
+        disable_set = set(disable_value_sparse_layer_ids or [])
+        local_kv_sparse_layer_ids = [
+            g for g in local_sparse_layer_ids if g not in disable_set
+        ]
+        local_k_only_sparse_layer_ids = [
+            g for g in local_sparse_layer_ids if g in disable_set
+        ]
+
+        # Membership check across all sparse layers, regardless of split.
+        self.sparse_layer_id_mapping: dict[int, int] = {
+            gid: i for i, gid in enumerate(local_sparse_layer_ids)
+        }
+        # Per-sub-pool local indices.
+        self.index_kv_layer_id_mapping: dict[int, int] = {
+            gid: i for i, gid in enumerate(local_kv_sparse_layer_ids)
+        }
+        self.index_k_layer_id_mapping: dict[int, int] = {
+            gid: i for i, gid in enumerate(local_k_only_sparse_layer_ids)
+        }
+
+        self._dense_layer_ids = set(local_dense_layer_ids)
+        main_layer_num = len(local_dense_layer_ids) + len(local_sparse_layer_ids)
+        if enable_hisparse:
+            from sglang.srt.mem_cache.hisparse_memory_pool import (
+                HiSparseMHAMainPool,
+            )
+
+            self.dense_pool = (
+                main_pool_cls(
+                    size=index_pool_size,
+                    page_size=page_size,
+                    dtype=dtype,
+                    head_num=head_num,
+                    head_dim=head_dim,
+                    layer_num=len(local_dense_layer_ids),
+                    device=device,
+                    enable_memory_saver=enable_memory_saver,
+                    start_layer=start_layer,
+                    end_layer=start_layer + len(local_dense_layer_ids),
+                )
+                if local_dense_layer_ids
+                else None
+            )
+            self.main_pool = HiSparseMHAMainPool(
+                size=size,
+                page_size=page_size,
+                dtype=dtype,
+                head_num=head_num,
+                head_dim=head_dim,
+                layer_num=len(local_sparse_layer_ids),
+                device=device,
+                enable_memory_saver=enable_memory_saver,
+                start_layer=local_sparse_layer_ids[0],
+                end_layer=end_layer,
+            )
+        else:
+            self.dense_pool = None
+            self.main_pool = main_pool_cls(
+                size=size,
+                page_size=page_size,
+                dtype=dtype,
+                head_num=head_num,
+                head_dim=head_dim,
+                layer_num=main_layer_num,
+                device=device,
+                enable_memory_saver=enable_memory_saver,
+                start_layer=start_layer,
+                end_layer=end_layer,
+            )
+
+        self.index_kv_pool: Optional[MHATokenToKVPool] = (
+            index_kv_pool_cls(
+                size=index_pool_size,
+                page_size=page_size,
+                dtype=index_dtype,
+                head_num=1,
+                head_dim=idx_head_dim,
+                layer_num=len(local_kv_sparse_layer_ids),
+                device=device,
+                enable_memory_saver=enable_memory_saver,
+            )
+            if local_kv_sparse_layer_ids
+            else None
+        )
+
+        self.index_k_pool: Optional[MHATokenToKOnlyPool] = (
+            index_k_pool_cls(
+                size=index_pool_size,
+                page_size=page_size,
+                dtype=index_dtype,
+                head_num=1,
+                head_dim=idx_head_dim,
+                layer_num=len(local_k_only_sparse_layer_ids),
+                device=device,
+                enable_memory_saver=enable_memory_saver,
+            )
+            if local_k_only_sparse_layer_ids
+            else None
+        )
+
+        if enable_hisparse:
+            self.main_pool.model_layer_ids = tuple(local_sparse_layer_ids)
+            if self.dense_pool is not None:
+                self.dense_pool.model_layer_ids = tuple(local_dense_layer_ids)
+        if self.index_kv_pool is not None:
+            self.index_kv_pool.model_layer_ids = tuple(local_kv_sparse_layer_ids)
+
+        self.mem_usage = self.main_pool.mem_usage
+        if self.dense_pool is not None:
+            self.mem_usage += self.dense_pool.mem_usage
+        if self.index_kv_pool is not None:
+            self.mem_usage += self.index_kv_pool.mem_usage
+        if self.index_k_pool is not None:
+            self.index_k_pool.model_layer_ids = tuple(local_k_only_sparse_layer_ids)
+            self.mem_usage += self.index_k_pool.mem_usage
+
+        # HiCacheController reads these from the top-level KV pool wrapper.
+        self.layer_num = main_layer_num
+        self.start_layer = start_layer
+        self.end_layer = end_layer
+        # PD disaggregation reads these directly (no fallback) off the wrapper.
+        self.head_num = self.main_pool.head_num
+        self.head_dim = self.main_pool.head_dim
+        self.v_head_dim = self.main_pool.v_head_dim
+        self.store_dtype = self.main_pool.store_dtype
+        self.layer_transfer_counter = None
+        self._enable_hisparse = enable_hisparse
+
+    def register_mapping(self, mapping: torch.Tensor) -> None:
+        assert self._enable_hisparse
+        self.main_pool.register_mapping(mapping)
+
+    def _translate_loc_to_hisparse_device(self, indices: torch.Tensor) -> torch.Tensor:
+        assert self._enable_hisparse
+        return self.main_pool._translate_loc_to_hisparse_device(indices)
+
+    def translate_loc_to_hisparse_device(self, indices: torch.Tensor) -> torch.Tensor:
+        assert self._enable_hisparse
+        return self.main_pool.translate_loc_to_hisparse_device(indices)
+
+    def translate_loc_from_full_to_hisparse_device(
+        self, indices: torch.Tensor
+    ) -> torch.Tensor:
+        assert self._enable_hisparse
+        return self.main_pool.translate_loc_from_full_to_hisparse_device(indices)
+
+    def translate_loc_from_full_to_compressed(
+        self, indices: torch.Tensor
+    ) -> torch.Tensor:
+        assert self._enable_hisparse
+        return self.main_pool.translate_loc_from_full_to_compressed(indices)
+
+    @property
+    def bytes_per_token_k(self) -> int:
+        assert self._enable_hisparse
+        return self.main_pool.bytes_per_token_k
+
+    @property
+    def full_to_hisparse_device_index_mapping(self):
+        assert self._enable_hisparse
+        return self.main_pool.full_to_hisparse_device_index_mapping
+
+    def register_layer_transfer_counter(
+        self, layer_transfer_counter: LayerDoneCounter
+    ) -> None:
+        self.layer_transfer_counter = layer_transfer_counter
+
+    def get_kv_cache_quant_method(self) -> Any:
+        # The base unwrap chain only knows full_kv_pool/swa_kv_pool; the dense
+        # KV (what attention backends quantize against) lives in main_pool here.
+        return self.main_pool.get_kv_cache_quant_method()
+
+    def _wait_for_layer(self, layer_id: int) -> None:
+        if self.layer_transfer_counter is not None:
+            self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+
+    def _pool_for(self, layer_id: int) -> MHATokenToKVPool:
+        if self.dense_pool is not None and layer_id in self._dense_layer_ids:
+            return self.dense_pool
+        return self.main_pool
+
+    def get_key_buffer(self, layer_id: int) -> torch.Tensor:
+        self._wait_for_layer(layer_id)
+        return self._pool_for(layer_id).get_key_buffer(layer_id)
+
+    def get_value_buffer(self, layer_id: int) -> torch.Tensor:
+        self._wait_for_layer(layer_id)
+        return self._pool_for(layer_id).get_value_buffer(layer_id)
+
+    def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        self._wait_for_layer(layer_id)
+        return self._pool_for(layer_id).get_kv_buffer(layer_id)
+
+    def get_index_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        self._wait_for_layer(layer_id)
+        mapped_id = self.index_kv_layer_id_mapping.get(layer_id)
+        if mapped_id is None:
+            raise ValueError(
+                f"layer_id={layer_id} does not have an index V cache "
+                f"(either dense, or in the K-only group). "
+                f"index_kv layers: {list(self.index_kv_layer_id_mapping.keys())}"
+            )
+        return self.index_kv_pool.get_kv_buffer(mapped_id)
+
+    def get_index_k_buffer(self, layer_id: int) -> torch.Tensor:
+        self._wait_for_layer(layer_id)
+        # First try the K-only pool; fall back to the index_kv pool's K side
+        # so callers that just need K work for both sparse subgroups.
+        mapped_id = self.index_k_layer_id_mapping.get(layer_id)
+        if mapped_id is not None:
+            return self.index_k_pool.get_key_buffer(mapped_id)
+        mapped_id = self.index_kv_layer_id_mapping.get(layer_id)
+        if mapped_id is not None:
+            return self.index_kv_pool.get_key_buffer(mapped_id)
+        raise ValueError(
+            f"layer_id={layer_id} is not a sparse attention layer; "
+            f"sparse layers: {list(self.sparse_layer_id_mapping.keys())}"
+        )
+
+    def set_kv_buffer(
+        self,
+        layer: RadixAttention,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        k_scale: Optional[float] = None,
+        v_scale: Optional[float] = None,
+    ) -> None:
+        """Write main K/V at `loc`. Works for any layer (dense or sparse).
+
+        Scale semantics follow MHATokenToKVPool: None means unit scale;
+        a non-None scale is applied with an in-place div_ before the fp8 cast.
+        """
+        self._pool_for(layer.layer_id).set_kv_buffer(
+            layer,
+            loc,
+            cache_k,
+            cache_v,
+            k_scale,
+            v_scale,
+        )
+
+    def set_index_kv_buffer(
+        self,
+        layer: RadixAttention,
+        loc: torch.Tensor,
+        cache_idx_k: torch.Tensor,
+        cache_idx_v: torch.Tensor,
+        k_scale: Optional[float] = None,
+        v_scale: Optional[float] = None,
+    ) -> None:
+        mapped_id = self.index_kv_layer_id_mapping.get(layer.layer_id)
+        if mapped_id is None:
+            raise ValueError(
+                f"layer.layer_id={layer.layer_id} does not have an index V "
+                f"cache (either dense, or in the K-only group). "
+                f"index_kv layers: {list(self.index_kv_layer_id_mapping.keys())}"
+            )
+        self.index_kv_pool.set_kv_buffer(
+            layer,
+            loc,
+            cache_idx_k,
+            cache_idx_v,
+            k_scale,
+            v_scale,
+            layer_id_override=mapped_id,
+        )
+
+    def set_index_k_buffer(
+        self,
+        layer: RadixAttention,
+        loc: torch.Tensor,
+        cache_idx_k: torch.Tensor,
+        k_scale: Optional[float] = None,
+    ) -> None:
+        mapped_id = self.index_k_layer_id_mapping.get(layer.layer_id)
+        if mapped_id is None:
+            raise ValueError(
+                f"layer.layer_id={layer.layer_id} is not in the K-only "
+                f"sparse group. K-only layers: "
+                f"{list(self.index_k_layer_id_mapping.keys())}"
+            )
+        sub_pool = self.index_k_pool
+        if cache_idx_k.dtype != sub_pool.dtype:
+            if k_scale is not None:
+                cache_idx_k = cache_idx_k / k_scale
+        sub_pool.set_k_buffer(mapped_id, loc, cache_idx_k)
+
+    def _can_fuse_kv_index_store(
+        self,
+        index_pool: MHATokenToKVPool,
+        cache_k: torch.Tensor,
+        cache_idx_k: torch.Tensor,
+        unit_scales: bool,
+    ) -> bool:
+        """Fast-path precondition: CUDA, a raw copy or an unscaled bf16 -> fp8_e4m3
+        cast, and a uniform head byte size shared by main and index caches."""
+        main = self.main_pool
+        raw_copy = (
+            main.store_dtype == main.dtype
+            and index_pool.store_dtype == index_pool.dtype
+            and cache_k.dtype == main.dtype
+            and cache_idx_k.dtype == index_pool.dtype
+        )
+        fp8_cast = (
+            unit_scales
+            and main.dtype == torch.float8_e4m3fn
+            and cache_k.dtype == torch.bfloat16
+            and cache_idx_k.dtype == torch.bfloat16
+        )
+        return (
+            self.use_minimax_fused_kv_index_store
+            and _is_cuda
+            and (raw_copy or fp8_cast)
+            # Uniform head byte size collapses head_dim + dtype into one constant.
+            and main.dtype == index_pool.dtype
+            and main.head_dim == index_pool.head_dim
+            # 128-bit vector copy requires a 16-byte-aligned head size.
+            and (main.head_dim * main.dtype.itemsize) % 16 == 0
+        )
+
+    def set_fused_kv_index_buffer(
+        self,
+        layer: RadixAttention,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        cache_idx_k: torch.Tensor,
+        cache_idx_v: Optional[torch.Tensor],
+        k_scale: Optional[float] = None,
+        v_scale: Optional[float] = None,
+        idx_k_scale: Optional[float] = None,
+        idx_v_scale: Optional[float] = None,
+    ) -> None:
+        """Store main K/V + index K (+ optional index V) for a sparse layer in
+        one fused JIT launch, falling back to separate stores when not applicable."""
+        disable_value = cache_idx_v is None
+        index_pool = self.index_k_pool if disable_value else self.index_kv_pool
+
+        scales = (k_scale, v_scale, idx_k_scale)
+        if not disable_value:
+            scales += (idx_v_scale,)
+        unit_scales = all(x is None or x == 1.0 for x in scales)
+        if (
+            index_pool is not None
+            and not self._enable_hisparse
+            and self._can_fuse_kv_index_store(
+                index_pool, cache_k, cache_idx_k, unit_scales
+            )
+        ):
+            from sglang.kernels.ops.kvcache.minimax_store_kv_index import store_kv_index
+
+            main = self.main_pool
+            head_bytes = main.head_dim * main.dtype.itemsize
+            if disable_value:
+                idx_k_cache = self.get_index_k_buffer(layer.layer_id).flatten(1)
+                idx_v_cache = None
+            else:
+                ik, iv = self.get_index_kv_buffer(layer.layer_id)
+                idx_k_cache, idx_v_cache = ik.flatten(1), iv.flatten(1)
+            store_kv_index(
+                cache_k.flatten(1),
+                cache_v.flatten(1),
+                main.get_key_buffer(layer.layer_id).flatten(1),
+                main.get_value_buffer(layer.layer_id).flatten(1),
+                cache_idx_k.flatten(1),
+                idx_k_cache,
+                None if disable_value else cache_idx_v.flatten(1),
+                idx_v_cache,
+                loc,
+                num_kv_heads=main.head_num,
+                head_bytes=head_bytes,
+            )
+            return
+
+        # Separate stores handle layouts, dtypes, and scales unsupported by the
+        # fused copy / unit-scale bf16-to-fp8 cast. None denotes unit scale;
+        # non-None scales may divide the caller's tensors in place.
+        self.set_kv_buffer(layer, loc, cache_k, cache_v, k_scale, v_scale)
+        if disable_value:
+            self.set_index_k_buffer(layer, loc, cache_idx_k, idx_k_scale)
+        else:
+            self.set_index_kv_buffer(
+                layer,
+                loc,
+                cache_idx_k,
+                cache_idx_v,
+                idx_k_scale,
+                idx_v_scale,
+            )
+
+    def get_kv_size_bytes(self):
+        sub_pools = [
+            self.main_pool,
+            self.dense_pool,
+            self.index_kv_pool,
+            self.index_k_pool,
+        ]
+        sizes = [p.get_kv_size_bytes() for p in sub_pools if p is not None]
+        return sum(k for k, _ in sizes), sum(v for _, v in sizes)
+
+    def get_contiguous_buf_infos(self):
+        # Main K/V only; index buffers ride the state-buffer channel.
+        return self.main_pool.get_contiguous_buf_infos()
+
+    def get_sparse_kv_buf_infos(self):
+        return self._get_layer_kv_buf_infos(
+            layer_ids=sorted(self.sparse_layer_id_mapping)
+        )
+
+    def get_dense_kv_state_buf_infos(self):
+        # Dense KV uses logical device slots, independently of sparse host slots.
+        return self._get_layer_kv_buf_infos(layer_ids=sorted(self._dense_layer_ids))
+
+    def _get_layer_kv_buf_infos(self, *, layer_ids):
+        buffers = [self.get_key_buffer(layer_id) for layer_id in layer_ids] + [
+            self.get_value_buffer(layer_id) for layer_id in layer_ids
+        ]
+        return (
+            [buffer.data_ptr() for buffer in buffers],
+            [buffer.nbytes for buffer in buffers],
+            [buffer[0].nbytes * self.page_size for buffer in buffers],
+        )
+
+    def get_index_k_state_buf_infos(self):
+        # Per-page item_len (MHATokenToKVPool convention); index rows share the
+        # main-KV `loc`, so the transfer reuses the same page-ids.
+        pool = self.index_k_pool
+        n = pool.layer_num
+        data_ptrs = [pool.k_buffer[i].data_ptr() for i in range(n)]
+        data_lens = [pool.k_buffer[i].nbytes for i in range(n)]
+        item_lens = [pool.k_buffer[i][0].nbytes * pool.page_size for i in range(n)]
+        return data_ptrs, data_lens, item_lens
+
+    def maybe_get_custom_mem_pool(self):
+        return self.main_pool.maybe_get_custom_mem_pool()
+
+    def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
+        # TODO: spec-decode needs sub-pools built with enable_kv_cache_copy=True,
+        # then delegate to main_pool/index_pool.move_kv_cache.
+        raise NotImplementedError(
+            "move_kv_cache is not yet supported for MiniMaxSparseKVPool: "
+            "sub-pools must be built with enable_kv_cache_copy=True first."
+        )
+
+    def get_v_head_dim(self):
+        # Use start_layer to handle pipeline parallelism where layer 0
+        # may not be present in this stage's buffer.
+        return self.main_pool.get_value_buffer(self.main_pool.start_layer).shape[-1]
+
+
+class UnlimitedOCRV2KVPool(MiniMaxSparseKVPool):
+    """Main K/V plus DASH's single-head index K, with copyable token slots.
+
+    Document KV reuse copies a window's tail into fresh slots of the next window.
+    """
+
+    def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
+        """Move main K/V and sparse index K together for a token relocation."""
+        if tgt_loc.numel() == 0:
+            return
+        for pool in (self.main_pool, self.index_kv_pool):
+            if pool is None or pool.layer_num == 0:
+                continue
+            if pool.kv_cache_layout != "nhd":
+                pool.move_kv_cache(tgt_loc, src_loc)
+                continue
+            # Sub-pools are built without enable_kv_cache_copy; move natively.
+            move_kv_cache_native(pool.k_buffer, pool.v_buffer, tgt_loc, src_loc)
+            if pool.k_scale_buffer is not None:
+                move_kv_cache_native(
+                    pool.k_scale_buffer, pool.v_scale_buffer, tgt_loc, src_loc
+                )
+        if self.index_k_pool is not None:
+            self.index_k_pool.move_k_cache(tgt_loc, src_loc)
+
+
+class DSANVFP4TokenToKVPool(DSATokenToKVPool):
+    """DSA pool with NVFP4 storage for the main MLA cache, in TensorRT-LLM's default row.
+
+    The indexer cache inherited from :class:`DSATokenToKVPool` remains in its
+    existing FP8+scale format.  Each token's 576-element MLA row is one uint8 row
+    of 360 content bytes (layout in dsa/nvfp4_mla_row360_layout.cuh): E2M1 data for
+    the 512 nope values and a main + residual E2M1 pair for each 16-value RoPE
+    group, then their E4M3 block scales; the global scale is TensorRT-LLM's fixed
+    amax-100 scale on every layer.  ``kv_cache_dim`` is the row stride (368 by
+    default, zero padded to 16 bytes, or 360: SGLANG_NVFP4_MLA_ROW_STRIDE).
+    HiCache host tiers keep 324-byte rows (the row minus the RoPE residual, by a
+    byte shuffle); the PD bridge sends dequantized FP8 rows.  The
+    raw buffers are exposed to the DSA backend, which gathers selected rows and
+    dequantizes them into compact FP8 before invoking TRTLLM-GEN.
+    """
+
+    scale_block_size = 16
+
+    def __init__(self, *args, quant_method=None, **kwargs):
+        self.quant_method = quant_method
+        super().__init__(*args, **kwargs)
+
+    @property
+    def nvfp4_head_dim(self) -> int:
+        """Logical (dequantized) MLA row width."""
+        return self.kv_lora_rank + self.qk_rope_head_dim
+
+    def _create_buffers(self):
+        head_dim = self.nvfp4_head_dim
+        assert head_dim % self.scale_block_size == 0, (
+            f"NVFP4 MLA cache dim {head_dim} must be divisible by "
+            f"{self.scale_block_size}"
+        )
+        from sglang.kernels.ops.attention.dsa import nvfp4_mla_row360_layout as row360
+
+        assert head_dim == row360.HEAD_DIM, (
+            f"The NVFP4 MLA row needs a {row360.HEAD_DIM}-wide MLA row, got {head_dim}"
+        )
+        self.p_records = envs.SGLANG_DSA_P_RECORDS.get()
+        if self.p_records:
+            # 352 B nvfp4.fp8rope records (D's format, no global scale); the latent
+            # must be scaled to RMS ~1 since the record has no amax-100 global scale.
+            latent_scale = os.environ.get("SGLANG_MLA_LATENT_SCALE", "off").strip()
+            if latent_scale in ("", "off"):
+                raise ValueError(
+                    "SGLANG_DSA_P_RECORDS requires SGLANG_MLA_LATENT_SCALE=auto or a "
+                    f"positive target RMS, got {latent_scale or 'off'!r}"
+                )
+            from sglang.kernels.ops.attention.dsa.nvfp4_fp8rope_kwriter import (
+                RECORD_BYTES,
+            )
+
+            self.kv_cache_dim = RECORD_BYTES
+        else:
+            self.kv_cache_dim = row360.row_stride()
+        self.store_dtype = torch.uint8
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            with (
+                torch.cuda.use_mem_pool(self.custom_mem_pool)
+                if self.custom_mem_pool
+                else nullcontext()
+            ):
+                rows = self.size + self.page_size
+                self.kv_buffer = [
+                    torch.zeros(
+                        (rows, 1, self.kv_cache_dim),
+                        dtype=torch.uint8,
+                        device=self.device,
+                    )
+                    for _ in range(self.layer_num)
+                ]
+                # TensorRT-LLM's fixed global scales, the same on every layer,
+                # rank and role, so they never travel with the rows.
+                # SGLANG_DSA_P_RECORDS: records have no global scale; both are 1.0
+                # and unused by the record writer (kept for callers that read them).
+                self.kv_global_scales = torch.full(
+                    (self.layer_num,),
+                    1.0 if self.p_records else row360.GLOBAL_DEQUANT_SCALE,
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                self.kv_global_quant_scale = torch.full(
+                    (1,),
+                    1.0 if self.p_records else row360.GLOBAL_QUANT_SCALE,
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+        from sglang.kernels.ops.attention.dsa.nvfp4_mla_cache import (
+            register_nvfp4_mla_layers,
+        )
+
+        register_nvfp4_mla_layers(self.kv_buffer, self.start_layer)
+        if self.p_records:
+            logger.info(
+                "DSA_P_RECORDS pool rows=%d bytes_per_row=%d layers=%d latent_scale=%s",
+                self.size + self.page_size,
+                self.kv_cache_dim,
+                self.layer_num,
+                os.environ.get("SGLANG_MLA_LATENT_SCALE"),
+            )
+
+    def _clear_buffers(self):
+        if hasattr(self, "kv_global_scales"):
+            del self.kv_global_scales
+            del self.kv_global_quant_scale
+        super()._clear_buffers()
+
+    def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
+        io_backend = get_memory().hicache_io_backend
+        if io_backend != "direct":
+            raise ValueError(
+                "HiCache with the NVFP4 DSA cache requires --hicache-io-backend "
+                f"direct (got {io_backend}): the packed {self.kv_cache_dim}-byte "
+                "row is not a multiple of the kernel backend's 8-byte copy unit."
+            )
+        return super().get_device_pool_infos()
+
+    def _local_layer_idx(self, layer_id: int) -> int:
+        idx = layer_id - self.start_layer
+        assert 0 <= idx < self.layer_num, (
+            f"NVFP4 MLA layer {layer_id} is outside local range "
+            f"[{self.start_layer}, {self.start_layer + self.layer_num})"
+        )
+        return idx
+
+    def set_mla_kv_buffer(
+        self,
+        layer: RadixAttention,
+        loc_info,
+        cache_k_nope: torch.Tensor,
+        cache_k_rope: torch.Tensor,
+        layer_id_override: Optional[int] = None,
+    ):
+        assert not get_parallel().dcp_enabled, (
+            "The basic NVFP4 DSA cache path does not yet support DCP-sharded writes."
+        )
+        loc, _, _ = unwrap_write_loc(loc_info)
+        self._check_physical_write_loc(loc_info, "set_mla_kv_buffer (DSA-NVFP4)")
+        maybe_detect_oob(
+            loc, 0, self.size + self.page_size, "set_mla_kv_buffer (DSA-NVFP4)"
+        )
+        layer_id = (
+            layer_id_override if layer_id_override is not None else layer.layer_id
+        )
+        idx = self._local_layer_idx(layer_id)
+        if self.p_records:
+            from sglang.kernels.ops.attention.dsa.nvfp4_fp8rope_kwriter import (
+                write_records,
+            )
+
+            # Same bytes as D's fused writer K2 for this k_nope / RoPE'd k_pe.
+            write_records(self.kv_buffer[idx], loc, cache_k_nope, cache_k_rope)
+        else:
+            from sglang.kernels.ops.attention.dsa.nvfp4_mla_row360 import (
+                quantize_write,
+            )
+
+            # One kernel: the halves are read where they are, quantized and scattered.
+            quantize_write(
+                self.kv_buffer[idx],
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                self.kv_global_quant_scale,
+            )
+        if _P_ROW_CHECK[0] > 0 and not self.p_records and not torch.cuda.is_current_stream_capturing():
+            # Proof-only (SGLANG_DSA_P_ROW_CHECK=N): the fixed global scale clips 16-blocks whose amax exceeds 100.
+            _P_ROW_CHECK[0] -= 1
+            kn = cache_k_nope.reshape(cache_k_nope.shape[0], -1).float()
+            kr = cache_k_rope.reshape(cache_k_rope.shape[0], -1).float()
+            amax = kn.view(kn.shape[0], -1, 16).abs().amax(-1)
+            logger.info(
+                "DSA_P_ROW_CHECK layer=%s tokens=%d nope_amax_max=%.4g nope_block_amax_p50=%.4g blocks_over_100=%d "
+                "rope_amax_max=%.4g",
+                layer_id, kn.shape[0], amax.max().item(), amax.median().item(), int((amax > 100).sum()),
+                kr.abs().max().item(),
+            )
+
+    def set_mla_kv_buffer_fused_q(
+        self,
+        layer: RadixAttention,
+        loc_info,
+        q_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        cache_k_nope: torch.Tensor,
+        cache_k_pe: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        positions: torch.Tensor,
+        q_out: torch.Tensor,
+        layer_id_override: Optional[int] = None,
+    ):
+        """SGLANG_DSA_P_RECORDS_FUSED_Q: set_mla_kv_buffer for un-RoPE'd k_pe, plus q. One launch of K2's large-M
+        P variant RoPEs q_pe and k_pe (GPT-J), writes FP8 q into ``q_out`` and the same record bytes as write_records."""
+        assert self.p_records and not get_parallel().dcp_enabled
+        loc, _, _ = unwrap_write_loc(loc_info)
+        self._check_physical_write_loc(loc_info, "set_mla_kv_buffer_fused_q (DSA-NVFP4)")
+        maybe_detect_oob(
+            loc, 0, self.size + self.page_size, "set_mla_kv_buffer_fused_q (DSA-NVFP4)"
+        )
+        layer_id = (
+            layer_id_override if layer_id_override is not None else layer.layer_id
+        )
+        from sglang.kernels.ops.attention.dsa.nvfp4_fp8rope_fused2_p import (
+            HEADS_PER_WARP,
+            rope_quantize_write_record,
+        )
+
+        if not _P_RECORDS_FUSED_Q_LOGGED[0]:
+            _P_RECORDS_FUSED_Q_LOGGED[0] = True
+            logger.info(
+                "DSA_P_RECORDS_FUSED_Q engaged layer=%d tokens=%d heads_per_warp=%d",
+                layer_id, loc.shape[0], HEADS_PER_WARP,
+            )
+        # reserved_skip_index=-1 and page_size 1, as write_records is called above. The 1.0 scale is ignored by
+        # the record path; passing it avoids the wrapper's per-call torch.ones launch.
+        rope_quantize_write_record(
+            q_nope, q_pe, cache_k_nope, cache_k_pe, cos_sin_cache, positions, loc, q_out,
+            self.kv_buffer[self._local_layer_idx(layer_id)], self.kv_global_quant_scale, reserved_skip_index=-1,
+        )
+
+    def get_nvfp4_mla_buffers(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Packed ``[slots, 1, kv_cache_dim]`` uint8 rows and the layer's global dequant scale.
+
+        SGLANG_DSA_P_RECORDS: ``[slots, 1, 352]`` nvfp4.fp8rope records and a 1.0 scale
+        (records carry no global scale; readers must not apply it as TRT-row numerics)."""
+        idx = self._local_layer_idx(layer_id)
+        # Same HiCache load-back barrier as get_key_buffer.
+        if self.layer_transfer_counter is not None:
+            self.layer_transfer_counter.wait_until(idx)
+        return self.kv_buffer[idx], self.kv_global_scales[idx : idx + 1]
 
 
 def move_kv_cache_native(

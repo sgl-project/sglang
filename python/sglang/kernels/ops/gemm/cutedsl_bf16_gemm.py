@@ -82,6 +82,7 @@ _TGV_CUTE_EXT_TACTIC_CONFIGS: List[Tuple[int, int, int, bool]] = [
     (128, 32, 6, True),  # 26
     (128, 64, 5, True),  # 27
     (128, 128, 4, True),  # 28
+    (64, 192, 5, True),  # 29 (token tile 192: M 129..192)
 ]
 
 

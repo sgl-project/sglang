@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import heapq
 import logging
+import os
 import sys
+import time
 from array import array
 from collections import defaultdict
 from enum import Enum, auto
@@ -27,7 +29,12 @@ from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, Sequence
 import msgspec
 import torch
 
-from sglang.srt.disaggregation.kv_events import StorageMedium
+from sglang.srt.disaggregation.kv_events import (
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockStored,
+    StorageMedium,
+)
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
@@ -131,6 +138,8 @@ class UnifiedTreeNode:
         self.hash_value = None
         # Namespace-aware hashes used only for external KV events.
         self.event_hash_value: Optional[list[str]] = None
+        # A GPU BlockStored was published and no GPU BlockRemoved since.
+        self.kve_gpu_pub = False
         self.hit_count = 0
         # T-LRU only (0 under other policies): tokens root -> self, and the
         # branch's high-water depth, which survives tail trimming.
@@ -537,6 +546,25 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             dynamo_format=params.dynamo_kv_event_format,
             lora_names=params.kv_event_lora_names,
         )
+        # Intra-worker H<->D moves publish nothing; the router keeps such blocks on its
+        # device index until the host copy is dropped too (deferred GPU remove).
+        self._kve_suppress = self.kv_events.enabled and (
+            os.environ.get("SGLANG_KV_EVENTS_SUPPRESS_TIER_MOVES", "0") == "1"
+        )
+        self._kve_verify_every = (
+            int(os.environ.get("SGLANG_KV_EVENTS_SUPPRESS_TIER_MOVES_VERIFY", "0") or 0)
+            if self.kv_events.enabled
+            else 0
+        )
+        self._kve_verify_takes = 0
+        self._kve_verify_fails = 0
+        self._kve_model = None
+        if self._kve_suppress or self._kve_verify_every:
+            logger.info(
+                "KVE_SUPPRESS_TIER_MOVES suppress=%d verify_every=%d",
+                self._kve_suppress,
+                self._kve_verify_every,
+            )
 
         self.reset()
 
@@ -1635,6 +1663,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.event_hash_value, child.event_hash_value = split_node_hash_value(
             child.event_hash_value, split_len, self.page_size
         )
+        new_node.kve_gpu_pub = child.kve_gpu_pub
 
         for component in self.components:
             component.redistribute_on_node_split(new_parent=new_node, child=child)
@@ -1705,6 +1734,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._update_evictable_leaf_sets(new_node)
         self._update_evictable_leaf_sets(parent)
         self.kv_events.record_store(new_node, session_id=session_id)
+        new_node.kve_gpu_pub = True
         return new_node
 
     def _unevict_node_on_insert(
@@ -1734,6 +1764,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             medium=StorageMedium.GPU,
             session_id=session_id,
         )
+        node.kve_gpu_pub = True
 
     def _update_evictable_leaf_sets(self, node: UnifiedTreeNode) -> None:
         """Update both device and host leaf sets for a node."""
@@ -2141,6 +2172,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Free every component layer on the node and detach it from the LRU
         lists and evictable leaf sets."""
         self.kv_events.record_remove(node, medium=medium)
+        if medium == StorageMedium.GPU:
+            node.kve_gpu_pub = False
+        elif self._kve_suppress and node.kve_gpu_pub:
+            self._kve_publish_deferred_removes(node)
         for comp in self.components:
             self._evict_component_and_detach_lru(
                 node,
@@ -2211,6 +2246,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 cache_actions=result.cache_actions,
             )
         return result
+
+    def peek_host_eviction_candidates(
+        self, component_type: ComponentType, num_tokens: int
+    ) -> list[tuple[NodeId, int, Optional[list[str]]]]:
+        comp = self.components_by_type.get(component_type)
+        if comp is None or component_type != BASE_COMPONENT_TYPE:
+            return []
+        return comp.peek_host_eviction_candidates(num_tokens)
 
     def evict_excess_path_states(
         self,
@@ -2312,6 +2355,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         assert self._is_host_leaf(node), f"node {node.id} is not an H-leaf"
 
         self.kv_events.record_remove(node, medium=StorageMedium.CPU)
+        if self._kve_suppress and node.kve_gpu_pub:
+            self._kve_publish_deferred_removes(node)
         for comp in self.components:
             _, hf = self._evict_component_and_detach_lru(
                 node,
@@ -2376,7 +2421,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             host_frees=host_frees,
             cache_actions=cache_actions,
         )
-        self.kv_events.record_remove(node, medium=StorageMedium.GPU)
+        if not (self._kve_suppress and node.kve_gpu_pub):
+            self.kv_events.record_remove(node, medium=StorageMedium.GPU)
+            node.kve_gpu_pub = False
 
         # after device eviction, insert aux components into host LRU.
         self._for_each_component_lru(
@@ -2473,7 +2520,115 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             assert cd.host_lock_ref == 0
         return True
 
+    # ==== Tier-move KV-event suppression (SGLANG_KV_EVENTS_SUPPRESS_TIER_MOVES) ====
+
+    def _kve_publish_deferred_removes(self, node: UnifiedTreeNode) -> None:
+        """Publish the GPU removes held back at demote for node's off-device subtree,
+        descendants first, so the router's device index stays prefix-closed."""
+        order = []
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            if cur.kve_gpu_pub and cur.evicted:
+                order.append(cur)
+                stack.extend(cur.children.values())
+        for cur in reversed(order):
+            self.kv_events.record_remove(cur, medium=StorageMedium.GPU)
+            cur.kve_gpu_pub = False
+
+    def take_events(self) -> list:
+        events = self.kv_events.take()
+        if self._kve_verify_every:
+            self._kve_verify(events)
+        return events
+
+    def _kve_block_hashes(self, node: UnifiedTreeNode) -> list:
+        from sglang.srt.disaggregation.kv_events import namespaced_block_hash
+        from sglang.srt.mem_cache.utils import hash_str_to_int64
+
+        rec = self.kv_events
+        hashes = rec._node_event_hash_values(node)
+        seed = rec._namespace_seed(node)
+        n = (len(node.key) + self.page_size - 1) // self.page_size
+        return [
+            namespaced_block_hash(hash_str_to_int64(hashes[i]), namespace_seed=seed)
+            for i in range(n)
+        ]
+
+    def _kve_verify(self, events: list) -> None:
+        """Verify mode (logs only): replay the published stream into a two-index router
+        model and compare it with the tree every N takes."""
+        if self._kve_model is None:
+            self._kve_model = (set(), set(), {}, [0])  # device, host, parent, orphan stores
+        dev, host, parent, orphans = self._kve_model
+        for ev in events:
+            if isinstance(ev, BlockStored):
+                tier = dev if ev.medium in (None, StorageMedium.GPU) else host
+                p = ev.parent_block_hash
+                for h in ev.block_hashes:
+                    if tier is dev and p is not None and p not in dev:
+                        orphans[0] += 1
+                    parent[h] = p
+                    tier.add(h)
+                    p = h
+            elif isinstance(ev, BlockRemoved):
+                tier = dev if ev.medium in (None, StorageMedium.GPU) else host
+                tier.difference_update(ev.block_hashes)
+            elif isinstance(ev, AllBlocksCleared):
+                dev.clear()
+                host.clear()
+                parent.clear()
+        self._kve_verify_takes += 1
+        if self._kve_verify_takes % self._kve_verify_every:
+            return
+        t0 = time.perf_counter()
+        dev_t, host_t, skip = set(), set(), set()
+        stack = list(self.root_node.children.values())
+        while stack:
+            node = stack.pop()
+            stack.extend(node.children.values())
+            hashes = self._kve_block_hashes(node)
+            if (
+                node.load_back_pending_id is not None
+                or node.write_through_pending_id is not None
+            ):
+                skip.update(hashes)  # in flight: its event lands at the ack
+                continue
+            if not node.evicted:
+                dev_t.update(hashes)
+            if node.backuped:
+                host_t.update(hashes)
+        phantom = dev - dev_t - skip
+        missing_dev = len(dev_t - dev)
+        bad_phantom = len(phantom - host_t) if self._kve_suppress else len(phantom)
+        host_diff = len((host ^ host_t) - skip)
+        not_closed = sum(
+            1 for h in dev if parent.get(h) is not None and parent[h] not in dev
+        )
+        ok = not (missing_dev or bad_phantom or not_closed)
+        self._kve_verify_fails += not ok
+        (logger.info if ok else logger.error)(
+            "KVE_SUPPRESS_VERIFY%s take=%d suppress=%d dev=%d host=%d phantom=%d "
+            "missing_dev=%d bad_phantom=%d host_diff=%d not_prefix_closed=%d "
+            "orphan_stores=%d inflight=%d ms=%.1f",
+            "" if ok else "_FAIL",
+            self._kve_verify_takes,
+            self._kve_suppress,
+            len(dev),
+            len(host),
+            len(phantom),
+            missing_dev,
+            bad_phantom,
+            host_diff,
+            not_closed,
+            orphans[0],
+            len(skip),
+            (time.perf_counter() - t0) * 1e3,
+        )
+
     def _remove_leaf_from_parent(self, node: UnifiedTreeNode):
+        if self._kve_suppress and node.kve_gpu_pub and node.evicted:
+            self._kve_publish_deferred_removes(node)
         assert not node.write_back_queued, (
             f"deleting node {node.id} while it is queued for a write-back demote"
         )
@@ -2669,9 +2824,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             return not node.write_back_queued
         return self.is_write_back and self._is_evictable_after_queued_children(node)
 
-    def _is_host_leaf(self, node: UnifiedTreeNode) -> bool:
+    def _is_host_leaf(
+        self, node: UnifiedTreeNode, *, ignore_children: bool = False
+    ) -> bool:
         """H-leaf: evicted, Full host value present, no children, unlocked on
-        both tiers, not root.
+        both tiers, not root. ``ignore_children`` answers "would this be an
+        H-leaf once its children are gone" for eviction-order simulation.
 
         Only the Full (base) component host_value is required; auxiliary
         components are not mandatory for H-leaf membership. In-flight DMA
@@ -2686,7 +2844,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # a live segment's anchor, and _evict_host_leaf would delete it.
         if any(cd.lock_ref > 0 for cd in node.component_data):
             return False
-        if len(node.children) > 0:
+        if not ignore_children and len(node.children) > 0:
             return False
         return True
 
@@ -3032,7 +3190,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             cache_actions=cache_actions,
         )
         for nid in kv_xfer.nodes_to_load or ():
-            self.kv_events.record_store(self.node_by_id(nid), medium=StorageMedium.GPU)
+            loaded = self.node_by_id(nid)
+            if not (self._kve_suppress and loaded.kve_gpu_pub):
+                self.kv_events.record_store(loaded, medium=StorageMedium.GPU)
+                loaded.kve_gpu_pub = True
         for ct, xfers in comp_xfers.items():
             self.components_by_type[ct].commit_hicache_transfer(
                 node,

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
 from array import array
 from collections import deque
@@ -38,7 +39,7 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -51,6 +52,7 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    all_reduce_flags,
     build_kv_layer_ids,
     build_staging_slot_metadata,
     get_dsa_tail_state_indices,
@@ -116,6 +118,29 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
 
 logger = logging.getLogger(__name__)
+
+# H389: a host-index sender's DSA state pages take the same async copy as its KV pages;
+# the transfer worker waits on the send's indices_event before reading either.
+_DSA_STATE_ASYNC = os.environ.get("SGLANG_PD_DSA_STATE_ASYNC_INDICES", "0") == "1"
+# Validation: [sends left, checked, mismatches]; compares the first N sends per rank
+# with the blocking copy, then stops so later sends add no sync.
+_DSA_STATE_ASYNC_VALIDATE = [
+    int(os.environ.get("SGLANG_PD_DSA_STATE_ASYNC_VALIDATE_SENDS", "0")), 0, 0
+]
+
+
+def _validate_dsa_state_pages(pages: np.ndarray, kv_indices: torch.Tensor, page_size: int) -> None:
+    # The blocking copy syncs the stream, so the earlier async copy behind `pages` has landed.
+    expected = kv_to_page_indices(kv_indices, page_size)
+    state = _DSA_STATE_ASYNC_VALIDATE
+    state[0] -= 1
+    state[1] += 1
+    state[2] += int(not np.array_equal(pages, expected))
+    if state[1] % 100 == 0 or state[0] == 0:
+        logger.info(
+            "DSA_STATE_ASYNC_VALIDATE pp_rank=%d checked=%d mismatches=%d%s",
+            get_parallel().pp_rank, state[1], state[2], " done" if state[0] == 0 else "",
+        )
 
 # The default window of a window payload: the scheduler's sliding window.
 _SCHEDULER_WINDOW = object()
@@ -398,6 +423,14 @@ class PrefillBootstrapQueue:
             self.draft_token_to_kv_pool if transfer_draft_cache else None,
             self.scheduler.model_config.num_hidden_layers,
         )
+
+        if self.transfer_backend == TransferBackend.MOONCAKE:
+            from sglang.srt.disaggregation.nvfp4_pd import bind_source
+            if get_parallel().attn_cp_size != 1 or get_parallel().attn_dcp_size != 1:
+                if hasattr(self.token_to_kv_pool, "get_nvfp4_mla_buffers") or envs.SGLANG_DSA_P_RECORDS.get():
+                    raise ValueError("H28 mixed PD currently supports CP1/DCP1 only")
+            bind_source(kv_args, self.token_to_kv_pool, draft_kv_pool,
+                        self.scheduler.model_config.num_hidden_layers)
 
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager_kwargs = (
@@ -1123,13 +1156,23 @@ class SchedulerDisaggregationPrefillMixin:
         draft_hidden_states_cpu = None
         draft_dsa_topk_indices_cpu = None
         if self.spec_algorithm.is_eagle() and draft_input is not None:
-            draft_hidden_states_cpu = draft_input.hidden_states.to(
-                "cpu", non_blocking=False
-            )
-            if batch.spec_info.dsa_topk_indices is not None:
-                draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
+            draft_topk_p = draft_input.topk_p
+            draft_topk_index = draft_input.topk_index
+            if result.prefill_host_draft is not None:
+                (
+                    draft_topk_p,
+                    draft_topk_index,
+                    draft_hidden_states_cpu,
+                    draft_dsa_topk_indices_cpu,
+                ) = result.prefill_host_draft
+            else:
+                draft_hidden_states_cpu = draft_input.hidden_states.to(
                     "cpu", non_blocking=False
                 )
+                if batch.spec_info.dsa_topk_indices is not None:
+                    draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
+                        "cpu", non_blocking=False
+                    )
         # Transfer kv for prefill completed requests and add it into disagg_prefill_transfer_queue
         next_token_ids = result.next_token_ids.tolist()
         self.batch_result_processor.move_logprobs_to_cpu(
@@ -1222,8 +1265,8 @@ class SchedulerDisaggregationPrefillMixin:
                     self.disagg_prefill_transfer_queue,
                 )
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
-                    req.output_topk_p = draft_input.topk_p[i]
-                    req.output_topk_index = draft_input.topk_index[i]
+                    req.output_topk_p = draft_topk_p[i]
+                    req.output_topk_index = draft_topk_index[i]
                     req.hidden_states_tensor = draft_hidden_states_cpu[i].clone()
                     if draft_dsa_topk_indices_cpu is not None:
                         req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[
@@ -1486,6 +1529,45 @@ class SchedulerDisaggregationPrefillMixin:
         self.disagg_prefill_transfer_queue.leave(set(transfer_queue) - set(undone_reqs))
 
         return done_reqs
+
+    @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
+    def stream_pp_transferred_finish(self: Scheduler) -> None:
+        """PP first stage: stream the finish of each request every stage has sent.
+
+        Reads the stages' replicated transfer status, so the client's request
+        ends without waiting for the PP release consensus, which still frees the
+        KV later and skips the stream as finished_output is set.
+        """
+        reqs = [
+            req
+            for req in self.disagg_prefill_transfer_queue
+            if not req.pending_bootstrap
+            and not req.finished()
+            # Routed experts are collected at release, before the stream.
+            and not req.return_routed_experts
+            and isinstance(req.disagg_kv_sender, CommonKVSender)
+        ]
+        if not reqs:
+            return
+        polls = [int(req.disagg_kv_sender.peek_pp_consensus()) for req in reqs]
+        polls = all_reduce_flags(
+            flags=polls, group=self.attn_tp_cpu_group, op=torch.distributed.ReduceOp.MIN
+        )
+        polls = all_reduce_flags(
+            flags=polls, group=self.attn_cp_cpu_group, op=torch.distributed.ReduceOp.MIN
+        )
+        done_reqs = [req for req, poll in zip(reqs, polls) if poll == KVPoll.Success]
+        if not done_reqs:
+            return
+        for req in done_reqs:
+            req.finish_outside_step(FINISH_LENGTH(length=0))
+        self.output_streamer.stream_output(
+            done_reqs, any(req.return_logprob for req in done_reqs)
+        )
+        logger.info_once(
+            "PP prefill streamed a request's finish once every stage sent its KV, "
+            "ahead of the PP release consensus"
+        )
 
     def handle_inflight_transfer_failure(
         self: Scheduler, req: Req
@@ -1931,6 +2013,20 @@ class SchedulerDisaggregationPrefillMixin:
                 # (decode_prefix_len, page-aligned), and its rows for a prefix
                 # still being restored point at no page yet: send only the
                 # suffix, positionally matching decode's _dsa_pages_payload.
+                if (
+                    _DSA_STATE_ASYNC
+                    and host_indices
+                    and not get_parallel().enable_kv_cache_sharding
+                ):
+                    # Same pages as suffix_page_indices without a blocking copy; sharding
+                    # is excluded because its sender reads DSA page values on this thread.
+                    kv_indices = self.req_to_token_pool.req_to_token[
+                        req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
+                    ]
+                    pages = state_page_indices(kv_indices)
+                    if _DSA_STATE_ASYNC_VALIDATE[0] > 0:
+                        _validate_dsa_state_pages(pages, kv_indices, page_size)
+                    return pages
                 return suffix_page_indices(
                     self.req_to_token_pool.req_to_token,
                     req.kv.req_pool_idx,

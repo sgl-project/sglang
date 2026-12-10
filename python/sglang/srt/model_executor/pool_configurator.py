@@ -37,6 +37,7 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
+from sglang.srt.mem_cache import dsa_trtrow_d
 from sglang.srt.mem_cache.allocation_sizing import get_alloc_len_per_decode
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     collect_sources_by_ratio,
@@ -429,6 +430,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
 
             if kvc.modelslim_cache_layout is not None:
                 per_layer_bytes = kvc.modelslim_cache_layout.bytes_per_token
+            elif dsa_trtrow_d.enabled():
+                # DSATRTRowNVFP4TokenToKVPool: one padded TRT NVFP4 row per layer
+                # (368 B), or one 352 B record under SGLANG_DSA_D576_INPLACE.
+                per_layer_bytes = dsa_trtrow_d.row_bytes()
             else:
                 per_layer_bytes = (
                     calculate_mla_kv_cache_dim(
@@ -438,7 +443,24 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     * kv_size
                 )
             cell_size = per_layer_bytes * effective_num_layers
-            if is_float4_e2m1fn_x2(kv_cache_dtype):
+            if is_float4_e2m1fn_x2(kv_cache_dtype) and is_deepseek_dsa(
+                model_config.hf_config
+            ):
+                # DSANVFP4TokenToKVPool: one packed row of the pool's stride per layer.
+                from sglang.kernels.ops.attention.dsa.nvfp4_mla_row360_layout import (
+                    row_stride,
+                )
+
+                if envs.SGLANG_DSA_P_RECORDS.get():
+                    # SGLANG_DSA_P_RECORDS: 352 B nvfp4.fp8rope records instead.
+                    from sglang.kernels.ops.attention.dsa.nvfp4_fp8rope_kwriter import (
+                        RECORD_BYTES,
+                    )
+
+                    cell_size = RECORD_BYTES * effective_num_layers
+                else:
+                    cell_size = row_stride() * effective_num_layers
+            elif is_float4_e2m1fn_x2(kv_cache_dtype):
                 # kv_scale_buffer
                 scale_block_size = 16
                 cell_size = (cell_size // 2) + (

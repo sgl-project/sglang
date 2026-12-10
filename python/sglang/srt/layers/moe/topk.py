@@ -138,6 +138,103 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# h28tb bundle probes, env-gated, default off (never set in a scored recipe; the bundle builder asserts that):
+#   SGLANG_EXPERT_HIST_DIR=<dir>  routed-expert token counts per MoE call (layer, tokens, counts) -> <dir>/expert_hist.g<gpu>.p<pid>.bin
+#                                 (int32 rows: layer_id, num_tokens, top_k, counts[BINS], out_of_range) + .json; flushed every 30 s (host sync)
+#   SGLANG_LOG_MAX_MEMORY=1       per-rank torch.cuda peak allocated / reserved as BUNDLE_MAXMEM lines (boot peak, then reset; runtime peaks)
+import os as _os_probe
+import time as _time_probe
+
+_PROBE_HIST_DIR = _os_probe.environ.get("SGLANG_EXPERT_HIST_DIR", "")
+_PROBE_MAXMEM = _os_probe.environ.get("SGLANG_LOG_MAX_MEMORY", "0") == "1"
+_PROBE_ON = bool(_PROBE_HIST_DIR) or _PROBE_MAXMEM
+
+
+class _BundleProbe:
+    BINS = int(_os_probe.environ.get("SGLANG_EXPERT_HIST_BINS", "512"))
+    CAP = 2048
+    MAX_ROWS = int(_os_probe.environ.get("SGLANG_EXPERT_HIST_MAX_ROWS", "50000"))
+
+    def __init__(self):
+        self.buf, self.meta, self.rows, self.dropped, self.flushes = None, [], 0, 0, 0
+        self.first_layer, self.fwd, self.t_mem, self.t_flush = None, 0, 0.0, _time_probe.monotonic()
+        self.gpu, self.pid = torch.cuda.current_device(), _os_probe.getpid()
+        self.path = _os_probe.path.join(_PROBE_HIST_DIR, f"expert_hist.g{self.gpu}.p{self.pid}") if _PROBE_HIST_DIR else ""
+
+    def __call__(self, layer_id, topk_ids):
+        if torch.cuda.is_current_stream_capturing():
+            return
+        lid = -1 if layer_id is None else int(layer_id)
+        if self.first_layer is None or lid < self.first_layer:
+            self.first_layer = lid
+        if lid == self.first_layer:
+            self.fwd += 1
+            if _PROBE_MAXMEM and (self.fwd == 1 or self.fwd % 4 == 0 or _time_probe.monotonic() - self.t_mem > 30):
+                self.log_mem("boot" if self.fwd == 1 else "run")
+        if _PROBE_HIST_DIR:
+            self.record(lid, topk_ids)
+
+    def log_mem(self, why):
+        s = torch.cuda.memory_stats()
+        free, total = torch.cuda.mem_get_info()
+        g = lambda k: s.get(k, 0) / 2**30
+        logger.info(
+            f"BUNDLE_MAXMEM gpu={self.gpu} why={why} fwd={self.fwd} first_layer={self.first_layer} "
+            f"max_alloc_gib={g('allocated_bytes.all.peak'):.2f} max_reserved_gib={g('reserved_bytes.all.peak'):.2f} "
+            f"cur_alloc_gib={g('allocated_bytes.all.current'):.2f} cur_reserved_gib={g('reserved_bytes.all.current'):.2f} "
+            f"free_gib={free / 2**30:.2f} total_gib={total / 2**30:.2f}"
+        )
+        if why == "boot":
+            torch.cuda.reset_peak_memory_stats()
+        self.t_mem = _time_probe.monotonic()
+
+    def record(self, lid, topk_ids):
+        if self.rows + len(self.meta) >= self.MAX_ROWS:
+            self.dropped += 1
+            return
+        ids = topk_ids.reshape(-1).to(torch.int64)
+        if self.buf is None:
+            _os_probe.makedirs(_PROBE_HIST_DIR, exist_ok=True)
+            self.buf = torch.zeros((self.CAP, self.BINS + 1), dtype=torch.int32, device=ids.device)
+        ids = torch.where((ids >= 0) & (ids < self.BINS), ids, self.BINS)
+        self.buf[len(self.meta)].scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
+        self.meta.append((lid, int(topk_ids.shape[0]), int(topk_ids.shape[-1]) if topk_ids.dim() > 1 else 1))
+        if len(self.meta) == self.CAP or _time_probe.monotonic() - self.t_flush > 30:
+            self.flush()
+
+    def flush(self):
+        n = len(self.meta)
+        self.t_flush = _time_probe.monotonic()
+        if n == 0 or not self.path:
+            return
+        rows = torch.cat([torch.tensor(self.meta, dtype=torch.int32), self.buf[:n].cpu()], dim=1)
+        self.buf[:n].zero_()
+        with open(self.path + ".bin", "ab") as f:
+            f.write(rows.numpy().tobytes())
+        self.rows, self.meta, self.flushes = self.rows + n, [], self.flushes + 1
+        with open(self.path + ".json.tmp", "w") as f:
+            f.write(
+                '{"bins": %d, "row_len": %d, "fields": ["layer_id", "num_tokens", "top_k", "counts[bins]", "out_of_range"], '
+                '"rows": %d, "dropped": %d, "flushes": %d, "gpu": %d, "pid": %d, "first_layer": %d, "forwards": %d}\n'
+                % (self.BINS, self.BINS + 4, self.rows, self.dropped, self.flushes, self.gpu, self.pid,
+                   -1 if self.first_layer is None else self.first_layer, self.fwd)
+            )
+        _os_probe.replace(self.path + ".json.tmp", self.path + ".json")
+
+
+_bundle_probe = None
+
+
+def _bundle_probe_call(layer_id, topk_ids):
+    global _bundle_probe
+    if _bundle_probe is None:
+        _bundle_probe = _BundleProbe()
+        if _PROBE_HIST_DIR:
+            import atexit
+
+            atexit.register(_bundle_probe.flush)
+    _bundle_probe(layer_id, topk_ids)
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
@@ -2353,7 +2450,23 @@ def biased_grouped_topk_gpu(
             # Ungrouped sigmoid (num_expert_group == 1): use the unified Triton
             # router, which subsumes the jit grouped_topk.cuh kernel here.
             from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate as jit_gate
+            from sglang.srt.layers.moe import route_quant_handoff
 
+            # A staged FlashInfer MegaMoE layer gets its NVFP4 input staging in the
+            # router's launch; same (weights, ids) as jit_gate's route_warp path.
+            fused = route_quant_handoff.try_route_stage_megamoe(
+                hidden_states,
+                gating_output,
+                correction_bias,
+                topk,
+                renormalize=renormalize,
+                routed_scaling_factor=routed_scaling_factor,
+                apply_routed_scaling_factor_on_output=bool(
+                    apply_routed_scaling_factor_on_output
+                ),
+            )
+            if fused is not None:
+                return fused
             return jit_gate(
                 gating_output,
                 correction_bias.to(torch.float32),
@@ -2635,6 +2748,8 @@ def capture_routed_experts_if_allowed(
     Routing all backends through here keeps the draft-side opt-out from being
     bypassed by an inlined capturer call.
     """
+    if _PROBE_ON:
+        _bundle_probe_call(layer_id, topk_ids)
     if not topk_config.allow_routed_experts_capture:
         return
     if (cap := get_global_experts_capturer()) is not None:

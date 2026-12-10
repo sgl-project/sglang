@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import heapq
-from typing import TYPE_CHECKING, Callable, Optional, Sequence
+import logging
+import os
+from typing import TYPE_CHECKING, Callable, Iterator, Optional, Sequence
 
 import torch
 
@@ -43,8 +45,16 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 
 
+logger = logging.getLogger(__name__)
+# One host-eviction heap per device-eviction walk instead of one rebuild per call.
+_WALK_HEAP = os.environ.get("SGLANG_HICACHE_HOST_EVICT_WALK_HEAP", "0") == "1"
+_WALK_HEAP_VERIFY = os.environ.get("SGLANG_HICACHE_HOST_EVICT_WALK_HEAP_VERIFY", "0") == "1"
+_walk_heap_logged = [False]
+
+
 class FullComponent(TreeComponent):
     component_type = ComponentType.FULL
+    _hw_on = False
 
     def __init__(self, cache, params, slot):
         super().__init__(cache, params, slot)
@@ -208,6 +218,8 @@ class FullComponent(TreeComponent):
         self._ensure_eviction_strategy()
         self._evict_device_request_cnt = request_cnt
         self._evict_device_last_node = None
+        if _WALK_HEAP and self._hw_supported():
+            self._hw_open()
         self._evict_device_heap = [
             (self.session_ref_eviction_strategy(n), n)
             for n in self.tree_core.evictable_device_leaves
@@ -244,6 +256,26 @@ class FullComponent(TreeComponent):
     def _evict_device_end(self) -> None:
         self._evict_device_heap = []
         self._evict_device_last_node = None
+        if self._hw_on:
+            self._hw_close()
+
+    def _host_eviction_walk(
+        self, parent_ready: Callable[[UnifiedTreeNode, UnifiedTreeNode], bool]
+    ) -> Iterator[UnifiedTreeNode]:
+        """Yield host leaves coldest-first. After each yield a parent is pushed
+        when ``parent_ready(child, parent)`` says it has become a host leaf."""
+        self._ensure_eviction_strategy()
+        heap = [
+            (self.session_ref_eviction_strategy(n), n)
+            for n in self.tree_core.evictable_host_leaves
+        ]
+        heapq.heapify(heap)
+        while heap:
+            _, x = heapq.heappop(heap)
+            yield x
+            p = x.parent
+            if p is not None and parent_ready(x, p):
+                heapq.heappush(heap, (self.session_ref_eviction_strategy(p), p))
 
     def drive_host_eviction(
         self,
@@ -254,28 +286,168 @@ class FullComponent(TreeComponent):
         cache_actions: list[CacheAction | ComponentAction],
     ) -> None:
         """Evict host leaves to free KV host pool space."""
-        self._ensure_eviction_strategy()
-        heap = [
-            (self.session_ref_eviction_strategy(n), n)
-            for n in self.tree_core.evictable_host_leaves
-        ]
-        heapq.heapify(heap)
+        if self._hw_on:
+            return self._drive_host_eviction_walk_heap(
+                num_tokens, tracker, device_frees, host_frees, cache_actions
+            )
         ct = self.component_type
-        while tracker[ct] < num_tokens and heap:
-            _, x = heapq.heappop(heap)
-            if x not in self.tree_core.evictable_host_leaves:
+        leaves = self.tree_core.evictable_host_leaves
+        for x in self._host_eviction_walk(lambda _child, p: p in leaves):
+            if tracker[ct] >= num_tokens:
+                break
+            if x not in leaves:
                 continue
             self.tree_core._evict_host_leaf(
                 x, tracker, device_frees, host_frees, cache_actions=cache_actions
             )
-            if (
-                x.parent is not None
-                and x.parent in self.tree_core.evictable_host_leaves
-            ):
-                heapq.heappush(
-                    heap,
-                    (self.session_ref_eviction_strategy(x.parent), x.parent),
+
+    # ==== SGLANG_HICACHE_HOST_EVICT_WALK_HEAP ====
+    # drive_host_eviction rebuilds a heap over every evictable host leaf on each call, and a
+    # host-full device-eviction walk calls it once per victim. Inside a walk this keeps one heap:
+    # leaves that joined since the last call are pushed, entries that left are skipped at pop, and
+    # an entry whose stored key is stale is re-pushed with its current key. The keys
+    # (last_access_time from the global counter) are unique and never decrease, so a popped entry
+    # whose stored key equals its current key is the minimum of the current leaves: the same victim,
+    # in the same order, as the per-call rebuild.
+
+    def _hw_supported(self) -> bool:
+        """Exactness needs unique, never-decreasing keys: plain LRU (last_access_time from the
+        global counter), no session-ref strategy, no joint LRU (it restores older suffix times)."""
+        ok = (
+            self.session_ref_eviction_strategy is None
+            or self.session_ref_eviction_strategy
+            == getattr(self.tree_core.eviction_strategy, "get_priority", None)
+        ) and (
+            type(self.tree_core.eviction_strategy).__name__ == "LRUStrategy"
+            and getattr(self.tree_core, "joint_lru", None) is None
+        )
+        if not ok and not _walk_heap_logged[0]:
+            _walk_heap_logged[0] = True
+            logger.warning(
+                "SGLANG_HICACHE_HOST_EVICT_WALK_HEAP ignored: needs LRU eviction without "
+                "session-ref or joint LRU"
+            )
+        return ok
+
+    def _hw_open(self) -> None:
+        self._ensure_eviction_strategy()
+        self._hw_heap = []
+        self._hw_live = set()
+        self._hw_on = True
+        if not hasattr(self, "_hw_stats"):
+            self._hw_stats = dict(walks=0, calls=0, victims=0, keys=0, stale=0, bad=0, ties=0)
+        self._hw_stats["walks"] += 1
+        if not _walk_heap_logged[0]:
+            _walk_heap_logged[0] = True
+            logger.info(
+                "HiCache host eviction: one heap per device-eviction walk "
+                "(SGLANG_HICACHE_HOST_EVICT_WALK_HEAP) verify=%d",
+                _WALK_HEAP_VERIFY,
+            )
+
+    def _hw_close(self) -> None:
+        self._hw_on = False
+        self._hw_heap = []
+        self._hw_live = set()
+        st = self._hw_stats
+        if _WALK_HEAP_VERIFY and st["walks"] % 200 == 0:
+            (logger.error if st["bad"] else logger.info)(
+                "HOST_EVICT_WALK_HEAP_VERIFY walks=%d calls=%d victims=%d keys=%d stale=%d bad=%d ties=%d",
+                st["walks"], st["calls"], st["victims"], st["keys"], st["stale"], st["bad"], st["ties"],
+            )
+
+    def _drive_host_eviction_walk_heap(
+        self, num_tokens, tracker, device_frees, host_frees, cache_actions
+    ) -> None:
+        ct = self.component_type
+        leaves = self.tree_core.evictable_host_leaves
+        heap, live, st = self._hw_heap, self._hw_live, self._hw_stats
+        prio = self.session_ref_eviction_strategy
+        st["calls"] += 1
+        # live = the per-call rebuild's heap members: the leaves now, then parents pushed below.
+        live -= live - leaves
+        added = leaves - live
+        for n in added:
+            heapq.heappush(heap, (prio(n), n))
+        live |= added
+        st["keys"] += len(added)
+        cand = set(leaves) if _WALK_HEAP_VERIFY else None
+        while heap and tracker[ct] < num_tokens:
+            key, x = heapq.heappop(heap)
+            if x not in leaves:
+                if x in live:
+                    # Left the leaves during this call: the rebuild still yields it and pushes its parent.
+                    live.discard(x)
+                    self._hw_push_parent(x, leaves, live, heap, prio, cand)
+                continue
+            cur = prio(x)
+            st["keys"] += 1
+            if cur != key:
+                st["stale"] += 1
+                heapq.heappush(heap, (cur, x))
+                continue
+            live.discard(x)
+            if cand is not None:
+                self._hw_verify(x, cur, cand, leaves, prio)
+            st["victims"] += 1
+            self.tree_core._evict_host_leaf(
+                x, tracker, device_frees, host_frees, cache_actions=cache_actions
+            )
+            self._hw_push_parent(x, leaves, live, heap, prio, cand)
+
+    def _hw_push_parent(self, x, leaves, live, heap, prio, cand) -> None:
+        p = x.parent
+        if p is not None and p in leaves:
+            if cand is not None:
+                cand.add(p)
+            if p not in live:
+                heapq.heappush(heap, (prio(p), p))
+                live.add(p)
+                self._hw_stats["keys"] += 1
+
+    def _hw_verify(self, x, key, cand, leaves, prio) -> None:
+        best = None
+        ties = 0
+        for n in cand:
+            if n in leaves:
+                k = prio(n)
+                if best is None or k < best[0]:
+                    best, ties = (k, n), 0
+                elif k == best[0]:
+                    ties += 1
+        st = self._hw_stats
+        st["ties"] += ties
+        if best is None or best[1] is not x:
+            st["bad"] += 1
+            if st["bad"] <= 5:
+                logger.error(
+                    "HOST_EVICT_WALK_HEAP_VERIFY_FAIL victim=%s key=%r expected=%s key=%r",
+                    getattr(x, "id", x), key,
+                    getattr(best[1], "id", None) if best else None, best[0] if best else None,
                 )
+
+    def peek_host_eviction_candidates(
+        self, num_tokens: int
+    ) -> list[tuple[NodeId, int, Optional[list[str]]]]:
+        """drive_host_eviction's order without the eviction: a parent joins the
+        heap once every child has been taken, mirroring the leaf cascade."""
+        tc = self.tree_core
+        children_left: dict[UnifiedTreeNode, int] = {}
+
+        def parent_ready(child: UnifiedTreeNode, p: UnifiedTreeNode) -> bool:
+            left = children_left.get(p, len(p.children)) - 1
+            children_left[p] = left
+            return left == 0 and tc._is_host_leaf(p, ignore_children=True)
+
+        out: list[tuple[NodeId, int, Optional[list[str]]]] = []
+        covered = 0
+        for x in self._host_eviction_walk(parent_ready):
+            if covered >= num_tokens:
+                break
+            n = len(x.key)
+            out.append((x.id, n, x.hash_value))
+            covered += n
+        return out
 
     def acquire_component_lock(
         self,

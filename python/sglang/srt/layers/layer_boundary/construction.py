@@ -42,6 +42,9 @@ from sglang.srt.layers.layer_boundary.fusions.allreduce import (
     attn_input_fusions,
     ffn_input_fusions,
 )
+from sglang.srt.layers.layer_boundary.fusions.splitk_sum_norm import (
+    ffn_carried_fusions,
+)
 from sglang.srt.layers.layer_boundary.layout import (
     TokenAxis,
     _batch_shards_over_cp,
@@ -158,6 +161,8 @@ class StagePlan:
         carried = (
             attn_input_fusions(self, next(iter(self.edges.values())).incoming.need.read)
             if kind is StageKind.ATTENTION
+            else ffn_carried_fusions(self)
+            if kind is StageKind.FFN
             else ()
         )
         fused = ffn_input_fusions(self) if kind is StageKind.FFN else ()
