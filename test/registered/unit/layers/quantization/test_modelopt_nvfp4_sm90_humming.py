@@ -81,6 +81,9 @@ def _gpu(
         mock.patch.object(
             modelopt_quant, "_worker_device_capability", return_value=capability
         ),
+        mock.patch.object(
+            modelopt_quant.torch.cuda, "get_device_capability", return_value=capability
+        ),
         mock.patch.object(modelopt_quant, "get_exec", return_value=exec_flags),
         mock.patch.object(
             modelopt_quant,
