@@ -44,16 +44,17 @@ def _windowed(pool, full_layers=None, swa_layers=None):
     return pool
 
 
-def _pp_sync_worker(rank):
-    """Two PP ranks with different local pinnable budgets must still clamp the
-    ratio-sized Mamba host pool to the same page_num/size (the PP-group
+def _tp_sync_worker(rank):
+    """Two TP ranks with different local pinnable budgets (e.g. TP spanning
+    two gfx950 hosts with different free GTT) must still clamp the
+    ratio-sized Mamba host pool to the same page_num/size (the TP-group
     minimum), not each rank's own local headroom."""
     pool = Mock(size_per_token=10, page_size=1)
     # Rank 0's host has plenty of free GTT; rank 1's host is nearly exhausted.
     available_bytes = 2000 if rank == 0 else 100
     allocation_bytes = 1000
     fake_parallel = Mock(
-        pp_group=Mock(world_size=2, cpu_group=torch.distributed.group.WORLD)
+        tp_group=Mock(world_size=2, cpu_group=torch.distributed.group.WORLD)
     )
 
     with (
@@ -70,19 +71,19 @@ def _pp_sync_worker(rank):
     assert (new_alloc, new_avail) == (42, 777), (rank, new_alloc, new_avail)
 
 
-def _pp_size_one_worker(rank):
-    """pp_group.world_size <= 1 must skip the collective entirely (no hang)
+def _tp_size_one_worker(rank):
+    """tp_group.world_size <= 1 must skip the collective entirely (no hang)
     and clamp against only this rank's own local available_bytes."""
     pool = Mock(size_per_token=10, page_size=1)
     available_bytes = 2000 if rank == 0 else 100
     allocation_bytes = 3000
     expected_page_num = available_bytes // 10
     fake_parallel = Mock(
-        pp_group=Mock(world_size=1, cpu_group=torch.distributed.group.WORLD)
+        tp_group=Mock(world_size=1, cpu_group=torch.distributed.group.WORLD)
     )
 
     def _fail_if_called(*args, **kwargs):
-        raise AssertionError("all_reduce must not run when pp_group.world_size <= 1")
+        raise AssertionError("all_reduce must not run when tp_group.world_size <= 1")
 
     with (
         patch.object(rocm_budget, "is_gfx95_supported", return_value=True),
@@ -352,17 +353,18 @@ class TestRocmPinnableShare(CustomTestCase):
                 rocm_budget.clamp_mamba_pool(pool, 0, 1000, 100), (1000, 100)
             )
 
-    def test_ratio_sized_pool_syncs_to_the_pp_group_minimum(self):
-        """Two PP ranks whose local ROCm-pinnable budgets differ (e.g. different
-        free GTT on different hosts) must clamp the Mamba host pool to the same
-        page_num/size, or UnifiedRadixCache would see different host-cache
-        capacity per rank and evict a shared prefix inconsistently."""
-        run_distributed_test(_pp_sync_worker, world_size=2, backend="gloo")
+    def test_ratio_sized_pool_syncs_to_the_tp_group_minimum(self):
+        """Two TP ranks whose local ROCm-pinnable budgets differ (e.g. TP
+        spanning two gfx950 hosts with different free GTT) must clamp the
+        Mamba host pool to the same page_num/size, or UnifiedRadixCache would
+        see different host-cache capacity per rank and evict a shared prefix
+        inconsistently."""
+        run_distributed_test(_tp_sync_worker, world_size=2, backend="gloo")
 
-    def test_ratio_sized_pool_with_pp_size_one_is_unaffected(self):
-        """A single-rank PP group (pp_group.world_size == 1) must not sync and
+    def test_ratio_sized_pool_with_tp_size_one_is_unaffected(self):
+        """A single-rank TP group (tp_group.world_size == 1) must not sync and
         must not hang: clamp_mamba_pool uses only the local available_bytes."""
-        run_distributed_test(_pp_size_one_worker, world_size=2, backend="gloo")
+        run_distributed_test(_tp_size_one_worker, world_size=2, backend="gloo")
 
     def test_hip_host_malloc_pools_get_no_hugetlb_credit(self):
         """hipHostMalloc ignores the hugepage policy, so free hugepages must not let
