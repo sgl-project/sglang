@@ -69,7 +69,10 @@ from sglang.srt.parser.response_template import (
     ResponseTemplateReasoningDetector,
     ResponseTemplateToolDetector,
 )
-from sglang.srt.parser.template_detection import ReasoningToggleConfig
+from sglang.srt.parser.template_detection import (
+    ReasoningToggleConfig,
+    detect_reasoning_pattern,
+)
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_in_grammar,
@@ -417,6 +420,24 @@ class TestPythonChatTemplateSegments(CustomTestCase):
 
 
 class ServingChatTestCase(CustomTestCase):
+    def test_gemma4_text_disables_skipping_special_tokens(self):
+        for model_type, skip_special_tokens in (
+            ("gemma4_text", False),
+            ("gemma4", False),
+            ("llama", True),
+        ):
+            with self.subTest(model_type=model_type):
+                self.tm.model_config.hf_config.model_type = model_type
+                chat = OpenAIServingChat(self.tm, self.template_manager)
+                request = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "Hi"}],
+                    input_ids=[1],
+                    skip_special_tokens=True,
+                )
+                chat._process_messages(request, is_multimodal=False)
+                self.assertEqual(request.skip_special_tokens, skip_special_tokens)
+
     # ------------- common fixtures -------------
     @classmethod
     def setUpClass(cls):
@@ -935,6 +956,22 @@ class ServingChatTestCase(CustomTestCase):
         self.assertFalse(request.skip_special_tokens)
         self.assertFalse(adapted.sampling_params["spaces_between_special_tokens"])
         self.tm.tokenizer.decode.assert_not_called()
+
+    def test_qwen4_reasoning_keeps_think_end_token(self):
+        # Qwen4's </think> is a special token: skipping special tokens would drop
+        # it, and the whole output would read as reasoning.
+        self.chat.reasoning_parser = "qwen4"
+        self.chat._reasoning_detector = ReasoningParser.DetectorMap["qwen4"]()
+        processed_messages = MessageProcessingResult(
+            "prompt", [], None, None, [], [], None
+        )
+
+        with patch.object(
+            self.chat, "_apply_conversation_template", return_value=processed_messages
+        ):
+            _, request = self.chat._convert_to_internal_request(self.basic_req)
+
+        self.assertFalse(request.skip_special_tokens)
 
     def _use_delimited_response_template(
         self,
@@ -4471,6 +4508,59 @@ class ServingChatTestCase(CustomTestCase):
 
         self.assertFalse(self.chat._get_reasoning_from_request(disabled_by_default))
         self.assertTrue(self.chat._get_reasoning_from_request(enabled_explicitly))
+
+    def test_guarded_thinking_default_streaming(self):
+        self._setup_fallback("ling3")
+        cases = [
+            (False, None, True),
+            (True, None, False),
+            (False, True, True),
+            (True, False, False),
+        ]
+        for default, override, stream_reasoning in cases:
+            with self.subTest(default=default, override=override):
+                template = (
+                    "{%- if enable_thinking is not defined -%}"
+                    "{%- set enable_thinking = " + str(default).lower() + " -%}"
+                    "{%- endif -%}"
+                )
+                force, config = detect_reasoning_pattern(template)
+                self.template_manager.force_reasoning = force
+                self.template_manager.reasoning_config = config
+                request = ChatCompletionRequest(
+                    model="test-model",
+                    messages=[{"role": "user", "content": "Hi"}],
+                    stream=True,
+                    stream_reasoning=stream_reasoning,
+                    chat_template_kwargs=None
+                    if override is None
+                    else {"enable_thinking": override},
+                )
+                enabled = default if override is None else override
+                self.assertEqual(
+                    self.chat._get_reasoning_from_request(request), enabled
+                )
+                chunks = (["Let me think.", "</think>"] if enabled else []) + [
+                    "The answer ",
+                    "is 42.",
+                ]
+                parsers = {}
+                reasoning_parts, content_parts = [], []
+                for chunk in chunks + [""]:
+                    reasoning, content = self.chat._process_reasoning_stream(
+                        0,
+                        chunk,
+                        parsers,
+                        {},
+                        request,
+                        finish_reason_type="stop" if chunk == "" else None,
+                    )
+                    reasoning_parts.append(reasoning or "")
+                    content_parts.append(content or "")
+                self.assertEqual("".join(content_parts), "The answer is 42.")
+                self.assertEqual(
+                    "".join(reasoning_parts), "Let me think." if enabled else ""
+                )
 
     def _setup_mistral_reasoning(self):
         self.tm.server_args.reasoning_parser = "mistral"
