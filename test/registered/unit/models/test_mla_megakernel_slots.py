@@ -2,6 +2,7 @@
 indexer take a covered step's latent, q / k norms and indexer columns, and the gate and
 arguments of the fused query + KV write that replaces the plain bf16 W_UK absorb."""
 
+import dataclasses
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -10,11 +11,14 @@ import torch
 
 from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa import dsa_indexer
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     DSATopKBackend,
     TopkTransformMethod,
 )
+from sglang.srt.layers.attention.dsa_backend import DSAMetadata
 from sglang.srt.layers.layer_boundary.adapters.attention import AttentionInputs
 from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mla
 from sglang.srt.runtime_context import get_context, get_forward, get_parallel
@@ -287,6 +291,137 @@ class TestTopkV2PagedKernel(CustomTestCase):
         self.assertIs(args[3], out)
         self.assertEqual(out.shape, (2, 4))
         self.assertEqual(args[4:], (64, metadata.topk_v2_plan))
+
+
+def _indexer_metadata(num_reqs=3, rows_per_req=2):
+    """A decode-verify batch: request r has KV length 10 * (r + 1), and its rows the
+    lengths 10 * (r + 1) - rows_per_req + 1 + j."""
+    rows = num_reqs * rows_per_req
+    lens = torch.tensor([10 * (r + 1) for r in range(num_reqs)], dtype=torch.int32)
+    expanded = (
+        lens.repeat_interleave(rows_per_req)
+        - rows_per_req
+        + 1
+        + torch.arange(rows_per_req, dtype=torch.int32).repeat(num_reqs)
+    )
+    attn = DSAMetadata(
+        page_size=64,
+        cache_seqlens_int32=lens,
+        max_seq_len_q=rows_per_req,
+        max_seq_len_k=int(lens.max()),
+        cu_seqlens_q=torch.arange(0, rows + 1, rows_per_req, dtype=torch.int32),
+        cu_seqlens_k=torch.zeros(num_reqs + 1, dtype=torch.int32),
+        page_table_1=torch.zeros(rows, 64, dtype=torch.int32),
+        real_page_table=torch.arange(rows, dtype=torch.int32).view(-1, 1) * 100,
+        dsa_cache_seqlens_int32=expanded,
+        dsa_cu_seqlens_q=torch.arange(rows + 1, dtype=torch.int32),
+        dsa_cu_seqlens_k=torch.zeros(rows + 1, dtype=torch.int32),
+        dsa_extend_seq_lens_list=[rows_per_req] * num_reqs,
+        dsa_seqlens_expanded=expanded,
+        topk_v2_plan=torch.zeros(rows + 1, 2, dtype=torch.int32),
+    )
+    ctx_lens_2d = expanded.view(num_reqs, rows_per_req)
+    return DSAIndexerMetadata(
+        attn_metadata=attn,
+        topk_transform_method=TopkTransformMethod.PAGED,
+        paged_mqa_ctx_lens_2d=ctx_lens_2d,
+        paged_mqa_schedule_metadata=torch.zeros(4, 2, dtype=torch.int32),
+    )
+
+
+class TestIndexerRequestSplit(CustomTestCase):
+    def _select(self, metadata, **kwargs):
+        schedules, plans = [], []
+
+        def schedule_fn(ctx_lens_2d, block_kv, num_sms):
+            schedules.append((ctx_lens_2d, block_kv, num_sms))
+            return torch.ones(num_sms + 1, 2, dtype=torch.int32)
+
+        def plan_topk_v2(seq_lens, *, out=None):
+            plans.append((seq_lens, out))
+            return torch.zeros(seq_lens.shape[0] + 1, 2, dtype=torch.int32)
+
+        with (
+            patch(
+                "sglang.srt.layers.attention.dsa.utils."
+                "resolve_paged_mqa_logits_metadata_fn",
+                return_value=schedule_fn,
+            ),
+            patch("sglang.kernels.ops.attention.dsv4.topk.plan_topk_v2", plan_topk_v2),
+        ):
+            local = metadata.select_requests(
+                req_idx=torch.tensor([2, 0]),
+                req_pad=torch.tensor([False, True]),
+                row_idx=torch.tensor([4, 5, 0, 1]),
+                row_pad=torch.tensor([False, False, True, True]),
+                rows_per_req=2,
+                num_sms=8,
+                **kwargs,
+            )
+        return local, schedules, plans
+
+    def test_the_selection_is_the_paged_top_k_of_those_requests(self):
+        metadata = _indexer_metadata()
+        source = metadata.attn_metadata
+        out = torch.empty(2, dtype=torch.int32)
+        local, schedules, plans = self._select(
+            metadata, out={"cache_seqlens_int32": out}
+        )
+        attn = local.attn_metadata
+        self.assertIs(attn.cache_seqlens_int32, out)
+        self.assertEqual(attn.cache_seqlens_int32.tolist(), [30, 0])  # pad: length 0
+        self.assertEqual(attn.dsa_seqlens_expanded.tolist(), [29, 30, 0, 0])
+        self.assertEqual(attn.real_page_table.view(-1).tolist(), [400, 500, 0, 100])
+        # The DeepGEMM route needs q_offset // requests == rows a request.
+        self.assertEqual(attn.dsa_extend_seq_lens_list, [2, 2])
+        self.assertEqual(local.paged_mqa_ctx_lens_2d.tolist(), [[29, 30], [0, 0]])
+        ((ctx, block_kv, num_sms),) = schedules
+        self.assertIs(ctx, local.paged_mqa_ctx_lens_2d)
+        self.assertEqual((block_kv, num_sms), (64, 8))
+        ((plan_lens, _),) = plans
+        self.assertIs(plan_lens, attn.dsa_seqlens_expanded)
+        # Both levels carry the selection; only the v2 PAGED route may read it.
+        for name in ("paged_mqa_ctx_lens_2d", "paged_mqa_schedule_metadata"):
+            self.assertIs(getattr(attn, name), getattr(local, name))
+        self.assertIsNone(attn.page_table_1)
+        self.assertIs(attn.cu_seqlens_q, source.cu_seqlens_q)
+        self.assertEqual(source.cache_seqlens_int32.tolist(), [10, 20, 30])
+
+        with self.assertRaisesRegex(ValueError, "indexer_page_table has 5 rows"):
+            self._select(
+                dataclasses.replace(
+                    metadata, indexer_page_table=torch.zeros(5, 1, dtype=torch.int32)
+                )
+            )
+
+    def test_the_v2_paged_top_k_runs_on_the_selection(self):
+        """Without page_table_1, the selection's top-k takes the v2 PAGED route on the
+        selected page table, lengths and plan."""
+        local, _, _ = self._select(_indexer_metadata())
+        kernel = MagicMock()
+        with (
+            envs.SGLANG_DSA_FUSE_TOPK.override(True),
+            envs.SGLANG_OPT_USE_TOPK_V2.override(True),
+        ):
+            local.topk_transform(torch.zeros(4, 64), topk=4, paged_v2_kernel=kernel)
+        attn = local.attn_metadata
+        args = kernel.call_args.args
+        self.assertIs(args[1], attn.dsa_seqlens_expanded)
+        self.assertIs(args[2], attn.real_page_table)
+        self.assertEqual(args[4:], (64, attn.topk_v2_plan))
+
+    def test_a_covered_step_takes_the_slots_top_k(self):
+        topk = torch.zeros(4, 8, dtype=torch.int32)
+        slot = MagicMock(return_value=topk)
+        with get_forward().scoped(
+            megakernel_slots=MegakernelSlots(indexer_paged_topk=slot)
+        ):
+            got = dsa_indexer._megakernel_indexer_paged_topk(indexer=None, layer_id=3)
+        self.assertIs(got, topk)
+        slot.assert_called_once_with(indexer=None, layer_id=3)
+        self.assertIsNone(
+            dsa_indexer._megakernel_indexer_paged_topk(indexer=None, layer_id=3)
+        )
 
 
 class _OProj:
