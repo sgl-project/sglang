@@ -55,7 +55,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
             or self.dsa_index_kpool <= 1
             or dsa_impl in ("fa3", "tilelang", "trtllm")
             or (
-                dsa_impl in ("triton", "aiter_sparse_mla")
+                dsa_impl == "triton"
                 and getattr(self, "_triton_kpool_tail_supported", False)
             )
         ):
@@ -63,7 +63,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
         raise NotImplementedError(
             "index_kpool > 1 appends tail tokens to topk_indices and is "
             "currently only supported by the FA3/TileLang/TRTLLM backends and "
-            f"the validated GLM-5.3 Triton/AITER sparse-MLA DSA {phase} backends."
+            f"the validated GLM-5.3 Triton DSA {phase} backend."
         )
 
     def _resolve_kpool_tail_backend(
