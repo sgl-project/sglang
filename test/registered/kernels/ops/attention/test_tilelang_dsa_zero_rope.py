@@ -1,7 +1,10 @@
-"""DSA packed-cache and TileLang kernels must accept GLM's 256+0 geometry without changing 512+64."""
+"""DSA packed-cache and TileLang kernels must accept GLM's 256+0 geometry without changing 512+64,
+and the TileLang decode kernel must fit the per-block shared memory limit of the arch."""
 
 import math
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -127,6 +130,68 @@ class TestTileLangDSAZeroRope(CustomTestCase):
         for use_fp8 in (False, True):
             with self.subTest(use_fp8=use_fp8):
                 self._assert_matches_torch(use_fp8=use_fp8, d_v=512, d_tail=64)
+
+
+@unittest.skipUnless(torch.cuda.is_available() and is_hip(), "HIP TileLang build")
+class TestTileLangDSADecodeSharedMemoryBudget(CustomTestCase):
+    def test_bf16_decode_partial_fits_a_64k_budget(self):
+        """A 64-head block at one KV tile requested more shared memory than a 64 KiB arch has."""
+        import tilelang
+        import tvm
+        from tvm.target import Target
+
+        from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
+            sparse_mla_fwd_decode_partial,
+        )
+
+        budget = 65536
+        target = Target("hip -mcpu=gfx942")
+        for heads in (16, 32, 64, 128):
+            with self.subTest(heads=heads):
+                tir = sparse_mla_fwd_decode_partial.get_tir(
+                    heads,
+                    512,
+                    64,
+                    2048,
+                    block_I=32,
+                    inner_iter=1,
+                    threads=128,
+                    smem_budget=budget,
+                )
+                with (
+                    tvm.transform.PassContext(
+                        opt_level=3, config=sparse_mla_fwd_decode_partial.pass_configs
+                    ),
+                    target,
+                ):
+                    lowered = tilelang.lower(tir, target=target)
+                for kernel in lowered.device_mod.functions.values():
+                    self.assertLessEqual(
+                        int(kernel.attrs["dyn_shared_memory_buf"]), budget
+                    )
+
+    def test_bf16_q_in_registers_at_one_kv_tile_matches_torch(self):
+        """64 heads that read one KV tile per block must launch within 64 KiB and match torch."""
+        from sglang.kernels.ops.attention.dsa import tilelang_kernel
+
+        torch.manual_seed(7)
+        # Few enough tokens that every HIP arch reads one KV tile per block (inner_iter == 1).
+        tokens, heads, topk, d_v, d_tail = 4, 64, 2048, 512, 64
+        dim = d_v + d_tail
+        q = torch.randn(tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+        kv = torch.randn(topk, 1, dim, device="cuda", dtype=torch.bfloat16)
+        indices = torch.arange(topk, device="cuda", dtype=torch.int32)
+        indices = indices.view(1, 1, topk).expand(tokens, -1, -1).clone()
+        indices[..., 2011:] = -1
+        scale = 1.0 / math.sqrt(dim)
+        expected = _torch_sparse_attention(q, kv, indices, scale, d_v)
+
+        arch = SimpleNamespace(smem_per_block_optin=65536)
+        with mock.patch.object(tilelang_kernel, "current_arch", return_value=arch):
+            actual = tilelang_kernel.tilelang_sparse_fwd(
+                q, kv, indices, scale, d_v=d_v
+            ).squeeze(0)
+        torch.testing.assert_close(actual, expected, atol=0.04, rtol=0.04)
 
 
 if __name__ == "__main__":

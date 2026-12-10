@@ -11,6 +11,11 @@ class HipArch(DeviceArch):
         return self
 
     @cached_property
+    def smem_per_block_optin(self) -> int:
+        """HIP has no opt-in shared memory tier; the per-block limit is the ceiling."""
+        return self.props.shared_memory_per_block
+
+    @cached_property
     def gcn_arch(self) -> str:
         """Base gfx target, e.g. "gfx942" (feature suffixes such as ":sramecc+" stripped)."""
         return self.props.gcnArchName.split(":")[0]
