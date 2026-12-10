@@ -523,10 +523,7 @@ class TestNormalDecodeSetMetadata(CustomTestCase):
                 f"tail not zeroed at row={row}: {tail}",
             )
             self.assertTrue(
-                torch.all(
-                    test_data["page_table"][row, max_seq_pages:]
-                    == 1
-                ),
+                torch.all(test_data["page_table"][row, max_seq_pages:] == 1),
                 f"headroom overwritten at row={row}",
             )
 
@@ -573,9 +570,7 @@ class TestNormalDecodeSetMetadata(CustomTestCase):
         )
         max_seq_pages = test_data["max_seq_pages"]
         v2p = torch.randperm(2000, device=self.device).int()
-        tokens = test_data["req_to_token"][
-            :, : max_seq_pages * page_size : page_size
-        ]
+        tokens = test_data["req_to_token"][:, : max_seq_pages * page_size : page_size]
         expected = v2p[tokens // page_size]
 
         normal_decode_set_metadata(
@@ -620,9 +615,7 @@ class TestNormalDecodeSetMetadata(CustomTestCase):
             cache_seqlens_int32 = torch.zeros(1, dtype=torch.int32, device=self.device)
             cu_seqlens_k = torch.zeros(2, dtype=torch.int32, device=self.device)
             page_table = torch.zeros((1, 32), dtype=torch.int32, device=self.device)
-            req_pool_indices = torch.tensor(
-                [1], dtype=torch.int32, device=self.device
-            )
+            req_pool_indices = torch.tensor([1], dtype=torch.int32, device=self.device)
 
             normal_decode_set_metadata(
                 cache_seqlens_int32,

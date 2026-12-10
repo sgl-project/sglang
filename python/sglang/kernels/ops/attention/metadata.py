@@ -330,9 +330,7 @@ def _fused_decode_metadata_kernel(
         else tl.cdiv(num_live_pages, BLOCK_COLS)
     )
     offs_b = pid_b.to(tl.int64)
-    row_idx = tl.load(
-        req_pool_indices + pid_b * req_pool_indices_stride_0
-    ).to(tl.int64)
+    row_idx = tl.load(req_pool_indices + pid_b * req_pool_indices_stride_0).to(tl.int64)
     for col_tile in range(pid_c, num_col_tiles, tl.num_programs(1)):
         col_start = col_tile * BLOCK_COLS
         cols = col_start + tl.arange(0, BLOCK_COLS)
@@ -640,9 +638,7 @@ def normal_decode_set_metadata(
         max(16, triton.cdiv(8192, batch_size)),
     )
     grid = (
-        (1, 1)
-        if skip_page_table or max_seq_pages == 0
-        else (batch_size, num_col_progs)
+        (1, 1) if skip_page_table or max_seq_pages == 0 else (batch_size, num_col_progs)
     )
     _fused_decode_metadata_kernel[grid](
         seq_lens,
