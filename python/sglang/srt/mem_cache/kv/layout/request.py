@@ -27,6 +27,9 @@ class RequestSubPoolSpec(SubPoolSpec):
     # ``(part name, bytes)``: every row of the named parts starts on a multiple
     # of those bytes (see TensorEntryLayout).
     row_alignments: Tuple[Tuple[str, int], ...] = ()
+    # ``(part name, bytes)``: every row of the named parts starts that many
+    # bytes apart from the backing storage's first byte (see TensorEntryLayout).
+    offset_alignments: Tuple[Tuple[str, int], ...] = ()
 
     def __post_init__(self):
         super().__post_init__()
@@ -41,6 +44,7 @@ class RequestSubPoolSpec(SubPoolSpec):
         return TensorEntryLayout(
             self.parts,
             row_alignments=dict(self.row_alignments),
+            offset_alignments=dict(self.offset_alignments),
             pitch_multiple=self.pitch_multiple,
         )
 
