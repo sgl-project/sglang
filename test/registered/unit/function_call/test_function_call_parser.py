@@ -6100,6 +6100,11 @@ class TestGemma4Detector(CustomTestCase):
                 {"location": "Paris, France", "unit": "celsius"},
             ),
             ('refs:[see [1]<|"|>]', {"refs": ["see [1]"]}),
+            (
+                'code:print(x[0], y)<|"|>,lang:<|"|>py<|"|>',
+                {"code": "print(x[0], y)", "lang": "py"},
+            ),
+            ('url:https://a.com/?q=1,2<|"|>', {"url": "https://a.com/?q=1,2"}),
             ('refs:see [1]<|"|>', {"refs": "see [1]"}),
             (
                 'code:print(x[0])<|"|>,lang:<|"|>py<|"|>',

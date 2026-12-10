@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 TOOL_CALL_START = "<|tool_call>"
 TOOL_CALL_END = "<tool_call|>"
 STRING_DELIM = '<|"|>'
-_VALUE_BOUNDARY = re.compile(r"[:{}\[\]]|" + re.escape(STRING_DELIM))
+_VALUE_BOUNDARY = re.compile(r"[:{}]|" + re.escape(STRING_DELIM))
 
 
 def _skip_delimited_string(text: str, pos: int) -> int:
@@ -217,7 +217,7 @@ def _parse_gemma4_args(args_str: str) -> dict:
                 i += 1
             if i < n and args_str[i] == ",":
                 # A lone closing delimiter can mark a string containing commas.
-                boundary = _VALUE_BOUNDARY.search(args_str, val_start)
+                boundary = _VALUE_BOUNDARY.search(args_str, i)
                 if boundary is not None and boundary.group() == STRING_DELIM:
                     i = max(i, boundary.end())
             result[key] = _parse_gemma4_value(args_str[val_start:i])
