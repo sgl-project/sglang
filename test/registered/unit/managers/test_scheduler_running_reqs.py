@@ -379,6 +379,7 @@ class TestRunningReqsHooks(CustomTestCase):
 
         class _Adder(PrefillAdder):
             def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
+                self.memory_budget = SimpleNamespace(has_state_slots=False)
                 self.running_batch = batch
                 self.can_run_list = []
                 self.preempt_list = []
