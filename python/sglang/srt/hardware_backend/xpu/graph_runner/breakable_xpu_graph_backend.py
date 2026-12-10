@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -64,6 +65,12 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
             enable_memory_saver=enable_memory_saver,
             debug_eager=debug_eager,
             enable_hicache_event_capture=enable_hicache_event_capture,
+        )
+        self._precarve = SimpleNamespace(
+            minted=True,
+            nbytes=0,
+            measure=nullcontext,
+            mint=lambda: None,
         )
         self._logits_field_row_scales: dict[str, int] = {}
         init_xpu_graph_runtime(self)
@@ -189,6 +196,8 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
         super()._copy_output_to_buffer(output, output_buffer, num_tokens)
 
     def cleanup(self) -> None:
+        if self._graphs and hasattr(self._device_module, "synchronize"):
+            self._device_module.synchronize()
         try:
             for breakable_graph in self._graphs.values():
                 for seg in getattr(breakable_graph, "_segments", ()):

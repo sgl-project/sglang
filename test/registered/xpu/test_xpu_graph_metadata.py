@@ -1,4 +1,5 @@
 import gc
+import os
 import sys
 import unittest
 from collections import namedtuple
@@ -1367,7 +1368,11 @@ class TestXPUGraphMetadata(CustomTestCase):
         set_global_graph_memory_pool(None)
         self.addCleanup(lambda: set_global_graph_memory_pool(saved_pool))
         shared_logits_buf = torch.zeros((16, 16), dtype=torch.float32)
-        dm = SimpleNamespace(graph_pool_handle=lambda: (0, 1))
+        sync_called = []
+        dm = SimpleNamespace(
+            graph_pool_handle=lambda: (0, 1),
+            synchronize=lambda: sync_called.append(True),
+        )
         runner = SimpleNamespace(
             model_runner=SimpleNamespace(device="xpu", token_to_kv_pool=None),
             device_module=dm,
@@ -1391,15 +1396,51 @@ class TestXPUGraphMetadata(CustomTestCase):
             self.assertNotIn(id(cuda_bcg), _ACTIVE_GRAPH_FINALIZERS)
             cuda_bcg.cleanup()
 
+            # 1b. XPUGraphRunner initializes runtime without registering itself as scratchpad owner
+            from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import (
+                XPUGraphRunner,
+            )
+            from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
+
+            def _fake_decode_runner_init(self, mr):
+                self.enable_two_batch_overlap = False
+                self.require_mlp_tp_gather = False
+                self.require_mlp_sync = False
+                self.require_gathered_buffer = False
+
+            with (
+                patch(
+                    "sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner.get_exec",
+                    return_value=SimpleNamespace(
+                        features=SimpleNamespace(enable_memory_saver=False)
+                    ),
+                ),
+                patch.object(
+                    DecodeCudaGraphRunner, "__init__", _fake_decode_runner_init
+                ),
+            ):
+                xpu_runner = XPUGraphRunner(SimpleNamespace())
+                self.assertNotIn(id(xpu_runner), _ACTIVE_GRAPH_FINALIZERS)
+
             # 2. BreakableXPUGraphBackend + FullXPUGraphBackend co-own scratchpads cleanly
             bcg_backend = BreakableXPUGraphBackend(runner, enable_memory_saver=False)
             full_backend = FullXPUGraphBackend(runner, enable_memory_saver=False)
             self.assertIsNone(bcg_backend.build_deduped_cuda_graph())
             self.assertIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+            # FullXPUGraphBackend registers immediately on instantiation (before capture_session)
+            self.assertIn(id(full_backend), _ACTIVE_GRAPH_FINALIZERS)
             with full_backend.capture_session(stream=None):
                 self.assertIn(id(full_backend), _ACTIVE_GRAPH_FINALIZERS)
             if torch.xpu.is_available():
                 self.assertTrue(xpu_gr._fake_ops_registered)
+
+            # 2b. _precarve isolation in BreakableXPUGraphBackend under SGLANG_ENABLE_GRAPH_POOL_PRECARVE=1
+            with patch.dict(os.environ, {"SGLANG_ENABLE_GRAPH_POOL_PRECARVE": "1"}):
+                for _ in range(2):
+                    with bcg_backend._precarve.measure():
+                        pass
+                bcg_backend._precarve.mint()
+                self.assertTrue(bcg_backend._precarve.minted)
 
             # 3a. Prefill BCG tensor buffer allocation, copy, and slicing
             out_tokens = torch.ones((16, 8), dtype=torch.float32)
@@ -1449,6 +1490,7 @@ class TestXPUGraphMetadata(CustomTestCase):
             full_backend.cleanup()
             self.assertNotIn(id(full_backend), _ACTIVE_GRAPH_FINALIZERS)
             self.assertIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+            self.assertEqual(sync_called, [])
 
             seg_reset_called = []
             bcg_backend._graphs[64] = SimpleNamespace(
@@ -1459,7 +1501,9 @@ class TestXPUGraphMetadata(CustomTestCase):
             )
             bcg_backend.cleanup()
             self.assertEqual(seg_reset_called, [True])
+            self.assertEqual(sync_called, [True])
             self.assertNotIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+            self.assertEqual(len(_ACTIVE_GRAPH_FINALIZERS), 0)
 
         # 5. On non-XPU hosts (is_xpu() == False), init_xpu_graph_runtime never mutates dynamo.config
         import torch._dynamo.config as dynamo_cfg

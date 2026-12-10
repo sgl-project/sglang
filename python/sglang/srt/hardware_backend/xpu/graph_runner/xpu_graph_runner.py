@@ -205,7 +205,7 @@ class XPUGraphRunner(DecodeCudaGraphRunner):
                 "weights and KV cache memory saving is supported, but XPU graph "
                 "allocations themselves cannot be paused on Intel XPU."
             )
-        init_xpu_graph_runtime(self)
+        init_xpu_graph_runtime()
         super().__init__(model_runner)
 
         assert not self.enable_two_batch_overlap, (

@@ -132,6 +132,11 @@ class FullXPUGraphBackend(BaseGraphBackend):
         self._capture_stream: Optional[torch.xpu.Stream] = None
         self._reuse_output_buffer = reuse_output_buffer
         self._output_buffer: Optional[Any] = None
+        from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import (
+            init_xpu_graph_runtime,
+        )
+
+        init_xpu_graph_runtime(self)
 
     def capture_profile_context(self, options):
         profile_context = profile(
@@ -249,6 +254,8 @@ class FullXPUGraphBackend(BaseGraphBackend):
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
+        if self._graphs and hasattr(self._device_module, "synchronize"):
+            self._device_module.synchronize()
         for graph in self._graphs.values():
             graph.reset()
         self._graphs.clear()
