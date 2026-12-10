@@ -428,6 +428,10 @@ class SamplingParams:
     # --light-decoder-path. "light" changes the output and is never implied by
     # a quality level; None takes the server's --default-vae-decoder.
     vae_decoder: str | None = None
+    # Send a preview every N denoising steps, decoded from the denoised
+    # estimate by the light decoder (0: none). Previews leave the output
+    # unchanged; the video API serves the latest one while the job runs.
+    preview_interval: int = 0
 
     # Frame interpolation
     enable_frame_interpolation: bool = False
@@ -833,6 +837,15 @@ class SamplingParams:
             raise ValueError(
                 f'vae_decoder must be "full" or "light", got {self.vae_decoder!r}'
             )
+        if (
+            isinstance(self.preview_interval, bool)
+            or not isinstance(self.preview_interval, int)
+            or self.preview_interval < 0
+        ):
+            raise ValueError(
+                "preview_interval must be a non-negative int, "
+                f"got {self.preview_interval!r}"
+            )
 
         if self.allow_dynamic_batching is not None and not isinstance(
             self.allow_dynamic_batching, bool
@@ -1094,12 +1107,12 @@ class SamplingParams:
     def _adjust_vae_decoder(self, pipeline_config):
         if self.vae_decoder is None:
             self.vae_decoder = getattr(pipeline_config, "default_vae_decoder", "full")
-        if self.vae_decoder == "light" and not getattr(
+        if (self.vae_decoder == "light" or self.preview_interval) and not getattr(
             pipeline_config, "light_decoder_path", None
         ):
             raise ValueError(
-                'vae_decoder="light" needs a light decoder; start the server '
-                "with --light-decoder-path"
+                'vae_decoder="light" and previews need a light decoder; start '
+                "the server with --light-decoder-path"
             )
 
     def _adjust_output_path(self, server_args):
