@@ -24,6 +24,10 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 )
 from sglang.multimodal_gen.runtime.layers.activation import get_act_fn
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention, USPAttention
+from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
+    torch_default_sdpa_backends,
+)
+from sglang.multimodal_gen.runtime.layers.attention.layer import prepare_sdpa_mask
 from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     MergedReplicatedLinear,
@@ -35,7 +39,11 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
+from sglang.multimodal_gen.runtime.vla.pi05_ragged import VLARaggedPrefixCache
 from sglang.multimodal_gen.runtime.vla.prefix_cache import VLADensePrefixCache
 from sglang.srt.layers.activation import GeluAndMul
 from sglang.srt.layers.rotary_embedding import (
@@ -60,7 +68,7 @@ def config_compute_dtype(config: GemmaConfig) -> torch.dtype | None:
 
 @dataclass
 class PiGemmaModelOutput:
-    last_hidden_state: torch.Tensor
+    last_hidden_state: torch.Tensor | None
     past_key_values: object | None = None
     hidden_states: tuple[torch.Tensor, ...] | None = None
     attentions: tuple[torch.Tensor, ...] | None = None
@@ -80,20 +88,14 @@ def gated_residual(
     return x + y * gate
 
 
-def layernorm_forward(
-    layernorm: nn.Module,
-    x: torch.Tensor,
-    cond: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    if cond is not None:
-        return layernorm(x, cond=cond)
-    return layernorm(x)
+# FP8 (ModelOpt) and INT8 (online W8A8) projections compute in BF16.
+_QUANTIZED_WEIGHT_DTYPES = (torch.float8_e4m3fn, torch.int8)
 
 
 def linear_compute_dtype(module: nn.Module) -> torch.dtype:
     return (
         torch.bfloat16
-        if module.weight.dtype == torch.float8_e4m3fn
+        if module.weight.dtype in _QUANTIZED_WEIGHT_DTYPES
         else module.weight.dtype
     )
 
@@ -195,7 +197,7 @@ class PiGemmaMLP(nn.Module):
     @property
     def projection_dtype(self) -> torch.dtype:
         dtype = self.gate_up_proj.weight.dtype
-        if dtype == torch.float8_e4m3fn:
+        if dtype in _QUANTIZED_WEIGHT_DTYPES:
             return config_compute_dtype(self.config) or torch.bfloat16
         return dtype
 
@@ -314,6 +316,9 @@ class PiGemmaAttention(nn.Module):
             self.k_proj = None
             self.v_proj = None
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
+        self._use_native_masked_gqa = (
+            getattr(config, "use_adarms", False) and current_platform.is_cuda()
+        )
         self.attn = LocalAttention(
             num_heads=self.num_heads,
             head_size=self.head_dim,
@@ -324,6 +329,7 @@ class PiGemmaAttention(nn.Module):
                 AttentionBackendEnum.FA,
                 AttentionBackendEnum.FA2,
                 AttentionBackendEnum.TORCH_SDPA,
+                AttentionBackendEnum.AMX_ATTN,
             },
             compute_dtype=config_compute_dtype(config),
             allow_cudnn_sdp=True,
@@ -339,6 +345,7 @@ class PiGemmaAttention(nn.Module):
                     AttentionBackendEnum.FA,
                     AttentionBackendEnum.FA2,
                     AttentionBackendEnum.TORCH_SDPA,
+                    AttentionBackendEnum.AMX_ATTN,
                 },
                 allow_cudnn_sdp=True,
             )
@@ -350,7 +357,7 @@ class PiGemmaAttention(nn.Module):
     @property
     def projection_dtype(self) -> torch.dtype:
         dtype = self.qkv_proj.weight.dtype
-        if dtype == torch.float8_e4m3fn:
+        if dtype in _QUANTIZED_WEIGHT_DTYPES:
             return config_compute_dtype(self.config) or torch.bfloat16
         return dtype
 
@@ -373,6 +380,34 @@ class PiGemmaAttention(nn.Module):
             value_states.view(kv_shape).transpose(1, 2),
         )
 
+    def _rotated_qkv(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        query_states, key_states, value_states = self.project_qkv(hidden_states)
+        cos, sin = position_embeddings
+        query_states, key_states = native_apply_rotary_pos_emb(
+            query_states,
+            key_states,
+            cos,
+            sin,
+            unsqueeze_dim=1,
+        )
+        return query_states, key_states, value_states
+
+    def cache_kv(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        past_key_values: VLADensePrefixCache,
+    ) -> None:
+        """Write this layer's K/V without computing its attention output."""
+        _, key_states, value_states = self._rotated_qkv(
+            hidden_states, position_embeddings
+        )
+        past_key_values.update(key_states, value_states, self.layer_idx)
+
     def _repeat_kv_for_sequence_parallel(
         self,
         states: torch.Tensor,
@@ -390,16 +425,15 @@ class PiGemmaAttention(nn.Module):
         **kwargs,
     ) -> tuple[torch.Tensor, None]:
         input_shape = hidden_states.shape[:-1]
-        query_states, key_states, value_states = self.project_qkv(hidden_states)
-
-        cos, sin = position_embeddings
-        query_states, key_states = native_apply_rotary_pos_emb(
-            query_states,
-            key_states,
-            cos,
-            sin,
-            unsqueeze_dim=1,
+        query_states, key_states, value_states = self._rotated_qkv(
+            hidden_states, position_embeddings
         )
+
+        if isinstance(past_key_values, VLARaggedPrefixCache):
+            attn_output = past_key_values.attend(
+                self.layer_idx, query_states, key_states, value_states, self.scaling
+            )
+            return linear_forward(self.o_proj, attn_output), None
 
         if past_key_values is not None:
             if (
@@ -430,11 +464,33 @@ class PiGemmaAttention(nn.Module):
                 self.layer_idx,
             )
 
+        native_masked_gqa = False
+        if (
+            attention_mask is not None
+            and self._use_native_masked_gqa
+            and query_states.shape[1] != key_states.shape[1]
+            and query_states.is_cuda
+            and query_states.dtype == torch.bfloat16
+        ):
+            attention_mask = prepare_sdpa_mask(
+                attention_mask, dtype=query_states.dtype, device=query_states.device
+            )
+            params = torch.backends.cuda.SDPAParams(
+                query_states, key_states, value_states, attention_mask, 0.0, False, True
+            )
+            # Probe with the same cuDNN-enabled backend order used by LocalAttention.
+            with torch_default_sdpa_backends():
+                native_masked_gqa = (
+                    torch.backends.cuda.can_use_cudnn_attention(params)
+                    or torch.backends.cuda.can_use_efficient_attention(params)
+                    or torch.backends.cuda.can_use_flash_attention(params)
+                )
         attn_output = self.attn(
             query_states.transpose(1, 2),
             key_states.transpose(1, 2),
             value_states.transpose(1, 2),
             attn_mask=attention_mask,
+            native_masked_gqa=native_masked_gqa,
         )
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         return linear_forward(self.o_proj, attn_output), None
@@ -496,6 +552,16 @@ class PiGemmaDecoderLayer(nn.Module):
         hidden_states = gated_residual(residual, hidden_states, gate)
         return hidden_states
 
+    def cache_kv(
+        self,
+        hidden_states: torch.Tensor,
+        past_key_values: VLADensePrefixCache,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        adarms_cond: torch.Tensor | None = None,
+    ) -> None:
+        hidden_states, _ = self.input_layernorm(hidden_states, cond=adarms_cond)
+        self.self_attn.cache_kv(hidden_states, position_embeddings, past_key_values)
+
 
 class PiGemmaModel(nn.Module):
     def __init__(
@@ -533,7 +599,6 @@ class PiGemmaModel(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps, cond_dim=cond_dim
         )
         self.rotary_emb = PiGemmaRotaryEmbedding(config=config)
-        self.gradient_checkpointing = False
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -615,6 +680,7 @@ class PiGemmaModel(nn.Module):
         output_hidden_states: bool | None = None,
         cache_position: torch.LongTensor | None = None,
         adarms_cond: torch.Tensor | None = None,
+        kv_cache_only: bool = False,
         **kwargs,
     ) -> PiGemmaModelOutput:
         output_attentions = (
@@ -648,20 +714,23 @@ class PiGemmaModel(nn.Module):
             adarms_cond,
         )
 
+        if kv_cache_only and not use_cache:
+            raise ValueError("kv_cache_only requires use_cache")
         if use_cache and past_key_values is None:
             past_key_values = VLADensePrefixCache()
 
-        if cache_position is None:
-            past_seen_tokens = (
-                past_key_values.get_seq_length() if past_key_values is not None else 0
-            )
-            cache_position = torch.arange(
-                past_seen_tokens,
-                past_seen_tokens + inputs_embeds.shape[1],
-                device=inputs_embeds.device,
-            )
-
         if position_ids is None:
+            if cache_position is None:
+                past_seen_tokens = (
+                    past_key_values.get_seq_length()
+                    if past_key_values is not None
+                    else 0
+                )
+                cache_position = torch.arange(
+                    past_seen_tokens,
+                    past_seen_tokens + inputs_embeds.shape[1],
+                    device=inputs_embeds.device,
+                )
             position_ids = cache_position.unsqueeze(0)
 
         causal_mask = attention_mask
@@ -677,10 +746,23 @@ class PiGemmaModel(nn.Module):
         all_hidden_states = () if output_hidden_states else None
         all_self_attns = () if output_attentions else None
 
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+        layers = self.layers[: self.config.num_hidden_layers]
+        for layer_index, decoder_layer in enumerate(layers):
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
             self._layer_to_compute_device(decoder_layer)
+            # Only the K/V cache is consumed, so the last layer's output is dead.
+            if kv_cache_only and layer_index == len(layers) - 1:
+                decoder_layer.cache_kv(
+                    hidden_states, past_key_values, position_embeddings, adarms_cond
+                )
+                self._layer_to_cpu_after_compute(decoder_layer)
+                return PiGemmaModelOutput(
+                    last_hidden_state=None,
+                    past_key_values=past_key_values,
+                    hidden_states=all_hidden_states,
+                    attentions=all_self_attns,
+                )
             layer_outputs = decoder_layer(
                 hidden_states,
                 attention_mask=causal_mask,
@@ -878,85 +960,6 @@ def prepare_optional_full_attention_mask(
     return torch.where(masks_4d, 0.0, OPENPI_ATTENTION_MASK_VALUE)
 
 
-def compute_layer_complete(
-    inputs_embeds,
-    attention_mask,
-    position_ids,
-    adarms_cond,
-    *,
-    layers,
-    rotary_emb,
-):
-    query_states = []
-    key_states = []
-    value_states = []
-    gates = []
-    for i, hidden_states in enumerate(inputs_embeds):
-        layer = layers[i]
-        hidden_states, gate = layernorm_forward(
-            layer.input_layernorm, hidden_states, adarms_cond[i]
-        )
-        gates.append(gate)
-        query_state, key_state, value_state = layer.self_attn.project_qkv(hidden_states)
-        query_states.append(query_state)
-        key_states.append(key_state)
-        value_states.append(value_state)
-
-    query_states = torch.cat(query_states, dim=2)
-    key_states = torch.cat(key_states, dim=2)
-    value_states = torch.cat(value_states, dim=2)
-    dummy_tensor = torch.zeros(
-        query_states.shape[0],
-        query_states.shape[2],
-        query_states.shape[-1],
-        device=query_states.device,
-        dtype=query_states.dtype,
-    )
-    cos, sin = rotary_emb(dummy_tensor, position_ids)
-    query_states, key_states = native_apply_rotary_pos_emb(
-        query_states,
-        key_states,
-        cos,
-        sin,
-        unsqueeze_dim=1,
-    )
-    paligemma_layer = layers[0]
-    att_output = paligemma_layer.self_attn.attn(
-        query_states.transpose(1, 2),
-        key_states.transpose(1, 2),
-        value_states.transpose(1, 2),
-        attn_mask=attention_mask,
-    )
-    batch_size = query_states.shape[0]
-    head_dim = paligemma_layer.self_attn.head_dim
-    hidden_size = paligemma_layer.self_attn.num_heads * head_dim
-    att_output = att_output.reshape(batch_size, -1, hidden_size)
-
-    outputs_embeds = []
-    start_pos = 0
-    for i, hidden_states in enumerate(inputs_embeds):
-        layer = layers[i]
-        end_pos = start_pos + hidden_states.shape[1]
-        if att_output.dtype != layer.self_attn.projection_dtype:
-            att_output = att_output.to(layer.self_attn.projection_dtype)
-        out_emb = linear_forward(
-            layer.self_attn.o_proj,
-            att_output[:, start_pos:end_pos],
-        )
-        out_emb = gated_residual(hidden_states, out_emb, gates[i])
-        after_first_residual = out_emb.clone()
-        out_emb, gate = layernorm_forward(
-            layer.post_attention_layernorm, out_emb, adarms_cond[i]
-        )
-        if layer.mlp.projection_dtype == torch.bfloat16:
-            out_emb = out_emb.to(dtype=torch.bfloat16)
-        out_emb = layer.mlp(out_emb)
-        out_emb = gated_residual(after_first_residual, out_emb, gate)
-        outputs_embeds.append(out_emb)
-        start_pos = end_pos
-    return outputs_embeds
-
-
 class PaliGemmaWithExpertModel(nn.Module):
     def __init__(
         self,
@@ -1122,6 +1125,7 @@ class PaliGemmaWithExpertModel(nn.Module):
         inputs_embeds: list[torch.FloatTensor | None],
         use_cache: bool | None,
         adarms_cond: list[torch.Tensor | None] | None = None,
+        prefix_kv_cache_only: bool = False,
     ):
         if adarms_cond is None:
             adarms_cond = [None, None]
@@ -1133,6 +1137,7 @@ class PaliGemmaWithExpertModel(nn.Module):
                 past_key_values=past_key_values,
                 use_cache=use_cache,
                 adarms_cond=adarms_cond[0],
+                kv_cache_only=prefix_kv_cache_only,
             )
             return [
                 prefix_output.last_hidden_state,
@@ -1150,30 +1155,9 @@ class PaliGemmaWithExpertModel(nn.Module):
             )
             return [None, suffix_output.last_hidden_state], None
 
-        paligemma_layers = self.paligemma.model.language_model.layers
-        expert_layers = self.gemma_expert.model.layers
-        rotary_emb = self.paligemma.model.language_model.rotary_emb
-        for layers in zip(paligemma_layers, expert_layers, strict=True):
-            inputs_embeds = compute_layer_complete(
-                inputs_embeds,
-                attention_mask,
-                position_ids,
-                adarms_cond,
-                layers=layers,
-                rotary_emb=rotary_emb,
-            )
-
-        final_norms = (
-            self.paligemma.model.language_model.norm,
-            self.gemma_expert.model.norm,
+        raise ValueError(
+            "inputs_embeds must carry either the prefix or the suffix embeddings, not both"
         )
-        outputs = []
-        for i, hidden_states in enumerate(inputs_embeds):
-            out_emb, _ = layernorm_forward(
-                final_norms[i], hidden_states, adarms_cond[i]
-            )
-            outputs.append(out_emb)
-        return outputs, None
 
 
 class Pi05CoreModel(nn.Module):
@@ -1189,9 +1173,7 @@ class Pi05CoreModel(nn.Module):
         vlm_config = get_gemma_variant_config(config.paligemma_variant)
         action_config = get_gemma_variant_config(config.action_expert_variant)
         precision = (
-            "bfloat16"
-            if config.materialize_dtype in ("bf16", "bfloat16")
-            else "float32"
+            "bfloat16" if torch.get_default_dtype() == torch.bfloat16 else "float32"
         )
         self.paligemma_with_expert = PaliGemmaWithExpertModel(
             vlm_config,
@@ -1243,7 +1225,7 @@ class Pi05CoreModel(nn.Module):
         image_masks: list[torch.Tensor],
         tokens: torch.Tensor,
         token_masks: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, ...]]:
         embs = []
         pad_masks = []
         image_embs = self.paligemma_with_expert.embed_images(images)
@@ -1261,7 +1243,7 @@ class Pi05CoreModel(nn.Module):
         embs = torch.cat(embs, dim=1)
         pad_masks = torch.cat(pad_masks, dim=1)
         att_masks_t = torch.zeros_like(pad_masks)
-        return embs, pad_masks, att_masks_t
+        return embs, pad_masks, att_masks_t, tuple(emb.shape[1] for emb in image_embs)
 
     def embed_suffix(
         self,
@@ -1417,15 +1399,19 @@ class Pi05CoreModel(nn.Module):
         token_masks: torch.Tensor,
         prefix_full_attention_hint: bool | None = None,
         tokens_trimmed: bool = False,
+        *,
+        return_camera_token_counts: bool = False,
     ):
         if not tokens_trimmed:
             tokens, token_masks = trim_trailing_padding_tokens(tokens, token_masks)
         self._prepare_prefix_image_encoder_for_embed()
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, image_masks, tokens, token_masks
+        prefix_embs, prefix_pad_masks, prefix_att_masks, camera_token_counts = (
+            self.embed_prefix(images, image_masks, tokens, token_masks)
         )
         self._offload_prefix_image_encoder_after_embed()
-        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+        # Masked tokens never reach a valid query; clamping keeps a missing first
+        # camera from indexing the rotary table at -1.
+        prefix_position_ids = (torch.cumsum(prefix_pad_masks, dim=1) - 1).clamp_(min=0)
         if prefix_full_attention_hint is True:
             prefix_full_attention = True
             attention_mask = None
@@ -1448,13 +1434,17 @@ class Pi05CoreModel(nn.Module):
                 past_key_values=None,
                 inputs_embeds=[prefix_embs, None],
                 use_cache=True,
+                prefix_kv_cache_only=True,
             )
         self._offload_prefix_language_layers_after_prefix()
-        return (
+        result = (
             past_key_values,
             prefix_pad_masks,
             prefix_full_attention,
         )
+        if return_camera_token_counts:
+            return (*result, camera_token_counts)
+        return result
 
     @torch.no_grad()
     def denoise_step(
@@ -1481,9 +1471,10 @@ class Pi05CoreModel(nn.Module):
             outputs_embeds, _ = self.paligemma_with_expert.forward(
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=VLADensePrefixCache(
-                    past_key_values,
-                    read_only=True,
+                past_key_values=(
+                    past_key_values
+                    if isinstance(past_key_values, VLARaggedPrefixCache)
+                    else VLADensePrefixCache(past_key_values, read_only=True)
                 ),
                 inputs_embeds=[None, suffix_embs],
                 use_cache=False,

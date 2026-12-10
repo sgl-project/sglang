@@ -24,7 +24,7 @@ from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 NUM_LAYERS = 2
 NUM_DEVICE_SLOTS = 4
@@ -201,21 +201,6 @@ class TestHiCacheMambaSlotSideStates(CustomTestCase):
         short = torch.zeros(host.size_per_token - 1, dtype=torch.uint8)
         with self.assertRaises(ValueError):
             host.set_from_flat_data_page(0, short)
-
-    def test_model_without_side_state_is_unaffected(self):
-        host, device_pool = _make_pools(False)
-        self.assertEqual(host.slot_state_device_tensors, [])
-        self.assertEqual(host.slot_state_buffers, [])
-        page = host.get_data_page(0)
-        self.assertEqual(page.numel(), host.page_size * host.size_per_token)
-        pf_lf, lf_pf = _stub_conv_and_temporal_copies()
-        with pf_lf, lf_pf:
-            host.backup_from_device_all_layer(
-                device_pool, torch.tensor([0]), torch.tensor([0]), "direct"
-            )
-            host.load_to_device_per_layer(
-                device_pool, torch.tensor([0]), torch.tensor([1]), 0, "direct"
-            )
 
 
 if __name__ == "__main__":

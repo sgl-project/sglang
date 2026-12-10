@@ -3,6 +3,7 @@ from array import array
 from dataclasses import replace
 from unittest import mock
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InitLoadBackParams,
@@ -15,9 +16,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
 )
-from sglang.srt.mem_cache.unified_cache.components.base import (
-    ComponentType,
-)
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.unified_radix_cache.config import (
     CacheConfig,
@@ -47,9 +46,11 @@ from sglang.test.kits.unified_radix_cache.fixtures import (
 from sglang.test.kits.unified_radix_cache.hicache import (
     UnifiedRadixCacheHiCacheFixtures,
 )
+from sglang.test.mem_cache_utils import finish_req
+from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=12, suite="stage-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=12, suite="base-b-test-1-gpu-small-amd")
 
 
 class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
@@ -441,7 +442,9 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         self.assertFalse(cache.tree_core.is_backuped(node))
         self.assertFalse(cache.tree_core.is_full_device_evicted(node))
 
-        with mock.patch.object(cache, "_execute_and_commit_kv_backup", return_value=0):
+        with mock.patch.object(
+            cache, "_execute_and_commit_kv_backup", return_value=None
+        ):
             result = cache.evict(EvictParams(num_tokens=len(seq)))
 
         self.assertGreaterEqual(result.num_tokens_evicted, len(seq))
@@ -586,7 +589,13 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         self._init_hicache(cache, write_policy="write_back")
         cache.evict(EvictParams(mamba_num=3))
         cache.evict_host(page, ComponentType.FULL)
-        cache.evict(EvictParams(swa_num_tokens=3 * page))
+        cache.evict(
+            EvictParams(
+                window_num_tokens={
+                    cache.window_sub_pool_of_slot(ComponentType.SWA): 3 * page
+                }
+            )
+        )
         cache.evict_host(3 * page, ComponentType.SWA)
 
         # The backed parent stops the Full backup chain, while the SWA window
@@ -619,6 +628,37 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         cache.sanity_check()
 
     @requires_mamba
+    def test_hicache_write_through_mamba_path_cap_frees_superseded_host_copy(self):
+        """Cap 1: the state a longer insert supersedes loses its device value and
+        its write-through host copy, and its host slot returns to the Mamba host
+        pool."""
+        # Cap 1 at construction (level 2), which both tree cores read; HiCache init
+        # then turns host counting on.
+        cfg = replace(self.cfg, hybrid_cache_checkpoints_level=2)
+        cache, allocator, req_to_token_pool = build_fixture(cfg)
+        self._init_hicache(cache, write_policy="write_through")
+        cache.write_through_threshold = 1
+        host_pool = cache.mamba_pool_host
+
+        seq_a = self._make_seq(1, 2)
+        self._insert(cache, allocator, req_to_token_pool, seq_a)
+        cache.writing_check(write_back=True)
+        node_a = match_prefix(cache, seq_a).best_match_node
+        self.assertIsNotNone(node_host_value(cache, node_a, ComponentType.MAMBA))
+        free_after_first_backup = host_pool.available_size()
+
+        self._insert(
+            cache, allocator, req_to_token_pool, seq_a + self._make_seq(1000, 2)
+        )
+        cache.writing_check(write_back=True)
+
+        self.assertIsNone(node_device_value(cache, node_a, ComponentType.MAMBA))
+        self.assertIsNone(node_host_value(cache, node_a, ComponentType.MAMBA))
+        # The new tail's backup took one host slot; the superseded state's came back.
+        self.assertEqual(host_pool.available_size(), free_after_first_backup)
+        cache.sanity_check()
+
+    @requires_mamba
     def test_hicache_write_through_internal_mamba_evict_keeps_drop(self):
         """Non-write_back policies tombstone and drop."""
         cache, _, seq_a = self._build_internal_mamba_fixture("write_through")
@@ -642,8 +682,19 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         )
         self.assertEqual(cache._tree_core_backend, selected_tree_core_test_backend())
 
-        result = cache.evict(EvictParams(num_tokens=0, swa_num_tokens=len(seq_b)))
-        self.assertGreaterEqual(result.swa_num_tokens_evicted, len(seq_a))
+        result = cache.evict(
+            EvictParams(
+                window_num_tokens={
+                    cache.window_sub_pool_of_slot(ComponentType.SWA): len(seq_b)
+                }
+            )
+        )
+        self.assertGreaterEqual(
+            result.window_num_tokens_evicted.get(
+                cache.window_sub_pool_of_slot(ComponentType.SWA), 0
+            ),
+            len(seq_a),
+        )
 
         m = match_prefix(cache, seq_a)
         node = m.best_match_node
@@ -666,7 +717,11 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
             "the full prefix stays servable",
         )
         self.assertGreaterEqual(
-            m.swa_host_hit_length, 1, "load-back armed for the host SWA KV"
+            m.window_host_hit_lengths.get(
+                cache.window_sub_pool_of_slot(ComponentType.SWA), 0
+            ),
+            1,
+            "load-back armed for the host SWA KV",
         )
 
         # Scheduler-side serve path: init_load_back revives the SWA KV and
@@ -776,7 +831,12 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
             result.device_prefix_len, len(tokens) - node_key_length(cache, leaf)
         )
         self.assertEqual(result.host_hit_length, node_key_length(cache, leaf))
-        self.assertEqual(result.swa_host_hit_length, node_key_length(cache, leaf))
+        self.assertEqual(
+            result.window_host_hit_lengths.get(
+                cache.window_sub_pool_of_slot(ComponentType.SWA), 0
+            ),
+            node_key_length(cache, leaf),
+        )
 
         cache, allocator, req_to_token_pool = self._build_hicache_fixture()
         chain = self._build_chain_pages(cache, allocator, req_to_token_pool, 3)
@@ -796,7 +856,12 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
             result.device_prefix_len, len(tokens) - node_key_length(cache, leaf)
         )
         self.assertEqual(result.host_hit_length, 0)
-        self.assertEqual(result.swa_host_hit_length, node_key_length(cache, leaf))
+        self.assertEqual(
+            result.window_host_hit_lengths.get(
+                cache.window_sub_pool_of_slot(ComponentType.SWA), 0
+            ),
+            node_key_length(cache, leaf),
+        )
 
     @requires_full_swa_ps1_window4
     def test_hicache_swa_backup_window_stops_at_pending_ancestor(self):
@@ -844,7 +909,7 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         """A host-backed SWA tombstone inside the trailing sliding window stops
         the device match before it: the Full-backed tail from the tombstone on
         is a host hit, and the tombstone's own SWA counts in
-        ``swa_host_hit_length``."""
+        its window's ``window_host_hit_lengths`` entry."""
         ps = self.cfg.page_size
         window_pages = (self.cfg.sliding_window_size + ps - 1) // ps
         for name, victim in (
@@ -872,7 +937,12 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
                 result = match_prefix(cache, tokens)
                 self.assertEqual(result.device_prefix_len, len(tokens) - host_tail)
                 self.assertEqual(result.host_hit_length, host_tail)
-                self.assertEqual(result.swa_host_hit_length, swa_host)
+                self.assertEqual(
+                    result.window_host_hit_lengths.get(
+                        cache.window_sub_pool_of_slot(ComponentType.SWA), 0
+                    ),
+                    swa_host,
+                )
 
     def test_hicache_swa_finalize_anchored_on_best_match_node(self):
         cache, _, _, y, x, _ = self._swa_anchor_setup()
@@ -892,9 +962,13 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
             value_chunks=[],
             best_value_len=0,
         )
-        # SWA host hit goes to swa_host_hit_length; host_hit_length stays at 0.
+        # SWA host hit goes to its window's entry; host_hit_length stays at 0.
+        # The tree core files it by tree slot; the cache names it afterwards.
         self.assertEqual(result.host_hit_length, 0)
-        self.assertEqual(result.swa_host_hit_length, ps)
+        self.assertEqual(
+            result.window_host_hit_lengths.get(ComponentType.SWA, 0),
+            ps,
+        )
 
     @requires_swa
     @requires(
@@ -1045,6 +1119,90 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
 
         cache.sanity_check()
 
+    def _count_blocking_waits(self, cache):
+        """Record how many queued copies each blocking write-back wait drains."""
+        waits = []
+        writing_check = cache.writing_check
+
+        def count_waits(write_back=False, finish_count=None):
+            if write_back and cache.ongoing_write_through:
+                waits.append(len(cache.ongoing_write_through))
+            return writing_check(write_back=write_back, finish_count=finish_count)
+
+        return waits, mock.patch.object(cache, "writing_check", side_effect=count_waits)
+
+    @requires_hicache
+    def test_hicache_write_back_evict_waits_once_per_batch(self):
+        """Write-back eviction copies a batch of unbacked leaves to host behind
+        one blocking wait, then demotes them together; once the leaves cover
+        the request, the parent they expose stays on device."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(cache, write_policy="write_back")
+
+        parent_seq = self._make_seq(1, 2)
+        self._insert(cache, allocator, req_to_token_pool, parent_seq)
+        leaf_seqs = [parent_seq + self._make_seq(1000 * (i + 1), 1) for i in range(3)]
+        for seq in leaf_seqs:
+            self._insert(cache, allocator, req_to_token_pool, seq)
+        leaves = [match_prefix(cache, seq).last_device_node for seq in leaf_seqs]
+        parent = node_parent(cache, leaves[0])
+        leaf_tokens = sum(node_key_length(cache, leaf) for leaf in leaves)
+
+        waits, patch = self._count_blocking_waits(cache)
+        with patch:
+            result = cache.evict(EvictParams(num_tokens=leaf_tokens))
+            self.assertGreaterEqual(result.num_tokens_evicted, leaf_tokens)
+            self.assertEqual(waits, [3])
+            for leaf in leaves:
+                self.assertTrue(cache.tree_core.is_full_device_evicted(leaf))
+                self.assertTrue(cache.tree_core.is_backuped(leaf))
+            self.assertFalse(cache.tree_core.is_full_device_evicted(parent))
+
+            # Leaves first in one batch, then the parent they exposed.
+            for leaf_seq in leaf_seqs:
+                match_prefix(cache, leaf_seq)
+            waits.clear()
+            parent_tokens = node_key_length(cache, parent)
+            result = cache.evict(EvictParams(num_tokens=parent_tokens))
+            self.assertGreaterEqual(result.num_tokens_evicted, parent_tokens)
+            self.assertEqual(waits[0], 1)
+        self.assertTrue(cache.tree_core.is_full_device_evicted(parent))
+        self.assertTrue(cache.tree_core.is_backuped(parent))
+        cache.sanity_check()
+
+    @requires_hicache
+    def test_hicache_write_back_evict_chain_shares_the_leaves_wait(self):
+        """A device-only chain evicted in one call follows the per-victim
+        order, leaves then their parent, and the parent joins its leaves'
+        wait, also when a leaf's SWA window backup covers it."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(cache, write_policy="write_back")
+
+        parent_seq = self._make_seq(1, 2)
+        self._insert(cache, allocator, req_to_token_pool, parent_seq)
+        leaf_seqs = [parent_seq + self._make_seq(1000 * (i + 1), 1) for i in range(2)]
+        for seq in leaf_seqs:
+            self._insert(cache, allocator, req_to_token_pool, seq)
+        leaves = [match_prefix(cache, seq).last_device_node for seq in leaf_seqs]
+        # An SWA boundary split can turn the parent into several nodes.
+        chain = list(leaves)
+        node = node_parent(cache, leaves[0])
+        while node != cache.root_node_handle():
+            chain.append(node)
+            node = node_parent(cache, node)
+        total = len(parent_seq) + sum(len(seq) - len(parent_seq) for seq in leaf_seqs)
+
+        waits, patch = self._count_blocking_waits(cache)
+        with patch:
+            result = cache.evict(EvictParams(num_tokens=total))
+        self.assertGreaterEqual(result.num_tokens_evicted, total)
+        # An SWA stack may add later waits for its own walk.
+        self.assertEqual(waits[0], len(chain))
+        for node in chain:
+            self.assertTrue(cache.tree_core.is_full_device_evicted(node))
+            self.assertTrue(cache.tree_core.is_backuped(node))
+        cache.sanity_check()
+
     @requires(
         lambda cfg: not cfg.has_swa,
         "SWA boundary splits deepen the chain non-deterministically",
@@ -1128,6 +1286,164 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
 
 
 define_config_test_classes(UnifiedRadixCacheHiCacheSuite, globals())
+
+
+class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTestCase):
+    """A FULL+MAMBA prefix ending at a chunk boundary must still reach host
+    backup after a cache hit whose final extend is shorter than the Mamba chunk,
+    without inserting an untracked request state."""
+
+    _rid = 0
+    cfg = CacheConfig(
+        page_size=4,
+        components=(ComponentType.FULL, ComponentType.MAMBA),
+        enable_mamba_extra_buffer=True,
+        mamba_cache_size=60,
+        kv_size=2048,
+        max_context_len=2048,
+    )
+
+    def _new_req(self, req_to_token_pool, tokens):
+        req = self._make_req(req_to_token_pool)
+        req.origin_input_ids = array("q", tokens)
+        req.output_ids = array("q")
+        req.full_untruncated_fill_ids = array("q", tokens)
+        req.kv.cache_protected_len = 0
+        req.extra_key = None
+        return req
+
+    def _finish_with_one_token(self, cache, allocator, req_to_token_pool, req, tokens):
+        kv_len = len(tokens)
+        req.output_ids = array("q", [2000])
+        req.full_untruncated_fill_ids = array("q", tokens + [2000])
+        req.prefix_len = kv_len
+        req.extend_end = kv_len + 1
+        req_to_token_pool.write(
+            (req.kv.req_pool_idx, slice(kv_len, kv_len + 1)), allocator.alloc(1)
+        )
+        req.kv.kv_committed_len = req.kv.kv_allocated_len = kv_len + 1
+        finish_req(cache, req, kv_len + 1)
+
+    def _seed_chunk_boundary_prefix(self, cache, allocator, req_to_token_pool, tokens):
+        """First chunk commits the whole prefix via the chunked insert; the
+        one-token final extend is too short to track a new Mamba state."""
+        req = self._new_req(req_to_token_pool, tokens)
+        req.prefix_len = 0
+        req.extend_end = len(tokens)
+        kv_len = len(tokens)
+        req_to_token_pool.write(
+            (req.kv.req_pool_idx, slice(0, kv_len)), allocator.alloc(kv_len)
+        )
+        req.kv.kv_committed_len = req.kv.kv_allocated_len = kv_len
+        req.kv.mamba_last_track_seqlen = kv_len
+        req.last_node = cache.root_node_handle()
+        cache.checkpoint(req, up_to=kv_len)
+        boundary_node = req.last_node
+        self.assertNotEqual(boundary_node, cache.root_node_handle())
+        self.assertIsNone(req.kv.mamba_last_track_seqlen)
+        return req, boundary_node
+
+    def _match_prefix_req(self, cache, req_to_token_pool, tokens):
+        req = self._new_req(req_to_token_pool, tokens)
+        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
+        kv_len = len(tokens)
+        self.assertEqual(match.device_prefix_len, kv_len)
+        req.prefix_len = match.device_prefix_len
+        req.last_node = match.last_device_node
+        req.lock = cache.lock(match.last_device_node)
+        req_to_token_pool.write(
+            (req.kv.req_pool_idx, slice(0, kv_len)), cache.prefix_device_indices(req)
+        )
+        req.kv.set_row_len(kv_len)
+        req.kv.protect_prefix(kv_len)
+        self.assertIsNone(req.kv.mamba_last_track_seqlen)
+        return req
+
+    def test_chunk_boundary_prefix_backed_up_after_finish(self):
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(cache, write_policy="write_through_selective")
+        # The shared fixture suppresses automatic backups; restore this policy's
+        # two-request threshold. Repeated checkpoints of one request count once.
+        cache.write_through_threshold = 2
+        chunk_size = cache.components[ComponentType.MAMBA].mamba_cache_chunk_size
+        tokens = list(range(1, 1 + chunk_size))
+
+        req, boundary_node = self._seed_chunk_boundary_prefix(
+            cache, allocator, req_to_token_pool, tokens
+        )
+        self._finish_with_one_token(cache, allocator, req_to_token_pool, req, tokens)
+        self.assertFalse(cache.tree_core.is_backuped(boundary_node))
+
+        # The second request hits the entire boundary prefix and finishes without
+        # tracking another state. Its hit must still trigger the host backup.
+        req = self._match_prefix_req(cache, req_to_token_pool, tokens)
+        self._finish_with_one_token(cache, allocator, req_to_token_pool, req, tokens)
+
+        self.assertTrue(cache.tree_core.is_backuped(boundary_node))
+        cache.writing_check()
+        cache.sanity_check()
+
+    def test_untracked_finish_over_matched_prefix_inserts_no_state(self):
+        """Prefix entirely from match_prefix, final extend below the chunk
+        grid: the committed node already holds the state, so the finish-time
+        insert must report mamba_exist and release the request's slot."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(cache)
+        chunk_size = cache.components[ComponentType.MAMBA].mamba_cache_chunk_size
+        tokens = list(range(1, 1 + chunk_size))
+        req, boundary_node = self._seed_chunk_boundary_prefix(
+            cache, allocator, req_to_token_pool, tokens
+        )
+        cache.write_through_threshold = 1
+        self._finish_with_one_token(cache, allocator, req_to_token_pool, req, tokens)
+        state_before = node_device_value(cache, boundary_node, ComponentType.MAMBA)
+        mamba_avail = req_to_token_pool.mamba_allocator.available_size()
+
+        req2 = self._match_prefix_req(cache, req_to_token_pool, tokens)
+        self._finish_with_one_token(cache, allocator, req_to_token_pool, req2, tokens)
+
+        self.assertIs(
+            node_device_value(cache, boundary_node, ComponentType.MAMBA), state_before
+        )
+        self.assertEqual(
+            req_to_token_pool.mamba_allocator.available_size(), mamba_avail
+        )
+        cache.writing_check()
+        cache.sanity_check()
+
+    def test_untracked_finish_after_boundary_mamba_eviction_inserts_no_state(self):
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(cache)
+        chunk_size = cache.components[ComponentType.MAMBA].mamba_cache_chunk_size
+        tokens = list(range(1, 1 + chunk_size))
+        mamba_avail = req_to_token_pool.mamba_allocator.available_size()
+
+        with envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.override(True):
+            req, boundary_node = self._seed_chunk_boundary_prefix(
+                cache, allocator, req_to_token_pool, tokens
+            )
+            self.assertEqual(
+                node_device_lock_ref(cache, boundary_node, ComponentType.MAMBA), 0
+            )
+            result = cache.evict(EvictParams(mamba_num=1))
+            self.assertEqual(result.mamba_num_evicted, 1)
+            self.assertIsNone(
+                node_device_value(cache, boundary_node, ComponentType.MAMBA)
+            )
+            self.assertIsNotNone(
+                node_device_value(cache, boundary_node, ComponentType.FULL)
+            )
+
+            self._finish_with_one_token(
+                cache, allocator, req_to_token_pool, req, tokens
+            )
+
+        self.assertIsNone(node_device_value(cache, boundary_node, ComponentType.MAMBA))
+        self.assertEqual(
+            req_to_token_pool.mamba_allocator.available_size(), mamba_avail
+        )
+        cache.writing_check()
+        cache.sanity_check()
 
 
 if __name__ == "__main__":
