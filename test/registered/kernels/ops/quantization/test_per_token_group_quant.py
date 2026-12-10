@@ -1258,9 +1258,7 @@ def test_deepgemm_runner_core_contiguous_fused_dispatch(monkeypatch):
         else:
             captured["q"], captured["s"] = a[0], a[1]
 
-    monkeypatch.setattr(
-        deep_gemm_wrapper, "grouped_gemm_nt_f8f8bf16_contig", fake_gemm
-    )
+    monkeypatch.setattr(deep_gemm_wrapper, "grouped_gemm_nt_f8f8bf16_contig", fake_gemm)
     monkeypatch.setattr(deep_gemm_wrapper, "DEEPGEMM_SCALE_UE8M0", False)
     monkeypatch.setattr(deep_gemm_wrapper, "DEEPGEMM_NEED_TMA_ALIGNED_SCALES", False)
     monkeypatch.setattr(
