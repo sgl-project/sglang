@@ -51,8 +51,8 @@ from sglang.srt.utils.scheduler_status_logger import SchedulerStatusLogger
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
-    from sglang.srt.managers.schedule_policy import PrefillAdder
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
     from sglang.srt.managers.utils import EmbeddingBatchResult
 
 
