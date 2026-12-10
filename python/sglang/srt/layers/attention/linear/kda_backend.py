@@ -1480,6 +1480,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             forward_batch.req_pool_indices,
             lambda: cache_indices[: query_start_loc.shape[0] - 1] >= 0,
             self.req_to_token_pool.size,
+            fm.verify_scratch_rows,
         )
 
         draft_token_num = forward_batch.spec_info.draft_token_num
