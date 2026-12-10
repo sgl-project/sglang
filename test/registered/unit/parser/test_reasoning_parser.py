@@ -1,7 +1,9 @@
 """Unit tests for srt/parser/reasoning_parser.py"""
 
-import unittest
+import sys
 from types import SimpleNamespace
+
+import pytest
 
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageContentTextPart
 from sglang.srt.parser.reasoning_parser import (
@@ -27,6 +29,107 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+@pytest.mark.parametrize(
+    "finish_reason, stop_token_ids, expected_content",
+    [
+        ({"type": "stop", "matched": 2}, [], "answer"),
+        ({"type": "length"}, [], ""),
+        ({"type": "abort"}, [], ""),
+        ({"type": "stop", "matched": "END"}, [], ""),
+        ({"type": "stop", "matched": 3}, [3], ""),
+        ({"type": "stop", "matched": 2}, [2], ""),
+        ({"type": "stop", "matched": 3}, [], ""),
+        ({"type": "stop"}, [], ""),
+        (None, [], ""),
+    ],
+)
+def test_glm45_skipped_think_finish_reason(
+    finish_reason, stop_token_ids, expected_content
+):
+    parser = ReasoningParser(
+        "glm45",
+        force_reasoning=True,
+        eos_token_ids={2},
+        request=SimpleNamespace(stop_token_ids=stop_token_ids),
+    )
+    assert parser.parse_non_stream("answer", finish_reason) == (
+        "" if expected_content else "answer",
+        expected_content,
+    )
+    # Reasoning is emitted immediately, before the termination reason is known.
+    assert parser.parse_stream_chunk("ans") == ("ans", "")
+    assert parser.parse_stream_chunk("wer") == ("wer", "")
+    assert parser.parse_stream_end(finish_reason) == ("", expected_content)
+
+
+@pytest.mark.parametrize(
+    "text, force_reasoning, expected",
+    [
+        ("<think>work</think>answer", True, ("work", "answer")),
+        ("work</think>answer", True, ("work", "answer")),
+        ("work</think>", True, ("work", "")),
+        ("<think>work", False, ("work", "")),
+        ("work<tool_call>lookup", True, ("work", "<tool_call>lookup")),
+    ],
+)
+def test_glm45_eos_preserves_delimited_output(text, force_reasoning, expected):
+    parser = ReasoningParser(
+        "glm45", force_reasoning=force_reasoning, eos_token_ids={2}
+    )
+    finish_reason = {"type": "stop", "matched": 2}
+    assert parser.parse_non_stream(text, finish_reason) == expected
+    reasoning, content = "", ""
+    for chunk in text:
+        r, c = parser.parse_stream_chunk(chunk)
+        reasoning += r
+        content += c
+    assert (reasoning, content) == expected
+    assert parser.parse_stream_end(finish_reason) == ("", "")
+
+
+@pytest.mark.parametrize("stream_reasoning", [True, False])
+def test_glm45_eos_flushes_partial_marker(stream_reasoning):
+    detector = Glm45Detector(force_reasoning=True, stream_reasoning=stream_reasoning)
+    result = detector.parse_streaming_increment("answer <")
+    assert result.reasoning_text == ("answer " if stream_reasoning else "")
+    assert result.normal_text == ""
+    detector.set_finish_reason({"type": "stop", "matched": 2}, {2})
+    result = detector.finish()
+    assert result.normal_text == "answer <"
+    assert result.reasoning_text == ("<" if stream_reasoning else "")
+    assert detector.finish().normal_text == ""
+
+
+def test_glm45_tokenizer_eos_and_force_nonempty_content():
+    parser = ReasoningParser(
+        "glm45", force_reasoning=True, tokenizer=SimpleNamespace(eos_token_id=2)
+    )
+    assert parser.parse_non_stream("answer", {"type": "stop", "matched": 2}) == (
+        "",
+        "answer",
+    )
+    assert parser.parse_non_stream("answer") == ("answer", "")
+    parser = ReasoningParser(
+        "glm45",
+        force_reasoning=True,
+        request=SimpleNamespace(chat_template_kwargs={"force_nonempty_content": True}),
+    )
+    assert parser.parse_non_stream("work", {"type": "length"}) == ("", "work")
+    assert parser.parse_stream_chunk("work") == ("work", "")
+    assert parser.parse_stream_end({"type": "length"}) == ("", "work")
+
+
+def test_glm45_continuation_is_not_template_opened():
+    detector = Glm45Detector(
+        force_reasoning=True,
+        continue_final_message=True,
+        previous_content="<think>work",
+    )
+    detector.set_finish_reason({"type": "stop", "matched": 2}, {2})
+    result = detector.detect_and_parse(" more")
+    assert (result.reasoning_text, result.normal_text) == (" more", "")
 
 
 class TestBaseReasoningFormatDetector(CustomTestCase):
@@ -1630,4 +1733,4 @@ class TestGraniteThinkingDetector(CustomTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

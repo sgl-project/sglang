@@ -1,6 +1,6 @@
 import inspect
 import re
-from typing import Dict, List, Optional, Tuple, Type
+from typing import Dict, Iterable, List, Optional, Tuple, Type
 
 from transformers import PreTrainedTokenizerBase
 
@@ -74,6 +74,8 @@ class StreamingParseResult:
 class BaseReasoningFormatDetector:
     """Base class providing two sets of interfaces: one-time and streaming incremental."""
 
+    _skipped_think_as_content = False
+
     def __init__(
         self,
         think_start_token: str,
@@ -109,6 +111,7 @@ class BaseReasoningFormatDetector:
 
         self._force_nonempty_content = force_nonempty_content
         self._accumulated_reasoning = ""
+        self._finished_on_eos = False
 
         self.continue_final_message = continue_final_message
         if self.continue_final_message:
@@ -158,6 +161,14 @@ class BaseReasoningFormatDetector:
         if self._force_nonempty_content and not ret.normal_text:
             ret.normal_text, ret.reasoning_text = ret.reasoning_text, ret.normal_text
         return ret
+
+    def _skipped_thinking(self) -> bool:
+        return (
+            self._skipped_think_as_content
+            and self.force_reasoning
+            and self._finished_on_eos
+            and self.think_start_token not in self.previous_content
+        )
 
     def _find_tool_start(self, text: str, preceded_by: str = "") -> int:
         """Index of the first tool_start_token that interrupts reasoning, or -1.
@@ -210,6 +221,8 @@ class BaseReasoningFormatDetector:
                     normal_text=normal_text, reasoning_text=reasoning_text
                 )
             if end_idx == -1:
+                if self._skipped_thinking():
+                    return StreamingParseResult(normal_text=processed_text)
                 # Assume reasoning was truncated before end token
                 return StreamingParseResult(
                     reasoning_text=self._strip_partial_tool_start(processed_text)
@@ -239,7 +252,9 @@ class BaseReasoningFormatDetector:
             Streams reasoning content as it arrives
         """
         ret = self._parse_streaming_increment_impl(new_text)
-        if self._force_nonempty_content:
+        if self._force_nonempty_content or (
+            self._skipped_think_as_content and self.force_reasoning
+        ):
             if self._in_reasoning:
                 self._accumulated_reasoning += ret.reasoning_text
             else:
@@ -384,6 +399,14 @@ class BaseReasoningFormatDetector:
             if normal_text:
                 return StreamingParseResult(normal_text=normal_text)
             return StreamingParseResult()
+
+        if self._skipped_thinking():
+            normal_text = self._accumulated_reasoning + buffer
+            self._accumulated_reasoning = ""
+            return StreamingParseResult(
+                normal_text=normal_text,
+                reasoning_text=buffer if self.stream_reasoning else "",
+            )
 
         if buffer:
             return StreamingParseResult(reasoning_text=buffer)
@@ -1195,10 +1218,33 @@ class Glm45Detector(BaseReasoningFormatDetector):
 
     GLM-4.5 uses `<tool_call>` as the tool start token to switch from reasoning mode to normal mode.
 
+    A template-opened block that never closes is treated as content only on
+    natural EOS. Streaming emits reasoning immediately, then repeats it as
+    content at EOS so clients that consume content receive the skipped-think answer.
+
     Args:
         stream_reasoning (bool): If False, accumulates reasoning content until the end tag.
             If True, streams reasoning content as it arrives.
     """
+
+    _skipped_think_as_content = True
+
+    def set_finish_reason(
+        self,
+        finish_reason: Optional[dict],
+        eos_token_ids: Iterable[int],
+        stop_token_ids: Iterable[int] = (),
+    ) -> None:
+        # User stop tokens share FINISH_MATCHED_TOKEN with model EOS, including
+        # when a caller explicitly requests an EOS token as a stop token.
+        matched = finish_reason.get("matched") if finish_reason else None
+        self._finished_on_eos = bool(
+            finish_reason
+            and finish_reason.get("type") == "stop"
+            and isinstance(matched, int)
+            and matched in eos_token_ids
+            and matched not in stop_token_ids
+        )
 
     def __init__(
         self,
@@ -1245,6 +1291,8 @@ class Ling3Detector(Glm45Detector):
     parsing still emits reasoning increments as they arrive because this parser
     does not receive a final end-of-generation signal.
     """
+
+    _skipped_think_as_content = False
 
     def __init__(
         self,
@@ -2810,6 +2858,7 @@ class ReasoningParser:
         tokenizer=None,
         tool_call_parser_active: bool = False,
         prefix: str | None = None,
+        eos_token_ids: Optional[Iterable[int]] = None,
     ):
         if not model_type:
             raise ValueError("Model type must be specified")
@@ -2926,9 +2975,27 @@ class ReasoningParser:
                 )
 
         self.detector = detector_class(**kwargs)
+        self._eos_token_ids = eos_token_ids
+        self._tokenizer_eos_token_id = getattr(tokenizer, "eos_token_id", None)
+        self._stop_token_ids = getattr(request, "stop_token_ids", None) or ()
 
-    def parse_non_stream(self, full_text: str) -> Tuple[Optional[str], Optional[str]]:
+    def _set_finish_reason(self, finish_reason: Optional[dict]) -> None:
+        if (
+            isinstance(self.detector, Glm45Detector)
+            and self.detector._skipped_think_as_content
+        ):
+            eos_token_ids = set(self._eos_token_ids or ())
+            if self._tokenizer_eos_token_id is not None:
+                eos_token_ids.add(self._tokenizer_eos_token_id)
+            self.detector.set_finish_reason(
+                finish_reason, eos_token_ids, self._stop_token_ids
+            )
+
+    def parse_non_stream(
+        self, full_text: str, finish_reason: Optional[dict] = None
+    ) -> Tuple[Optional[str], Optional[str]]:
         """Non-streaming call: one-time parsing"""
+        self._set_finish_reason(finish_reason)
         ret = self.detector.detect_and_parse(full_text)
         return ret.reasoning_text, ret.normal_text
 
@@ -2952,8 +3019,11 @@ class ReasoningParser:
         ret = self.detector.parse_streaming_increment(chunk_text)
         return ret.reasoning_text, ret.normal_text
 
-    def parse_stream_end(self) -> Tuple[Optional[str], Optional[str]]:
+    def parse_stream_end(
+        self, finish_reason: Optional[dict] = None
+    ) -> Tuple[Optional[str], Optional[str]]:
         """Streaming call: flush any detector-specific buffered state once
         the stream ends."""
+        self._set_finish_reason(finish_reason)
         ret = self.detector.finish()
         return ret.reasoning_text, ret.normal_text

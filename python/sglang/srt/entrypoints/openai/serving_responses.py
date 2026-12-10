@@ -1342,6 +1342,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     final_output,
                     chat_tools,
                     require_reasoning=require_reasoning,
+                    finish_reason=finish_reason,
                 )
             )
         return self._output_items(
@@ -1360,6 +1361,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         chat_tools: list[Tool],
         *,
         require_reasoning: bool,
+        finish_reason: Optional[dict[str, Any]] = None,
     ) -> tuple[Optional[str], Any, list[ToolCallItem], set[int]]:
         """The reasoning, content and calls, and the indices of calls the
         output cut off."""
@@ -1375,9 +1377,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                eos_token_ids=self.tokenizer_manager.model_config.hf_eos_token_id,
                 tool_call_parser_active=bool(self.tool_call_parser and tool_parsing),
             )
-            reasoning_content, content = reasoning_parser.parse_non_stream(final_output)
+            reasoning_content, content = reasoning_parser.parse_non_stream(
+                final_output, finish_reason=finish_reason
+            )
             tool_parsing = tool_parsing and not self._answer_started(reasoning_parser)
         else:
             reasoning_content = None
@@ -2893,6 +2898,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                eos_token_ids=self.tokenizer_manager.model_config.hf_eos_token_id,
                 tool_call_parser_active=isinstance(tool_parser, FunctionCallParser),
             )
 
@@ -3239,7 +3245,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         )
                         if flush:
                             end_reasoning, end_normal = (
-                                reasoning_parser_obj.parse_stream_end()
+                                reasoning_parser_obj.parse_stream_end(finish_reason)
                             )
                             if end_reasoning:
                                 reasoning_chunk = (

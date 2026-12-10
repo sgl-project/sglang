@@ -15,12 +15,14 @@ import copy
 import gc
 import itertools
 import json
+import sys
 import unittest
 import uuid
 from http import HTTPStatus
 from typing import Optional
 from unittest.mock import Mock, patch
 
+import pytest
 from fastapi import HTTPException, Request
 from tokenizers import Tokenizer as BackendTokenizer
 from tokenizers import models as tokenizer_models
@@ -4679,6 +4681,44 @@ class ServingChatTestCase(CustomTestCase):
                         (*expected, []),
                     )
 
+    def test_glm45_skipped_think_finish_metadata(self):
+        self.chat.reasoning_parser = "glm45"
+        self.chat.tool_call_parser = None
+        self.template_manager.force_reasoning = True
+        self.tm.tokenizer.eos_token_id = 2
+        self.tm.model_config.hf_eos_token_id = {2, 4}
+        for finish, stop_ids, expected in (
+            ({"type": "stop", "matched": 4}, None, "answer"),
+            ({"type": "length"}, None, ""),
+            ({"type": "stop", "matched": "END"}, None, ""),
+            ({"type": "stop", "matched": 3}, [3], ""),
+            ({"type": "stop", "matched": 4}, [4], ""),
+            ({"type": "abort"}, None, ""),
+        ):
+            with self.subTest(finish=finish, stop_ids=stop_ids):
+                request = ChatCompletionRequest(
+                    model="x", messages=self.basic_req.messages, stop_token_ids=stop_ids
+                )
+                result = _spec_result(0)
+                result["text"] = "answer"
+                result["meta_info"]["finish_reason"] = finish
+                response = self.chat._build_chat_response(request, [result], created=0)
+                message = response.choices[0].message
+                self.assertEqual(message.content, expected)
+                self.assertEqual(
+                    message.reasoning_content or "", "" if expected else "answer"
+                )
+
+                parsers = {}
+                reasoning, content = self.chat._process_reasoning_stream(
+                    0, "ans", parsers, {"meta_info": {}}, request
+                )
+                self.assertEqual((reasoning, content), ("ans", ""))
+                reasoning, content = self.chat._process_reasoning_stream(
+                    0, "wer", parsers, result, request, finish["type"]
+                )
+                self.assertEqual((reasoning, content), ("wer", expected))
+
     # --- fallback path tests (config=None, uses reasoning_default) ---
 
     def _setup_fallback(self, parser_name):
@@ -5581,4 +5621,4 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    sys.exit(pytest.main([__file__]))
