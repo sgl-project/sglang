@@ -7,6 +7,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.activation import silu_and_mul, situ_and_mul
 from sglang.kernels.ops.activation.silu_mul_quant import (
+    silu_and_mul_post_per_token_quant_int8,
     silu_and_mul_post_quant_mxfp4,
 )
 from sglang.kernels.ops.moe.ep_moe_kernels import ep_gather, ep_scatter_sail
@@ -595,13 +596,13 @@ def deep_moe_impl_fused(
     if use_w4a16 and not use_fused_path:
         del a
 
-    if (
-        activation != "situ"
-        and gemm1_alpha is None
-        and gemm1_limit is None
-        and use_mxfp4
-    ):
+    plain_silu = activation != "situ" and gemm1_alpha is None and gemm1_limit is None
+    if plain_silu and use_mxfp4:
         a, a_scale = silu_and_mul_post_quant_mxfp4(out1, swiglu_limit=swiglu_limit)
+    elif plain_silu and use_int8:
+        a, a_scale = silu_and_mul_post_per_token_quant_int8(
+            out1, swiglu_limit=swiglu_limit
+        )
     else:
         if activation == "situ":
             out2 = situ_and_mul(
@@ -634,6 +635,8 @@ def deep_moe_impl_fused(
             silu_and_mul(out1, out2)
 
         if use_int8:
+            # Non-plain-SiLU fallbacks stage a BF16 intermediate and use
+            # half-away-from-zero rounding, unlike the fused FP32 + RNE path.
             a, a_scale = per_token_quant_int8(out2)
         elif use_fp8:
             if per_channel_quant:
