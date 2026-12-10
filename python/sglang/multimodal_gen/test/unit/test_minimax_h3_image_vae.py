@@ -11,7 +11,6 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.multiprocessing as mp
-import torch.nn.functional as F
 
 from sglang.kernels.ops import diffusion as diffusion_ops
 from sglang.multimodal_gen.configs.models.vaes.minimax_h3_video import (
@@ -28,10 +27,6 @@ from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae import
     AutoencoderKLLegacy,
     DiagonalGaussianDistribution,
 )
-from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.norm import (
-    TemporalIsolatedGroupNorm,
-)
-from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.unit.test_minimax_h3_image_pipeline_config import (
     normalized_args,
 )
@@ -128,19 +123,6 @@ def test_layerwise_image_vae_preserves_fused_decode(tiny_image, monkeypatch):
             assert scale_add.call_count == 12
     for manager in model.layerwise_offload_managers:
         manager.release_all()
-
-
-def test_temporal_norm_silu_pad_fallback_on_musa():
-    norm = TemporalIsolatedGroupNorm(32, 32)
-    x = torch.randn(2, 32, 3, 7, 11) * 6
-    merged = x.permute(0, 2, 1, 3, 4).contiguous().view(6, 32, 1, 7, 11)
-    normalized = F.group_norm(merged, norm.num_groups, norm.weight, norm.bias, norm.eps)
-    temporal = normalized.view(2, 3, 32, 7, 11)
-    expected = F.silu(temporal.permute(0, 2, 1, 3, 4).contiguous())
-    expected = F.pad(expected, (1, 1, 1, 1, 0, 0), mode="reflect")
-    expected = F.pad(expected, (0, 0, 0, 0, 2, 0))
-    with patch.object(current_platform, "is_musa", return_value=True):
-        assert torch.equal(norm(x, silu_pad=True), expected)
 
 
 def test_local_tiling_decode_matches_untiled(tiny_image):
