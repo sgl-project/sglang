@@ -125,6 +125,7 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     UnifiedCacheLinkerWrapper,
 )
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
+    JOINT_LRU_EVICTION_POLICY,
     NodeId,
     uses_joint_lru,
 )
@@ -311,6 +312,19 @@ class UnifiedRadixCache(BasePrefixCache):
         self.is_swa_enabled = TREE_WINDOW in families
         # Whether eviction may walk Full and SWA jointly by access time.
         self.evicts_by_joint_lru = uses_joint_lru(params, self.tree_components)
+        window_slots = self.window_slots()
+        if (
+            params.eviction_policy.lower() == JOINT_LRU_EVICTION_POLICY
+            and not self.disable
+            and not self.evicts_by_joint_lru
+            and len(window_slots) > 1
+        ):
+            logger.warning(
+                "--radix-eviction-policy joint_lru needs exactly one window "
+                "sub-pool; this tree has %d (%s), so each component evicts as lru.",
+                len(window_slots),
+                ", ".join(map(str, window_slots)),
+            )
         if self.evicts_by_joint_lru and params.enable_session_radix_cache:
             raise ValueError(
                 "--radix-eviction-policy joint_lru does not support "

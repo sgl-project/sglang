@@ -423,6 +423,47 @@ class TestTwoTargetWindowsRetire(CustomTestCase):
             self.assertTrue(all(b.allocated_count() == 0 for b in a.members))
 
 
+class TestJointLruFallbackIsLogged(CustomTestCase):
+    """joint_lru works with one window sub-pool only; a tree with several must
+    log that it evicts each component as lru instead of dropping it silently."""
+
+    def _cache(self, windows, *, disable=False):
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        storage = _storage(windows)
+        return UnifiedRadixCache(
+            CacheInitParams(
+                disable=disable,
+                req_to_token_pool=storage.requests,
+                token_to_kv_pool_allocator=storage.allocator,
+                page_size=4,
+                sliding_window_size=windows[0],
+                tree_slots=storage.tree_slots(),
+                tree_core_backend="python",
+                eviction_policy="joint_lru",
+            )
+        )
+
+    def test_several_windows_warn_that_joint_lru_falls_back(self):
+        with self.assertLogs(
+            "sglang.srt.mem_cache.unified_radix_cache", "WARNING"
+        ) as logs:
+            cache = self._cache((16, 8))
+        self.assertFalse(cache.evicts_by_joint_lru)
+        self.assertIn("joint_lru needs exactly one window", "\n".join(logs.output))
+        self.assertIn("window_8", "\n".join(logs.output))
+
+    def test_one_window_keeps_joint_lru_without_a_warning(self):
+        with self.assertNoLogs("sglang.srt.mem_cache.unified_radix_cache", "WARNING"):
+            cache = self._cache((16,))
+        self.assertTrue(cache.evicts_by_joint_lru)
+
+    def test_a_disabled_tree_does_not_warn(self):
+        with self.assertNoLogs("sglang.srt.mem_cache.unified_radix_cache", "WARNING"):
+            self._cache((16, 8), disable=True)
+
+
 class TestThreeWindowTree(CustomTestCase):
     """A prefix tree keeps one slot per window sub-pool: each window's values,
     locks and evictions are its own."""
