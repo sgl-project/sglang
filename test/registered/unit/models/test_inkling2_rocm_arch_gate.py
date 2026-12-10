@@ -87,16 +87,16 @@ def test_supported_device_zero_does_not_hide_unsupported_worker(monkeypatch):
 def test_gate_uses_triton_recovery_for_empty_torch_arch(monkeypatch):
     import torch
 
-    from sglang.kernels.jit.utils.compile import toolchain
+    from sglang.kernels.jit.utils import common
 
-    probe = toolchain.cache_once(toolchain._hip_gpu_arch_name.__wrapped__)
-    monkeypatch.setattr(inkling_hip, "_hip_gpu_arch_name", probe)
+    monkeypatch.setattr(common, "_ROCM_GCN_ARCH", None)
+    monkeypatch.setattr(inkling_hip, "_hip_gpu_arch_name", common.rocm_gcn_arch_name)
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
         lambda device: SimpleNamespace(gcnArchName=""),
     )
-    monkeypatch.setattr(toolchain, "_triton_hip_arch", lambda device: "gfx942")
+    monkeypatch.setattr(common, "_triton_hip_arch", lambda device: "gfx942")
     inkling_hip.validate(
         SimpleNamespace(
             base_gpu_id=1, moe_a2a_backend="none", moe_runner_backend="auto"
