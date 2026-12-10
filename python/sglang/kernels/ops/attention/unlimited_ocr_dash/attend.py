@@ -631,9 +631,15 @@ def _dash_sparse_attn_prefill_ref(
             rem_l = torch.searchsorted(union, loc_ids)
             U = union.numel()
 
-            # Selected / local blocks, one entry per (query, block).
-            sel = torch.zeros(C, U, dtype=torch.bool, device=dev)
-            sel.scatter_(1, rem_r, valid)
+            # Selected / local blocks, one entry per (query, block). Padding
+            # slots (-1) resolve to block 0; a plain 2-D scatter lets them clear
+            # a real slot's flag for that block, so write valid slots only.
+            keep = valid.flatten()
+            flat_sel = torch.arange(C * ids.shape[1], device=dev)
+            dst = (flat_sel // ids.shape[1] * U + rem_r.flatten())[keep]
+            sel = torch.zeros(C * U, dtype=torch.bool, device=dev)
+            sel.scatter_(0, dst, True)
+            sel = sel.view(C, U)
             loc = torch.zeros(C, U, dtype=torch.bool, device=dev)
             loc.scatter_(1, rem_l, True)
 
@@ -653,15 +659,22 @@ def _dash_sparse_attn_prefill_ref(
             kvl4 = kv_len.view(1, C, 1, 1)
             qp4 = qp.view(1, C, 1, 1)
             tail = pos_u < kvl4
+            before_local = pos_u < ls4
             if has_bias:
-                bias_u = torch.zeros(C, U, dtype=torch.float32, device=dev)
-                bias_u.scatter_(1, rem_r, bias_all[c0:c1].float() * valid)
-                lg = lg.view(H, C, U, bs) + bias_u.view(1, C, U, 1)
+                bias_flat = torch.zeros(C * U, dtype=torch.float32, device=dev)
+                bias_flat.scatter_(
+                    0, dst, bias_all[c0:c1].float().flatten()[keep]
+                )
+                # Train parity: the local window contributes without bias, so a
+                # selected block carries its bias only strictly below ls.
+                lg = lg.view(H, C, U, bs) + bias_flat.view(1, C, U, 1) * (
+                    sel.view(1, C, U, 1) & before_local
+                )
             else:
                 lg = lg.view(H, C, U, bs)
 
             allow = (
-                sel.view(1, C, U, 1) & (pos_u < ls4)
+                sel.view(1, C, U, 1) & before_local
                 | loc.view(1, C, U, 1) & (pos_u >= ls4) & (pos_u <= qp4)
             ) & tail
             empty = ~allow.any(dim=-1).any(dim=-1)  # [1, C]
