@@ -881,13 +881,19 @@ class TestDecodeProjection(unittest.TestCase):
 
     def test_without_shared_nodes_it_is_the_static_rule(self):
         """With the radix cache disabled nothing is shared: the projection
-        decides as the static rule did on the same requests, in any order."""
+        decides as the static rule did on the same requests, in any order,
+        with the prompt-fit check that ran beside it."""
 
         def static_rule(available, states, reserve=1):
+            if available <= 0:
+                return False
             freed = 0
             for i, (tokens_left, held) in enumerate(states):
-                decoding = len(states) - i
-                if available + freed - tokens_left * decoding <= reserve * decoding:
+                num_decoding = len(states) - i
+                if (
+                    available + freed - tokens_left * num_decoding
+                    <= reserve * num_decoding
+                ):
                     return False
                 freed += held
             return True

@@ -41,7 +41,7 @@ budgets. Nothing here depends on the schedule policy."""
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
-from functools import cached_property, lru_cache
+from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
     Dict,
@@ -385,9 +385,12 @@ class PrefillAdder:
             else max_running_reqs * self.dllm_block_size
         )
 
-    def _get_running_request_total_token_offset(self, req: Req) -> int:
+    def _new_token_ratio(self, req: Req) -> float:
         # Fixed-length requests cannot benefit from the early-EOS estimate.
-        ratio = 1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
+        return 1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
+
+    def _get_running_request_total_token_offset(self, req: Req) -> int:
+        ratio = self._new_token_ratio(req)
         return beam_decode_budget(
             req,
             min(
@@ -432,8 +435,9 @@ class PrefillAdder:
     ) -> tuple[bool, Optional[int]]:
         """Whether ``req`` is admitted, and the chunk limit it is priced at; a
         whole-request budget may admit at a smaller limit than ``chunk_limit``.
-        An ignore-EOS request decodes exactly its ``max_new_tokens``, so the
-        budget projects every decode to its end instead of charging them all."""
+        An ignore-EOS request decodes exactly its ``max_new_tokens``, so a
+        budget that `projects_decodes` runs every decode to its end instead of
+        charging them all."""
         return self.memory_budget.check_prefill(
             extend_input_len=extend_input_len,
             total_tokens=total_tokens,
@@ -451,7 +455,10 @@ class PrefillAdder:
                 else 0
             ),
             decode_projection=(
-                self._decode_projection(req) if req.sampling_params.ignore_eos else None
+                self._decode_projection(req)
+                if req.sampling_params.ignore_eos
+                and self.memory_budget.projects_decodes
+                else None
             ),
         )
 
@@ -1045,37 +1052,29 @@ class PrefillAdder:
     def _decode_projection(self, req: Req) -> DecodeProjection:
         """The requests decoding once ``req`` is admitted (running, admitted
         this pass, and ``req``), and the rows ``req``'s whole prompt takes."""
-        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        prompt_tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
         if is_cp_sharded_padded():
             # One physical page on each rank reserves a complete logical group.
             storage_input_len = get_cp_sharded_padded_allocation_tokens(
-                cand_extend_input_len, prefix_tokens=0
+                prompt_tokens, prefix_tokens=0
             )
         else:
-            storage_input_len = self.ceil_paged_tokens(cand_extend_input_len)
-        preempted = {id(r) for r in self.preempt_list}
+            storage_input_len = self.ceil_paged_tokens(prompt_tokens)
+        # A finished request still in the batch has freed its KV (see
+        # `preempt_to_schedule`). Paths are read fresh for each candidate: an
+        # earlier candidate's match may have split a node on a running path.
+        running = (
+            []
+            if self.running_batch is None
+            else [r for r in self.running_batch.reqs if not r.finished()]
+        )
         return DecodeProjection(
-            requests=[
-                decoding
-                for r, decoding in self._running_decodes
-                if id(r) not in preempted
-            ]
-            + self._decoding_requests([*self.can_run_list, req]),
+            requests=self._decoding_requests([*running, *self.can_run_list, req]),
             paged_input=storage_input_len
             + self.per_req_token_overhead
             + self._request_slot_reserve_for_req(req),
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
         )
-
-    @cached_property
-    def _running_decodes(self) -> List[tuple[Req, DecodingRequest]]:
-        """Each running request with its KV, as a decode projection sees it;
-        read once a pass. A finished request still in the batch has freed its
-        KV (see `preempt_to_schedule`)."""
-        if self.running_batch is None:
-            return []
-        reqs = [r for r in self.running_batch.reqs if not r.finished()]
-        return list(zip(reqs, self._decoding_requests(reqs)))
 
     def _decoding_requests(self, reqs: List[Req]) -> List[DecodingRequest]:
         """``reqs`` as a decode projection sees them. Only input prefixes are
@@ -1083,31 +1082,31 @@ class PrefillAdder:
         its prompt and its output are its own."""
         shares_prefixes = self.tree_cache.supports_prefix_sharing()
         paths = (
-            self.tree_cache.lock_paths([r.last_node for r in reqs])
+            self.tree_cache.path_token_lens([r.last_node for r in reqs])
             if shares_prefixes
             else [()] * len(reqs)
         )
-        decoding = []
+        requests = []
         for r, path in zip(reqs, paths, strict=True):
-            ratio = 1.0 if r.sampling_params.ignore_eos else self.new_token_ratio
-            # The tree owns [0, cache_protected_len); a prefix the lock path
-            # does not show (a session's) is held by its owner, never freed here.
-            tree_rows = (
-                max(sum(rows for _, rows in path), r.kv.cache_protected_len)
+            # With sharing, the tree owns [0, cache_protected_len); a prefix the
+            # lock path does not show (a session's) is held by its owner.
+            tree_tokens = (
+                max(sum(tokens for _, tokens in path), r.kv.cache_protected_len)
                 if shares_prefixes
                 else 0
             )
-            decoding.append(
+            requests.append(
                 DecodingRequest(
-                    tokens_left=r.sampling_params.max_new_tokens * ratio
+                    tokens_left=r.sampling_params.max_new_tokens
+                    * self._new_token_ratio(r)
                     - len(r.output_ids),
                     private_tokens=len(r.origin_input_ids)
                     + len(r.output_ids)
-                    - tree_rows,
-                    prefix_nodes=path,
+                    - tree_tokens,
+                    prefix_path=path,
                 )
             )
-        return decoding
+        return requests
 
     def _defer_staged_for_capacity_if_idle(self, req: Req, *, pool: str) -> None:
         # Running work, admitted prefills (including continuing chunks) and KV

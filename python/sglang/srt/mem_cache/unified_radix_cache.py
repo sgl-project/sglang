@@ -5800,10 +5800,10 @@ class UnifiedRadixCache(BasePrefixCache):
     def path_device_indices(self, node: NodeId) -> torch.Tensor:
         return self.tree_core.collect_full_device_indices(node, self.root_node_handle())
 
-    def lock_paths(self, nodes: Sequence[Any]) -> list[tuple[tuple[Any, int], ...]]:
+    def path_token_lens(
+        self, nodes: Sequence[Any]
+    ) -> list[tuple[tuple[Any, int], ...]]:
         paths: list[tuple[tuple[Any, int], ...]] = [() for _ in nodes]
-        if self.disable:
-            return paths
         # A session's virtual node shows no path: its slot holds the prefix.
         shown = [
             i

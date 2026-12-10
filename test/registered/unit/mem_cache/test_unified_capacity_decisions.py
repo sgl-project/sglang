@@ -134,7 +134,7 @@ class TestPrefillBudgetPricesDemands(CustomTestCase):
                 projection, request_rows=0, **self.request
             )
 
-        # Running requests (tokens left, tokens held), fewest left first.
+        # Running requests (tokens left, tokens held).
         states = [(4, 16), (8, 16), (20, 8)]
         self.assertTrue(fits(states, 2 * page))
         self.assertFalse(fits(states, 1 << 20))
