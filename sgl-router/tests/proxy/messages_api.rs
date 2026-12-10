@@ -148,6 +148,34 @@ async fn buffered_message() {
 }
 
 #[tokio::test]
+async fn mistral_thinking_uses_the_effort_reported_by_the_worker() {
+    let mock = MockWorker::start(vec![]).await;
+    for on_effort in ["high", "medium"] {
+        let profile = EngineProfile {
+            openai: Some(Arc::new(
+                serde_json::from_value(json!({
+                    "mistral_thinking_on_effort": on_effort,
+                }))
+                .unwrap(),
+            )),
+            ..WireProtocol::default().into()
+        };
+        let ctx = build_ctx_with_workers(config(), [(mock.url.clone(), profile)]);
+        for (thinking, expected) in [
+            (json!({"type": "enabled", "budget_tokens": 1024}), on_effort),
+            (json!({"type": "adaptive"}), on_effort),
+            (json!({"type": "disabled"}), "none"),
+        ] {
+            let request = json!({"model": MODEL, "max_tokens": 2048, "thinking": thinking,
+                "messages": [{"role": "user", "content": "hello"}]});
+            let (status, _, _) = post(ctx.clone(), "/v1/messages", request).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(captured(&mock).unwrap()["reasoning_effort"], expected);
+        }
+    }
+}
+
+#[tokio::test]
 async fn streaming_event_sequence() {
     let mock = MockWorker::start(vec![
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",

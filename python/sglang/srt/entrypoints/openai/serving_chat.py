@@ -3753,6 +3753,18 @@ class OpenAIServingChat(OpenAIServingBase):
             return mode.replace("explicit_", "")
         return None
 
+    @property
+    def mistral_thinking_on_effort(self) -> str | None:
+        """Effort used by the Messages API when the Mistral thinking toggle is on."""
+        if not self.reasoning_parser:
+            return None
+        config = self.template_manager.reasoning_config
+        if (config is not None and config.special_case == "mistral") or (
+            config is None and self._reasoning_default_mode() == "mistral"
+        ):
+            return "high" if self._uses_mistral_common_tokenizer else "medium"
+        return None
+
     def apply_reasoning_enabled(
         self, request: ChatCompletionRequest, enabled: bool
     ) -> None:
@@ -3801,16 +3813,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 request.reasoning_effort = "none"
                 return
 
-        config = self.template_manager.reasoning_config
-        is_mistral = (config is not None and config.special_case == "mistral") or (
-            config is None and self._reasoning_default_mode() == "mistral"
-        )
-        if is_mistral:
-            # mistral-common accepts only none/high; other Mistral templates keep medium.
-            on_effort = "high" if self._uses_mistral_common_tokenizer else "medium"
+        if (on_effort := self.mistral_thinking_on_effort) is not None:
             request.reasoning_effort = on_effort if enabled else "none"
             return
 
+        config = self.template_manager.reasoning_config
         is_always_on = (config is not None and config.special_case == "always") or (
             config is None and self._reasoning_default_mode() == "always"
         )

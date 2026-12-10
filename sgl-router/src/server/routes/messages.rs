@@ -14,6 +14,7 @@ use axum::middleware::Next;
 use axum::response::IntoResponse;
 use bytes::Bytes;
 
+use crate::discovery::ModelId;
 use crate::off_worker;
 use crate::protocol::anthropic::{
     self, response::chat_to_message, stream::MessagesStream, EchoContext,
@@ -28,15 +29,15 @@ use crate::server::routes::reply::{
     is_sse, model_supports_inline_system, rebuild, MAX_REPLY_BYTES,
 };
 use crate::server::routes::tokenize::served_tokenizer;
+use crate::workers::Worker;
 
 pub(crate) async fn messages(
     State(ctx): State<Arc<AppContext>>,
     mut headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    let inline_system = model_supports_inline_system(&ctx);
     let prepared = off_worker::run_for_body(body.len(), || {
-        let converted = parse(&body, false, inline_system)?;
+        let converted = parse(&ctx, &body, false)?;
         let chat_body = Bytes::from(serde_json::to_vec(&converted.chat).expect("serialize chat"));
         Ok::<_, ApiError>((converted, chat_body))
     });
@@ -61,12 +62,10 @@ pub(crate) async fn count_tokens(
     State(ctx): State<Arc<AppContext>>,
     body: Bytes,
 ) -> Response<Body> {
-    let inline_system = model_supports_inline_system(&ctx);
-    let mut converted =
-        match off_worker::run_for_body(body.len(), || parse(&body, true, inline_system)) {
-            Ok(c) => c,
-            Err(e) => return adapt(e.into_response(), None).await,
-        };
+    let mut converted = match off_worker::run_for_body(body.len(), || parse(&ctx, &body, true)) {
+        Ok(c) => c,
+        Err(e) => return adapt(e.into_response(), None).await,
+    };
     let model = ctx.config.model.id.as_str();
     if let Err(e) = served_tokenizer(&ctx) {
         return adapt(e.into_response(), None).await;
@@ -96,13 +95,39 @@ pub(crate) async fn count_tokens(
 }
 
 fn parse(
+    ctx: &AppContext,
     body: &Bytes,
     count_only: bool,
-    inline_system: bool,
 ) -> Result<anthropic::Converted, ApiError> {
     let req: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| ApiError::BadRequest(format!("request body is not valid JSON: {e}")))?;
-    anthropic::to_chat(req, count_only, inline_system).map_err(ApiError::BadRequest)
+    let on_effort = req
+        .get("thinking")
+        .and_then(|_| model_mistral_on_effort(ctx));
+    anthropic::to_chat(
+        req,
+        count_only,
+        model_supports_inline_system(ctx),
+        on_effort.as_deref(),
+    )
+    .map_err(ApiError::BadRequest)
+}
+
+fn model_mistral_on_effort(ctx: &AppContext) -> Option<String> {
+    fn on_effort(worker: &Worker) -> Option<&str> {
+        worker
+            .openai_settings()?
+            .mistral_thinking_on_effort
+            .as_deref()
+    }
+    let workers = ctx
+        .registry
+        .workers_for(&ModelId(ctx.config.model.id.clone()));
+    let first = on_effort(workers.first()?)?;
+    workers
+        .iter()
+        .all(|w| on_effort(w) == Some(first))
+        .then(|| first.to_owned())
 }
 
 /// `echo` is `Some((echo, streaming))`, `None` on the error paths.
