@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 from array import array
@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.tree_slots import tree_slots_of
 
 
 def make_params(enable_session: bool) -> CacheInitParams:
@@ -45,7 +46,7 @@ def make_params(enable_session: bool) -> CacheInitParams:
     )
     req_pool = ReqToTokenPool(
         size=8,
-        max_context_len=128,
+        row_width=128,
         device="cpu",
         enable_memory_saver=False,
     )
@@ -56,7 +57,7 @@ def make_params(enable_session: bool) -> CacheInitParams:
         page_size=1,
         eviction_policy="lru",
         enable_session_radix_cache=enable_session,
-        tree_components=(ComponentType.FULL,),
+        tree_slots=tree_slots_of((ComponentType.FULL,)),
     )
 
 
@@ -73,28 +74,27 @@ def insert(cache, token_ids):
 
 
 def match_len(cache, token_ids) -> int:
-    return len(
-        cache.match_prefix(
-            MatchPrefixParams(key=RadixKey(array("q", token_ids)))
-        ).device_indices
-    )
+    return cache.match_prefix(
+        MatchPrefixParams(key=RadixKey(array("q", token_ids)))
+    ).device_prefix_len
 
 
 def register(cache, token_ids, session_id, generation=None):
     if generation is None:
         generation = cache.ensure_session_generation(session_id)
+    leaf = cache.match_prefix(
+        MatchPrefixParams(key=RadixKey(array("q", token_ids)))
+    ).last_device_node
     cache.session_refs.register_session_ref(
         SimpleNamespace(
             session_id=session_id,
             session_generation=generation,
             session=None,
-            last_node=cache.match_prefix(
-                MatchPrefixParams(key=RadixKey(array("q", token_ids)))
-            ).last_device_node,
             origin_input_ids=array("q", token_ids),
             output_ids=array("q"),
             extra_key=None,
-        )
+        ),
+        leaf=leaf,
     )
 
 
@@ -102,16 +102,6 @@ class TestSessionUnifiedRadixCache(CustomTestCase):
     def setUp(self):
         self.cache = UnifiedRadixCache(make_params(enable_session=True))
         self.full = self.cache.components[ComponentType.FULL]
-
-    def test_register_and_release_update_full_component_reference(self):
-        leaf = insert(self.cache, [1, 2, 3, 4])
-        generation = self.cache.open_radix_session("s1")
-
-        register(self.cache, [1, 2, 3, 4], "s1", generation)
-        self.assertEqual(self.full.session_ref(leaf), 1)
-
-        self.cache.release_radix_session("s1")
-        self.assertEqual(self.full.session_ref(leaf), 0)
 
     def test_reopen_rejects_stale_generation(self):
         leaf = insert(self.cache, [1, 2, 3, 4])

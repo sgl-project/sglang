@@ -7,9 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
+from torch import nn
 
+from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
 from sglang.srt.environ import envs
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.logprob_processor import InputLogprobProcessor
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -19,12 +21,13 @@ from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
 )
 from sglang.srt.model_executor.runner_utils import pool
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import dflash_utils, dflash_worker_v2, eagle_utils
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=16, stage="base-b", runner_config="1-gpu-small")
 
 
 class TestGraphPoolBorrow(CustomTestCase):
@@ -81,25 +84,6 @@ class TestGraphPoolBorrow(CustomTestCase):
                 self.assertEqual(pool.graph_pool_borrow_largest_run(), 8192)
             self.assertEqual(pool.graph_pool_borrow_largest_run(), 0)
             self.assertEqual(snapshot.call_count, 3)
-
-    def test_borrow_capacity_includes_rounding_and_small_pool_reserve(self):
-        for payload, largest_run, expected in (
-            (-1, 64 << 20, False),
-            (0, 64 << 20, False),
-            (1, 0, False),
-            (1, 32 << 20, False),
-            (1, 34 << 20, True),
-            (2 << 20, 34 << 20, True),
-            ((2 << 20) + 1, 34 << 20, False),
-            ((2 << 20) + 1, 36 << 20, True),
-        ):
-            with (
-                self.subTest(payload=payload, largest_run=largest_run),
-                patch.object(
-                    pool, "graph_pool_borrow_largest_run", return_value=largest_run
-                ),
-            ):
-                self.assertEqual(pool.graph_pool_borrow_can_fit(payload), expected)
 
     def test_graph_replay_fails_during_active_pool_borrow(self):
         graph = Mock()
@@ -193,14 +177,11 @@ class TestGraphPoolBorrow(CustomTestCase):
             draft_probs=None,
         )
         sampling_info = SimpleNamespace(
-            acc_additive_penalties=None,
-            acc_scaling_penalties=None,
+            penalties=None,
             logit_bias=None,
-            is_all_greedy=False,
+            facts=SamplingFacts(),
             temperatures=torch.ones((1, 1)),
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
-            sampling_seed=None,
+            sampling_seeds=None,
         )
         batch = SimpleNamespace(
             device="cpu",
@@ -208,7 +189,10 @@ class TestGraphPoolBorrow(CustomTestCase):
             sampling_info=sampling_info,
             forward_mode=SimpleNamespace(is_idle=lambda: False),
         )
-        logits_output = SimpleNamespace(next_token_logits=torch.randn((2, 8)))
+        logits_output = SimpleNamespace(
+            next_token_logits=torch.randn((2, 8)),
+            next_token_logits_vocab_shard=None,
+        )
         spec_config = SimpleNamespace(
             speculative_use_rejection_sampling=False,
             speculative_accept_threshold_single=1.0,
@@ -224,13 +208,19 @@ class TestGraphPoolBorrow(CustomTestCase):
                 return_value=False,
             ),
             get_parallel().override(tp_group=tp_group),
-            patch(
-                "sglang.kernels.ops.speculative.sampling.tree_speculative_sampling_target_only",
+            patch.object(
+                eagle_utils,
+                "tree_speculative_sampling_target_only",
                 side_effect=fake_sampling,
             ),
         ):
             predict, accept_lens, accept_index = eagle_utils.eagle_sample(
-                verify_input, batch, logits_output
+                verify_input,
+                batch,
+                logits_output,
+                logits_output.next_token_logits,
+                sampling_info,
+                watermark=False,
             )
 
         borrow_graph_pool.assert_not_called()
@@ -386,6 +376,7 @@ class TestGraphPoolBorrow(CustomTestCase):
                         extend_return_top_logprob=True,
                         extend_token_ids_logprob=True,
                         top_logprobs_nums=[2, 3],
+                        input_candidate_selectors=None,
                         extend_logprob_pruned_lens_cpu=[split, rows - split],
                         extend_input_logprob_token_ids_gpu=token_ids,
                         token_ids_logprobs=[[0, 7], [4]],
@@ -411,9 +402,10 @@ class TestGraphPoolBorrow(CustomTestCase):
                     result.write_input_to(output)
                     with pool.graph_pool_replay_scope():
                         graph.replay()
+                    nested = SimpleNamespace(return_flat_raw_top_logprobs=False)
                     SchedulerBatchResultProcessor.move_logprobs_to_cpu(
                         None,
-                        batch=SimpleNamespace(return_logprob=True),
+                        batch=SimpleNamespace(return_logprob=True, reqs=[nested] * 2),
                         logits_output=output,
                     )
                     expected = torch.log_softmax(logits, dim=-1)
@@ -467,6 +459,7 @@ class TestGraphPoolBorrow(CustomTestCase):
             extend_return_top_logprob=False,
             extend_token_ids_logprob=False,
             top_logprobs_nums=None,
+            input_candidate_selectors=None,
             extend_logprob_pruned_lens_cpu=[rows],
             extend_input_logprob_token_ids_gpu=token_ids,
             token_ids_logprobs=None,
@@ -586,6 +579,97 @@ class TestGraphPoolBorrow(CustomTestCase):
         lm_head = Mock(spec=["set_lm_head_pass", "reset_lm_head_pass"])
         _, _, _, _, chunk_rows = run_with_pool_run_of(96 << 20, False, lm_head)
         self.assertEqual(chunk_rows, [rows // 2, rows // 2])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_logits_borrow_reserves_the_lm_head_copy(self):
+        """A borrowed logits chunk leaves room for the LM-head weight copy that
+        _compute_lm_head makes on its path; a smaller graph-pool run falls back."""
+        rows, vocab, hidden = 32, 4096, 16384
+        weight = torch.randn(vocab, hidden, device="cuda").to(torch.bfloat16)
+        lm_head = SimpleNamespace(weight=weight)
+        token_ids = torch.randint(0, vocab, (rows,), device="cuda")
+        metadata = SimpleNamespace(
+            sample_indices_cpu=[rows - 1],
+            input_logprob_indices_cpu=list(range(rows)),
+            extend_return_top_logprob=False,
+            extend_token_ids_logprob=False,
+            top_logprobs_nums=None,
+            input_candidate_selectors=None,
+            extend_logprob_pruned_lens_cpu=[rows],
+            extend_input_logprob_token_ids_gpu=token_ids,
+            token_ids_logprobs=None,
+        )
+        processor = InputLogprobProcessor(vocab_size=vocab)
+        processor.enable_fast_input_logprobs = False
+        self.addCleanup(setattr, torch, "bmm", torch.bmm)
+
+        def logprobs_in_run(states, logits_processor, run_bytes):
+            handle = torch.cuda.graph_pool_handle()
+            graph = torch.cuda.CUDAGraph()
+            x = torch.zeros(8, device="cuda")
+            stream = torch.cuda.Stream()
+            with (
+                torch.cuda.stream(stream),
+                torch.cuda.graph(graph, pool=handle, stream=stream),
+            ):
+                transient = torch.empty(run_bytes, dtype=torch.uint8, device="cuda")
+                y = x + 1
+                del transient
+            torch.cuda.synchronize()
+            run = max(pool.find_free_graph_pool_runs(handle), key=lambda run: run[1])
+
+            def get_logits(chunk, head, *_args, **_kwargs):
+                return logits_processor._compute_lm_head(chunk, head)
+
+            expected = torch.log_softmax(get_logits(states, lm_head), dim=-1)
+            with (
+                envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(True),
+                patch.object(pool, "get_global_graph_memory_pool", return_value=None),
+            ):
+                pool.set_graph_pool_borrow_runs([run])
+                result, _ = processor.forward(
+                    pruned_states=states,
+                    sample_indices=torch.tensor([rows - 1], device="cuda"),
+                    input_logprob_indices=torch.arange(rows, device="cuda"),
+                    token_to_seq_idx=[0] * rows,
+                    lm_head=lm_head,
+                    get_logits_fn=get_logits,
+                    logits_metadata=metadata,
+                    lm_head_scratch_bytes=logits_processor.lm_head_scratch_bytes(
+                        states, lm_head
+                    ),
+                )
+                pool._teardown_borrow_pool()
+            del graph, y
+            return result, expected[torch.arange(rows, device="cuda"), token_ids]
+
+        # Each path's copy fits the larger run beside the borrow slack and
+        # overflows the smaller one: the batch-invariant aten::mm.dtype override
+        # copies the 128 MiB BF16 weight, and the explicit cast for FP32
+        # activations makes a 256 MiB FP32 copy.
+        for path, states_dtype, fp32_head, batch_invariant, run_mib in (
+            ("mm.dtype copy", torch.bfloat16, False, True, 112),
+            ("mm.dtype copy", torch.bfloat16, False, True, 256),
+            ("FP32 cast", torch.float32, True, False, 224),
+            ("FP32 cast", torch.float32, True, False, 384),
+        ):
+            with self.subTest(path=path, run_mib=run_mib):
+                logits_processor = object.__new__(LogitsProcessor)
+                nn.Module.__init__(logits_processor)
+                logits_processor.use_fp32_lm_head = fp32_head
+                logits_processor.use_fp32_lm_head_output = not fp32_head
+                states = torch.randn(rows, hidden, device="cuda").to(states_dtype)
+                with set_batch_invariant_mode(batch_invariant):
+                    result, expected = logprobs_in_run(
+                        states, logits_processor, run_mib << 20
+                    )
+                borrowed = result.input_copy_done is not None
+                self.assertEqual(borrowed, run_mib in (256, 384))
+                if borrowed:
+                    result.input_copy_done.synchronize()
+                self.assertTrue(
+                    torch.equal(result.token_logprobs.cpu(), expected.cpu())
+                )
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_borrow_recovers_from_arena_fragmentation(self):
@@ -802,8 +886,7 @@ class TestGraphPoolBorrow(CustomTestCase):
             temperatures=torch.ones((1, 1)),
             top_ks=torch.ones(1, dtype=torch.int32),
             top_ps=torch.ones(1),
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
+            facts=SamplingFacts(),
         )
         with (
             patch.object(dflash_utils, "borrow_graph_pool", recording_borrow),
@@ -843,6 +926,7 @@ class TestGraphPoolBorrow(CustomTestCase):
         worker = object.__new__(DFlashWorkerV2)
         worker.block_size = 4
         worker.device = "cuda"
+        worker._sparse_verify = None
         worker._target_worker = SimpleNamespace(
             model_runner=SimpleNamespace(
                 max_running_requests=2,

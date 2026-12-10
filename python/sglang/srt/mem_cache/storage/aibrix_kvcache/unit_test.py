@@ -51,7 +51,19 @@ class AIBrixKVCacheStorageTest:
                 0,
                 layer_num,
             )
-            mem_pool = MHATokenToKVPoolHost(kv_cache, 2, 0, page_size, "layer_first")
+            mem_pool = MHATokenToKVPoolHost(
+                kv_cache.get_device_pool_infos()[0].buffer_info,
+                2,
+                0,
+                page_size,
+                "layer_first",
+                device_capacity_tokens=kv_cache.size
+                if kv_cache.host_capacity_tokens is None
+                else kv_cache.host_capacity_tokens,
+                start_layer=kv_cache.start_layer,
+                end_layer=kv_cache.end_layer,
+                write_back_staging=kv_cache.hicache_write_back_staging,
+            )
             query_length = batch_size * 2
             partial = batch_size
             self.aibrix_kvcache = AibrixKVCacheStorage(config, mem_pool)
@@ -71,7 +83,7 @@ class AIBrixKVCacheStorageTest:
             self.aibrix_kvcache.batch_get(keys, get_tensor)
             for i in range(query_length):
                 assert torch.equal(get_tensor[i], rand_tensor[i].flatten())
-            ret = self.aibrix_kvcache.batch_exists(keys)
+            self.aibrix_kvcache.batch_exists(keys)
             assert self.aibrix_kvcache.batch_exists(keys) == query_length
             assert self.aibrix_kvcache.batch_exists(partial_keys) == partial
             partial_get_tensor = [

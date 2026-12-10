@@ -1,22 +1,30 @@
+from __future__ import annotations
+
+import atexit
 import ctypes
 import glob
 import logging
 import math
 import multiprocessing
+import multiprocessing.spawn
 import os
-import random
 import shutil
 import subprocess
-import time
+import tempfile
+import threading
+from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import get_cpu_ids_by_node, is_cuda, is_xpu
+
+if TYPE_CHECKING:
+    from sglang.srt.server_args import ServerArgs
 
 _is_cuda = is_cuda()
 _is_xpu = is_xpu()
@@ -31,6 +39,9 @@ def configure_subprocess(server_args: ServerArgs, gpu_id: int):
         if numa_node is not None:
             # _numactl_cpu_mem_args returns None (warn/raise) on empty CPU intersection (#26983).
             numactl_args = _numactl_cpu_mem_args(numa_node, gpu_id)
+            if numactl_args is not None and not _can_set_mempolicy():
+                numactl_args = _strip_memory_args(numactl_args)
+                _log_cpu_only_binding(numa_node)
             if numactl_args is not None:
                 # Verify numactl can actually apply the binding before we exec it
                 # in front of the interpreter; relax the memory policy if not.
@@ -77,16 +88,56 @@ def configure_subprocess(server_args: ServerArgs, gpu_id: int):
     yield
 
 
+@contextmanager
+def spawn_on_gpu_numa_node(numa_node: Optional[Sequence[int]], gpu_id: int):
+    """Exec ``spawn`` children started in this block under numactl on GPU
+    ``gpu_id``'s NUMA node, with CPUs bound and host memory preferred.
+
+    The child's interpreter, ``import torch`` and thread pools then start on
+    that node. ``numa_bind_to_node`` binds later, after ``import torch``,
+    which on GB300 leaves CPU ops about 2x slower even with every thread
+    pinned. Memory stays a preference, as in ``numa_bind_to_node``. Unlike
+    ``configure_subprocess`` this does not need ``spawn`` as the default
+    start method, only children of a spawn context. Without numactl, or
+    when the binding is rejected, children start unbound and can still bind
+    themselves.
+    """
+    if not envs.SGLANG_NUMA_BIND_V2.get():
+        yield
+        return
+    node = get_numa_node_if_available(SimpleNamespace(numa_node=numa_node), gpu_id)
+    numactl_args = None if node is None else _numactl_cpu_mem_args(node, gpu_id)
+    if numactl_args is not None:
+        numactl_args = numactl_args.replace("--membind=", "--preferred=")
+        if not _can_set_mempolicy():
+            numactl_args = _strip_memory_args(numactl_args)
+        numactl_args, _ = _probe_numactl_args(numactl_args)
+    if numactl_args is None:
+        yield
+        return
+    executable, debug_str = _create_numactl_executable(numactl_args)
+    previous = multiprocessing.spawn.get_executable()
+    multiprocessing.spawn.set_executable(executable)
+    logger.debug(f"spawning GPU {gpu_id} children via {executable} ({debug_str})")
+    try:
+        yield
+    finally:
+        multiprocessing.spawn.set_executable(previous)
+
+
 def _create_numactl_executable(numactl_args: str):
     old_executable = os.fsdecode(multiprocessing.spawn.get_executable())
     script = f'''#!/bin/sh
 exec numactl {numactl_args} {old_executable} "$@"'''
-    path = Path(
-        f"/tmp/sglang_temp_file_{time.time()}_{random.randrange(0, 10000000)}.sh"
-    )
-    path.write_text(script)
-    path.chmod(0o777)
-    return str(path), f"{script=}"
+    # The script is the spawned worker's interpreter: only this user may write it.
+    fd, path = tempfile.mkstemp(prefix="sglang_numactl_", suffix=".sh")
+    with os.fdopen(fd, "w") as f:
+        f.write(script)
+    os.chmod(path, 0o700)
+    # sh opens the script after the spawn's exec has returned to the parent, so it
+    # cannot be unlinked when the executable is restored; remove it at exit.
+    atexit.register(Path(path).unlink, missing_ok=True)
+    return path, f"{script=}"
 
 
 @contextmanager
@@ -125,7 +176,7 @@ def _get_nvml_device_index(device_id: int) -> int:
 def get_numa_node_if_available(server_args: ServerArgs, gpu_id: int) -> Optional[int]:
     """
     Returns the NUMA node for the given GPU id. If it is not set in the server_args, it will try to query the NUMA node for the GPU.
-    If the NUMA node is not available, has already been configured externally, or the user lacks permission to set NUMA affinity, it will return None.
+    If the NUMA node is not available or has already been configured externally, it will return None.
 
     Args:
         server_args: The server arguments.
@@ -166,6 +217,31 @@ def get_libnuma():
     return libnuma
 
 
+def _process_thread_ids() -> list[int]:
+    try:
+        return [int(tid) for tid in os.listdir("/proc/self/task")]
+    except OSError:
+        return [0]
+
+
+def _pin_process_threads(cpus: set) -> None:
+    """Pin every thread of this process to ``cpus``.
+
+    sched_setaffinity(0) pins only the calling thread. Threads that already
+    exist keep every CPU: an OpenMP pool that an import started then runs this
+    worker's CPU ops across both sockets (measured 2x slower on GB300).
+    """
+    os.sched_setaffinity(0, cpus)
+    current = threading.get_native_id()
+    for tid in _process_thread_ids():
+        if tid in (0, current):
+            continue
+        try:
+            os.sched_setaffinity(tid, cpus)
+        except OSError:
+            pass  # The thread exited after it was listed.
+
+
 def numa_bind_to_node(node: int):
     libnuma = get_libnuma()
 
@@ -180,10 +256,22 @@ def numa_bind_to_node(node: int):
         if not target_cpus:
             _handle_numa_bind_failure(node, allowed_cpus)
             return
-        os.sched_setaffinity(0, target_cpus)
+        _pin_process_threads(target_cpus)
     else:
         libnuma.numa_run_on_node(ctypes.c_int(node))
-    libnuma.numa_set_preferred(ctypes.c_int(node))
+    # Without memory policy, CPU affinity alone keeps first-touch allocations local;
+    # measured on FLUX.1 TP2 on GB300, run-to-run spread fell from 26-60% to 6-8%.
+    if _can_set_mempolicy():
+        libnuma.numa_set_preferred(ctypes.c_int(node))
+    else:
+        _log_cpu_only_binding(node)
+
+
+def _log_cpu_only_binding(node: int) -> None:
+    logger.info(
+        f"NUMA memory policy not permitted; binding CPUs only to NUMA node {node}. "
+        "If using docker, --cap-add SYS_NICE also binds host memory."
+    )
 
 
 class _Bitmask(ctypes.Structure):
@@ -229,10 +317,13 @@ def _numactl_cpu_mem_args(node: int, gpu_id: int) -> Optional[str]:
 
 
 def _strip_memory_args(numactl_args: str) -> str:
-    """Return ``numactl_args`` with the ``--membind`` segment removed, keeping
-    only the CPU binding (``--cpunodebind`` / ``--physcpubind``)."""
+    """Return ``numactl_args`` with the memory segment (``--membind`` or
+    ``--preferred``) removed, keeping only the CPU binding (``--cpunodebind`` /
+    ``--physcpubind``)."""
     return " ".join(
-        token for token in numactl_args.split() if not token.startswith("--membind")
+        token
+        for token in numactl_args.split()
+        if not token.startswith(("--membind", "--preferred"))
     )
 
 
@@ -362,6 +453,7 @@ def _can_set_mempolicy() -> bool:
 def _is_numa_available() -> bool:
     """
     Check if NUMA is available and not already configured externally.
+    A host where only CPU affinity can be set (a container without SYS_NICE) counts.
     """
     if not (_is_cuda or _is_xpu):
         return False
@@ -373,12 +465,6 @@ def _is_numa_available() -> bool:
     if not shutil.which("numactl") and envs.SGLANG_NUMA_BIND_V2.get():
         logger.debug(
             "numactl command not found, skipping NUMA node configuration for GPU. Install numactl (e.g., apt-get install numactl) to enable automatic NUMA binding."
-        )
-        return False
-
-    if not _can_set_mempolicy():
-        logger.warning(
-            "User lacks permission to set NUMA affinity, skipping NUMA node configuration for GPU. If using docker, try adding --cap-add SYS_NICE to your docker run command."
         )
         return False
 
@@ -448,26 +534,26 @@ def init_threads_binding(
 ):
     omp_cpuids = os.environ.get("SGLANG_CPU_OMP_THREADS_BIND", "all")
     cpu_ids_by_node = get_cpu_ids_by_node()
-    n_numa_node = len(cpu_ids_by_node)
+    n_node = len(cpu_ids_by_node)
     if omp_cpuids == "all":
-        assert world_size <= n_numa_node, (
+        assert world_size <= n_node, (
             f"SGLANG_CPU_OMP_THREADS_BIND is not set, in this case, "
-            f"the total number of ranks (dp_size * tp_size * pp_size = {world_size}) should be smaller than or equal to number of numa node on the machine {n_numa_node}. "
-            f"If you need more ranks than the number of numa nodes, please set the CPU cores for each rank via SGLANG_CPU_OMP_THREADS_BIND explicitly. "
+            f"the total number of ranks (dp_size * tp_size * pp_size = {world_size}) should be smaller than or equal to number of numa/CBB nodes on the machine ({n_node}). "
+            f"If you need more ranks than the number of numa/CBB nodes, please set the CPU cores for each rank via SGLANG_CPU_OMP_THREADS_BIND explicitly. "
             f"For example, on a machine with 2 numa nodes, where core 0-31 are on numa node 0 and core 32-63 are on numa node 1, "
-            f"it is suggested to use -tp 2 and bind tp rank 0 to core 0-31 and tp rank 1 to core 32-63. "
+            f"it is suggested to use --tp 2 and bind tp rank 0 to core 0-31 and tp rank 1 to core 32-63. "
             f"This is the default behavior if SGLANG_CPU_OMP_THREADS_BIND is not set and it is the same as setting SGLANG_CPU_OMP_THREADS_BIND=0-31|32-63. "
-            f"If you do need more ranks than the number of numa nodes, you could set SGLANG_CPU_OMP_THREADS_BIND explicitly for example SGLANG_CPU_OMP_THREADS_BIND=0-15|16-31|32-47|48-63 and run with -tp 4. "
-            f"If you don't want each rank to use all the cores on one numa node, you could set for example SGLANG_CPU_OMP_THREADS_BIND=0-15|32-47 and run with -tp 2."
+            f"If you do need more ranks than the number of numa nodes, you could set SGLANG_CPU_OMP_THREADS_BIND explicitly for example SGLANG_CPU_OMP_THREADS_BIND=0-15|16-31|32-47|48-63 and run with --tp 4. "
+            f"If you don't want each rank to use all the cores on one numa node, you could set for example SGLANG_CPU_OMP_THREADS_BIND=0-15|32-47 and run with --tp 2."
         )
-        if world_size < n_numa_node:
+        if world_size < n_node:
             logger.warning(
-                f"Detected the current machine has {n_numa_node} numa nodes available, but the total number of ranks (dp_size * tp_size * pp_size) is {world_size}, so only {world_size} numa nodes are used."
+                f"Detected the current machine has {n_node} numa/CBB nodes available, but the total number of ranks (dp_size * tp_size * pp_size) is {world_size}, so only {world_size} numa/CBB nodes are used."
             )
-        assert 0 <= numa_index < n_numa_node, (
+        assert 0 <= numa_index < n_node, (
             f"NUMA index {numa_index} (derived from the worker's global device id / gpu_id) "
-            f"is out of range for {n_numa_node} numa nodes. This usually means dp_size * tp_size "
-            f"exceeds the number of numa nodes; reduce it, or set SGLANG_CPU_OMP_THREADS_BIND explicitly."
+            f"is out of range for {n_node} numa/CBB nodes. This usually means dp_size * tp_size "
+            f"exceeds the number of numa/CBB nodes; reduce it, or set SGLANG_CPU_OMP_THREADS_BIND explicitly."
         )
         local_omp_cpuid = cpu_ids_by_node[numa_index]
     else:
@@ -485,9 +571,9 @@ def init_threads_binding(
             f"Ensure the number of '|'-separated bind groups matches dp_size * tp_size * pp_size (across all DP workers)."
         )
         local_omp_cpuid = threads_bind_list[numa_index]
-        if world_size > n_numa_node:
+        if world_size > n_node:
             logger.warning(
-                f"The total number of ranks ({world_size}) is larger than numa node number ({n_numa_node}), "
+                f"The total number of ranks ({world_size}) is larger than numa/CBB node number ({n_node}), "
                 f"in this case the available memory amount of each rank cannot be determined in prior. "
                 f"Please set proper `--max-total-tokens` to avoid the out-of-memory error."
             )
