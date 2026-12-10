@@ -35,6 +35,35 @@ class DraftWorkerBundle(msgspec.Struct, frozen=True):
     resolved_attention_backend: str
 
 
+def select_draft_worker_attention_backend(
+    *,
+    draft_backend: Optional[str],
+    fallback_backend: Optional[str],
+    algo_label: Optional[str] = None,
+    is_xpu: bool,
+    is_hip: bool,
+) -> str:
+    # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
+    platform_fallback = "triton" if (is_xpu or is_hip) else "flashinfer"
+    selected = draft_backend if draft_backend is not None else fallback_backend
+    if selected is None:
+        return platform_fallback
+    if algo_label == "DFLASH" and selected in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
+        return selected
+    if selected not in DRAFT_ATTENTION_BACKEND_CHOICES:
+        if algo_label is not None:
+            logger.warning(
+                "%s draft worker only supports attention_backend in %s for now, "
+                "but got %r. Falling back to '%s'.",
+                algo_label,
+                DRAFT_ATTENTION_BACKEND_CHOICES,
+                selected,
+                platform_fallback,
+            )
+        return platform_fallback
+    return selected
+
+
 def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) -> str:
     """The attention backend `build_draft_tp_worker` gives a draft worker when
     the caller names none, from the published leaves.
@@ -45,30 +74,17 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
     back to the platform default, with a warning when ``algo_label`` names the
     caller.
     """
-    # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
-    platform_fallback = (
-        "triton" if (get_platform().is_xpu or torch.version.hip) else "flashinfer"
-    )
     draft_backend = get_spec().speculative_draft_attention_backend
+    prefill_backend = None
     if draft_backend is None:
-        draft_backend, _ = attention_backends()
-    if draft_backend is None:
-        return platform_fallback
-    if algo_label == "DFLASH" and draft_backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
-        return draft_backend
-    if draft_backend not in DRAFT_ATTENTION_BACKEND_CHOICES:
-        fallback = platform_fallback
-        if algo_label is not None:
-            logger.warning(
-                "%s draft worker only supports attention_backend in %s for now, "
-                "but got %r. Falling back to '%s'.",
-                algo_label,
-                DRAFT_ATTENTION_BACKEND_CHOICES,
-                draft_backend,
-                fallback,
-            )
-        return fallback
-    return draft_backend
+        prefill_backend, _ = attention_backends()
+    return select_draft_worker_attention_backend(
+        draft_backend=draft_backend,
+        fallback_backend=prefill_backend,
+        algo_label=algo_label,
+        is_xpu=get_platform().is_xpu,
+        is_hip=bool(torch.version.hip),
+    )
 
 
 def build_draft_tp_worker(
