@@ -74,9 +74,13 @@ def test_autotune_buffers_never_allocates_logits_buffer(speculative, num_tokens)
 
 def test_logits_buffer_remains_opt_in_for_other_callers():
     # The eager autotune is the opt-out; PP-DeepGEMM warmup still allocates.
-    assert base_runner._allocate_decode_buffers.__kwdefaults__[
-        "allocate_logits_buffer"
-    ] is True
-    assert base_runner.BaseRunner._alloc_dummy_decode_buffers.__kwdefaults__[
-        "allocate_logits_buffer"
-    ] is True
+    assert (
+        base_runner._allocate_decode_buffers.__kwdefaults__["allocate_logits_buffer"]
+        is True
+    )
+    assert (
+        base_runner.BaseRunner._alloc_dummy_decode_buffers.__kwdefaults__[
+            "allocate_logits_buffer"
+        ]
+        is True
+    )
