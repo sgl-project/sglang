@@ -1122,6 +1122,9 @@ class KimiK3Detector(BaseReasoningFormatDetector):
     def finish(self) -> StreamingParseResult:
         streamed_chars = sum(map(len, self._streamed_reasoning))
         self._streamed_reasoning.clear()
+        if self._in_reasoning:
+            # Match non-streaming parsing when generation stops mid-marker.
+            self._buffer = strip_partial_marker_suffix(self._buffer)
         if not self._force_nonempty_content:
             return super().finish()
         text, self._stream_text = self._stream_text, ""
