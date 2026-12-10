@@ -18,6 +18,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.models.inkling_common.inkling2_moe import (
     BF16_COMBINE_MIN_TOKENS,
     RoutedOutput,
+    logical_to_physical,
 )
 from sglang.srt.runtime_context import get_parallel
 
@@ -40,10 +41,16 @@ def prepare_experts(experts):
         )
 
 
-def moe_forward(moe, x, combine):
+def moe_forward(moe, x, combine, forward_batch=None):
     """Inkling2MoE.forward on this path: gate_and_route's route and quantized x go
     straight to forward_experts."""
     weights, ids, route, quantized = gate_and_route(moe.gate, moe.experts, x)
+    if moe.experts.dispatch_info is not None:
+        ids = logical_to_physical(ids, moe.experts.dispatch_info)
+        # Route metadata grouped logical IDs. Rebuild it for physical slots while
+        # retaining exactly the baseline projection and quantized activations.
+        route = None
+    moe.record_experts(ids, forward_batch)
     if not combine and get_parallel().moe_tp_size == 1:
         return forward_experts(moe.experts, x, weights, ids, False, route, quantized)
     out = forward_experts(moe.experts, x, weights, ids, True, route, quantized)
@@ -66,7 +73,9 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
     rows = flat.numel()
     gammas = weights.flatten()
     nvfp4 = experts.w13_weight.dtype == torch.uint8
-    # both GEMMs take the same block height: default_config keys on rows
+    # both GEMMs take the same block height: default_config keys on rows. Tiles key
+    # on the logical expert count, so a placement keeps every row's K split (bitwise
+    # rows); ids index the physical experts.
     block_m = experts_hip.default_config(
         rows, experts.num_global_experts, nvfp4, experts.in_mfma_order("w13")
     ).bm
@@ -79,7 +88,7 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
             gammas,
             start,
             num_local,
-            experts.num_global_experts,
+            experts.num_physical_experts,
             block_m,
             x.contiguous(),
             "nvfp4" if nvfp4 else "mxfp8",
@@ -89,7 +98,12 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
         route = experts_hip.Route(dst2src, counts, offsets, block_m, schedule)
     if route is None:
         route = experts_hip.route(
-            flat, start, num_local, experts.num_global_experts, gammas, block_m=block_m
+            flat,
+            start,
+            num_local,
+            experts.num_physical_experts,
+            gammas,
+            block_m=block_m,
         )
     if quantized is not None:
         xq, x_amax = quantized
@@ -145,7 +159,9 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
     )
     if experts.ep_size > 1:
         # Like Hopper: BF16 partial sums above BF16_COMBINE_MIN_TOKENS halve the
-        # prefill traffic; the reduction itself accumulates in FP32.
+        # prefill traffic; the reduction itself accumulates in FP32. Moving
+        # experts across EP ranks changes the grouping before this rounding,
+        # so nontrivial placement need not match baseline outputs bitwise.
         if tokens > BF16_COMBINE_MIN_TOKENS and not is_batch_invariant_mode_enabled():
             sums = sums.to(torch.bfloat16)
         sums = get_parallel().moe_ep_group.all_reduce(sums)
@@ -177,9 +193,16 @@ def gate_and_route(gate, experts, x):
     ):
         return *gate(x), None, None
     num_local = experts.w13_weight.shape[0]
-    block_m = experts_hip.default_config(8 * x.shape[0], experts.num_global_experts).bm
+    build_route = experts.dispatch_info is None
+    block_m = (
+        experts_hip.default_config(8 * x.shape[0], experts.num_global_experts).bm
+        if build_route
+        else 1
+    )
     x = x.contiguous()
-    partials = linear_k_group_partials(x, gate.weight)
+    partials = linear_k_group_partials(
+        x, gate.weight, native_stages=gate._native_k_group_stages
+    )
     nvfp4 = experts.w13_weight.dtype == torch.uint8
     weights, ids, meta, quantized = route_topk_metadata(
         partials,
@@ -192,11 +215,10 @@ def gate_and_route(gate, experts, x):
         x,
         "nvfp4" if nvfp4 else "mxfp8",
         experts_hip.activation_dtype(experts.w13_weight.dtype),
+        build_route=build_route,
     )
-    _, dst2src, _, counts, offsets, _, schedule, _ = meta
-    return (
-        weights,
-        ids,
-        experts_hip.Route(dst2src, counts, offsets, block_m, schedule),
-        quantized,
-    )
+    route = None
+    if meta is not None:
+        _, dst2src, _, counts, offsets, _, schedule, _ = meta
+        route = experts_hip.Route(dst2src, counts, offsets, block_m, schedule)
+    return weights, ids, route, quantized

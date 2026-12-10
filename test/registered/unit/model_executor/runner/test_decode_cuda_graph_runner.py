@@ -475,5 +475,78 @@ class TestInstalledRunnerClass(CustomTestCase):
         self.assertIs(ModelRunner._decode_cuda_graph_runner_cls(runner), Installed)
 
 
+class TestCaptureGlobalTokenCount(CustomTestCase):
+    def test_capture_batch_keeps_registry_scalar_for_padded_replays(self):
+        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+            build_decode_registry,
+        )
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+        from sglang.srt.model_executor.forward_mode import (
+            CaptureHiddenMode,
+            ForwardMode,
+        )
+
+        registry = build_decode_registry(
+            device=torch.device("cpu"),
+            max_bs=4,
+            max_num_token=4,
+            seq_len_fill_value=0,
+            cache_loc_dtype=torch.int64,
+            enable_global_num_token_non_padded=True,
+            register_global_num_tokens=False,
+            share_pool=False,
+        )
+        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        runner.buffer_registry = registry
+        runner.buffers = SimpleNamespace(
+            next_token_logits_buffer=torch.zeros(4, 8),
+            aux_hidden_states=None,
+            rids_int=None,
+            bootstrap_room_ids_int=None,
+            num_token_non_padded=None,
+            global_num_tokens_gpu=torch.zeros(1, dtype=torch.int32),
+            global_num_tokens_for_logprob_gpu=torch.zeros(1, dtype=torch.int32),
+            ngram_embedding_info=None,
+        )
+        runner.model_runner = SimpleNamespace(
+            attn_tp_sequence_sharded=lambda _: False,
+            lora_manager=None,
+            spec_algorithm=None,
+            runner_ids=SimpleNamespace(bind_runner_slots=lambda _: None),
+            hisparse_coordinator=None,
+        )
+        runner.captured_req_width = 1
+        runner.enable_prefill_cp = False
+        runner.pp_size = 1
+        runner.require_mlp_tp_gather = False
+        runner.dp_real_rows = None
+        runner.capture_forward_mode = ForwardMode.DECODE
+        runner.capture_hidden_mode = CaptureHiddenMode.NULL
+        runner.attn_backend = object()
+        runner._global_num_tokens_for_graph = lambda _: None
+        runner._capture_ragged_verify_layout = lambda _: None
+        runner.get_spec_info = lambda *_, **__: None
+        with mock.patch.object(mod, "enable_num_token_non_padded", return_value=False):
+            batch, _, _ = runner.capture_prepare(4)
+        scalar = registry.get_slot("global_num_token_non_padded").buffer
+        self.assertIs(batch.global_num_token_non_padded, scalar)
+        self.assertEqual(int(scalar), 4)
+        self.assertIsNone(batch.num_token_non_padded)
+        live = ForwardBatch(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=2,
+            input_ids=torch.arange(2),
+            req_pool_indices=torch.tensor([0, 1]),
+            seq_lens=torch.tensor([1, 1]),
+            out_cache_loc=torch.arange(2),
+            seq_lens_sum=2,
+            global_num_token_non_padded_cpu=2,
+        )
+        registry.fill_from(
+            live, raw_bs=2, padded_bs=4, raw_num_tokens=2, padded_num_tokens=4
+        )
+        self.assertEqual(int(batch.global_num_token_non_padded), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

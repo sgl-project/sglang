@@ -1385,7 +1385,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             self.assertEqual(
                 self._resolved(captured_ray_args[0], "attention_backend"), "fa4"
             )
-            self.assertFalse(captured_ray_args[1].use_ray)
+            # Ordinary RayEngine uses actors too, so admission and serving
+            # validation must observe use_ray before placement is available.
+            self.assertTrue(captured_ray_args[1].use_ray)
         from sglang.srt.layers.attention.attention_registry import (
             create_flashattention_v4_backend,
         )

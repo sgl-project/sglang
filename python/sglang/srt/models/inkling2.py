@@ -13,8 +13,10 @@ from sglang.srt.configs.inkling2 import Inkling2MMConfig, Inkling2ModelConfig
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
 )
+from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -633,6 +635,29 @@ class Inkling2ForConditionalGeneration(nn.Module):
             raise ValueError("Inkling2 does not support data parallel inference")
         if get_exec().comm.enable_scattered_sconv:
             raise ValueError("Inkling2 requires full-width convolution states")
+        recording = get_exec().moe.expert_distribution_recorder_mode
+        if recording is not None:
+            if get_parallel().attn_cp_size != 1:
+                raise ValueError(
+                    "Inkling2 distribution recording does not support context parallelism"
+                )
+            if not get_platform().is_hip or not get_moe_a2a_backend().is_none():
+                raise ValueError(
+                    "Inkling2 distribution recording requires ROCm and moe-a2a-backend=none"
+                )
+            if (
+                recording == "per_token"
+                and config.text_config.num_layer_visits
+                > config.text_config.num_hidden_layers
+            ):
+                raise ValueError(
+                    "Inkling2 looped visits do not support per_token recording; use stat"
+                )
+        if get_exec().moe.enable_eplb:
+            raise ValueError(
+                "Inkling2 takes a static expert placement (--init-expert-location); "
+                "it cannot move experts at runtime (--enable-eplb)"
+            )
         self.config, self.text_config, self.quant_config = (
             config,
             config.text_config,
@@ -662,6 +687,14 @@ class Inkling2ForConditionalGeneration(nn.Module):
     @property
     def model(self):
         return self.llm
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        config = getattr(config, "text_config", config)
+        return ModelConfigForExpertLocation(
+            num_layers=config.num_hidden_layers,
+            num_logical_experts=config.n_routed_experts,
+        )
 
     def get_input_embeddings(self):
         return self.llm.get_input_embeddings()

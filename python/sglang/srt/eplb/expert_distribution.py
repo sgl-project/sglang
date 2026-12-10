@@ -162,7 +162,10 @@ class ExpertDistributionRecorder(ABC):
     def with_forward_pass(self, forward_pass_id: int, forward_batch: ForwardBatch):
         yield {}
 
-    def on_select_experts(self, topk_ids: torch.Tensor):
+    def _hook_enabled(self) -> bool:
+        return False
+
+    def on_select_experts(self, topk_ids: torch.Tensor, *, hook_enabled: bool = False):
         pass
 
     def get_current_pass_count_buffer(self):
@@ -301,8 +304,8 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
                 forward_pass_id, gatherer_key, single_pass_data, outputs
             )
 
-    def on_select_experts(self, topk_ids: torch.Tensor):
-        self._on_hook("on_select_experts", topk_ids=topk_ids)
+    def on_select_experts(self, topk_ids: torch.Tensor, *, hook_enabled: bool = False):
+        self._on_hook("on_select_experts", hook_enabled=hook_enabled, topk_ids=topk_ids)
 
     def get_current_pass_count_buffer(self):
         if not self._hook_enabled():
@@ -357,8 +360,8 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             self._recording or torch.get_device_module().is_current_stream_capturing()
         )
 
-    def _on_hook(self, hook_name: str, **kwargs):
-        if not self._hook_enabled():
+    def _on_hook(self, hook_name: str, *, hook_enabled: bool = False, **kwargs):
+        if not hook_enabled and not self._hook_enabled():
             return
         gatherer = self._single_pass_gatherers[
             self._accumulator.get_single_pass_gatherer_key(

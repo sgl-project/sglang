@@ -86,6 +86,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     _dp_tp_moe_skips_pad_rows,
     _model_skips_dp_pad_rows,
     compute_local_num_token_non_padded,
+    enable_inkling2_recorder_token_count,
     enable_num_token_non_padded,
     get_required_capture_hidden_mode,
 )
@@ -623,6 +624,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             is_encoder_decoder=self.is_encoder_decoder,
             encoder_len_fill_value=self.encoder_len_fill_value,
             enable_num_token_non_padded=enable_num_token_non_padded(),
+            enable_global_num_token_non_padded=enable_inkling2_recorder_token_count(),
             require_gathered_buffer=self.require_gathered_buffer,
             enable_prefill_cp=self.enable_prefill_cp,
             require_mlp_tp_gather=self.require_mlp_tp_gather,
@@ -1244,6 +1246,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
                 buffers.num_token_non_padded.copy_(local)
 
+        global_num_token_non_padded = None
+        if registry.has_slot("global_num_token_non_padded"):
+            global_num_token_non_padded = _slot("global_num_token_non_padded")
+            global_num_token_non_padded.fill_(num_tokens)
+
         pp_proxy_tensors = None
         # pipeline parallelism
         if self.pp_size > 1:
@@ -1335,6 +1342,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             num_token_non_padded=(
                 buffers.num_token_non_padded if enable_num_token_non_padded() else None
             ),
+            global_num_token_non_padded=global_num_token_non_padded,
+            global_num_token_non_padded_cpu=num_tokens,
             dp_real_rows_gpu=self.dp_real_rows,
             attn_tp_sequence_sharded=attn_tp_sharded,
             global_forward_mode=self.capture_forward_mode,

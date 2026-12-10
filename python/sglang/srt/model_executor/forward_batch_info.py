@@ -74,6 +74,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     mamba_cache_chunk_size,
+    process_model_config,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
@@ -726,7 +727,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     #                                      the eager forward and the cuda-graph
     #                                      registry localize from on each forward /
     #                                      replay. Present only when
-    #                                      enable_num_token_non_padded().
+    #                                      enable_global_num_token_non_padded().
     #     global_num_token_non_padded_cpu  host int. Host-side attention/backend
     #                                      slices read it directly; the prefill
     #                                      graph registry derives its per-rank GPU
@@ -1464,7 +1465,20 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             num_tokens = self.batch_size * self.spec_info.num_tokens_per_req
         else:
             num_tokens = 0
-        if enable_num_token_non_padded():
+        if enable_global_num_token_non_padded():
+            # Compact Inkling verification stores padded tier rows in input_ids.
+            # Only its recorder needs the original layout's live prefix here;
+            # other models keep their existing row/shard metadata contract.
+            if (
+                enable_inkling2_recorder_token_count()
+                and self.ragged_verify_layout is not None
+            ):
+                layout = self.ragged_verify_layout
+                if layout.total_verify_tokens is None:
+                    self.global_num_token_non_padded = layout.qo_indptr_device[-1]
+                    self.global_num_token_non_padded_cpu = None
+                    return
+                num_tokens = layout.total_verify_tokens
             if _kernel_writes_metadata(device):
                 # A kernel writes the 0-dim count; see _host_ints_to_device.
                 self.global_num_token_non_padded = _host_ints_to_device(
@@ -2448,6 +2462,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         return self.tbo_split_seq_index is not None
 
 
+@lru_cache(maxsize=1)
+def _inkling2_recorder_needs_token_count():
+    architectures = process_model_config().hf_config.architectures or []
+    return any(arch.startswith("Inkling2") for arch in architectures)
+
+
 def enable_num_token_non_padded():
     from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
@@ -2463,6 +2483,19 @@ def enable_num_token_non_padded():
     # so the model needs the real count to zero the pad rows (see
     # deepseek_common.moe_transport).
     return _dp_tp_moe_masks_pad_rows()
+
+
+def enable_global_num_token_non_padded():
+    """Inkling recording consumes the global count without needing a local one."""
+    return enable_num_token_non_padded() or enable_inkling2_recorder_token_count()
+
+
+def enable_inkling2_recorder_token_count():
+    """The extra full-graph global count is only needed by Inkling's recorder."""
+    return (
+        get_exec().moe.expert_distribution_recorder_mode is not None
+        and _inkling2_recorder_needs_token_count()
+    )
 
 
 @lru_cache(maxsize=1)

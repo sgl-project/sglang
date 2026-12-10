@@ -41,7 +41,10 @@ def _indices(pages):
         ),
     ],
 )
-def test_nvfp4_async_hicache_round_trip(layout, backend):
+def test_nvfp4_async_hicache_round_trip(layout, backend, monkeypatch):
+    if torch.version.hip is not None:
+        # Select the device-accessible hipHostMalloc allocation used for HIP HiCache.
+        monkeypatch.setenv("HSA_USERPTR_FOR_PAGED_MEM", "0")
     layer_num = 2
     pool = MiniMaxM3Nvfp4KVPool(
         size=768,
