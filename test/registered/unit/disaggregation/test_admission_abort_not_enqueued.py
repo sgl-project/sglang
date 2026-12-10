@@ -27,7 +27,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.disaggregation.decode import DecodePreallocQueue
+from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeReqToTokenPool
 from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
 from sglang.srt.disaggregation.utils import is_unadmitted_reject
 from sglang.srt.managers.req import Req
@@ -38,7 +38,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
-from sglang.srt.mem_cache.common import RetractionBackup
+from sglang.srt.mem_cache.common import RetractionBackup, backup_kv_cache
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
@@ -236,6 +236,45 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
                             q._create_receiver_and_enqueue.return_value.kv_receiver
                         )
                         receiver.init.assert_called_once_with(0)
+
+    def test_npu_split_kv_retraction_returns_to_prefill(self):
+        """Only a native MLA pool can resume from a per-request CPU snapshot."""
+        from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+
+        pool = object.__new__(NPUMLATokenToKVPool)
+        pool.device = "cpu"
+        req_table = DecodeReqToTokenPool(
+            size=1,
+            row_width=32,
+            device="cpu",
+            enable_memory_saver=False,
+            pre_alloc_size=0,
+        )
+        for split in (False, True):
+            with self.subTest(split=split):
+                pool.pd_host_pool = object() if split else None
+                req = _make_req(prompt_len=16)
+                req.output_ids.extend([17, 18])
+                q = _decode_queue(_make_scheduler())
+                allocator = q.token_to_kv_pool_allocator
+                allocator.get_kvcache.return_value = pool
+                allocator.state = None
+                allocator.cpu_copy_carries_mamba = False
+                req_table.alloc([req])
+
+                self.assertTrue(
+                    backup_kv_cache(req, None, req_table, allocator, "cpu_tensor")
+                )
+                self.assertEqual(req.kv.retraction_backup is None, split)
+                req_table.free(req)
+                _admit_decode(q, req, is_retracted=True)
+                if split:
+                    self.assertEqual(list(q.retracted_queue), [])
+                    q._create_receiver_and_enqueue.assert_called_once_with(
+                        req, is_rebootstrap=True
+                    )
+                else:
+                    self.assertEqual(list(q.retracted_queue), [req])
 
     def test_capacity_reject_retires_a_retracted_request(self):
         """A retracted request the decode door turns away for KV capacity must be
