@@ -30,6 +30,10 @@ from sglang.srt.layers.moe.paged_experts.formats import (
     UnquantizedFormat,
     build_store,
 )
+from sglang.srt.layers.moe.paged_experts.method import (
+    check_paged_experts_compat,
+    make_for_layer,
+)
 from sglang.srt.layers.moe.paged_experts.residency import (
     DeviceResidency,
     LRUPolicy,
@@ -580,6 +584,150 @@ class TestResidency(CustomTestCase):
         self.assertEqual(state.slot_lastuse.tolist(), [10, 12, 11, 9])
         self.assertEqual(int(state.step), 12)
         self.assertEqual(state.expert_slot[[9, 11, 7, 5, 2]].tolist(), [0, 1, 2, 3, -1])
+
+
+class TestNextnCompat(CustomTestCase):
+    def _check(
+        self,
+        num_resident=K,
+        speculative_algorithm=None,
+        load_format="auto",
+        architecture="Qwen4ExpForConditionalGeneration",
+        full=True,
+        construct=False,
+        **flags,
+    ):
+        method = "sglang.srt.layers.moe.paged_experts.method."
+        moe = SimpleNamespace(
+            enable_eplb=False,
+            paged_experts_num_resident=num_resident,
+            enable_fused_moe_sum_all_reduce=False,
+        )
+        features = SimpleNamespace(
+            enable_memory_saver=flags.get("enable_memory_saver", False)
+        )
+        kernel = SimpleNamespace(
+            enable_nvidia_megakernel=flags.get("enable_nvidia_megakernel", False)
+        )
+        lora = SimpleNamespace(enable_lora=flags.get("enable_lora", False))
+        layer = SimpleNamespace(
+            top_k=TOP_K, num_fused_shared_experts=0, num_local_experts=E
+        )
+        decode = SimpleNamespace(bs=[1, 2, 4, 8], max_bs=8)
+        graph = SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+        with (
+            patch(
+                method + "get_parallel",
+                return_value=SimpleNamespace(
+                    tp_size=1, ep_size=1, pp_size=1, dp_size=1
+                ),
+            ),
+            patch(
+                method + "get_exec",
+                return_value=SimpleNamespace(
+                    moe=moe, features=features, kernel=kernel, graph=graph
+                ),
+            ),
+            patch(method + "get_lora", return_value=lora),
+            patch(
+                method + "get_spec",
+                return_value=SimpleNamespace(
+                    speculative_algorithm=speculative_algorithm,
+                    speculative_eagle_topk=flags.get("draft_topk", 1),
+                    speculative_adaptive=flags.get("adaptive", False),
+                    enable_multi_layer_eagle=flags.get("multi_layer", False),
+                    speculative_num_draft_tokens=flags.get("draft_width", 3),
+                    speculative_draft_model_path=flags.get("draft_path", "test-model"),
+                    speculative_draft_model_revision=flags.get(
+                        "draft_revision", "test-revision"
+                    ),
+                ),
+            ),
+            patch(
+                method + "get_model",
+                return_value=SimpleNamespace(
+                    load_format=load_format,
+                    model_path="test-model",
+                    revision=flags.get("target_revision", "test-revision"),
+                ),
+            ),
+            patch(
+                method + "process_model_config",
+                return_value=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=[architecture])
+                ),
+            ),
+            patch(
+                method + "check_cuda_graph_backend",
+                side_effect=lambda phase, backend: (
+                    backend == ("full" if phase == "decode" and full else "disabled")
+                ),
+            ),
+            patch(method + "cuda_graph_fully_disabled", return_value=not full),
+            patch(method + "format_for", return_value=UnquantizedFormat()),
+        ):
+            if construct:
+                make_for_layer(layer, _LinearMoE())
+                return decode.bs
+            check_paged_experts_compat(layer=layer, expert_format=object())
+
+    def test_nextn_bounds_verify_and_draft_extend_capture(self):
+        # Six routed entries per request, even when the request might hit
+        # duplicate experts. Never size the graph above the actual 16 slots.
+        for arch in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"):
+            with self.subTest(arch=arch):
+                bs = self._check(
+                    speculative_algorithm="EAGLE",
+                    architecture=arch,
+                    num_resident=100,
+                    construct=True,
+                )
+                self.assertEqual(bs, [1, 2])
+        with self.assertRaisesRegex(RuntimeError, "at least 6 expert slots"):
+            self._check(speculative_algorithm="EAGLE", num_resident=5, construct=True)
+        self.assertEqual(
+            self._check(
+                speculative_algorithm="EAGLE",
+                num_resident=5,
+                construct=True,
+                full=False,
+            ),
+            [1, 2, 4, 8],
+        )
+
+    def test_nextn_accepts_an_explicit_draft_at_the_default_target_revision(self):
+        # Passing the target path as the draft path resolves only the draft
+        # revision to "main". Both still load the same checkpoint.
+        self._check(
+            speculative_algorithm="EAGLE", target_revision=None, draft_revision="main"
+        )
+
+    def test_nextn_refuses_a_different_draft_checkpoint(self):
+        for overrides in ({"draft_path": "external"}, {"draft_revision": "other"}):
+            with (
+                self.subTest(**overrides),
+                self.assertRaisesRegex(
+                    RuntimeError, "same checkpoint path and revision"
+                ),
+            ):
+                self._check(speculative_algorithm="EAGLE", **overrides)
+
+    def test_refuses_unsupported_speculative_modes(self):
+        for overrides in (
+            {"speculative_algorithm": "EAGLE3"},
+            {"draft_topk": 2},
+            {"draft_width": 0},
+            {"adaptive": True},
+            {"multi_layer": True},
+            {"num_resident": "auto"},
+            {"architecture": "OtherForCausalLM"},
+        ):
+            args = {"speculative_algorithm": "EAGLE", **overrides}
+            with (
+                self.subTest(args=args),
+                self.assertRaisesRegex(RuntimeError, "speculative decoding"),
+            ):
+                self._check(**args)
 
 
 class TestSizing(CustomTestCase):
@@ -1178,6 +1326,41 @@ class TestDiskTier(CustomTestCase):
                         torch.allclose(out, expected, rtol=1.3e-6, atol=1e-5),
                         target == "row",
                     )
+
+    def test_nextn_uses_one_host_budget_for_target_and_draft_experts(self):
+        """A larger BF16 draft can use the budget left by smaller quantized target layers."""
+        from sglang.srt.layers.moe.paged_experts.method import _host_rows
+        from sglang.srt.runtime_context import get_context
+
+        target = {"weight": ((8,), torch.uint8)}
+        draft = {"weight": ((16,), torch.bfloat16)}
+        total = E * (2 * 8 + 16 * 2)
+        config = SimpleNamespace(
+            num_hidden_layers=2,
+            hf_config={"architectures": ["Qwen4ExpForConditionalGeneration"]},
+        )
+        for disk in (False, True):
+            for budget in (total, total - 1):
+                with (
+                    self.subTest(disk=disk, budget=budget),
+                    patch.object(disk_tier, "_MODEL", disk_tier.ModelContext()),
+                    get_context().override_server_args(
+                        _model_config=config,
+                        speculative_algorithm="EAGLE",
+                        paged_experts_enable_disk=disk,
+                        paged_experts_host_memory_gb=budget / (1 << 30),
+                    ),
+                ):
+                    # Even a layer with every expert in GPU slots owns a host copy.
+                    self.assertEqual(_host_rows(target, E, E, 0), E)
+                    self.assertEqual(_host_rows(target, E, K, 1), E)
+                    if budget == total:
+                        self.assertEqual(_host_rows(draft, E, K, 0), E)
+                    else:
+                        with self.assertRaisesRegex(
+                            RuntimeError, f"{total:,} bytes of pinned host memory"
+                        ):
+                            _host_rows(draft, E, K, 0)
 
 
 class TestExpertReader(CustomTestCase):
