@@ -1002,7 +1002,15 @@ class QSAIndexer(MultiPlatformOp):
                 split_topk_supported,
             )
 
-            if (
+            block_indices = None
+            if is_sm103_tep() and not use_mk:
+                # Ahead of the split / sampled-verify top-k: the same top-512 block set.
+                from sglang.srt.layers.attention.qsa.cluster_topk import block_topk
+
+                block_indices = block_topk(logits, compressed_lengths, self.block_topk)
+            if block_indices is not None:
+                pass
+            elif (
                 get_parallel().tp_size == 1
                 and is_sm100_supported()
                 and logits.shape[0] <= _QSA_SPLIT_TOPK_MAX_ROWS
