@@ -132,7 +132,10 @@ class TestAllPPLoras(CustomTestCase):
 
         # Stop after LoRA admission setup, before allocating or running a prefill.
         adder = SimpleNamespace(
-            can_run_list=[], preempt_list=[], budget_state=lambda: AddReqResult.OTHER
+            can_run_list=[],
+            preempt_list=[],
+            budget_state=lambda: AddReqResult.OTHER,
+            memory_budget=SimpleNamespace(has_state_slots=False),
         )
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.__dict__.update(
@@ -156,7 +159,6 @@ class TestAllPPLoras(CustomTestCase):
                 calc_priority=lambda waiting, *args, **kwargs: list(waiting),
                 admission_candidates=mock.Mock(side_effect=iter),
                 allows_admission=mock.Mock(return_value=True),
-                prefill_token_budget=lambda **kwargs: None,
             ),
             processed_tokens_counter=0,
             disagg_prefill_bootstrap_queue=None,
