@@ -293,8 +293,8 @@ class _NixlPostError(RuntimeError):
     pass
 
 
-class _NixlAuxNotCreated(RuntimeError):
-    """The aux write never posted; the worker still owns all earlier handles."""
+class _NixlWritesTracked(RuntimeError):
+    """Every write that could still be in flight has a worker-owned handle."""
 
 
 def _raise_if_not_created(
@@ -1271,7 +1271,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         chunk: TransferKVChunk,
         handles: List[Handle],
         *,
-        aux_not_created: bool = False,
+        writes_tracked: bool = False,
     ) -> bool:
         if not self.shm_enabled or not handles:
             return False
@@ -1284,7 +1284,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 local_handles.append(handle)
             else:
                 status = self.transport.status(handle).status
-                if aux_not_created and status is Status.PENDING:
+                if writes_tracked and status is Status.PENDING:
                     pending_native.append(handle)
                 elif status is not Status.DONE:
                     return False
@@ -2127,7 +2127,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 settled, failed = self._await_handles(handles, failure_seen=False)
                 if not settled:
                     settle_timed_out = True
-                    raise RuntimeError(
+                    raise _NixlWritesTracked(
                         f"NIXL transfer for room {room} left a handle running "
                         f"{NIXL_ERR_SETTLE_TIMEOUT_S}s after a peer handle failed"
                     )
@@ -2212,15 +2212,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     # than telling it those pages are free.
                     self.record_failure(room, str(e))
                     self.update_status(room, KVPoll.Failed)
-                    # If aux creation failed before posting, earlier state writes
-                    # still have handles the reaper can poll to completion.
+                    # The final barrier owns all posted handles. An aux create
+                    # failure also leaves every earlier write accounted for.
                     try:
                         deferred = not isinstance(
                             e, _NixlPostError
                         ) and self._defer_shm_drain(
                             kv_chunk,
                             handles,
-                            aux_not_created=isinstance(e, _NixlAuxNotCreated),
+                            writes_tracked=isinstance(e, _NixlWritesTracked),
                         )
                     except Exception:
                         logger.exception(
@@ -3297,7 +3297,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         # All aux buffers are host-to-host, so they form a single NIXL write.
         if self.shm_enabled and len(handles) == 1 and handles[0].xfer is None:
             error = handles[0].error
-            raise _NixlAuxNotCreated(
+            raise _NixlWritesTracked(
                 str(error)
                 if error is not None
                 else "KVSender failed to create transfer"

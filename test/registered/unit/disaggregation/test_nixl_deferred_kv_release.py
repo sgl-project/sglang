@@ -261,15 +261,18 @@ class TestNixlAbortNotification(
 
     def test_unfinished_shm_copy_acks_only_after_reaper_drains(self):
         """A failed room must ACK late DMA completion, never unknown native writes."""
-        for initial, final, reused in (
-            ("DONE", "DONE", False),
-            ("DONE", "DONE", True),
-            ("ERR", "ERR", False),
-            ("PROC", "DONE", False),
-            ("PROC", "ERR", False),
-            ("PROC", RuntimeError("state unreadable"), False),
+        for initial, final, reused, aux_created in (
+            ("DONE", "DONE", False, False),
+            ("DONE", "DONE", True, False),
+            ("ERR", "ERR", False, False),
+            ("PROC", "DONE", False, False),
+            ("PROC", "ERR", False, False),
+            ("PROC", RuntimeError("state unreadable"), False, False),
+            ("PROC", "DONE", False, True),
         ):
-            with self.subTest(initial=initial, final=final, reused=reused):
+            with self.subTest(
+                initial=initial, final=final, reused=reused, aux_created=aux_created
+            ):
                 manager = _manager(status=KVPoll.Transferring)
                 self._prepare_worker(manager, num_peers=1)
                 manager.shm_enabled = True
@@ -281,9 +284,13 @@ class TestNixlAbortNotification(
                 manager.kv_args.gpu_id = 0
                 owner = SimpleNamespace(_lock=threading.RLock(), pending=set())
                 event = MagicMock()
-                event.query.return_value = False
+                event.query.return_value = aux_created
                 notify = MagicMock()
                 handle = ShmTransfer(owner, event, object(), notify)
+                if aux_created:
+                    # Reach the final barrier with a settled SHM error and
+                    # a posted native write that will complete after timeout.
+                    handle.error = RuntimeError("partial copy failed")
                 owner.pending.add(handle)
                 manager.send_kvcache = MagicMock(return_value=[handle])
                 state = nixl_conn.NixlHandle(xfer=object())
@@ -297,7 +304,9 @@ class TestNixlAbortNotification(
                 req = manager.transfer_infos[ROOM]["decode-0"]
                 req.dst_state_indices = [[0]]
                 req.dst_aux_index = 0
-                self.agent.initialize_xfer.return_value = None
+                self.agent.initialize_xfer.return_value = (
+                    object() if aux_created else None
+                )
                 self.agent.check_xfer_state.return_value = initial
                 chunk = _chunk()
                 chunk.is_last_chunk = True
