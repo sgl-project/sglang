@@ -15,6 +15,7 @@ The reference is torch's own cast.
 
 import math
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 import torch
@@ -153,6 +154,79 @@ class TestDsv4RecoveredFp8Cache(CustomTestCase):
                     torch.zeros(64, dtype=torch.bfloat16, device=DEVICE),
                 )
             )
+
+    def test_sparse_reader_roundtrip_all_dispatches(self):
+        from sglang.kernels.ops.attention.dsv4.triton_sparse_decode import (
+            triton_mla_kernels_decode_fused as sparse_decode,
+        )
+        from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype_for_device
+
+        values = torch.tensor([1.0, -1.0, 0.5, 2.0], device=DEVICE).repeat(112)
+        dtype = fp8_dtype_for_device(values.device.index)
+        # One V4 token with unit scales and a zero rope tail. Every index gathers
+        # this same token, so the attention output must equal the stored vector.
+        cache = torch.zeros((1, 1152), dtype=torch.uint8, device=DEVICE)
+        cache[0, :448].copy_(values.to(dtype).view(torch.uint8))
+        cache[0, 576:583].fill_(127)
+        q = torch.ones((1, 64, 512), dtype=torch.bfloat16, device=DEVICE)
+        indices = torch.zeros((1, 32), dtype=torch.int32, device=DEVICE)
+        expected = torch.cat((values, torch.zeros(64, device=DEVICE)))
+        expected = expected.to(torch.bfloat16).view(1, 1, 512).expand_as(q)
+
+        for path in ("single", "single_splitk", "dual", "dual_splitk"):
+            with self.subTest(path=path), ExitStack() as stack:
+                # Force only the dispatch decision; the actual Triton kernels,
+                # autotuners and combine kernels execute normally on the GPU.
+                if path == "single_splitk":
+                    stack.enter_context(
+                        patch.object(sparse_decode, "SPLITK_TOPK_THRESHOLD", 16)
+                    )
+                    stack.enter_context(
+                        patch.object(sparse_decode, "_select_split_k", return_value=2)
+                    )
+                elif path == "dual_splitk":
+                    stack.enter_context(
+                        patch.object(
+                            sparse_decode, "_decide_splitk_dual_scope", return_value=2
+                        )
+                    )
+                if path.startswith("single"):
+                    got, _ = sparse_decode.fused_gather_attn_decode_dsv4(
+                        q, cache, indices, block_size=1, sm_scale=1.0
+                    )
+                else:
+                    reader = (
+                        sparse_decode.fused_gather_attn_decode_dsv4_dual_scope_low_overhead
+                        if path == "dual_splitk"
+                        else sparse_decode.fused_gather_attn_decode_dsv4_dual_scope
+                    )
+                    got, _ = reader(q, cache, indices, 1, cache, indices, 1, 1.0)
+                self.assertTrue(torch.equal(got, expected))
+
+    def test_tilelang_indexer_reader_roundtrip(self):
+        from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
+            tilelang_fp8_paged_mqa_logits,
+        )
+        from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype_for_device
+
+        dtype = fp8_dtype_for_device(torch.cuda.current_device())
+        raw = torch.zeros((1, 64 * 132), dtype=torch.uint8, device=DEVICE)
+        raw[0, : 64 * 128].copy_(
+            torch.ones(64 * 128, device=DEVICE).to(dtype).view(torch.uint8)
+        )
+        raw[0, 64 * 128 :].copy_(torch.ones(64, device=DEVICE).view(torch.uint8))
+        got = tilelang_fp8_paged_mqa_logits(
+            torch.ones((1, 1, 64, 128), device=DEVICE).to(dtype),
+            raw.view(1, 64, 1, 132),
+            torch.ones((1, 64), device=DEVICE),
+            torch.tensor([64], dtype=torch.int32, device=DEVICE),
+            torch.zeros((1, 1), dtype=torch.int32, device=DEVICE),
+            None,
+            64,
+            clean_logits=False,
+        )
+        expected = torch.full((1, 64), 64 * 128, dtype=torch.float32, device=DEVICE)
+        self.assertTrue(torch.equal(got, expected))
 
 
 if __name__ == "__main__":

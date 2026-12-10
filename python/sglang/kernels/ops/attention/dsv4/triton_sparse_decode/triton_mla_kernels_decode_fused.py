@@ -19,9 +19,10 @@ import triton.language as tl
 
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 
-# gfx942/MI300/MI325 stores e4m3fnuz (bias 8);
-# gfx950/MI350 and CUDA store OCP e4m3fn (bias 7).
-_KV_FP8_TY = tl.float8e4b8 if is_fp8_fnuz() else tl.float8e4nv
+
+def _kv_fp8_type(device: Optional[int]) -> tl.dtype:
+    # Bind raw-byte decoding to the cache's GPU rather than the import-time GPU.
+    return tl.float8e4b8 if is_fp8_fnuz(device) else tl.float8e4nv
 
 
 def _bucket_total_tokens(total_tokens: int) -> int:
@@ -160,6 +161,7 @@ def _process_kv_block_aggressive(
     LOG2E: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    KV_FP8_TY: tl.constexpr,
 ):
     """
     Process one block of KV tokens with batch loading.
@@ -212,37 +214,37 @@ def _process_kv_block_aggressive(
 
     qk = tl.zeros([BLOCK_H, BLOCK_N], dtype=tl.float32)
 
-    nope_fp8_0 = nope_uint8_0.to(_KV_FP8_TY, bitcast=True)
+    nope_fp8_0 = nope_uint8_0.to(KV_FP8_TY, bitcast=True)
     kv_0 = (nope_fp8_0.to(tl.bfloat16) * scale_bf16_0[:, None]).to(tl.bfloat16)
     kv_0 = tl.where(valid_2d, kv_0, 0.0)
     qk += tl.dot(q_0, tl.trans(kv_0)).to(tl.float32)
 
-    nope_fp8_1 = nope_uint8_1.to(_KV_FP8_TY, bitcast=True)
+    nope_fp8_1 = nope_uint8_1.to(KV_FP8_TY, bitcast=True)
     kv_1 = (nope_fp8_1.to(tl.bfloat16) * scale_bf16_1[:, None]).to(tl.bfloat16)
     kv_1 = tl.where(valid_2d, kv_1, 0.0)
     qk += tl.dot(q_1, tl.trans(kv_1)).to(tl.float32)
 
-    nope_fp8_2 = nope_uint8_2.to(_KV_FP8_TY, bitcast=True)
+    nope_fp8_2 = nope_uint8_2.to(KV_FP8_TY, bitcast=True)
     kv_2 = (nope_fp8_2.to(tl.bfloat16) * scale_bf16_2[:, None]).to(tl.bfloat16)
     kv_2 = tl.where(valid_2d, kv_2, 0.0)
     qk += tl.dot(q_2, tl.trans(kv_2)).to(tl.float32)
 
-    nope_fp8_3 = nope_uint8_3.to(_KV_FP8_TY, bitcast=True)
+    nope_fp8_3 = nope_uint8_3.to(KV_FP8_TY, bitcast=True)
     kv_3 = (nope_fp8_3.to(tl.bfloat16) * scale_bf16_3[:, None]).to(tl.bfloat16)
     kv_3 = tl.where(valid_2d, kv_3, 0.0)
     qk += tl.dot(q_3, tl.trans(kv_3)).to(tl.float32)
 
-    nope_fp8_4 = nope_uint8_4.to(_KV_FP8_TY, bitcast=True)
+    nope_fp8_4 = nope_uint8_4.to(KV_FP8_TY, bitcast=True)
     kv_4 = (nope_fp8_4.to(tl.bfloat16) * scale_bf16_4[:, None]).to(tl.bfloat16)
     kv_4 = tl.where(valid_2d, kv_4, 0.0)
     qk += tl.dot(q_4, tl.trans(kv_4)).to(tl.float32)
 
-    nope_fp8_5 = nope_uint8_5.to(_KV_FP8_TY, bitcast=True)
+    nope_fp8_5 = nope_uint8_5.to(KV_FP8_TY, bitcast=True)
     kv_5 = (nope_fp8_5.to(tl.bfloat16) * scale_bf16_5[:, None]).to(tl.bfloat16)
     kv_5 = tl.where(valid_2d, kv_5, 0.0)
     qk += tl.dot(q_5, tl.trans(kv_5)).to(tl.float32)
 
-    nope_fp8_6 = nope_uint8_6.to(_KV_FP8_TY, bitcast=True)
+    nope_fp8_6 = nope_uint8_6.to(KV_FP8_TY, bitcast=True)
     kv_6 = (nope_fp8_6.to(tl.bfloat16) * scale_bf16_6[:, None]).to(tl.bfloat16)
     kv_6 = tl.where(valid_2d, kv_6, 0.0)
     qk += tl.dot(q_6, tl.trans(kv_6)).to(tl.float32)
@@ -325,6 +327,7 @@ def _fused_gather_attn_dsv4_kernel(
     HAS_ATTN_SINK: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    KV_FP8_TY: tl.constexpr,
 ):
     """Fused gather+dequant+attention kernel for DSV4."""
     LOG2E: tl.constexpr = 1.4426950408889634
@@ -486,6 +489,7 @@ def _fused_gather_attn_dsv4_kernel(
                     LOG2E,
                     BLOCK_H,
                     BLOCK_N,
+                    KV_FP8_TY,
                 )
             )
 
@@ -609,6 +613,7 @@ def fused_gather_attn_decode_dsv4(
     d_v = DSV4_D_V
     device = q.device
 
+    kv_fp8_type = _kv_fp8_type(kv_cache.device.index)
     kv_uint8 = kv_cache.view(torch.uint8)
     num_blocks = kv_cache.shape[0]
     stride_kv_block = kv_uint8.stride(0)
@@ -680,6 +685,7 @@ def fused_gather_attn_decode_dsv4(
                 partial_lse.stride(1),
                 partial_lse.stride(2),
                 HAS_TOPK_LENGTH=topk_length is not None,
+                KV_FP8_TY=kv_fp8_type,
             )
 
         if disable_buffer_ops:
@@ -803,6 +809,7 @@ def fused_gather_attn_decode_dsv4(
             lse.stride(1),
             HAS_TOPK_LENGTH=topk_length is not None,
             HAS_ATTN_SINK=attn_sink is not None,
+            KV_FP8_TY=kv_fp8_type,
         )
 
     if disable_buffer_ops:
@@ -893,6 +900,7 @@ def _fused_gather_attn_dsv4_dual_scope_kernel(
     HAS_ATTN_SINK: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    KV_FP8_TY: tl.constexpr,
 ):
     """
     OPTIMIZED fused gather+dequant+attention kernel for DSV4 with dual scope.
@@ -1073,6 +1081,7 @@ def _fused_gather_attn_dsv4_dual_scope_kernel(
                     LOG2E,
                     BLOCK_H,
                     BLOCK_N,
+                    KV_FP8_TY,
                 )
             )
 
@@ -1151,6 +1160,7 @@ def _fused_gather_attn_dsv4_dual_scope_kernel(
                     LOG2E,
                     BLOCK_H,
                     BLOCK_N,
+                    KV_FP8_TY,
                 )
             )
 
@@ -1300,6 +1310,7 @@ def _fused_gather_attn_dsv4_dual_scope_splitk_kernel(
     HAS_TOPK_LENGTH_EXTRA: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    KV_FP8_TY: tl.constexpr,
 ):
     """
     Split-K fused gather+dequant+attention kernel for DSV4 with dual scope.
@@ -1466,6 +1477,7 @@ def _fused_gather_attn_dsv4_dual_scope_splitk_kernel(
                     LOG2E,
                     BLOCK_H,
                     BLOCK_N,
+                    KV_FP8_TY,
                 )
             )
 
@@ -1546,6 +1558,7 @@ def _fused_gather_attn_dsv4_dual_scope_splitk_kernel(
                     LOG2E,
                     BLOCK_H,
                     BLOCK_N,
+                    KV_FP8_TY,
                 )
             )
 
@@ -1665,6 +1678,7 @@ def fused_gather_attn_decode_dsv4_dual_scope(
     device = q.device
 
     # Prepare main KV cache
+    kv_fp8_type = _kv_fp8_type(kv_cache_main.device.index)
     kv_uint8_main = kv_cache_main.view(torch.uint8)
     num_blocks_main = kv_cache_main.shape[0]
     stride_kv_block_main = kv_uint8_main.stride(0)
@@ -1744,6 +1758,7 @@ def fused_gather_attn_decode_dsv4_dual_scope(
             HAS_TOPK_LENGTH_MAIN=topk_length_main is not None,
             HAS_TOPK_LENGTH_EXTRA=topk_length_extra is not None,
             HAS_ATTN_SINK=attn_sink is not None,
+            KV_FP8_TY=kv_fp8_type,
         )
 
     if disable_buffer_ops:
@@ -1810,6 +1825,7 @@ def _fused_gather_attn_dsv4_splitk_kernel(
     HAS_TOPK_LENGTH: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    KV_FP8_TY: tl.constexpr,
 ):
     """Split-K fused gather+dequant+attention kernel for DSV4."""
     LOG2E: tl.constexpr = 1.4426950408889634
@@ -1960,6 +1976,7 @@ def _fused_gather_attn_dsv4_splitk_kernel(
                     LOG2E,
                     BLOCK_H,
                     BLOCK_N,
+                    KV_FP8_TY,
                 )
             )
 
@@ -2647,6 +2664,7 @@ def fused_gather_attn_decode_dsv4_dual_scope_low_overhead(
     device = q.device
 
     # Prepare main KV cache
+    kv_fp8_type = _kv_fp8_type(kv_cache_main.device.index)
     kv_uint8_main = kv_cache_main.view(torch.uint8)
     num_blocks_main = kv_cache_main.shape[0]
     stride_kv_block_main = kv_uint8_main.stride(0)
@@ -2772,6 +2790,7 @@ def fused_gather_attn_decode_dsv4_dual_scope_low_overhead(
                 stride_plse[2],
                 HAS_TOPK_LENGTH_MAIN=topk_length_main is not None,
                 HAS_TOPK_LENGTH_EXTRA=topk_length_extra is not None,
+                KV_FP8_TY=kv_fp8_type,
             )
     else:
         _fused_gather_attn_dsv4_dual_scope_splitk_kernel[grid_splitk](
@@ -2814,6 +2833,7 @@ def fused_gather_attn_decode_dsv4_dual_scope_low_overhead(
             stride_plse[2],
             HAS_TOPK_LENGTH_MAIN=topk_length_main is not None,
             HAS_TOPK_LENGTH_EXTRA=topk_length_extra is not None,
+            KV_FP8_TY=kv_fp8_type,
         )
 
     # Run combine kernel

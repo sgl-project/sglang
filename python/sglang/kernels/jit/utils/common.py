@@ -160,9 +160,9 @@ def _detect_rocm_gcn_arch_name(device: int | None) -> str:
     return targets[0]
 
 
-def rocm_uses_fp8_fnuz() -> bool:
+def rocm_uses_fp8_fnuz(device: int | None = None) -> bool:
     """The FP8 storage format shared by HIP JIT writers and runtime readers."""
-    return rocm_gcn_arch_name().split(":", 1)[0] in ("gfx940", "gfx941", "gfx942")
+    return rocm_gcn_arch_name(device).split(":", 1)[0] in ("gfx940", "gfx941", "gfx942")
 
 
 def _rocminfo_gpu_targets(output: str) -> List[str]:

@@ -3,7 +3,6 @@
 import subprocess
 import unittest
 from contextlib import ExitStack, contextmanager
-from importlib import reload
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -188,51 +187,48 @@ class TestRecoveredFp8Format(CustomTestCase):
         )
         from sglang.kernels.ops.quantization import fp8_kernel
 
-        try:
-            for target, dtype, triton_dtype, expected_flag in (
-                (
-                    "gfx942:sramecc+:xnack-",
-                    torch.float8_e4m3fnuz,
-                    tl.float8e4b8,
-                    "FNUZ",
+        for target, dtype, triton_dtype, expected_flag in (
+            (
+                "gfx942:sramecc+:xnack-",
+                torch.float8_e4m3fnuz,
+                tl.float8e4b8,
+                "FNUZ",
+            ),
+            ("gfx950", torch.float8_e4m3fn, tl.float8e4nv, "E4M3"),
+        ):
+            with (
+                self.subTest(target=target),
+                patch.object(common, "_ROCM_GCN_ARCH", None),
+                patch.object(torch.cuda, "current_device", return_value=3),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(gcnArchName=""),
                 ),
-                ("gfx950", torch.float8_e4m3fn, tl.float8e4nv, "E4M3"),
+                patch.object(
+                    common, "_triton_hip_arch", return_value=target
+                ) as triton_probe,
+                patch.object(common.subprocess, "check_output") as rocminfo,
+                patch.object(arch, "is_hip_runtime", return_value=True),
+                patch.object(toolchain, "is_hip_runtime", return_value=True),
+                patch.object(fp8_kernel, "_is_hip", True),
             ):
-                with (
-                    self.subTest(target=target),
-                    patch.object(common, "_ROCM_GCN_ARCH", None),
-                    patch.object(torch.cuda, "current_device", return_value=3),
-                    patch.object(
-                        torch.cuda,
-                        "get_device_properties",
-                        return_value=SimpleNamespace(gcnArchName=""),
-                    ),
-                    patch.object(
-                        common, "_triton_hip_arch", return_value=target
-                    ) as triton_probe,
-                    patch.object(common.subprocess, "check_output") as rocminfo,
-                    patch.object(arch, "is_hip_runtime", return_value=True),
-                    patch.object(toolchain, "is_hip_runtime", return_value=True),
-                    patch.object(fp8_kernel, "_is_hip", True),
-                ):
-                    self.assertIn(
-                        f"-DHIP_FP8_TYPE_{expected_flag}=1",
-                        arch.get_default_target_flags(),
-                    )
-                    self.assertEqual(toolchain.gpu_arch_name(), target)
-                    reload(dequant_k_cache)
-                    reload(sparse_decode)
-                    self.assertEqual(dequant_k_cache.fp8_dtype, dtype)
-                    self.assertEqual(sparse_decode._KV_FP8_TY, triton_dtype)
-                    encoded_one = torch.tensor([1.0]).to(dtype).view(torch.uint8)
-                    self.assertEqual(
-                        encoded_one.view(dequant_k_cache.fp8_dtype).float().item(), 1.0
-                    )
-                    triton_probe.assert_called_once_with(3)
-                    rocminfo.assert_not_called()
-        finally:
-            reload(dequant_k_cache)
-            reload(sparse_decode)
+                self.assertIn(
+                    f"-DHIP_FP8_TYPE_{expected_flag}=1",
+                    arch.get_default_target_flags(),
+                )
+                self.assertEqual(toolchain.gpu_arch_name(), target)
+                self.assertEqual(dequant_k_cache.fp8_dtype_for_device(3), dtype)
+                self.assertEqual(sparse_decode._kv_fp8_type(3), triton_dtype)
+                encoded_one = torch.tensor([1.0]).to(dtype).view(torch.uint8)
+                self.assertEqual(
+                    encoded_one.view(dequant_k_cache.fp8_dtype_for_device(3))
+                    .float()
+                    .item(),
+                    1.0,
+                )
+                triton_probe.assert_called_once_with(3)
+                rocminfo.assert_not_called()
 
     def test_target_cache_is_keyed_by_assigned_device(self):
         with (

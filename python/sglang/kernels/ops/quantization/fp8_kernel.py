@@ -122,8 +122,13 @@ if _is_musa:
 logger = logging.getLogger(__name__)
 
 
-def is_fp8_fnuz() -> bool:
-    return _is_hip and rocm_uses_fp8_fnuz()
+def is_fp8_fnuz(device: Optional[int] = None) -> bool:
+    return _is_hip and rocm_uses_fp8_fnuz(device)
+
+
+def fp8_dtype_for_device(device: Optional[int] = None) -> torch.dtype:
+    """The cache storage format on a process-local GPU ordinal."""
+    return torch.float8_e4m3fnuz if is_fp8_fnuz(device) else torch.float8_e4m3fn
 
 
 if is_fp8_fnuz():
