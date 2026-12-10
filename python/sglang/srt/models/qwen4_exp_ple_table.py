@@ -23,6 +23,12 @@ rows straight from a host pointer. Two backends provide that pointer:
     page-cache folios and the table would otherwise creep towards full
     residency (see ``PleFileRssTrimmer``).
 
+``shared``
+    One page-locked table per node for several single-GPU servers that open it
+    by the same name, so the node holds the table once and only the server that
+    created it is charged for it. The memory is a file on a private huge-page
+    tmpfs, handed between servers as a file descriptor (see ``PleSharedTable``).
+
 This module has no Triton or CUDA-kernel imports so that its allocator and
 prefetcher can be unit-tested on CPU.
 """
@@ -31,12 +37,20 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import fcntl
+import hashlib
+import json
 import logging
+import mmap
 import os
 import re
+import socket
+import subprocess
+import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 import torch
 
@@ -48,7 +62,41 @@ _LIBC: Optional[ctypes.CDLL] = None
 _SMAPS_HEADER = re.compile(r"^([0-9a-f]+)-([0-9a-f]+) ")
 _SMAPS_RSS = re.compile(r"^Rss:\s+(\d+) kB")
 
-PLE_OFFLOAD_BACKENDS = ("pinned", "file")
+PLE_OFFLOAD_BACKENDS = ("pinned", "file", "shared")
+PLE_SHARED_DIR = "/dev/shm"
+PLE_SHARED_ROLES = ("auto", "creator", "attacher")
+# How long an attacher waits for the creator to allocate and then fill the node's table.
+PLE_SHARED_WAIT_S = 1800.0
+PLE_SHARED_CHECKSUM_CHUNK_BYTES = 1 << 30
+# An attacher checks a sample of chunks instead of the whole table: a full read from the
+# far socket is slow and leaves the mapping's page-table entries to be faulted back by the GPU.
+PLE_SHARED_SAMPLE_CHUNKS = 64
+PLE_SHARED_SAMPLE_CHUNK_BYTES = 16 << 20
+# Page-table entries of the table went away while the node's servers loaded at once
+# (mlock does not keep them); a thread puts back whatever is missing.
+PLE_SHARED_REMAP_S = 10.0
+_MADV_POPULATE_WRITE = 23
+_MPOL_BIND = 2
+_THP_SYSFS = "/sys/kernel/mm/transparent_hugepage"
+# Runs as `python -S -c`: unshare(CLONE_NEWUSER) needs a single-threaded process. In its own
+# user and mount namespace it may mount a tmpfs with huge pages, which shmem_enabled=never
+# denies to /dev/shm and memfd; the file outlives the mount through its fd.
+_HUGE_TMPFS_HELPER = r"""
+import ctypes, os, socket, sys
+sock, size = socket.socket(fileno=int(sys.argv[1])), int(sys.argv[2])
+uid, gid = os.getuid(), os.getgid()
+os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS)
+for name, text in (("setgroups", "deny"), ("uid_map", f"0 {uid} 1"), ("gid_map", f"0 {gid} 1")):
+    with open(f"/proc/self/{name}", "w") as f:
+        f.write(text)
+libc = ctypes.CDLL(None, use_errno=True)
+opts = f"huge=always,size={size + (1 << 30)},mode=0700"
+if libc.mount(b"tmpfs", b"/tmp", b"tmpfs", 0, opts.encode()):
+    raise OSError(ctypes.get_errno(), "mount -t tmpfs -o huge=always")
+fd = os.open("/tmp/ple-table", os.O_RDWR | os.O_CREAT, 0o600)
+os.ftruncate(fd, size)
+socket.send_fds(sock, [b"ple"], [fd])
+"""
 
 # cudaDeviceAttr enum values (cuda_runtime_api.h).
 _CUDA_DEV_ATTR_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES = 100
@@ -235,12 +283,496 @@ class PleFileRssTrimmer:
         self._stop.set()
 
 
+class PleSharedTable:
+    """One PLE table per node for several single-GPU servers, charged to the one that creates it.
+
+    The first opener takes the exclusive flock on ``<path>.lock`` and keeps it: it is the
+    creator. It takes the memory from a private huge-page tmpfs (or, with a warning, a memfd on
+    base pages), binds it to its NUMA node, faults and registers all of it, and hands the file
+    descriptor to every other server over an abstract unix socket. The weight loader fills it and
+    ``finish_load`` publishes ``<path>.json`` (identity, checksum, sample digest). Every other
+    opener attaches: it maps the descriptor, the loader skips the copy, and ``finish_load``
+    checks the publication and a sample of the bytes.
+
+    No file holds the table: its memory goes with the last server that maps it. A server that
+    starts after the creator exited becomes the creator of a new table.
+
+    ``role`` (``--ple-offload-shared-role``) fixes the role instead: an attacher never takes
+    the lock and waits for a creator to appear; a creator refuses to start next to a live one.
+
+    ``shape=None`` (attachers only) takes the size from the creator's descriptor: a flat uint8
+    table whose layout the creator publishes in ``extra`` (the compressed PLE table).
+    """
+
+    def __init__(
+        self,
+        path: str,
+        shape: Optional[Sequence[int]],
+        dtype: torch.dtype,
+        tag: Optional[str] = None,
+        register: Optional[Callable[[int, int], None]] = None,
+        wait_s: Optional[float] = None,
+        role: Optional[str] = None,
+    ) -> None:
+        self.path = path
+        self._set_shape(shape, dtype, tag)
+        # Creator: published with the table; attacher: the creator's publication (finish_load).
+        self.extra: dict = {}
+        self.meta: Optional[dict] = None
+        self._register = register or _cuda_host_register
+        self._wait_s = float(PLE_SHARED_WAIT_S if wait_s is None else wait_s)
+        # Abstract socket names live in the network namespace, which a job's Slurm steps share.
+        self._address = "\0sglang-ple-" + hashlib.sha256(path.encode()).hexdigest()[:32]
+        self.role = "auto" if role is None else role
+        if self.role not in PLE_SHARED_ROLES:
+            raise ValueError(
+                f"PLE table: shared role {self.role!r}: expected auto, creator or attacher"
+            )
+        if shape is None and self.role != "attacher":
+            raise ValueError("PLE table: only an attacher may take the size from the creator")
+        self._lock_fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.creator = False
+        if self.role != "attacher":
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.creator = True
+            except BlockingIOError:
+                if self.role == "creator":
+                    raise RuntimeError(
+                        f"PLE table: a live server already created {path}; "
+                        "--ple-offload-shared-role creator allows one creator per node"
+                    ) from None
+        t0 = time.monotonic()
+        if self.creator:
+            if os.path.exists(path + ".json"):
+                os.unlink(path + ".json")
+            before = _shmem_folio_counts()
+            self._fd, self.backing = _ple_shared_memory_fd(self.nbytes)
+            self._map()
+            self.resident_at_map = _resident_pages(self.bytes.data_ptr(), self.nbytes)
+            # Before the first touch, so no attacher's access can place a page elsewhere.
+            self.node = _bind_to_preferred_node(self.bytes.data_ptr(), self.nbytes)
+            _mlock(self.bytes.data_ptr(), self.nbytes)
+            self._register(self.bytes.data_ptr(), self.nbytes)
+            after = _shmem_folio_counts()
+            self.folios = {
+                k: after[k] - before.get(k, 0)
+                for k in after
+                if after[k] != before.get(k, 0)
+            }
+            self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._listener.bind(self._address)
+            self._listener.listen()
+            threading.Thread(
+                target=self._hand_out_fd, name="ple-shared-fd", daemon=True
+            ).start()
+        else:
+            self._fd = self._receive_fd(time.monotonic() + self._wait_s)
+            size = os.fstat(self._fd).st_size
+            if shape is None:
+                self._set_shape((size,), dtype, tag)
+            if size != self.nbytes:
+                raise ValueError(
+                    f"PLE table: {path} holds {size} bytes, this server's table is "
+                    f"{self.nbytes} ({self.ident})"
+                )
+            self._map()
+            self.resident_at_map = _resident_pages(self.bytes.data_ptr(), self.nbytes)
+            _mlock(self.bytes.data_ptr(), self.nbytes)
+            self._register(self.bytes.data_ptr(), self.nbytes)
+            self.node = self.backing = self.folios = None
+        st = os.fstat(self._fd)
+        self.inode = [st.st_dev, st.st_ino]
+        self.table = self.bytes.view(dtype).view(*self.ident["shape"])
+        if self.creator:
+            logger.info(
+                "PLE table: shared %s as creator (role %s; %s, NUMA node %s, shmem folios %s, "
+                "%.1f GiB %s, ready in %.1f s)",
+                path,
+                self.role,
+                self.backing,
+                self.node,
+                self.folios,
+                self.nbytes / 2**30,
+                dtype,
+                time.monotonic() - t0,
+            )
+        else:
+            logger.info(
+                "PLE table: shared %s as attacher (role %s; inode %s, %.1f GiB %s, mapped in %.1f s)",
+                path,
+                self.role,
+                self.inode,
+                self.nbytes / 2**30,
+                dtype,
+                time.monotonic() - t0,
+            )
+
+    def _set_shape(self, shape, dtype: torch.dtype, tag: Optional[str]) -> None:
+        if shape is None:
+            self.nbytes = self._pages = None
+            self.ident = {"dtype": str(dtype), "tag": tag}
+            return
+        numel = 1
+        for d in shape:
+            numel *= int(d)
+        self.nbytes = numel * torch.empty(0, dtype=dtype).element_size()
+        self._pages = -(-self.nbytes // mmap.PAGESIZE)
+        self.ident = {
+            "shape": [int(d) for d in shape],
+            "dtype": str(dtype),
+            "nbytes": self.nbytes,
+            "tag": tag,
+        }
+
+    def _map(self) -> None:
+        self._mm = mmap.mmap(
+            self._fd,
+            self.nbytes,
+            flags=mmap.MAP_SHARED,
+            prot=mmap.PROT_READ | mmap.PROT_WRITE,
+        )
+        self.bytes = torch.frombuffer(self._mm, dtype=torch.uint8)
+
+    def _hand_out_fd(self) -> None:
+        while True:
+            conn, _ = self._listener.accept()
+            with conn:
+                socket.send_fds(conn, [b"ple"], [self._fd])
+
+    def _receive_fd(self, deadline: float) -> int:
+        while True:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                try:
+                    conn.connect(self._address)
+                except ConnectionRefusedError:
+                    if self.role != "attacher":
+                        self._wait_for_creator(deadline, "allocated")
+                        continue
+                    # A free lock only means the creator has not started yet.
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(
+                            f"PLE table: no creator handed out {self.path} within "
+                            f"{self._wait_s:.0f} s (--ple-offload-shared-role attacher)"
+                        ) from None
+                    time.sleep(0.2)
+                    continue
+                return socket.recv_fds(conn, 16, 1)[1][0]
+
+    def _wait_for_creator(self, deadline: float, what: str) -> None:
+        """One poll while the creator works; raises once it has exited or time is up."""
+        try:
+            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"PLE table: {self.path} not {what} after {self._wait_s:.0f} s"
+                )
+            time.sleep(0.2)
+            return
+        raise RuntimeError(
+            f"PLE table: the server that created {self.path} exited before the table "
+            f"was {what}; restart the node's servers"
+        )
+
+    def finish_load(self) -> None:
+        """Publish (creator) or check (attacher) the table, then keep all of it mapped."""
+        self._publish_or_check()
+        t0 = time.monotonic()
+        missing = self.remap()
+        logger.info(
+            "PLE table: %d of %d pages of %s were unmapped at the end of load, "
+            "mapped again in %.2f s; re-checked every %.0f s",
+            missing,
+            self._pages,
+            self.path,
+            time.monotonic() - t0,
+            PLE_SHARED_REMAP_S,
+        )
+        threading.Thread(
+            target=self._keep_mapped, name="ple-shared-remap", daemon=True
+        ).start()
+
+    def remap(self) -> int:
+        """Map the pages whose page-table entries the kernel dropped; returns how many.
+
+        The GPU reads the table through the CPU page tables, so an unmapped page costs a
+        fault on every gather that lands on it.
+        """
+        with open("/proc/self/pagemap", "rb") as f:
+            f.seek(self.bytes.data_ptr() // mmap.PAGESIZE * 8)
+            entries = torch.frombuffer(
+                bytearray(f.read(self._pages * 8)), dtype=torch.int64
+            )
+        # Bit 63 (present) makes the entry negative.
+        missing = int((entries >= 0).sum())
+        if missing and not _madvise(
+            self.bytes.data_ptr(), self.nbytes, _MADV_POPULATE_WRITE
+        ):
+            raise OSError(
+                ctypes.get_errno(), "madvise(MADV_POPULATE_WRITE) on the PLE table"
+            )
+        return missing
+
+    def _keep_mapped(self) -> None:
+        # An attacher keeps the table mapped through its own fd, so the creator's exit frees nothing;
+        # warn once and re-check the bytes against the published checksum.
+        creator_pid = (self.meta or {}).get("pid") if not self.creator else None
+        watch = creator_pid is not None and os.path.exists(f"/proc/{creator_pid}")
+        while True:
+            time.sleep(PLE_SHARED_REMAP_S)
+            if watch and not os.path.exists(f"/proc/{creator_pid}"):
+                watch = False
+                t0 = time.monotonic()
+                ok = ple_table_checksum(self.bytes) == self.meta["checksum"]
+                logger.warning(
+                    "PLE table: creator pid %d of %s exited; this attacher still maps the table (its "
+                    "memory stays charged to the creator's cgroup); full checksum %s in %.1f s. A "
+                    "restarted creator would build a second table; restart the node's servers together.",
+                    creator_pid, self.path, "OK" if ok else "MISMATCH", time.monotonic() - t0,
+                )
+                if not ok:
+                    os._exit(70)  # a daemon thread cannot raise into the server; bad reads must not go on
+            missing = self.remap()
+            if missing:
+                logger.warning(
+                    "PLE table: %d of %d pages of %s had lost their page-table entries; "
+                    "mapped them again",
+                    missing,
+                    self._pages,
+                    self.path,
+                )
+
+    def _publish_or_check(self) -> None:
+        t0 = time.monotonic()
+        meta_path = self.path + ".json"
+        if self.creator:
+            checksum = ple_table_checksum(self.bytes)
+            meta = dict(
+                self.ident,
+                checksum=checksum,
+                sample=ple_table_sample_digest(self.bytes, checksum),
+                inode=self.inode,
+                pid=os.getpid(),
+                node=self.node,
+                backing=self.backing,
+                folios=self.folios,
+                **self.extra,
+            )
+            tmp = f"{meta_path}.{os.getpid()}.tmp"
+            with open(tmp, "w") as f:
+                json.dump(meta, f)
+            os.rename(tmp, meta_path)
+            logger.info(
+                "PLE table: published shared %s (checksum %s, %.1f s)",
+                self.path,
+                checksum[:16],
+                time.monotonic() - t0,
+            )
+            return
+        deadline = t0 + self._wait_s
+        while not os.path.exists(meta_path):
+            self._wait_for_creator(deadline, "filled")
+        with open(meta_path) as f:
+            meta = json.load(f)
+        self.meta = meta
+        if meta["inode"] != self.inode:
+            raise RuntimeError(
+                f"PLE table: {self.path} was re-created while this server attached; "
+                "restart it"
+            )
+        mismatch = {
+            k: (meta.get(k), v) for k, v in self.ident.items() if meta.get(k) != v
+        }
+        if mismatch:
+            raise ValueError(
+                f"PLE table: {self.path} holds another table (published, ours): {mismatch}"
+            )
+        waited = time.monotonic() - t0
+        sample = ple_table_sample_digest(self.bytes, meta["checksum"])
+        if sample != meta["sample"]:
+            raise ValueError(
+                f"PLE table: {self.path} does not match its published checksum "
+                f"(sample {sample[:16]} != {meta['sample'][:16]})"
+            )
+        logger.info(
+            "PLE table: attached to shared %s (created by pid %d: %s, NUMA node %s, "
+            "shmem folios %s; checksum %s; waited %.1f s, sampled in %.1f s)",
+            self.path,
+            meta["pid"],
+            meta["backing"],
+            meta["node"],
+            meta["folios"],
+            meta["checksum"][:16],
+            waited,
+            time.monotonic() - t0 - waited,
+        )
+
+
+def ple_table_checksum(data: torch.Tensor) -> str:
+    """sha256 over the wrapping int64 sums of 1 GiB slices of a uint8 tensor.
+
+    Runs at memory bandwidth on the torch threads; it catches a partly filled, stale or
+    overwritten table, not a forged one.
+    """
+    return _chunk_sums_digest(
+        data,
+        range(0, data.numel(), PLE_SHARED_CHECKSUM_CHUNK_BYTES),
+        PLE_SHARED_CHECKSUM_CHUNK_BYTES,
+    )
+
+
+def ple_table_sample_digest(data: torch.Tensor, seed: str) -> str:
+    """``ple_table_checksum`` over a sample of 16 MiB chunks at offsets drawn from ``seed``."""
+    step = PLE_SHARED_SAMPLE_CHUNK_BYTES
+    chunks = max(1, data.numel() // step)
+    offsets = sorted(
+        {
+            int.from_bytes(
+                hashlib.sha256(f"{seed}:{i}".encode()).digest()[:8], "little"
+            )
+            % chunks
+            * step
+            for i in range(PLE_SHARED_SAMPLE_CHUNKS)
+        }
+    )
+    return _chunk_sums_digest(data, offsets, step)
+
+
+def _chunk_sums_digest(data: torch.Tensor, offsets, step: int) -> str:
+    h = hashlib.sha256()
+    for off in offsets:
+        part = data[off : off + step]
+        words = part.numel() // 8
+        total = int(part[: words * 8].view(torch.int64).sum())
+        h.update(total.to_bytes(8, "little", signed=True))
+        h.update(part[words * 8 :].numpy().tobytes())
+    return h.hexdigest()
+
+
+def _ple_shared_memory_fd(nbytes: int) -> tuple[int, str]:
+    """A file of ``nbytes`` on a private huge-page tmpfs, else a memfd on base pages."""
+    parent, child = socket.socketpair()
+    with parent, child:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                _HUGE_TMPFS_HELPER,
+                str(child.fileno()),
+                str(nbytes),
+            ],
+            pass_fds=(child.fileno(),),
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            return socket.recv_fds(parent, 16, 1)[1][0], "tmpfs huge=always"
+    logger.warning(
+        "PLE table: no huge-page tmpfs for the shared table (%s); falling back to a memfd "
+        "on %d KiB pages, where PLE gathers are bound by address translation",
+        (proc.stderr.strip().splitlines() or ["rc %d" % proc.returncode])[-1],
+        mmap.PAGESIZE >> 10,
+    )
+    fd = os.memfd_create("sglang-ple", 0)
+    os.ftruncate(fd, nbytes)
+    return fd, "memfd"
+
+
+def _gpu_numa_node() -> Optional[int]:
+    """NUMA node of the current CUDA device (sysfs), None if unknown."""
+    try:
+        p = torch.cuda.get_device_properties(torch.cuda.current_device())
+        bus = f"{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0"
+        with open(f"/sys/bus/pci/devices/{bus}/numa_node") as f:
+            node = int(f.read())
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        return None
+    return node if node >= 0 else None
+
+
+def _bind_to_preferred_node(ptr: int, nbytes: int) -> Optional[int]:
+    """mbind(MPOL_BIND) the range to the NUMA node of this process's GPU, else its preferred node
+    (libnuma answers 0 when no policy is set), else the node it runs on; None without libnuma."""
+    from sglang.srt.utils.numa_utils import get_libnuma
+
+    libnuma = get_libnuma()
+    if libnuma is None or libnuma.numa_available() < 0:
+        logger.warning("PLE table: no libnuma; the shared table is not bound to a node")
+        return None
+    node = _gpu_numa_node()
+    if node is None:
+        node = int(libnuma.numa_preferred())
+    if node < 0:
+        node = int(libnuma.numa_node_of_cpu(_libc().sched_getcpu()))
+    mask = (ctypes.c_ulong * (node // 64 + 1))()
+    mask[node // 64] = 1 << (node % 64)
+    libnuma.mbind.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_uint,
+    ]
+    if libnuma.mbind(ptr, nbytes, _MPOL_BIND, mask, len(mask) * 64 + 1, 0):
+        raise OSError(f"mbind of the PLE table to NUMA node {node} failed")
+    return node
+
+
+def _mlock(ptr: int, nbytes: int) -> None:
+    """The GPU translates through this process's page tables, which must stay filled;
+    unlocked, a far-socket pass over the table unmaps many of the creator's entries."""
+    if _libc().mlock(ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes)):
+        raise OSError(
+            ctypes.get_errno(), "mlock of the shared PLE table (RLIMIT_MEMLOCK?)"
+        )
+
+
+def _resident_pages(ptr: int, nbytes: int) -> tuple[int, int]:
+    """(resident, total) base pages of a fresh mapping per mincore(2) (an attacher maps
+    pages its creator filled)."""
+    pages = -(-nbytes // mmap.PAGESIZE)
+    vec = (ctypes.c_ubyte * pages)()
+    if _libc().mincore(ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), vec):
+        return -1, pages
+    return sum(v & 1 for v in vec), pages
+
+
+def _shmem_folio_counts() -> dict:
+    """Node-wide shmem folios allocated so far, by size (the THP sysfs counters)."""
+    out = {}
+    if os.path.isdir(_THP_SYSFS):
+        for sz in os.listdir(_THP_SYSFS):
+            stat = os.path.join(_THP_SYSFS, sz, "stats", "shmem_alloc")
+            if os.path.exists(stat):
+                with open(stat) as f:
+                    out[sz.removeprefix("hugepages-")] = int(f.read())
+    return out
+
+
+def _cuda_host_register(ptr: int, nbytes: int) -> None:
+    rc = int(torch.cuda.cudart().cudaHostRegister(ptr, nbytes, 0))
+    if rc != 0:
+        raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {rc}")
+
+
+def default_ple_shared_name(model_path: str) -> str:
+    """Per Slurm job and checkpoint, so tables of other jobs or models never match."""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(model_path).rstrip("/")).strip("_")
+    run = os.environ.get("SLURM_JOB_ID", "nojob")
+    return f"sglang-ple-{run}-{safe or 'model'}"
+
+
 def allocate_ple_host_table(
     shape: Sequence[int],
     dtype: torch.dtype,
     backend: str = "pinned",
     table_dir: Optional[str] = None,
     tag: Optional[str] = None,
+    shared_name: Optional[str] = None,
+    shared_role: str = "auto",
 ) -> torch.Tensor:
     """Return a host tensor of ``shape``/``dtype`` for the PLE table.
 
@@ -248,6 +780,11 @@ def allocate_ple_host_table(
     (the server defaults it to ``$SGLANG_CACHE_DIR/ple/<model path>``): the
     file name only encodes shape, dtype and ``tag``, and every boot rewrites
     the whole table through the weight loader.
+
+    For the shared backend the servers that pass the same ``shared_name`` (the
+    server defaults it per Slurm job and checkpoint) share one table, whose lock
+    and publication files live in ``table_dir`` (default ``/dev/shm``); the tensor carries its
+    ``PleSharedTable`` as ``_sglang_ple_shared``.
     """
     if backend not in PLE_OFFLOAD_BACKENDS:
         raise ValueError(
@@ -259,6 +796,15 @@ def allocate_ple_host_table(
             if table is not None:
                 return table
         return torch.empty(tuple(shape), dtype=dtype, device="cpu", pin_memory=True)
+    if backend == "shared":
+        name = ple_table_file_name(shape, dtype, tag)
+        if shared_name:
+            name = f"{shared_name}-{name}"
+        shared = PleSharedTable(
+            os.path.join(table_dir or PLE_SHARED_DIR, name), shape, dtype, tag, role=shared_role
+        )
+        shared.table._sglang_ple_shared = shared
+        return shared.table
 
     numel = 1
     for d in shape:

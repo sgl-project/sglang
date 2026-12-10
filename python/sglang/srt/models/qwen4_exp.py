@@ -899,6 +899,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 ngram_embedding,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
                 table_dir=getattr(config, "ple_offload_dir", None),
+                shared_name=getattr(config, "ple_offload_shared_name", None),
+                shared_role=getattr(config, "ple_offload_shared_role", "auto"),
             )
         self.ngram_embedding = ngram_embedding
 
@@ -1185,6 +1187,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         *,
         backend: str = "pinned",
         table_dir: Optional[str] = None,
+        shared_name: Optional[str] = None,
+        shared_role: str = "auto",
     ) -> None:
         nn.Module.__init__(self)
         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
@@ -1207,17 +1211,34 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.quant_method = None
 
         source_weight = embedding.weight
-        host_table = allocate_ple_host_table(
-            shape=source_weight.shape,
-            dtype=source_weight.dtype,
-            backend=backend,
-            table_dir=table_dir,
-            # Each TP rank holds a different vocabulary shard of the same shape.
-            tag=(
-                f"rows{self.shard_indices.org_vocab_start_index}"
-                f"-{self.shard_indices.org_vocab_end_index}"
-            ),
+        tag = (
+            f"rows{self.shard_indices.org_vocab_start_index}"
+            f"-{self.shard_indices.org_vocab_end_index}"
         )
+        # SGLANG_PLE_COMPRESS + shared backend: the node shares the compressed table, built by
+        # qwen4_exp_ple_codec after loading. The creator loads a private table and compresses it
+        # into the shared one; an attacher loads nothing (a 0-row stub) and maps it.
+        self._ple_share = _ple_codec.shared_plan(
+            backend, source_weight.shape, source_weight.dtype, tag, table_dir, shared_name, shared_role
+        )
+        if self._ple_share is not None and not self._ple_share.creator:
+            host_table = torch.empty(
+                (0, source_weight.shape[1]), dtype=source_weight.dtype, device="cpu"
+            )
+        else:
+            host_table = allocate_ple_host_table(
+                shape=source_weight.shape,
+                dtype=source_weight.dtype,
+                backend="pinned" if self._ple_share is not None else backend,
+                table_dir=table_dir,
+                # Each TP rank holds a different vocabulary shard of the same shape.
+                tag=tag,
+                shared_name=shared_name,
+                shared_role=shared_role,
+            )
+        # Shared backend only: an attaching server skips the copy and checks the
+        # creator's table once loading ends.
+        self._shared_table = getattr(host_table, "_sglang_ple_shared", None)
         # Only the file backend has anything to prefetch (rows live on storage).
         self._file_prefetcher = make_ple_file_prefetcher(host_table)
         # ... and only it needs its resident set bounded: a fault maps a whole
@@ -3239,7 +3260,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             shard_start = shard_idx * shard_size
             actual_rows = loaded_weight.shape[0]
             shard_end = shard_start + actual_rows
-            copy_ple_rows_to_tp_embedding(emb, loaded_weight, shard_start, shard_end)
+            shared = getattr(emb, "_shared_table", None)
+            share = getattr(emb, "_ple_share", None)
+            if (shared is None or shared.creator) and (share is None or share.creator):
+                copy_ple_rows_to_tp_embedding(emb, loaded_weight, shard_start, shard_end)
             loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
             return True
 
@@ -3439,6 +3463,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
         loaded_params.update(loaded_buffers)
         loaded_params.update(loaded_shard_params)
+        for ple_mod in ple_modules.values():
+            shared = getattr(ple_mod.ngram_embedding, "_shared_table", None)
+            if shared is not None:
+                shared.finish_load()
 
         if skipped_visual_count > 0:
             logger.info(

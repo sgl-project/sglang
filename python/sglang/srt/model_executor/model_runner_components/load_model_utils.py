@@ -285,6 +285,18 @@ def load_model_with_memory_saver(
             model_config.hf_text_config.ple_offload_backend = (
                 get_exec().offload.ple_offload_backend
             )
+            if get_exec().offload.ple_offload_backend == "shared":
+                from sglang.srt.models.qwen4_exp_ple_table import (
+                    default_ple_shared_name,
+                )
+
+                model_config.hf_text_config.ple_offload_shared_name = (
+                    get_exec().offload.ple_offload_shared_name
+                    or default_ple_shared_name(get_model().model_path)
+                )
+                model_config.hf_text_config.ple_offload_shared_role = (
+                    get_exec().offload.ple_offload_shared_role
+                )
             if get_exec().offload.ple_offload_backend != "file":
                 model_config.hf_text_config.ple_offload_dir = (
                     get_exec().offload.ple_offload_dir

@@ -11,10 +11,16 @@ The table is compressed once after the weights are loaded (GPU passes over the p
 fit, encode, then a full-table check that the production gather returns every row bit-identical to the
 checkpoint), and the uncompressed table is unregistered and freed before the HiCache host pools are sized.
 The code is a deterministic function of the weights; nothing is cached across servers.
+
+With ``--ple-offload-backend shared`` the node shares the *compressed* table (``SharedCodecPlan``):
+the creator loads a private table, compresses it into a ``PleSharedTable`` on a huge-page tmpfs and
+publishes the code lengths with it; an attacher loads no PLE rows, maps the published table, rebuilds the
+decode table from the code lengths and checks a gather digest against the creator's.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import time
@@ -228,6 +234,7 @@ class PleCompressedTable:
     rows: int
     n_spill: int
     stats: dict = field(default_factory=dict)
+    code_lens: Optional[list] = None
 
     @property
     def nbytes(self) -> int:
@@ -277,8 +284,12 @@ def compress_table(
     max_len: int = MAX_CODE_LEN,
     verify: bool = VERIFY,
     chunk_rows: int = CHUNK_ROWS,
+    alloc=None,
 ) -> PleCompressedTable:
-    """Compress a [rows, 160] one-byte host table (pinned) into a PleCompressedTable; ``table`` is not freed."""
+    """Compress a [rows, 160] one-byte host table (pinned) into a PleCompressedTable; ``table`` is not freed.
+
+    ``alloc(pairs, slot_words, spilled_pairs) -> (slots, spill)`` places the output (zero-filled, page-locked);
+    default: private pinned memory."""
     from sglang.kernels.ops.embeddings import qwen4_ple_codec as ops
 
     if table.dim() != 2 or table.shape[1] != ROW_BYTES or table.element_size() != 1:
@@ -321,8 +332,11 @@ def compress_table(
     spill_idx[spill_pos] = torch.arange(n_spill, dtype=torch.int32, device=device)
     t0 = tick("measure", t0)
 
-    slots = _alloc_pinned((npairs, slot_words), torch.int32)
-    spill = torch.zeros((max(n_spill, 1), 2, ROW_BYTES), dtype=torch.uint8, pin_memory=True)
+    if alloc is None:
+        slots = _alloc_pinned((npairs, slot_words), torch.int32)
+        spill = torch.zeros((max(n_spill, 1), 2, ROW_BYTES), dtype=torch.uint8, pin_memory=True)
+    else:
+        slots, spill = alloc(npairs, slot_words, n_spill)
     t0 = tick("alloc", t0)
     done_spill = 0
     for a, b, dev in chunks():
@@ -354,7 +368,8 @@ def compress_table(
         "entropy_bits_per_byte": round(_entropy_bits(counts_np), 4),
     }
     codec = PleCompressedTable(
-        slots=slots, spill=spill, lut=lut, lmax=max_len, rows=nrows, n_spill=n_spill, stats=stats
+        slots=slots, spill=spill, lut=lut, lmax=max_len, rows=nrows, n_spill=n_spill, stats=stats,
+        code_lens=[int(x) for x in lens],
     )
     stats["compressed_bytes"] = codec.nbytes
     stats["saved_gib"] = round((nrows * ROW_BYTES - codec.nbytes) / 2**30, 3)
@@ -399,12 +414,147 @@ def _release_host_table(table: torch.Tensor) -> None:
         _clear_cuda_last_error()
 
 
+# --------------------------------------------------------------------------------------------------------------
+# Shared compressed table (--ple-offload-backend shared)
+
+# Rows of the gather digest that an attacher must reproduce bit for bit (random, plus both ends of the table).
+PROBE_ROWS = 1 << 20
+
+
+def probe_digest(codec: PleCompressedTable, device: torch.device) -> str:
+    """sha256 of the per-row wrapping int64 sums of a fixed sample of decoded rows (bf16)."""
+    g = torch.Generator(device="cpu").manual_seed(20261201)
+    edge = min(codec.rows, 4096)
+    ids = torch.cat(
+        [
+            torch.randint(0, codec.rows, (PROBE_ROWS,), generator=g),
+            torch.arange(edge),
+            torch.arange(codec.rows - edge, codec.rows),
+        ]
+    ).to(device)
+    out = torch.empty((ids.numel(), ROW_BYTES), dtype=torch.bfloat16, device=device)
+    codec.gather(ids, out, 0, codec.rows)
+    sums = out.view(torch.int64).view(ids.numel(), -1).sum(dim=1)
+    return hashlib.sha256(sums.cpu().numpy().tobytes()).hexdigest()
+
+
+@dataclass
+class SharedCodecPlan:
+    """Where and as what this server shares the node's compressed PLE table."""
+
+    creator: bool
+    path: str
+    rows: int
+    table: Optional[object] = None  # PleSharedTable, once allocated (creator) or attached
+
+    def alloc(self, npairs: int, slot_words: int, n_spill: int):
+        """compress_table's allocator: slots and spill pool as views of one shared table."""
+        from sglang.srt.models.qwen4_exp_ple_table import PleSharedTable
+
+        slots_bytes = npairs * slot_words * 4
+        spill_pairs = max(n_spill, 1)
+        nbytes = slots_bytes + spill_pairs * 2 * ROW_BYTES
+        self.table = PleSharedTable(self.path, (nbytes,), torch.uint8, role="creator")
+        raw = self.table.bytes
+        slots = raw[:slots_bytes].view(torch.int32).view(npairs, slot_words)
+        spill = raw[slots_bytes:nbytes].view(spill_pairs, 2, ROW_BYTES)
+        return slots, spill
+
+    def publish(self, codec: PleCompressedTable, device: torch.device) -> None:
+        self.table.extra = dict(
+            codec=dict(
+                rows=codec.rows,
+                pairs=codec.slots.shape[0],
+                slot_words=codec.slots.shape[1],
+                n_spill=codec.n_spill,
+                lmax=codec.lmax,
+                code_lens=codec.code_lens,
+                stats={k: v for k, v in codec.stats.items() if k != "times_s"},
+            ),
+            probe=probe_digest(codec, device),
+        )
+        self.table.finish_load()
+
+    def attach(self, device: torch.device) -> PleCompressedTable:
+        from sglang.srt.models.qwen4_exp_ple_table import PleSharedTable
+
+        self.table = PleSharedTable(self.path, None, torch.uint8, role="attacher")
+        self.table.finish_load()  # waits for the creator's publication; checks identity and a byte sample
+        meta = self.table.meta
+        c = meta["codec"]
+        if c["rows"] != self.rows or c["slot_words"] * 4 != SLOT_BYTES:
+            raise ValueError(
+                f"SGLANG_PLE_COMPRESS: shared table {self.path} holds rows {c['rows']} / slot "
+                f"{c['slot_words'] * 4} B, this server expects {self.rows} / {SLOT_BYTES} B"
+            )
+        lens = np.asarray(c["code_lens"], dtype=np.uint8)
+        lut = torch.from_numpy(decode_lut(lens, canonical_codes(lens), c["lmax"]).view(np.int16)).to(device)
+        raw = self.table.bytes
+        slots_bytes = c["pairs"] * c["slot_words"] * 4
+        spill_pairs = max(c["n_spill"], 1)
+        codec = PleCompressedTable(
+            slots=raw[:slots_bytes].view(torch.int32).view(c["pairs"], c["slot_words"]),
+            spill=raw[slots_bytes : slots_bytes + spill_pairs * 2 * ROW_BYTES].view(spill_pairs, 2, ROW_BYTES),
+            lut=lut,
+            lmax=c["lmax"],
+            rows=c["rows"],
+            n_spill=c["n_spill"],
+            stats=dict(c["stats"]),
+            code_lens=c["code_lens"],
+        )
+        probe = probe_digest(codec, device)
+        if probe != meta["probe"]:
+            raise RuntimeError(
+                f"SGLANG_PLE_COMPRESS: shared table {self.path}: gather digest {probe[:16]} != the "
+                f"creator's {meta['probe'][:16]}"
+            )
+        return codec
+
+
+def shared_plan(backend, shape, dtype, tag, table_dir, shared_name, role="auto") -> Optional[SharedCodecPlan]:
+    """The shared compressed table's plan for one offloaded PLE embedding; None unless SGLANG_PLE_COMPRESS=1
+    with --ple-offload-backend shared. Needs an explicit --ple-offload-shared-role (creator or attacher):
+    the role decides at construction whether the server loads the table at all."""
+    if not ENABLED or backend != "shared":
+        return None
+    from sglang.srt.models import qwen4_exp_ple_table as ple_table
+
+    if role not in ("creator", "attacher"):
+        raise ValueError(
+            "SGLANG_PLE_COMPRESS with --ple-offload-backend shared needs --ple-offload-shared-role "
+            f"creator or attacher, got {role!r}"
+        )
+    name = ple_table.ple_table_file_name(shape, dtype, tag)
+    name = f"{name[: -len('.bin')]}_c6b-s{SLOT_BYTES}-l{MAX_CODE_LEN}.bin"
+    if shared_name:
+        name = f"{shared_name}-{name}"
+    return SharedCodecPlan(
+        creator=role == "creator",
+        path=os.path.join(table_dir or ple_table.PLE_SHARED_DIR, name),
+        rows=int(shape[0]),
+    )
+
+
 def compress_offloaded_tables(model: torch.nn.Module, embedding_cls: type) -> None:
     """Compress every pinned offloaded PLE table of ``model`` (no-op unless SGLANG_PLE_COMPRESS=1)."""
     if not ENABLED:
         return
     for name, module in model.named_modules():
         if not isinstance(module, embedding_cls) or getattr(module, "_ple_codec", None) is not None:
+            continue
+        share = getattr(module, "_ple_share", None)
+        if share is not None and not share.creator:
+            device = torch.device("cuda", torch.cuda.current_device())
+            t0 = time.perf_counter()
+            before = _process_memory()
+            module._ple_codec = share.attach(device)
+            codec = module._ple_codec
+            logger.info(
+                "SGLANG_PLE_COMPRESS: %s attached the shared compressed table %s (%.2f GiB, %d rows, "
+                "%d spilled pairs; gather digest matches the creator's) in %.1f s; process %s -> %s",
+                name, share.path, codec.nbytes / 2**30, codec.rows, codec.n_spill,
+                time.perf_counter() - t0, before, _process_memory(),
+            )
             continue
         weight = module.weight.data
         if weight.element_size() != 1 or weight.dim() != 2 or weight.shape[1] != ROW_BYTES or not weight.is_pinned():
@@ -416,8 +566,11 @@ def compress_offloaded_tables(model: torch.nn.Module, embedding_cls: type) -> No
         device = torch.device("cuda", torch.cuda.current_device())
         t0 = time.perf_counter()
         before = _process_memory()
-        codec = compress_table(weight, device)
+        codec = compress_table(weight, device, alloc=share.alloc if share is not None else None)
         torch.cuda.synchronize(device)
+        if share is not None:  # creator: publish before the private table goes
+            share.publish(codec, device)
+            logger.info("SGLANG_PLE_COMPRESS: %s published the shared compressed table %s", name, share.path)
         module._ple_codec = codec
         module.weight.data = weight.new_empty((0, weight.shape[1]))
         _release_host_table(weight)

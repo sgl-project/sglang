@@ -1137,8 +1137,12 @@ class ExecOffload(msgspec.Struct):
             "directly; use it on unified-memory devices (e.g. GB10 / DGX Spark) "
             "where pinned host memory comes out of the same pool as the model "
             "weights. Requires a device that reports "
-            "cudaDevAttrPageableMemoryAccessUsesHostPageTables.",
-            choices=["pinned", "file"],
+            "cudaDevAttrPageableMemoryAccessUsesHostPageTables. 'shared' keeps "
+            "one page-locked table per node for every single-GPU server started "
+            "with the same --ple-offload-shared-name (lock and publication files "
+            "under --ple-offload-dir, default /dev/shm): the creator fills it and "
+            "is charged for it, the others attach.",
+            choices=["pinned", "file", "shared"],
         ),
     ] = "pinned"
     ple_offload_dir: A[
@@ -1151,6 +1155,23 @@ class ExecOffload(msgspec.Struct):
             "local storage (NVMe).",
         ),
     ] = None
+    ple_offload_shared_name: A[
+        Optional[str],
+        Arg(
+            help="Name of the node's shared PLE table when --ple-offload-backend "
+            "is 'shared'. Defaults to sglang-ple-<SLURM_JOB_ID>-<model path>.",
+        ),
+    ] = None
+    ple_offload_shared_role: A[
+        str,
+        Arg(
+            help="Role of this server for --ple-offload-backend shared. 'auto': "
+            "whoever takes the node's lock first creates the table. 'creator' / "
+            "'attacher': fixed, for servers started together with different host "
+            "memory budgets (required with SGLANG_PLE_COMPRESS).",
+            choices=["auto", "creator", "attacher"],
+        ),
+    ] = "auto"
     engram_config: A[
         Optional[Dict[str, Any]],
         Arg(
