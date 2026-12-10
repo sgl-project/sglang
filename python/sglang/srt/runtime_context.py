@@ -673,6 +673,8 @@ class Resources(_FlagGroupBase):
     # State capturers (installed by their subsystems when capture is on).
     indexer_capturer: Any = None
     experts_capturer: Any = None
+    # Routed-experts forcing (state_capturer.routed_experts_forcing), when on.
+    routed_experts_forcing: Any = None
     # The shared TCPStore created during distributed initialization.
     tcp_store: Any = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.
@@ -724,6 +726,9 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
+        # This extend's held routes on the device (routed-experts forcing), read
+        # by select_experts; None in every graph-captured forward.
+        "routed_experts_forced": None,
     }
 
     # Read/written inside compiled graphs (vocab embedding, layer boundaries,
@@ -741,6 +746,7 @@ class ForwardFlags:
             "lora_batch_layout",
             "sp_active",
             "attn_tp_sequence_sharded",
+            "routed_experts_forced",
         }
     )
 

@@ -91,5 +91,63 @@ class TestMarlinLoRARunnerEpAlignment(CustomTestCase):
         self.assertEqual(self._aligned_num_experts(None), 2)
 
 
+class TestMarlinLoRARunnerActivation(CustomTestCase):
+    def test_activation_forwards_swiglu_limit_unless_gemm1_alpha_is_set(self):
+        quant_info = mock.Mock(
+            w13_qweight=torch.zeros(2, 1, 1),
+            w2_qweight=torch.zeros(2, 1, 1),
+            weight_bits=4,
+            expert_map=None,
+        )
+        dispatch_output = SimpleNamespace(
+            hidden_states=torch.zeros(2, 16),
+            topk_output=SimpleNamespace(
+                topk_weights=torch.ones(2, 2),
+                topk_ids=torch.zeros(2, 2, dtype=torch.int32),
+            ),
+        )
+        hooks = SimpleNamespace(after_gate_up=None, after_down=None)
+        with (
+            mock.patch("torch.cuda.get_device_capability", return_value=(9, 0)),
+            mock.patch.multiple(
+                runner_module,
+                create=True,
+                marlin_moe_use_atomic_add=lambda *_: False,
+                is_mxfp4_marlin_weights=lambda *_: True,
+                moe_align_block_size=lambda *_, **__: (None, None, None),
+                marlin_make_workspace=lambda *_, **__: None,
+                get_scalar_type=lambda *_: None,
+                moe_wna16_marlin_gemm=lambda _x, out, *_, **__: out,
+            ),
+            mock.patch.object(
+                runner_module,
+                "gated_marlin_activation",
+                create=True,
+                side_effect=RuntimeError("activation reached"),
+            ) as activation,
+        ):
+            for gemm1_alpha, gemm1_clamp_limit, swiglu_limit, expected in (
+                (None, None, 10.0, ("silu", None, 10.0)),
+                (1.702, 7.0, 10.0, ("silu", 1.702, 7.0)),
+            ):
+                with self.subTest(gemm1_alpha=gemm1_alpha):
+                    activation.reset_mock()
+                    config = SimpleNamespace(
+                        is_gated=True,
+                        routed_scaling_factor=None,
+                        num_experts=2,
+                        activation="silu",
+                        gemm1_alpha=gemm1_alpha,
+                        gemm1_clamp_limit=gemm1_clamp_limit,
+                        swiglu_limit=swiglu_limit,
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "activation reached"):
+                        MarlinLoraRunnerCore(config).run_from_dispatch(
+                            dispatch_output, quant_info, config, hooks=hooks
+                        )
+                    activation.assert_called_once()
+                    self.assertEqual(activation.call_args.args[:3], expected)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -322,6 +322,7 @@ class TestOutputRankHostCache(CustomTestCase):
         pp_size=1,
         stage_start_layer=0,
         stage_end_layer=None,
+        forcing=False,
     ):
         if stage_end_layer is None:
             stage_end_layer = self.NUM_LAYERS
@@ -350,7 +351,10 @@ class TestOutputRankHostCache(CustomTestCase):
                 re_mod,
                 "get_exec",
                 return_value=SimpleNamespace(
-                    features=SimpleNamespace(routed_experts_encoding="base64_int32")
+                    features=SimpleNamespace(
+                        routed_experts_encoding="base64_int32",
+                        enable_routed_experts_forcing=forcing,
+                    )
                 ),
             ),
             mock.patch.dict(
@@ -413,6 +417,20 @@ class TestOutputRankHostCache(CustomTestCase):
         self.assertIsNone(self._run_forward(other_rank, topk))
         with self.assertRaises(RuntimeError):
             self._read(other_rank)
+
+    def test_forcing_keeps_rows_on_every_rank(self):
+        """Routed-experts forcing admits, snapshots and commits session rows on
+        every TP rank, so a rank that sends no outputs keeps them too."""
+        topk = torch.randint(
+            0,
+            64,
+            (len(self.OUT_CACHE_LOC), self.NUM_LAYERS, self.K),
+            dtype=torch.int32,
+        )
+        other_rank = self._capturer(attn_tp_rank=1, forcing=True)
+        self.assertTrue(other_rank.has_host_cache)
+        self.assertIsNone(self._run_forward(other_rank, topk))
+        self.assertTrue(torch.equal(self._read(other_rank), topk[1:4]))
 
     def test_scattered_other_rank_only_joins_the_all_gather(self):
         """Under DeepEP every rank must join each layer's all-gather, or the
