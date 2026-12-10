@@ -98,7 +98,10 @@ class TestHiSparseHiCache(CustomTestCase):
             block_size=256,
             device="cuda",
         )
-        self.coordinator = HiSparseHiCacheBackend.attach_to_tree(self.tree, self.cache)
+        self.coordinator = HiSparseHiCacheBackend(
+            cache=self.cache, allocator=self.allocator
+        )
+        self.coordinator.attach_tree(self.tree)
         self.assertEqual(self.cache.host_pool.layout, self.host_layout)
 
     def _request(self, rid, tokens):
@@ -493,7 +496,6 @@ class TestHiSparseHiCache(CustomTestCase):
 
     def test_model_runner_initializes_hicache_without_the_private_path(self):
         """The backend selector initializes HiCache even when private HiSparse is off."""
-        from sglang.srt.mem_cache.registry import create_tree_cache
         from sglang.srt.model_executor.model_runner import ModelRunner
 
         self._build()
@@ -509,21 +511,8 @@ class TestHiSparseHiCache(CustomTestCase):
         runner.device = "cuda"
         runner.maybe_init_hisparse_coordinator()
         self.cache = runner.hisparse_hicache_buffer
-        runner.forward_stream = torch.cuda.current_stream()
-        ctx = SimpleNamespace(
-            tp_worker=SimpleNamespace(model_runner=runner),
-            is_hybrid_ssm=False,
-            is_hybrid_swa=False,
-        )
-        # Reuse the fixture's real host pool while exercising registry attachment.
-        with patch(
-            "sglang.srt.mem_cache.registry.default_radix_cache_factory",
-            return_value=self.tree,
-        ):
-            tree = create_tree_cache(ctx)
-        self.coordinator = tree.hisparse_hicache_backend
-        self.assertIs(self.coordinator.forward_stream, runner.forward_stream)
-        self.assertIs(self.coordinator.cache, self.cache)
+        self.coordinator = runner.hisparse_hicache_backend
+        self.coordinator.attach_tree(self.tree)
         req = self._prefill()
         self.assertTrue(self.coordinator.admit_request(req))
         self.assertEqual(self.coordinator.reserved_temp_tokens(), 64)

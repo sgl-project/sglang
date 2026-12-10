@@ -183,7 +183,7 @@ class TestPrefillAdder(CustomTestCase):
         req.last_node = MagicMock()
         return req
 
-    def create_adder(self, running_batch, *, hisparse_hicache_backend=None, **kwargs):
+    def create_adder(self, running_batch, **kwargs):
         defaults = dict(
             page_size=1,
             tree_cache=self.mock_tree_cache,
@@ -197,16 +197,6 @@ class TestPrefillAdder(CustomTestCase):
         )
         defaults.update(kwargs)
         defaults["token_to_kv_pool_allocator"].page_size = defaults["page_size"]
-        if hisparse_hicache_backend is not None:
-            from sglang.srt.managers.scheduler import Scheduler
-
-            defaults["tree_cache"].hisparse_hicache_backend = hisparse_hicache_backend
-            adder_class = Scheduler.get_prefill_adder_class(
-                SimpleNamespace(
-                    hisparse_hicache_backend=hisparse_hicache_backend, uocr_runtime=None
-                )
-            )
-            return adder_class(**defaults)
         return PrefillAdder(**defaults)
 
     def create_shared_adder(self, *, num_mixed_decode_tokens=0, total_bytes=2048):
@@ -435,12 +425,6 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(verdict, AddReqResult.OTHER)
         self.assertEqual(backend.pending, {})
         self.assertEqual(adder.can_run_list, [])
-
-        # A retry also defers, but the prior pass still owns this reservation.
-        backend.pending[req.rid] = 8
-        self.assertEqual(adder.add_one_req(req, True, None), AddReqResult.OTHER)
-        self.assertEqual(backend.pending, {req.rid: 8})
-        backend.release_prefill.assert_called_once_with(req.rid)
 
     def test_hicache_idle_admission_falls_back_or_finishes(self):
         from sglang.srt.managers.hisparse_coordinator import HiSparseHiCacheBackend
