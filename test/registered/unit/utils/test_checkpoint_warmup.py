@@ -215,9 +215,12 @@ class TestCheckpointWarmup(CustomTestCase):
 
         allocated = []
         real_bytearray = bytearray
+        this_thread = threading.current_thread()
 
+        # Readers started above may still be running; count only this thread's buffer.
         def spy(size):
-            allocated.append(size)
+            if threading.current_thread() is this_thread:
+                allocated.append(size)
             return real_bytearray(size)
 
         with mock.patch.object(cw, "bytearray", spy, create=True):
