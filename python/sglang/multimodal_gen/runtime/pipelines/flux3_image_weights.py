@@ -54,10 +54,14 @@ def resolve_flux3_image_dit_quant_config(
     dit_path: str,
     quantization: str | None = None,
     ignored_layers: list[str] | None = None,
+    group_size: int | None = None,
 ) -> QuantizationConfig | None:
     from sglang.multimodal_gen.runtime.layers.quantization import (
         ONLINE_QUANTIZATIONS,
         get_quantization_config,
+    )
+    from sglang.multimodal_gen.runtime.layers.quantization.weight_only_int import (
+        WEIGHT_ONLY_ONLINE_METHODS,
     )
     from sglang.multimodal_gen.runtime.utils.quantization_utils import (
         get_quant_config_from_safetensors_metadata,
@@ -72,6 +76,8 @@ def resolve_flux3_image_dit_quant_config(
             "do not also set --quantization"
         )
     quant_cls = get_quantization_config(quantization)
+    if quantization in WEIGHT_ONLY_ONLINE_METHODS:
+        return quant_cls(ignored_layers=ignored_layers, group_size=group_size)
     if quantization in ONLINE_QUANTIZATIONS:
         return quant_cls(ignored_layers=ignored_layers)
     return quant_cls()
@@ -341,6 +347,7 @@ def resolve_flux3_image_package_quant_config(
     package: Flux3ImagePackage,
     quantization: str | None = None,
     ignored_layers: list[str] | None = None,
+    group_size: int | None = None,
 ) -> QuantizationConfig | None:
     """Resolve the serialized quantization contract selected by a package."""
     if package.config.quantization == "fp8r":
@@ -369,6 +376,7 @@ def resolve_flux3_image_package_quant_config(
         str(package.weights),
         quantization=quantization,
         ignored_layers=ignored_layers,
+        group_size=group_size,
     )
 
 

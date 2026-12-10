@@ -53,6 +53,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
 from sglang.multimodal_gen.runtime.layers.quantization.quanto_int8 import (
     normalize_quanto_int8_weights,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.weight_only_int import (
+    WEIGHT_ONLY_ONLINE_METHODS,
+    _WeightOnlyIntConfigBase,
+)
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentCheckpointUnsupportedError,
@@ -112,7 +116,9 @@ from sglang.srt.model_loader.checkpoint_quantization import (
 
 logger = init_logger(__name__)
 
-_ONLINE_ENCODER_QUANTIZATIONS = frozenset({"fp8", "mxfp8", "convrot_int8", "mxfp4"})
+_ONLINE_ENCODER_QUANTIZATIONS = frozenset(
+    {"fp8", "mxfp8", "convrot_int8", "mxfp4", "int8_wo", "int4_wo"}
+)
 
 _TRANSFORMERS_ENCODER_ONLY_CLASSES = {
     "T5EncoderModel": transformers.T5EncoderModel,
@@ -307,6 +313,7 @@ def _configure_encoder_quantization(
     component_name: str,
     explicit_quantization: str | None = None,
     ignored_layers: list[str] | None = None,
+    group_size: int | None = None,
 ) -> None:
     if (
         issubclass(model_cls, EncoderTensorParallelMixin)
@@ -359,8 +366,11 @@ def _configure_encoder_quantization(
             get_quantization_config,
         )
 
+        quant_kwargs: dict[str, object] = {"ignored_layers": ignored_layers}
+        if explicit_quantization in WEIGHT_ONLY_ONLINE_METHODS:
+            quant_kwargs["group_size"] = group_size
         model_config.quant_config = get_quantization_config(explicit_quantization)(
-            ignored_layers=ignored_layers
+            **quant_kwargs
         )
         quant_config = model_config.quant_config
     if quant_config is None:
@@ -385,6 +395,7 @@ def _resolve_and_configure_encoder_quantization(
     component_name: str,
     explicit_quantization: str | None = None,
     ignored_layers: list[str] | None = None,
+    group_size: int | None = None,
 ) -> type[nn.Module]:
     architectures = model_config.arch_config.architectures
     try:
@@ -426,6 +437,7 @@ def _resolve_and_configure_encoder_quantization(
         component_name,
         explicit_quantization,
         ignored_layers,
+        group_size=group_size,
     )
     return model_cls
 
@@ -520,10 +532,11 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
 
     def validate_component_weight_override(self, override: str) -> None:
         if names_gguf_checkpoint(override):
-            if not current_platform.is_cuda():
+            if not (current_platform.is_cuda() or current_platform.is_mps()):
                 raise ValueError(
-                    "GGUF encoder checkpoints require CUDA; the GGML kernels have "
-                    f"no {current_platform.device_type} implementation"
+                    "GGUF encoder checkpoints require CUDA or Apple MPS; the GGML "
+                    f"dequantization path has no {current_platform.device_type} "
+                    "implementation"
                 )
 
     def resolve_native_transformers_model_class(self, config: PretrainedConfig) -> type:
@@ -607,6 +620,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             component_name,
             server_args.component_quantizations.get(component_name),
             server_args.component_quantization_ignored_layers.get(component_name),
+            group_size=getattr(server_args, "quantization_group_size", None),
         )
         if issubclass(model_cls, EncoderTensorParallelMixin):
             model_cls.configure_component_paths(
@@ -717,7 +731,9 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                     f"{quant_config.get_name()!r} "
                     f"does not support activation dtype {param_dtype}"
                 )
-            if current_platform.is_mps():
+            if current_platform.is_mps() and not isinstance(
+                quant_config, (GGUFConfig, _WeightOnlyIntConfigBase)
+            ):
                 raise ValueError(
                     f"{component_name!r} quantization method "
                     f"{quant_config.get_name()!r} is not supported on MPS"
@@ -798,10 +814,13 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                 quant_config.retain_tensor_meta(
                     model.should_materialize_checkpoint_weight
                 )
+                quant_config.validate_supported_types(current_platform)
             if quant_config is not None:
                 _require_quantized_encoder_layers(
                     model, component_name, quant_config=quant_config
                 )
+                if hasattr(quant_config, "validate_has_quantized_layers"):
+                    quant_config.validate_has_quantized_layers(component_name)
 
             if component_starts_on_cpu and (
                 current_platform.is_mps()

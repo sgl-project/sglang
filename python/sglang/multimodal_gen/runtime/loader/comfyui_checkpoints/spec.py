@@ -34,6 +34,7 @@ from sglang.multimodal_gen.runtime.loader.weight_utils import (
     safetensors_weights_iterator,
 )
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import resolve_precision
@@ -188,6 +189,7 @@ def _load_comfyui_gguf_transformer(
         dit_config.arch_config.time_embed_dim = time_embed_dim
 
     quant_config = GGUFConfig(gguf_file=gguf_file, tensor_meta=tensor_meta)
+    quant_config.validate_supported_types(current_platform)
     packed = getattr(model_cls, "packed_modules_mapping", None)
     if packed:
         quant_config.packed_modules_mapping = packed
@@ -253,17 +255,34 @@ def _resolve_online_quant_spec(
 
 
 def _online_quant_load_plan(*, server_args: ServerArgs, quant_spec) -> WeightLoadPlan:
+    from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
+        is_streamable_online_quant_config,
+    )
+
     starts_on_cpu = server_args.should_start_component_on_cpu("transformer")
-    # Matches the native loader: only ConvRot INT8 quantizes from host weights.
+    local_torch_device = get_local_torch_device()
+    stream_online_quant_device = (
+        local_torch_device
+        if is_streamable_online_quant_config(quant_spec.quant_config)
+        else None
+    )
+    # Matches the native loader: allow CPU checkpoint loading when ConvRot INT8,
+    # quantized CPU load, or streaming online quantization handles host-staged tensors.
     checkpoint_load_device = (
         torch.device("cpu")
-        if starts_on_cpu and quant_spec.is_convrot_int8
-        else get_local_torch_device()
+        if starts_on_cpu
+        and (
+            quant_spec.is_convrot_int8
+            or stream_online_quant_device is not None
+            or getattr(quant_spec.quant_config, "supports_quantized_cpu_load", False)
+        )
+        else local_torch_device
     )
     return WeightLoadPlan.for_component(
         checkpoint_load_device=checkpoint_load_device,
         needs_device_weight_postprocess=quant_spec.needs_device_weight_postprocess,
         component_starts_on_cpu=starts_on_cpu,
+        stream_online_quant_device=stream_online_quant_device,
     )
 
 

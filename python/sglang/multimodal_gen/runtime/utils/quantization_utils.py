@@ -55,48 +55,76 @@ from sglang.srt.utils import is_npu
 logger = init_logger(__name__)
 
 
+def is_quantized_post_load_module(module: nn.Module) -> tuple[bool, bool]:
+    """Return ``(is_supported_layer, is_unquantized_method)`` for post-load hooks."""
+    if not isinstance(
+        module,
+        (
+            LinearBase,
+            SrtLinearBase,
+            VocabParallelEmbedding,
+            SrtVocabParallelEmbedding,
+        ),
+    ):
+        return False, True
+    method = module.quant_method
+    if method is None:
+        return False, True
+    unquantized = isinstance(
+        method,
+        (
+            UnquantizedLinearMethod,
+            SrtUnquantizedLinearMethod,
+            UnquantizedEmbeddingMethod,
+            SrtUnquantizedEmbeddingMethod,
+        ),
+    )
+    return True, unquantized
+
+
+def process_single_module_weights_after_loading(
+    module: nn.Module,
+    process_device: torch.device | None = None,
+    *,
+    unquantized: bool = False,
+) -> None:
+    """Run ``process_weights_after_loading`` once for a single module."""
+    method = module.quant_method
+    if method is None:
+        return
+    if is_npu() and not unquantized:
+        torch.npu.config.allow_internal_format = True
+    if process_device is None or unquantized:
+        method.process_weights_after_loading(module)
+    else:
+        with stage_module_for_post_load(module, process_device):
+            method.process_weights_after_loading(module)
+    if is_npu():
+        torch.npu.empty_cache()
+
+
 def process_model_weights_after_loading(
     model: nn.Module,
     process_device: torch.device | None = None,
     *,
     quantized_only: bool = False,
+    skip_module_ids: set[int] | None = None,
 ) -> int:
     """Process native and SRT layers once, optionally staging one layer at a time."""
     processed_layers = 0
     for module in model.modules():
-        if not isinstance(
-            module,
-            (
-                LinearBase,
-                SrtLinearBase,
-                VocabParallelEmbedding,
-                SrtVocabParallelEmbedding,
-            ),
-        ):
+        if skip_module_ids and id(module) in skip_module_ids:
             continue
-        method = module.quant_method
-        if method is None:
+        supported, unquantized = is_quantized_post_load_module(module)
+        if not supported:
             continue
-        unquantized = isinstance(
-            method,
-            (
-                UnquantizedLinearMethod,
-                SrtUnquantizedLinearMethod,
-                UnquantizedEmbeddingMethod,
-                SrtUnquantizedEmbeddingMethod,
-            ),
-        )
         if quantized_only and unquantized:
             continue
-        if is_npu() and not unquantized:
-            torch.npu.config.allow_internal_format = True
-        if process_device is None:
-            method.process_weights_after_loading(module)
-        else:
-            with stage_module_for_post_load(module, process_device):
-                method.process_weights_after_loading(module)
-        if is_npu():
-            torch.npu.empty_cache()
+        process_single_module_weights_after_loading(
+            module,
+            process_device,
+            unquantized=unquantized,
+        )
         processed_layers += 1
     return processed_layers
 

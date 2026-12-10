@@ -18,6 +18,8 @@ _CONFIG_IMPORTS = {
     "ModelOptFp4Config": ("modelopt_quant", "ModelOptFp4Config"),
     "ModelOptFp8Config": ("modelopt_quant", "ModelOptFp8Config"),
     "ModelSlimConfig": ("modelslim", "ModelSlimConfig"),
+    "Int4WeightOnlyConfig": ("weight_only_int", "Int4WeightOnlyConfig"),
+    "Int8WeightOnlyConfig": ("weight_only_int", "Int8WeightOnlyConfig"),
     "Mxfp4Config": ("mxfp4", "Mxfp4Config"),
     "NVFP4OnlineConfig": ("nvfp4_online", "NVFP4OnlineConfig"),
     "NPUMXFP4Config": ("mxfp4_npu", "NPUMXFP4Config"),
@@ -48,16 +50,22 @@ QuantizationMethods = Literal[
     "mxfp4_npu",
     "convrot_int8",
     "nvfp4",
+    "int8_wo",
+    "int4_wo",
 ]
 
 QUANTIZATION_METHODS: list[str] = list(get_args(QuantizationMethods))
 
 # Methods whose no-argument config loads BF16/FP16 weights and quantizes them
 # after loading; these are the ones that take --quantization-ignored-layers.
-ONLINE_QUANTIZATIONS = frozenset({"fp8", "mxfp4", "convrot_int8", "nvfp4"})
+ONLINE_QUANTIZATIONS = frozenset(
+    {"fp8", "mxfp4", "convrot_int8", "nvfp4", "int8_wo", "int4_wo"}
+)
 
 # Formats supported for per-layer overrides.
-MIXED_PRECISION_FORMATS = frozenset({"fp8", "mxfp4", "convrot_int8"})
+MIXED_PRECISION_FORMATS = frozenset(
+    {"fp8", "mxfp4", "convrot_int8", "int8_wo", "int4_wo"}
+)
 
 _BUILTIN_CONFIG_NAMES = {
     "auto-round": "AutoRoundConfig",
@@ -67,6 +75,8 @@ _BUILTIN_CONFIG_NAMES = {
     "modelopt_fp4": "ModelOptFp4Config",
     "modelslim": "ModelSlimConfig",
     "fp8": "Fp8Config",
+    "int4_wo": "Int4WeightOnlyConfig",
+    "int8_wo": "Int8WeightOnlyConfig",
     "mxfp4": "Mxfp4Config",
     "mxfp8": "MXFP8Config",
     "mxfp4_npu": "NPUMXFP4Config",

@@ -895,6 +895,7 @@ def test_warmup_records_use_and_transition_peaks(monkeypatch):
     )
     monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
 
     use = ComponentUse("denoise", "transformer")
     stage = _Stage(use)
@@ -933,6 +934,7 @@ def test_warmup_skips_memory_tracking_for_unsupported_pipeline(monkeypatch):
     )
     monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
 
     stage = _Stage()
     pipeline = SimpleNamespace(
@@ -1471,3 +1473,86 @@ def test_stage_exit_does_not_keep_unused_same_stage_expert(
     assert finished == expected_finished
     assert strategy.prefetch_for_use.call_args.args[1].component_name == "vae"
     assert manager._use_key(uses["transformer_2"]) not in manager._prefetched_use_keys
+
+
+class _SimulatedDeviceModule(torch.nn.Module):
+    def __init__(self, device_type: str = "cpu") -> None:
+        super().__init__()
+        self.device_type = device_type
+
+    def parameters(self, recurse: bool = True):
+        yield SimpleNamespace(device=torch.device(self.device_type))
+
+
+class _SimulatedMpsOffloadStrategy:
+    def prepare_for_use(self, module, use, state) -> None:
+        module.device_type = "mps"
+
+    def wait_for_use(self, module, use, state) -> None:
+        pass
+
+    def prefetch_for_use(self, module, use, state) -> bool:
+        return False
+
+    def finish_use(self, module, use, state) -> None:
+        module.device_type = "cpu"
+
+    def finish_request(self, module, use, state, *, preferred: bool) -> None:
+        module.device_type = "cpu"
+
+
+def test_mps_request_tail_and_large_release_empty_cache_safely(monkeypatch):
+    from sglang.multimodal_gen.runtime.managers.memory_managers import (
+        component_manager as component_manager_mod,
+    )
+    from sglang.multimodal_gen.runtime.platforms.mps import MpsPlatform
+
+    mps_platform = MpsPlatform()
+    monkeypatch.setattr(mps_platform, "is_npu", lambda: False)
+    monkeypatch.setattr(mps_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(component_manager_mod, "current_platform", mps_platform)
+
+    module = _SimulatedDeviceModule("cpu")
+    use = ComponentUse("decode", "vae", memory_intensive=True)
+    stage = _Stage(use)
+    strategy = _SimulatedMpsOffloadStrategy()
+    pipeline = SimpleNamespace(
+        modules={"vae": module},
+        _stage_name_mapping={"decode": stage},
+        component_residency_strategies={"vae": strategy},
+    )
+    server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    manager.refresh_pipeline(pipeline)
+
+    empty_calls = []
+    mps_like_module = SimpleNamespace(
+        is_available=lambda: True,
+        empty_cache=lambda: empty_calls.append("mps"),
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda: mps_like_module)
+
+    batch = SimpleNamespace(is_warmup=False)
+    manager.begin_request([stage], batch, server_args)
+    manager.before_stage(stage, 0, batch, server_args)
+    manager.begin_use(use)
+    assert manager._module_on_supported_device(module)
+    assert empty_calls == []
+
+    manager.end_use(use)
+    assert not manager._module_on_supported_device(module)
+    assert empty_calls == ["mps"]
+
+    manager.finish_request()
+    assert empty_calls == ["mps", "mps"]
+
+    # CPU-only hosts return torch.cpu (is_available() is True, no empty_cache).
+    monkeypatch.setattr(torch, "get_device_module", lambda: torch.cpu)
+    manager.begin_request([stage], batch, server_args)
+    manager.before_stage(stage, 0, batch, server_args)
+    manager.begin_use(use)
+    assert manager._module_on_supported_device(module)
+    manager.end_use(use)
+    assert not manager._module_on_supported_device(module)
+    manager.finish_request()
+    assert empty_calls == ["mps", "mps"]

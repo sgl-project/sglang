@@ -42,6 +42,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     parse_precision_rules,
     quant_sub_configs,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.weight_only_int import (
+    WEIGHT_ONLY_ONLINE_METHODS,
+)
 from sglang.multimodal_gen.runtime.loader.gguf_weights import (
     GGUFRuntimeLayout,
     build_gguf_runtime_layout,
@@ -567,10 +570,10 @@ def _validate_gguf_runtime_support(
             "--transformer-weights-path at either an SVDQuant checkpoint or a "
             ".gguf, not one while requesting the other."
         )
-    if not current_platform.is_cuda():
+    if not (current_platform.is_cuda() or current_platform.is_mps()):
         raise ValueError(
-            "GGUF diffusion checkpoints require CUDA; the GGML kernels have no "
-            f"{current_platform.device_type} implementation."
+            "GGUF diffusion checkpoints require CUDA or Apple MPS; the GGML "
+            f"dequantization path has no {current_platform.device_type} implementation."
         )
     uses_fsdp = (
         server_args.should_use_fsdp_for_component(component_name)
@@ -848,6 +851,7 @@ def _resolve_gguf_quant_load_spec(
         dequantize_prefixes=vars(model_cls).get("gguf_dequantize_prefixes", ()),
     )
     quant_config = GGUFConfig(gguf_file=gguf_file, tensor_meta=layout.tensor_meta)
+    quant_config.validate_supported_types(current_platform)
     packed = getattr(model_cls, "packed_modules_mapping", None)
     if packed:
         quant_config.packed_modules_mapping = packed
@@ -875,6 +879,35 @@ def _needs_device_weight_postprocess(
     return any(
         _config_needs_device_weight_postprocess(config)
         for config in quant_sub_configs(quant_config)
+    )
+
+
+def _config_is_streamable_online_quant(quant_config: QuantizationConfig) -> bool:
+    if getattr(quant_config, "quantize_weights_on_load", False):
+        return True
+    quant_name = _get_quant_config_name(quant_config)
+    if quant_name == "nvfp4":
+        return True
+    serialized_flag_by_quant_name = {
+        "fp8": "is_checkpoint_fp8_serialized",
+        "mxfp8": "is_checkpoint_fp8_serialized",
+        "convrot_int8": "is_checkpoint_int8_serialized",
+        "mxfp4": "is_checkpoint_mxfp4_serialized",
+        "mxfp4_npu": "is_checkpoint_mxfp4_npu_serialized",
+    }
+    serialized_flag = serialized_flag_by_quant_name.get(quant_name)
+    if serialized_flag is None:
+        return False
+    return not getattr(quant_config, serialized_flag, False)
+
+
+def is_streamable_online_quant_config(quant_config: object | None) -> bool:
+    """Return whether an online quant config can quantize each layer on load."""
+    if not isinstance(quant_config, QuantizationConfig):
+        return False
+    sub_configs = quant_sub_configs(quant_config)
+    return bool(sub_configs) and all(
+        _config_is_streamable_online_quant(config) for config in sub_configs
     )
 
 
@@ -1091,6 +1124,7 @@ def _build_mixed_precision_config(*, server_args: ServerArgs) -> QuantizationCon
         base_format=server_args.quantization,
         rules=rules,
         ignored_layers=server_args.quantization_ignored_layers,
+        group_size=getattr(server_args, "quantization_group_size", None),
     )
 
 
@@ -1155,21 +1189,41 @@ def _resolve_quant_config(
                 "such as owner/repo:Q4_K_M)."
             )
 
+        if server_args.quantization in WEIGHT_ONLY_ONLINE_METHODS:
+            existing_ckpt_quant = get_quant_config(
+                hf_config,
+                component_model_path,
+                reverse_param_names_mapping=reverse_param_names_mapping_dict,
+                quant_ignore_remap=quant_ignore_remap_dict,
+            )
+            if existing_ckpt_quant is not None or any(
+                get_quant_config_from_safetensors_metadata(path) is not None
+                for path in safetensors_list
+            ):
+                raise ValueError(
+                    f"Checkpoint {component_model_path!r} is already quantized; "
+                    f"do not also set --quantization {server_args.quantization}"
+                )
+
         if (
             server_args.quantization in MIXED_PRECISION_FORMATS
             and server_args.quantization_overrides
         ):
             return _build_mixed_precision_config(server_args=server_args)
-        # Online-quant convention: for `fp8`, `mxfp4`, `convrot_int8` and
-        # `nvfp4`, a no-arg QuantizationConfig() selects the post-load path --
-        # weights load in source dtype and are quantized in
+        # Online-quant convention: for `fp8`, `mxfp4`, `convrot_int8`, `nvfp4`,
+        # `int8_wo` and `int4_wo`, a no-arg QuantizationConfig() selects the
+        # post-load path -- weights load in source dtype and are quantized in
         # process_weights_after_loading. Only those configs take
-        # --quantization-ignored-layers.
+        # --quantization-ignored-layers (and group_size for weight-only int).
         quant_cls = get_quantization_config(server_args.quantization)
         quant_kwargs = {}
         if server_args.quantization in ONLINE_QUANTIZATIONS:
             quant_kwargs["ignored_layers"] = getattr(
                 server_args, "quantization_ignored_layers", None
+            )
+        if server_args.quantization in WEIGHT_ONLY_ONLINE_METHODS:
+            quant_kwargs["group_size"] = getattr(
+                server_args, "quantization_group_size", None
             )
         return quant_cls(**quant_kwargs)
 

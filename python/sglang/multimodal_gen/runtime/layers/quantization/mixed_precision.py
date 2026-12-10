@@ -153,23 +153,28 @@ class MixedPrecisionConfig(QuantizationConfig):
         rules: tuple[PrecisionRule, ...],
         ignored_layers: list[str] | None = None,
         packed_modules_mapping: dict[str, list[str]] | None = None,
+        group_size: int | None = None,
     ) -> None:
         super().__init__()
         from sglang.multimodal_gen.runtime.layers.quantization import (
             get_quantization_config,
         )
+        from sglang.multimodal_gen.runtime.layers.quantization.weight_only_int import (
+            WEIGHT_ONLY_ONLINE_METHODS,
+        )
 
         self.base_format = base_format
         self.rules = rules
         self.ignored_layers = ignored_layers or []
+        self.group_size = group_size
         # Each sub-config takes its own copy of the ignored list, since a config
         # may extend the list it is given with its own environment overrides.
-        self._configs: dict[str, QuantizationConfig] = {
-            name: get_quantization_config(name)(
-                ignored_layers=list(self.ignored_layers),
-            )
-            for name in dict.fromkeys([base_format] + [rule.format for rule in rules])
-        }
+        self._configs: dict[str, QuantizationConfig] = {}
+        for name in dict.fromkeys([base_format] + [rule.format for rule in rules]):
+            kwargs: dict[str, object] = {"ignored_layers": list(self.ignored_layers)}
+            if name in WEIGHT_ONLY_ONLINE_METHODS and group_size is not None:
+                kwargs["group_size"] = group_size
+            self._configs[name] = get_quantization_config(name)(**kwargs)
         self.packed_modules_mapping = packed_modules_mapping or {}
         self._layer_formats: Counter[str] = Counter()
         # Linear layers each rule claimed, and how many of them the routed
@@ -200,6 +205,34 @@ class MixedPrecisionConfig(QuantizationConfig):
         return all(
             getattr(config, "supports_fsdp", True) for config in self.sub_configs
         )
+
+    @property
+    def supports_quantized_cpu_load(self) -> bool:
+        return all(
+            getattr(config, "supports_quantized_cpu_load", False)
+            for config in self.sub_configs
+        )
+
+    def validate_has_quantized_layers(self, component_name: str = "model") -> None:
+        """Validate that mixed-precision weight-only routing quantized >= 1 layer."""
+        weight_only_configs = [
+            config
+            for config in self.sub_configs
+            if hasattr(config, "validate_has_quantized_layers")
+        ]
+        if not weight_only_configs:
+            return
+        for config in weight_only_configs:
+            if hasattr(config, "log_skipped_summary"):
+                config.log_skipped_summary(component_name)
+        quantized_count = sum(
+            count for fmt, count in self._layer_formats.items() if fmt != "unquantized"
+        )
+        if quantized_count == 0:
+            raise ValueError(
+                f"Mixed-precision quantization (base={self.base_format}) matched 0 "
+                f"quantizable linear layers for {component_name!r}"
+            )
 
     @classmethod
     def get_name(cls) -> str:
