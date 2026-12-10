@@ -48,7 +48,7 @@ class PrefillChunkSharer:
             return None
         candidates = list(waiting_queue)[: self._scan_limit]
         if not prefix_matched:
-            # Fit is judged by uncached length. Head last, as in SchedulePolicy's
+            # Fit is judged by uncached length. Head last, as in SchedulePlanner's
             # _touch_waiting_prefixes, so LRU evicts in reverse queue order.
             for req in reversed(candidates):
                 self._match_prefix(req)

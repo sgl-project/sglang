@@ -1,6 +1,6 @@
 """A request that already holds a req_to_token row is not counted twice at admission (#38118, #35537),
-a parked chunked request lets no one be admitted ahead of it, and the shortest-prefill-first
-load scaling reaches admission."""
+a parked chunked request lets no one be admitted ahead of it, and one prefill batch never mixes
+bidirectional and input-embeds requests."""
 
 import unittest
 from types import SimpleNamespace
@@ -13,12 +13,12 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.schedule_policy import (
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
-    SchedulePolicy,
 )
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -73,6 +73,7 @@ class _Adder(PrefillAdder):
     """Admits whatever the gate lets through; the final chunk joins first."""
 
     def __init__(self, *args, **kwargs):
+        self.memory_budget = SimpleNamespace(has_state_slots=False)
         self.can_run_list = []
         self.preempt_list = []
         self.new_chunked_req = None
@@ -137,13 +138,13 @@ class TestHeldRowAdmission(CustomTestCase):
         move([final_chunk], s.chunked_reqs)
         s.min_free_slots_delayer = None
         s.invariant_checker = Mock()
-        s.policy = Mock(
-            _bounded_active=False,
+        s.schedule_planner = Mock(
+            bounded_lpm_active=False,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
         )
-        s.policy.continuing_chunk_limit.return_value = None
-        s.policy.fits_shared_chunk.return_value = True
+        s.schedule_planner.continuing_chunk_limit.return_value = None
+        s.schedule_planner.fits_shared_chunk.return_value = True
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = 8192
         s.dynamic_chunk_sizer = None
@@ -229,7 +230,7 @@ class TestHeldRowAdmission(CustomTestCase):
         cold = _Req(holds_row=False, input_len=200000)
         turn = _Req(holds_row=False, input_len=500)
         s = self._scheduler(running, chunk, [cold, turn], _SharingAdder)
-        s.policy = SchedulePolicy(
+        s.schedule_planner = SchedulePlanner(
             "fcfs",
             RadixCache.create_simulated(),
             False,
@@ -237,8 +238,10 @@ class TestHeldRowAdmission(CustomTestCase):
             False,
             prefill_chunk_share_min_tokens=1024,
         )
-        s.policy.calc_priority = lambda waiting, *args, **kwargs: list(waiting)
-        s.policy.continuing_chunk_limit = Mock(return_value=3072)
+        s.schedule_planner.calc_priority = lambda waiting, *args, **kwargs: list(
+            waiting
+        )
+        s.schedule_planner.continuing_chunk_limit = Mock(return_value=3072)
 
         def capture(can_run_list, *args, **kwargs):
             raise _BatchBuilt(list(can_run_list))
@@ -289,7 +292,7 @@ class TestHeldRowAdmission(CustomTestCase):
                         )
                     except _BatchBuilt:
                         pass
-                kwargs = s.policy.continuing_chunk_limit.call_args.kwargs
+                kwargs = s.schedule_planner.continuing_chunk_limit.call_args.kwargs
                 self.assertEqual(kwargs["join_slots"], expected)
                 # The KV check is the adder's, bound to the continuing chunk.
                 self.assertTrue(kwargs["kv_admits"]([]))
