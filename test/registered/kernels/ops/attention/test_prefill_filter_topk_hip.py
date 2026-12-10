@@ -285,6 +285,9 @@ def test_mixed_batch_gate_and_chunk_rows(monkeypatch):
     # an extend onto 16K cached keys: dense for 1088 new rows, the filter for 4096
     assert not usable([16_384 + 1_088], [1_088])
     assert usable([16_384 + 4_096], [4_096])
+    # 512 new rows: dense at 49K cached keys (0.95x), the filter at 64K
+    assert not usable([49_152 + 512], [512])
+    assert usable([65_536 + 512], [512])
     # the gathered index K repeats a shared prefix per request: 32 x 512K is past MAX_KEYS
     assert usable([1 << 19] * 31, [1024] * 31)
     assert not usable([1 << 19] * 32, [1024] * 32)
