@@ -28,6 +28,7 @@ from sglang.srt.arg_groups.overrides import (
     should_report_expert_balancedness,
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
+from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import MoeA2ABackend
@@ -74,9 +75,36 @@ def _boundary_parallelism_overrides(cfg, model_type: str, architecture: str) -> 
     return {}
 
 
+def _validate_xpu_dsa_prefill_cp(cfg: Any) -> None:
+    """DSA picks its keys per query, so XPU runs it with interleave CP through
+    the intel_xpu DSA kernels."""
+    if cfg.cp_strategy != "interleave":
+        raise ValueError(
+            "DSA prefill CP on XPU supports --cp-strategy interleave only; "
+            f"got {cfg.cp_strategy!r}."
+        )
+    # None resolves to intel_xpu on XPU later in the pipeline.
+    for flag, backend in (
+        ("dsa-prefill-backend", cfg.dsa_prefill_backend),
+        ("dsa-decode-backend", cfg.dsa_decode_backend),
+    ):
+        if backend not in (None, "intel_xpu"):
+            raise ValueError(
+                f"DSA prefill CP on XPU requires --{flag} intel_xpu; got {backend!r}."
+            )
+    if cfg.dcp_size > 1:
+        raise ValueError(
+            "Prefill CP on XPU cannot be combined with decode context parallelism."
+        )
+
+
 def _validate_xpu_prefill_cp(server_args: Any, cfg: Any) -> None:
-    """intel_xpu implements zigzag CP for dense attention only; any other
-    combination would ignore the CP split and compute wrong attention."""
+    """intel_xpu implements zigzag CP for dense attention and interleave CP for
+    DSA; any other combination would ignore the CP split and compute wrong
+    attention."""
+    if is_deepseek_dsa(model_config_of(server_args).hf_config):
+        _validate_xpu_dsa_prefill_cp(cfg)
+        return
     prefill_backend, _ = attention_backends_of(resolved_view(server_args))
     if prefill_backend != "intel_xpu":
         raise ValueError(
@@ -97,7 +125,7 @@ def _validate_xpu_prefill_cp(server_args: Any, cfg: Any) -> None:
 
 def _validate_xpu_prefill_cp_graph(server_args: Any, cfg: Any) -> None:
     """A prefill graph captured without CP rows would replay unsharded inputs,
-    so XPU admits prefill graphs under CP only through the zigzag CP BCG."""
+    so XPU admits prefill graphs under CP only through the CP BCG."""
     from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
 
     graph = cfg.cuda_graph_config
@@ -114,7 +142,8 @@ def _validate_xpu_prefill_cp_graph(server_args: Any, cfg: Any) -> None:
         raise ValueError(
             "Breakable prefill graph with prefill CP on XPU needs --attn-cp-size "
             f"equal to --tp-size (got attn_cp_size="
-            f"{resolved_view(server_args).attn_cp_size}, tp_size={cfg.tp_size}); "
+            f"{resolved_view(server_args).attn_cp_size}, tp_size={cfg.tp_size}) "
+            "and, under interleave CP, a model the interleave CP BCG supports; "
             "otherwise use --cuda-graph-backend-prefill disabled."
         )
 
