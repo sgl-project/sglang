@@ -22,7 +22,7 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
-    def _runner(self, *, npu_backend=False, steps=2, width=6):
+    def _runner(self, *, npu_backend=False, steps=2, width=6, vocab_shard_draft=False):
         attn_backend = SimpleNamespace(
             init_cuda_graph_state=mock.Mock(),
             get_cuda_graph_seq_len_fill_value=lambda: width,
@@ -50,6 +50,7 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             draft_extend_attn_backend=attn_backend,
             speculative_algorithm=SimpleNamespace(is_standalone=lambda: False),
             seed_dsa_topk_from_draft_extend=False,
+            vocab_shard_draft=vocab_shard_draft,
         )
         device_module = SimpleNamespace(
             current_device=lambda: 0, set_device=mock.Mock(), Event=mock.Mock()
@@ -160,6 +161,17 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                     self.assertEqual(
                         runner.buffers.select_index.tolist(), [5, 11, 17, 23]
                     )
+
+    def test_vocab_shard_draft_keeps_only_a_top1_buffer(self):
+        stock = self._runner()
+        self.assertEqual(tuple(stock.buffers.next_token_logits_buffer.shape), (4, 8))
+        self.assertIsNone(stock.buffers.vocab_shard_topk_index)
+
+        sharded = self._runner(vocab_shard_draft=True)
+        self.assertTrue(sharded.vocab_shard_draft)
+        self.assertIsNone(sharded.buffers.next_token_logits_buffer)
+        top1 = sharded.buffers.vocab_shard_topk_index
+        self.assertEqual((tuple(top1.shape), top1.dtype), ((4, 1), torch.int64))
 
 
 if __name__ == "__main__":

@@ -5,6 +5,11 @@ import torch
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling.argmax_jit import argmax, can_argmax
+from sglang.kernels.ops.sampling.argmax_pairs import (
+    local_argmax_pair,
+    merge_argmax_pairs,
+)
+from sglang.kernels.ops.speculative.topk1 import draft_topk1_postprocess
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -128,6 +133,52 @@ def test_argmax_explicit_workspace() -> None:
     for _ in range(3):
         _check(logits, workspace=workspace)
     assert torch.all(workspace == 0)
+
+
+def _edge_rows(vocab: int) -> torch.Tensor:
+    torch.manual_seed(168)
+    logits = torch.randn((10, vocab), device="cuda", dtype=torch.bfloat16)
+    logits[0].fill_(1)
+    logits[1].fill_(-float("inf"))
+    logits[2, [0, vocab - 1]] = float("inf")
+    logits[3, [1, vocab - 1]] = float("nan")
+    logits[4].fill_(float("nan"))
+    logits[5].fill_(-float("inf"))
+    logits[5, -1] = float("nan")
+    logits[6].fill_(-1e30)
+    logits[6, -1] = float("nan")
+    logits[7].fill_(0)
+    logits[7, 0] = 1
+    logits[7, -1] = torch.nextafter(logits.new_tensor(1), logits.new_tensor(2))
+    return logits
+
+
+@pytest.mark.parametrize("draft_nan_sentinel", [False, True])
+@pytest.mark.parametrize("vocab", [3, 32773])
+def test_argmax_pairs_over_four_shards(vocab, draft_nan_sentinel) -> None:
+    """Merged shard pairs equal torch.argmax, or draft_topk1_postprocess with the
+    sentinel, on ties, +-inf and NaN rows; a shard with no valid column never wins."""
+    logits = _edge_rows(vocab)
+    if draft_nan_sentinel:
+        _, expected = draft_topk1_postprocess(
+            logits, torch.zeros(10, device="cuda", dtype=torch.int64)
+        )
+    else:
+        expected = torch.argmax(logits, -1, keepdim=True)
+    width = (vocab + 3) // 4
+    pairs = []
+    for rank in range(4):
+        start, end = min(rank * width, vocab), min((rank + 1) * width, vocab)
+        # Columns past the valid ones hold NaN, which the mask must skip.
+        padded = torch.full((10, width + 3), float("nan"), device="cuda")
+        padded[:, : end - start] = logits[:, start:end]
+        pairs.append(local_argmax_pair(padded, start, end - start, draft_nan_sentinel))
+    actual = merge_argmax_pairs(torch.stack(pairs))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    empty = torch.stack(
+        [local_argmax_pair(logits[:0], draft_nan_sentinel=draft_nan_sentinel)] * 4
+    )
+    assert tuple(merge_argmax_pairs(empty).shape) == (0, 1)
 
 
 if __name__ == "__main__":

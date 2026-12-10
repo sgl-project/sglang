@@ -6,7 +6,9 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers import logits_processor as lp_module
 from sglang.srt.layers.logits_layout import (
+    DraftVocabExchange,
     LogitsLayout,
     RowSlice,
     VocabSlice,
@@ -16,7 +18,9 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
 )
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils import capture_mode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -210,6 +214,182 @@ class TestLogitsLayout(CustomTestCase):
             m.assert_called_once()
             self.assertIs(out.next_token_logits, expected)
             self.assertIsNone(out.next_token_logits_layout)
+
+
+def _draft_head(*, rank, tp_size=4, vocab=30, added=0):
+    """A bare tp-sharded lm_head: ``vocab`` padded to 8 columns per rank."""
+    head = object.__new__(VocabParallelEmbedding)
+    head.tp_size = tp_size
+    head.tp_group = None
+    head.num_embeddings_per_partition = 8 + added // tp_size
+    org_padded = 8 * tp_size
+    head.shard_indices = VocabParallelEmbedding._get_indices(
+        org_padded + added, org_padded, vocab + added, vocab, rank, tp_size
+    )
+    return head
+
+
+def _draft_lp(*, vocab=30, valid_vocab_size=None, dp_attn=True, softcap=None):
+    lp = object.__new__(LogitsProcessor)
+    lp.vocab_size = vocab
+    lp.valid_vocab_size = valid_vocab_size
+    lp.do_tensor_parallel_all_gather_dp_attn = dp_attn
+    lp.final_logit_softcapping = softcap
+    lp._lm_head_vp_group = None
+    return lp
+
+
+class TestDraftVocabLayout(CustomTestCase):
+    def _layout(self, lp, head, tp_size=4):
+        with mock.patch.object(
+            lp_module, "get_parallel", return_value=SimpleNamespace(tp_size=tp_size)
+        ):
+            return lp.draft_vocab_layout(head)
+
+    def test_slices_follow_the_stock_gather_columns(self):
+        # (rank, vocab, valid_vocab_size) -> (start, valid): 8 columns per rank.
+        cases = (
+            ((0, 30, None), (0, 8)),
+            ((3, 30, None), (24, 6)),  # short last shard
+            ((3, 30, 27), (24, 3)),  # valid_vocab_size cuts the last shard
+            ((3, 20, None), (24, 0)),  # rank past the vocabulary
+        )
+        for (rank, vocab, valid_vocab_size), (start, valid) in cases:
+            with self.subTest(rank=rank, vocab=vocab, valid=valid_vocab_size):
+                layout = self._layout(
+                    _draft_lp(vocab=vocab, valid_vocab_size=valid_vocab_size),
+                    _draft_head(rank=rank, vocab=vocab),
+                )
+                self.assertEqual(layout.kind, "vocab")
+                self.assertEqual(layout.group, "tp")
+                self.assertTrue(layout.distinct_batches)
+                self.assertEqual(layout.valid_vocab_size, valid_vocab_size)
+                self.assertEqual(
+                    layout.vocab,
+                    VocabSlice(start=start, valid=valid, vocab_size=vocab),
+                )
+
+    def test_other_heads_keep_the_stock_gather(self):
+        class _CustomLP(LogitsProcessor):
+            def _get_logits(self, *args, **kwargs):
+                return super()._get_logits(*args, **kwargs)
+
+        custom = object.__new__(_CustomLP)
+        custom.__dict__.update(_draft_lp().__dict__)
+        vp = _draft_lp()
+        vp._lm_head_vp_group = vp_group = object()
+        vp_head = _draft_head(rank=0)
+        vp_head.tp_group = vp_group
+        cases = (
+            ("not a vocab-parallel head", _draft_lp(), SimpleNamespace(), 4),
+            (
+                "no DP attention gather",
+                _draft_lp(dp_attn=False),
+                _draft_head(rank=0),
+                4,
+            ),
+            ("overridden _get_logits", custom, _draft_head(rank=0), 4),
+            ("lm-head VP subgroup", vp, vp_head, 4),
+            ("head not sharded over tp", _draft_lp(), _draft_head(rank=0), 8),
+            ("added vocab", _draft_lp(), _draft_head(rank=0, added=4), 4),
+            ("softcap", _draft_lp(softcap=30.0), _draft_head(rank=0), 4),
+            ("float32 index limit", _draft_lp(vocab=2**24), _draft_head(rank=0), 4),
+        )
+        for reason, lp, head, tp_size in cases:
+            with self.subTest(reason=reason):
+                self.assertIsNone(self._layout(lp, head, tp_size=tp_size))
+        self.assertIsNotNone(
+            self._layout(_draft_lp(vocab=2**24 - 1), _draft_head(rank=0))
+        )
+
+    def test_exchange_only_in_captured_draft_modes(self):
+        layout = self._layout(_draft_lp(), _draft_head(rank=1))
+        exchange = DraftVocabExchange(layout=layout)
+        logits = torch.randn(8, 8)
+        for mode in ForwardMode:
+            for captured in (False, True):
+                with (
+                    self.subTest(mode=mode.name, captured=captured),
+                    mock.patch.object(
+                        capture_mode, "get_is_capture_mode", return_value=captured
+                    ),
+                ):
+                    got = exchange.maybe_exchange(
+                        logits,
+                        None,
+                        LogitsMetadata(forward_mode=mode),
+                        softcap=None,
+                        out=None,
+                    )
+                    if captured and mode in (
+                        ForwardMode.DECODE,
+                        ForwardMode.DRAFT_EXTEND_V2,
+                    ):
+                        self.assertIs(got[0], logits)
+                        self.assertEqual(got[1], layout)
+                    else:
+                        self.assertIsNone(got)
+
+    def test_hook_runs_for_verify_and_draft_modes_only(self):
+        lp = object.__new__(LogitsProcessor)
+        lp.vocab_size = 16
+        lp.logit_scale = None
+        lp.final_logit_softcapping = None
+        lp.do_tensor_parallel_all_gather = True
+        lp.do_tensor_parallel_all_gather_dp_attn = False
+        lp.use_attn_tp_group = True
+        lp.defer_verify_gather = False
+        lp.verify_lm_head = None
+        lp._lm_head_vp_group = None
+        lp.valid_vocab_size = None
+        lp._gather_dp_attn_hidden_states = lambda h, m: (h, h)
+        lp._compute_lm_head = lambda h, lm_head, bias, out=None: h[:, :8]
+        lp._can_gather_softcap_fused = lambda *args: False
+        calls = []
+        sentinel = (
+            torch.ones(2, 16),
+            LogitsLayout(
+                kind="vocab",
+                group="tp",
+                vocab=VocabSlice(start=0, valid=8, vocab_size=16),
+            ),
+        )
+
+        class _Exchange:
+            def maybe_exchange(self, local_logits, lm_head, metadata, *, softcap, out):
+                calls.append(metadata.forward_mode)
+                return sentinel
+
+        class _StockGather(Exception):
+            pass
+
+        lp.set_verify_exchange(_Exchange())
+        hooked = (
+            ForwardMode.TARGET_VERIFY,
+            ForwardMode.DECODE,
+            ForwardMode.DRAFT_EXTEND_V2,
+        )
+        for mode in ForwardMode:
+            calls.clear()
+            meta = LogitsMetadata(forward_mode=mode)
+            with (
+                self.subTest(mode=mode.name),
+                mock.patch.object(
+                    LogitsProcessor, "_gather_attn_tp_logits", side_effect=_StockGather
+                ),
+            ):
+                if mode in hooked:
+                    got = lp._get_logits_with_layout(
+                        torch.zeros((4, 12)), SimpleNamespace(), meta
+                    )
+                    self.assertIs(got, sentinel)
+                    self.assertEqual(calls, [mode])
+                else:
+                    with self.assertRaises(_StockGather):
+                        lp._get_logits_with_layout(
+                            torch.zeros((4, 12)), SimpleNamespace(), meta
+                        )
+                    self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

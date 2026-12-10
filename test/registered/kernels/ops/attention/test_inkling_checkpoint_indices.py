@@ -736,6 +736,7 @@ class TestInklingCheckpointIndices(CustomTestCase):
             mtp_model_runner=lambda step: model_runner,
             draft_runtime=STOCK_EAGLE_DRAFT_RUNTIME,
             use_rejection_sampling=False,
+            vocab_shard_draft=False,
         )
         runtime = SimpleNamespace(
             mamba=SimpleNamespace(enable_mamba_extra_buffer=tracking),

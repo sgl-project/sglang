@@ -234,6 +234,22 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="sampling.local_argmax_pair",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.sampling.argmax_pairs:local_argmax_pair",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="sampling.merge_argmax_pairs",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.sampling.argmax_pairs:merge_argmax_pairs",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="sampling.radix_topk",
         backend=KernelBackend.FLASHINFER,
         target="sglang.kernels.ops.sampling.topk:radix_topk",

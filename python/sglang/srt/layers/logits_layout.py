@@ -166,8 +166,9 @@ class LogitsLayout(msgspec.Struct, frozen=True):
 
 @runtime_checkable
 class VerifyLogitsExchange(Protocol):
-    """Strategy hook installed on ``LogitsProcessor`` for custom target-verify
-    logits exchanges (e.g. row-sharded all-to-all or VP-subgroup vocab shards)."""
+    """Strategy hook installed on ``LogitsProcessor`` for custom target-verify or
+    draft DECODE / DRAFT_EXTEND logits exchanges (e.g. row-sharded all-to-all or
+    VP-subgroup vocab shards); ``None`` keeps the stock path."""
 
     def maybe_exchange(
         self,
@@ -178,6 +179,31 @@ class VerifyLogitsExchange(Protocol):
         softcap: Optional[float],
         out: Optional[torch.Tensor],
     ) -> Optional[tuple[torch.Tensor, LogitsLayout]]: ...
+
+
+class DraftVocabExchange(msgspec.Struct, frozen=True):
+    """Keeps a greedy draft's captured DECODE / DRAFT_EXTEND logits in ``layout``
+    for distributed_argmax; eager forwards take the stock gather."""
+
+    layout: LogitsLayout
+
+    def maybe_exchange(
+        self,
+        local_logits: torch.Tensor,
+        lm_head: Any,
+        logits_metadata: Any,
+        *,
+        softcap: Optional[float],
+        out: Optional[torch.Tensor],
+    ) -> Optional[tuple[torch.Tensor, LogitsLayout]]:
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        mode = logits_metadata.forward_mode
+        if get_is_capture_mode() and (mode.is_decode() or mode.is_draft_extend_v2()):
+            return local_logits, self.layout
+        return None
 
 
 @runtime_checkable

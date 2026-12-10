@@ -6,13 +6,19 @@ tests check that the pre-allocated `parent_list` / `top_scores_index` match the
 slow path (`organize_draft_results`) for num_steps in {1, 2, 3, 4}.
 """
 
+import contextlib
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
+from sglang.srt.layers.logits_layout import DraftVocabExchange, LogitsLayout, VocabSlice
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative import eagle_megakernel
+from sglang.srt.speculative import eagle_worker_v2 as worker_module
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
@@ -203,6 +209,97 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
             self.assertIs(dw.draft_runner.attn_backend, candidate_backend)
 
         self.assertIs(dw.draft_runner.attn_backend, initial_backend)
+
+
+class _NotALogitsProcessor:
+    def draft_vocab_layout(self, lm_head):
+        return None
+
+
+class TestVocabShardDraftEligibility(CustomTestCase):
+    LAYOUT = LogitsLayout(
+        kind="vocab",
+        group="tp",
+        distinct_batches=True,
+        vocab=VocabSlice(start=8, valid=8, vocab_size=32),
+    )
+
+    def _enable(self, *, lp_cls=LogitsProcessor, layout=LAYOUT, **overrides):
+        """Run _enable_vocab_shard_draft on an eligible draft with ``overrides``."""
+        cfg = dict(
+            is_cuda=True,
+            out_of_tree=False,
+            attn_dp_size=4,
+            topk=1,
+            rejection=False,
+            adaptive=False,
+            hot_token_id=None,
+            lora=False,
+            runtime=eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME,
+            step_fold=None,
+            mlp_tp_gather=True,
+        )
+        cfg.update(overrides)
+        lp = object.__new__(lp_cls)
+        lp._verify_exchange = None
+        worker = object.__new__(EagleDraftWorker)
+        worker.topk = cfg["topk"]
+        worker.hot_token_id = cfg["hot_token_id"]
+        worker.draft_runtime = cfg["runtime"]
+        worker.draft_runner = SimpleNamespace(
+            model=SimpleNamespace(logits_processor=lp, lm_head=object())
+        )
+        patches = dict(
+            _is_cuda=cfg["is_cuda"],
+            current_platform=SimpleNamespace(is_out_of_tree=lambda: cfg["out_of_tree"]),
+            get_parallel=lambda: SimpleNamespace(
+                attn_dp_size=cfg["attn_dp_size"], tp_size=4
+            ),
+            get_spec=lambda: SimpleNamespace(
+                speculative_use_rejection_sampling=cfg["rejection"],
+                speculative_adaptive=cfg["adaptive"],
+            ),
+            get_lora=lambda: SimpleNamespace(enable_lora=cfg["lora"]),
+            megakernel_entry=lambda model, name: (
+                cfg["step_fold"] if name == "draft_step_fold" else None
+            ),
+            require_mlp_tp_gather=lambda: cfg["mlp_tp_gather"],
+        )
+        with contextlib.ExitStack() as stack:
+            for name, value in patches.items():
+                stack.enter_context(mock.patch.object(worker_module, name, value))
+            stack.enter_context(
+                mock.patch.object(lp_cls, "draft_vocab_layout", return_value=layout)
+            )
+            enabled = worker._enable_vocab_shard_draft()
+        return enabled, lp._verify_exchange
+
+    def test_greedy_pure_dp_draft_installs_the_vocab_exchange(self):
+        enabled, exchange = self._enable()
+        self.assertTrue(enabled)
+        self.assertEqual(exchange, DraftVocabExchange(layout=self.LAYOUT))
+
+    def test_any_other_draft_keeps_the_stock_path(self):
+        cases = (
+            ("not CUDA", dict(is_cuda=False)),
+            ("out-of-tree platform", dict(out_of_tree=True)),
+            ("attention TP", dict(attn_dp_size=2)),
+            ("topk > 1", dict(topk=2)),
+            ("rejection sampling", dict(rejection=True)),
+            ("adaptive", dict(adaptive=True)),
+            ("token map", dict(hot_token_id=torch.arange(4))),
+            ("LoRA", dict(lora=True)),
+            ("megakernel draft runtime", dict(runtime=object())),
+            ("megakernel draft step fold", dict(step_fold=object())),
+            ("unsynchronized graph buckets", dict(mlp_tp_gather=False)),
+            ("not a LogitsProcessor", dict(lp_cls=_NotALogitsProcessor)),
+            ("no vocab layout", dict(layout=None)),
+        )
+        for reason, overrides in cases:
+            with self.subTest(reason=reason):
+                enabled, exchange = self._enable(**overrides)
+                self.assertFalse(enabled)
+                self.assertIsNone(exchange)
 
 
 if __name__ == "__main__":
