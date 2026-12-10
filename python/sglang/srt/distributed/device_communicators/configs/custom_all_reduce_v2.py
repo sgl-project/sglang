@@ -467,15 +467,23 @@ def _rocm_gfx1250_configs(
         # late rank) at 16 MB; hier_ring_simple wins from 24 MB
         tp8 = configs[8].graph._replace(hier_2shot_push=Range(8 * MB + 16, 16 * MB))
         configs[8] = configs[8]._replace(graph=tp8, eager=tp8)
-    # 16 ranks span two hosts in one fabric clique. Tuned there with and
-    # without a late rank: across hosts 2shot_push pays two fabric hops, so
-    # 1shot_push wins to 256 KB, and a block per CU keeps 2shot_push ahead of
-    # RCCL to 64 MB. When both partitions of every accelerator are in the group,
-    # hier_2shot_push reduces each pair first, so only half the tensor crosses
-    # the fabric: above 2 MB it beats 2shot_push by 13-33% back to back, so it
-    # takes over to 64 MB. Up to 2 MB 2shot_push stays: it is 13% faster than
-    # hier with a late rank, as in serving after the MoE, and 7-11% slower
-    # back to back at 512 KB-1 MB. ring_simple takes the sizes above 64 MB.
+    # 12 and 16 ranks span two hosts in one fabric clique, a block per CU.
+    # Tuned on partition pairs (6 + 6 and 8 + 8 ranks) back to back and with a
+    # late rank, graph mode, alike with either HIP_FORCE_DEV_KERNARG, which
+    # leaves the kernels after these all-reduces at their normal speed here
+    # (an fp8 cast after each, eager, up to 48 MB).
+    # TP16: across hosts 2shot_push pays two fabric hops, so 1shot_push wins to
+    # 256 KB, and a block per CU keeps 2shot_push ahead of RCCL to 64 MB. When
+    # both partitions of every accelerator are in the group, hier_2shot_push
+    # reduces each pair first, so only half the tensor crosses the fabric:
+    # above 2 MB it beats 2shot_push by 13-33% back to back and takes over to
+    # 32 MB, where the default max_size caps it. Up to 2 MB 2shot_push stays:
+    # it is 13% faster than hier with a late rank, as in serving after the MoE,
+    # and 7-11% slower back to back at 512 KB-1 MB. 2shot_push_pairs then takes
+    # 32-40 MB, 9-15% ahead of hier_ring_simple, and hier_ring_simple the
+    # sizes above, 19-23% ahead of 2shot_push at 48-64 MB and 10-20% ahead of
+    # ring_simple at 128-256 MB. Other groups keep 2shot_push to 64 MB and
+    # ring_simple above.
     tp16 = Heuristic(
         256 * KB,
         0,
@@ -483,15 +491,23 @@ def _rocm_gfx1250_configs(
         two_shot_push_threshold=64 * MB,
         hier_2shot_push=Range(2 * MB + 16, 64 * MB),
         ring_simple=Range(64 * MB + 16, 4 * 1024 * MB),
+        hier_ring_simple=Range(40 * MB + 16, 4 * 1024 * MB),
     )
-    if dev_kernarg:
-        # Partition pairs at TP16: hier_ring_simple beats ring_simple by 17% at
-        # 128 MB and 7% at 512 MB, also with a late rank, and 2shot_push from
-        # 32 MB (21% at 64 MB). hier_2shot_push is tried first and keeps the
-        # sizes it covers, so this takes 32-64 MB only where the default
-        # max_size caps hier at 32 MB.
-        tp16 = tp16._replace(hier_ring_simple=Range(32 * MB + 16, 4 * 1024 * MB))
     configs[16] = configs[8]._replace(graph=tp16, eager=tp16, num_push_blocks=num_sm)
+    # TP12 (partition pairs over 6 accelerators): 1shot_push to 384 KB, then
+    # 2shot_push_pairs to 48 MB, hier_ring_simple above. Sizes that do not split
+    # into whole warp hunks per rank (powers of two) cost the unrolled kernels
+    # and the rings up to 50% here, so the cutoffs keep every measured size
+    # within 5% of the fastest path but 40 MB (RCCL 15% ahead). ring_simple
+    # loses to RCCL at 64 MB, so other groups take RCCL above 48 MB.
+    tp12 = Heuristic(
+        384 * KB,
+        0,
+        0,
+        two_shot_push_threshold=48 * MB,
+        hier_ring_simple=Range(48 * MB + 16, 4 * 1024 * MB),
+    )
+    configs[12] = configs[8]._replace(graph=tp12, eager=tp12, num_push_blocks=num_sm)
     if spx and dev_kernarg:
         # SPX (a whole accelerator per rank), tuned at TP2/TP4: a push block
         # per CU, as many as the device reports (num_sm); 1shot_push beats

@@ -135,25 +135,27 @@ _GATHER_EMPTY = 0x80000001 - (1 << 32)
 
 def _is_partition_pair_group(group: ProcessGroup, device: torch.device) -> bool:
     """Whether ranks 2g, 2g + 1 of ``group`` are the two partitions of gfx1250
-    accelerator g, over 2-4 accelerators (TP4 / TP6 / TP8). Collective."""
+    accelerator g, over 2-4 accelerators (TP4 / TP6 / TP8, one node) or 6-8
+    (TP12 / TP16, across nodes). Collective."""
     world_size = dist.get_world_size(group=group)
-    return world_size in (4, 6, 8) and probe_dpx_pairs(group, device) == [
+    return world_size in (4, 6, 8, 12, 16) and probe_dpx_pairs(group, device) == [
         [r, r + 1] for r in range(0, world_size, 2)
     ]
 
 
 def default_on_gfx1250(group: ProcessGroup, device: torch.device) -> bool:
     """Whether carv2 is the default for this gfx1250 group: the measured
-    layouts on a single node, SPX accelerators with 2 or 4 ranks and partition
-    pairs over 2-4 accelerators. Collective."""
+    layouts, SPX accelerators with 2 or 4 ranks on a single node, and partition
+    pairs over 2-4 accelerators of a single node or 6-8 accelerators across
+    nodes (the dispatch then admits only a single fabric clique). Collective."""
     world_size = dist.get_world_size(group=group)
-    if world_size not in (2, 4, 6, 8):
+    if world_size not in (2, 4, 6, 8, 12, 16):
         return False
     if not all(in_the_same_node_as(group, source_rank=0)):
-        return False
+        return world_size in (12, 16) and _is_partition_pair_group(group, device)
     if world_size in _INBOX_RANGES and probe_spx(group, device):
         return True
-    return _is_partition_pair_group(group, device)
+    return world_size <= 8 and _is_partition_pair_group(group, device)
 
 
 class _Gfx1250Inbox:
@@ -518,7 +520,11 @@ class CustomAllReduceV2:
                 self.world_size,
                 *_INBOX_RANGES[self.world_size],
             )
-        elif self._partition_pairs and not is_multinode:
+        elif (
+            self._partition_pairs
+            and not is_multinode
+            and self.world_size in _PAIRS_INBOX_RANGES
+        ):
             self._inbox = _Gfx1250Inbox(
                 group,
                 device,

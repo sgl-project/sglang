@@ -114,6 +114,19 @@ class TestGfx1250DefaultLayouts(CustomTestCase):
         self.assertFalse(self.default_on(8, pairs=None))
         self.assertFalse(self.default_on(8, pairs=[[0, 2], [1, 3], [4, 6], [5, 7]]))
 
+    def test_multi_node_partition_pairs(self):
+        # 6-8 accelerators across nodes; the dispatch then needs one fabric clique
+        for world_size in (12, 16):
+            self.assertTrue(
+                self.default_on(
+                    world_size, pairs=self.pairs(world_size), same_node=False
+                )
+            )
+            self.assertFalse(self.default_on(world_size, pairs=None, same_node=False))
+        misordered = [[0, 2], [1, 3]] + [[r, r + 1] for r in range(4, 16, 2)]
+        self.assertFalse(self.default_on(16, pairs=misordered, same_node=False))
+        self.assertFalse(self.default_on(16, spx=True, same_node=False))
+
     def test_multi_node_and_other_sizes(self):
         self.assertFalse(self.default_on(8, pairs=self.pairs(8), same_node=False))
         self.assertFalse(self.default_on(4, spx=True, same_node=False))
