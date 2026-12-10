@@ -1968,7 +1968,8 @@ def _set_envs_and_config(server_args: ServerArgs):
     )
     if cfg.device == "xpu":
         # Workaround: the torch XPU static Triton launcher segfaults loading inductor kernels
-        # (compiled repetition penalty); drop once torch XPU fixes it. Must be set before workers spawn.
+        # (compiled repetition penalty); likely pytorch/pytorch#199511, drop once the XPU torch
+        # pin includes that fix. Must be set before workers spawn.
         os.environ.setdefault("TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER", "0")
 
     if os.environ.get("TRTLLM_ENABLE_PDL", "1") != "0":

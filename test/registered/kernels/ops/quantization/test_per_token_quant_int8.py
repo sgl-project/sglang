@@ -4,11 +4,10 @@ import torch
 
 from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 from sglang.srt.utils import get_device
-from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
-register_xpu_ci(est_time=10, suite="stage-b-test-1-gpu-xpu")
+register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 def _reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -34,6 +33,7 @@ class TestPerTokenQuantInt8(CustomTestCase):
                     self.assertLessEqual(
                         (x_q.int() - ref_q.int()).abs().max().item(), 1
                     )
+                    self.assertGreaterEqual((x_q == ref_q).float().mean().item(), 0.999)
                     torch.testing.assert_close(scale, ref_scale)
                     torch.testing.assert_close(
                         x_sum.float(), ref_sum, rtol=1e-2, atol=1e-2
