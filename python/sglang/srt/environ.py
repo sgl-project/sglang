@@ -2883,6 +2883,9 @@ class Envs:
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
+    # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100 and
+    # SM103; other GPUs and layouts keep the Triton kernel.
+    SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA = EnvBool(False)
 
     # ===================================================================
     # Plugin system
