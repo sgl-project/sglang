@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from collections.abc import Callable
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -538,7 +539,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         self.quant_config = quant_config
         self.cutlass_fp8_supported = cutlass_fp8_supported()
         self.enable_flashinfer_bmm = flashinfer_per_tensor_fp8_supported()
-        self.apply_static_fp8_bmm = apply_fp8_linear_bmm_flashinfer
+        self.should_use_torch_scaled_mm: Callable[[], bool] | None = None
         self.use_marlin = False
         if is_cuda():
             self.use_marlin = (
@@ -660,7 +661,12 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                 input_scale=layer.input_scale,
                 bias=bias,
             )
-        if self.use_sm120_fp8:
+        use_torch_scaled_mm = (
+            self.should_use_torch_scaled_mm is not None
+            and layer.use_flashinfer_bmm
+            and self.should_use_torch_scaled_mm()
+        )
+        if self.use_sm120_fp8 and not use_torch_scaled_mm:
             from sglang.kernels.ops.gemm import try_sm120_fp8_linear
 
             output = try_sm120_fp8_linear(
@@ -673,13 +679,14 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
             if output is not None:
                 return output
         if layer.use_flashinfer_bmm:
-            return self.apply_static_fp8_bmm(
+            return apply_fp8_linear_bmm_flashinfer(
                 input=x,
                 weight=layer.weight,
                 weight_scale=layer.weight_scale,
                 input_scale=layer.input_scale,
                 bias=bias,
                 pre_quant_output_dtype=layer.orig_dtype,
+                use_torch_scaled_mm=use_torch_scaled_mm,
             )
         return apply_fp8_linear(
             input=x,
