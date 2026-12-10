@@ -202,6 +202,8 @@ the header and the import edits listed here, and update its commit.
 | `moe/tlx_moe.py` | `kernels/moe/gfx950.py` | `2e8256a9b` | `_register_matmul_core` from `gemm/tlx_mm.py` |
 | `communication/tlx_allreduce.py` | `kernels/allreduce/gfx950.py` | `cd4203881` | `DevicePtr`, `IpcBuffer` and the allocation flags from `communication/tlx_allreduce_ipc.py` |
 | `communication/tlx_allreduce_ipc.py` | `kernels/allreduce/_ipc.py` | `cd4203881` | none |
+| `attention/tlx_paged_attn_decode.py` | `kernels/paged_attn/gfx950_decode.py` | `3f8e042fe` | none |
+| `attention/tlx_paged_attn_prefill.py` | `kernels/paged_attn/gfx950_prefill.py` | `3f8e042fe` | none |
 
 `InvalidInput` and `UnsupportedOp` are the two exception classes of upstream's
 `_catalog.py`, whose op table SGLang does not use. Upstream's
