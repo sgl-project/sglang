@@ -422,6 +422,272 @@ def all_gather_inner(
     return output.clone() if safe else output
 
 
+@triton.jit
+def _st_128(out_ptr, x, y, z, w, mask):
+    return tl.inline_asm_elementwise(
+        """
+        {
+            .reg .pred %p0;
+            setp.eq.s32 %p0, $6, 1;
+            @!%p0 bra end;
+            st.global.v4.b32 [$1], {$2, $3, $4, $5};
+            end:
+        }
+        """,
+        "=r,l,r,r,r,r,r",
+        args=[out_ptr, x, y, z, w, mask.to(tl.int32)],
+        dtype=(tl.uint32),
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _bf16x2_plus_zero(word):
+    # bf16 -0.0 -> +0.0 in both halves, as adding the other ranks' zeros does.
+    lo = word & 0xFFFF
+    hi = word >> 16
+    lo = tl.where(lo == 0x8000, 0, lo)
+    hi = tl.where(hi == 0x8000, 0, hi)
+    return (hi << 16) | lo
+
+
+@triton.jit
+def _block0_wait(tid, pid, delay_ns):
+    # Block 0 spins on %globaltimer for at least delay_ns; returns tid, so the wait stays
+    # ahead of the code that uses it.
+    return tl.inline_asm_elementwise(
+        """
+        {
+            .reg .pred %p0, %p1;
+            .reg .u64 %t0, %t1, %d;
+            setp.eq.s32 %p0, $2, 0;
+            @!%p0 bra end;
+            cvt.u64.u32 %d, $3;
+            mov.u64 %t0, %globaltimer;
+            spin:
+            mov.u64 %t1, %globaltimer;
+            sub.u64 %t1, %t1, %t0;
+            setp.lt.u64 %p1, %t1, %d;
+            @%p1 bra spin;
+            end:
+            mov.u32 $0, $1;
+        }
+        """,
+        "=r,r,r,r",
+        args=[tid, pid + tid * 0, delay_ns + tid * 0],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _dp_rows_gather_kernel(
+    local_ptr,
+    comm_ptr,
+    multicast_ptr,
+    signal_pad_ptr,
+    out_ptr,
+    start_ptr,
+    num_ptr,
+    counts_ptr,
+    num_counts,
+    out_rows,
+    ROW_CHUNKS: tl.constexpr,
+    COUNTS_BLOCK: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    RANK: tl.constexpr,
+    WORLD_SIZE: tl.constexpr,
+    WRITES: tl.constexpr,
+    WRITER_DELAY_NS: tl.constexpr,
+) -> None:
+    # Entry barrier: no peer stores into this rank's buffer before its last copy-out ended.
+    _blockwise_barrier(signal_pad_ptr, RANK, WORLD_SIZE, sem="relaxed")
+    _sync_threads()
+
+    pid = tl.program_id(axis=0)
+    tid = _get_flat_tid()
+    stride = tl.num_programs(axis=0) * BLOCK_SIZE
+    if WRITES:
+        if WRITER_DELAY_NS > 0:
+            tid = _block0_wait(tid, pid, WRITER_DELAY_NS)
+        first = tl.load(start_ptr).to(tl.int64) * ROW_CHUNKS
+        end = first + tl.load(num_ptr).to(tl.int64) * ROW_CHUNKS
+        # Each block stores only the gathered chunks its own copy-out reads, since the barrier
+        # below orders a block's stores only for the same block on every rank.
+        block_start = (first // stride) * stride + pid * BLOCK_SIZE
+        while block_start < end:
+            chunk = block_start + tid
+            mask = (chunk >= first) & (chunk < end)
+            in_ptr = local_ptr.to(tl.pointer_type(tl.uint64)) + (chunk - first) * 2
+            mc_ptr = (
+                multicast_ptr.to(tl.int64).to(tl.pointer_type(tl.uint64)) + chunk * 2
+            )
+            x, y, z, w = _local_ld_128(in_ptr, mask)
+            _multimem_st_128(mc_ptr, x, y, z, w, mask)
+            block_start += stride
+
+    _sync_threads()
+    _blockwise_barrier(signal_pad_ptr, RANK, WORLD_SIZE, sem="acq_rel")
+    _sync_threads()
+
+    offs = tl.arange(0, COUNTS_BLOCK)
+    counts = tl.load(counts_ptr + offs, mask=offs < num_counts, other=0)
+    filled_chunks = tl.sum(counts.to(tl.int64), axis=0) * ROW_CHUNKS
+    out_chunks = out_rows * ROW_CHUNKS
+    block_start = pid * BLOCK_SIZE
+    while block_start < out_chunks:
+        chunk = block_start + tid
+        mask = chunk < out_chunks
+        filled = chunk < filled_chunks
+        src = comm_ptr.to(tl.pointer_type(tl.uint64)) + chunk * 2
+        x, y, z, w = _local_ld_128(src, mask & filled)
+        x = tl.where(filled, _bf16x2_plus_zero(x), 0)
+        y = tl.where(filled, _bf16x2_plus_zero(y), 0)
+        z = tl.where(filled, _bf16x2_plus_zero(z), 0)
+        w = tl.where(filled, _bf16x2_plus_zero(w), 0)
+        dst = out_ptr.to(tl.pointer_type(tl.uint64)) + chunk * 2
+        _st_128(dst, x, y, z, w, mask)
+        block_start += stride
+
+
+def dp_rows_gather_inner(
+    state: MultimemAllGatherState,
+    global_tokens: torch.Tensor,
+    local_tokens: torch.Tensor,
+    *,
+    start: torch.Tensor,
+    num: torch.Tensor,
+    counts: torch.Tensor,
+    writes: bool,
+    writer_delay_ns: int = 0,
+) -> None:
+    """``global_tokens`` [R, H] bf16 = the SUM_LEN DP gather by all-reduce: rows
+    ``[start, start + num)`` from each DP group's writer rank (``writes``), rows past
+    ``sum(counts)`` zero, -0.0 as +0.0. ``start`` / ``num`` / ``counts`` are device
+    tensors (``counts``: every DP group's row count); one launch, no host sync.
+    ``writer_delay_ns`` is for tests: a writer's block 0 waits that long before its
+    stores, so a copy-out that does not wait for every store it reads shows."""
+    rows, hidden = global_tokens.shape
+    assert hidden == state.hidden_dim and rows <= state.max_token_num
+    assert global_tokens.is_contiguous() and local_tokens.is_contiguous()
+    num_blocks = min(_MAX_BLOCKS, max(_MIN_BLOCKS, (rows * hidden) >> 17))
+    hdl = state.symm_mem_hdl
+    _dp_rows_gather_kernel[(num_blocks, 1, 1)](
+        local_ptr=local_tokens,
+        comm_ptr=state.comm_buff,
+        multicast_ptr=hdl.multicast_ptr,
+        signal_pad_ptr=hdl.signal_pad_ptrs_dev,
+        out_ptr=global_tokens,
+        start_ptr=start,
+        num_ptr=num,
+        counts_ptr=counts,
+        num_counts=counts.numel(),
+        out_rows=rows,
+        ROW_CHUNKS=hidden // _NUMEL_PER_THREAD,
+        COUNTS_BLOCK=triton.next_power_of_2(max(counts.numel(), 2)),
+        BLOCK_SIZE=_BLOCK_THREADS,
+        RANK=hdl.rank,
+        WORLD_SIZE=hdl.world_size,
+        WRITES=1 if writes else 0,
+        WRITER_DELAY_NS=writer_delay_ns,
+        num_warps=_BLOCK_THREADS // 32,
+    )
+
+
+class MultimemDpRowGatherer:
+    """The logits path's DP gather of hidden-state rows (``--enable-logits-dp-gather-multimem``)
+    as one multimem store per writer rank into a TP-group symmetric buffer, in place of the
+    SUM_LEN all-reduce of a zero buffer. Built on the first eager call; ``gather`` returns
+    False (caller takes the stock path) when the state or the input does not fit, on every
+    rank alike (TP-replicated shapes)."""
+
+    _UNINIT = object()
+
+    def __init__(self, max_tokens: int, *, enabled: bool):
+        self._max_tokens = int(max_tokens)
+        self._state = self._UNINIT if enabled and get_platform().is_cuda else None
+
+    def gather(
+        self,
+        global_tokens: torch.Tensor,
+        local_tokens: torch.Tensor,
+        *,
+        start: torch.Tensor,
+        num: torch.Tensor,
+        counts: torch.Tensor,
+        writes: bool,
+    ) -> bool:
+        if self._state is None:
+            return False
+        if (
+            global_tokens.dtype != torch.bfloat16
+            or local_tokens.dtype != torch.bfloat16
+            or global_tokens.dim() != 2
+            or global_tokens.shape[-1] % _NUMEL_PER_THREAD != 0
+            or not global_tokens.is_contiguous()
+            or not local_tokens.is_contiguous()
+            or global_tokens.data_ptr() % 16 != 0
+            or local_tokens.data_ptr() % 16 != 0
+            or global_tokens.shape[0] > self._max_tokens
+        ):
+            return False
+        if self._state is self._UNINIT:
+            if torch.cuda.is_current_stream_capturing():
+                return False
+            self._state = self._create_state(hidden_size=global_tokens.shape[-1])
+            if self._state is None:
+                return False
+            _log_dp_row_gather(self._state.world_size, self._max_tokens)
+        if global_tokens.shape[-1] != self._state.hidden_dim:
+            return False
+        dp_rows_gather_inner(
+            self._state,
+            global_tokens,
+            local_tokens,
+            start=start,
+            num=num,
+            counts=counts,
+            writes=writes,
+        )
+        return True
+
+    def _create_state(self, *, hidden_size: int):
+        try:
+            from sglang.srt.distributed.parallel_state import get_tp_group
+
+            tp_group = get_tp_group()
+            if tp_group.world_size <= 1:
+                return None
+            state = create_state(
+                group=tp_group.device_group,
+                rank_in_group=tp_group.rank_in_group,
+                max_tokens=self._max_tokens,
+                hidden_size=hidden_size,
+            )
+            if state.symm_mem_hdl.multicast_ptr == 0:
+                logger.warning(
+                    "multimem DP row gather disabled (no multicast for world_size=%d)",
+                    tp_group.world_size,
+                )
+                return None
+            return state
+        except Exception as e:
+            logger.warning("multimem DP row gather disabled (%s)", e)
+            return None
+
+
+def _log_dp_row_gather(world_size: int, max_tokens: int) -> None:
+    from sglang.srt.utils.log_utils import log_info_on_rank0
+
+    log_info_on_rank0(
+        logger,
+        f"--enable-logits-dp-gather-multimem: the logits path gathers DP hidden rows by "
+        f"multimem stores over TP {world_size} (up to {max_tokens} rows) instead of an all-reduce",
+    )
+
+
 # ------------------------------------------------------------------------------
 # Guarded wrapper
 # ------------------------------------------------------------------------------

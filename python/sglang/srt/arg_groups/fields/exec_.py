@@ -882,6 +882,16 @@ class ExecComm(msgspec.Struct):
         bool,
         "Enable using torch symm mem for all-reduce kernel and fall back to NCCL. Only supports CUDA device SM90 and above. SM90 supports world size 4, 6, 8. SM100 supports world size 6, 8.",
     ] = False
+    enable_logits_dp_gather_multimem: A[
+        bool,
+        "With DP attention and a vocabulary-parallel LM head (no --enable-dp-lm-head), "
+        "gather the DP groups' hidden states for the LM head by NVLink multimem stores "
+        "into a TP-group symmetric buffer instead of an all-reduce of a zero-filled buffer. "
+        "Meant for TP above 16, where that all-reduce runs on NCCL. Each LM head allocates "
+        "max running requests x draft tokens x DP size bf16 rows of the hidden size; "
+        "larger batches and GPUs without NVLink multicast keep the all-reduce. "
+        "CUDA only; the TP group must lie in one NVLink domain.",
+    ] = False
     enable_scattered_sconv: A[
         bool,
         "Inkling: replace the attention/MLP output all-reduce with a hidden-dimension reduce-scatter, run the channelwise output short convolution on the [T, H/P] shard, then all-gather before the residual add. This shards the convolution cache across tensor-parallel ranks without changing communication volume.",
