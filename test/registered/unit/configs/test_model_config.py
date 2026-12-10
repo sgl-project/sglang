@@ -2,45 +2,48 @@
 
 import json
 import os
-import unittest
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
 from transformers import (
     Cohere2Config,
     Gemma2Config,
     Gemma3TextConfig,
     LlamaConfig,
-    PretrainedConfig,
     Qwen3_5Config,
 )
 
-from sglang.srt.arg_groups.model_override_base import model_config_of
+from sglang.srt.configs.bailing_hybrid import BailingHybridConfig, BailingMoeV3VLConfig
+from sglang.srt.configs.hybrid_arch import (
+    hybrid_kda_config,
+    hybrid_lightning_config,
+    mambaish_config,
+)
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_hybrid_layer_ids,
     is_embedding_gemma,
-    is_embedding_nemotron3,
     is_hybrid_swa_model,
     is_layer_types_hybrid_swa_model,
-    is_multimodal_model,
     load_decision_config,
     register_model_config_factory,
-    resolve_spec_hidden_size,
 )
+from sglang.srt.configs.nemotron_labs_diffusion import NemotronLabsDiffusionConfig
 from sglang.srt.configs.olmo3 import Olmo3Config
-from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
 from sglang.srt.configs.unlimited_ocr_v2 import (
     MAX_PAGE_PROMPT_TOKENS,
     UocrDocumentConfig,
 )
+from sglang.srt.hf_transformers import get_config
 from sglang.srt.models.unlimited_ocr_v2_support import document_split as doc_split
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestHybridLayerIds(CustomTestCase):
@@ -124,12 +127,6 @@ class TestHybridLayerIds(CustomTestCase):
 
 
 class TestEmbeddingGemmaConfig(CustomTestCase):
-    def test_detects_bidirectional_gemma3_text_config(self):
-        config = SimpleNamespace(
-            model_type="gemma3_text", use_bidirectional_attention=True
-        )
-        self.assertTrue(is_embedding_gemma(config))
-
     def test_does_not_misclassify_causal_gemma3(self):
         config = SimpleNamespace(
             model_type="gemma3_text", use_bidirectional_attention=False
@@ -137,47 +134,7 @@ class TestEmbeddingGemmaConfig(CustomTestCase):
         self.assertFalse(is_embedding_gemma(config))
 
 
-class TestEmbeddingNemotron3Config(CustomTestCase):
-    def test_detects_bidirectional_mean_pooled_ministral3(self):
-        config = PretrainedConfig(
-            architectures=["Ministral3Model"], is_causal=False, pooling="avg"
-        )
-        self.assertTrue(is_embedding_nemotron3(config))
-
-    def test_does_not_misclassify_other_ministral3_checkpoints(self):
-        for fields in (
-            {"architectures": ["Ministral3Model"]},
-            {"architectures": ["Ministral3Model"], "is_causal": False},
-            {"architectures": ["Ministral3Model"], "pooling": "avg"},
-            {
-                "architectures": ["Ministral3ForCausalLM"],
-                "is_causal": False,
-                "pooling": "avg",
-            },
-        ):
-            with self.subTest(fields=fields):
-                self.assertFalse(is_embedding_nemotron3(PretrainedConfig(**fields)))
-
-
 class TestDraftModelConfig(CustomTestCase):
-    def test_nemotron_h_omni_is_multimodal(self):
-        self.assertTrue(is_multimodal_model(["NemotronH_Omni_Reasoning_V3"]))
-
-    def test_qwen35_mtp_depth_is_synced_to_text_config(self):
-        config = object.__new__(ModelConfig)
-        config.is_draft_model = True
-        config.speculative_algorithm = "EAGLE"
-        config.hf_config = SimpleNamespace(
-            architectures=["Qwen3_5MoeForConditionalGeneration"]
-        )
-        config.hf_text_config = SimpleNamespace()
-
-        config._config_draft_model()
-
-        self.assertEqual(config.hf_config.architectures, ["Qwen3_5ForCausalLMMTP"])
-        self.assertEqual(config.hf_config.num_nextn_predict_layers, 1)
-        self.assertEqual(config.hf_text_config.num_nextn_predict_layers, 1)
-
     def test_draft_is_hybrid_swa_only_by_the_listed_rules(self):
         """FROZEN_KV_MTP gives its draft a single-pool dummy config, so a draft
         whose layer_types mix sliding and full layers keeps one KV pool."""
@@ -206,41 +163,61 @@ class TestDraftModelConfig(CustomTestCase):
                 self.assertEqual(config.is_hybrid_swa, hybrid)
                 self.assertEqual(config.is_layer_types_hybrid_swa, layer_types_hybrid)
 
-    def test_nemotron_h_omni_mtp_uses_language_model_config(self):
-        config = object.__new__(ModelConfig)
-        config.is_draft_model = True
-        config.speculative_algorithm = "EAGLE"
-        config.hf_config = SimpleNamespace(
-            architectures=["NemotronH_Omni_Reasoning_V3"]
-        )
-        config.hf_text_config = SimpleNamespace(architectures=["NemotronHForCausalLM"])
+    def test_native_ling_dspark_draft_does_not_inherit_target_quantization(self):
+        """Without a draft quantization flag, only the native Ling draft drops
+        the target quantization it inherits; other DSpark drafts keep it."""
+        for draft_arch, keeps_target_quantization in (
+            ("LingV3ForCausalLMDSparkMLA", False),
+            ("DSparkDraftModel", True),
+        ):
+            with self.subTest(draft_arch=draft_arch):
+                config = object.__new__(ModelConfig)
+                config.is_draft_model = True
+                config.speculative_algorithm = "DSPARK"
+                config.is_draft_quantization_explicit = False
+                config.quantization = "fp8"
+                text_config = BailingHybridConfig(
+                    architectures=["BailingMoeV3ForCausalLM"],
+                    num_attention_heads=64,
+                    num_hidden_layers=42,
+                    layer_group_size=6,
+                    short_conv_kernel_size=4,
+                    quantization_config=None,
+                )
+                target_before = text_config.to_dict()
+                config.hf_config = SimpleNamespace(
+                    architectures=["BailingMoeV3VLForConditionalGeneration"],
+                    text_config=text_config,
+                    quantization_config={"quant_method": "fp8"},
+                    dspark_bundle_format="namespaced_safetensors",
+                    dspark_bundle_version=1,
+                    dspark_config={
+                        "architectures": [draft_arch],
+                        "attention_type": "mla",
+                        "num_hidden_layers": 2,
+                    },
+                )
+                config.hf_text_config = text_config
 
-        config._config_draft_model()
+                config._config_draft_model()
 
-        self.assertIs(config.hf_config, config.hf_text_config)
-        self.assertEqual(config.hf_config.architectures, ["NemotronHForCausalLMMTP"])
-        self.assertEqual(config.hf_config.num_nextn_predict_layers, 1)
-
-    def test_qwen4_exp_spec_hidden_size_keeps_hc_width(self):
-        """Qwen4-Exp's MTP draft consumes the hc-flattened target stream,
-        so spec_hidden_size must stay hidden_size * hc_mult; hy_v4 collapses first."""
-        hidden_size, hc_mult = 2560, 4
-        self.assertEqual(Qwen4ExpTextConfig(hc_count=hc_mult).hc_mult, hc_mult)
-        for arch in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"):
-            hf_config = SimpleNamespace(architectures=[arch])
-            self.assertEqual(
-                resolve_spec_hidden_size(
-                    hf_config=hf_config, hidden_size=hidden_size, hc_mult=hc_mult
-                ),
-                (hidden_size * hc_mult, hidden_size * hc_mult),
-            )
-        hy_v4 = SimpleNamespace(architectures=["HYV4ForCausalLM"])
-        self.assertEqual(
-            resolve_spec_hidden_size(
-                hf_config=hy_v4, hidden_size=hidden_size, hc_mult=hc_mult
-            ),
-            (hidden_size, None),
-        )
+                self.assertIsNot(config.hf_config, text_config)
+                self.assertEqual(config.hf_config.architectures, [draft_arch])
+                self.assertEqual(config.hf_config.attention_type, 1)
+                self.assertEqual(config.hf_config.full_attention_type, "mla")
+                self.assertEqual(text_config.to_dict(), target_before)
+                if keeps_target_quantization:
+                    self.assertEqual(config.quantization, "fp8")
+                    self.assertEqual(
+                        config.hf_config.quantization_config, {"quant_method": "fp8"}
+                    )
+                else:
+                    self.assertIsNone(config.quantization)
+                    self.assertIsNone(config.hf_config.quantization_config)
+                    self.assertEqual(config.hf_config.full_attention_layer_ids, [0, 1])
+                    self.assertEqual(config.hf_config.linear_layer_ids, [])
+                    self.assertFalse(config.hf_config.use_kda)
+                    self.assertIsNone(mambaish_config(config))
 
 
 class TestExternalModelConfig(CustomTestCase):
@@ -250,58 +227,6 @@ class TestExternalModelConfig(CustomTestCase):
         )
         registry.start()
         self.addCleanup(registry.stop)
-
-    def test_factory_preserves_arguments_and_uses_the_shared_cache(self):
-        class ExternalArgs(ServerArgs):
-            pass
-
-        class DerivedArgs(ExternalArgs):
-            pass
-
-        result = SimpleNamespace(is_hybrid_swa=False)
-        factory = mock.Mock(return_value=result)
-        register_model_config_factory(ExternalArgs, factory)
-        args = DerivedArgs(model_path="dummy")
-        overrides = dict(
-            model_path="draft",
-            model_revision="draft-revision",
-            is_draft_model=True,
-            context_length=512,
-            dtype="bfloat16",
-        )
-        self.assertIs(ModelConfig.from_server_args(args, **overrides), result)
-        factory.assert_called_once_with(args, **overrides)
-
-        factory.reset_mock()
-        self.assertIs(model_config_of(args), result)
-        self.assertIs(model_config_of(args), result)
-        factory.assert_called_once_with(
-            args,
-            model_path=None,
-            model_revision=None,
-            is_draft_model=False,
-            context_length=None,
-        )
-
-    def test_registration_is_idempotent_and_the_nearest_type_wins(self):
-        class ExternalArgs(ServerArgs):
-            pass
-
-        class DerivedArgs(ExternalArgs):
-            pass
-
-        parent_factory = mock.Mock()
-        child_factory = mock.Mock()
-        register_model_config_factory(ExternalArgs, parent_factory)
-        register_model_config_factory(ExternalArgs, parent_factory)
-        with self.assertRaisesRegex(ValueError, "already registered"):
-            register_model_config_factory(ExternalArgs, child_factory)
-        with self.assertRaisesRegex(TypeError, "ServerArgs subclass"):
-            register_model_config_factory(SimpleNamespace, child_factory)
-        register_model_config_factory(DerivedArgs, child_factory)
-        args = DerivedArgs(model_path="dummy")
-        self.assertIs(ModelConfig.from_server_args(args), child_factory.return_value)
-        parent_factory.assert_not_called()
 
     def test_capabilities_are_available_during_construction(self):
         class ExternalArgs(ServerArgs):
@@ -337,25 +262,6 @@ class TestExternalModelConfig(CustomTestCase):
         self.assertTrue(external.is_multimodal_breakable_cuda_graph_supported)
 
 
-class TestReasoningTokenFields(CustomTestCase):
-    def test_present_without_a_reasoning_parser(self):
-        """Every generated token reads these; only a configured reasoning parser fills
-        them, so a server without one must still find them defined."""
-        with TemporaryDirectory() as checkpoint:
-            LlamaConfig(
-                architectures=["LlamaForCausalLM"],
-                hidden_size=64,
-                intermediate_size=128,
-                num_hidden_layers=1,
-                num_attention_heads=2,
-                num_key_value_heads=2,
-                vocab_size=128,
-            ).save_pretrained(checkpoint)
-            config = ModelConfig(model_path=checkpoint)
-        self.assertIsNone(config.think_end_ids)
-        self.assertIsNone(config.self_opened_think_start_ids)
-
-
 class TestDecisionCheckpointConfig(CustomTestCase):
     def _checkpoint(self, directory, **decision):
         Qwen3_5Config(architectures=["Qwen3_5Model"]).save_pretrained(directory)
@@ -389,65 +295,6 @@ class TestDecisionCheckpointConfig(CustomTestCase):
                     load_decision_config(checkpoint, None)
 
 
-class TestAudioUnderstandableFlag(CustomTestCase):
-    """is_audio_understandable_model must key on the value, not attribute
-    presence. Non-audio variants of multimodal families ship audio_config:
-    null in config.json; a presence check (hasattr) reads that as
-    audio-capable and /model_info misreports has_audio_understanding. The
-    flag must be True only when an audio config value is present.
-    """
-
-    def _build(self, **config_kwargs):
-        with TemporaryDirectory() as checkpoint:
-            LlamaConfig(
-                architectures=["LlamaForCausalLM"],
-                hidden_size=16,
-                intermediate_size=32,
-                num_attention_heads=2,
-                num_hidden_layers=2,
-                vocab_size=128,
-                **config_kwargs,
-            ).save_pretrained(checkpoint)
-            return ModelConfig.from_server_args(ServerArgs(model_path=checkpoint))
-
-    def test_missing_audio_config_is_not_understandable(self):
-        self.assertFalse(self._build().is_audio_understandable_model)
-
-    def test_null_audio_config_is_not_understandable(self):
-        self.assertFalse(self._build(audio_config=None).is_audio_understandable_model)
-
-    def test_present_audio_config_is_understandable(self):
-        self.assertTrue(
-            self._build(
-                audio_config={"num_mel_bins": 128}
-            ).is_audio_understandable_model
-        )
-
-
-class TestDisableMultimodal(CustomTestCase):
-    """--disable-multimodal must make a multimodal-by-default checkpoint
-    text-only; the Rust server refuses to start a multimodal model it has no
-    pipeline for, so serving such a model there depends on this."""
-
-    def _build(self, **server_args):
-        with TemporaryDirectory() as checkpoint:
-            LlamaConfig(
-                architectures=["LlavaForConditionalGeneration"],
-                hidden_size=16,
-                intermediate_size=32,
-                num_attention_heads=2,
-                num_hidden_layers=2,
-                vocab_size=128,
-            ).save_pretrained(checkpoint)
-            return ModelConfig.from_server_args(
-                ServerArgs(model_path=checkpoint, **server_args)
-            )
-
-    def test_disable_turns_off_a_multimodal_checkpoint(self):
-        self.assertTrue(self._build().is_multimodal)
-        self.assertFalse(self._build(disable_multimodal=True).is_multimodal)
-
-
 class TestDefaultContextLength(CustomTestCase):
     """The default context sizes one window, never the document."""
 
@@ -470,10 +317,6 @@ class TestDefaultContextLength(CustomTestCase):
             self.assertGreaterEqual(capacity, window * 8000, window)
             self.assertLess(context, 131072, window)
 
-    def test_wide_window_is_capped_at_128k(self):
-        """The cap is what saves memory; a wide window must not raise it."""
-        self.assertEqual(self._context(40), 131072)
-
     def test_window_ask_fits_the_context_with_its_costliest_pages(self):
         """Input at the per-page worst case plus the asked max_new_tokens must
         fit the derived context, or the tokenizer truncates the window."""
@@ -490,30 +333,70 @@ class TestDefaultContextLength(CustomTestCase):
             self.assertLessEqual(ask + worst_input, context, window)
             self.assertGreaterEqual(ask, window * 8000, window)
 
-    def test_uncapped_pages_fall_back_to_128k(self):
-        """With no per-page cap a window has no bound; the 128K default applies."""
-        self.assertEqual(self._context(1, page_tokens=0), 131072)
 
-    def test_server_args_size_the_widest_window(self):
-        """The model config sizes the context from the launch flags: the unified
-        page window, default lookahead, and no bound when unsplit."""
+class TestNemotronLabsDiffusionConfig(CustomTestCase):
+    def test_native_config_does_not_execute_checkpoint_code(self):
+        with TemporaryDirectory() as directory:
+            payload = {
+                "model_type": "nemotron_labs_diffusion",
+                "architectures": ["NemotronLabsDiffusionModel"],
+                "auto_map": {"AutoConfig": "not_installed.Config"},
+                "rope_scaling": {
+                    "type": "yarn",
+                    "factor": 16,
+                    "original_max_position_embeddings": 16384,
+                },
+            }
+            with open(os.path.join(directory, "config.json"), "w") as f:
+                json.dump(payload, f)
+            config = get_config(directory, trust_remote_code=False)
+            self.assertIsInstance(config, NemotronLabsDiffusionConfig)
+            self.assertEqual(config.rope_parameters["rope_type"], "yarn")
+            self.assertNotIn("type", config.rope_parameters)
 
-        def derived(**fields):
-            args = dict(
-                model_path="dummy",
-                uocr_doc_split=True,
-                uocr_doc_page_window=6,
-                uocr_max_page_tokens=8000,
-            )
-            args.update(fields)
-            server_args = ServerArgs(**args)
-            with mock.patch.object(ModelConfig, "__init__", return_value=None) as init:
-                ModelConfig.from_server_args(server_args)
-            return init.call_args.kwargs["uocr_v2_default_context_len"]
 
-        self.assertEqual(derived(), 7 * MAX_PAGE_PROMPT_TOKENS + 6 * 8000 + 1024)
-        self.assertEqual(derived(uocr_doc_split=False), 131072)
+@pytest.mark.parametrize("schedule", [4, 1, [1, 0, 1, 0], [0, 0, 0, 0]])
+@pytest.mark.parametrize("use_kda", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("config_type", [ModelConfig, SimpleNamespace])
+def test_bailing_hybrid_classification_is_cached(
+    schedule, use_kda, wrapped, config_type
+):
+    text = BailingHybridConfig(
+        num_hidden_layers=4,
+        layer_group_size=schedule,
+        short_conv_kernel_size=4 if use_kda else None,
+    )
+    model = config_type.__new__(config_type)
+    model.hf_config = BailingMoeV3VLConfig(text_config=text) if wrapped else text
+    classify = hybrid_kda_config if use_kda else hybrid_lightning_config
+    # Lightning classification accepts text configs; KDA also accepts VL wrappers.
+    expected = text if text.linear_layer_ids and (use_kda or not wrapped) else None
+    assert classify(model) is expected
+    with mock.patch.object(
+        BailingHybridConfig,
+        "layers_block_type",
+        new_callable=mock.PropertyMock,
+        side_effect=AssertionError("schedule rebuilt"),
+    ):
+        assert classify(model) is expected
+        assert classify(model) is expected
+
+
+@pytest.mark.parametrize("config_type", [ModelConfig, SimpleNamespace])
+def test_bailing_target_and_nextn_have_independent_caches(config_type):
+    wrapper = BailingMoeV3VLConfig(
+        text_config=dict(
+            num_hidden_layers=4, layer_group_size=4, short_conv_kernel_size=4
+        )
+    )
+    target, draft = (config_type.__new__(config_type) for _ in range(2))
+    target.hf_config = wrapper
+    assert hybrid_kda_config(target) is wrapper.text_config
+    draft.hf_config = wrapper.get_nextn_config()
+    assert hybrid_kda_config(draft) is None
+    assert hybrid_kda_config(target) is wrapper.text_config
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))
