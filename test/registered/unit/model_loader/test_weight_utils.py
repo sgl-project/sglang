@@ -7,11 +7,15 @@ import pickle
 import tarfile
 import tempfile
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+import torch.utils._pytree as pytree
+from torch.utils._python_dispatch import TorchDispatchMode
 
+import sglang.srt.model_loader.weight_utils as weight_utils
 from sglang.srt.model_loader.weight_utils import (
     _load_pt_file,
     filter_duplicate_safetensors_files,
@@ -277,6 +281,36 @@ class TestLoadPtFile(CustomTestCase):
         self.assertFalse(os.path.exists(marker))
 
 
+class _LiveBytes(TorchDispatchMode):
+    """Peak bytes held by the tensors the dispatched ops allocate."""
+
+    def __init__(self):
+        super().__init__()
+        self.live = self.peak = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        given = {
+            t.untyped_storage().data_ptr()
+            for t in pytree.tree_leaves((args, kwargs))
+            if isinstance(t, torch.Tensor)
+        }
+        out = func(*args, **kwargs)
+        for t in pytree.tree_leaves(out):
+            if (
+                isinstance(t, torch.Tensor)
+                and t.untyped_storage().data_ptr() not in given
+            ):
+                nbytes = t.untyped_storage().nbytes()
+                self.live += nbytes
+                self.peak = max(self.peak, self.live)
+                weakref.finalize(t, self._release, nbytes)
+        return out
+
+    def _release(self, nbytes):
+        self.live -= nbytes
+
+
 class TestInitializeDummyWeights(CustomTestCase):
     def test_nvfp4_dummy_scales_are_neutral(self):
         model = torch.nn.Linear(8, 4, bias=False)
@@ -306,6 +340,29 @@ class TestInitializeDummyWeights(CustomTestCase):
             torch.equal(
                 model.w13_weight_scale_inv, torch.full((4, 2), 127, dtype=torch.uint8)
             )
+        )
+
+    def test_fp8_fill_memory_does_not_scale_with_the_weight(self):
+        """Bug regression: a dummy load held three times its largest FP8 weight in
+        temporaries. Filling in chunks must give the values of a single fill."""
+        shape, chunk_numel = (10, 33), 64
+        expected = torch.empty(shape, dtype=torch.float16).uniform_(
+            -1, 1, generator=torch.Generator().manual_seed(1234)
+        )
+        model = torch.nn.Module()
+        model.register_buffer("weight", torch.zeros(shape, dtype=torch.float8_e4m3fn))
+
+        with (
+            patch.object(
+                weight_utils, "_DUMMY_FP8_CHUNK_NUMEL", chunk_numel, create=True
+            ),
+            _LiveBytes() as memory,
+        ):
+            initialize_dummy_weights(model, low=-1, high=1, seed=1234)
+
+        self.assertLessEqual(memory.peak, chunk_numel * torch.float16.itemsize)
+        self.assertTrue(
+            torch.equal(model.weight.float(), expected.to(model.weight.dtype).float())
         )
 
 
