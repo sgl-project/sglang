@@ -477,11 +477,14 @@ class StreamOrderedMmFeaturePool:
         """
         if not _is_npu:
             return
+        # Drain under the pool lock: a concurrent copy_tensor blocks on the
+        # lock to record its stream and is therefore covered by a later fence,
+        # and the clear only runs after every synchronize succeeded, so a
+        # failed drain keeps the streams tracked for the caller's rollback.
         with self._lock:
-            streams = list(self._copy_streams.values())
+            for stream in self._copy_streams.values():
+                stream.synchronize()
             self._copy_streams.clear()
-        for stream in streams:
-            stream.synchronize()
 
     def cancel_lease(
         self,

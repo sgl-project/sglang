@@ -92,6 +92,11 @@ class MultimodalFeatureTransport:
                     wrapped = self._wrap_tensor_for_cuda_ipc(tensor)
                     setattr(item, field, wrapped)
                     updates.append((item, field, tensor, wrapped))
+            # NPU: proxies must not leave this process before their pool copies
+            # have completed; the fence is a no-op on CUDA. Keep it inside the
+            # rollback scope so a failed drain returns every wrapped lease.
+            if self.cudaipc_mmfeature_pool is not None:
+                self.cudaipc_mmfeature_pool.fence_for_dispatch()
         except BaseException as error:
             rollback_errors = []
             for item, field, tensor, wrapped in reversed(updates):
@@ -109,10 +114,6 @@ class MultimodalFeatureTransport:
                 raise error from rollback_errors[0]
             raise
 
-        # NPU: proxies must not leave this process before their pool copies
-        # have completed; the fence is a no-op on CUDA.
-        if self.cudaipc_mmfeature_pool is not None:
-            self.cudaipc_mmfeature_pool.fence_for_dispatch()
         return mm_items
 
     def _wrap_tensor_for_cuda_ipc(self, tensor: torch.Tensor):

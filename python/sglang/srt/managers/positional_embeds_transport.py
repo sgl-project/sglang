@@ -85,6 +85,11 @@ class PositionalEmbedsTransport:
                 tokenized_obj.positional_embed_overrides = PositionalEmbeds(
                     embeds=proxy, positions=overrides.positions
                 )
+            # NPU: the pool may be shared with the multimodal feature transport,
+            # so proxies must not leave this process before their pool copies
+            # complete. No-op on CUDA, where consumers wait on the ready word.
+            if proxies and self._pool is not None:
+                self._pool.fence_for_dispatch()
         except BaseException:
             self.cancel_for_dispatch(proxies)
             raise
