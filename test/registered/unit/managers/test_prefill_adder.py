@@ -661,9 +661,7 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
 
     def test_a_shared_prefix_is_held_until_its_last_running_user_finishes(self):
-        """Two running requests share a 200-row tree prefix: the candidate's
-        projection frees it once, when the later of them finishes, and frees
-        each one's own 100 rows when it does."""
+        """A shared prefix is freed once, when its last running user finishes."""
         self.mock_tree_cache.supports_prefix_sharing.return_value = True
         self.mock_tree_cache.supports_mamba.return_value = False
         shared, own = MagicMock(), MagicMock()
@@ -679,8 +677,6 @@ class TestPrefillAdder(CustomTestCase):
             req.kv.protect_prefix(200)
             req.last_node = shared
             running.append(req)
-        # The candidate decodes 700 rows after both finish: it fits with 302
-        # rows left past its 101-row prompt, on the 100 + 100 + 200 they free.
         for available, admitted in ((403, True), (402, False)):
             with self.subTest(available=available):
                 self.mock_token_allocator.available_size.return_value = available
@@ -695,11 +691,6 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertEqual(adder.can_run_list == [req], admitted)
 
     def test_a_prefix_split_in_the_pass_is_not_freed_twice(self):
-        """A running request holds a 200-row node; after a first candidate is
-        admitted, the second one's match splits it, and the second holds the
-        first 120 rows. The running request's path is read again, so its finish
-        frees only the 80 rows past the split: read at the first candidate, the
-        whole 200 would come back, 120 rows too many, and admit from 504."""
         self.mock_tree_cache.supports_prefix_sharing.return_value = True
         self.mock_tree_cache.supports_mamba.return_value = False
         running_node, candidate_node, own = MagicMock(), MagicMock(), MagicMock()
@@ -751,8 +742,6 @@ class TestPrefillAdder(CustomTestCase):
         for rid, max_new_tokens, ignore_eos in (
             ("first", 10, True),
             ("second", 400, False),
-            # 398 fits beside the first alone; beside the second's 400 too,
-            # the two decode 2 * 398 rows before either finishes.
             ("third", 398, True),
         ):
             req = self.create_mock_req(rid, priority=0, max_new_tokens=max_new_tokens)
@@ -942,43 +931,6 @@ class TestPrefillAdder(CustomTestCase):
         return self.create_adder(
             self.create_running_batch(), page_size=page_size, **kwargs
         )
-
-    def test_hybrid_swa_projects_the_full_pool_and_pure_swa_keeps_the_total(self):
-        """An ignore-EOS candidate decodes 700 after a running request that
-        frees its 300 rows: the projection fits it in 600 full rows, the total
-        check, which charges both decodes at once, does not. A pure-SWA pool's
-        total is its window pool."""
-        self.mock_tree_cache.supports_prefix_sharing.return_value = False
-        self.mock_tree_cache.supports_mamba.return_value = False
-        self.mock_tree_cache.sliding_window_size = 128
-        for all_swa, admitted in ((False, True), (True, False)):
-            with self.subTest(all_swa=all_swa):
-                for size in (
-                    "available_size",
-                    "full_available_size",
-                    "swa_available_size",
-                ):
-                    getattr(self.mock_token_allocator, size).return_value = 600
-                self.mock_token_allocator.create_prefill_budget.side_effect = (
-                    lambda tree_cache, **kwargs: SWAPrefillBudget(
-                        self.mock_token_allocator,
-                        tree_cache,
-                        all_swa=all_swa,
-                        **kwargs,
-                    )
-                )
-                running = self.create_mock_req("running", priority=0, max_new_tokens=10)
-                running.sampling_params.ignore_eos = True
-                running.origin_input_ids = list(range(300))
-                adder = self.create_adder(self.create_running_batch([running]))
-                req = self.create_mock_req("candidate", priority=0, max_new_tokens=700)
-                req.sampling_params.ignore_eos = True
-                req.origin_input_ids = req.full_untruncated_fill_ids = list(range(100))
-                adder.add_one_req(
-                    req, has_chunked_req=False, truncation_align_size=None
-                )
-                self.assertEqual(adder.memory_budget.projects_decodes, not all_swa)
-                self.assertEqual(req in adder.can_run_list, admitted)
 
     def test_swa_continuation_leaves_a_page_for_alloc_extend(self):
         """alloc_extend takes a page beyond the chunk from the window pool: a

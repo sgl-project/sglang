@@ -93,8 +93,6 @@ def estimate_swa_kv_tokens(
 
 
 class DecodingRequest(NamedTuple):
-    """One request of a `DecodeProjection`."""
-
     # Tokens it still decodes: exact for an ignore-EOS request, estimated
     # otherwise; one at or below zero is left out of the projection.
     tokens_left: float
@@ -107,22 +105,20 @@ class DecodingRequest(NamedTuple):
 
 
 class DecodeProjection(NamedTuple):
-    """The future-memory check of a candidate that decodes an exact length:
-    its prompt takes ``paged_input`` tokens now, and every request in
-    ``requests`` (the candidate included) must decode to its end with
-    ``reserve_tokens`` to spare each, instead of all decodes charged at once.
+    """Every request in ``requests``, the candidate included, decodes to its
+    end with ``reserve_tokens`` to spare, beside the candidate's prompt.
 
-    Every request's tokens only grow until it finishes, so memory peaks just
-    before a finish, and checking at each finish is exact. State slots are
-    constant per request while it decodes: `state_slots_fit` covers them."""
+    Tokens only grow until a request finishes, so memory peaks just before a
+    finish: checking each finish is exact. State slots stay constant while a
+    request decodes; `state_slots_fit` covers them."""
 
     requests: Sequence[DecodingRequest]
     paged_input: int
     reserve_tokens: int
 
     def peak_tokens(self) -> float:
-        """The most tokens the decodes add, with their reserve, beyond what
-        is held now, over the finishes taken fewest tokens left first."""
+        """The most tokens the decodes add beyond what is held now, reserve
+        included; requests finish fewest tokens left first."""
         finishes = sorted(
             (r for r in self.requests if r.tokens_left > 0),
             key=lambda r: r.tokens_left,
@@ -329,10 +325,8 @@ class PrefillBudget:
         state_slots: int,
         decode_projection: Optional[DecodeProjection],
     ) -> bool:
-        """Whether a request, ``total_tokens`` with its decode, still fits
-        once every admitted and running request takes what it will: all
-        their decodes at once, or, with ``decode_projection``, as they
-        finish one after another."""
+        """Whether ``total_tokens`` fit beside every decode: all charged at
+        once, or, with ``decode_projection``, finishing one after another."""
         if decode_projection is None:
             return (
                 total_tokens + state_slots * self.state_slot_cost < self.remaining_total
@@ -437,11 +431,8 @@ class SWAPrefillBudget(PrefillBudget):
     def __init__(self, *args, all_swa=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.all_swa = all_swa
-        # The projection prices the FULL pool, which holds the whole prompt. A
-        # pure-SWA pool's total is its window, which holds a prompt in chunks
-        # it cannot hold whole. The window check caps each request's decode at
-        # its window, and static pools track no window rows of running
-        # requests to project.
+        # The projection prices a pool that holds the whole prompt: the FULL
+        # pool here, but a pure-SWA pool's total is its window.
         self.projects_decodes = not all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
 
@@ -1080,9 +1071,8 @@ class ChainPrefillBudget(PrefillBudget):
         limit is what `can_allocate_prefill` and `reserve` price at, and lies on
         the truncation grid (``chunk_align``), so it never cuts an empty chunk.
         The empty-pool check counts the ``held_state_slots`` the request already
-        holds, or it would wait on its own memory forever. The total above also
-        sizes the chunk, so a ``decode_projection`` cannot stand in for it: the
-        projection's peak is checked beside it, at the limit selected."""
+        holds, or it would wait on its own memory forever. The demand also sizes
+        the chunk, so a ``decode_projection``'s peak is checked beside it."""
         self.unschedulable = False
         host_hits = dict(window_host_hit_lengths or {})
         granule = chunk_granule(self.page_size, chunk_align)

@@ -1050,8 +1050,8 @@ class PrefillAdder:
                 self.tree_cache.dec_host_lock_ref(last_node, host_lock_params)
 
     def _decode_projection(self, req: Req) -> DecodeProjection:
-        """The requests decoding once ``req`` is admitted (running, admitted
-        this pass, and ``req``), and the rows ``req``'s whole prompt takes."""
+        """Prices ``req``'s whole prompt, not its chunk, beside every request
+        that decodes once it is admitted."""
         prompt_tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
         if is_cp_sharded_padded():
             # One physical page on each rank reserves a complete logical group.
@@ -1077,9 +1077,8 @@ class PrefillAdder:
         )
 
     def _decoding_requests(self, reqs: List[Req]) -> List[DecodingRequest]:
-        """``reqs`` as a decode projection sees them. Only input prefixes are
-        shared: a request's tree prefix is its lock's path, and the rest of
-        its prompt and its output are its own."""
+        """Only input prefixes are shared: the tree prefix is the lock's path;
+        the rest of the prompt and the output are the request's own."""
         shares_prefixes = self.tree_cache.supports_prefix_sharing()
         paths = (
             self.tree_cache.path_token_lens([r.last_node for r in reqs])

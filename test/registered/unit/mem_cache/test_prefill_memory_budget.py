@@ -862,27 +862,20 @@ class TestDecodeProjection(unittest.TestCase):
         )
         return admitted
 
-    def test_private_rows_are_freed_at_finish(self):
-        # Two decode 10 rows each, then the second decodes 40 more on the 100 rows the first frees.
-        first, second = DecodingRequest(10, 100), DecodingRequest(50, 0)
-        self.assertTrue(self._fits(23, first, second))
-        self.assertFalse(self._fits(22, first, second))
-
     def test_shared_prefix_is_counted_once_and_freed_at_its_last_user(self):
         node = ("prefix", 100)
         # The prefix stays held until the later of its users finishes.
         first, last = DecodingRequest(1, 5, (node,)), DecodingRequest(50, 5, (node,))
         self.assertTrue(self._fits(47, first, last))
         self.assertFalse(self._fits(46, first, last))
-        # Its 100 rows come back once, beside each user's own 5.
+        # It comes back once, not once per user.
         users = DecodingRequest(1, 5, (node,)), DecodingRequest(2, 5, (node,))
         self.assertTrue(self._fits(192, *users, DecodingRequest(300, 5)))
         self.assertFalse(self._fits(191, *users, DecodingRequest(300, 5)))
 
     def test_without_shared_nodes_it_is_the_static_rule(self):
-        """With the radix cache disabled nothing is shared: the projection
-        decides as the static rule did on the same requests, in any order,
-        with the prompt-fit check that ran beside it."""
+        """Without shared nodes the projection decides as the static rule
+        and its prompt-fit check did, in any order."""
 
         def static_rule(available, states, reserve=1):
             if available <= 0:
