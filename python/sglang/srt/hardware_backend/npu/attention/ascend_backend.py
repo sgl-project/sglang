@@ -556,6 +556,7 @@ class AscendAttnBackend(AttentionBackend):
         if self.use_flash_mla:
             self.flash_mla_mask = self.mtp_mask.to(torch.int8)
         self.is_hybrid_swa = model_runner.is_hybrid_swa
+        self.use_graph_swa_mask = True
         if self.is_hybrid_swa:
             self.full_to_swa_index_mapping = (
                 model_runner.token_to_kv_pool.full_to_swa_index_mapping
@@ -1161,19 +1162,20 @@ class AscendAttnBackend(AttentionBackend):
                 dtype=torch.int32,
                 device=self.device,
             )
-            # SWA mask: True = masked out (don't attend), False = attend.
-            # Pre-allocated at max size, sliced per batch size during capture,
-            # content updated via copy_() during replay.
-            self.graph_metadata["swa_mask"] = torch.ones(
-                (max_bs, 1, total_context_len),
-                dtype=torch.bool,
-                device=self.device,
-            )
-            # Pre-allocated index buffer for mask generation during replay,
-            # avoids torch.arange allocation on every replay step.
-            self.graph_metadata["swa_indices"] = torch.arange(
-                total_context_len, device=self.device, dtype=torch.int32
-            )
+            if getattr(self, "use_graph_swa_mask", True):
+                # SWA mask: True = masked out (don't attend), False = attend.
+                # Pre-allocated at max size, sliced per batch size during capture,
+                # content updated via copy_() during replay.
+                self.graph_metadata["swa_mask"] = torch.ones(
+                    (max_bs, 1, total_context_len),
+                    dtype=torch.bool,
+                    device=self.device,
+                )
+                # Pre-allocated index buffer for mask generation during replay,
+                # avoids torch.arange allocation on every replay step.
+                self.graph_metadata["swa_indices"] = torch.arange(
+                    total_context_len, device=self.device, dtype=torch.int32
+                )
         if self.use_sliding_window_kv_pool:
             # refilled in place at replay; the captured graph reads this storage
             self.cuda_graph_swa_out_cache_loc = torch.zeros(
@@ -1232,7 +1234,8 @@ class AscendAttnBackend(AttentionBackend):
             ]
         if self.is_hybrid_swa:
             metadata.block_tables_swa = self.graph_metadata["block_tables_swa"][:bs, :]
-            metadata.swa_mask = self.graph_metadata["swa_mask"][:bs, :, :]
+            if getattr(self, "use_graph_swa_mask", True):
+                metadata.swa_mask = self.graph_metadata["swa_mask"][:bs, :, :]
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             num_tokens = out_cache_loc.shape[0]
             metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[:num_tokens]
@@ -1362,24 +1365,25 @@ class AscendAttnBackend(AttentionBackend):
                 # Update SWA mask: True = masked out (don't attend), False = attend.
                 # DFlash verify seq_lens is prefix-only, so use seq_lens_cpu
                 # (= prefix + block_size) to keep draft KV inside the mask window.
-                if (
-                    forward_mode.is_target_verify()
-                    and _is_dflash_verify(spec_info)
-                    and seq_lens_cpu is not None
-                ):
-                    # seq_lens_cpu may be a CPU tensor; swa_indices is on-device.
-                    seq_lens_int = seq_lens_cpu[:bs].int().to(self.device)
-                else:
-                    seq_lens_int = seq_lens[:bs].int()
-                starts = torch.clamp(seq_lens_int - self.sliding_window_size, min=0)
-                indices = self.graph_metadata["swa_indices"]
-                start_exp = starts.unsqueeze(1)
-                seq_exp = seq_lens_int.unsqueeze(1)
-                mask = (indices.unsqueeze(0) < start_exp) | (
-                    indices.unsqueeze(0) >= seq_exp
-                )
-                metadata.swa_mask[:bs, 0, :].copy_(mask)
-                metadata.swa_mask[bs:, :, :].fill_(True)
+                if getattr(self, "use_graph_swa_mask", True):
+                    if (
+                        forward_mode.is_target_verify()
+                        and _is_dflash_verify(spec_info)
+                        and seq_lens_cpu is not None
+                    ):
+                        # seq_lens_cpu may be a CPU tensor; swa_indices is on-device.
+                        seq_lens_int = seq_lens_cpu[:bs].int().to(self.device)
+                    else:
+                        seq_lens_int = seq_lens[:bs].int()
+                    starts = torch.clamp(seq_lens_int - self.sliding_window_size, min=0)
+                    indices = self.graph_metadata["swa_indices"]
+                    start_exp = starts.unsqueeze(1)
+                    seq_exp = seq_lens_int.unsqueeze(1)
+                    mask = (indices.unsqueeze(0) < start_exp) | (
+                        indices.unsqueeze(0) >= seq_exp
+                    )
+                    metadata.swa_mask[:bs, 0, :].copy_(mask)
+                    metadata.swa_mask[bs:, :, :].fill_(True)
 
             if not self.dense_mla_dcp_target:
                 metadata.block_tables[:bs, :max_seq_pages].copy_(
