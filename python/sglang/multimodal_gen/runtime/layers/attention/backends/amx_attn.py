@@ -19,7 +19,7 @@ flash_attn_varlen_func = torch.ops.sgl_kernel.flash_attn_varlen_func
 
 
 @lru_cache(maxsize=128)
-def _cached_get_cu_seqlens(bsz: int, seqlen: int) -> torch.Tensor:
+def _get_cu_seqlens(bsz: int, seqlen: int) -> torch.Tensor:
     return torch.arange(0, (bsz + 1) * seqlen, step=seqlen, dtype=torch.int32)
 
 
@@ -37,8 +37,8 @@ def _amx_flash_attn(
         query.reshape(bsz * seqlen_q, nheads_q, head_size),
         key.reshape(bsz * seqlen_k, nheads_k, head_size),
         value.reshape(bsz * seqlen_k, nheads_k, value.shape[-1]),
-        _cached_get_cu_seqlens(bsz, seqlen_q),
-        _cached_get_cu_seqlens(bsz, seqlen_k),
+        _get_cu_seqlens(bsz, seqlen_q),
+        _get_cu_seqlens(bsz, seqlen_k),
         seqlen_q,
         seqlen_k,
         causal,
@@ -97,25 +97,10 @@ class AMXATTNImpl(AttentionImpl):
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
         del attn_metadata
-        if torch.compiler.is_compiling():
-            return _amx_flash_attn(
-                query,
-                key,
-                value,
-                self.causal,
-                self.softmax_scale,
-            )
-        bsz, seqlen_q, nheads_q, head_size = query.shape
-        _, seqlen_k, nheads_k, _ = key.shape
-        out = flash_attn_varlen_func(
-            query.reshape(bsz * seqlen_q, nheads_q, head_size),
-            key.reshape(bsz * seqlen_k, nheads_k, head_size),
-            value.reshape(bsz * seqlen_k, nheads_k, value.shape[-1]),
-            _cached_get_cu_seqlens(bsz, seqlen_q),
-            _cached_get_cu_seqlens(bsz, seqlen_k),
-            seqlen_q,
-            seqlen_k,
+        return _amx_flash_attn(
+            query,
+            key,
+            value,
             self.causal,
             self.softmax_scale,
         )
-        return out.view(bsz, seqlen_q, nheads_q, -1)
