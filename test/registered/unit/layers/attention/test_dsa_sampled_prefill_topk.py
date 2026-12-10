@@ -1,6 +1,8 @@
 import unittest
 from unittest import mock
 
+import torch
+
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa import dsa_indexer
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import Fp4Indexer
@@ -9,6 +11,7 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     Indexer,
     SampledPrefillTopk,
 )
+from sglang.srt.layers.attention.dsa.halops_prefill_topk import _estimate_ragged_work
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -65,6 +68,53 @@ class TestChooseSampledPrefillTopk(CustomTestCase):
                     halops.assert_not_called()
                 else:
                     self.assertEqual(halops.call_args.kwargs, asked)
+
+
+def _rank_rows(seq_lens, extend_lens, *, cp_size, cp_rank):
+    """(visible keys, seq_len) of each row this rank holds, in order."""
+    rows, q_offset = [], 0
+    for seq_len, extend_len in zip(seq_lens, extend_lens):
+        for i in range(extend_len):
+            if (q_offset + i) % cp_size == cp_rank:
+                rows.append((seq_len - extend_len + 1 + i, seq_len))
+        q_offset += extend_len
+    return rows
+
+
+class TestEstimateRaggedWork(CustomTestCase):
+    def test_closed_form_matches_row_by_row_count(self):
+        """Prefill CP deals rows round-robin and ShardQ scores a slice of them; the estimate counts only those."""
+        seq_lens, extend_lens = [9000, 40, 3000, 7], [5000, 40, 1, 7]
+        for cp_size in (1, 2, 3):
+            for cp_rank in range(cp_size):
+                rows = _rank_rows(
+                    seq_lens, extend_lens, cp_size=cp_size, cp_rank=cp_rank
+                )
+                n = len(rows)
+                for row_lo, row_hi in (
+                    (0, n),
+                    (0, n // 3),
+                    (n // 3, n - 20),
+                    (n - 1, n),
+                    (7, 7),
+                ):
+                    scored = rows[row_lo:row_hi]
+                    with self.subTest(cp=(cp_size, cp_rank), rows=(row_lo, row_hi)):
+                        self.assertEqual(
+                            _estimate_ragged_work(
+                                torch.tensor(seq_lens),
+                                extend_lens,
+                                n,
+                                cp_size=cp_size,
+                                cp_rank=cp_rank,
+                                row_lo=row_lo,
+                                row_hi=row_hi,
+                            ),
+                            (
+                                sum(keys for keys, _ in scored),
+                                sum(seq_len for _, seq_len in scored),
+                            ),
+                        )
 
 
 if __name__ == "__main__":

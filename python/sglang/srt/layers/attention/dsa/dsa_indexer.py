@@ -2099,14 +2099,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.sampled_prefill_topk is not None
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
-            and self._sampled_prefill_topk_pays_off(
-                forward_batch,
-                metadata,
-                num_heads=q_fp8.shape[1],
-                max_seq_len=max_seq_len,
-                num_rows=q_offset,
-                num_kv_rows=k_offset,
-            )
         ):
             row_lo, row_hi = 0, q_offset
             shard_q_bounds = metadata.attn_metadata.shard_q_bounds
@@ -2114,17 +2106,27 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 # ShardQ attends only this rank's rows; the other rows are never read.
                 rank = get_parallel().attn_tp_rank
                 row_lo, row_hi = shard_q_bounds[rank], shard_q_bounds[rank + 1]
-            self._run_sampled_prefill_topk(
-                q_fp8[row_lo:row_hi],
-                weights[row_lo:row_hi],
-                kv_fp8,
-                ks[row_lo:row_hi],
-                ke[row_lo:row_hi],
+            if self._sampled_prefill_topk_pays_off(
+                forward_batch,
                 metadata,
-                topk_result[row_lo:row_hi],
+                num_heads=q_fp8.shape[1],
+                max_seq_len=max_seq_len,
+                num_rows=q_offset,
                 row_lo=row_lo,
-            )
-            return topk_result
+                row_hi=row_hi,
+                num_kv_rows=k_offset,
+            ):
+                self._run_sampled_prefill_topk(
+                    q_fp8[row_lo:row_hi],
+                    weights[row_lo:row_hi],
+                    kv_fp8,
+                    ks[row_lo:row_hi],
+                    ke[row_lo:row_hi],
+                    metadata,
+                    topk_result[row_lo:row_hi],
+                    row_lo=row_lo,
+                )
+                return topk_result
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
         # all-gather the top-k.
         split = _is_hip and getattr(metadata, "dcp_size", 1) > 1
@@ -2347,6 +2349,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         num_heads: int,
         max_seq_len: int,
         num_rows: int,
+        row_lo: int,
+        row_hi: int,
         num_kv_rows: int,
     ) -> bool:
         if self.sampled_prefill_topk is SampledPrefillTopk.LITE_TOPK:
@@ -2368,6 +2372,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             num_heads=num_heads,
             topk=self.index_topk,
             num_rows=num_rows,
+            row_lo=row_lo,
+            row_hi=row_hi,
             num_kv_rows=num_kv_rows,
             seq_lens_cpu=seq_lens_cpu,
             extend_lens_cpu=extend_lens_cpu,
