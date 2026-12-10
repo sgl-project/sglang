@@ -173,6 +173,9 @@ class TestNixlDraftRingTransfer(CustomTestCase):
         mgr.enable_unified_memory = False
         mgr.pp_size = 1
         mgr.attn_tp_size = 4
+        mgr.attn_tp_rank = 0
+        mgr.attn_cp_size = 1
+        mgr.attn_cp_rank = 0
         mgr.prep_handles = {}
         mgr._prepared_state_plans = {}
         mgr._state_layout_rejections = {}
@@ -243,7 +246,11 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                 mgr = self._manager()
                 send_args = {"src_rows": [5, 6], "dst_rows": [9, 10]}
                 send_args.update(overrides)
-                with self.assertRaisesRegex(RuntimeError, message):
+                # A TP mismatch reads the registered TP from the published config.
+                with (
+                    get_context().override_server_args(),
+                    self.assertRaisesRegex(RuntimeError, message),
+                ):
                     self._send(mgr, **send_args)
                 self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
 
