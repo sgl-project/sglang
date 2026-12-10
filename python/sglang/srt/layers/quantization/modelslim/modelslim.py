@@ -814,6 +814,7 @@ class ModelSlimConfig(QuantizationConfig):
                 a mapping group is invalid, or the declared scheme is unsupported.
         """
 
+        layer_prefix = prefix or ""
         # Mapper aliases are already in quant_description. Check whole and split names.
         quant_prefixes = self._resolve_linear_quant_prefixes(
             prefix, output_sizes=getattr(layer, "output_sizes", None)
@@ -821,6 +822,14 @@ class ModelSlimConfig(QuantizationConfig):
         prefix = quant_prefixes[
             0
         ]  # All components were checked to use the same scheme.
+        proj_name = (
+            ".".join(
+                "*" if part.isdigit() else part for part in layer_prefix.split(".")
+            )
+            if layer_prefix
+            else ""
+        )
+        target_suffix = f" for {proj_name}" if proj_name else ""
 
         linear_quant_schemes = [
             ("W4A4_DYNAMIC", ModelSlimW4A4Int4),
@@ -846,11 +855,12 @@ class ModelSlimConfig(QuantizationConfig):
             return None
         scheme_name = self.quant_description[key]
         if scheme_name == "FLOAT":
+            logger.info_once(f"Using unquantized (FLOAT){target_suffix}")
             return None
 
         for supported_name, scheme_class in linear_quant_schemes:
             if scheme_name == supported_name:
-                logger.info_once(f"Using {scheme_class.__name__}")
+                logger.info_once(f"Using {scheme_class.__name__}{target_suffix}")
                 return scheme_class(quant_config=self.quant_description, prefix=prefix)
 
         raise ValueError(

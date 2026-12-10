@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from sglang.srt.layers import linear
+from sglang.srt.layers.quantization.modelslim import modelslim as modelslim_module
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     maybe_enable_silu_fp4_quant_fusion,
@@ -332,6 +333,62 @@ class TestModelSlimMixedGateUp(CustomTestCase):
                 wrap.assert_called_once_with(
                     "model.layers.0.mlp.down_proj", model.model.layers[0].mlp.down_proj
                 )
+
+    def test_get_linear_scheme_logs_projection_and_deduplicates_across_layers(self):
+        config = ModelSlimConfig(
+            {
+                "model.language_model.layers.0.mlp.gate_proj.weight": "FLOAT",
+                "model.language_model.layers.0.mlp.up_proj.weight": "W4A8_MXFP",
+                "model.language_model.layers.1.mlp.gate_proj.weight": "FLOAT",
+                "model.language_model.layers.1.mlp.up_proj.weight": "W4A8_MXFP",
+                "model.language_model.layers.0.self_attn.q_proj.weight": "W4A8_MXFP",
+                "model.language_model.layers.0.self_attn.k_proj.weight": "W4A8_MXFP",
+                "model.language_model.layers.0.self_attn.v_proj.weight": "W4A8_MXFP",
+                "packed_modules_mapping": {
+                    "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+                },
+            }
+        )
+        dummy_layer = SimpleNamespace(output_sizes=None)
+        if hasattr(modelslim_module.logger.info_once, "cache_clear"):
+            modelslim_module.logger.info_once.cache_clear()
+
+        with self.assertLogs(modelslim_module.logger, level="INFO") as captured:
+            self.assertIsNone(
+                config.get_linear_scheme(
+                    dummy_layer, "model.language_model.layers.0.mlp.gate_proj"
+                )
+            )
+            self.assertIsNotNone(
+                config.get_linear_scheme(
+                    dummy_layer, "model.language_model.layers.0.mlp.up_proj"
+                )
+            )
+            self.assertIsNone(
+                config.get_linear_scheme(
+                    dummy_layer, "model.language_model.layers.1.mlp.gate_proj"
+                )
+            )
+            self.assertIsNotNone(
+                config.get_linear_scheme(
+                    dummy_layer, "model.language_model.layers.1.mlp.up_proj"
+                )
+            )
+            self.assertIsNotNone(
+                config.get_linear_scheme(
+                    dummy_layer, "model.language_model.layers.0.self_attn.qkv_proj"
+                )
+            )
+
+        messages = [record.getMessage() for record in captured.records]
+        self.assertEqual(
+            messages,
+            [
+                "Using unquantized (FLOAT) for model.language_model.layers.*.mlp.gate_proj",
+                "Using ModelSlimMXFP4W4A8Scheme for model.language_model.layers.*.mlp.up_proj",
+                "Using ModelSlimMXFP4W4A8Scheme for model.language_model.layers.*.self_attn.qkv_proj",
+            ],
+        )
 
 
 if __name__ == "__main__":
