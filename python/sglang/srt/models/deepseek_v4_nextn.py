@@ -50,7 +50,7 @@ from sglang.srt.models.deepseek_v4 import (
     DeepseekV4ForCausalLM,
     wo_a_fp8_gemm_enabled,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -279,8 +279,9 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         vp_group = lm_head_vp_group()
         if (
             vp_group is not None
-            and self.pp_group.world_size == 1
             and config.tie_word_embeddings
+            # Match the target head even inside the singleton draft PP scope.
+            and get_context().config_bag("parallel").pp_size == 1
         ):
             vp_group = None
         self.lm_head = ParallelLMHead(
@@ -297,7 +298,6 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         self.capture_aux_hidden_states = False
 
     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
-        # The draft's singleton PP group can pick a different head group than the target.
         if lm_head_vp_group() is not None:
             self.lm_head = target_lm_head
 

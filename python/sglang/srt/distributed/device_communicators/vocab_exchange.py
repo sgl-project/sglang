@@ -77,8 +77,15 @@ def row_all_to_all(
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``[world_size * rows, shard]`` logits of every rank's rows on this rank's vocab
-    slice -> this rank's first ``local_rows`` rows as FP32 ``[local_rows, vocab_size]``."""
+    slice -> this rank's first ``local_rows`` rows as FP32 ``[local_rows, vocab_size]``.
+
+    Callers must pad each destination's block to the same number of rows.
+    """
     world_size = group.world_size
+    if local_logits.shape[0] % world_size:
+        raise ValueError(
+            "The number of logit rows must be divisible by the group size."
+        )
     send = local_logits.contiguous()
     recv = torch.empty_like(send)
     group.all_to_all_single(recv.view(-1), send.view(-1))
