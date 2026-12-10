@@ -452,6 +452,94 @@ class TestBidirFlashAttnPlan(CustomTestCase):
         )
         self.assertFalse(can_use_bidir_flash_dtypes(None, torch.bfloat16))
 
+    def test_forward_bidir_flash_extend_preserves_padded_bucket_shape(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.attention.bidir_flash_attn import (
+            forward_bidir_flash_extend,
+        )
+
+        layer = SimpleNamespace(
+            tp_q_head_num=2,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            qk_head_dim=4,
+            head_dim=4,
+            v_head_dim=4,
+            scaling=0.5,
+            logit_cap=0.0,
+            pack_gqa=None,
+            k_scale=None,
+            v_scale=None,
+        )
+        seen_q_rows = []
+
+        def fake_fa(*, q, k, v, **kwargs):
+            seen_q_rows.append(q.shape[0])
+            out = torch.ones_like(q)
+            if kwargs.get("return_softmax_lse"):
+                lse = torch.zeros((q.shape[1], q.shape[0]), dtype=torch.float32)
+                return out, lse
+            return out
+
+        # Fast path 1 (fresh_is_identity): 3 real tokens in an 8-token padded bucket.
+        plan_fresh = plan_bidir_flash_extend(
+            bidir_blocks=[(3, 3)],
+            extend_prefix_lens_cpu=[0],
+            extend_seq_lens_cpu=[3],
+            bidir_state_group_ids=[-1],
+            req_pool_indices=[0],
+            req_to_token=_req_to_token([[0, 1, 2]]),
+            device=torch.device("cpu"),
+        )
+        q_pad = torch.zeros((8, 8), dtype=torch.bfloat16)
+        k_pad = torch.zeros((8, 4), dtype=torch.bfloat16)
+        v_pad = torch.zeros((8, 4), dtype=torch.bfloat16)
+        kv = torch.zeros((16, 1, 4), dtype=torch.bfloat16)
+
+        res_no_out = forward_bidir_flash_extend(
+            plan=plan_fresh,
+            q=q_pad,
+            k=k_pad,
+            v=v_pad,
+            key_cache=kv,
+            value_cache=kv,
+            layer=layer,
+            flash_attn_varlen_func=fake_fa,
+            ver=4,
+        )
+        self.assertEqual(seen_q_rows, [3])
+        self.assertEqual(tuple(res_no_out.shape), (8, 8))
+        self.assertTrue(torch.all(res_no_out[:3] == 1))
+        self.assertTrue(torch.all(res_no_out[3:] == 0))
+
+        # General path (mixed fresh + causal) with out=None preserves padded shape.
+        seen_q_rows.clear()
+        plan_mixed = plan_bidir_flash_extend(
+            bidir_blocks=[(2, 2), (-1, -1)],
+            extend_prefix_lens_cpu=[0, 0],
+            extend_seq_lens_cpu=[2, 2],
+            bidir_state_group_ids=[-1, -1],
+            req_pool_indices=[0, 1],
+            req_to_token=_req_to_token([[0, 1], [2, 3]]),
+            device=torch.device("cpu"),
+        )
+        res_mixed = forward_bidir_flash_extend(
+            plan=plan_mixed,
+            q=q_pad,
+            k=k_pad,
+            v=v_pad,
+            key_cache=kv,
+            value_cache=kv,
+            layer=layer,
+            flash_attn_varlen_func=fake_fa,
+            ver=4,
+        )
+        self.assertEqual(seen_q_rows, [2, 2])
+        self.assertEqual(tuple(res_mixed.shape), (8, 8))
+        self.assertTrue(torch.all(res_mixed[:4] == 1))
+        self.assertTrue(torch.all(res_mixed[4:] == 0))
+
 
 if __name__ == "__main__":
     unittest.main()

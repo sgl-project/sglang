@@ -410,13 +410,37 @@ def forward_bidir_flash_extend(
     if layer.pack_gqa is not None:
         common["pack_gqa"] = layer.pack_gqa
 
+    total_rows = q3.shape[0]
+    n = plan.total_tokens
+    is_padded = total_rows > n
+
+    def _finish_fast_path(active_out: torch.Tensor) -> torch.Tensor:
+        res = active_out.to(out_dtype).view(-1, layer.tp_q_head_num * v_dim)
+        if out is not None:
+            if is_padded:
+                out[:n].copy_(res)
+                out[n:].zero_()
+            else:
+                out.copy_(res)
+            return out
+        if is_padded:
+            full = torch.zeros(
+                (total_rows, layer.tp_q_head_num * v_dim),
+                dtype=out_dtype,
+                device=q3.device,
+            )
+            full[:n].copy_(res)
+            return full
+        return res
+
     # Fast path 1: pure fresh state-only (or empty-state) batch.
     if plan.fresh_is_identity:
+        q_in, k_in, v_in = (q3[:n], k3[:n], v3[:n]) if is_padded else (q3, k3, v3)
         fresh_out = _fa_output(
             flash_attn_varlen_func(
-                q=q3,
-                k=k3,
-                v=v3,
+                q=q_in,
+                k=k_in,
+                v=v_in,
                 cu_seqlens_q=plan.fresh_cu,
                 cu_seqlens_k=plan.fresh_cu,
                 max_seqlen_q=plan.fresh_max,
@@ -425,16 +449,13 @@ def forward_bidir_flash_extend(
                 **common,
             )
         )
-        res = fresh_out.to(out_dtype).view(-1, layer.tp_q_head_num * v_dim)
-        if out is not None:
-            out.copy_(res)
-            return out
-        return res
+        return _finish_fast_path(fresh_out)
 
     # Fast path 2: pure grouped cached-state question batch (zero q/k/v gather or o scatter).
     if plan.q_is_identity:
+        q_in, k_in, v_in = (q3[:n], k3[:n], v3[:n]) if is_padded else (q3, k3, v3)
         q_s, k_s, v_s, descale = _prepare_kv_cache_call(
-            q3,
+            q_in,
             key_cache_3d,
             value_cache_3d,
             plan.q_group_kv_slots,
@@ -460,9 +481,9 @@ def forward_bidir_flash_extend(
         )
         o_self, lse_self = _fa_output_and_lse(
             flash_attn_varlen_func(
-                q=q3,
-                k=k3,
-                v=v3,
+                q=q_in,
+                k=k_in,
+                v=v_in,
                 cu_seqlens_q=plan.q_self_cu,
                 cu_seqlens_k=plan.q_self_cu,
                 max_seqlen_q=plan.q_self_max,
@@ -473,26 +494,24 @@ def forward_bidir_flash_extend(
             )
         )
         merged, _ = merge_state(
-            o_state.to(q3.dtype),
+            o_state.to(q_in.dtype),
             lse_state.T.contiguous(),
-            o_self.to(q3.dtype),
+            o_self.to(q_in.dtype),
             lse_self.T.contiguous(),
         )
-        res = merged.to(out_dtype).view(-1, layer.tp_q_head_num * v_dim)
-        if out is not None:
-            out.copy_(res)
-            return out
-        return res
+        return _finish_fast_path(merged)
 
     o3 = (
         out.view(-1, layer.tp_q_head_num, v_dim)
         if out is not None
         else torch.empty(
-            (plan.total_tokens, layer.tp_q_head_num, v_dim),
+            (total_rows, layer.tp_q_head_num, v_dim),
             dtype=out_dtype,
             device=q3.device,
         )
     )
+    if is_padded:
+        o3[n:].zero_()
 
     # Bucket 1: fresh state / empty-state self-attention.
     if plan.fresh_cu is not None:
