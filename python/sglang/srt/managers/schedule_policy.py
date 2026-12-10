@@ -2588,7 +2588,7 @@ class PrefillAdder:
                 release_counter += 1
                 request_retirer.retract(
                     running_req,
-                    remaining_req_count=len(self.running_batch.reqs) - release_counter,
+                    evict_for_req_count=len(self.running_batch.reqs) - release_counter,
                     offload_kv=True,
                 )
             else:

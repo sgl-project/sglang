@@ -241,7 +241,7 @@ def retract_all(
     reqs_to_abort = []
     for idx, req in enumerate(reqs):
         if req.beam_group is not None:
-            _abort_victim(
+            _retract_to_abort(
                 req,
                 FINISH_ABORT(
                     "Beam search group aborted: beam groups cannot be retracted, "
@@ -249,14 +249,14 @@ def retract_all(
                     status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                 ),
                 request_retirer=request_retirer,
-                remaining_req_count=len(reqs) - idx,
+                evict_for_req_count=len(reqs) - idx,
             )
             reqs_to_abort.append(req)
             continue
         # Decode-side retract rebootstraps or aborts, so a host backup would be
         # discarded; non-decode modes never offload.
         if not request_retirer.retract(
-            req, remaining_req_count=len(reqs) - idx, offload_kv=False
+            req, evict_for_req_count=len(reqs) - idx, offload_kv=False
         ):
             req.request_finish(
                 FINISH_ABORT(
@@ -268,18 +268,18 @@ def retract_all(
     return reqs_to_abort
 
 
-def _abort_victim(
+def _retract_to_abort(
     req: Req,
     reason: FINISH_ABORT,
     *,
     request_retirer: RequestRetirer,
-    remaining_req_count: int,
+    evict_for_req_count: int,
 ) -> None:
-    """Abort a retraction victim and release what it holds."""
+    """Record `reason` and retract without a host backup; the caller ends the
+    request with `RequestRetirer.abort_retracted`."""
     req.request_finish(reason)
-    # Aborting, so a host backup to resume from would be wasted.
     request_retirer.retract(
-        req, remaining_req_count=remaining_req_count, offload_kv=False
+        req, evict_for_req_count=evict_for_req_count, offload_kv=False
     )
 
 
@@ -287,12 +287,12 @@ def _retract_victim(
     req: Req,
     *,
     request_retirer: RequestRetirer,
-    remaining_req_count: int,
+    evict_for_req_count: int,
 ) -> bool:
     """Retract one victim; return whether it can resume, else it is aborted
     with its reason recorded."""
     if req.beam_group is not None:
-        _abort_victim(
+        _retract_to_abort(
             req,
             FINISH_ABORT(
                 "Beam search group aborted: KV cache pool is full. Beam "
@@ -301,11 +301,11 @@ def _retract_victim(
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             ),
             request_retirer=request_retirer,
-            remaining_req_count=remaining_req_count,
+            evict_for_req_count=evict_for_req_count,
         )
         return False
     if request_retirer.retract(
-        req, remaining_req_count=remaining_req_count, offload_kv=True
+        req, evict_for_req_count=evict_for_req_count, offload_kv=True
     ):
         return True
     # No backup or rebuild exists and the device KV is already freed.
@@ -374,8 +374,6 @@ def retract_decode(
 
     retracted_reqs = []
     reqs_to_abort: List[Req] = []
-    # Victim selection: retract the least preferred request, then re-check the
-    # memory the rest need.
     first_iter = True
     while first_iter or (not batch.check_decode_mem(selected_indices=sorted_indices)):
         if len(sorted_indices) == 1:
@@ -388,7 +386,7 @@ def retract_decode(
         if _retract_victim(
             req,
             request_retirer=request_retirer,
-            remaining_req_count=len(sorted_indices),
+            evict_for_req_count=len(sorted_indices),
         ):
             retracted_reqs.append(req)
         else:
@@ -401,7 +399,7 @@ def retract_decode(
         # Instead of crashing the scheduler, gracefully abort it.
         last_idx = sorted_indices.pop()
         last_req = batch.reqs[last_idx]
-        _abort_victim(
+        _retract_to_abort(
             last_req,
             FINISH_ABORT(
                 "Out of memory even after retracting all other requests "
@@ -409,7 +407,7 @@ def retract_decode(
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             ),
             request_retirer=request_retirer,
-            remaining_req_count=0,
+            evict_for_req_count=0,
         )
         reqs_to_abort.append(last_req)
         logger.warning(
