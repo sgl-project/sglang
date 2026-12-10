@@ -210,6 +210,42 @@ def assert_decode_metrics(metrics, *, total_output_tokens=12):
     assert metrics["input_throughput"] > 0
 
 
+def test_speculative_decode_with_beam_request(tmp_path):
+    config_path = tmp_path / "sim.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "platform": {"accelerator": {"name": "H20"}},
+                "predictor": {"name": "linear", "base_ms": 2},
+                "output_length": {"distribution": "constant", "value": 6},
+                "spec_correct_drafts_histogram": [0, 0, 1],
+            }
+        )
+    )
+    server = SGLangServingRunner(
+        config_path, tmp_path, mode="blocking", engine_args=("--page-size", "1")
+    )
+    try:
+        response = requests.post(
+            f"{server.base_url}/generate",
+            json={
+                "input_ids": [[13] * 6, [14] * 6],
+                "sampling_params": [
+                    {"beam_width": 2, "max_new_tokens": 2},
+                    {"max_new_tokens": 3},
+                ],
+            },
+            timeout=45,
+        )
+        response.raise_for_status()
+        beam, normal = response.json()
+        assert len(beam["meta_info"]["beam_results"][0]["output_ids"]) == 6
+        assert normal["meta_info"]["completion_tokens"] == 6
+        assert normal["meta_info"]["spec_num_correct_drafts"] > 0
+    finally:
+        server.shutdown()
+
+
 @pytest.mark.parametrize("topology", ["dp", "attention_dp"])
 def test_blocking_dp_benchmark(topology, tmp_path, monkeypatch):
     if topology == "attention_dp":

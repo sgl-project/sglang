@@ -34,8 +34,12 @@ def simulation_mode_log_message(mode: SimulationMode) -> str:
 
 
 class C_SglangPrefillAdderHook(BaseHook):
-    HOOK_CLASS_NAME = "PrefillAdder"
-    HOOK_MODULE_NAME = "sglang.srt.managers.schedule_policy"
+    REGEX = True
+    HOOK_CLASS_NAME = r"^PrefillAdder$"
+    HOOK_MODULE_NAME = (
+        r"^sglang\.srt\.managers\."
+        r"(schedule_policy|scheduler_components\.prefill_admission)$"
+    )
 
     @classmethod
     def hook(cls, target):
@@ -259,6 +263,8 @@ class C_SchedulerHook(BaseHook):
 
     @classmethod
     def hook(cls, target):
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+
         offline = cls.SIM_MODE == SimulationMode.OFFLINE
         request_stats_manager.retain_history = offline
         original_init = target.__init__
@@ -272,7 +278,16 @@ class C_SchedulerHook(BaseHook):
                 "sglang.srt.server_args.ServerArgs", *args, **kwargs
             )
             validate_simulator_server_args(server_args)
+            seed = server_args.random_seed or 0
+            self.sim_output_length = ConfigManager.get_output_length_policy(seed)
+            self.sim_draft_distribution = ConfigManager.get_correct_drafts_distribution(
+                seed
+            )
             original_init(self, *args, **kwargs)
+            if self.sim_draft_distribution.enabled and self.rust_server is None:
+                from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+                self.output_streamer.spec_algorithm = SpeculativeAlgorithm.EAGLE
             validate_required_class_hooks()
             if not offline:
                 return
@@ -293,6 +308,23 @@ class C_SchedulerHook(BaseHook):
                 }
 
         def process_timed_result(self, batch, result, *args, **kwargs):
+            if (
+                self.sim_draft_distribution.enabled
+                and batch.forward_mode.is_decode()
+                and batch.reqs
+            ):
+                from sglang.srt.managers.scheduler_components.batch_result_processor import (
+                    _record_spec_verify,
+                )
+
+                # An overlap launch can precede the retirement of a finishing row.
+                for req, count in zip(
+                    batch.reqs, result.num_correct_drafts_per_req_cpu, strict=True
+                ):
+                    if self.still_in_batch(req):
+                        _record_spec_verify(
+                            req, count, block_accept_len=None, cap_len=None
+                        )
             timing = getattr(
                 getattr(result, "logits_output", None), "simulation_timing", None
             )
@@ -323,6 +355,69 @@ class C_SchedulerHook(BaseHook):
             finally:
                 result.copy_done = timing.native_event
 
+        handle_generate = target.handle_generate_request
+
+        def handle_generate_request(self, recv_req, *args, **kwargs):
+            # Beam validation consumes the user budget and replaces the leader's
+            # sampling params. Apply the override before either step.
+            params = recv_req.sampling_params
+            length = None
+            if (
+                self.disaggregation_mode != DisaggregationMode.PREFILL
+                and params.max_new_tokens != 0
+            ):
+                length = self.sim_output_length.sample()
+            if length is not None:
+                params.max_new_tokens = length
+                params.min_new_tokens = min(params.min_new_tokens, length)
+                params.ignore_eos = True
+            return handle_generate(self, recv_req, *args, **kwargs)
+
+        init_length = target.init_req_max_new_tokens
+
+        def init_req_max_new_tokens(self, req):
+            init_length(self, req)
+            if (
+                offline
+                and self.sim_output_length.mode != "request"
+                and self.disaggregation_mode != DisaggregationMode.PREFILL
+            ):
+                request_stats_manager.get_req_stats(req.rid).output_length = (
+                    req.beam_group.max_new_tokens
+                    if req.beam_group is not None
+                    else req.sampling_params.max_new_tokens
+                )
+
+        run_batch = target.run_batch
+
+        def run_speculative_batch(self, batch, *args, **kwargs):
+            result = run_batch(self, batch, *args, **kwargs)
+            if (
+                self.sim_draft_distribution.enabled
+                and batch.forward_mode.is_decode()
+                and batch.reqs
+            ):
+                from sglang_simulator.simulation.sglang.speculative import (
+                    commit_correct_drafts,
+                )
+
+                num_correct_drafts_per_req = commit_correct_drafts(
+                    batch, self.sim_draft_distribution
+                )
+                result.num_correct_drafts = sum(num_correct_drafts_per_req)
+                result.num_correct_drafts_per_req_cpu = num_correct_drafts_per_req
+                if result.num_correct_drafts:
+                    rows = self.batch_result_processor.resolve_output_ids(result, batch)
+                    for row, count in zip(
+                        rows, num_correct_drafts_per_req, strict=True
+                    ):
+                        if count:
+                            row.extend([row[-1]] * count)
+            return result
+
+        target.run_batch = run_speculative_batch
+        target.handle_generate_request = handle_generate_request
+        target.init_req_max_new_tokens = init_req_max_new_tokens
         target.__init__ = wrapped_init
         target.process_batch_result = process_timed_result
         if not offline:
@@ -511,7 +606,10 @@ class C_SchedulerHook(BaseHook):
             decode_lengths = (
                 [len(req.output_ids) for req in batch.reqs]
                 if batch is not None
-                and self.server_args.disaggregation_mode == "decode"
+                and (
+                    self.server_args.disaggregation_mode == "decode"
+                    or self.sim_draft_distribution.enabled
+                )
                 else None
             )
             timing = getattr(
@@ -566,11 +664,23 @@ class C_SchedulerHook(BaseHook):
                             request_response_time
                             - req_stats.last_event_time  # queue duration
                         )
+                        if self.sim_draft_distribution.enabled:
+                            req_stats.gen_token_latencies.extend(
+                                [0.0] * (len(req.output_ids) - previous_length - 1)
+                            )
                         req_stats.last_event_time = request_response_time
                 # Iteration statistics
                 C_SchedulerHook.ITERATION_STATS.append(
                     {
                         "requests": timing.batch.request_info() if timing else [],
+                        **(
+                            {
+                                "num_correct_drafts_per_req": result.num_correct_drafts_per_req_cpu
+                            }
+                            if self.sim_draft_distribution.enabled
+                            and batch.forward_mode.is_decode()
+                            else {}
+                        ),
                         "forward_latency": current_inference_dur,
                         "l2_load_latency": hicache_l2_load_dur,
                         "l2_blocking_wall_latency": timing.blocked_load_wall

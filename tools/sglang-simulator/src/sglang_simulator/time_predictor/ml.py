@@ -12,7 +12,7 @@ Two independent choices pick the regressor:
   set; every other instance loads ``database_path``.
 - By batch phase, which regressor inside the bundle runs. A bundle holds
   ordered ``features`` and either one ``model`` or separate ``prefill`` and
-  ``decode`` regressors. A batch whose requests all extend by one token uses
+  ``decode`` regressors. A decode batch (including multi-token verification) uses
   ``decode`` and is scaled by ``decode_scale_factor``; every other batch,
   including a mixed one, uses ``prefill`` and ``prefill_scale_factor``. Both
   are also scaled by ``latency_scale``.
@@ -125,7 +125,7 @@ class MLTimePredictor(InferTimePredictor):
             exts = [req.extend_length for req in batch.reqs]
             pasts = [req.past_kv_length for req in batch.reqs]
 
-            feats = extract_ml_features(exts, pasts)
+            feats = extract_ml_features(exts, pasts, is_decode=batch.is_decode())
 
             return self._predict_features(feats)
         return self.predict_step((batch,))
@@ -142,7 +142,8 @@ class MLTimePredictor(InferTimePredictor):
                     [req.past_kv_length for req in batch.reqs],
                 )
                 for batch in batches
-            ]
+            ],
+            is_decode=all(batch.is_decode() for batch in batches if batch.reqs),
         )
         return self._predict_features(features)
 

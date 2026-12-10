@@ -27,7 +27,7 @@ from sglang_simulator.simulation.types import SimulationMode
 from sglang_simulator.time_predictor.base import ScheduleBatch, ScheduleRequest
 
 
-def _local_batch(batch) -> ScheduleBatch:
+def _local_batch(batch, num_proposed_drafts) -> ScheduleBatch:
     if batch.forward_mode.is_extend():
         lengths, prefixes = batch.extend_seq_lens_cpu, batch.extend_prefix_lens_cpu
         if lengths is None or prefixes is None:
@@ -43,7 +43,7 @@ def _local_batch(batch) -> ScheduleBatch:
         lengths = batch.seq_lens_cpu
         if lengths is None:
             lengths = batch.seq_lens.cpu()
-        reqs = [ScheduleRequest(1, int(n) - 1) for n in lengths]
+        reqs = [ScheduleRequest(1 + num_proposed_drafts, int(n) - 1) for n in lengths]
     else:
         reqs = []
     return ScheduleBatch(
@@ -163,7 +163,9 @@ class C_ModelRunnerHook(BaseHook):
             if self.simulation_mode == SimulationMode.BLOCKING:
                 launch_time = time.time()
             start = time.perf_counter()
-            local_batch = _local_batch(forward_batch)
+            local_batch = _local_batch(
+                forward_batch, ConfigManager.get_scheduler_config().num_proposed_drafts
+            )
             coordinator = self.simulation_coordinator
             load = StateManager.pop_hicache_l2_load_dur()
             if self.simulation_mode == SimulationMode.BLOCKING:

@@ -26,7 +26,10 @@ ML_FEATURE_NAMES = (
 
 
 def extract_ml_features(
-    extend_lengths: Sequence[int], past_kv_lengths: Sequence[int]
+    extend_lengths: Sequence[int],
+    past_kv_lengths: Sequence[int],
+    *,
+    is_decode: bool | None = None,
 ) -> list[float]:
     """Build the ordered 18-feature vector consumed by ``MLTimePredictor``."""
     if not extend_lengths:
@@ -36,6 +39,8 @@ def extract_ml_features(
     if any(value < 0 for value in (*extend_lengths, *past_kv_lengths)):
         raise ValueError("token lengths must be non-negative")
 
+    if is_decode is None:
+        is_decode = all(value == 1 for value in extend_lengths)
     batch_size = len(extend_lengths)
     sum_extend = sum(extend_lengths)
     sum_past = sum(past_kv_lengths)
@@ -70,8 +75,8 @@ def extract_ml_features(
         math.log1p(sum_attn_flops),
         batch_size * sum_extend,
         max_past - min_past,
-        int(all(value == 1 for value in extend_lengths)),
-        int(any(value > 1 for value in extend_lengths)),
+        int(is_decode),
+        int(not is_decode),
     ]
 
 
@@ -87,6 +92,8 @@ STEP_FEATURE_NAMES = (
 
 def extract_step_features(
     rank_lengths: Sequence[tuple[Sequence[int], Sequence[int]]],
+    *,
+    is_decode: bool | None = None,
 ) -> list[float]:
     """Global token work for the shared MoE plus the busiest attention replica."""
     extend, past = [], []
@@ -97,7 +104,7 @@ def extract_step_features(
         tokens.append(sum(exts))
         flops.append(sum(e * (p + e / 2) for e, p in zip(exts, pasts, strict=True)))
         sizes.append(len(exts))
-    return extract_ml_features(extend, past) + [
+    return extract_ml_features(extend, past, is_decode=is_decode) + [
         len(sizes),
         sum(size > 0 for size in sizes),
         max(tokens),

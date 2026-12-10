@@ -21,6 +21,10 @@ from sglang_simulator.time_predictor.ml_features import (
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.ensemble import HistGradientBoostingRegressor
 
+# Numeric SGLang ForwardMode values in collection files. The offline trainer
+# can run without SGLang installed.
+DECODE_MODES = (2, 5, 6)  # DECODE, TARGET_VERIFY, DRAFT_EXTEND_V2
+
 MONOTONIC_FEATURES = {
     "batch_size",
     "sum_extend",
@@ -109,7 +113,11 @@ def load_rows(roots, forward_modes, max_latency):
                     if not math.isfinite(latency) or not 0 < latency <= max_latency:
                         skipped["latency"] += 1
                         continue
-                    features = extract_ml_features(extend, past)
+                    features = extract_ml_features(
+                        extend,
+                        past,
+                        is_decode=mode in DECODE_MODES if mode is not None else None,
+                    )
                 except (KeyError, TypeError, ValueError, OverflowError) as exc:
                     raise ValueError(f"{path}:{number}: {exc}") from exc
                 rows.append((path.parent, features, latency))
@@ -133,7 +141,15 @@ def load_rows(roots, forward_modes, max_latency):
             skipped["latency"] += 1
             continue
         lengths = [(r.extend, r.past) for r in ordered]
-        rows.append((case, extract_step_features(lengths), max(latencies)))
+        rows.append(
+            (
+                case,
+                extract_step_features(
+                    lengths, is_decode=all(mode in DECODE_MODES for mode in modes)
+                ),
+                max(latencies),
+            )
+        )
     return rows, dict(skipped)
 
 

@@ -61,6 +61,26 @@ class ConfigManager:
         return cls._raw_config
 
     @classmethod
+    def get_output_length_policy(cls, seed: int):
+        from sglang_simulator.simulation.output_length import OutputLengthPolicy
+
+        return OutputLengthPolicy(cls._get_raw_config().get("output_length"), seed)
+
+    @classmethod
+    def get_correct_drafts_distribution(cls, seed: int):
+        from sglang_simulator.simulation.draft import CorrectDraftsDistribution
+
+        config = cls._get_raw_config()
+        if "spec_correct_drafts_histogram" in config and "mtp_acceptance" in config:
+            raise ValueError(
+                "Specify only one of spec_correct_drafts_histogram and mtp_acceptance"
+            )
+        histogram = config.get(
+            "spec_correct_drafts_histogram", config.get("mtp_acceptance")
+        )
+        return CorrectDraftsDistribution(histogram, seed)
+
+    @classmethod
     def resolve_config_relative_path(cls, path: str | None) -> str | None:
         """Resolve predictor assets without depending on the process cwd."""
         if not path or Path(path).is_absolute():
@@ -273,6 +293,16 @@ class ConfigManager:
                 miss_strategy=predictor_config.get("miss_strategy", "zero"),
                 miss_knn_k=predictor_config.get("miss_knn_k", 3),
             )
+        elif predictor_config.get("name") == "linear":
+            from sglang_simulator.time_predictor.linear import LinearTimePredictor
+
+            return LinearTimePredictor(
+                model,
+                hw=hw,
+                config=sched_config,
+                base_ms=predictor_config.get("base_ms", 10.0),
+                per_token_ms=predictor_config.get("per_token_ms", 0.0),
+            )
         else:
             name = predictor_config.get("name")
             if name == "aiconfigurator":
@@ -284,5 +314,5 @@ class ConfigManager:
                     "'0.5.10')."
                 )
             raise ValueError(
-                f"Unknown predictor name: {name}. Supported: aisimulate, ml, replay"
+                f"Unknown predictor name: {name}. Supported: aisimulate, ml, replay, linear"
             )
