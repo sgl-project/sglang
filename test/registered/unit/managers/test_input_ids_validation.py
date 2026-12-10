@@ -70,6 +70,7 @@ class TestInputIdsValidation(CustomTestCase):
                     self.manager._validate_one_request(req, req.input_ids)
 
     def test_uses_token_id_vocab_size_when_smaller_than_padded_vocab_size(self):
+        self.manager.model_config.hf_text_config = SimpleNamespace(vocab_size=32)
         self.manager.model_config.vocab_size = 64
         self.manager.model_config.token_id_vocab_size = 32
 
@@ -82,6 +83,29 @@ class TestInputIdsValidation(CustomTestCase):
             r"input_ids contains out-of-vocabulary token id 32; valid range is \[0, 32\)\.",
         ):
             self.manager._validate_one_request(req_bad, req_bad.input_ids)
+
+    def test_uses_hf_text_config_vocab_size_when_output_head_is_smaller(self):
+        # GlmImageForConditionalGeneration overrides vocab_size and
+        # token_id_vocab_size to vision_vocab_size (16512) for the output head
+        # while embed_tokens uses hf_text_config.vocab_size (168064).
+        self.manager.model_config.hf_text_config = SimpleNamespace(
+            vocab_size=168064, vision_vocab_size=16512
+        )
+        self.manager.model_config.vocab_size = 16512
+        self.manager.model_config.token_id_vocab_size = 16512
+
+        req_ok = GenerateReqInput(input_ids=[16791, 31490, 167841], sampling_params={})
+        self.manager._validate_one_request(req_ok, req_ok.input_ids)
+
+        for bad_id in (168064, 4294967295):
+            with self.subTest(bad_id=bad_id):
+                req_bad = GenerateReqInput(input_ids=[1, bad_id], sampling_params={})
+                with self.assertRaisesRegex(
+                    ValueError,
+                    f"input_ids contains out-of-vocabulary token id {bad_id}; "
+                    r"valid range is \[0, 168064\)\.",
+                ):
+                    self.manager._validate_one_request(req_bad, req_bad.input_ids)
 
     def test_rejects_out_of_vocab_even_with_auto_truncate(self):
         self.manager.allow_auto_truncate = True
@@ -136,6 +160,21 @@ class TestInputIdsValidation(CustomTestCase):
             self.manager._validate_one_request(
                 req_mm, [1, -101, 5], is_multimodal=True, mm_inputs=empty_mm
             )
+
+        # Processors that omit im_token_id on MultimodalProcessorOutput (e.g.
+        # precomputed embeddings in LLaVA) still declare it on mm_processor.mm_tokens.
+        self.manager.mm_processor = SimpleNamespace(
+            mm_tokens=SimpleNamespace(
+                image_token_id=-200,
+                video_token_id=None,
+                audio_token_id=None,
+            )
+        )
+        llava_mm = MultimodalProcessorOutput(mm_items=[image_item])
+        self.manager._validate_one_request(
+            req_mm, [1, -200, 5], is_multimodal=True, mm_inputs=llava_mm
+        )
+        self.manager.mm_processor = None
 
         # Without media, the same placeholder ID is rejected.
         req_text = GenerateReqInput(input_ids=[1, -101, 5], sampling_params={})

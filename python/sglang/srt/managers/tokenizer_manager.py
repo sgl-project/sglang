@@ -2177,7 +2177,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 for value in item.padding_values():
                     if type(value) is int:
                         ids.add(value)
-            return ids
 
         mm_tokens = getattr(getattr(self, "mm_processor", None), "mm_tokens", None)
         if mm_tokens is not None:
@@ -2186,6 +2185,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if type(value) is int:
                     ids.add(value)
         return ids
+
+    def _input_vocab_size(self) -> Optional[int]:
+        # Bound input_ids against the input embedding table rather than the
+        # output head: models like GLM-Image override vocab_size and
+        # token_id_vocab_size to vision_vocab_size for lm_head while keeping
+        # the full hf_text_config.vocab_size text embedding table. Fall back
+        # to model_config fields for synthetic unit-test stubs.
+        hf_text_config = getattr(self.model_config, "hf_text_config", None)
+        for value in (
+            getattr(hf_text_config, "vocab_size", None),
+            getattr(self.model_config, "token_id_vocab_size", None),
+            getattr(self.model_config, "vocab_size", None),
+        ):
+            if type(value) is int and value > 0:
+                return value
+        return None
 
     def _validate_input_ids(
         self,
@@ -2201,11 +2216,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError("input_ids must be a flat list of integers.")
         if not input_ids:
             return
-        # Unit-test stubs may omit vocab size on a synthetic model_config.
-        vocab_size = getattr(self.model_config, "token_id_vocab_size", None)
-        if type(vocab_size) is not int:
-            vocab_size = getattr(self.model_config, "vocab_size", None)
-        if type(vocab_size) is not int or vocab_size <= 0:
+        vocab_size = self._input_vocab_size()
+        if vocab_size is None:
             return
         if check_element_types and set(map(type, input_ids)) != {int}:
             raise ValueError("input_ids must be a flat list of integers.")
