@@ -644,6 +644,8 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 ):
                     cache.init_hicache(ServerArgs(model_path="dummy"), params)
                 self.addCleanup(cache.release_host_resources)
+                # Stands in for the scheduler's forward-stream fence.
+                cache.cache_controller.write_fence_stream = torch.cuda.current_stream()
                 req = SimpleNamespace(rid="window-backup", seqlen=130, kv=ReqKvInfo())
                 req.kv.req_pool_idx = 0
                 source = a.alloc(132)

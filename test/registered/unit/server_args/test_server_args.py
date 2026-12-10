@@ -147,7 +147,7 @@ from sglang.test.test_utils import (
     CustomTestCase,
 )
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 register_cpu_ci(est_time=11, suite="extra-test-cpu-intel")
 
 # Mock get_device() so all tests run on CPU-only CI runners
@@ -626,16 +626,42 @@ class TestPrepareServerArgs(CustomTestCase):
                     **generic_offload,
                 ).resolve_once()
 
-    def test_weight_cache_daemon_allows_static_eplb(self):
+    def test_weight_cache_allows_a_static_expert_layout(self):
         args = ServerArgs(
             model_path="dummy",
             weight_cache_mode="daemon",
-            enable_eplb=True,
+            ep_num_redundant_experts=2,
         )
 
         # This validation runs before model construction and should allow the
-        # daemon to build the same static EPLB layout as the engine.
+        # daemon to build the same static expert layout as the engine.
         handle_load_format(args)
+
+    def test_weight_cache_refuses_eplb(self):
+        for mode in ("daemon", "client"):
+            args = ServerArgs(
+                model_path="dummy",
+                weight_cache_mode=mode,
+                enable_eplb=True,
+            )
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "--enable-eplb"),
+            ):
+                handle_load_format(args)
+
+    def test_weight_cache_refuses_elastic_ep(self):
+        for mode in ("daemon", "client"):
+            args = ServerArgs(
+                model_path="dummy",
+                weight_cache_mode=mode,
+                elastic_ep_backend="mooncake",
+            )
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "elastic EP"),
+            ):
+                handle_load_format(args)
 
     def test_eplb_recorder_mode_compatibility(self):
         def make_args(mode):
@@ -1781,6 +1807,16 @@ class TestKV4Compatibility(unittest.TestCase):
             handle_nvfp4_prefill_kv_dequant_dtype(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_prefill_kv_dequant_dtype_rejects_deterministic_inference(self):
+        """NVFP4 decode is trtllm_mha only; this resolver runs after the
+        deterministic backend check, so it must not switch decode silently."""
+        args = self._make_unrouted_nvfp4_args(
+            enable_deterministic_inference=True, attention_backend="flashinfer"
+        )
+        with self.assertRaisesRegex(ValueError, "deterministic inference"):
+            handle_nvfp4_prefill_kv_dequant_dtype(args)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_prefill_kv_dequant_dtype_rejects_non_nvfp4_storage(self):
         args = ServerArgs(
             model_path="dummy",
@@ -2117,6 +2153,28 @@ class TestLoadBalanceMethod(unittest.TestCase):
             str(context.exception),
         )
 
+    def test_pd_decode_radix_cache_prompt_only_needs_the_decode_radix_cache(self):
+        for mode, radix in (("decode", False), ("prefill", False), ("null", False)):
+            server_args = ServerArgs(
+                model_path="dummy",
+                disaggregation_mode=mode,
+                disaggregation_decode_enable_radix_cache=radix,
+                disaggregation_decode_radix_cache_prompt_only=True,
+                disaggregation_transfer_backend="nixl",
+            )
+            with self.assertRaisesRegex(
+                ValueError, "--disaggregation-decode-radix-cache-prompt-only requires"
+            ):
+                handle_pd_disaggregation(server_args)
+
+        server_args = self._load_balance_args(
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            disaggregation_decode_radix_cache_prompt_only=True,
+            disaggregation_transfer_backend="nixl",
+        )
+        self.assertFalse(resolution_result(server_args, "disable_radix_cache"))
+
     def test_pd_decode_radix_cache_allows_mooncake_tcp(self):
         server_args = self._load_balance_args(
             disaggregation_mode="decode",
@@ -2449,6 +2507,7 @@ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
         )
 
         with (
+            override_platform(is_xpu=False),
             patch(
                 "sglang.srt.arg_groups.hisparse_hook.model_config_of",
                 return_value=model_config,
@@ -4232,7 +4291,20 @@ class TestPrefillTokenBudget(CustomTestCase):
                 self.assertEqual(
                     resolution_result(args, "max_prefill_tokens"), expected
                 )
-                self.assertEqual(args.max_prefill_tokens, cap or 16384)
+                self.assertEqual(args.max_prefill_tokens, cap)
+
+    def test_model_default_survives_chunk_expansion_and_shrink(self):
+        bare = ServerArgs(model_path="dummy", chunked_prefill_size=-1)
+        finalize_prefill_token_budget(bare)
+        self.assertEqual(resolution_result(bare, "max_prefill_tokens"), 16384)
+        args = ServerArgs(model_path="dummy", chunked_prefill_size=262144)
+        declare_resolution(args, "model_default", max_prefill_tokens=131072)
+        finalize_prefill_token_budget(args)
+        self.assertEqual(resolution_result(args, "max_prefill_tokens"), 262144)
+        declare_resolution(args, "disable_chunking", chunked_prefill_size=-1)
+        finalize_prefill_token_budget(args)
+        self.assertEqual(resolution_result(args, "max_prefill_tokens"), 131072)
+        self.assertIsNone(args.max_prefill_tokens)
 
     def test_rerun_after_a_chunk_shrink_refits_to_the_raw_cap(self):
         args = ServerArgs(model_path="dummy", chunked_prefill_size=128000)
@@ -4245,7 +4317,7 @@ class TestPrefillTokenBudget(CustomTestCase):
         declare_resolution(args, "shrink", chunked_prefill_size=8192)
         finalize_prefill_token_budget(args)
         self.assertEqual(resolution_result(args, "max_prefill_tokens"), 16384)
-        self.assertEqual(args.max_prefill_tokens, 16384)
+        self.assertIsNone(args.max_prefill_tokens)
         decisions = len(args._resolved_overrides)
         finalize_prefill_token_budget(args)
         self.assertEqual(len(args._resolved_overrides), decisions)
@@ -4279,6 +4351,20 @@ class TestDecodeCudaGraphCeilingByMemoryTier(CustomTestCase):
         gib = (16, 24, 35, 40, 45, 48, 60, 80, 96, 192)
         ceilings = [self._resolve_decode(g * 1024, 1).max_bs for g in gib]
         self.assertEqual(ceilings, sorted(ceilings), dict(zip(gib, ceilings)))
+
+    def test_default_ceiling_for_20_to_35_gib(self):
+        cases = (
+            # (reported MiB, tp_size, expected decode max_bs)
+            (20 * 1024, 1, 128),
+            (24 * 1024, 1, 128),  # 4090, A10
+            (35 * 1024 - 1, 1, 128),
+            (24 * 1024, 4, 160),
+            (20 * 1024 - 1, 1, 8),  # 16 GiB tier, unchanged
+        )
+        for gpu_mem_mb, tp_size, expected in cases:
+            with self.subTest(gpu_mem_mb=gpu_mem_mb, tp_size=tp_size):
+                decode = self._resolve_decode(gpu_mem_mb, tp_size)
+                self.assertEqual((decode.max_bs, decode.bs[-1]), (expected, expected))
 
     def test_default_ceiling_for_35_to_60_gib(self):
         cases = (
@@ -5982,6 +6068,56 @@ class TestNoneMeansUnset(CustomTestCase):
         self.assertIsNotNone(server_args.mamba_full_memory_ratio)
 
 
+class TestDcpGroupGeometryValidation(CustomTestCase):
+    """A DCP group must be a whole number of ranks inside one attention-TP
+    group -- one DP replica at one CP rank.
+
+    Both group families are built as contiguous chunks of the same TP group:
+    DCP in chunks of dcp_size, attention-TP in chunks of attn_tp_size. So the
+    binding constraint is attn_tp_size % dcp_size, and tp_size % dcp_size does
+    not imply it.
+    """
+
+    @staticmethod
+    def _args(**kwargs):
+        args = ServerArgs(model_path="dummy", **kwargs)
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+            hf_text_config=SimpleNamespace(model_type="llama"),
+            is_multimodal=False,
+        )
+        return args
+
+    def test_ragged_split_is_rejected(self):
+        with self.assertRaises(ValueError) as caught:
+            handle_context_parallelism(self._args(tp_size=4, dcp_size=3))
+        self.assertIn("--dcp-size", str(caught.exception))
+        self.assertIn("tp_size=4", str(caught.exception))
+
+    def test_dcp_wider_than_the_attention_tp_group_is_rejected(self):
+        """The case tp_size % dcp_size misses: 4 % 4 == 0, but DP attention
+        halves the attention-TP width, so a 4-rank DCP group would straddle two
+        replicas decoding different batches."""
+        with self.assertRaises(ValueError) as caught:
+            handle_context_parallelism(
+                self._args(tp_size=4, attn_dp_size=2, dcp_size=4)
+            )
+        self.assertIn("attn_tp_size=2", str(caught.exception))
+
+    def test_cp_declared_by_a_model_override_is_counted(self):
+        """Prefill-CP model overrides declare attn_cp_size during resolution,
+        after the DCP flags are read; the check must see the declared width."""
+        args = self._args(tp_size=4, dcp_size=4)
+        declare_resolution(args, "test", attn_cp_size=2)
+        with self.assertRaises(ValueError) as caught:
+            handle_context_parallelism(args)
+        self.assertIn("attn_cp_size=2", str(caught.exception))
+
+    def test_dcp_nested_inside_each_dp_replica_is_accepted(self):
+        # Two 2-rank DCP groups, one per replica: [0,1] and [2,3].
+        handle_context_parallelism(self._args(tp_size=4, attn_dp_size=2, dcp_size=2))
+
+
 class TestRustServerDpAttentionControlBroadcast(unittest.TestCase):
     """Under the Rust server every attention-DP leader hosts its own listener;
     a control request (abort, server info) sent to a leader other than rank 0
@@ -6036,48 +6172,6 @@ class TestRustServerPrefillReplicaDp(CustomTestCase):
                 envs.SGLANG_RUST_SERVER.override(rust_server),
             ):
                 args(**kwargs).check_server_args()
-
-
-class TestShortestPrefillLoadScalingArgs(CustomTestCase):
-    def check(self, **kwargs):
-        ServerArgs(
-            model_path="dummy",
-            served_model_name="dummy",
-            page_size=1,
-            chunked_prefill_size=4096,
-            **kwargs,
-        ).check_server_args()
-
-    def test_each_invalid_combination_is_rejected(self):
-        on = dict(
-            schedule_policy="shortest-prefill-first",
-            shortest_prefill_boundary_halving_chunks=1.0,
-        )
-        for kwargs in (
-            dict(on, shortest_prefill_budget_min_ratio=-0.1),
-            dict(on, shortest_prefill_boundary_decay_start_chunks=float("inf")),
-            dict(shortest_prefill_boundary_decay_start_chunks=1.0),
-            dict(on, shortest_prefill_budget_min_ratio=1.5),
-            dict(on, shortest_prefill_budget_doubling_chunks=0.0),
-            dict(
-                on,
-                shortest_prefill_budget_min_ratio=0.0,
-                shortest_prefill_budget_doubling_chunks=1.0,
-            ),
-            dict(shortest_prefill_boundary_halving_chunks=1.0),
-            dict(on, shortest_prefill_aging_factor=0.5),
-            dict(on, dllm_algorithm="LowConfidence"),
-        ):
-            with self.subTest(**kwargs), self.assertRaises(ValueError):
-                self.check(**kwargs)
-
-    def test_explicit_zeros_are_accepted(self):
-        self.check(
-            schedule_policy="shortest-prefill-first",
-            shortest_prefill_boundary_halving_chunks=1.0,
-            shortest_prefill_boundary_decay_start_chunks=0.0,
-            shortest_prefill_budget_min_ratio=0.0,
-        )
 
 
 class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
@@ -6343,6 +6437,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
             "--checkpoint-engine-wait-weights-before-ready"
         ],
         "delete_ckpt_after_loading": ["--delete-ckpt-after-loading"],
+        "checkpoint_prepare_on_startup": ["--checkpoint-prepare-on-startup"],
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
     }

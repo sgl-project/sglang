@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=25, suite="base-a-test-cpu")
+register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 
 import dataclasses
 import functools
@@ -929,8 +929,7 @@ class _FakeResolvedArgs:
 
 
 class TestMoeFlagsGroup(_IsolatedServerArgs):
-    """flags.moe: materialized by initialize_moe_config; the ACTIVE backends
-    swap under the speculative contexts and restore on exit."""
+    """``flags.moe``: process-seeded choices; model scopes select per-model entries."""
 
     def _init(self, **kw):
         from sglang.srt.layers.moe.utils import initialize_moe_config
@@ -994,33 +993,6 @@ class TestMoeFlagsGroup(_IsolatedServerArgs):
         )
         # As the scheduler does: its own work describes the served model.
         self.enterContext(model_role_scope(ModelRole.TARGET))
-
-    def test_draft_scope_selects_and_restores(self):
-        from sglang.srt.configs.model_execution import draft_model_scope
-        from sglang.srt.layers.moe.utils import (
-            current_moe_backends,
-            get_moe_a2a_backend,
-            get_moe_runner_backend,
-        )
-
-        self._init(
-            moe_a2a_backend="deepep",
-            moe_runner_backend="triton",
-            speculative_algorithm="EAGLE",
-            speculative_moe_runner_backend="auto",
-            speculative_moe_a2a_backend="none",
-        )
-        self._install_entries()
-        with draft_model_scope():
-            self.assertEqual(get_moe_runner_backend().name, "AUTO")
-            self.assertTrue(get_moe_a2a_backend().is_none())
-            # MTP layers are unquantized: fp4 allgather is forced off
-            self.assertTrue(current_moe_backends().disable_fp4_allgather)
-            self.assertTrue(current_moe_backends().speculative_context)
-        self.assertEqual(get_moe_runner_backend().name, "TRITON")
-        self.assertTrue(get_moe_a2a_backend().is_deepep())
-        self.assertFalse(current_moe_backends().disable_fp4_allgather)
-        self.assertFalse(current_moe_backends().speculative_context)
 
     def test_draft_scope_carries_backend_explicitness(self):
         # NVFP4 MoE layers check only a backend the user did not pass, so the
@@ -1093,21 +1065,6 @@ class TestMoeFlagsGroup(_IsolatedServerArgs):
             self.assertTrue(get_moe_a2a_backend().is_deepep())
         with self.assertRaisesRegex(RuntimeError, "outside any model scope"):
             get_moe_a2a_backend()
-
-    def test_draft_scope_restores_on_exception(self):
-        from sglang.srt.configs.model_execution import draft_model_scope
-        from sglang.srt.layers.moe.utils import get_moe_runner_backend
-
-        self._init(
-            moe_runner_backend="triton",
-            speculative_algorithm="EAGLE",
-            speculative_moe_runner_backend="auto",
-        )
-        self._install_entries()
-        with self.assertRaises(RuntimeError):
-            with draft_model_scope():
-                raise RuntimeError("boom")
-        self.assertEqual(get_moe_runner_backend().name, "TRITON")
 
 
 class TestDpFlagsGroup(_IsolatedServerArgs):

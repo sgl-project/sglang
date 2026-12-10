@@ -5,8 +5,10 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.disaggregation.utils import MetadataBuffers
+from sglang.srt.disaggregation.utils import MetadataBuffers, TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -17,14 +19,20 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
+from sglang.srt.mem_cache.base_prefix_cache import (
+    CacheRequestHandle,
+    EvictParams,
+)
+from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.mem_cache.unified_cache.cache_action import FreeDeviceKV
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class _Req(FakeReq):
@@ -109,19 +117,12 @@ def _free_req(req, _tree_cache, *, checkpoint):
     req.kv.mamba_pool_idx = None
 
 
-@pytest.mark.parametrize(
-    "capacity,customized_info,error",
-    [
-        (4096, {1: ["x" * 8192]}, "exceeds"),
-        (4096, {"scores": [lambda: None]}, "Invalid customized_info"),
-        (4096, {1: [0.5]}, "Expected `str`"),
-        (4096, {"scores": 1}, "Expected `array`"),
-        (0, {"scores": [0.5]}, "SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES"),
-    ],
-    ids=["overflow", "encoding", "non-string-key", "non-list-value", "disabled"],
-)
-def test_customized_info_failure_is_request_local(capacity, customized_info, error):
+def _send_scheduler(capacity):
+    """A prefill scheduler as far as ``_send_kv`` reads it, with a
+    one-row metadata buffer whose customized_info column holds ``capacity``."""
     scheduler = SchedulerDisaggregationPrefillMixin()
+    scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+    scheduler.transfer_backend = TransferBackend.NIXL
     scheduler.enable_staging = False
     scheduler.token_to_kv_pool_allocator = SimpleNamespace(
         page_size=1,
@@ -141,16 +142,45 @@ def test_customized_info_failure_is_request_local(capacity, customized_info, err
             hidden_states_dtype=torch.float32,
             max_sampling_mask_tokens=1,
         )
+    return scheduler
+
+
+def _send_req(rid, customized_info, *, bootstrap_host):
+    """A request whose prefill sampled one token; without a bootstrap host the
+    prefill answers it by itself."""
+    req = Req(
+        rid,
+        "",
+        array("q", [1]),
+        SamplingParams(max_new_tokens=1),
+        bootstrap_host=bootstrap_host,
+    )
+    req.kv = ReqKvInfo(req_pool_idx=0, kv_allocated_len=1)
+    req.metadata_buffer_index = 0
+    req.extend_end = 1
+    req.output_ids.append(2)
+    req.customized_info = customized_info
+    req.disagg_kv_sender = Mock()
+    req.disagg_kv_sender.supports_host_tensor_indices = False
+    return req
+
+
+@pytest.mark.parametrize(
+    "capacity,customized_info,error",
+    [
+        (4096, {1: ["x" * 8192]}, "exceeds"),
+        (4096, {"scores": [lambda: None]}, "Invalid customized_info"),
+        (4096, {1: [0.5]}, "Expected `str`"),
+        (4096, {"scores": 1}, "Expected `array`"),
+        (0, {"scores": [0.5]}, "SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES"),
+    ],
+    ids=["overflow", "encoding", "non-string-key", "non-list-value", "disabled"],
+)
+def test_customized_info_failure_is_request_local(capacity, customized_info, error):
+    scheduler = _send_scheduler(capacity)
     valid_info = {"scores": [0.5]} if capacity else None
     for index, payload in enumerate((customized_info, valid_info)):
-        req = Req(f"customized-info-{index}", "", array("q", [1]), SamplingParams())
-        req.kv = ReqKvInfo(req_pool_idx=0, kv_allocated_len=1)
-        req.metadata_buffer_index = 0
-        req.extend_end = 1
-        req.output_ids.append(2)
-        req.customized_info = payload
-        req.disagg_kv_sender = Mock()
-        req.disagg_kv_sender.supports_host_tensor_indices = False
+        req = _send_req(f"customized-info-{index}", payload, bootstrap_host="10.0.0.1")
 
         scheduler._send_kv(req, 1)
 
@@ -179,6 +209,27 @@ def test_customized_info_failure_is_request_local(capacity, customized_info, err
         pytest.raises(RuntimeError, match="device failure"),
     ):
         scheduler._send_kv(req, 1)
+
+
+@pytest.mark.parametrize(
+    "capacity,customized_info",
+    [(4096, {"scores": ["x" * 8192]}), (0, {"scores": [0.5]})],
+    ids=["overflow", "disabled"],
+)
+def test_request_answered_by_prefill_writes_no_metadata_row(capacity, customized_info):
+    """No decode reads the metadata row of a request the prefill answers by
+    itself, so customized_info the row cannot hold must not abort the request
+    or be taken from its response."""
+    scheduler = _send_scheduler(capacity)
+    req = _send_req("answered-alone", customized_info, bootstrap_host=None)
+
+    scheduler._send_kv(req, 1)
+
+    assert not req.finished()
+    assert req.customized_info is customized_info
+    req.disagg_kv_sender.abort.assert_not_called()
+    req.disagg_kv_sender.send.assert_called_once()
+    assert scheduler.disagg_metadata_buffers.get_customized_info(0) is None
 
 
 class TestPrefillCompleteResult(CustomTestCase):
@@ -254,6 +305,149 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertEqual(req.output_ids, [])
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
         req.disagg_kv_sender.mark_prefill_complete.assert_not_called()
+
+
+class TestEarlySentLastChunkResult(CustomTestCase):
+    """SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND: a PP stage may have sent the last chunk
+    when its forward ended; the result never waits for it, and every stage holds the
+    checkpoint's frees alike whether or not it sent early itself."""
+
+    def setUp(self):
+        super().setUp()
+        override = get_context().override_server_args(
+            disaggregation_decode_allocation_policy="early"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+    def _process_result(self, early_sent, tree_cache, early_send_on=True):
+        scheduler = _Scheduler()
+        del scheduler.send_kv  # the real one, over a stub transfer
+        scheduler._send_kv = Mock()
+        scheduler.kv_checksum_computer = None
+        scheduler.disagg_prefill_early_send_on = early_send_on
+        scheduler.disagg_prefill_early_send_stats = {"deferred": 0}
+        scheduler.disagg_prefill_deferred_frees = {}
+        scheduler.tree_cache = tree_cache
+        req = _Req()
+        req.to_finish = None
+        req.extend_end = len(req.origin_input_ids)
+        req.pending_bootstrap = False
+        req.return_sampling_mask = False
+        req.bootstrap_host = "10.0.0.1"
+        req.disagg_kv_sender = SimpleNamespace(
+            supports_host_tensor_indices=True,
+            kv_mgr=SimpleNamespace(
+                kv_shard_size=1, enable_all_cp_ranks_for_transfer=False
+            ),
+        )
+        req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+        if early_sent:
+            scheduler.disagg_prefill_early_sent_rids = {req.rid}
+        move([req], scheduler.prefill_launched_reqs)
+        scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
+        self.assertIn(req, scheduler.disagg_prefill_transfer_queue)
+        # A stage that did not send early sends the last chunk from the result.
+        self.assertEqual(scheduler._send_kv.called, not early_sent)
+        self.assertFalse(scheduler.disagg_prefill_early_sent_rids)
+        return scheduler, req
+
+    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
+    def test_disabled_early_send_keeps_the_regular_cache_checkpoint(self, checkpoint):
+        # Non-unified caches fail the startup gate and keep the regular result path.
+        cache = Mock(spec=RadixCache)
+        scheduler, req = self._process_result(False, cache, early_send_on=False)
+        checkpoint.assert_called_once_with(req, cache)
+        self.assertEqual(scheduler.disagg_prefill_early_send_stats["deferred"], 0)
+        self.assertFalse(scheduler.disagg_prefill_deferred_frees)
+
+    def test_stages_that_disagree_on_early_send_hold_and_free_alike(self):
+        # Stage A sent the last chunk early, stage B kept the result path (e.g. a
+        # PP-matched decode). Both checkpoint now, hold the dedup's frees, and free
+        # them at the same release.
+        dup = torch.arange(4)
+
+        def checkpoint(req, tree_cache):  # the insert found the prefix: free the copy
+            tree_cache._apply_cache_actions([FreeDeviceKV(indices=[dup])])
+
+        stages = []
+        with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache", checkpoint):
+            for early_sent in (True, False):
+                storage = SimpleNamespace(free_token_rows=Mock())
+                cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+                cache.cache_controller = None
+                cache.kv_storage = lambda storage=storage: storage
+                scheduler, req = self._process_result(early_sent, cache)
+                stages.append((scheduler, req, storage))
+        for scheduler, req, storage in stages:
+            storage.free_token_rows.assert_not_called()
+            self.assertIn(req, scheduler.disagg_prefill_deferred_frees)
+        for scheduler, req, storage in stages:  # the consensus release
+            scheduler._apply_deferred_frees(req)
+            storage.free_token_rows.assert_called_once_with(dup)
+            self.assertFalse(scheduler.disagg_prefill_deferred_frees)
+
+    def test_inflight_release_applies_held_frees_first(self):
+        for poll, requested_abort in (
+            (KVPoll.Success, False),
+            (KVPoll.Failed, False),
+            (KVPoll.Failed, True),
+        ):
+            with (
+                self.subTest(poll=poll, requested_abort=requested_abort),
+                patch(
+                    "sglang.srt.disaggregation.prefill.poll_and_all_reduce_transfer_release",
+                    return_value=([poll], {0} if requested_abort else set()),
+                ),
+            ):
+                calls = Mock()
+                scheduler = _Scheduler()
+                scheduler.tree_cache = calls.tree_cache
+                scheduler.request_retirer = calls.retirer
+                scheduler.handle_inflight_transfer_failure = calls.failure
+                scheduler._release_mm_inputs = Mock()
+                scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = object()
+                scheduler.scheduler_stage_metrics = None
+                req = _Req()
+                req.pending_bootstrap = False
+                req.return_routed_experts = False
+                req.finished_reason = FINISH_ABORT()
+                req.time_stats.set_prefill_kv_transfer_finish_time = Mock()
+                frees = [FreeDeviceKV(indices=[torch.arange(4)])]
+                scheduler.disagg_prefill_deferred_frees = {req: frees}
+                move([req], scheduler.disagg_prefill_transfer_queue)
+                self.assertEqual(
+                    scheduler.process_disagg_prefill_transfer_queue(), [req]
+                )
+                self.assertFalse(scheduler.disagg_prefill_deferred_frees)
+                names = [c[0] for c in calls.mock_calls]
+                self.assertEqual(names[0], "tree_cache.apply_deferred_frees")
+                self.assertEqual(calls.mock_calls[0].args, (frees,))
+                self.assertIn(
+                    "retirer.release" if poll == KVPoll.Success else "failure",
+                    names[1:],
+                )
+                if poll == KVPoll.Failed:
+                    calls.failure.assert_called_once_with(
+                        req, requested_abort=requested_abort
+                    )
+
+    def test_eviction_runs_outside_a_deferral(self):
+        # Eviction frees only unlocked nodes, so it must not join the held frees.
+        class _Cache(UnifiedRadixCache):
+            def __init__(self):
+                self.sinks_seen = []
+
+            @property
+            def disable(self):  # read first by the eviction body
+                self.sinks_seen.append(self._deferred_free_sink)
+                return True
+
+        cache, held = _Cache(), []
+        with cache.defer_device_frees(held):
+            cache._evict(EvictParams(num_tokens=1))
+            self.assertIs(cache._deferred_free_sink, held)
+        self.assertEqual(cache.sinks_seen, [None])
 
 
 if __name__ == "__main__":
