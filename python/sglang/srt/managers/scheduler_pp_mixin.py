@@ -70,6 +70,8 @@ if TYPE_CHECKING:
         ReleaseMemoryOccupationReqOutput,
         RpcReqInput,
         RpcReqOutput,
+        UpdateWeightsFromTensorReqInput,
+        UpdateWeightsFromTensorReqOutput,
     )
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
@@ -199,7 +201,12 @@ class SchedulerPPMixin:
     _pp_checked_allocator: Optional[ChainAllocator] = None
     _pp_capacity_digest: Optional[bytes] = None
     _pp_reqs_awaiting_verdict: Tuple[
-        Union[ReleaseMemoryOccupationReqInput, RpcReqInput], ...
+        Union[
+            ReleaseMemoryOccupationReqInput,
+            RpcReqInput,
+            UpdateWeightsFromTensorReqInput,
+        ],
+        ...,
     ] = ()
 
     @DynamicGradMode()
@@ -1175,8 +1182,16 @@ class SchedulerPPMixin:
 
     def _pp_pass_verdict(
         self: Scheduler,
-        output: Union[ReleaseMemoryOccupationReqOutput, RpcReqOutput],
-        recv_req: Union[ReleaseMemoryOccupationReqInput, RpcReqInput],
+        output: Union[
+            ReleaseMemoryOccupationReqOutput,
+            RpcReqOutput,
+            UpdateWeightsFromTensorReqOutput,
+        ],
+        recv_req: Union[
+            ReleaseMemoryOccupationReqInput,
+            RpcReqInput,
+            UpdateWeightsFromTensorReqInput,
+        ],
     ) -> None:
         """Fold this stage's verdict into the earlier stages' and send it on."""
         if self.pp_group.is_first_rank:
@@ -1201,8 +1216,9 @@ class SchedulerPPMixin:
             )
         elif first_stage_ok:
             # Blocking: a verdict is awaited only on an idle pipeline (a release
-            # succeeds only then, and an Engine RPC cannot overlap generation),
-            # and the first stage receives it at the end of its iteration.
+            # succeeds only then, an Engine RPC cannot overlap generation, and a
+            # tensor weight update runs paused or under the writer lock), and the
+            # first stage receives it at the end of its iteration.
             self._pp_send_pyobj_to_next_stage([output], tag=_VERDICT_TAG)
 
     def _pp_answer_verdict_requests(self: Scheduler) -> None:

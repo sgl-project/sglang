@@ -13,6 +13,16 @@ import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import (
+    UpdateWeightsFromTensorReqInput,
+    UpdateWeightsFromTensorReqOutput,
+)
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    SchedulerWeightUpdaterManager,
+    _WeightUpdateSession,
+)
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPoolMXFP8
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
@@ -24,6 +34,7 @@ from sglang.srt.models.dspark import (
     _fused_kv_pool_is_fp8,
     _kv_store_is_mxfp8,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.test_utils import CustomTestCase
 
 LAYERS, HEADS, HEAD_DIM, POOL = 3, 2, 64, 8
@@ -415,42 +426,170 @@ class _ModuleDraft(DSparkDraftMixin, _ModuleBackbone):
     pass
 
 
-class TestDirectWeightUpdateIsRejected(CustomTestCase):
-    def test_direct_update_is_rejected_before_copying(self):
-        dspark_config = SimpleNamespace(
-            require_markov=lambda: True, resolve_gamma=lambda default: default
-        )
-        with mock.patch.multiple(
-            dspark,
-            parse_dspark_draft_config=lambda **kwargs: dspark_config,
-            get_dspark_sample_from_anchor=lambda config: False,
-            build_markov_head=lambda config: None,
-            build_confidence_head=lambda config: None,
-        ):
-            draft = _ModuleDraft(SimpleNamespace(num_hidden_layers=1))
-        original = draft.proj.weight.detach().clone()
-        updater = WeightUpdater(
-            tp_rank=0,
-            device="cpu",
-            gpu_id=0,
-            model_config=None,
-            custom_weight_loaders={},
-            get_model=lambda: draft,
-            update_model_fields=lambda *args, **kwargs: None,
-            recapture_cuda_graph=lambda: None,
-            get_model_runner=lambda: None,
-        )
-        with mock.patch(
+def _module_draft():
+    dspark_config = SimpleNamespace(
+        require_markov=lambda: True, resolve_gamma=lambda default: default
+    )
+    with mock.patch.multiple(
+        dspark,
+        parse_dspark_draft_config=lambda **kwargs: dspark_config,
+        get_dspark_sample_from_anchor=lambda config: False,
+        build_markov_head=lambda config: None,
+        build_confidence_head=lambda config: None,
+    ):
+        return _ModuleDraft(SimpleNamespace(num_hidden_layers=1))
+
+
+def _cpu_updater(model):
+    return WeightUpdater(
+        tp_rank=0,
+        device="cpu",
+        gpu_id=0,
+        model_config=None,
+        custom_weight_loaders={},
+        get_model=lambda: model,
+        update_model_fields=lambda *args, **kwargs: None,
+        recapture_cuda_graph=lambda: None,
+        get_model_runner=lambda: None,
+    )
+
+
+class TestDirectWeightUpdate(CustomTestCase):
+    def setUp(self):
+        patcher = mock.patch(
             "sglang.srt.model_executor.model_runner_components.weight_updater.get_model",
             return_value=SimpleNamespace(weight_cache_mode="off"),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _direct_update(self, draft):
+        original = draft.proj.weight.detach().clone()
+        with (
+            get_parallel().override(tp_size=1, pp_size=1, pp_rank=0, tp_rank=0),
+            mock.patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater.monkey_patch_torch_reductions"
+            ),
         ):
-            ok, message = updater.update_weights_from_tensor(
+            ok, message = _cpu_updater(draft).update_weights_from_tensor(
                 [("proj.weight", torch.ones_like(original))], load_format="direct"
             )
+        return ok, message, original
+
+    def test_a_built_fused_bundle_rejects_a_direct_update_before_copying(self):
+        draft = _module_draft()
+        draft._fused_kv_write_cache = (1, object())
+        ok, message, original = self._direct_update(draft)
         self.assertFalse(ok)
         self.assertIn("load_format='direct'", message)
         self.assertIn("default load format", message)
         self.assertTrue(torch.equal(draft.proj.weight, original))
+
+    def test_a_built_stacked_projection_rejects_a_direct_update(self):
+        draft = _module_draft()
+        draft._stacked_ctx_kv_cache = {"weight": torch.zeros(1)}
+        ok, _, original = self._direct_update(draft)
+        self.assertFalse(ok)
+        self.assertTrue(torch.equal(draft.proj.weight, original))
+
+    def test_a_draft_using_neither_cache_keeps_direct_updates(self):
+        """An MLA draft (or one both paths declined) writes from its own modules."""
+        for fused, stacked in ((None, False), ((1, None), None)):
+            with self.subTest(fused=fused, stacked=stacked):
+                draft = _module_draft()
+                draft._fused_kv_write_cache = fused
+                draft._stacked_ctx_kv_cache = stacked
+                ok, message, original = self._direct_update(draft)
+                self.assertTrue(ok, message)
+                self.assertTrue(
+                    torch.equal(draft.proj.weight, torch.ones_like(original))
+                )
+
+    def test_a_rejecting_draft_leaves_the_target_unchanged(self):
+        """With selector "all", every selected runner is checked before any copy."""
+        target = torch.nn.Linear(2, 2, bias=False)
+        original = target.weight.detach().clone()
+        draft = _module_draft()
+        draft._fused_kv_write_cache = (1, object())
+        named_tensors = [("weight", torch.ones(2, 2))]
+        with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
+            manager = SchedulerWeightUpdaterManager(
+                tp_worker=SimpleNamespace(
+                    model_runner=SimpleNamespace(device="cpu"),
+                    weight_update_runners=lambda: [
+                        ("target", SimpleNamespace(weight_updater=_cpu_updater(target)))
+                    ],
+                    deserialize_own_rank=lambda payloads: named_tensors,
+                ),
+                draft_worker=SimpleNamespace(
+                    weight_update_runners=lambda: [
+                        ("draft", SimpleNamespace(weight_updater=_cpu_updater(draft)))
+                    ]
+                ),
+                memory_saver_adapter=None,
+                flush_cache=lambda **kwargs: True,
+                is_fully_idle=lambda **kwargs: True,
+                scheduler=SimpleNamespace(
+                    record_weight_version_change=lambda new_version: None,
+                    wait_for_launched_forward=lambda: None,
+                ),
+            )
+        manager._session = _WeightUpdateSession(selector="all")
+        request = SimpleNamespace(
+            serialized_named_tensors=[b""],
+            load_format="direct",
+            selector="all",
+            weight_version=None,
+            flush_cache=False,
+            torch_empty_cache=False,
+        )
+        with (
+            get_parallel().override(tp_size=1, pp_size=1, pp_rank=0, tp_rank=0),
+            mock.patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
+            ),
+            mock.patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater.monkey_patch_torch_reductions"
+            ),
+        ):
+            output = manager.update_weights_from_tensor(request)
+        self.assertFalse(output.success)
+        self.assertIn("load_format='direct'", output.message)
+        self.assertTrue(torch.equal(target.weight, original))
+
+
+class TestPipelineWeightUpdateVerdict(CustomTestCase):
+    def test_the_draft_stage_refusal_reaches_the_reply(self):
+        """Under PP only the first stage replies; with selector "draft" it hosts no
+        runner and succeeds, so it must wait for the last stage's verdict."""
+        request = UpdateWeightsFromTensorReqInput(
+            serialized_named_tensors=[], load_format="direct", selector="draft"
+        )
+        accepted = UpdateWeightsFromTensorReqOutput(success=True, message="Success")
+        refused = UpdateWeightsFromTensorReqOutput(success=False, message="refused")
+        ring = []
+
+        def stage(*, first):
+            s = SimpleNamespace(
+                pp_group=SimpleNamespace(is_first_rank=first, is_last_rank=not first),
+                _pp_reqs_awaiting_verdict=(),
+                _pp_verdict_send_work=[],
+                _PP_VERDICT_OUTPUTS=Scheduler._PP_VERDICT_OUTPUTS,
+                _pp_send_pyobj_to_next_stage=lambda data, **kw: ring.append(data) or [],
+                _pp_recv_pyobj_from_prev_stage=lambda **kw: ring.pop(0),
+                send_control_output=mock.Mock(),
+            )
+            s._pp_pass_verdict = lambda o, r: SchedulerPPMixin._pp_pass_verdict(s, o, r)
+            return s
+
+        first, last = stage(first=True), stage(first=False)
+        with get_parallel().override(pp_size=2):
+            Scheduler._answer_control_request(first, accepted, request)
+            first.send_control_output.assert_not_called()
+            Scheduler._answer_control_request(last, refused, request)
+            SchedulerPPMixin._pp_answer_verdict_requests(first)
+        first.send_control_output.assert_called_once_with(refused, request)
+        last.send_control_output.assert_not_called()
 
 
 if __name__ == "__main__":

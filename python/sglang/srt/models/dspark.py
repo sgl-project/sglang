@@ -657,13 +657,6 @@ class DSparkDraftMixin:
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
         self._fused_kv_write_cache = None
-        # The fused KV-write bundle and the stacked context-KV projection are
-        # built from the projection weights and captured by CUDA graphs; only
-        # load_weights rebuilds them, which a direct update skips.
-        self._direct_weight_update_error = (
-            "load_format='direct' does not refresh the DSpark draft's fused "
-            "KV-write weights; update weights with the default load format."
-        )
         self._base_logits_gatherer: Optional[MultimemAllGatherer] = None
         self.logits_mup_width_multiplier = None
         dspark_config = parse_dspark_draft_config(draft_hf_config=config)
@@ -730,6 +723,24 @@ class DSparkDraftMixin:
         # out of range. DSv4 (MoE) drafts expose this via ``num_stages``; mirror
         # that convention for dense DSpark drafts.
         self.num_stages = int(config.num_hidden_layers)
+
+    # Where _stacked_ctx_kv_params caches the stacked projection.
+    _stacked_ctx_kv_cache_attr = "_stacked_ctx_kv_cache"
+
+    @property
+    def _direct_weight_update_error(self) -> Optional[str]:
+        """The fused KV-write bundle and the stacked context-KV projection snapshot
+        the projection weights and are captured by CUDA graphs; only load_weights
+        rebuilds them, which a direct update skips. A draft that built neither
+        (an MLA draft, or one both paths declined) keeps direct updates."""
+        fused = getattr(self, "_fused_kv_write_cache", None)
+        stacked = getattr(self, self._stacked_ctx_kv_cache_attr, False)
+        if (fused is None or fused[1] is None) and not isinstance(stacked, dict):
+            return None
+        return (
+            "load_format='direct' does not refresh the DSpark draft's fused "
+            "KV-write weights; update weights with the default load format."
+        )
 
     def attach_shared_modules(
         self, *, embed_tokens: nn.Module, lm_head: nn.Module

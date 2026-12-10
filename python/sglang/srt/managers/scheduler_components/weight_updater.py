@@ -66,6 +66,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     assert_empty,
 )
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    tensor_update_rejection,
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
@@ -298,13 +299,22 @@ class SchedulerWeightUpdaterManager:
                 recv_req.serialized_named_tensors
             )
             runners = self._select_runners(recv_req.selector)
+            success, message = True, "Success"
+            # Check every selected runner before copying into any, so a draft
+            # that rejects the update leaves the target's weights unchanged.
+            for _, runner in runners:
+                rejection = tensor_update_rejection(
+                    runner.weight_updater.get_model(), recv_req.load_format
+                )
+                if rejection is not None:
+                    success, message = False, rejection
+                    break
             # A PP stage hosting none of the selected runners must not open the handles.
-            if runners and recv_req.load_format != "flattened_bucket":
+            if success and runners and recv_req.load_format != "flattened_bucket":
                 named_tensors = unwrap_local_serialized_tensors(
                     named_tensors, device=self.tp_worker.model_runner.device
                 )
-            success, message = True, "Success"
-            for _, runner in runners:
+            for _, runner in runners if success else ():
                 success, message = runner.weight_updater.update_weights_from_tensor(
                     named_tensors=named_tensors,
                     load_format=recv_req.load_format,

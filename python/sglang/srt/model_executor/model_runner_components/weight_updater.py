@@ -105,6 +105,18 @@ def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
     return None
 
 
+def tensor_update_rejection(
+    model: torch.nn.Module, load_format: Optional[str]
+) -> Optional[str]:
+    """Why ``update_weights_from_tensor`` with ``load_format`` may not write
+    ``model``'s weights, or None. The scheduler checks every selected runner
+    before copying into any of them."""
+    error = _unsupported_derived_weight_cache_error(model)
+    if error is None and load_format == "direct":
+        error = _direct_weight_update_error(model)
+    return error
+
+
 def _in_weight_scope(method):
     """Run a weight-changing operation in the updater's ``weight_scope``."""
 
@@ -415,9 +427,7 @@ class WeightUpdater:
         named_tensors: List[Tuple[str, Union[torch.Tensor, LocalSerializedTensor]]],
         load_format: Optional[str] = None,
     ):
-        error = _unsupported_derived_weight_cache_error(self.get_model())
-        if error is None and load_format == "direct":
-            error = _direct_weight_update_error(self.get_model())
+        error = tensor_update_rejection(self.get_model(), load_format)
         if error is not None:
             return False, error
 
