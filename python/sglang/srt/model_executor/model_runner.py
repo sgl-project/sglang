@@ -904,9 +904,18 @@ class ModelRunner:
             self.is_draft_worker
             or not self.spec_algorithm.is_none()
             or get_parallel().tp_size == 1
+            # The shard sampler's kernels are Triton on CUDA (ROCm reports
+            # "cuda" too).
+            or self.device != "cuda"
             or not envs.SGLANG_ENABLE_VOCAB_SHARD_SAMPLING.get()
             or type(self.sampler) is not Sampler
             or self.sampler.use_ascend_backend
+            # Readers of the decode logits outside the sampling pipeline that
+            # need the full vocabulary: the greedy argmax recorded in the decode
+            # graph (installed later, at graph capture), and models whose
+            # forward edits the logits by token id.
+            or UocrGreedyGraph.applies_to(self.model_config)
+            or getattr(self.model, "needs_full_vocab_decode_logits", False)
         ):
             return
         enabled = [

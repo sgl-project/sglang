@@ -704,6 +704,9 @@ class LogitsProcessor(nn.Module):
             and self.final_logit_softcapping is None
             and self.rl_on_policy_target is None
             and self.beam_trie_output_head is None
+            # The shard path computes the logits without _get_logits, so a
+            # subclass's post-processing there would be skipped.
+            and type(self)._get_logits is LogitsProcessor._get_logits
         )
         return self.decode_vocab_shards
 

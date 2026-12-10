@@ -29,6 +29,12 @@ class UocrGreedyGraph:
         # Records the relay of these ids; replaced by each decode-graph capture.
         self._relay_tail: Optional[Callable[..., None]] = None
 
+    @staticmethod
+    def applies_to(model_config: ModelConfig) -> bool:
+        """Whether this model's decode graphs record the greedy argmax, which reads
+        the full-vocabulary logits inside the graph."""
+        return is_unlimited_ocr_v2(model_config.hf_config)
+
     @classmethod
     def maybe_create(
         cls,
@@ -38,7 +44,7 @@ class UocrGreedyGraph:
         device: torch.device | str,
     ) -> Optional[UocrGreedyGraph]:
         """Recorder for Unlimited-OCR v2; None for every other model."""
-        if not is_unlimited_ocr_v2(model_config.hf_config):
+        if not cls.applies_to(model_config):
             return None
         max_bs = int(max_running_requests or 0)
         if max_bs <= 0:

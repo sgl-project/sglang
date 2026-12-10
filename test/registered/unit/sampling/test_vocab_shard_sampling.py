@@ -3,11 +3,19 @@ stock full-vocabulary filtering and draws."""
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import msgspec
 import torch
+from torch import nn
 
-from sglang.srt.layers.sampler import top_k_top_p_min_p_filter_sorted_probs_torch
+from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.sampler import (
+    Sampler,
+    top_k_top_p_min_p_filter_sorted_probs_torch,
+)
+from sglang.srt.model_executor import model_runner
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.vocab_shard_sampling import (
@@ -175,6 +183,101 @@ class TestEligibility(CustomTestCase):
         # greedy batches stay on shards even where random rows may not
         greedy = _info([1.0, 1.0], [1, 1], [1.0, 1.0], [0.0, 0.0])
         self.assertEqual(k_of(greedy, allow_random=False), 1)
+
+
+class _Head(nn.Module):
+    """Stands in for the model's LogitsProcessor."""
+
+    def __init__(self):
+        super().__init__()
+        self.enabled = False
+
+    def enable_decode_vocab_shards(self) -> bool:
+        self.enabled = True
+        return True
+
+
+class TestEnableGate(CustomTestCase):
+    """Which servers keep decode logits as vocabulary shards."""
+
+    _PLAIN = SimpleNamespace(architectures=["Qwen3ForCausalLM"])
+    _UOCR_V2 = SimpleNamespace(
+        architectures=["UnlimitedOCRV2ForCausalLM"],
+        sparse_attention_config={"training_stage": "dash"},
+    )
+
+    def _enabled(self, hf_config, model=None, tp_size=2, device="cuda") -> bool:
+        model = nn.Module() if model is None else model
+        model.lm_logits = _Head()
+        sampler = Sampler.__new__(Sampler)
+        sampler.use_ascend_backend = False
+        runner = SimpleNamespace(
+            is_draft_worker=False,
+            device=device,
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            sampler=sampler,
+            model=model,
+            model_config=SimpleNamespace(hf_config=hf_config),
+        )
+        with (
+            patch.object(model_runner, "LogitsProcessor", _Head),
+            patch.object(
+                model_runner,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_size=tp_size),
+            ),
+            envs.SGLANG_ENABLE_VOCAB_SHARD_SAMPLING.override(True),
+        ):
+            model_runner.ModelRunner.maybe_enable_decode_vocab_shards(runner)
+        return model.lm_logits.enabled
+
+    def test_plain_model_at_tp2(self):
+        self.assertTrue(self._enabled(self._PLAIN))
+        self.assertFalse(self._enabled(self._PLAIN, tp_size=1))
+
+    def test_refuses_cpu(self):
+        # CPU TP decode would launch the Triton shard kernels on CPU tensors.
+        self.assertFalse(self._enabled(self._PLAIN, device="cpu"))
+
+    def test_refuses_in_graph_greedy_argmax(self):
+        # Unlimited-OCR v2 records argmax(next_token_logits) inside its decode
+        # graphs and uses those ids for all-greedy batches.
+        self.assertFalse(self._enabled(self._UOCR_V2))
+        # v2 checkpoints may also publish the v1 architecture name
+        v1_name = SimpleNamespace(
+            architectures=["UnlimitedOCRForCausalLM"],
+            sparse_attention_config={"training_stage": "dash"},
+        )
+        self.assertFalse(self._enabled(v1_name))
+
+    def test_refuses_models_that_edit_logits_by_token_id(self):
+        class _Masking(nn.Module):
+            needs_full_vocab_decode_logits = True
+
+        self.assertFalse(self._enabled(self._PLAIN, model=_Masking()))
+
+    def test_logits_processor_with_post_processing_keeps_the_gather(self):
+        class _PostProcessed(LogitsProcessor):
+            def _get_logits(self, *args, **kwargs):
+                raise AssertionError("not called")
+
+        eligible = dict(
+            do_tensor_parallel_all_gather=True,
+            use_attn_tp_group=False,
+            do_tensor_parallel_all_gather_dp_attn=False,
+            use_tp_lm_head_all_to_all=False,
+            return_full_logits=False,
+            final_logit_softcapping=None,
+            rl_on_policy_target=None,
+            beam_trie_output_head=None,
+        )
+        for cls, expected in ((LogitsProcessor, True), (_PostProcessed, False)):
+            with self.subTest(cls=cls.__name__):
+                head = cls.__new__(cls)
+                nn.Module.__init__(head)
+                for name, value in eligible.items():
+                    setattr(head, name, value)
+                self.assertIs(head.enable_decode_vocab_shards(), expected)
 
 
 class TestCandidateFiltering(CustomTestCase):
