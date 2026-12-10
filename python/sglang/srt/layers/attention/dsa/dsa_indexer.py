@@ -9,6 +9,10 @@ from einops import rearrange
 from torch import nn
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.attention.dsa.flashindexer_select_heads import (
+    flashindexer_select_heads_fused,
+    flashindexer_select_heads_unsupported_reason,
+)
 from sglang.kernels.ops.attention.dsa.fp8_fused_writer_hip import (
     aiter_fused_fp8_qk_write,
     aiter_fused_fp8_writer_available,
@@ -49,7 +53,6 @@ from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
     pcg_dsa_indexer_prefill_split,
 )
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
-from sglang.srt.layers.attention.dsa.flashindexer import flashindexer_select_heads
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
     DSAPagedMQALogitsBackend,
 )
@@ -110,6 +113,9 @@ _FUSED_FP8_WRITER_LOGGED = False
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+
+# FlashIndexer (Indexer.enable_flashindexer) keeps this many heads per token on prefill.
+FLASHINDEXER_TOPK_HEADS = 8
 
 # Every per-call decline in _gfx950_fused_decode falls through to the standard
 # path, which is silent by construction. Without a trace, a config that turns
@@ -498,6 +504,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.ssmax_scaling_b = nn.Parameter(
                 torch.empty(self.n_heads, dtype=torch.float32), requires_grad=False
             )
+        # FlashIndexer's head-selection gate; enable_flashindexer() builds both.
+        self.linear_gate: Optional[nn.Linear] = None
+        self.flashindexer_bias: Optional[nn.Parameter] = None
         # [wk | weights_proj] rows for the merged GEMM
         self._wk_gate_weight: Optional[torch.Tensor] = None
         self.num_init_tokens = self.num_local_tokens = 0
@@ -665,6 +674,24 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 self,
             )
         )
+
+    def enable_flashindexer(self) -> None:
+        """Keep the top FLASHINDEXER_TOPK_HEADS heads per token on prefill, ranked by a
+        learned gate; the checkpoint supplies linear_gate.weight and flashindexer_bias."""
+        reason = flashindexer_select_heads_unsupported_reason(
+            self.n_heads, self.hidden_size, FLASHINDEXER_TOPK_HEADS
+        )
+        if reason is not None:
+            raise ValueError(f"FlashIndexer {reason}.")
+        self.linear_gate = nn.Linear(
+            self.hidden_size, self.n_heads, bias=False, dtype=torch.bfloat16
+        )
+        self.flashindexer_bias = nn.Parameter(
+            torch.zeros(self.n_heads, dtype=torch.float32), requires_grad=False
+        )
+        # LiteTopK needs 32 or 64 heads.
+        self.use_prefill_lite_topk = False
+        self.init_mqa_logits_fused_topk()
 
     def _can_use_dsa_indexer_fusion(self, config, is_neox_style: bool) -> bool:
         return (
@@ -1430,12 +1457,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return pool.get_broadcastable_index_k_with_scale_buffer(layer_id)
         return pool.get_index_k_with_scale_buffer(layer_id=layer_id)
 
-    @staticmethod
-    def _pad_heads_for_deep_gemm(q_fp8, weights):
+    def _pad_heads_for_deep_gemm(self, q_fp8, weights):
         """Pad q and weights to 32 heads when num_heads < 32,
-        so that block_q = 128/num_heads doesn't exceed seq_len_alignment(4)."""
+        so that block_q = 128/num_heads doesn't exceed seq_len_alignment(4).
+        FlashIndexer's selected heads stay unpadded, taken as a head count
+        DeepGEMM's MQA logits run natively."""
         num_heads = q_fp8.shape[1]
-        if num_heads >= 32:
+        if num_heads >= 32 or self.linear_gate is not None:
             return q_fp8, weights, num_heads
         target_heads = 32
         q_fp8 = torch.nn.functional.pad(q_fp8, (0, 0, 0, target_heads - num_heads))
@@ -1472,10 +1500,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ks: torch.Tensor,
         ke: torch.Tensor,
     ) -> torch.Tensor:
-        # FlashIndexer's 8 selected heads are a native DeepGEMM count: skip the fixed-32 pad.
-        q_padded, w_padded = q_fp8, weights
-        if q_fp8.shape[1] == self.n_heads:
-            q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(q_fp8, weights)
+        q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(q_fp8, weights)
         if use_bf16_indexer_logits():
             return fp8_mqa_logits_bf16(q_padded, kv_fp8, w_padded, ks, ke)
         return resolve_fp8_mqa_logits_fn()(
@@ -1950,7 +1975,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights: torch.Tensor,
         metadata: BaseIndexerMetadata,
         topk_result: Optional[torch.Tensor] = None,
-        flashindexer_hidden: Optional[torch.Tensor] = None,
+        x: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
@@ -2044,16 +2069,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         token_to_batch_idx = metadata.get_token_to_batch_idx()
         q_offset = ks.shape[0]
         k_offset = kv_fp8.num_keys if self.fp4_index_k else k_fp8.shape[0]
-        # FlashIndexer: top-8 heads per token, once before K-axis chunking; no-op when off.
-        q_fp8, weights = flashindexer_select_heads(
-            self, q_fp8, weights, flashindexer_hidden
-        )
+        if self.linear_gate is not None:
+            # Once, before K-axis chunking.
+            q_fp8, weights = self._select_flashindexer_heads(q_fp8, weights, x)
         # Short contexts keep the dense path: with fewer than ~8 x topk keys the sampled filter keeps most keys
         # and loses to DeepGEMM logits + top-k (measured on B200 / B300).
-        # LiteTopK needs 32 or 64 heads, so FlashIndexer's 8 selected heads take the dense path.
         if (
             self.use_prefill_lite_topk
-            and q_fp8.shape[1] == self.n_heads
             and max_seq_len >= 8 * self.index_topk
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
@@ -2290,6 +2312,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 dst, sizes=tp_split.rows_per_rank, output=topk_result[:q_offset]
             )
         return topk_result
+
+    def _select_flashindexer_heads(
+        self, q: torch.Tensor, weights: torch.Tensor, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # q may be sliced to the unpadded token count; keep weights and x aligned.
+        tokens = q.shape[0]
+        return flashindexer_select_heads_fused(
+            q,
+            weights[:tokens],
+            self.linear_gate.weight,
+            self.flashindexer_bias,
+            x[:tokens],
+            FLASHINDEXER_TOPK_HEADS,
+        )
 
     def _prefill_lite_topk(
         self,
@@ -3029,7 +3065,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     q_fp8,
                     weights,
                     metadata,
-                    flashindexer_hidden=x,
+                    x=x,
                 )
         else:
             raise NotImplementedError("DSA indexer only supports CUDA, HIP, and NPU")

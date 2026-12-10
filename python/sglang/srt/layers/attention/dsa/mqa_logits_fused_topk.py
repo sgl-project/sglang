@@ -76,10 +76,9 @@ def resolve_kv_sample() -> tuple[int, int]:
 
 def _get_indexer_num_heads(indexer) -> Optional[int]:
     """Resolve the actual kernel width, including FlashIndexer selection."""
-    gate = getattr(indexer, "linear_gate", None)
-    if gate is None:
+    if indexer.linear_gate is None:
         return indexer.n_heads
-    from sglang.srt.layers.attention.dsa.flashindexer import FLASHINDEXER_TOPK_HEADS
+    from sglang.srt.layers.attention.dsa.dsa_indexer import FLASHINDEXER_TOPK_HEADS
 
     return FLASHINDEXER_TOPK_HEADS
 

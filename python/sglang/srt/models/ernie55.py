@@ -47,7 +47,6 @@ from sglang.srt.configs.ernie55 import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SituAndMul
-from sglang.srt.layers.attention.dsa.flashindexer import attach_flashindexer_gate
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_SCALE_UE8M0
 from sglang.srt.layers.dp_attention import (
@@ -935,7 +934,7 @@ class Ernie5_5Model(nn.Module):
         if get_exec().kernel.enable_flashindexer:
             for layer in self.layers[self.start_layer : self.end_layer]:
                 if isinstance(layer.self_attn, Ernie5_5MlaAttention):
-                    attach_flashindexer_gate(layer.self_attn.indexer)
+                    layer.self_attn.indexer.enable_flashindexer()
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.hc_head = Ernie5_5HcHead(config)

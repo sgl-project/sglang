@@ -1,82 +1,32 @@
-"""ERNIE FlashIndexer for the DSA indexer: gate params, prefill head selection, Triton kernel."""
+"""FlashIndexer head selection for the DSA indexer: a learned gate ranks the indexer heads of every row,
+and the top ``topk_heads`` heads' q and head weights go on to the MQA logits (CUDA, Triton)."""
 
 from __future__ import annotations
 
-import logging
 import os
 from typing import Optional, Tuple
 
 import torch
-import torch.nn as nn
 import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
-from sglang.srt.utils import is_cuda
 
-logger = logging.getLogger(__name__)
-
-# Checkpoint param names, relative to the indexer module.
-FLASHINDEXER_GATE_PARAM_SUFFIX = "linear_gate.weight"
-FLASHINDEXER_BIAS_PARAM_SUFFIX = "flashindexer_bias"
-
-# Heads kept per token; 8 is a native DeepGEMM head count, so no padding is needed.
-FLASHINDEXER_TOPK_HEADS = 8
 _BLOCK_M = 32
 _BLOCK_K = 64
 
-_logged = False
 
-
-def attach_flashindexer_gate(indexer: nn.Module) -> None:
-    """Give a DSA indexer the learned FlashIndexer gate and its load-time bias."""
-    n_heads, hidden_size = indexer.n_heads, indexer.hidden_size
-    if not is_cuda():
-        raise ValueError("--enable-flashindexer needs CUDA with the DeepGEMM indexer.")
+def flashindexer_select_heads_unsupported_reason(
+    num_heads: int, hidden_size: int, topk_heads: int
+) -> Optional[str]:
+    """Why the kernel cannot select ``topk_heads`` of ``num_heads`` heads over this hidden size, or None."""
     # The kernel spans all heads with one tl.arange and tiles hidden by _BLOCK_K.
-    if (
-        n_heads < FLASHINDEXER_TOPK_HEADS
-        or n_heads & (n_heads - 1)
-        or hidden_size % _BLOCK_K
-    ):
-        raise ValueError(
-            f"FlashIndexer needs a power-of-two head count >= "
-            f"{FLASHINDEXER_TOPK_HEADS} and hidden size divisible by {_BLOCK_K}, "
-            f"got n_heads={n_heads}, hidden={hidden_size}."
+    if num_heads < topk_heads or num_heads & (num_heads - 1) or hidden_size % _BLOCK_K:
+        return (
+            f"needs a power-of-two head count >= {topk_heads} and hidden size "
+            f"divisible by {_BLOCK_K}, got n_heads={num_heads}, hidden={hidden_size}"
         )
-    indexer.linear_gate = nn.Linear(
-        hidden_size, n_heads, bias=False, dtype=torch.bfloat16
-    )
-    indexer.flashindexer_bias = nn.Parameter(
-        torch.zeros(n_heads, dtype=torch.float32), requires_grad=False
-    )
-    if callable(getattr(indexer, "init_mqa_logits_fused_topk", None)):
-        indexer.init_mqa_logits_fused_topk()
-
-
-def flashindexer_select_heads(
-    indexer: nn.Module,
-    q: torch.Tensor,
-    weights: torch.Tensor,
-    hidden: Optional[torch.Tensor],
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Keep the top-FLASHINDEXER_TOPK_HEADS heads per token; a no-op without the FlashIndexer gate."""
-    gate = getattr(indexer, "linear_gate", None)
-    if gate is None:
-        return q, weights
-    assert isinstance(hidden, torch.Tensor), "FlashIndexer needs the bf16 hidden"
-    global _logged
-    if not _logged:
-        _logged = True
-        logger.info(
-            "[DSA FlashIndexer] prefill head selection on: topk_heads=%d",
-            FLASHINDEXER_TOPK_HEADS,
-        )
-    # q may be sliced to the unpadded token count; keep weights and hidden aligned.
-    tokens = q.shape[0]
-    return flashindexer_select_heads_fused(
-        q, weights[:tokens], gate.weight, indexer.flashindexer_bias, hidden[:tokens]
-    )
+    return None
 
 
 @triton.jit
@@ -157,7 +107,7 @@ def flashindexer_select_heads_fused(
     gate_weight: torch.Tensor,
     bias: torch.Tensor,
     hidden: torch.Tensor,
-    topk_heads: int = FLASHINDEXER_TOPK_HEADS,
+    topk_heads: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Gate GEMM, top-k and q gather in one kernel; q [T, NH, D], weights [T, NH]."""
     tokens, num_heads, head_dim = q.shape

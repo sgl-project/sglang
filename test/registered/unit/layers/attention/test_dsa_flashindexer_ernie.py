@@ -1,4 +1,4 @@
-"""ERNIE 5.5 FlashIndexer glue: gate attach, head selection hook, FlashIndexer tensors and padding."""
+"""ERNIE 5.5 FlashIndexer glue: the indexer's gate, head selection, the ERNIE hook, loading and padding."""
 
 import sys
 import types
@@ -8,15 +8,10 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.layers.attention.dsa import dsa_indexer, flashindexer
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa import dsa_indexer
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import Fp4Indexer
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
-from sglang.srt.layers.attention.dsa.flashindexer import (
-    FLASHINDEXER_BIAS_PARAM_SUFFIX,
-    FLASHINDEXER_GATE_PARAM_SUFFIX,
-    attach_flashindexer_gate,
-    flashindexer_select_heads,
-)
 from sglang.srt.models import ernie55
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -25,24 +20,24 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-def _indexer(n_heads=64, hidden_size=128):
-    indexer = torch.nn.Module()
+def _indexer(n_heads=64, hidden_size=128, cls=Indexer):
+    indexer = object.__new__(cls)
+    torch.nn.Module.__init__(indexer)
     indexer.n_heads, indexer.hidden_size = n_heads, hidden_size
+    indexer.linear_gate = indexer.flashindexer_bias = None
     return indexer
 
 
-class TestAttachFlashIndexerGate(CustomTestCase):
-    def setUp(self):
-        self.enterContext(mock.patch.object(flashindexer, "is_cuda", lambda: True))
-
+class TestEnableFlashIndexer(CustomTestCase):
     def test_builds_the_checkpoint_params(self):
         indexer = _indexer()
-        indexer.init_mqa_logits_fused_topk = mock.Mock()
-        attach_flashindexer_gate(indexer)
-        indexer.init_mqa_logits_fused_topk.assert_called_once_with()
+        with mock.patch.object(Indexer, "init_mqa_logits_fused_topk") as rechoose:
+            indexer.enable_flashindexer()
+        rechoose.assert_called_once_with()
+        self.assertFalse(indexer.use_prefill_lite_topk)
+        # The checkpoint names these tensors.
         params = dict(indexer.named_parameters())
-        gate = params[FLASHINDEXER_GATE_PARAM_SUFFIX]
-        bias = params[FLASHINDEXER_BIAS_PARAM_SUFFIX]
+        gate, bias = params["linear_gate.weight"], params["flashindexer_bias"]
         self.assertEqual((gate.shape, gate.dtype), ((64, 128), torch.bfloat16))
         self.assertEqual((bias.shape, bias.dtype), ((64,), torch.float32))
         self.assertFalse(bias.requires_grad)
@@ -51,30 +46,10 @@ class TestAttachFlashIndexerGate(CustomTestCase):
         for n_heads, hidden_size in ((4, 128), (48, 128), (64, 100)):
             with self.subTest(n_heads=n_heads, hidden_size=hidden_size):
                 with self.assertRaises(ValueError):
-                    attach_flashindexer_gate(_indexer(n_heads, hidden_size))
-
-    def test_rejects_non_cuda(self):
-        with mock.patch.object(flashindexer, "is_cuda", lambda: False):
-            with self.assertRaises(ValueError):
-                attach_flashindexer_gate(_indexer())
+                    _indexer(n_heads, hidden_size).enable_flashindexer()
 
 
-class TestFlashIndexerSelectHeads(CustomTestCase):
-    def test_no_gate_is_a_no_op(self):
-        q, weights = torch.zeros(3, 64, 128), torch.zeros(3, 64)
-        # Without a gate the hidden is never read, so a ROCm tuple is fine too.
-        out = flashindexer_select_heads(_indexer(), q, weights, (torch.zeros(3), None))
-        self.assertIs(out[0], q)
-        self.assertIs(out[1], weights)
-
-    def test_gate_without_hidden_fails(self):
-        indexer = _indexer()
-        indexer.linear_gate = torch.nn.Linear(128, 64, bias=False)
-        with self.assertRaises(AssertionError):
-            flashindexer_select_heads(
-                indexer, torch.zeros(3, 64, 128), torch.zeros(3, 64), None
-            )
-
+class TestSelectFlashIndexerHeads(CustomTestCase):
     def test_slices_weights_and_hidden_to_the_q_tokens(self):
         indexer = _indexer()
         indexer.linear_gate = torch.nn.Linear(128, 64, bias=False)
@@ -83,27 +58,28 @@ class TestFlashIndexerSelectHeads(CustomTestCase):
         # Graph prefill hands over q sliced to the real tokens, the rest padded.
         weights, hidden = torch.zeros(5, 64), torch.zeros(5, 128)
         with mock.patch.object(
-            flashindexer, "flashindexer_select_heads_fused", return_value=("q", "w")
+            dsa_indexer, "flashindexer_select_heads_fused", return_value=("q", "w")
         ) as fused:
             self.assertEqual(
-                flashindexer_select_heads(indexer, q, weights, hidden), ("q", "w")
+                indexer._select_flashindexer_heads(q, weights, hidden), ("q", "w")
             )
         args = fused.call_args.args
         self.assertIs(args[0], q)
         self.assertEqual((args[1].shape[0], args[4].shape[0]), (3, 3))
         self.assertIs(args[2], indexer.linear_gate.weight)
         self.assertIs(args[3], indexer.flashindexer_bias)
+        self.assertEqual(args[5], dsa_indexer.FLASHINDEXER_TOPK_HEADS)
 
 
 class _Mla:
     def __init__(self):
-        self.indexer = object()
+        self.indexer = mock.Mock()
 
 
-class TestErnieAttachesGates(CustomTestCase):
+class TestErnieEnablesFlashIndexer(CustomTestCase):
     """--enable-flashindexer gives a gate to every in-stage MLA indexer, only."""
 
-    def _attached(self, enable_flashindexer):
+    def _enabled(self, enable_flashindexer):
         layers = [
             SimpleNamespace(self_attn=_Mla()),  # out of this PP stage
             SimpleNamespace(self_attn=_Mla()),
@@ -111,30 +87,31 @@ class TestErnieAttachesGates(CustomTestCase):
             SimpleNamespace(self_attn=_Mla()),
         ]
         pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=False)
-        attach = mock.MagicMock()
         patches = {
             "get_parallel": lambda: SimpleNamespace(pp_group=pp_group),
             "make_pp_layers": lambda *args, **kwargs: (layers, 1, 4),
             "Ernie5_5MlaAttention": _Mla,
-            "attach_flashindexer_gate": attach,
         }
         for name, value in patches.items():
             self.enterContext(mock.patch.object(ernie55, name, value))
+        # The side streams need a GPU.
+        self.enterContext(envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.override(False))
         config = SimpleNamespace(num_hidden_layers=4)
         with get_context().override_server_args(
             enable_flashindexer=enable_flashindexer
         ):
             ernie55.Ernie5_5Model(config, None, "model")
-        expected = [layers[1].self_attn.indexer, layers[3].self_attn.indexer]
-        return [call.args[0] for call in attach.call_args_list], expected
+        return [
+            layer.self_attn.indexer.enable_flashindexer.called
+            for layer in layers
+            if isinstance(layer.self_attn, _Mla)
+        ]
 
-    def test_on_attaches_in_stage_mla_indexers(self):
-        attached, expected = self._attached(True)
-        self.assertEqual(attached, expected)
+    def test_on_enables_in_stage_mla_indexers(self):
+        self.assertEqual(self._enabled(True), [False, True, True])
 
     def test_off_by_default(self):
-        attached, _ = self._attached(False)
-        self.assertEqual(attached, [])
+        self.assertEqual(self._enabled(False), [False, False, False])
 
 
 def _indexer_loader(params):
@@ -160,12 +137,12 @@ class TestLoaderFlashIndexerTensors(CustomTestCase):
         indexer = f"{self.PREFIX}self_attn.indexer."
         loader = _indexer_loader(
             {
-                f"{indexer}{FLASHINDEXER_GATE_PARAM_SUFFIX}": gate,
-                f"{indexer}{FLASHINDEXER_BIAS_PARAM_SUFFIX}": bias,
+                f"{indexer}linear_gate.weight": gate,
+                f"{indexer}flashindexer_bias": bias,
             }
         )
-        self._load(loader, FLASHINDEXER_GATE_PARAM_SUFFIX, torch.ones(4, 8))
-        self._load(loader, FLASHINDEXER_BIAS_PARAM_SUFFIX, torch.full((4,), 2.0))
+        self._load(loader, "linear_gate.weight", torch.ones(4, 8))
+        self._load(loader, "flashindexer_bias", torch.full((4,), 2.0))
         self.assertEqual(len(loader.loaded), 2)
         torch.testing.assert_close(gate, torch.ones(4, 8))
         torch.testing.assert_close(bias, torch.full((4,), 2.0))
@@ -195,8 +172,9 @@ class TestRaggedLogitsHeads(CustomTestCase):
         def fp8_mqa_logits(q, kv, weights, ks, ke, clean_logits):
             seen["heads"] = q.shape[1], weights.shape[1]
 
-        indexer = object.__new__(Indexer)
-        indexer.n_heads = self.N_HEADS
+        indexer = _indexer(self.N_HEADS)
+        if num_heads != self.N_HEADS:
+            indexer.linear_gate = torch.nn.Linear(128, self.N_HEADS, bias=False)
         with mock.patch.object(
             dsa_indexer, "resolve_fp8_mqa_logits_fn", lambda: fp8_mqa_logits
         ):
@@ -209,8 +187,9 @@ class TestRaggedLogitsHeads(CustomTestCase):
         def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, clean_logits):
             seen["heads"] = q[0].shape[1], q[1].shape[1], weights.shape[1]
 
-        indexer = object.__new__(Fp4Indexer)
-        indexer.n_heads = self.N_HEADS
+        indexer = _indexer(self.N_HEADS, cls=Fp4Indexer)
+        if num_heads != self.N_HEADS:
+            indexer.linear_gate = torch.nn.Linear(128, self.N_HEADS, bias=False)
         indexer._quantize_fp4 = lambda q: (
             torch.zeros(self.TOKENS, num_heads, 64, dtype=torch.uint8),
             torch.zeros(self.TOKENS, num_heads, dtype=torch.int32),

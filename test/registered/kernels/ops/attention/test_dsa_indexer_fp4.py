@@ -4,8 +4,11 @@ from unittest.mock import patch
 import test_dsa_indexer as base
 import torch
 
+from sglang.kernels.ops.attention.dsa.flashindexer_select_heads import (
+    flashindexer_select_heads_fused,
+)
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsa import flashindexer
+from sglang.srt.layers.attention.dsa import dsa_indexer
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import Fp4Indexer
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
@@ -56,9 +59,9 @@ class TestDSAIndexerFp4(CustomTestCase):
     def _check_flashindexer_on_extend_only(self, fp4):
         # FlashIndexer selects heads on the ragged extend only; paged decode keeps all.
         with patch.object(
-            flashindexer,
+            dsa_indexer,
             "flashindexer_select_heads_fused",
-            wraps=flashindexer.flashindexer_select_heads_fused,
+            wraps=flashindexer_select_heads_fused,
         ) as select:
             self._run_extend_then_decode(fp4=fp4, gate=True)
         self.assertEqual(select.call_count, 1)
@@ -67,15 +70,13 @@ class TestDSAIndexerFp4(CustomTestCase):
 
     def test_flashindexer_fused_select_matches_torch(self):
         # FP8 q gathers 128-byte rows; Fp4Indexer's bf16 q gathers 256-byte rows.
-        heads, hidden_size, topk = 64, 256, flashindexer.FLASHINDEXER_TOPK_HEADS
+        heads, hidden_size, topk = 64, 256, dsa_indexer.FLASHINDEXER_TOPK_HEADS
         for q_dtype in (torch.float8_e4m3fn, torch.bfloat16):
             # Odd counts leave a partial BLOCK_M tile for the row masks.
             for tokens in (1, 5, 33, 100):
                 with self.subTest(q_dtype=q_dtype, tokens=tokens):
                     inputs = _flashindexer_inputs(tokens, heads, hidden_size, q_dtype)
-                    fused_q, fused_w = flashindexer.flashindexer_select_heads_fused(
-                        *inputs
-                    )
+                    fused_q, fused_w = flashindexer_select_heads_fused(*inputs, topk)
                     ref_q, ref_w = _flashindexer_select_heads_ref(*inputs, topk)
                     self.assertEqual(fused_q.shape, (tokens, topk, 128))
                     self.assertEqual(fused_q.dtype, q_dtype)
@@ -100,7 +101,7 @@ class TestDSAIndexerFp4(CustomTestCase):
         indexer = self._create_indexer()
         if gate:
             with torch.device(self.device):
-                flashindexer.attach_flashindexer_gate(indexer)
+                indexer.enable_flashindexer()
         for parameter in indexer.parameters():
             torch.nn.init.normal_(parameter, std=0.02)
 

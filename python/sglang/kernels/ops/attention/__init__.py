@@ -856,6 +856,14 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="attention.flashindexer_select_heads_fused",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dsa.flashindexer_select_heads:flashindexer_select_heads_fused",
+        capabilities=CUDA_ONLY,
+    )
+)
 
 for _op, _module in (
     ("finish_prefill_indexer_topk", "fp4_indexer"),

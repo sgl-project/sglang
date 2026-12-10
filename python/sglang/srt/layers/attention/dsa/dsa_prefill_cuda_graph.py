@@ -140,7 +140,7 @@ def pcg_dsa_indexer_prefill_split(
             weights,
             metadata,
             topk_result,
-            flashindexer_hidden=x,
+            x=x,
         )
         return
 
@@ -207,7 +207,7 @@ def pcg_dsa_indexer_prefill_split(
         weights,
         metadata,
         topk_result,
-        flashindexer_hidden=x,
+        x=x,
     )
     if is_interleave_extend(forward_batch):
         # Interleave BCG replays a bucket-sized local shard: the top-k rows

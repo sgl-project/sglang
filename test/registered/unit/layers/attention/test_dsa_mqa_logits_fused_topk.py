@@ -39,6 +39,7 @@ def _indexer():
         mqa_logits_fused_topk_kv_sample=(64, 4),
         bf16_head_gate=True,
         layer_id=0,
+        linear_gate=None,
     )
 
 
@@ -200,7 +201,7 @@ def test_warmup_matches_runtime_quantization_and_fp32_score_weights(
 def test_flashindexer_selection_narrows_the_kernel_head_width():
     """--enable-flashindexer keeps 8 heads per token, so the gate warms and the
     dispatch sizes the kernel for 8 heads although the indexer has 64."""
-    from sglang.srt.layers.attention.dsa.flashindexer import FLASHINDEXER_TOPK_HEADS
+    from sglang.srt.layers.attention.dsa.dsa_indexer import FLASHINDEXER_TOPK_HEADS
 
     indexer = _indexer()
     indexer.n_heads = 64
@@ -223,7 +224,7 @@ def test_flashindexer_selection_narrows_the_kernel_head_width():
     assert supported.call_args.kwargs["qkv_dtype"] == "fp8"
     assert warmup.call_args.kwargs["num_heads"] == FLASHINDEXER_TOPK_HEADS
 
-    # flashindexer_select_heads already cut q and weights down to the selected heads.
+    # FlashIndexer already cut q and weights down to the selected heads.
     q = torch.empty((3, FLASHINDEXER_TOPK_HEADS, 128), dtype=torch.float8_e4m3fn)
     k = torch.empty((16384, 128), dtype=torch.float8_e4m3fn)
     gate_calls = {}
