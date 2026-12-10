@@ -625,6 +625,17 @@ class DPDrainColumn:
         self.rows: Optional[list[int]] = None
 
 
+class DPRankRows:
+    """Each live attention-DP group's row count from the last gather that produced
+    metadata (decode: its running requests, 0 when idle). Every rank holds the
+    same list."""
+
+    __slots__ = ("rows",)
+
+    def __init__(self) -> None:
+        self.rows: Optional[list[int]] = None
+
+
 class DPFullGCVote:
     """Carries a rank's due full collection through the MLP-sync gather. Every
     rank collects after a gather in which any rank voted, so the ranks pause
@@ -690,6 +701,7 @@ def prepare_mlp_sync_batch_raw(
     drain_column: Optional[DPDrainColumn] = None,
     step_counter: Optional[DPStepCounter] = None,
     full_gc_vote: Optional[DPFullGCVote] = None,
+    rank_rows: Optional[DPRankRows] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -834,6 +846,23 @@ def prepare_mlp_sync_batch_raw(
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
     if full_gc_vote is not None and metadata_ready:
         full_gc_vote.any = mlp_sync_info.any_full_gc_vote
+    if rank_rows is not None and metadata_ready:
+        if use_world_group:
+            rank_rows.rows = None
+        else:
+            rows = mlp_sync_info.global_num_tokens
+            tp_active_ranks = tp_group.active_ranks_cpu
+            slot_stride = attn_tp_size * parallel.attn_cp_size
+            if (
+                tp_active_ranks is not None
+                and tp_active_ranks.numel() >= len(rows) * slot_stride
+            ):
+                rows = [
+                    r
+                    for i, r in enumerate(rows)
+                    if bool(tp_active_ranks[i * slot_stride])
+                ]
+            rank_rows.rows = rows
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
@@ -946,6 +975,7 @@ class SchedulerDPAttnAdapter:
         default_factory=DPShutdownVoteSent, init=False
     )
     step_counter: DPStepCounter = field(default_factory=DPStepCounter, init=False)
+    rank_rows: DPRankRows = field(default_factory=DPRankRows, init=False)
 
     def shutdown_vote_pending(self) -> bool:
         """This rank honored a ShutdownReq that no MLP-sync gather has carried yet.
@@ -993,6 +1023,7 @@ class SchedulerDPAttnAdapter:
             drain_column=drain_column,
             step_counter=self.step_counter,
             full_gc_vote=full_gc_vote,
+            rank_rows=self.rank_rows,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
