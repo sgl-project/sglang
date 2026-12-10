@@ -348,6 +348,7 @@ def test_mega_nvfp4_padding_matches_padded_checkpoint():
 
 @pytest.fixture
 def logits_runtime(monkeypatch):
+    monkeypatch.setattr(logits_module, "lm_head_vp_group", lambda: None)
     monkeypatch.setattr(
         logits_module,
         "get_parallel",
