@@ -150,7 +150,13 @@ class TestLinkerOwnedLoad(CustomTestCase):
         bootstrapped=False,
         parked=False,
         ratio=1.0,
+        decode_page_size=None,
     ):
+        decode_allocator = (
+            cache.token_to_kv_pool_allocator
+            if decode_page_size is None
+            else SimpleNamespace(page_size=decode_page_size)
+        )
         return SimpleNamespace(
             enable_unified_cache_external_linker=True,
             enable_hicache_storage=False,
@@ -164,7 +170,9 @@ class TestLinkerOwnedLoad(CustomTestCase):
             ),
             disagg_prefill_bootstrap_queue=SimpleNamespace(queue=list(bootstrap or ())),
             chunked_req=chunked,
-            running_batch=SimpleNamespace(reqs=list(running)),
+            running_batch=ScheduleBatch(
+                reqs=list(running), token_to_kv_pool_allocator=decode_allocator
+            ),
             new_token_ratio_tracker=SimpleNamespace(current=ratio),
             prefill_admission_no_token=no_token,
             has_bootstrapped_waiting_req=lambda: bootstrapped,
@@ -879,6 +887,26 @@ class TestLinkerOwnedLoad(CustomTestCase):
         assert owned.num_abandoned() == 0
         assert list(owned.loads) == [c.cache_request_handle]
 
+    def test_a_read_refused_in_the_pass_counts_against_the_load_cap(self):
+        cache, backend, allocator = self._fixture(SGLANG_LINKER_OWNED_MAX_LOADING=1)
+        owned = cache.linker.owned
+        submit = backend.prefetch.side_effect
+
+        # Some rank refuses a's read: every rank keeps its discarded entry,
+        # whose read may still run on a peer.
+        def first_refused(transfers):
+            return None if backend.prefetch.call_count == 1 else submit(transfers)
+
+        backend.prefetch.side_effect = first_refused
+        a, b = (self._request(r, start=100 * i) for i, r in enumerate("ab", 1))
+        self._enqueue(cache, a, b)
+        self._load_admission(cache, [a, b])
+        assert owned.loads[a.cache_request_handle].discard
+        # b sees the cap full in the same pass and computes.
+        assert b.cache_request_handle not in owned.loads
+        assert owned.counters["plain_reader_stuck"] == 1
+        assert backend.prefetch.call_count == 1
+
     def test_refused_submission_frees_and_computes(self):
         cache, backend, allocator = self._fixture()
         backend.prefetch = MagicMock(return_value=None)
@@ -1418,6 +1446,28 @@ class TestLinkerOwnedLoad(CustomTestCase):
         self._load_admission(cache, [req], running=running[:1], ratio=0.0)
         assert list(owned.loads) == [req.cache_request_handle]
         allocator.free(held)
+
+    def test_gate_counts_the_page_rounded_next_decode_step(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        req = self._request("a")
+        self._enqueue(cache, req)
+        running = [self._request(r, start=900 + 10 * i) for i, r in enumerate("rstu")]
+        # Every row ends on a 16-token page: its next step takes a new page.
+        for row in running:
+            row.kv.kv_committed_len = row.kv.kv_allocated_len = 16
+        # 64 free - 4 rows x 16 < 12, as check_decode_mem() prices the step.
+        self._load_admission(
+            cache, [req], running=running, ratio=0.0, decode_page_size=16
+        )
+        assert not owned.loads and owned.waiting[req.cache_request_handle][0] == "gate"
+        # Rows inside their page take no new slot on the next step.
+        for row in running:
+            row.kv.kv_allocated_len = 32
+        self._load_admission(
+            cache, [req], running=running, ratio=0.0, decode_page_size=16
+        )
+        assert list(owned.loads) == [req.cache_request_handle]
 
     def test_tail_reserves_the_decode_headroom_admission_prices(self):
         cache, backend, allocator = self._fixture()

@@ -371,7 +371,6 @@ from sglang.srt.managers.utils import (
     validate_input_length,
 )
 from sglang.srt.mem_cache import kv_cache_builder
-from sglang.srt.mem_cache.allocation_sizing import get_decode_ahead
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
@@ -4918,14 +4917,15 @@ class Scheduler(
             if chunked is not None
             else 0
         )
-        # At least the next decode step of every running row, whatever the
-        # early-EOS estimate says.
+        # At least the running batch's next decode step, page-rounded as
+        # check_decode_mem() prices it, whatever the early-EOS estimate says.
         ratio = self.new_token_ratio_tracker.current
         running = self.running_batch.reqs
-        running_need += max(
-            sum(running_request_token_offset(req, ratio) for req in running),
-            len(running) * get_decode_ahead(),
-        )
+        if running:
+            running_need += max(
+                sum(running_request_token_offset(req, ratio) for req in running),
+                self.running_batch.new_tokens_required_next_decode(),
+            )
         owned.admit_loads(reqs, running_need)
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)

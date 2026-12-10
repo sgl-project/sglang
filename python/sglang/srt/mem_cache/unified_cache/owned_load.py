@@ -393,6 +393,10 @@ class OwnedLoads:
                 continue
             if self._issue(req, start, hashes, tail, anchor_lock):
                 loading += 1
+            else:
+                # Refused on some rank: every rank keeps a discarded entry
+                # that holds the reader until poll() frees it.
+                abandoned += 1
 
     def _plan(
         self, req: Req, lookups_left: int
