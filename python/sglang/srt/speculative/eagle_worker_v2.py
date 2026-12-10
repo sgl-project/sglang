@@ -188,14 +188,14 @@ def resolve_bf16_draft_logits_processor(
     hidden_size: int,
     vocab_size: int,
     draft_token_num: int,
+    tp_size: int,
 ) -> Optional[LogitsProcessor]:
     """The draft's logits processor that keeps greedy top-1 logits in BF16; None keeps
     the float32 logits path."""
-    # Measured on SM100/SM103 for the Qwen4-35B-A3B MTP draft (hidden 2048, vocab
-    # 248320) with 4 draft tokens; other drafts keep float32 logits.
+    # Measured on SM100/SM103 for the Qwen4-35B-A3B MTP draft at TP1, 4 draft tokens.
     if not (
         is_sm100_supported()
-        and (hidden_size, vocab_size, draft_token_num) == (2048, 248320, 4)
+        and (hidden_size, vocab_size, draft_token_num, tp_size) == (2048, 248320, 4, 1)
     ):
         return None
     # A top-level submodule, or a wrapper's property forwarding its language model's.
@@ -287,6 +287,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             hidden_size=self.draft_runner.model_config.hidden_size,
             vocab_size=self.draft_runner.model_config.vocab_size,
             draft_token_num=self.speculative_num_draft_tokens,
+            tp_size=get_parallel().tp_size,
         )
         self._init_dsa_index_share_state()
         # Eager draft-extend seed buffer (graph paths use their own static ones).

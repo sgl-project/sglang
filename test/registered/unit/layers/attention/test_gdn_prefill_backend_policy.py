@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, sentinel
 
 import torch
+import triton
 
 from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode
 from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
@@ -531,10 +532,11 @@ class TestGDNSM100VerifyFastPaths(CustomTestCase):
                     self.assertFalse(uses(layout=layout))
 
     def test_active_row_commit_needs_the_measured_bf16_pool(self):
-        def pool(state_dtype=torch.bfloat16, cache_dtype=torch.bfloat16):
+        def pool(state_dtype=torch.bfloat16, cache_dtype=torch.bfloat16, ring=16):
+            # d_cache: [layers, slots, HV, ring, V].
             return (
                 SimpleNamespace(dtype=state_dtype),
-                SimpleNamespace(dtype=cache_dtype),
+                SimpleNamespace(dtype=cache_dtype, shape=(30, 129, 32, ring, 128)),
                 SimpleNamespace(dtype=cache_dtype),
             )
 
@@ -542,14 +544,18 @@ class TestGDNSM100VerifyFastPaths(CustomTestCase):
             h, hv, k, v = layout
             return _use_active_row_commit(*tensors, h, hv, v, k)
 
-        with _on_sm100():
+        with _on_sm100(), triton.knobs.language.scope():
+            triton.knobs.language.default_fp_fusion = True
             self.assertTrue(uses(pool()))
             self.assertFalse(uses(pool(torch.float16, torch.float16)))
             self.assertFalse(uses(pool(state_dtype=torch.float32)))
             self.assertFalse(uses(pool(cache_dtype=torch.float32)))
+            self.assertFalse(uses(pool(ring=32)))
             for name, layout in _UNMEASURED:
                 with self.subTest(name):
                     self.assertFalse(uses(pool(), layout))
+            triton.knobs.language.default_fp_fusion = False
+            self.assertFalse(uses(pool()))
 
 
 if __name__ == "__main__":

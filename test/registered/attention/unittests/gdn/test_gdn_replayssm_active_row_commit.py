@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 import torch
+import triton
 
 from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode
 from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
@@ -84,11 +85,16 @@ class TestGDNReplaySSMActiveRowCommit(CustomTestCase):
                 def run_with(active_rows: bool):
                     c = ckpt.clone()
                     wp, cb, fl = write_pos.clone(), cache_base.clone(), is_flush.clone()
-                    with patch.object(
-                        gdn_replayssm_spec_decode,
-                        "is_sm100_supported",
-                        lambda: active_rows,
+                    with (
+                        patch.object(
+                            gdn_replayssm_spec_decode,
+                            "is_sm100_supported",
+                            lambda: active_rows,
+                        ),
+                        triton.knobs.language.scope(),
                     ):
+                        # Both commits compile with FP fusion, as served.
+                        triton.knobs.language.default_fp_fusion = True
                         self.assertEqual(
                             _use_active_row_commit(c, d_cache, k_cache, h, hv, v, k),
                             active_rows,

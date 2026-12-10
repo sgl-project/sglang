@@ -600,6 +600,16 @@ def _use_attn_tp_ngram() -> bool:
     return is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()
 
 
+def _uses_one_pass_verify_conv(*, channels: int, kernel: int, dilation: int) -> bool:
+    # Measured on SM100/SM103 for Qwen4-35B-A3B at TP1, with 4 draft tokens.
+    return (
+        is_sm100_supported()
+        and (channels, kernel, dilation) == (8192, 4, 3)
+        and get_spec().speculative_num_draft_tokens == 4
+        and get_parallel().tp_size == 1
+    )
+
+
 class Qwen4ExpPLEGroupedNorm(nn.Module):
     def __init__(
         self,
@@ -1229,13 +1239,10 @@ class Qwen4ExpPLELayer(nn.Module):
             self.conv_kernel_size - 1
         ) * self.short_conv_dilation
         self.conv_channels = self.hc_hidden_size
-        # The one-pass verify conv kernel: measured on SM100/SM103 for Qwen4-35B-A3B
-        # (8192 channels, kernel 4, dilation 3) with 4 draft tokens.
-        self._verify_conv_one_pass = (
-            is_sm100_supported()
-            and (self.conv_channels, self.conv_kernel_size, self.short_conv_dilation)
-            == (8192, 4, 3)
-            and get_spec().speculative_num_draft_tokens == 4
+        self._verify_conv_one_pass = _uses_one_pass_verify_conv(
+            channels=self.conv_channels,
+            kernel=self.conv_kernel_size,
+            dilation=self.short_conv_dilation,
         )
         self.key_proj = ReplicatedLinear(
             self.ple_embed_dim,

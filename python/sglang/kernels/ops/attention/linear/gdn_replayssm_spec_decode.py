@@ -53,6 +53,8 @@ from sglang.srt.utils.device import is_sm100_supported
 _IS_GFX95 = is_gfx95_supported()
 
 _ACTIVE_ROW_COMMIT_BV = 32
+# Bitwise-checked against the stock commit with this ring length only.
+_ACTIVE_ROW_COMMIT_RING = 16
 _ACTIVE_ROW_COMMIT_HEADS_PER_PROGRAM = 24
 _ACTIVE_ROW_COMMIT_STAGES = 2
 _ACTIVE_ROW_COMMIT_WARPS = 1
@@ -67,11 +69,13 @@ def is_measured_gdn_layout(*, H: int, HV: int, K: int, V: int) -> bool:
 def _use_active_row_commit(checkpoint_state, d_cache, k_cache, H, HV, V, K) -> bool:
     return (
         is_measured_gdn_layout(H=H, HV=HV, K=K, V=V)
-        # Measured with a bf16 state; fp32 keeps the stock commit (the tiled fold
-        # differs there by an ULP).
+        # Bitwise-checked against the stock commit with a bf16 state.
         and checkpoint_state.dtype == torch.bfloat16
         and d_cache.dtype == torch.bfloat16
         and k_cache.dtype == d_cache.dtype
+        and d_cache.shape[-2] == _ACTIVE_ROW_COMMIT_RING
+        # The stock no-track fold is an FMA only through Triton's FP fusion.
+        and triton.knobs.language.default_fp_fusion
         # Active-row kernel tiling.
         and K >= 16
         and K == triton.next_power_of_2(K)
@@ -1978,9 +1982,10 @@ def commit_gdn_replayssm_after_verify(
     )
     # Roll back the active conv state and snapshot its interval-crossing window.
     # The wide conv-window scatter: measured with the layout's bf16 SSM state.
-    _, _, HV, V, K = spec_state.temporal.shape
+    # temporal: [..., HV, V, K]; replayssm_k: [..., H, ring, K].
+    HV, V, K = spec_state.temporal.shape[-3:]
     wide_blocks = (
-        is_measured_gdn_layout(H=spec_state.replayssm_k.shape[2], HV=HV, K=K, V=V)
+        is_measured_gdn_layout(H=spec_state.replayssm_k.shape[-3], HV=HV, K=K, V=V)
         and spec_state.temporal.dtype == torch.bfloat16
     )
     for conv_states, intermediate_conv_window in zip(

@@ -6,6 +6,7 @@ from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.runtime_context import (
     get_device,
+    get_parallel,
     get_schedule,
     get_spec,
 )
@@ -91,6 +92,7 @@ class StandaloneDraftWorker(EagleDraftWorker):
             hidden_size=self.draft_runner.model_config.hidden_size,
             vocab_size=self.draft_runner.model_config.vocab_size,
             draft_token_num=self.speculative_num_draft_tokens,
+            tp_size=get_parallel().tp_size,
         )
         self.tree_mask_mode = default_tree_mask_mode()
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
