@@ -390,7 +390,6 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         self.assertEqual(runner.top_ks[:2].tolist(), [20, 1])
         self.assertEqual(runner.buffers.sampling_seeds[:2].tolist(), [7, 2**40 + 3])
 
-
     def test_shared_logits_rows_cover_eagle_topk_floor(self):
         """The shared logits buffer must cover the draft graph's
         ``max(draft_capture_bs) * eagle_topk`` rows for EAGLE without altering
