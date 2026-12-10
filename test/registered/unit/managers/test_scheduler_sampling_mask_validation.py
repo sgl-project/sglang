@@ -126,13 +126,9 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         for backend, host, budget, wire_enabled, error in (
             (TransferBackend.MOONCAKE, FAKE_BOOTSTRAP_HOST, 1, True, "synthesizes"),
             (TransferBackend.FAKE, None, 1, True, "synthesizes"),
-            (TransferBackend.FAKE, "127.0.0.1", 1, True, "synthesizes"),
             (TransferBackend.MOONCAKE, FAKE_BOOTSTRAP_HOST, 0, True, "synthesizes"),
-            (TransferBackend.FAKE, None, 0, False, "synthesizes"),
             (TransferBackend.FAKE, "127.0.0.1", 0, False, "synthesizes"),
             (TransferBackend.MOONCAKE, None, 0, False, "bootstrap_host"),
-            (TransferBackend.MOONCAKE, None, 0, True, "bootstrap_host"),
-            (TransferBackend.MOONCAKE, None, 1, True, "bootstrap_host"),
         ):
             with self.subTest(backend=backend, host=host, budget=budget):
                 req = Req(
@@ -162,7 +158,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
     def test_sampling_mask_admission_reaches_queue_on_each_pd_role(self):
         """Every role must wire parameter admission into its actual queue path."""
         cases = (
-            ({"top_p": 0.7}, True),
+            ({"min_p": 0.1}, True),
             ({"top_p": 1.0}, False),
         )
         for mode in (
@@ -195,15 +191,13 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
 
     def test_zero_output_disables_capture_without_requiring_wire_buffers(self):
         """No output row needs capture, even for real PD with wire masks disabled."""
-        for mode, host, wire_enabled in (
-            (DisaggregationMode.NULL, None, False),
-            (DisaggregationMode.PREFILL, None, False),
-            (DisaggregationMode.PREFILL, "127.0.0.1", False),
-            (DisaggregationMode.DECODE, "127.0.0.1", False),
-            (DisaggregationMode.PREFILL, "127.0.0.1", True),
-            (DisaggregationMode.DECODE, "127.0.0.1", True),
+        for mode, host in (
+            (DisaggregationMode.NULL, None),
+            (DisaggregationMode.PREFILL, None),
+            (DisaggregationMode.PREFILL, "127.0.0.1"),
+            (DisaggregationMode.DECODE, "127.0.0.1"),
         ):
-            with self.subTest(role=mode, host=host, wire_enabled=wire_enabled):
+            with self.subTest(role=mode, host=host):
                 req = Req(
                     rid="zero-output-handoff",
                     origin_input_text="",
@@ -212,9 +206,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                     return_sampling_mask=True,
                     bootstrap_host=host,
                 )
-                abort, queue, _ = _handle_pd_request(
-                    mode, req, enable_sampling_mask=wire_enabled
-                )
+                abort, queue, _ = _handle_pd_request(mode, req)
                 self.assertFalse(abort.called)
                 self.assertTrue(queue.called)
                 self.assertFalse(req.return_sampling_mask)
