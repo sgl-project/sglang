@@ -730,6 +730,11 @@ class TestXPUGraphMetadata(CustomTestCase):
             patch("torch.xpu.current_device", return_value=0),
             patch("sglang.srt.utils.device.empty_device_cache") as mock_empty_cache,
             patch("torch.xpu.memory_reserved", return_value=4 * gib),
+            patch("torch.xpu.memory_allocated", return_value=2 * gib),
+            patch(
+                "torch.xpu.get_device_properties",
+                return_value=SimpleNamespace(total_memory=fake_total),
+            ),
         ):
             # 1. Normal driver report (10 GiB <= 16 - 4 = 12 GiB): uses driver free.
             with patch(
@@ -748,13 +753,7 @@ class TestXPUGraphMetadata(CustomTestCase):
                 )
 
             # 3. Unsupported Sysman (RuntimeError): falls back to total_memory - reserved.
-            with (
-                patch("torch.xpu.mem_get_info", side_effect=RuntimeError("no sysman")),
-                patch(
-                    "torch.xpu.get_device_properties",
-                    return_value=SimpleNamespace(total_memory=fake_total),
-                ),
-            ):
+            with patch("torch.xpu.mem_get_info", side_effect=RuntimeError("no sysman")):
                 self.assertAlmostEqual(
                     get_available_gpu_memory("xpu", 0), 12.0, places=2
                 )
@@ -1542,6 +1541,80 @@ class TestXPUGraphMetadata(CustomTestCase):
             decode_bcg = backend_utils.resolve_decode_backend(runner)
             self.assertIsInstance(decode_bcg, BreakableXPUGraphBackend)
             decode_bcg.cleanup()
+
+    def test_breakable_capture_exception_safety(self):
+        from unittest.mock import Mock
+
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+            BreakableCUDAGraph,
+            BreakableCUDAGraphCapture,
+        )
+
+        mock_graph = SimpleNamespace(
+            capture_begin=lambda pool: None,
+            capture_end=Mock(),
+        )
+        bcg = BreakableCUDAGraph()
+        arc_ctx = SimpleNamespace(
+            __enter__=Mock(),
+            __exit__=Mock(return_value=False),
+        )
+
+        with (
+            patch(
+                "sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph._device_graph_cls",
+                return_value=lambda: mock_graph,
+            ),
+            patch(
+                "sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph.get_device_module",
+                return_value=SimpleNamespace(
+                    current_stream=lambda *args, **kwargs: None,
+                    is_current_stream_capturing=lambda: False,
+                    Stream=SimpleNamespace(wait_stream=lambda s1, s2: None),
+                ),
+            ),
+            patch(
+                "sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph._is_xpu",
+                True,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard.arc_allreduce_graph_capture",
+                return_value=arc_ctx,
+            ),
+        ):
+            capture = BreakableCUDAGraphCapture(cuda_graph=bcg)
+
+            # Case 1: Exception during capture body
+            with self.assertRaises(ValueError):
+                with capture:
+                    raise ValueError("simulated capture error")
+
+            # Incomplete segment must not be appended
+            self.assertEqual(len(bcg._segments), 0)
+            # Current graph must be reset
+            self.assertIsNone(capture._current_graph)
+            # Capture must be safely ended on the stream
+            mock_graph.capture_end.assert_called_once()
+            # exc_info must be forwarded to arc_capture_ctx
+            self.assertEqual(arc_ctx.__exit__.call_args[0][0], ValueError)
+
+            # Case 2: Even if arc_capture_ctx.__exit__ itself raises, capture_end still runs
+            mock_graph.capture_end.reset_mock()
+            failing_arc_ctx = SimpleNamespace(
+                __enter__=Mock(),
+                __exit__=Mock(side_effect=RuntimeError("arc exit failure")),
+            )
+            with patch(
+                "sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard.arc_allreduce_graph_capture",
+                return_value=failing_arc_ctx,
+            ):
+                with self.assertRaises(RuntimeError):
+                    with capture:
+                        raise ValueError("inner error")
+
+                self.assertEqual(len(bcg._segments), 0)
+                self.assertIsNone(capture._current_graph)
+                mock_graph.capture_end.assert_called_once()
 
     def test_decode_context_tier_limits_kernel_delegation_and_fallback(self):
         import sglang.srt.layers.attention.xpu_backend as xpu_backend_mod

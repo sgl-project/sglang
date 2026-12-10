@@ -48,6 +48,7 @@ I'm going to the park
 """
 
 import argparse
+import contextlib
 import copy
 import dataclasses
 import itertools
@@ -68,6 +69,11 @@ from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.configs.model_execution import (
+    ModelRole,
+    model_role_scope,
+    resolve_model_execution_configs,
+)
 from sglang.srt.distributed import bootstrap
 from sglang.srt.distributed.parallel_state import (
     destroy_distributed_environment,
@@ -98,6 +104,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_model,
     get_schedule,
+    install_model_execution_configs,
     publish,
     spawn_world_rank,
 )
@@ -112,6 +119,9 @@ from sglang.srt.utils import (
     set_gpu_proc_affinity,
     suppress_other_loggers,
 )
+
+# Selects the benchmarked model for the rest of the process, once loaded.
+_SERVED_MODEL_SCOPE = contextlib.ExitStack()
 
 
 def _init_process_global_configs() -> None:
@@ -160,6 +170,8 @@ def start_profile(
             activities.append(torch.profiler.ProfilerActivity.CUDA)
         if "XPU" in profile_activities:
             activities.append(torch.profiler.ProfilerActivity.XPU)
+        if "MLU" in profile_activities:
+            activities.append(torch.profiler.ProfilerActivity.MLU)
         if activities:
             profiler = torch.profiler.profile(
                 activities=activities,
@@ -276,8 +288,8 @@ class BenchArgs:
             type=str,
             nargs="+",
             default=["CPU", "GPU"],
-            choices=["CPU", "GPU", "CUDA_PROFILER", "XPU"],
-            help="Profiler activities: CPU, GPU, XPU, CUDA_PROFILER. If CPU/GPU/XPU, use torch profiler. If CUDA_PROFILER, use CUDA profiler.",
+            choices=["CPU", "GPU", "CUDA_PROFILER", "XPU", "MLU"],
+            help="Profiler activities: CPU, GPU, XPU, MLU, CUDA_PROFILER. If CPU/GPU/XPU/MLU, use torch profiler. If CUDA_PROFILER, use CUDA profiler.",
         )
         parser.add_argument(
             "--profile-stage",
@@ -342,6 +354,12 @@ def load_model(server_args, port_args, gpu_id, tp_rank):
         dist_port=port_args.nccl_port,
     )
     bootstrap.init_layer_runtime(model_config=model_config)
+    # bench_one_batch bypasses the Scheduler, which resolves these per process.
+    install_model_execution_configs(
+        resolve_model_execution_configs({ModelRole.TARGET: model_config})
+    )
+    # Its batch preparation around the runner's forwards describes this model.
+    _SERVED_MODEL_SCOPE.enter_context(model_role_scope(ModelRole.TARGET))
 
     _use_mlx = use_mlx()
     if _use_mlx:
@@ -506,7 +524,6 @@ def extend(reqs, model_runner):
         token_to_kv_pool_allocator=model_runner.token_to_kv_pool_allocator,
         tree_cache=dummy_tree_cache,
         model_config=model_runner.model_config,
-        enable_overlap=False,
         spec_algorithm=SpeculativeAlgorithm.NONE,
     )
     batch.prepare_for_extend()
@@ -564,7 +581,6 @@ def _maybe_prepare_mlp_sync_batch(batch: ScheduleBatch, model_runner):
             get_idle_batch=None,
             disable_cuda_graph=cuda_graph_fully_disabled(),
             require_mlp_tp_gather=require_mlp_tp_gather(),
-            disable_overlap_schedule=get_schedule().disable_overlap_schedule,
             offload_tags=set(),
         )
 
@@ -685,6 +701,8 @@ def _save_profile_trace_results(profiler, profile_activities, filename):
         sort_by = "self_cuda_time_total"
     elif "XPU" in profile_activities:
         sort_by = "self_xpu_time_total"
+    elif "MLU" in profile_activities:
+        sort_by = "self_mlu_time_total"
     else:
         sort_by = "self_cpu_time_total"
     print(profiler.key_averages(group_by_input_shape=True).table(sort_by=sort_by))
