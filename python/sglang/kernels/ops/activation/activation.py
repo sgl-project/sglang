@@ -417,23 +417,15 @@ class _TorchActivationModule:
         op_name: str,
         clamp_limit: float = 0.0,
     ):
-        if (
-            op_name == "silu"
-            and input.device.type == "musa"
-            and input.dtype in (torch.float16, torch.bfloat16)
-        ):
-            from .rounded_silu_mul_musa import rounded_silu_mul
-
-            rounded_silu_mul(input, out, clamp_limit)
-            return
-        hidden = input.shape[-1] // 2
-        gate = input[..., :hidden].float()
-        up = input[..., hidden:].float()
+        gate, up = input.chunk(2, dim=-1)
+        # MUSA SiLU rounds differently if the gate is promoted before activation.
+        if op_name != "silu":
+            gate, up = gate.float(), up.float()
         if clamp_limit > 0:
             gate = gate.clamp_max(clamp_limit)
             up = up.clamp(min=-clamp_limit, max=clamp_limit)
-        activated = self._activate(gate, op_name).to(input.dtype).float()
-        out.copy_((activated * up).to(input.dtype))
+        activated = self._activate(gate, op_name).to(input.dtype)
+        out.copy_(activated * up)
 
     def run_activation_with_rounding_input_inplace(
         self, input: torch.Tensor, out: torch.Tensor, op_name: str
