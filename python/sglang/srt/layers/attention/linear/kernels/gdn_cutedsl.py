@@ -78,30 +78,6 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
         self._l2norm_fn = l2norm_fwd
         logger.info("Using CuTe DSL GDN prefill (Blackwell)")
 
-    def prewarm_extend(
-        self,
-        *,
-        num_qk_heads: int,
-        num_v_heads: int,
-        head_k_dim: int,
-        head_v_dim: int,
-        pool_state_dtype: torch.dtype,
-    ) -> int:
-        if not self.supports_prefill or head_k_dim != 128 or head_v_dim != 128:
-            return 0
-        self._ensure_extend_loaded(head_k_dim)
-        from sglang.kernels.ops.attention.linear.gdn_blackwell import (
-            prewarm_cutedsl_gdn,
-        )
-
-        return prewarm_cutedsl_gdn(
-            num_qk_heads=num_qk_heads,
-            num_v_heads=num_v_heads,
-            head_k_dim=head_k_dim,
-            head_v_dim=head_v_dim,
-            state_dtype=pool_state_dtype,
-        )
-
     def decode(
         self,
         q: torch.Tensor,

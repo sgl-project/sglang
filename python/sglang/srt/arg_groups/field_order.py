@@ -215,6 +215,7 @@ POSITIONAL_FIELD_ORDER = (
     "dsa_paged_mqa_logits_backend",
     "dsa_topk_backend",
     "disable_flashinfer_autotune",
+    "flashinfer_autotune_mode",
     "flashinfer_autotune_skip_ops",
     "mamba_backend",
     "cuda_graph_config",

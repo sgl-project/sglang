@@ -471,8 +471,26 @@ class ExecKernel(msgspec.Struct):
     ] = "sgl-kernel"
     disable_flashinfer_autotune: A[
         bool,
-        "Disable FlashInfer autotuning.",
+        Arg(
+            help="Disable FlashInfer autotuning (equivalent to --flashinfer-autotune-mode off).",
+            resolvable=True,
+        ),
     ] = False
+    flashinfer_autotune_mode: A[
+        str,
+        Arg(
+            help=(
+                "FlashInfer startup autotune mode: 'tune' (default; runs the startup "
+                "tuning pass and persists winners), 'replay' (attaches the persisted "
+                "autotune store and skips the startup tuning pass; skips cross-rank "
+                "cache agreement checks, so multi-rank deployments must share an "
+                "identical warmed store), or 'off' (disables FlashInfer autotuning "
+                "and ignores stored tactics)."
+            ),
+            choices=["tune", "replay", "off"],
+            resolvable=True,
+        ),
+    ] = "tune"
     flashinfer_autotune_skip_ops: A[
         Optional[List[str]],
         Arg(

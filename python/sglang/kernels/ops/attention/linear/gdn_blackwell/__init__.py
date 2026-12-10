@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/4868b542c9dfd166662eecc4bb8be3a36a3feaa2/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/__init__.py
 
+from functools import cache
+
 import cutlass
 import torch
 import triton
@@ -11,10 +13,9 @@ from quack.compile_utils import make_fake_tensor
 
 from sglang.kernels.arch import current_arch
 
-from ._cache import get_gdn_blackwell_jit_cache
-from .kernel_h import Sm100ChunkHKernel, h_cutedsl
-from .kernel_kkt_inv_uw import Sm100ChunkUWKernel, kkt_inv_uw_cutedsl
-from .kernel_o import Sm100ChunkOKernel, o_cutedsl
+from .kernel_h import h_cutedsl
+from .kernel_kkt_inv_uw import kkt_inv_uw_cutedsl
+from .kernel_o import o_cutedsl
 
 
 class PrepMetaKernel:
@@ -103,31 +104,26 @@ class PrepMetaKernel:
 
             chunk_start = chunk_end
 
+    @cache
     @staticmethod
     def compile(BT: int):
-        jit_cache = get_gdn_blackwell_jit_cache("prep_meta")
-        key = (BT,)
-        if key not in jit_cache:
-            cu_entries = cute.sym_int()
-            upper_bound_chunks = cute.sym_int()
+        cu_entries = cute.sym_int()
+        upper_bound_chunks = cute.sym_int()
 
-            cu_seqlens = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
-            chunk_indices = make_fake_tensor(
-                Int32, (upper_bound_chunks, 2), divisibility=2
-            )
-            chunk_offsets = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
+        cu_seqlens = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
+        chunk_indices = make_fake_tensor(Int32, (upper_bound_chunks, 2), divisibility=2)
+        chunk_offsets = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
 
-            kernel = PrepMetaKernel(BT)
-            stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-            jit_cache[key] = cute.compile(
-                kernel,
-                cu_seqlens,
-                chunk_indices,
-                chunk_offsets,
-                stream,
-                options="--enable-tvm-ffi",
-            )
-        return jit_cache[key]
+        kernel = PrepMetaKernel(BT)
+        stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+        return cute.compile(
+            kernel,
+            cu_seqlens,
+            chunk_indices,
+            chunk_offsets,
+            stream,
+            options="--enable-tvm-ffi",
+        )
 
 
 def _upper_bound_chunks(num_seqs: int, total_tokens: int, chunk_size: int) -> int:
@@ -268,33 +264,7 @@ def chunk_gated_delta_rule_cutedsl(
     return output.unsqueeze(0), final_state
 
 
-def prewarm_cutedsl_gdn(
-    *,
-    num_qk_heads: int,
-    num_v_heads: int,
-    head_k_dim: int,
-    head_v_dim: int,
-    state_dtype: torch.dtype,
-    chunk_size: int = 64,
-) -> int:
-    """Compile or load from persistent CuTe AOT cache all Blackwell GDN kernels."""
-    h_dtype = {
-        torch.bfloat16: cutlass.BFloat16,
-        torch.float32: cutlass.Float32,
-    }[state_dtype]
-    PrepMetaKernel.compile(chunk_size)
-    Sm100ChunkUWKernel.compile(num_qk_heads, num_v_heads, head_k_dim, head_v_dim)
-    Sm100ChunkHKernel.compile(
-        num_qk_heads, num_v_heads, head_k_dim, head_v_dim, h_dtype, chunk_size
-    )
-    Sm100ChunkOKernel.compile(
-        num_qk_heads, num_v_heads, head_k_dim, head_v_dim, chunk_size
-    )
-    return 4
-
-
 __all__ = [
     "chunk_gated_delta_rule_cutedsl",
     "prepare_metadata_cutedsl",
-    "prewarm_cutedsl_gdn",
 ]

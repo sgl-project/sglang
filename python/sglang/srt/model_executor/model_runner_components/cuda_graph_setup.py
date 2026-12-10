@@ -464,12 +464,18 @@ def capture_cuda_graphs(
     if not defer_distributed_setup:
         refresh_deep_gemm_layout_memory_budget(model_runner)
 
+    from sglang.srt.model_executor.runner.flashinfer_autotune import (
+        flashinfer_replay_coverage_context,
+    )
+
     # cuda-graph capture: prefill before decode, so both coalesce onto the
     # eager buffer allocated above. (capture_prefill_graph routes prefill
     # to the eager runner when the prefill graph is disabled.)
-    prefill = capture_prefill_graph(
-        model_runner=model_runner, eager_runner=eager_runner
-    )
+    prefill_phase = "draft_prefill" if model_runner.is_draft_worker else "prefill"
+    with flashinfer_replay_coverage_context(model_runner, phase=prefill_phase):
+        prefill = capture_prefill_graph(
+            model_runner=model_runner, eager_runner=eager_runner
+        )
 
     decode_phase = "draft_decode" if model_runner.is_draft_worker else "decode"
     decode = GraphCapture(
@@ -481,9 +487,10 @@ def capture_cuda_graphs(
     if capture_decode_cuda_graph:
         model_runner.maybe_init_uocr_greedy_graph()
         if current_platform.capabilities.graph_capture:
-            decode = capture_decode_graph(
-                model_runner=model_runner, prefill_runner=prefill.runner
-            )
+            with flashinfer_replay_coverage_context(model_runner, phase=decode_phase):
+                decode = capture_decode_graph(
+                    model_runner=model_runner, prefill_runner=prefill.runner
+                )
     else:
         decode = GraphCapture(
             runner=eager_runner,

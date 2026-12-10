@@ -1093,3 +1093,54 @@ def check_two_batch_overlap(server_args: Any):
             "(moe_a2a_backend='none'), attention DP (--attn-dp-size) is required "
             "(DeepSeek-V4 non-EP DP TBO path)."
         )
+
+
+def handle_flashinfer_autotune_mode(server_args: Any) -> None:
+    """Reconcile --flashinfer-autotune-mode with --disable-flashinfer-autotune
+    and validate mode-specific preconditions."""
+    cfg = resolving_view(server_args)
+    mode = cfg.flashinfer_autotune_mode
+    if cfg.disable_flashinfer_autotune:
+        if mode == "replay":
+            raise ValueError(
+                "Cannot combine --disable-flashinfer-autotune with "
+                "--flashinfer-autotune-mode replay."
+            )
+        if mode != "off":
+            declare_resolution(
+                server_args,
+                "handle_flashinfer_autotune_mode",
+                flashinfer_autotune_mode="off",
+            )
+            mode = "off"
+    elif mode == "off":
+        declare_resolution(
+            server_args,
+            "handle_flashinfer_autotune_mode",
+            disable_flashinfer_autotune=True,
+        )
+
+    if mode == "replay":
+        if not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+            raise ValueError(
+                "--flashinfer-autotune-mode replay requires "
+                "SGLANG_FLASHINFER_AUTOTUNE_CACHE=1 so stored tactics can be loaded."
+            )
+        validate_flashinfer_autotune_mode_post_moe(server_args)
+
+
+def validate_flashinfer_autotune_mode_post_moe(server_args: Any) -> None:
+    """Reject --flashinfer-autotune-mode replay with flashinfer_megamoe, whose
+    per-capacity workspaces are constructed only during the startup tuning pass."""
+    cfg = resolving_view(server_args)
+    if cfg.flashinfer_autotune_mode != "replay":
+        return
+    if cfg.moe_runner_backend == "flashinfer_megamoe" or (
+        cfg.speculative_moe_runner_backend == "flashinfer_megamoe"
+    ):
+        raise ValueError(
+            "--flashinfer-autotune-mode replay is incompatible with "
+            "--moe-runner-backend flashinfer_megamoe: MegaMoE constructs its "
+            "per-capacity workspaces during the startup tuning pass. Use "
+            "--flashinfer-autotune-mode tune (default) or off."
+        )
