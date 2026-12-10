@@ -22,7 +22,7 @@ def _iquest_q1_overrides(server_args: Any, hf_config: Any) -> dict:
     if npu:
         if cfg.speculative_algorithm is not None:
             raise ValueError("IQuestQ1 Ascend LSE does not support speculative decoding yet.")
-        if not (cfg.disable_cuda_graph or cfg.disable_decode_cuda_graph) or not cfg.disable_prefill_cuda_graph:
+        if not cfg.disable_cuda_graph and not (cfg.disable_decode_cuda_graph and cfg.disable_prefill_cuda_graph):
             raise ValueError(
                 "IQuestQ1 Ascend LSE requires --disable-decode-cuda-graph "
                 "and --disable-prefill-cuda-graph."
