@@ -126,9 +126,15 @@ class TestAiterGDNVerifyBackendPolicy(CustomTestCase):
             linear_attn_verify_backend="aiter",
             enable_linear_replayssm_spec=True,
         )
+        # "dummy" is not a real checkpoint. Pin the GDN (non-Mamba2) branch so the
+        # check never resolves a model config, which would query the Hugging Face Hub.
         with override_platform(is_sm100=False), override_platform(is_cuda=False):
-            with self.assertRaisesRegex(ValueError, "verify-backend aiter"):
-                handle_linear_attn_backend(args)
+            with patch(
+                "sglang.srt.arg_groups.attention_hook._is_mamba2_ssd_model",
+                return_value=False,
+            ):
+                with self.assertRaisesRegex(ValueError, "verify-backend aiter"):
+                    handle_linear_attn_backend(args)
 
 
 if __name__ == "__main__":
