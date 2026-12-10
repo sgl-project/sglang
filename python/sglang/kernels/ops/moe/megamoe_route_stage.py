@@ -26,6 +26,21 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 
+# The kernel's block: one quantization thread per 8 bf16 of the row (one 16 B
+# load) plus the routing warp, within CUDA's 1024-thread block limit. These are
+# kHiddenPerThread, kRouteThreads and kMaxBlockThreads in
+# moe/megamoe_route_stage.cuh (its static_assert); the unit test checks the two
+# stay equal.
+HIDDEN_PER_THREAD = 8
+ROUTE_THREADS = 32
+MAX_BLOCK_THREADS = 1024
+
+
+def block_threads(hidden: int) -> int:
+    """Threads per token CTA for a hidden size: the kernel's kBlockThreads."""
+    return hidden // HIDDEN_PER_THREAD + ROUTE_THREADS
+
+
 @cache_once
 def _jit_module(num_experts: int, top_k: int, hidden: int) -> Module:
     args = make_cpp_args(num_experts, top_k, hidden, is_arch_support_pdl())
@@ -43,7 +58,8 @@ def covered(
     logits: torch.Tensor, bias: torch.Tensor, hidden_states: torch.Tensor, top_k: int
 ) -> bool:
     """[T, E] fp32 logits (E in route_warp's range), fp32 bias, [T, H] bf16 rows
-    with H a multiple of 256 up to 8192, on SM100."""
+    with H a multiple of 256 whose block (H / 8 quantization threads plus the
+    routing warp) fits in 1024 threads, i.e. H <= 7936, on SM100."""
     if not current_arch().is_sm_at_least(10):
         return False
     num_tokens, num_experts = logits.shape
@@ -64,7 +80,7 @@ def covered(
         and hidden_states.stride(0) % 8 == 0
         and hidden_states.data_ptr() % 16 == 0
         and hidden % 256 == 0
-        and hidden <= 8192
+        and block_threads(hidden) <= MAX_BLOCK_THREADS
     )
 
 

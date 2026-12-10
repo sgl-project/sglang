@@ -5,13 +5,16 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
+import re
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 from sglang.kernels.ops.moe import megamoe_route_stage
+from sglang.kernels.spec import KernelBackend
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe import mega_moe
 from sglang.srt.models import minimax_m3
@@ -165,6 +168,23 @@ class TestMegaMoEFusedRoutingGate(CustomTestCase):
             self.assertIs(self._run(_moe(allow_routed_experts_capture=False)), self.buf)
         self.assertEqual(self.stage.call_count, 1)
 
+    def test_forced_fused_op_backend_keeps_the_router(self):
+        # A fresh layer: torch_native is still False, so the load-time gate passes.
+        self.assertTrue(self._eligible(_moe()))
+        for backend in (KernelBackend.TORCH, KernelBackend.TRITON):
+            with (
+                self.subTest(backend=backend.value),
+                mock.patch(
+                    "sglang.kernels.fused_op.get_fused_op_backend", return_value=backend
+                ),
+            ):
+                self.assertIsNone(self._run(_moe()))
+        self.stage.assert_not_called()
+        with mock.patch(
+            "sglang.kernels.fused_op.get_fused_op_backend", return_value=None
+        ):
+            self.assertIs(self._run(_moe()), self.buf)
+
     def test_expert_placement_and_uncovered_inputs(self):
         with mock.patch(
             "sglang.srt.layers.moe.topk.resolve_routing_inputs",
@@ -316,6 +336,51 @@ class TestCovered(CustomTestCase):
                 logits, bias, torch.zeros(ROWS + 1, HIDDEN, dtype=torch.bfloat16)
             )
         )
+
+    def _covered_hidden(self, width):
+        return self._covered(
+            torch.zeros(ROWS, EXPERTS),
+            torch.zeros(EXPERTS),
+            torch.zeros(ROWS, width, dtype=torch.bfloat16),
+        )
+
+    def test_hidden_size_bound_is_the_block_size(self):
+        # 8192 needs 1024 quantization threads plus the routing warp: stock path.
+        self.assertGreater(
+            megamoe_route_stage.block_threads(8192),
+            megamoe_route_stage.MAX_BLOCK_THREADS,
+        )
+        self.assertFalse(self._covered_hidden(8192))
+        # The largest multiple of 256 whose block fits, and common model widths.
+        self.assertEqual(megamoe_route_stage.block_threads(7936), 1024)
+        for width in (256, 3072, 4096, 6144, 7168, 7936):
+            with self.subTest(hidden=width):
+                self.assertTrue(self._covered_hidden(width))
+
+    def test_block_constants_match_the_kernel(self):
+        cuh = (
+            Path(megamoe_route_stage.__file__).resolve().parents[2]
+            / "jit/csrc/moe/megamoe_route_stage.cuh"
+        ).read_text()
+
+        def kernel_constant(name):
+            match = re.search(rf"constexpr uint32_t {name} = (\d+);", cuh)
+            self.assertIsNotNone(match, name)
+            return int(match.group(1))
+
+        self.assertEqual(
+            kernel_constant("kHiddenPerThread"), megamoe_route_stage.HIDDEN_PER_THREAD
+        )
+        self.assertEqual(
+            kernel_constant("kRouteThreads"), megamoe_route_stage.ROUTE_THREADS
+        )
+        self.assertEqual(
+            kernel_constant("kMaxBlockThreads"), megamoe_route_stage.MAX_BLOCK_THREADS
+        )
+        # The block the kernel launches and bounds is built from those constants.
+        self.assertIn("kBlockThreads = kQuantThreads<kHidden> + kRouteThreads;", cuh)
+        self.assertIn("kQuantThreads = kHidden / kHiddenPerThread;", cuh)
+        self.assertIn("kBlockThreads<kHidden> <= kMaxBlockThreads", cuh)
 
 
 if __name__ == "__main__":

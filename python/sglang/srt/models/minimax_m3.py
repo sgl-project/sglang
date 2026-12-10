@@ -786,7 +786,11 @@ class MiniMaxM3MoE(nn.Module):
 
         Only called when self.mega_moe_fused_routing is set. The MMA type is set
         when the weights are processed and the experts capturer after the model
-        loads, so those two are checked here, with the per-batch inputs."""
+        loads, so those two are checked here, with the per-batch inputs. A forced
+        fused-op backend (SGLANG_FORCE_FUSED_OP_BACKEND, e.g. torch for a numerical
+        bisect) keeps self.topk: TopK only marks itself torch-native once its
+        forward_native has run, so the load-time check cannot see it."""
+        from sglang.kernels.fused_op import get_fused_op_backend
         from sglang.kernels.ops.moe import megamoe_route_stage
         from sglang.srt.layers.moe.mega_moe import (
             _mega_moe_mma_type,
@@ -797,6 +801,8 @@ class MiniMaxM3MoE(nn.Module):
             get_global_experts_capturer,
         )
 
+        if get_fused_op_backend() is not None:
+            return None
         config = self.topk.topk_config
         mma_type = _mega_moe_mma_type(self.experts)
         if mma_type != "nvfp4xnvfp4" or (

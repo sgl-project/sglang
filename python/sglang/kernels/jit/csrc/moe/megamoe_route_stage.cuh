@@ -23,6 +23,8 @@
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
+#include <sgl_kernel/distributed/ptx.cuh>
+
 #include <tvm/ffi/container/tensor.h>
 
 #include "route_warp.cuh"
@@ -66,10 +68,16 @@ SGL_DEVICE float xor_max(float v) {
 }
 
 // Quant threads: 8 bf16 (one 16 B load) each. One more warp routes beside them.
+// covered() in ops/moe/megamoe_route_stage.py bounds the hidden size with the same
+// three numbers (HIDDEN_PER_THREAD, ROUTE_THREADS, MAX_BLOCK_THREADS); its unit
+// test reads them from this file.
+inline constexpr uint32_t kHiddenPerThread = 8;
+inline constexpr uint32_t kRouteThreads = 32;
+inline constexpr uint32_t kMaxBlockThreads = 1024;
 template <uint32_t kHidden>
-inline constexpr uint32_t kQuantThreads = kHidden / 8;
+inline constexpr uint32_t kQuantThreads = kHidden / kHiddenPerThread;
 template <uint32_t kHidden>
-inline constexpr uint32_t kBlockThreads = kQuantThreads<kHidden> + 32;
+inline constexpr uint32_t kBlockThreads = kQuantThreads<kHidden> + kRouteThreads;
 
 template <uint32_t E, uint32_t K, uint32_t kHidden, bool kUsePDL>
 __global__ __launch_bounds__(kBlockThreads<kHidden>) void megamoe_route_stage_kernel(
@@ -79,7 +87,7 @@ __global__ __launch_bounds__(kBlockThreads<kHidden>) void megamoe_route_stage_ke
   constexpr uint32_t kNumWarps = kThreads / 32;  // quant warps
   constexpr uint32_t kNumGroups = kHidden / 16;
   constexpr uint32_t kPitch = route_warp::smem_pitch(E / 32);
-  static_assert(kHidden % 256 == 0 && kThreads + 32 <= 1024 && K <= 32);
+  static_assert(kHidden % 256 == 0 && kBlockThreads<kHidden> <= kMaxBlockThreads && K <= 32);
   __shared__ float s_val[32 * kPitch];
   __shared__ uint32_t s_key[32 * kPitch];
   __shared__ float s_max[kNumWarps];
@@ -107,7 +115,8 @@ __global__ __launch_bounds__(kBlockThreads<kHidden>) void megamoe_route_stage_ke
         route_warp::route_warp_token<E, K, 1, 1, route_warp::Scoring::SIGMOID, fp32_t, fp32_t, true, false>(
             rp, static_cast<const fp32_t*>(rp.bias), token, lane_id, s_val, s_key);
     if (lane_id < K) {
-      const bool padded = sp.num_non_padded != nullptr && token >= static_cast<uint32_t>(*sp.num_non_padded);
+      const int32_t* num_non_padded = sp.num_non_padded;
+      const bool padded = num_non_padded != nullptr && token >= static_cast<uint32_t>(*assume_global(num_non_padded));
       const uint64_t off = static_cast<uint64_t>(token) * K + lane_id;
       sp.buf_topk_idx[off] = padded ? -1 : static_cast<int64_t>(expert);
       sp.buf_topk_weights[off] = w;
@@ -116,7 +125,11 @@ __global__ __launch_bounds__(kBlockThreads<kHidden>) void megamoe_route_stage_ke
   }
 
   // ---- NVFP4: x ~= e2m1 * ue4m3(group scale) * pts, pts = row_absmax / (448 * 6) ----
-  const uint4 in_bits = reinterpret_cast<const uint4*>(sp.x + static_cast<int64_t>(token) * sp.x_stride)[tid];
+  // An explicit ld.global: after the PDL wait's memory clobber a load through a
+  // `__grid_constant__` pointer field is lowered to a generic LD.E, even from a local
+  // copy made before the wait. The inline PTX keeps the 128-bit LDG by construction.
+  uint4 in_bits;
+  device::ptx::ld_global_16B(in_bits, sp.x + static_cast<int64_t>(token) * sp.x_stride, tid);
   const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&in_bits);
   float vals[8];
   float group_max = 0.0f;

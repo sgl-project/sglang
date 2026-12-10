@@ -332,6 +332,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="moe.megamoe_route_stage_nvfp4",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.megamoe_route_stage:route_and_stage_nvfp4",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="moe.silu_and_mul_masked_post_quant",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.dsv4:silu_and_mul_masked_post_quant",
