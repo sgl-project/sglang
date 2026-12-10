@@ -219,9 +219,7 @@ def test_matches_gathered_gemm_then_norm_quant(use_graph: bool):
 
 
 class _Lease:
-    """A stand-in lease with the fields _norm_quant_op reads; unhashable, like the real one."""
-
-    __hash__ = None
+    """A stand-in lease with the fields _norm_quant_op reads."""
 
     def __init__(self, plane):
         self.rank, self.world_size = 0, 2
@@ -230,33 +228,33 @@ class _Lease:
         self.control = SimpleNamespace(epoch=plane)
 
 
-def test_norm_quant_op_per_lease_and_width():
-    """One op per (lease, n) without resetting the cache; each eps compiled on it."""
+def test_norm_quant_op_built_once():
+    """One op per process, shared by every call; each eps compiled on it."""
 
     class _Op:
+        built = 0
+
         def __init__(self, world, rank, max_tokens, n, *, group, push_plane):
+            _Op.built += 1
             self.n, self.plane, self.eps = n, push_plane.buffer, []
 
         def compile(self, *, eps):
             self.eps.append(eps)
 
-    leases = [_Lease(object()), _Lease(object())]
+    lease = _Lease(object())
     with (
-        patch.dict(gemm_ag_mod._NORM_QUANT_OPS, clear=True),
+        patch.object(gemm_ag_mod, "_NORM_QUANT_OP", None),
         patch(
             "flashinfer.comm.mnnvl_cutedsl_ag.MNNVLCuteDSLAllGatherNormQuantWorkspace",
             _Op,
         ),
         patch("sglang.srt.runtime_context.get_parallel"),
     ):
-        a = gemm_ag_mod._norm_quant_op(leases[0], 4096, 1e-5)
-        b = gemm_ag_mod._norm_quant_op(leases[0], 8192, 1e-5)
-        c = gemm_ag_mod._norm_quant_op(leases[1], 4096, 1e-6)
-        assert gemm_ag_mod._norm_quant_op(leases[0], 4096, 1e-6) is a
-    assert (a.n, b.n, c.n) == (4096, 8192, 4096)
-    assert a.plane is b.plane is leases[0].data.push_slots[0]
-    assert c.plane is leases[1].data.push_slots[0]
-    assert a.eps == [1e-5, 1e-6] and c.eps == [1e-6]
+        a = gemm_ag_mod._norm_quant_op(lease, 4096, 1e-5)
+        assert gemm_ag_mod._norm_quant_op(lease, 4096, 1e-6) is a
+    assert _Op.built == 1
+    assert a.n == 4096 and a.plane is lease.data.push_slots[0]
+    assert a.eps == [1e-5, 1e-6]
 
 
 @pytest.mark.parametrize("rows", [1, 64, 512])

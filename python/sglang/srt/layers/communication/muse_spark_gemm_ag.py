@@ -28,8 +28,8 @@ if TYPE_CHECKING:
 # gathered projection's slot declared before it is taken.
 _LEASE: Optional[WorkspaceLease] = None
 _PROJECTION_SLOT_BYTES = 0
-# FlashInfer's gather + RMSNorm + NVFP4 quant per (lease, n): its plane and width.
-_NORM_QUANT_OPS: dict = {}
+# FlashInfer's gather + RMSNorm + NVFP4 quant on the lease's push plane; one per process.
+_NORM_QUANT_OP = None
 
 
 def muse_workspace() -> Optional[WorkspaceLease]:
@@ -115,13 +115,23 @@ def gemm_ag(
     return all_gather(comm, local, out, b, c)
 
 
+def gemm_ag_norm_fp4_quant_supported(x: torch.Tensor, n: int) -> bool:
+    """Whether :func:`gemm_ag_norm_fp4_quant` serves an ``n``-wide projection on ``x``'s GPU.
+
+    Measured on SM103 and SM107 only; FlashInfer's restriction: n = 1024 * k, k <= 8."""
+    return (
+        torch.cuda.get_device_capability(x.device) in ((10, 3), (10, 7))
+        and n % 1024 == 0
+        and 1024 <= n <= 8192
+    )
+
+
 def _norm_quant_op(comm: WorkspaceLease, n: int, eps: float):
-    """FlashInfer's gather + norm + quant on ``comm``'s push plane, one per (lease, n),
-    built collectively and compiled for ``eps`` on first use (the warmup runs before
-    CUDA graph capture)."""
-    # Leases are not hashable; holding the lease in the value keeps its id unique.
-    _, op = _NORM_QUANT_OPS.get((id(comm), n), (None, None))
-    if op is None:
+    """FlashInfer's gather + norm + quant on ``comm``'s push plane, built collectively
+    on first use and compiled for ``eps`` (the warmup runs before CUDA graph capture).
+    Every MoE layer shares it: one lease and one projection width per model."""
+    global _NORM_QUANT_OP
+    if _NORM_QUANT_OP is None:
         from flashinfer.comm.mnnvl_cutedsl_ag import (
             MNNVLCuteDSLAllGatherNormQuantWorkspace,
             PushPlane,
@@ -130,7 +140,7 @@ def _norm_quant_op(comm: WorkspaceLease, n: int, eps: float):
         from sglang.srt.runtime_context import get_parallel
 
         slot_bytes = comm.capacity.push_slot_bytes
-        op = MNNVLCuteDSLAllGatherNormQuantWorkspace(
+        _NORM_QUANT_OP = MNNVLCuteDSLAllGatherNormQuantWorkspace(
             comm.world_size,
             comm.rank,
             slot_bytes // (n * 2),
@@ -144,9 +154,8 @@ def _norm_quant_op(comm: WorkspaceLease, n: int, eps: float):
                 atom_bytes=4,  # the push plane's LamportTrait word
             ),
         )
-        _NORM_QUANT_OPS[(id(comm), n)] = (comm, op)
-    op.compile(eps=eps)
-    return op
+    _NORM_QUANT_OP.compile(eps=eps)
+    return _NORM_QUANT_OP
 
 
 def gemm_ag_norm_fp4_quant(

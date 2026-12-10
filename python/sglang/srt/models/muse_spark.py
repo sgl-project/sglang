@@ -55,6 +55,7 @@ from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag,
     gemm_ag_norm_fp4_quant,
+    gemm_ag_norm_fp4_quant_supported,
     gemm_local,
     muse_workspace,
     reserve_projection_workspace,
@@ -863,18 +864,16 @@ class MuseSpark1xMoE(nn.Module):
         return self.side_stream
 
     def _fuse_ag_norm_quant(self, hidden_states: torch.Tensor) -> bool:
-        """The gathered rows feed the static-scale NVFP4 experts through the pre-expert norm.
-
-        Measured on SM103 and SM107 only; B200 keeps the plain gather."""
+        """The gathered rows feed the static-scale NVFP4 experts through the pre-expert norm."""
         return (
-            torch.cuda.get_device_capability(hidden_states.device) in ((10, 3), (10, 7))
-            and self.nvfp4_checkpoint
+            self.nvfp4_checkpoint
             and self.pre_expert_norm is not None
             and not self.experts.use_marlin
             and not self.experts.quant_config.use_per_token_activation
             and self.experts._pre_norm_weight(self.pre_expert_norm) is not None
-            # FlashInfer's restriction: H = 1024 * k, k <= 8.
-            and self.pre_expert_proj.weight.shape[0] in (1024 * k for k in range(1, 9))
+            and gemm_ag_norm_fp4_quant_supported(
+                hidden_states, self.pre_expert_proj.weight.shape[0]
+            )
         )
 
     def _routing_op(self) -> FusedMuseSparkRouting:
