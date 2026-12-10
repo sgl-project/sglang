@@ -215,10 +215,25 @@ class TestPostVerifyGraphs(CustomTestCase):
             forward_auxiliary_output=monitor_output,
         )
         batch = SimpleNamespace(
-            spec_info=SimpleNamespace(max_tree_depth=7),
+            spec_info=SimpleNamespace(
+                max_tree_depth=7,
+                draft_token=torch.zeros(7, dtype=torch.int64),
+                draft_token_num=7,
+                positions=torch.zeros(7, dtype=torch.int64),
+                retrieve_next_token=torch.full((1, 7), -1, dtype=torch.int64),
+                retrieve_next_sibling=torch.full((1, 7), -1, dtype=torch.int64),
+                custom_mask=None,
+            ),
+            seq_lens=torch.zeros(1),
+            req_pool_indices=torch.zeros(1),
+            input_ids=None,
+            out_cache_loc=None,
+            has_grammar=False,
+            device="cpu",
             forward_mode=ForwardMode.TARGET_VERIFY,
             sampling_info=SimpleNamespace(
-                facts=SamplingFacts(is_all_greedy=True),
+                facts=SamplingFacts(all_greedy=True),
+                penalties=None,
                 step_penalties=None,
                 logit_bias=None,
                 has_custom_logit_processor=False,
@@ -229,7 +244,6 @@ class TestPostVerifyGraphs(CustomTestCase):
                 need_top_k_sampling=False,
                 need_top_p_sampling=False,
             ),
-            has_grammar=False,
             return_logprob=False,
         )
         target_worker = SimpleNamespace(
@@ -240,23 +254,29 @@ class TestPostVerifyGraphs(CustomTestCase):
                 canary_manager=None,
             ),
         )
-        with patch.object(
-            eagle_worker_common,
-            "prepare_verify_forward_batch",
-            return_value=(SimpleNamespace(), True),
+        with (
+            patch.object(eagle_worker_common, "record_stream_for_v2_verify"),
+            patch.object(eagle_worker_common, "record_stream_each"),
+            patch.object(
+                eagle_worker_common,
+                "eagle_prepare_for_verify",
+                return_value=(SimpleNamespace(), True),
+            ),
         ):
             result = eagle_worker_common.run_eagle_verify(
                 batch,
                 speculative_runtime_hooks=None,
                 target_worker=target_worker,
                 req_to_token_pool=None,
-                token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: None),
+                token_to_kv_pool_allocator=SimpleNamespace(
+                    get_kvcache=lambda: SimpleNamespace()
+                ),
                 plan_stream=None,
                 plan_stream_ctx=nullcontext(),
                 topk=1,
                 num_draft_tokens=7,
                 device="cpu",
-                finalize_tree_path=False,
+                finalize_tree_path=True,
                 post_verify_graphs=graphs,
             )
 

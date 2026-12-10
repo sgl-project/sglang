@@ -11,10 +11,8 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 
-from sglang.srt.arg_groups.model_overrides import (
-    handle_model_capability_adjustments,
-    resolution_result,
-)
+from sglang.srt.arg_groups.model_hook import handle_model_capability_adjustments
+from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.configs.beam import BeamConfig
 from sglang.srt.configs.embedding_model_spec import (
     BCGEligibility,

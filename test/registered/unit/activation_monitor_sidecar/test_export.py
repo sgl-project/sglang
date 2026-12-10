@@ -991,7 +991,7 @@ class TestExport(unittest.TestCase):
                 validate_configuration(config)
 
 
-class TestMonitorOriginParallelInfo(CustomTestCase):
+class TestMonitorOriginParallelInfo(unittest.TestCase):
     def test_layout_mismatch_preserves_the_relevant_configuration_hint(self):
         from sglang.srt.disaggregation.common.conn import CommonKVManager
 

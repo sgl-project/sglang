@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -15,6 +15,7 @@ from sglang.srt.managers.auxiliary_output import (
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunnerOutput
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import published_topology
@@ -114,31 +115,30 @@ def test_tp_worker_attaches_observer_output_to_the_result(
             )
         ),
         forward_observer=observer if has_observer else None,
-        sample=Mock(return_value=torch.tensor([0])),
-        record_kv_weight_version=Mock(return_value=None),
-        pp_group=SimpleNamespace(is_last_rank=True),
+        sample=Mock(return_value=torch.tensor([3])),
+        _elastic_cuda_graph_enabled=Mock(return_value=False),
     )
     worker = object.__new__(TpModelWorker)
-    worker.model_runner = runner
-    worker.pp_rank = 0
-    worker.pp_size = 1
-    worker.is_generation = True
-    worker.device = "cpu"
-    worker.is_hybrid_swa = False
-    worker.model_config = SimpleNamespace(is_encoder_decoder=False)
-    batch = SimpleNamespace(
-        forward_mode=SimpleNamespace(is_idle=lambda: False),
-        sampling_info=SimpleNamespace(return_logprob=False),
-        return_logprob=False,
-    )
+    worker._model_runner = runner
+    worker.hicache_layer_transfer_counter = None
+    worker.dllm_algorithm = None
+    worker.pp_group = SimpleNamespace(is_last_rank=True)
+    worker.enable_overlap = False
+    worker.enable_spec = False
+    worker.sampling_barrier = None
+    batch = SimpleNamespace(hicache_consumer_index=0)
     forward_batch = SimpleNamespace(
-        forward_mode=SimpleNamespace(is_idle=lambda: False),
-        return_logprob=False,
+        is_prefill_only=False,
+        apply_deprecated_skip_attn_backend_init=Mock(),
     )
 
-    result = TpModelWorker.forward_batch_generation(
-        worker, batch=batch, forward_batch=forward_batch, skip_sample=True
-    )
+    with (
+        published_topology(),
+        patch.object(ForwardBatch, "init_new", return_value=forward_batch),
+        patch("sglang.srt.managers.tp_worker.capture_pre_sample_logits"),
+        patch("sglang.srt.managers.tp_worker.is_beam_only_batch", return_value=False),
+    ):
+        result = worker.forward_batch_generation(batch)
 
     if has_observer:
         observer.after_forward.assert_called_once_with(
