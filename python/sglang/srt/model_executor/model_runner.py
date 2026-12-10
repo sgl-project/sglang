@@ -3034,6 +3034,11 @@ class ModelRunner:
                     park_hook=self.elastic_park_hook,
                 ),
                 is_idle,
+                prestage_settled=(
+                    self.eplb_manager.shrink_prestage_settled
+                    if self.eplb_manager is not None
+                    else None
+                ),
             ),
             pending_size=ElasticEPStateManager.get_pending_ep_size(),
             effective_size=ElasticEPStateManager.get_effective_ep_size(),

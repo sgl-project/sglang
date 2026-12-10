@@ -1,5 +1,5 @@
 """EPLB work an elastic scale runs between forward passes: the post-shrink reshuffle,
-deferred out of the pause."""
+deferred out of the pause, and the shrink prestage during the drain."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -12,11 +12,15 @@ from unittest import mock
 
 import torch
 
+import sglang.srt.elastic_ep.elastic_ep as eep
 import sglang.srt.eplb.eplb_manager as eplb_manager
+from sglang.srt.environ import envs
 from sglang.srt.eplb.eplb_manager import EPLBManager, ExpertLayoutDivergence
 from sglang.test.test_utils import CustomTestCase
 
 _LPLB_MODULE = "sglang.srt.model_executor.model_runner_components.moe_ep_setup"
+# Three ranks of two slots shrinking to two. Layers 0 and 2 hold logicals 2 and 3
+# only on the retiree; layer 1 is covered by the survivors already.
 _P2L = [[0, 0, 1, 1, 2, 3], [0, 1, 2, 3, 0, 1], [1, 1, 0, 0, 3, 2]]
 _SHORT = eplb_manager._DEFERRED_VOTE_TIMEOUT_S
 
@@ -24,9 +28,14 @@ _SHORT = eplb_manager._DEFERRED_VOTE_TIMEOUT_S
 class _ElasticScaleEPLBCase(CustomTestCase):
     def setUp(self):
         super().setUp()
-        self.events, self.vote_args = [], []
+        self.events, self.vote_args, self.installed, self.tallies = [], [], [], {}
         self.fail_layers = set()
         self.scale_pending = False
+        self.pending_size = 2
+        self.aligned = False
+        self.now = 100.0
+        # How many of the two peers saw a sparse forward gap, per tally key.
+        self.sparse_peers = 0
         self.metadata = SimpleNamespace(
             num_physical_experts=6,
             num_logical_experts=4,
@@ -34,7 +43,16 @@ class _ElasticScaleEPLBCase(CustomTestCase):
             physical_to_logical_map=torch.tensor(_P2L),
         )
 
+        def init_by_mapping(model_config, p2l, *, moe_ep_rank):
+            self.installed.append(p2l.clone())
+            return "new_metadata"
+
+        def tally_add(key, value):
+            self.tallies[key] = self.tallies.get(key, self.sparse_peers) + value
+            return self.tallies[key]
+
         state = eplb_manager.ElasticEPStateManager
+        clock = SimpleNamespace(monotonic=lambda: self.now, perf_counter=lambda: 0.0)
         device = SimpleNamespace(synchronize=lambda: self.events.append("sync"))
         parallel = SimpleNamespace(tp_rank=0, ep_join_rank_offset=0)
         for patch in (
@@ -44,12 +62,16 @@ class _ElasticScaleEPLBCase(CustomTestCase):
                 lambda: self.metadata,
             ),
             mock.patch.object(state, "is_scale_pending", lambda: self.scale_pending),
+            mock.patch.object(state, "get_pending_ep_size", lambda: self.pending_size),
+            mock.patch.object(state, "get_effective_ep_size", lambda: 3),
+            mock.patch.object(eep, "shrink_drain_aligned", lambda: self.aligned),
+            mock.patch.object(eep, "live_cohort_size", lambda: 3),
+            mock.patch.object(eep, "cohort_tally_add", tally_add),
+            mock.patch.object(eplb_manager, "time", clock),
             mock.patch.object(eplb_manager.dist, "get_rank", lambda: 0),
             mock.patch.object(eplb_manager, "get_parallel", lambda: parallel),
             mock.patch.object(
-                eplb_manager.ExpertLocationMetadata,
-                "init_by_mapping",
-                lambda *args, **kwargs: "new_metadata",
+                eplb_manager.ExpertLocationMetadata, "init_by_mapping", init_by_mapping
             ),
             mock.patch.object(torch, "get_device_module", lambda *args: device),
             mock.patch.dict(
@@ -72,6 +94,8 @@ class _ElasticScaleEPLBCase(CustomTestCase):
         mgr._rebalance_num_iterations = 1000
         mgr._rebalance_disabled_reason = None
         mgr._rebalance_disabled_logged = False
+        mgr._shrink_prestage_finished_at = float("-inf")
+        mgr._shrink_prestage_progress_at = float("-inf")
         mgr.reset_generator()
 
         def prepare(ok, cohort_size, timeout_s, *, tag="reshuffle_prepare", label=""):
@@ -176,6 +200,110 @@ class TestScaleReshuffle(_ElasticScaleEPLBCase):
         self._step()
         with self.assertRaises(ExpertLayoutDivergence):
             self._step()
+
+
+class TestShrinkPrestage(_ElasticScaleEPLBCase):
+    def test_waits_for_drain_then_installs_the_repair_one_layer_per_forward(self):
+        self.assertEqual(self._step(), [], "not every rank is in DRAIN yet")
+        self.aligned = True
+        self.assertEqual(
+            self._step(),
+            ["vote:prepare:True", "sync", "update:[0]", "vote:chunk0:True"],
+        )
+        self.assertEqual(self._step(), self._chunk(1, 2))
+        self.assertFalse(self.mgr._shrink_prestage_armed)
+        self.assertEqual(self._step(), [], "once per DRAIN")
+        (p2l,) = self.installed
+        expected = torch.tensor(_P2L)
+        expected[0, :4] = torch.tensor([2, 0, 3, 1])
+        expected[2, :4] = torch.tensor([2, 1, 3, 0])
+        self.assertTrue(torch.equal(p2l, expected))
+        self.assertEqual(
+            self.vote_args,
+            [
+                ("shrink_prestage", 3, _SHORT),
+                ("chunk0", "round", 60.0),
+                ("go1", "round", _SHORT),
+                ("chunk1", "round", 60.0),
+            ],
+        )
+        self.aligned = False
+        self._step()
+        self.aligned = True
+        self.assertIn("vote:prepare:True", self._step(), "re-arms on the next DRAIN")
+
+    def test_survives_a_rank_local_disable_and_stops_when_the_shrink_changes(self):
+        self.aligned = True
+        self._step()
+        self.mgr.disable_rebalance("elastic EP scale-up is pending")
+        self.pending_size = None
+        self.assertEqual(self._step(), ["sync", "vote:go1:False"])
+        self.assertFalse(self.mgr._shrink_prestage_armed)
+
+    def test_takes_no_votes_and_never_holds_drain_when_off_or_not_needed(self):
+        for case in ("disabled", "covered"):
+            enabled = case != "disabled"
+            with (
+                self.subTest(case=case),
+                envs.SGLANG_ELASTIC_SHRINK_PRESTAGE.override(enabled),
+            ):
+                if case == "covered":
+                    self.metadata.physical_to_logical_map = torch.tensor(
+                        [[0, 1, 2, 3, 0, 1]]
+                    )
+                self.mgr = self._manager()
+                self.aligned = True
+                self.assertEqual(self._step(), [])
+                self.assertTrue(self.mgr.shrink_prestage_settled(self.now))
+
+    def test_drain_holds_until_this_drain_finishes_the_prestage(self):
+        since = self.now
+        self.assertFalse(self.mgr.shrink_prestage_settled(since))
+        self.aligned = True
+        self._step()
+        self.assertFalse(self.mgr.shrink_prestage_settled(since))
+        self.now += 0.1
+        self._step()
+        self.assertTrue(self.mgr.shrink_prestage_settled(since))
+        self.assertFalse(
+            self.mgr.shrink_prestage_settled(self.now + 1.0),
+            "a later DRAIN does not count an earlier prestage",
+        )
+
+    def test_drain_stops_holding_after_the_arm_stall_or_total_budget(self):
+        since, settled = self.now, self.mgr.shrink_prestage_settled
+        with (
+            envs.SGLANG_ELASTIC_SHRINK_PRESTAGE_ARM_S.override(1.0),
+            envs.SGLANG_ELASTIC_SHRINK_PRESTAGE_STALL_S.override(3.0),
+            envs.SGLANG_ELASTIC_SHRINK_PRESTAGE_MAX_S.override(10.0),
+        ):
+            for progress_at, now, expected, why in (
+                (None, 0.9, False, "an idle cohort, within the arm budget"),
+                (None, 1.1, True, "an idle cohort, past the arm budget"),
+                (0.5, 3.4, False, "armed, within the stall budget"),
+                (0.5, 3.6, True, "stalled"),
+                (9.0, 9.5, False, "progressing, within the total budget"),
+                (9.0, 10.5, True, "a trickle of progress, past the total budget"),
+            ):
+                if progress_at is not None:
+                    self.mgr._shrink_prestage_progress_at = since + progress_at
+                self.now = since + now
+                self.assertEqual(settled(since), expected, why)
+
+    def test_installs_the_rest_at_once_only_when_every_rank_sees_sparse_forwards(self):
+        self.metadata.physical_to_logical_map = torch.tensor([[0, 0, 1, 1, 2, 3]] * 4)
+        self.aligned = True
+        self._step()
+        self.now += 1.0
+        self.sparse_peers = 1
+        self.assertEqual(self._step(), self._chunk(1, 1), "one dense peer")
+        self.now += 1.0
+        self.sparse_peers = 2
+        self.assertEqual(
+            self._step(), self._chunk(2, 2) + ["update:[3]", "vote:chunk3:True"]
+        )
+        self.assertEqual(self.tallies, {"round_sparse1": 2, "round_sparse2": 3})
+        self.assertFalse(self.mgr._shrink_prestage_armed)
 
 
 if __name__ == "__main__":
