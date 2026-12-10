@@ -4251,10 +4251,6 @@ class KVCacheConfigurator:
         # (disagg / is_pd_decode / decode_pre_alloc_size are computed above,
         # where the ReplaySSM ring charge needs the pre-allocation rows.)
         if is_pd_decode:
-            from sglang.srt.mem_cache.allocation_sizing import (
-                get_mamba_tracking_slots,
-            )
-
             decode_slots_per_req = 1 + get_mamba_tracking_slots(
                 extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
                 overlap=not get_schedule().disable_overlap_schedule,
@@ -4376,11 +4372,37 @@ class KVCacheConfigurator:
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
             else:
                 per_slot = per_req + extra_per_slot
+                max_mamba_cache_size = int(
+                    (mamba_budget_bytes - fixed_state_bytes - per_slot) // per_slot
+                )
+                if (
+                    host_only_mamba_checkpoint()
+                    and get_schedule().max_running_requests is not None
+                ):
+                    # Host-only checkpoints store no radix states in GPU HBM;
+                    # cap device slots to live running requests + peak tracking
+                    # buffers (lazy=False so overlap decode boundaries keep room
+                    # for their in-flight second tracking slot) so unused GPU
+                    # HBM goes to the KV cache.
+                    if (
+                        get_memory().disable_radix_cache
+                        or get_exec().mamba.decode_state_free_radix
+                    ):
+                        slots_per_req = 1
+                    else:
+                        slots_per_req = 1 + get_mamba_tracking_slots(
+                            extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
+                            overlap=get_schedule().launches_before_result,
+                            lazy=False,
+                        )
+                    host_only_slots = (
+                        max(1, get_schedule().max_running_requests // self.attn_dp_size)
+                        * slots_per_req
+                    )
+                    max_mamba_cache_size = min(max_mamba_cache_size, host_only_slots)
                 get_context().override(
                     "mamba_pool.memory_budget",
-                    max_mamba_cache_size=int(
-                        (mamba_budget_bytes - fixed_state_bytes - per_slot) // per_slot
-                    ),
+                    max_mamba_cache_size=max_mamba_cache_size,
                 )
 
         # Validate: max_mamba_cache_size must be positive after memory allocation.

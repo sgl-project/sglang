@@ -130,6 +130,13 @@ class Memory(msgspec.Struct):
             resolvable=True,
         ),
     ] = 0
+    hicache_mamba_full_memory_ratio: A[
+        Optional[float],
+        "The ratio of host Mamba/linear-attention state memory to host full KV cache memory "
+        "(same mamba / full_kv convention as --mamba-full-memory-ratio). "
+        "Defaults to None (proportional to device pool sizes, or --mamba-full-memory-ratio under "
+        "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1). Setting this decouples host Mamba sizing from device Mamba sizing.",
+    ] = None
     hicache_host_memory_fraction: A[
         Optional[float],
         "Fraction of the available host memory, bounded by visible cgroup memory.max/memory.high or v1 memory limits (after a 10 GiB reserve) that the HiCache host pools of all ranks on this machine may use. Applies only when neither --hicache-ratio nor --hicache-size is set: the default ratio is then reduced until the pools fit. Lower it when several engines share a memory cgroup.",

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
@@ -167,6 +168,11 @@ def handle_hicache_ratio_default(server_args: Any):
     fraction = cfg.hicache_host_memory_fraction
     if fraction is not None and not 0 < fraction <= 1:
         raise ValueError("--hicache-host-memory-fraction must be in (0, 1].")
+    mamba_ratio = cfg.hicache_mamba_full_memory_ratio
+    if mamba_ratio is not None and not (math.isfinite(mamba_ratio) and mamba_ratio > 0):
+        raise ValueError(
+            "--hicache-mamba-full-memory-ratio must be a finite positive number."
+        )
     fields = {}
     if cfg.hicache_ratio is None and cfg.disaggregation_mode != "decode":
         fields["hicache_ratio"] = (

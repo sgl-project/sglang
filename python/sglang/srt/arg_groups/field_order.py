@@ -607,5 +607,6 @@ POSITIONAL_FIELD_ORDER = (
     "checkpoint_prepare_on_startup",
     "lm_head_vp_size",
     "enable_flashindexer",
+    "hicache_mamba_full_memory_ratio",
 )
 # fmt: on
