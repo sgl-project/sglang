@@ -1054,7 +1054,7 @@ class LogitsProcessor(nn.Module):
             # Prefill without input logprobs.
             last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
             if (
-                logits_metadata.forward_mode.is_draft_extend()
+                logits_metadata.forward_mode.is_draft_extend_v2()
                 and hidden_states.shape[0] == last_index.shape[0]
             ):
                 pruned_states = hidden_states

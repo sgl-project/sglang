@@ -2816,7 +2816,7 @@ def _compute_draft_extend_select_index(
         return None
 
     fm = forward_batch.forward_mode
-    if not (fm.is_draft_extend() or fm.is_draft_extend_v2()):
+    if not fm.is_draft_extend_v2():
         return None
 
     spec_info = forward_batch.spec_info
