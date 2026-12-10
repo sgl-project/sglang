@@ -11,7 +11,7 @@ from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 NUM_LAYERS = 45
 
@@ -87,6 +87,8 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
             kv_args.state_data_ptrs[2], self.target_dsa.tails + ["dTK0", "dTS0"]
         )
         self.assertEqual(kv_args.state_item_lens[2], [64] * 24)
+        # Set for every pool: a PP stage's MHA sender reads it to place V.
+        self.assertEqual(kv_args.hidden_kv_layers, NUM_LAYERS)
 
     def test_corrector_window_then_draft_ring_follow_the_storage(self):
         allocator = SimpleNamespace(

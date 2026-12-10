@@ -118,9 +118,21 @@ def set_request_reasoning_end_token_ids(
         type(token_id) is not int or token_id < 0 for token_id in token_ids
     ):
         raise ValueError("reasoning end token IDs must be non-empty integers")
+    _set_custom_param(
+        sampling_params, REQUEST_REASONING_END_TOKEN_IDS_KEY, list(token_ids)
+    )
+
+
+def _set_custom_param(sampling_params: Dict, key: str, value: CustomParamValue) -> None:
     custom_params = dict(sampling_params.get("custom_params") or {})
-    custom_params[REQUEST_REASONING_END_TOKEN_IDS_KEY] = list(token_ids)
+    custom_params[key] = value
     sampling_params["custom_params"] = custom_params
+
+
+def _get_request_flag(
+    custom_params: Optional[Dict[str, CustomParamValue]], key: str
+) -> bool:
+    return isinstance(custom_params, dict) and custom_params.get(key) is True
 
 
 # Private transport, like the reasoning terminator above: the request's grammar
@@ -131,19 +143,54 @@ REQUEST_REASONING_IN_GRAMMAR_KEY = "__sglang_reasoning_in_grammar"
 def get_request_reasoning_in_grammar(
     custom_params: Optional[Dict[str, CustomParamValue]],
 ) -> bool:
-    return (
-        isinstance(custom_params, dict)
-        and custom_params.get(REQUEST_REASONING_IN_GRAMMAR_KEY) is True
-    )
+    return _get_request_flag(custom_params, REQUEST_REASONING_IN_GRAMMAR_KEY)
 
 
 def set_request_reasoning_in_grammar(sampling_params: Dict, enabled: bool) -> None:
     """Mark a request whose grammar also describes the reasoning."""
-    if not enabled:
-        return
-    custom_params = dict(sampling_params.get("custom_params") or {})
-    custom_params[REQUEST_REASONING_IN_GRAMMAR_KEY] = True
-    sampling_params["custom_params"] = custom_params
+    if enabled:
+        _set_custom_param(sampling_params, REQUEST_REASONING_IN_GRAMMAR_KEY, True)
+
+
+# Private transport: the prompt ends inside a reasoning block, as a continued
+# assistant message can, so output continues the reasoning rather than opening it.
+REQUEST_REASONING_OPEN_KEY = "__sglang_reasoning_open"
+
+
+def get_request_reasoning_open(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> bool:
+    return _get_request_flag(custom_params, REQUEST_REASONING_OPEN_KEY)
+
+
+def set_request_reasoning_open(sampling_params: Dict, enabled: bool) -> None:
+    if enabled:
+        _set_custom_param(sampling_params, REQUEST_REASONING_OPEN_KEY, True)
+
+
+# Private transport: how the reasoning format's answer frame (see
+# ``sglang.srt.parser.answer_frame``) shapes this request's grammar. Unset, the
+# frame constrains the answer alone.
+REQUEST_ANSWER_FRAME_KEY = "__sglang_answer_frame"
+# The request offers tools, so the framed turn may end in tool calls instead.
+ANSWER_FRAME_ALLOWS_TOOLS = "allows_tools"
+# The chat template does not tell the model the requested format, which a frame
+# that constrains only the answer relies on, so the grammar is left unframed.
+ANSWER_FRAME_OFF = "off"
+
+
+def get_request_answer_frame(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> Optional[str]:
+    if not isinstance(custom_params, dict):
+        return None
+    mode = custom_params.get(REQUEST_ANSWER_FRAME_KEY)
+    return mode if mode in (ANSWER_FRAME_ALLOWS_TOOLS, ANSWER_FRAME_OFF) else None
+
+
+def set_request_answer_frame(sampling_params: Dict, mode: Optional[str]) -> None:
+    if mode is not None:
+        _set_custom_param(sampling_params, REQUEST_ANSWER_FRAME_KEY, mode)
 
 
 def validate_custom_params(custom_params: Any) -> None:

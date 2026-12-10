@@ -572,9 +572,8 @@ def check_state_wire(
             raise RuntimeError(
                 f"PD state entry mismatch: only the {role} server registers a "
                 f"DFLASH draft KV ring ({wire[-2:]}). Each server resolves the "
-                f"ring on its own: unset SGLANG_ENABLE_DFLASH_DRAFT_KV_RING on the "
-                f"{role} server, or set it to 1 on both and align the flags the "
-                "ring needs."
+                f"ring on its own: set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 on the "
+                f"{role} server, or align the flags that turn the ring on."
             )
     raise RuntimeError(
         f"PD state entry mismatch: prefill server registers {prefill_wire}, but "
@@ -809,6 +808,21 @@ class ReqToMetadataIdxAllocator:
 
 class CustomizedInfoError(ValueError):
     pass
+
+
+def encode_customized_info(customized_info: Optional[Dict[str, List[Any]]]) -> bytes:
+    """The bytes a request's ``customized_info`` takes in the metadata row."""
+    if customized_info is None:
+        return b""
+    try:
+        return msgspec.msgpack.encode(
+            customized_info,
+            enc_hook=lambda obj: enc_hook(
+                obj.detach().cpu() if isinstance(obj, torch.Tensor) else obj
+            ),
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CustomizedInfoError(f"Invalid customized_info: {exc}") from exc
 
 
 class MetadataBuffers:
@@ -1066,19 +1080,7 @@ class MetadataBuffers:
                     "capacity on both prefill and decode."
                 )
             return
-        try:
-            payload = (
-                b""
-                if req.customized_info is None
-                else msgspec.msgpack.encode(
-                    req.customized_info,
-                    enc_hook=lambda obj: enc_hook(
-                        obj.detach().cpu() if isinstance(obj, torch.Tensor) else obj
-                    ),
-                )
-            )
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise CustomizedInfoError(f"Invalid customized_info: {exc}") from exc
+        payload = encode_customized_info(req.customized_info)
         if len(payload) > self.output_customized_info.shape[1]:
             raise CustomizedInfoError(
                 f"customized_info payload ({len(payload)} bytes) exceeds "
@@ -1099,9 +1101,13 @@ class MetadataBuffers:
             )
         self.output_customized_info_len[idx, 0] = len(payload)
 
-    def set_buf(self, req: Req):
+    def set_buf(self, req: Req, first_output_id: Optional[int] = None):
+        # first_output_id: the sampled first token, for a send made before the
+        # request's result appends it to output_ids.
         self._set_customized_info(req)
-        self.output_ids[req.metadata_buffer_index][0] = req.output_ids[0]
+        self.output_ids[req.metadata_buffer_index][0] = (
+            req.output_ids[0] if first_output_id is None else first_output_id
+        )
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
         # (slots 7-15 remain spare). This avoids adding new RDMA buffers.
@@ -2130,9 +2136,9 @@ def setup_state_kv_args(
     kv_args.is_hybrid_mla_backend = (
         is_mla_backend(owner_view) and StateType.MAMBA in kv_args.state_types
     )
+    kv_args.hidden_kv_layers = total_kv_layers
     if isinstance(owner_view, NPUMLATokenToKVPool):
         kv_args.kv_buf_groups = 3 if owner_view.index_head_dim is not None else 2
-        kv_args.hidden_kv_layers = total_kv_layers
         kv_args.draft_kv_layers = (
             _token_kv_view(draft_token_to_kv_pool).layer_num
             if draft_token_to_kv_pool is not None
@@ -2247,7 +2253,7 @@ def is_unadmitted_reject(req: Req) -> bool:
 
     `req.is_retracted` catches the two re-entries that declare nothing:
     priority preemption and the pause/retract-all path both requeue through a
-    bare `_add_request_to_queue`. `release_req` always calls
+    bare `_add_request_to_queue`. `RequestRetirer.retract` always calls
     `reset_for_retract`, which sets it, and its clear sites all run downstream
     of these doors. The resource markers stay as a second line of defence --
     on their own they miss a `seqlen <= 1` preemption, whose KV is already
