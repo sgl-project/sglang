@@ -1076,17 +1076,16 @@ class ModelConfig:
                 or hasattr(self.hf_config, "audio_config")
             )
         )
-        has_dsv41_vision = (
-            self.hf_config.model_type == "deepseek_v41"
-            and self.hf_config.vision_n_layers > 0
-        )
+        from sglang.srt.configs.deepseek_v4 import has_dsv4_vision
+
+        has_dsv4_vision_enabled = has_dsv4_vision(self.hf_config)
         self.is_multimodal = (
             enable_multimodal
             and not self.is_lm_only
             and (
                 is_multimodal_model(self.hf_config.architectures)
                 or has_multimodal_subconfig
-                or has_dsv41_vision
+                or has_dsv4_vision_enabled
             )
         )
         self.is_audio_model = enable_multimodal and is_audio_model(
@@ -1105,7 +1104,7 @@ class ModelConfig:
             self.is_multimodal
             and getattr(self.hf_config, "vision_config", None) is not None
         )
-        if self.is_multimodal and has_dsv41_vision:
+        if self.is_multimodal and has_dsv4_vision_enabled:
             self.is_image_understandable_model = True
 
         # Models expose audio_config at different nesting levels:

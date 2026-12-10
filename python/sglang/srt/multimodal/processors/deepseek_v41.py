@@ -70,6 +70,15 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
         payload["dsv41_preprocess_backend"] = self.preprocess_backend
         return payload
 
+    @property
+    def _feature_device(self) -> torch.device:
+        device = str(getattr(self.server_args, "device", "") or "").split(":", 1)[0]
+        if device == "npu" and hasattr(torch, "npu") and torch.npu.is_available():
+            return torch.device("npu", self.server_args.base_gpu_id)
+        if device != "cpu" and torch.cuda.is_available():
+            return torch.device("cuda", self.server_args.base_gpu_id)
+        return torch.device("cpu")
+
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
     ):
@@ -117,7 +126,7 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
                     self.cpu_patchify, image, self.hf_config
                 )
             if self.keep_mm_features_on_device:
-                patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
+                patches = patches.to(self._feature_device)
             metadata = {"n_vit_h": h, "n_vit_w": w}
             if plan is not None:
                 metadata[GPU_PLAN_KEY] = plan
