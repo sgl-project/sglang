@@ -1836,6 +1836,10 @@ class MiniMaxM3Attention(nn.Module):
             if idx_v is not None:
                 idx_v = idx_v.reshape(idx_v.shape[0], 1, self.idx_head_dim)
             extra = _hip.sparse_attn_kwargs(self, forward_batch, q) if _is_hip else {}
+            precached = forward_batch.minimax_m3_precached_sparse_layers
+            if _is_cuda and precached is not None and self.attn.layer_id in precached:
+                # The merged store kernel already wrote K, V and index-K.
+                extra["save_kv_cache"] = False
             idx_o, attn_output = self.attn(
                 q, k, v, forward_batch, idx_q=idx_q, idx_k=idx_k, idx_v=idx_v, **extra
             )
