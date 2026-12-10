@@ -152,12 +152,14 @@ class AscendKVManager(MooncakeKVManager):
         dst_page_item_lens: List[Optional[int]],
         dst_dcp_size: int,
         draft_rows_collapsed: bool = False,
+        dst_attn_tp_size: Optional[int] = None,
     ) -> List[int]:
         if not self._uses_page_interleaved_dcp():
             return super().prepare_dcp_token_item_lens(
                 dst_page_item_lens,
                 dst_dcp_size,
                 draft_rows_collapsed=draft_rows_collapsed,
+                dst_attn_tp_size=dst_attn_tp_size,
             )
         if not self.is_hybrid_mla_backend or StateType.DSA in self.kv_args.state_types:
             self._get_dcp_remote_decode_layout()

@@ -496,6 +496,7 @@ class KVArgsRegisterInfo:
     requires_dcp_relayout: bool = False
     dcp_token_item_lens: Optional[List[int]] = None
     dcp_dst_region_indices: Optional[List[int]] = None
+    dcp_target_head_slices: Optional[List[Tuple[int, int, int, int, int]]] = None
     dst_draft_rows_dcp_collapsed: bool = False
     dst_num_slots: Optional[int] = None
     dst_state_item_lens: List[List[int]] = dataclasses.field(default_factory=list)
@@ -698,7 +699,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         self.register_buffer_to_engine()
 
-        self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get() and not (
+            self.disaggregation_mode == DisaggregationMode.DECODE and self.dcp_size > 1
+        )
         self._prepared_state_plans: Dict[str, _PreparedStatePlan] = {}
         self._state_layout_rejections: Dict[str, str] = {}
         self.enable_kv_packing = envs.SGLANG_ENABLE_NIXL_KV_PACKING.get()
@@ -1177,9 +1180,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         room_infos = self.transfer_infos.get(room, {})
         needs_staging = any(
             not tinfo.is_dummy
-            and tinfo.agent_name in self.decode_kv_args_table
-            and self.decode_kv_args_table[tinfo.agent_name].decode_tp_size
-            != self.attn_tp_size
+            and (peer_info := self.decode_kv_args_table.get(tinfo.agent_name))
+            is not None
+            and not peer_info.requires_dcp_relayout
+            and peer_info.decode_tp_size != self.attn_tp_size
             for tinfo in room_infos.values()
         )
         if not needs_staging:
@@ -1610,12 +1614,22 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         decode_only_spec_dec = n_dst > n_src
 
         if peer_info.requires_dcp_relayout:
-            dst_indices = resolve_dcp_dst_entry_indices(
-                self.kv_args.kv_layer_ids,
-                peer_info.dst_kv_layer_ids,
-                n_src,
-                n_dst,
-            )
+            if (
+                not (self.kv_args.kv_layer_ids or peer_info.dst_kv_layer_ids)
+                and not (self.is_mla_backend or self.is_hybrid_mla_backend)
+                and self.pp_size > 1
+            ):
+                _, _, dst_k, dst_v, _ = self.get_mha_kv_ptrs_with_pp(
+                    list(range(n_src)), list(range(n_dst))
+                )
+                dst_indices = list(dst_k) + list(dst_v)
+            else:
+                dst_indices = resolve_dcp_dst_entry_indices(
+                    self.kv_args.kv_layer_ids,
+                    peer_info.dst_kv_layer_ids,
+                    n_src,
+                    n_dst,
+                )
             peer_info.dcp_dst_region_indices = dst_indices
             dst_kv_mem_kinds = [peer_info.dst_kv_mem_kinds[j] for j in dst_indices]
             dst_kv_item_lens = [peer_info.dst_kv_item_lens[j] for j in dst_indices]
@@ -1628,7 +1642,39 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 dst_kv_item_lens,
                 peer_info.dst_dcp_size,
                 draft_rows_collapsed=peer_info.dst_draft_rows_dcp_collapsed,
+                dst_attn_tp_size=peer_info.decode_tp_size,
             )
+            num_target = n_src - self.kv_args.num_draft_entries
+            page_size = self.kv_args.page_size
+            if (
+                not (self.is_mla_backend or self.is_hybrid_mla_backend)
+                and num_target > 0
+            ):
+                dst_target_token_lens = [
+                    dst_kv_item_lens[i] // page_size for i in range(num_target)
+                ]
+                src_target_token_lens = peer_info.dcp_token_item_lens[:num_target]
+                if any(
+                    s != d for s, d in zip(src_target_token_lens, dst_target_token_lens)
+                ):
+                    peer_info.dcp_target_head_slices = [
+                        (
+                            *self.compute_dcp_kv_head_slice(
+                                dst_tp_rank=peer_info.decode_tp_rank,
+                                dst_attn_tp_size=peer_info.decode_tp_size,
+                                dst_dcp_size=peer_info.dst_dcp_size,
+                                src_token_bytes=src_w,
+                                dst_token_bytes=dst_w,
+                            ),
+                            src_w,
+                            dst_w,
+                        )
+                        for src_w, dst_w in zip(
+                            src_target_token_lens, dst_target_token_lens
+                        )
+                    ]
+                else:
+                    peer_info.dcp_target_head_slices = None
             return
 
         if (
@@ -1871,6 +1917,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         #      or staging hard-failed for this chunk)
                         use_staging = (
                             self.enable_staging
+                            and not is_dcp_transfer
                             and staging_strategy is not None
                             and not self.is_mla_backend
                             and not self.is_hybrid_mla_backend
@@ -1902,7 +1949,28 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
                         if kv_handles is None:
                             if is_dcp_transfer:
-                                dcp_reqs.append(req)
+                                is_kv_peer = (
+                                    self.is_mla_backend
+                                    or self.is_hybrid_mla_backend
+                                    or self._is_dcp_kv_peer(
+                                        dst_attn_tp_size=decode_tp_size,
+                                        dst_dcp_size=dst_info.dst_dcp_size,
+                                    )
+                                )
+                                is_draft_peer = (
+                                    self.kv_args.num_draft_entries > 0
+                                    and (
+                                        self.is_mla_backend
+                                        or self.is_hybrid_mla_backend
+                                        or decode_tp_size is None
+                                        or self._is_dcp_draft_peer(
+                                            dst_tp_rank=dst_info.decode_tp_rank,
+                                            dst_attn_tp_size=decode_tp_size,
+                                        )
+                                    )
+                                )
+                                if is_kv_peer or is_draft_peer:
+                                    dcp_reqs.append(req)
                             elif (
                                 self.is_mla_backend
                                 or self.is_hybrid_mla_backend
@@ -1991,7 +2059,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         ):
                             # KV pages only; the peer sends state and aux.
                             continue
-                        if kv_chunk.state_indices:
+                        is_dcp_state_peer = (
+                            not dst_info.requires_dcp_relayout
+                            or self.is_mla_backend
+                            or self.is_hybrid_mla_backend
+                            or self._is_dcp_state_peer(
+                                dst_tp_rank=dst_info.decode_tp_rank,
+                                dst_attn_tp_size=decode_tp_size,
+                            )
+                        )
+                        if kv_chunk.state_indices and is_dcp_state_peer:
                             state_xfer_handles = self.maybe_send_extra(
                                 req.agent_name,
                                 kv_chunk.state_indices,
@@ -2505,11 +2582,24 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     num_kv_tokens=num_kv_tokens,
                     draft_rows_collapsed=dst_info.dst_draft_rows_dcp_collapsed,
                 )
-                packed_src = self._pack_dcp_rank_once(
-                    pack_buffer,
-                    dst_info,
-                    plan.target_src_token_indices,
-                    packed_source_by_dcp_rank,
+                send_target = (
+                    self.is_mla_backend
+                    or self.is_hybrid_mla_backend
+                    or dst_info.decode_tp_size is None
+                    or self._is_dcp_kv_peer(
+                        dst_attn_tp_size=dst_info.decode_tp_size,
+                        dst_dcp_size=dst_info.dst_dcp_size,
+                    )
+                )
+                packed_src = (
+                    self._pack_dcp_rank_once(
+                        pack_buffer,
+                        dst_info,
+                        plan.target_src_token_indices,
+                        packed_source_by_dcp_rank,
+                    )
+                    if send_target
+                    else None
                 )
                 handles.extend(
                     self.send_kvcache_dcp(
@@ -2532,16 +2622,30 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         src_token_indices,
         packed_source_by_dcp_rank,
     ):
-        """Pack one source region per DCP rank for the current window.
+        """Pack one source region per DCP rank (and head slice, for non-MLA) for
+        the current window.
 
-        Note(kpham-sgl): TP ranks may share a DCP rank (`tp_rank % dcp_size`),
-        so they reuse one packed source while sending to distinct destination GPUs.
+        Note(kpham-sgl): TP ranks may share a DCP rank (`tp_rank % dcp_size`) and
+        head slice, so they reuse one packed source while sending to distinct
+        destination GPUs.
         """
+        head_slices = getattr(dst_info, "dcp_target_head_slices", None)
         rank = dst_info.dst_dcp_rank
-        if rank in packed_source_by_dcp_rank:
-            return packed_source_by_dcp_rank[rank]
+        if head_slices is None:
+            cache_key = rank
+        else:
+            # Expand (copy_bytes < dst_token_bytes) cannot pack contiguous dst rows.
+            if any(
+                dst_off != 0 or copy_w != dst_w
+                for _, dst_off, copy_w, _, dst_w in head_slices
+            ):
+                return None
+            cache_key = (rank, tuple(src_off for src_off, _, _, _, _ in head_slices))
+
+        if cache_key in packed_source_by_dcp_rank:
+            return packed_source_by_dcp_rank[cache_key]
         if pack_buffer is None or src_token_indices.size == 0:
-            packed_source_by_dcp_rank[rank] = None
+            packed_source_by_dcp_rank[cache_key] = None
             return None
 
         from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
@@ -2550,15 +2654,48 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         assert token_item_lens is not None
         num_target = len(self.kv_args.kv_data_ptrs) - self.kv_args.num_draft_entries
         rank_stride = pack_buffer.get_size() // dst_info.dst_dcp_size
-        packed_source_by_dcp_rank[rank] = try_pack_dcp_src(
+        if head_slices is None:
+            packed_source_by_dcp_rank[cache_key] = try_pack_dcp_src(
+                pack_buffer=pack_buffer,
+                kv_data_ptrs=self.kv_args.kv_data_ptrs[:num_target],
+                src_token_indices=src_token_indices,
+                token_item_lens=token_item_lens[:num_target],
+                pack_offset_bytes=rank * rank_stride,
+                pack_capacity_bytes=rank_stride,
+            )
+            return packed_source_by_dcp_rank[cache_key]
+
+        ratios = {
+            src_w // copy_w
+            for _, _, copy_w, src_w, _ in head_slices
+            if copy_w > 0 and src_w % copy_w == 0
+        }
+        slice_indices = {
+            src_off // copy_w
+            for src_off, _, copy_w, _, _ in head_slices
+            if copy_w > 0 and src_off % copy_w == 0
+        }
+        if len(ratios) != 1 or len(slice_indices) != 1:
+            packed_source_by_dcp_rank[cache_key] = None
+            return None
+        num_slices = ratios.pop()
+        slice_idx = slice_indices.pop()
+        slice_stride = rank_stride // num_slices
+        packed_source_by_dcp_rank[cache_key] = try_pack_dcp_src(
             pack_buffer=pack_buffer,
-            kv_data_ptrs=self.kv_args.kv_data_ptrs[:num_target],
+            kv_data_ptrs=[
+                ptr + src_off
+                for ptr, (src_off, _, _, _, _) in zip(
+                    self.kv_args.kv_data_ptrs[:num_target], head_slices
+                )
+            ],
             src_token_indices=src_token_indices,
-            token_item_lens=token_item_lens[:num_target],
-            pack_offset_bytes=rank * rank_stride,
-            pack_capacity_bytes=rank_stride,
+            token_item_lens=[copy_w for _, _, copy_w, _, _ in head_slices],
+            src_token_item_lens=[src_w for _, _, _, src_w, _ in head_slices],
+            pack_offset_bytes=rank * rank_stride + slice_idx * slice_stride,
+            pack_capacity_bytes=slice_stride,
         )
-        return packed_source_by_dcp_rank[rank]
+        return packed_source_by_dcp_rank[cache_key]
 
     def send_kvcache_dcp(
         self,
@@ -2582,28 +2719,90 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         peer_kv_keys = self._peers[peer_name].keys.kv
         dst_keys = [peer_kv_keys[j] for j in dst_info.dcp_dst_region_indices]
 
-        handles = []
-        if plan.target_src_token_indices.size:
-            sources = [(key, 0) for key in src_keys[:num_target]]
-            src_token_indices = plan.target_src_token_indices
-            if packed_src is not None:
-                packed_ptrs, src_token_indices = packed_src
-                sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
-            handles += _require_posted(
-                self._transfer_copies(
-                    peer_name,
-                    _dcp_entry_copies(
-                        sources=sources,
-                        dst_keys=dst_keys[:num_target],
-                        token_bytes=token_item_lens[:num_target],
-                        src_token_indices=src_token_indices,
-                        dst_token_indices=plan.target_dst_token_indices,
-                    ),
-                ),
-                create_msg="KVSender failed to create transfer",
-                post_msg="KVSender failed to post transfer",
+        head_slices = getattr(dst_info, "dcp_target_head_slices", None)
+        send_target = (
+            self.is_mla_backend
+            or self.is_hybrid_mla_backend
+            or dst_info.decode_tp_size is None
+            or self._is_dcp_kv_peer(
+                dst_attn_tp_size=dst_info.decode_tp_size,
+                dst_dcp_size=dst_info.dst_dcp_size,
             )
-        if num_draft > 0 and plan.draft_src_token_indices.size:
+        )
+        handles = []
+        if send_target and plan.target_src_token_indices.size:
+            if head_slices is None or packed_src is not None:
+                sources = [(key, 0) for key in src_keys[:num_target]]
+                src_token_indices = plan.target_src_token_indices
+                copy_token_bytes = (
+                    [copy_w for _, _, copy_w, _, _ in head_slices]
+                    if head_slices is not None
+                    else token_item_lens[:num_target]
+                )
+                if packed_src is not None:
+                    packed_ptrs, src_token_indices = packed_src
+                    sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
+                handles += _require_posted(
+                    self._transfer_copies(
+                        peer_name,
+                        _dcp_entry_copies(
+                            sources=sources,
+                            dst_keys=dst_keys[:num_target],
+                            token_bytes=copy_token_bytes,
+                            src_token_indices=src_token_indices,
+                            dst_token_indices=plan.target_dst_token_indices,
+                        ),
+                    ),
+                    create_msg="KVSender failed to create transfer",
+                    post_msg="KVSender failed to post transfer",
+                )
+            else:
+                src_idx = plan.target_src_token_indices
+                dst_idx = plan.target_dst_token_indices
+                sliced_copies = []
+                for entry, (src_off, dst_off, copy_w, src_w, dst_w) in enumerate(
+                    head_slices
+                ):
+                    ranges = np.empty((src_idx.size, 3), dtype=np.uint64)
+                    ranges[:, 0] = src_off + src_idx * src_w
+                    ranges[:, 1] = dst_off + dst_idx * dst_w
+                    ranges[:, 2] = copy_w
+                    sliced_copies.append(
+                        Copy(
+                            src=src_keys[entry],
+                            dst=dst_keys[entry],
+                            ranges=ranges,
+                        )
+                    )
+                handles += _require_posted(
+                    self._transfer_copies(peer_name, sliced_copies),
+                    create_msg="KVSender failed to create transfer",
+                    post_msg="KVSender failed to post transfer",
+                )
+        send_draft = (
+            num_draft > 0
+            and plan.draft_src_token_indices.size > 0
+            and (
+                self.is_mla_backend
+                or self.is_hybrid_mla_backend
+                or dst_info.decode_tp_size is None
+                or self._is_dcp_draft_peer(
+                    dst_tp_rank=dst_info.decode_tp_rank,
+                    dst_attn_tp_size=dst_info.decode_tp_size,
+                )
+            )
+        )
+        if send_draft:
+            if (
+                not self.is_mla_backend
+                and not self.is_hybrid_mla_backend
+                and dst_info.decode_tp_size not in (None, self.attn_tp_size)
+            ):
+                raise RuntimeError(
+                    "Non-MLA PD DCP draft KV transfer over NIXL requires matching "
+                    f"attention TP sizes (prefill={self.attn_tp_size}, "
+                    f"decode={dst_info.decode_tp_size})"
+                )
             handles += _require_posted(
                 self._transfer_copies(
                     peer_name,
@@ -3176,9 +3375,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     ) -> List[Handle]:
         """Transfer Mamba states via RDMA."""
         assert len(prefill_state_indices) == 1, "Mamba should have single state index"
-        assert len(dst_state_indices) == len(prefill_state_indices), (
-            "State indices count mismatch between Prefill and Decode"
-        )
+        assert len(dst_state_indices) == len(
+            prefill_state_indices
+        ), "State indices count mismatch between Prefill and Decode"
 
         copies = []
         pairs = build_transfer_entry_pairs(
@@ -3831,9 +4030,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if self._handle_abort_notification(waiting_req_bytes):
                     continue
 
-                assert waiting_req_bytes[0] == GUARD, (
-                    f"First message should be {GUARD}. Foreign traffic?"
-                )
+                assert (
+                    waiting_req_bytes[0] == GUARD
+                ), f"First message should be {GUARD}. Foreign traffic?"
                 waiting_req_bytes = waiting_req_bytes[1:]
                 room = waiting_req_bytes[0].decode("ascii")
                 agent_name = waiting_req_bytes[3].decode("ascii")

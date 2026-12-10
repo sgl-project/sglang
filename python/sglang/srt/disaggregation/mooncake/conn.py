@@ -291,7 +291,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # in hv1, whose messages name the rank by that address.
         self._peer_sessions: Dict[Tuple[str, int], str] = {}
         self.register_buffer_to_engine()
-        self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get() and not (
+            self.disaggregation_mode == DisaggregationMode.DECODE and self.dcp_size > 1
+        )
         self.draft_kv_tensors = None
         self._draft_head_packer = None
         self._draft_head_packer_lock = threading.Lock()
@@ -669,9 +671,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         room_infos = self.transfer_infos.get(room, {})
         needs_staging = any(
             not tinfo.is_dummy
-            and self.decode_kv_args_table.get(tinfo.mooncake_session_id) is not None
-            and self.decode_kv_args_table[tinfo.mooncake_session_id].dst_attn_tp_size
-            != self.attn_tp_size
+            and (peer_info := self.decode_kv_args_table.get(tinfo.mooncake_session_id))
+            is not None
+            and not peer_info.requires_dcp_relayout
+            and peer_info.dst_attn_tp_size != self.attn_tp_size
             for tinfo in room_infos.values()
         )
         if not needs_staging:
@@ -1744,6 +1747,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_entries = list(dst_indices)
             if dst_kv_item_lens:
                 dst_kv_item_lens = [dst_kv_item_lens[j] for j in dst_indices]
+        elif (
+            not (self.is_mla_backend or self.is_hybrid_mla_backend)
+            and getattr(self, "pp_size", 1) > 1
+        ):
+            src_k, src_v, dst_k, dst_v, _ = self.get_mha_kv_ptrs_with_pp(
+                list(range(len(self.kv_args.kv_data_ptrs))),
+                list(range(len(dst_kv_ptrs))),
+            )
+            src_entries = list(src_k) + list(src_v)
+            dst_entries = list(dst_k) + list(dst_v)
+            if dst_kv_item_lens:
+                _, _, dst_k_lens, dst_v_lens, _ = self.get_mha_kv_ptrs_with_pp(
+                    self.kv_args.kv_item_lens, dst_kv_item_lens
+                )
+                dst_kv_item_lens = list(dst_k_lens) + list(dst_v_lens)
         else:
             src_entries, dst_entries, _ = self.get_mla_kv_ptrs_with_pp(
                 list(range(len(self.kv_args.kv_data_ptrs))),
@@ -1774,14 +1792,32 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if plan.empty():
             return 0
 
-        entry_copies = self._dcp_target_copies(
-            plan=plan,
-            pack_buffer=pack_buffer,
-            src_ptrs=src_kv_ptrs[:num_target],
-            token_bytes=dcp_token_item_lens[:num_target],
-            src_keys=src_keys[:num_target],
-            dst_keys=dst_keys[:num_target],
+        send_target = (
+            self.is_mla_backend
+            or self.is_hybrid_mla_backend
+            or dst_attn_tp_size is None
+            or self._is_dcp_kv_peer(
+                dst_attn_tp_size=dst_attn_tp_size,
+                dst_dcp_size=dst_dcp_size,
+            )
         )
+        if send_target:
+            entry_copies, target_slices, target_packed_bytes = self._dcp_target_copies(
+                plan=plan,
+                pack_buffer=pack_buffer,
+                src_ptrs=src_kv_ptrs[:num_target],
+                token_bytes=dcp_token_item_lens[:num_target],
+                src_keys=src_keys[:num_target],
+                dst_keys=dst_keys[:num_target],
+                dst_kv_item_lens=(
+                    dst_kv_item_lens[:num_target] if dst_kv_item_lens else None
+                ),
+                dst_dcp_size=dst_dcp_size,
+                dst_tp_rank=dst_tp_rank,
+                dst_attn_tp_size=dst_attn_tp_size,
+            )
+        else:
+            entry_copies, target_slices, target_packed_bytes = [], [], 0
         if dsa_index_k is not None and plan.target_src_token_indices.size:
             entry_copies += self._dsa_index_k_dcp_copies(
                 dsa_index_k,
@@ -1789,14 +1825,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 plan.target_dst_token_indices,
                 pack_buffer,
                 pack_offset_bytes=(
-                    plan.target_src_token_indices.size
-                    * sum(dcp_token_item_lens[:num_target])
+                    target_packed_bytes
                     + plan.draft_src_token_indices.size
                     * sum(dcp_token_item_lens[num_target:])
                 ),
             )
         draft_slices: List[_DcpDraftSlice] = []
-        if num_draft > 0 and plan.draft_src_token_indices.size:
+        send_draft = (
+            num_draft > 0
+            and plan.draft_src_token_indices.size > 0
+            and (
+                self.is_mla_backend
+                or self.is_hybrid_mla_backend
+                or dst_attn_tp_size is None
+                or self._is_dcp_draft_peer(
+                    dst_tp_rank=dst_tp_rank,
+                    dst_attn_tp_size=dst_attn_tp_size,
+                )
+            )
+        )
+        if send_draft:
             draft_copies, draft_slices = self._dcp_draft_plan(
                 plan=plan,
                 draft_entries=range(num_target, num_target + num_draft),
@@ -1822,8 +1870,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     slices=to_pack,
                     src_ptrs=src_kv_ptrs,
                     dst_keys=dst_keys,
-                    pack_offset_bytes=plan.target_src_token_indices.size
-                    * sum(dcp_token_item_lens[:num_target]),
+                    pack_offset_bytes=target_packed_bytes,
                 )
                 if packed:
                     entry_copies += packed
@@ -1831,19 +1878,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         s for s in draft_slices if s.src_token_bytes < s.dst_token_bytes
                     ]
 
-        def send_draft_slices(slices: List[_DcpDraftSlice]) -> int:
+        def send_token_slices(
+            slices: List[_DcpDraftSlice],
+            src_indices: npt.NDArray[np.int64],
+            dst_indices: npt.NDArray[np.int64],
+        ) -> int:
             batch_size = self.max_transfer_batch_indices
             if batch_size <= 0:
                 batch_size = 4096
-            for start in range(0, plan.draft_src_token_indices.size, batch_size):
+            for start in range(0, src_indices.size, batch_size):
                 copies = _dcp_draft_slice_copies(
                     slices,
-                    src_indices=plan.draft_src_token_indices[
-                        start : start + batch_size
-                    ],
-                    dst_indices=plan.draft_dst_token_indices[
-                        start : start + batch_size
-                    ],
+                    src_indices=src_indices[start : start + batch_size],
+                    dst_indices=dst_indices[start : start + batch_size],
                     src_keys=src_keys,
                     dst_keys=dst_keys,
                 )
@@ -1860,7 +1907,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 for c in entry_copies
             ]
             futures.extend(
-                executor.submit(send_draft_slices, [s]) for s in draft_slices
+                executor.submit(
+                    send_token_slices,
+                    [s],
+                    plan.target_src_token_indices,
+                    plan.target_dst_token_indices,
+                )
+                for s in target_slices
+            )
+            futures.extend(
+                executor.submit(
+                    send_token_slices,
+                    [s],
+                    plan.draft_src_token_indices,
+                    plan.draft_dst_token_indices,
+                )
+                for s in draft_slices
             )
             try:
                 return self._await_transfer_futures(futures)
@@ -1868,12 +1930,30 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if pack_buffer is not None:
                     concurrent.futures.wait(futures)
 
-        ret = self._transfer_copies(
-            mooncake_session_id, [c.to_copy() for c in entry_copies]
+        ret = (
+            self._transfer_copies(
+                mooncake_session_id, [c.to_copy() for c in entry_copies]
+            )
+            if entry_copies
+            else 0
         )
-        if ret != 0 or not draft_slices:
+        if ret != 0:
             return ret
-        return send_draft_slices(draft_slices)
+        if target_slices:
+            ret = send_token_slices(
+                target_slices,
+                plan.target_src_token_indices,
+                plan.target_dst_token_indices,
+            )
+            if ret != 0:
+                return ret
+        if not draft_slices:
+            return 0
+        return send_token_slices(
+            draft_slices,
+            plan.draft_src_token_indices,
+            plan.draft_dst_token_indices,
+        )
 
     def _dcp_pack_sources(
         self, pack_buffer, packed_ptrs: Sequence[int]
@@ -1892,40 +1972,148 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         token_bytes: Sequence[int],
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
-    ) -> List[_DcpEntryCopy]:
-        """Copies of the target entries, read from the pack buffer when they fit."""
+        dst_kv_item_lens: Optional[Sequence[int]] = None,
+        dst_dcp_size: int = 1,
+        dst_tp_rank: int = 0,
+        dst_attn_tp_size: Optional[int] = None,
+    ) -> Tuple[List[_DcpEntryCopy], List[_DcpDraftSlice], int]:
+        """Copies of the target entries, read from the pack buffer when they fit.
+
+        For non-MLA models with heterogeneous KV TP (``kv_tp_P != kv_tp_D``):
+        - Shrink (``copy_bytes == dst_token_bytes < src_token_bytes``) packs the
+          selected head slice via ``try_pack_dcp_src`` into contiguous RDMA blocks,
+          falling back to per-token sliced copies if no pack buffer is available.
+        - Expand (``copy_bytes < dst_token_bytes``) writes each prefill rank's
+          head slice at ``dst_offset`` via per-token sliced copies.
+        """
         src_token_indices = plan.target_src_token_indices
         if not src_token_indices.size:
-            return []
-        sources = [(key, 0) for key in src_keys]
-        if pack_buffer is not None:
-            from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
+            return [], [], 0
 
-            packed = try_pack_dcp_src(
-                pack_buffer=pack_buffer,
-                kv_data_ptrs=src_ptrs,
-                src_token_indices=src_token_indices,
-                token_item_lens=token_bytes,
+        page_size = self.kv_args.page_size
+        dst_token_bytes = (
+            [item_len // page_size for item_len in dst_kv_item_lens]
+            if dst_kv_item_lens
+            else list(token_bytes)
+        )
+        slices = [
+            self.compute_dcp_kv_head_slice(
+                dst_tp_rank=dst_tp_rank,
+                dst_attn_tp_size=dst_attn_tp_size,
+                dst_dcp_size=dst_dcp_size,
+                src_token_bytes=src_w,
+                dst_token_bytes=dst_w,
             )
-            if packed is not None:
-                packed_ptrs, src_token_indices = packed
-                sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
-        units = group_units(
-            *group_concurrent_contiguous(
-                src_token_indices, plan.target_dst_token_indices
+            for src_w, dst_w in zip(token_bytes, dst_token_bytes)
+        ]
+        all_full_width = all(
+            src_off == 0 and dst_off == 0 and copy_w == src_w == dst_w
+            for (src_off, dst_off, copy_w), src_w, dst_w in zip(
+                slices, token_bytes, dst_token_bytes
             )
         )
-        return [
-            _DcpEntryCopy(
-                src=src,
-                src_offset=src_offset,
-                dst=dst,
-                dst_offset=0,
-                token_bytes=width,
-                units=units,
+        all_full_dst = all(
+            dst_off == 0 and copy_w == dst_w
+            for (_, dst_off, copy_w), dst_w in zip(slices, dst_token_bytes)
+        )
+
+        if all_full_width:
+            sources = [(key, 0) for key in src_keys]
+            packed_bytes = 0
+            if pack_buffer is not None:
+                from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
+
+                packed = try_pack_dcp_src(
+                    pack_buffer=pack_buffer,
+                    kv_data_ptrs=src_ptrs,
+                    src_token_indices=src_token_indices,
+                    token_item_lens=token_bytes,
+                )
+                if packed is not None:
+                    packed_ptrs, src_token_indices = packed
+                    sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
+                    packed_bytes = int(plan.target_src_token_indices.size) * sum(
+                        token_bytes
+                    )
+            units = group_units(
+                *group_concurrent_contiguous(
+                    src_token_indices, plan.target_dst_token_indices
+                )
             )
-            for (src, src_offset), dst, width in zip(sources, dst_keys, token_bytes)
+            return (
+                [
+                    _DcpEntryCopy(
+                        src=src,
+                        src_offset=src_offset,
+                        dst=dst,
+                        dst_offset=0,
+                        token_bytes=width,
+                        units=units,
+                    )
+                    for (src, src_offset), dst, width in zip(
+                        sources, dst_keys, token_bytes
+                    )
+                ],
+                [],
+                packed_bytes,
+            )
+
+        if all_full_dst and pack_buffer is not None:
+            from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
+
+            copy_widths = [copy_w for _, _, copy_w in slices]
+            packed = try_pack_dcp_src(
+                pack_buffer=pack_buffer,
+                kv_data_ptrs=[
+                    ptr + src_off for ptr, (src_off, _, _) in zip(src_ptrs, slices)
+                ],
+                src_token_indices=src_token_indices,
+                token_item_lens=copy_widths,
+                src_token_item_lens=token_bytes,
+            )
+            if packed is not None:
+                packed_ptrs, packed_indices = packed
+                sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
+                units = group_units(
+                    *group_concurrent_contiguous(
+                        packed_indices, plan.target_dst_token_indices
+                    )
+                )
+                packed_bytes = int(plan.target_src_token_indices.size) * sum(
+                    copy_widths
+                )
+                return (
+                    [
+                        _DcpEntryCopy(
+                            src=src,
+                            src_offset=src_offset,
+                            dst=dst,
+                            dst_offset=0,
+                            token_bytes=width,
+                            units=units,
+                        )
+                        for (src, src_offset), dst, width in zip(
+                            sources, dst_keys, copy_widths
+                        )
+                    ],
+                    [],
+                    packed_bytes,
+                )
+
+        target_slices = [
+            _DcpDraftSlice(
+                entry=entry,
+                src_offset=src_off,
+                dst_offset=dst_off,
+                src_token_bytes=src_w,
+                dst_token_bytes=dst_w,
+                copy_bytes=copy_w,
+            )
+            for entry, ((src_off, dst_off, copy_w), src_w, dst_w) in enumerate(
+                zip(slices, token_bytes, dst_token_bytes)
+            )
         ]
+        return [], target_slices, 0
 
     def _dcp_draft_plan(
         self,
@@ -3382,41 +3570,62 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 raise ValueError(
                                     "PD DCP transfer requires num_kv_tokens"
                                 )
-                            decode_prefix_len = req.decode_prefix_len or 0
-                            windows = dcp_pack_windows(
-                                kv_chunk.index_slice.start or 0,
-                                kv_chunk.num_kv_tokens,
-                                page_size=self.kv_args.page_size,
-                                max_tokens=self._dcp_pack_max_tokens,
-                            )
-                            # Synchronous: the pack buffer is free for the next window.
-                            for pages, src_page_offset, num_kv_tokens in windows:
-                                ret = self.send_kvcache_dcp(
-                                    req.mooncake_session_id,
-                                    kv_chunk.prefill_kv_indices[pages],
-                                    target_rank_registration_info.dst_kv_ptrs,
-                                    chunked_dst_kv_indice,
-                                    dcp_token_item_lens=dcp_token_item_lens,
+                            is_dcp_kv_peer = (
+                                self.is_mla_backend
+                                or self.is_hybrid_mla_backend
+                                or self._is_dcp_kv_peer(
+                                    dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                                     dst_dcp_size=target_rank_registration_info.dst_dcp_size,
-                                    dst_dcp_rank=target_rank_registration_info.dst_dcp_rank,
-                                    src_page_offset=src_page_offset,
-                                    decode_prefix_len=decode_prefix_len,
-                                    num_kv_tokens=num_kv_tokens,
-                                    executor=executor,
-                                    dst_layer_ids=(
-                                        target_rank_registration_info.dst_kv_layer_ids
-                                    ),
-                                    pack_buffer=pack_buffer,
-                                    dst_kv_item_lens=target_rank_registration_info.dst_kv_item_lens,
-                                    draft_rows_collapsed=target_rank_registration_info.dst_draft_rows_dcp_collapsed,
+                                )
+                            )
+                            is_dcp_draft_peer = self.kv_args.num_draft_entries > 0 and (
+                                self.is_mla_backend
+                                or self.is_hybrid_mla_backend
+                                or target_rank_registration_info.dst_attn_tp_size
+                                is None
+                                or self._is_dcp_draft_peer(
                                     dst_tp_rank=target_rank_registration_info.dst_tp_rank,
                                     dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
-                                    dsa_index_k=self.dsa_index_k_dcp_entries(
-                                        target_rank_registration_info
-                                    ),
                                 )
-                                if ret != 0:
-                                    break
+                            )
+                            if not is_dcp_kv_peer and not is_dcp_draft_peer:
+                                ret = 0
+                            else:
+                                decode_prefix_len = req.decode_prefix_len or 0
+                                windows = dcp_pack_windows(
+                                    kv_chunk.index_slice.start or 0,
+                                    kv_chunk.num_kv_tokens,
+                                    page_size=self.kv_args.page_size,
+                                    max_tokens=self._dcp_pack_max_tokens,
+                                )
+                                # Synchronous: the pack buffer is free for the next window.
+                                for pages, src_page_offset, num_kv_tokens in windows:
+                                    ret = self.send_kvcache_dcp(
+                                        req.mooncake_session_id,
+                                        kv_chunk.prefill_kv_indices[pages],
+                                        target_rank_registration_info.dst_kv_ptrs,
+                                        chunked_dst_kv_indice,
+                                        dcp_token_item_lens=dcp_token_item_lens,
+                                        dst_dcp_size=target_rank_registration_info.dst_dcp_size,
+                                        dst_dcp_rank=target_rank_registration_info.dst_dcp_rank,
+                                        src_page_offset=src_page_offset,
+                                        decode_prefix_len=decode_prefix_len,
+                                        num_kv_tokens=num_kv_tokens,
+                                        executor=executor,
+                                        dst_layer_ids=(
+                                            target_rank_registration_info.dst_kv_layer_ids
+                                        ),
+                                        pack_buffer=pack_buffer,
+                                        dst_kv_item_lens=target_rank_registration_info.dst_kv_item_lens,
+                                        draft_rows_collapsed=target_rank_registration_info.dst_draft_rows_dcp_collapsed,
+                                        dst_tp_rank=target_rank_registration_info.dst_tp_rank,
+                                        dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                                        dsa_index_k=self.dsa_index_k_dcp_entries(
+                                            target_rank_registration_info
+                                        ),
+                                    )
+                                    if ret != 0:
+                                        break
                         elif (
                             self.is_mla_backend
                             or self.is_hybrid_mla_backend
@@ -3521,10 +3730,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     target_rank_registration_info.dst_tp_rank
                                 )
                             )
+                            is_dcp_state_peer = (
+                                not is_dcp_transfer
+                                or self.is_mla_backend
+                                or self.is_hybrid_mla_backend
+                                or self._is_dcp_state_peer(
+                                    dst_tp_rank=target_rank_registration_info.dst_tp_rank,
+                                    dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                                )
+                            )
                             if (
                                 kv_chunk.state_indices
                                 and not skip_state
                                 and is_request_peer
+                                and is_dcp_state_peer
                             ):
                                 state_rc = self.maybe_send_extra(
                                     req,
@@ -3889,6 +4108,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 dst_item_lens,
                 decode_kv_args.dst_dcp_size,
                 draft_rows_collapsed=decode_kv_args.dst_draft_rows_dcp_collapsed,
+                dst_attn_tp_size=decode_kv_args.dst_attn_tp_size,
             )
             self._init_dcp_pack_buffers_once(
                 decode_kv_args.dst_dcp_size, include_draft=True
