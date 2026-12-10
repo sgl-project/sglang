@@ -6921,6 +6921,7 @@ class Scheduler(
                 not get_schedule().launches_before_result
                 or self._pending_results(ignore_idle_batches) == 0
             )
+            and (not use_mlx() or not getattr(self, "result_queue", None))
             and self._pp_microbatches_drained()
         )
 
@@ -7141,6 +7142,8 @@ class Scheduler(
             self.grammar_manager.clear()
             self.metrics_reporter.reset_metrics()
 
+            if hasattr(self.tp_worker, "clear_cache_pool"):
+                self.tp_worker.clear_cache_pool()
             if self.draft_worker:
                 self.draft_worker.clear_cache_pool()
 
