@@ -145,15 +145,20 @@ def _configure_rocm_fp8_wo_a_gemm(model_config: Any, download_dir: str | None) -
 
 
 def _configure_hip_dsa_topk_v2(hf_config: Any) -> None:
-    from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
+    from sglang.srt.configs.model_config import (
+        get_dsa_index_kpool,
+        is_deepseek_dsa,
+        is_kimi_k31,
+    )
 
     if envs.SGLANG_OPT_USE_TOPK_V2.is_set():
         return
     # Prefer HIP top-k by default while honoring an explicit selection.
-    # gfx950 k-pool indexers take the top-k v2 kernel.
+    # gfx950 k-pool indexers and Kimi-K3.1 take the top-k v2 kernel.
     if is_deepseek_dsa(hf_config):
         envs.SGLANG_OPT_USE_TOPK_V2.set(
-            get_platform().is_gfx95 and get_dsa_index_kpool(hf_config) > 1
+            get_platform().is_gfx95
+            and (get_dsa_index_kpool(hf_config) > 1 or is_kimi_k31(hf_config))
         )
 
 
