@@ -129,6 +129,14 @@ _PAIRS_INBOX_RANGES = {
     6: (384 << 10, 2 << 20),
     8: (384 << 10, 3 << 20),
 }
+# Partition pairs across nodes (TP12 / TP16), world size: (inbox two-shot above,
+# up to) bytes. Graph-mode crossovers against the table's picks, back to back
+# and with a late rank alike: at TP16 the two-shot is 19-25% faster than
+# 2shot_push_pairs at 320-512 KB; at TP12 8-32% faster from 896 KB to 4 MB
+# (sizes that do not split into whole warp hunks per rank cost the push kernels
+# most), but 1.5 MB (+6%) and 3 MB (level). The one-shot never wins here, and
+# the gather inbox loses to RCCL outside a narrow band.
+_FABRIC_PAIRS_INBOX_RANGES = {12: (768 << 10, 4 << 20), 16: (256 << 10, 512 << 10)}
 # kGatherEmpty in push_inbox.cuh, as an int32
 _GATHER_EMPTY = 0x80000001 - (1 << 32)
 
@@ -165,8 +173,10 @@ class _Gfx1250Inbox:
     A rank's all-reduce inbox holds three rotating buffers of one slot per rank,
     then, with a two-shot range, one all-gather slot per rank. The gather inbox
     holds three rotating buffers of one slot per rank, armed with the empty
-    marker, then their escape masks; it is not allocated when the custom
-    all-gather is off (SGLANG_USE_AITER_AG=0). Rounds are counted per wave of 32
+    marker, then their escape masks; it is not allocated without a gather range
+    or with the custom all-gather off (SGLANG_USE_AITER_AG=0). The two-shot takes
+    the sizes above ``two_shot_min``, up to ``two_shot_max``, that the one-shot
+    does not. Rounds are counted per wave of 32
     packs on this rank, so calls must run in order on one stream. Decisions depend
     on the size only, so every rank takes the same kernel.
     """
@@ -180,10 +190,12 @@ class _Gfx1250Inbox:
         one_shot_max: int,
         two_shot_max: int,
         gather_max: int = _GATHER_MAX,
+        two_shot_min: int = 0,
     ) -> None:
         self.rank = rank
         self.world_size = world_size
         self.one_shot_max = one_shot_max
+        self.two_shot_min = two_shot_min
         self.two_shot_max = two_shot_max
         slot_bytes = max(one_shot_max, -(-two_shot_max // world_size))
         self.slot = _ceil_align(slot_bytes // _INBOX_PACK, _INBOX_WAVE)
@@ -194,7 +206,7 @@ class _Gfx1250Inbox:
         self.inbox = [slab.data_ptr() for slab in self._buffer.slabs]
         self._gather_buffer: Optional[SymmetricBuffer] = None
         self.gather_max = gather_max
-        self.has_gather = envs.SGLANG_USE_AITER_AG.get()
+        self.has_gather = gather_max > 0 and envs.SGLANG_USE_AITER_AG.get()
         if self.has_gather:
             self._init_gather(group, device, rank, world_size)
         self.rounds = torch.zeros(
@@ -226,7 +238,7 @@ class _Gfx1250Inbox:
             return None
         if nbytes <= self.one_shot_max:
             return False
-        if nbytes <= self.two_shot_max:
+        if self.two_shot_min < nbytes <= self.two_shot_max:
             return True
         return None
 
@@ -532,6 +544,24 @@ class CustomAllReduceV2:
                 self.world_size,
                 *_PAIRS_INBOX_RANGES[self.world_size],
                 _PAIRS_GATHER_MAX[self.world_size],
+            )
+        elif (
+            self._partition_pairs
+            and is_multinode
+            and self.world_size in _FABRIC_PAIRS_INBOX_RANGES
+        ):
+            # all-reduce two-shot only: the gather inbox loses to RCCL here
+            # outside a narrow band of sizes
+            two_shot_min, two_shot_max = _FABRIC_PAIRS_INBOX_RANGES[self.world_size]
+            self._inbox = _Gfx1250Inbox(
+                group,
+                device,
+                self.rank,
+                self.world_size,
+                0,
+                two_shot_max,
+                gather_max=0,
+                two_shot_min=two_shot_min,
             )
         # only graph-input registration opens IPC handles
         self._ipc_manager: Optional[IPCManager] = (

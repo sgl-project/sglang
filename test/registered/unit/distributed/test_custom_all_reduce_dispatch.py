@@ -171,11 +171,23 @@ class TestGfx1250InboxRanges(CustomTestCase):
         for world_size, (one_shot_max, two_shot_max) in ranges:
             inbox = object.__new__(car_v2._Gfx1250Inbox)
             inbox.one_shot_max, inbox.two_shot_max = one_shot_max, two_shot_max
+            inbox.two_shot_min = 0
             self.assertFalse(inbox.choose(one_shot_max))
             expected = True if two_shot_max else None
             self.assertIs(inbox.choose(one_shot_max + 16), expected)
             self.assertIsNone(inbox.choose(max(one_shot_max, two_shot_max) + 16))
             self.assertIsNone(inbox.choose(24))
+
+    def test_fabric_inbox_choice(self):
+        # TP12 / TP16 across nodes: the two-shot only, above its floor
+        for world_size, (low, high) in car_v2._FABRIC_PAIRS_INBOX_RANGES.items():
+            inbox = object.__new__(car_v2._Gfx1250Inbox)
+            inbox.one_shot_max, inbox.two_shot_min, inbox.two_shot_max = 0, low, high
+            self.assertIsNone(inbox.choose(4096))
+            self.assertIsNone(inbox.choose(low))
+            self.assertIs(inbox.choose(low + 16), True)
+            self.assertIs(inbox.choose(high), True)
+            self.assertIsNone(inbox.choose(high + 16))
 
 
 if __name__ == "__main__":

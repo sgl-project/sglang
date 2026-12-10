@@ -547,13 +547,16 @@ def test_inbox_mixed_sizes(dtype: torch.dtype, use_graph: bool) -> None:
     comm = _init_default_comm_once()
     inbox = comm._inbox
     if inbox is None:
-        pytest.skip("the inbox is on only for single-node gfx1250 SPX / pair groups")
+        pytest.skip("the inbox is on only for gfx1250 SPX / pair groups")
     nccl_group = _init_nccl_group_once()
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     top = max(inbox.one_shot_max, inbox.two_shot_max)
     sizes = [16, 4096, inbox.one_shot_max, 4112, top + 16, 528, 64 * 1024, 2 * top]
     if inbox.two_shot_max:
-        sizes += [inbox.two_shot_max, inbox.one_shot_max + 16, 48]
+        low = max(inbox.one_shot_max, inbox.two_shot_min)
+        sizes += [inbox.two_shot_max, low + 16, 48, inbox.two_shot_min]
+    # no one-shot or two-shot floor: the zero sizes are not calls
+    sizes = [n for n in sizes if n]
     xs = [
         torch.randint(-8, 8, (n // dtype.itemsize,), device=device).to(dtype)
         for n in sizes * 2
