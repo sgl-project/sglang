@@ -54,6 +54,28 @@ class ResponsesSamplingParamsTestCase(CustomTestCase):
         self.assertEqual(params["stop"], ["</s>"])
         self.assertEqual(params["json_schema"], '{"type": "object"}')
 
+    def test_watermark_propagates_to_sampling_params(self):
+        for watermark in ({"enabled": False}, {"enabled": True, "context_window": 2}):
+            with self.subTest(watermark=watermark):
+                request = ResponsesRequest(
+                    model="x", input="hi", store=False, watermark=watermark
+                )
+                params = request.to_sampling_params(default_params={})
+                self.assertEqual(params["watermark"], watermark)
+
+        # Unset stays out, so the server default (and --preferred-sampling-params) applies.
+        params = ResponsesRequest(
+            model="x", input="hi", store=False
+        ).to_sampling_params(default_params={})
+        self.assertNotIn("watermark", params)
+
+    def test_watermark_not_echoed_in_response(self):
+        request = ResponsesRequest(
+            model="x", input="hi", store=False, watermark={"key": "0123abcd"}
+        )
+        dumped = json.dumps(_in_progress_response(request).model_dump())
+        self.assertNotIn("0123abcd", dumped)
+
     def test_constraint_conflict_raises(self):
         request = ResponsesRequest(model="x", input="hi", store=False)
         with self.assertRaises(ValueError):

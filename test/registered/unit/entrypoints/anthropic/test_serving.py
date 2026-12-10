@@ -211,6 +211,20 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(converted.routed_dp_rank, 3)
         self.assertEqual(converted.disagg_prefill_dp_rank, 2)
 
+    def test_messages_preserves_watermark_through_native_conversion(self):
+        """A /v1/messages watermark field must reach the Chat Completions request;
+        dropping it silently ignores both opt-in and opt-out."""
+        for watermark in ({"enabled": False}, {"enabled": True, "context_window": 2}):
+            with self.subTest(watermark=watermark):
+                request = self._anthropic_request(watermark=watermark)
+                converted = self._serving()._convert_to_chat_completion_request(request)
+                self.assertEqual(converted.watermark, watermark)
+
+        converted = self._serving()._convert_to_chat_completion_request(
+            self._anthropic_request()
+        )
+        self.assertIsNone(converted.watermark)
+
     def test_messages_preserves_cache_salt_through_native_conversion(self):
         for stream in (False, True):
             for overrides, expected in (
