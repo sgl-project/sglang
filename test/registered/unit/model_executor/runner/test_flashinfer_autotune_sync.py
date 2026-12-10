@@ -240,6 +240,12 @@ class TestAutotuneProfileReplays(CustomTestCase):
                 seen.append(kwargs["cuda_graph_profile_replays"])
             yield
 
+        orig_capture_stream = torch.cuda.graph.default_capture_stream
+        torch.cuda.graph.default_capture_stream = None
+        self.addCleanup(
+            setattr, torch.cuda.graph, "default_capture_stream", orig_capture_stream
+        )
+
         runner = SimpleNamespace(
             device="cuda",
             forward_stream=torch.cuda.Stream(),
@@ -278,14 +284,22 @@ class TestAutotuneProfileReplays(CustomTestCase):
                     ),
                     autotune.flashinfer_autotune_context(runner, run_lm_head=False),
                 ):
-                    pass
+                    self.assertIs(
+                        torch.cuda.graph.default_capture_stream,
+                        runner.forward_stream,
+                    )
+                self.assertIsNone(torch.cuda.graph.default_capture_stream)
                 with (
                     autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.override(
                         None
                     ),
                     autotune.flashinfer_autotune_context(runner, run_lm_head=False),
                 ):
-                    pass
+                    self.assertIs(
+                        torch.cuda.graph.default_capture_stream,
+                        runner.forward_stream,
+                    )
+                self.assertIsNone(torch.cuda.graph.default_capture_stream)
         self.assertEqual(seen, [20, None])
 
 
