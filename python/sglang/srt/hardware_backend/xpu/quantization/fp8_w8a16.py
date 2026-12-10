@@ -4,7 +4,7 @@
 An execution backend of ``Fp8LinearMethod``, like Marlin on CUDA: the weights stay
 FP8, the activations stay in bf16, and ``sgl_kernel.fp8_linear`` runs the GEMM.
 sgl-kernel-xpu decides on which devices that applies (``fp8_linear_supported``);
-on the others, CRI included, ``Fp8LinearMethod`` keeps its W8A8 path.
+on every other device ``Fp8LinearMethod`` keeps its W8A8 path.
 
 ``Fp8LinearMethod`` prepares the weights as usual (per-channel FP8 weights for
 online quantization, the checkpoint's FP8 weights and 128x128 block scales for

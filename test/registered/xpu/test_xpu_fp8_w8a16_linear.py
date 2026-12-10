@@ -109,7 +109,7 @@ class TestXPUFp8W8A16Dispatch(CustomTestCase):
         self.assertFalse(backends["mxfp8"])
 
     def test_other_devices_keep_w8a8(self):
-        # Devices the kernel does not take (CRI included) keep the W8A8 path.
+        # Devices the kernel does not take keep the W8A8 path.
         self.assertFalse(any(self._backends(device_supported=False).values()))
 
     def test_kernel_without_fp8_linear(self):
