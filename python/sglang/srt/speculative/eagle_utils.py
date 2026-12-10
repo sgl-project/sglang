@@ -883,6 +883,10 @@ def _tree_accept(
 
     device = batch.device
     bs = len(batch.seq_lens)
+    parallel = get_parallel()
+    tp_group = (
+        parallel.attn_tp_group if is_dp_attention_enabled() else parallel.tp_group
+    )
     predict_shape = list(next_token_logits.shape)[:-1]
     use_rejection_sampling = get_spec().speculative_use_rejection_sampling
     greedy = _verify_uses_greedy(
@@ -989,11 +993,6 @@ def _tree_accept(
             # different number of drafts, desynchronize the committed seq_lens, and
             # deadlock the next TP collective. Broadcast from rank 0 to ensure
             # consistency, the same way the sampling branch below does.
-            tp_group = (
-                get_parallel().attn_tp_group
-                if is_dp_attention_enabled()
-                else get_parallel().tp_group
-            )
             if tp_group.world_size > 1:
                 tp_group.broadcast(predict, src=0)
                 tp_group.broadcast(accept_index, src=0)
@@ -1066,11 +1065,6 @@ def _tree_accept(
                 target_predict=target_predict,
             )
 
-        tp_group = (
-            get_parallel().attn_tp_group
-            if is_dp_attention_enabled()
-            else get_parallel().tp_group
-        )
         if tp_group.world_size > 1:
             if verify_out is not None:
                 tp_group.broadcast(verify_out, src=0)
@@ -1160,11 +1154,6 @@ def _tree_accept(
         # produce slightly different target_probs due to floating-point
         # non-determinism in softmax/top_k/top_p, causing different
         # sampled tokens. Broadcast from rank 0 to ensure consistency.
-        tp_group = (
-            get_parallel().attn_tp_group
-            if is_dp_attention_enabled()
-            else get_parallel().tp_group
-        )
         if tp_group.world_size > 1:
             if verify_out is not None:
                 tp_group.broadcast(verify_out, src=0)
@@ -1270,11 +1259,6 @@ def _tree_accept(
             target_ids=mask_target_ids,
         )
         # Every replica must make the same request-abort decision.
-        tp_group = (
-            get_parallel().attn_tp_group
-            if is_dp_attention_enabled()
-            else get_parallel().tp_group
-        )
         if tp_group.world_size > 1:
             torch.distributed.all_reduce(
                 logits_output.sampling_mask_output.statuses,

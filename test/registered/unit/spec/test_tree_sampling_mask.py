@@ -26,31 +26,44 @@ class TestTreeSamplingMask(CustomTestCase):
         probs[0, 0] = torch.tensor([0.0, 0.6, 0.4, 0.0])
         probs[0, 2] = torch.tensor([0.0, 0.0, 0.0, 1.0])
         probs[2, 0] = torch.tensor([0.75, 0.0, 0.25, 0.0])
-        predict = torch.tensor([2, 0, 3, 0, 0, 0, 0, 0, 0])
-        out = build_tree_sampling_mask(
-            SimpleNamespace(
-                sampling_mask_batch_indices=torch.tensor([0, 2]),
-                sampling_support_logprobs_capture_indices=torch.tensor([0]),
-            ),
-            probs,
-            predict,
-            torch.tensor([[0, 2, -1], [3, 4, 5], [6, -1, -1]]),
-            torch.tensor([2, 3, 1]),
-            max_tokens=3,
-        )
-        self.assertEqual(out.num_accept_tokens.tolist(), [2, 1])
-        self.assertTrue(out.token_ids.is_contiguous())
-        self.assertTrue(out.support_logprobs.is_contiguous())
-        self.assertEqual(out.lengths[0, :2].tolist(), [2, 1])
-        self.assertEqual(out.token_ids[0, 0, :2].tolist(), [1, 2])
-        self.assertEqual(out.token_ids[0, 1, 0].item(), 3)
-        torch.testing.assert_close(
-            out.support_logprobs[0, 0, :2].exp(), torch.tensor([0.6, 0.4])
-        )
-        torch.testing.assert_close(
-            out.selected_logprobs[0, :2].exp(), torch.tensor([0.4, 1.0])
-        )
-        self.assertAlmostEqual(out.selected_logprobs[1, 0].exp().item(), 0.75)
+        for compact in (False, True):
+            with self.subTest(compact=compact):
+                predict = torch.tensor([2, 0, 3, 0, 0, 0, 0, 0, 0])
+                ids = None
+                if compact:
+                    # Distinct vocabulary IDs per node expose wrong-row gathers.
+                    ids = torch.arange(36).view(3, 3, 4) * 7 + 5
+                    predict = ids.flatten(0, 1).gather(1, predict[:, None]).squeeze(1)
+                out = build_tree_sampling_mask(
+                    SimpleNamespace(
+                        sampling_mask_batch_indices=torch.tensor([0, 2]),
+                        sampling_support_logprobs_capture_indices=torch.tensor([0]),
+                    ),
+                    probs,
+                    predict,
+                    torch.tensor([[0, 2, -1], [3, 4, 5], [6, -1, -1]]),
+                    torch.tensor([2, 3, 1]),
+                    max_tokens=3,
+                    target_ids=ids,
+                )
+                self.assertEqual(out.num_accept_tokens.tolist(), [2, 1])
+                self.assertTrue(out.token_ids.is_contiguous())
+                self.assertTrue(out.support_logprobs.is_contiguous())
+                self.assertEqual(out.lengths[0, :2].tolist(), [2, 1])
+                self.assertEqual(
+                    out.token_ids[0, 0, :2].tolist(), [12, 19] if compact else [1, 2]
+                )
+                self.assertEqual(out.token_ids[0, 1, 0].item(), 82 if compact else 3)
+                self.assertEqual(
+                    out.token_ids[1, 0, :2].tolist(), [173, 187] if compact else [0, 2]
+                )
+                torch.testing.assert_close(
+                    out.support_logprobs[0, 0, :2].exp(), torch.tensor([0.6, 0.4])
+                )
+                torch.testing.assert_close(
+                    out.selected_logprobs[0, :2].exp(), torch.tensor([0.4, 1.0])
+                )
+                self.assertAlmostEqual(out.selected_logprobs[1, 0].exp().item(), 0.75)
 
     def test_greedy_chain_includes_bonus_and_ignores_unfilled_slots(self):
         out = build_tree_sampling_mask(
@@ -119,24 +132,6 @@ class TestTreeSamplingMask(CustomTestCase):
             with patch.object(spec_sampling_mask, "is_cuda", return_value=False):
                 for member in (alg.EAGLE, alg.EAGLE3, alg.NGRAM):
                     self.assertIn("CUDA", validate(req, member))
-
-    def test_compact_support_uses_vocab_ids_on_committed_rows(self):
-        out = build_tree_sampling_mask(
-            SimpleNamespace(
-                sampling_mask_batch_indices=torch.tensor([0]),
-                sampling_support_logprobs_capture_indices=torch.tensor([0]),
-            ),
-            torch.tensor([[[0.75, 0.25], [1.0, 0.0], [0.6, 0.4]]]),
-            torch.tensor([5, 0, 23]),
-            torch.tensor([[0, 2]], dtype=torch.int32),
-            torch.tensor([2], dtype=torch.int32),
-            2,
-            target_ids=torch.tensor([[[5, 19], [2, 9], [7, 23]]]),
-        )
-        self.assertEqual(out.token_ids.tolist(), [[[5, 19], [7, 23]]])
-        torch.testing.assert_close(
-            out.selected_logprobs, torch.tensor([[0.75, 0.4]]).log()
-        )
 
     def test_reports_overflow_for_tied_support(self):
         out = build_tree_sampling_mask(

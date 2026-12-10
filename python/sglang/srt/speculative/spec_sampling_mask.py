@@ -12,11 +12,11 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
     is_dflash_sampling_verify_available,
 )
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
 def validate_spec_sampling_mask_request(
@@ -24,12 +24,8 @@ def validate_spec_sampling_mask_request(
 ) -> Optional[str]:
     """Reject configurations whose committed tokens are not exact samples from
     the captured target distribution."""
-    is_eagle = spec_algorithm in (
-        SpeculativeAlgorithm.EAGLE,
-        SpeculativeAlgorithm.EAGLE3,
-        SpeculativeAlgorithm.FROZEN_KV_MTP,
-    )
-    tree_verify = is_eagle or spec_algorithm is SpeculativeAlgorithm.NGRAM
+    is_eagle = spec_algorithm.is_eagle()
+    tree_verify = is_eagle or spec_algorithm.is_ngram()
     if not (spec_algorithm.is_dflash_family() or tree_verify):
         return "return_sampling_mask is not supported with speculative decoding."
 
