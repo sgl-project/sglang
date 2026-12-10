@@ -18,6 +18,7 @@ from sglang.srt.layers.aux_hidden_states import AuxHiddenStateAccumulator
 from sglang.srt.layers.layer_boundary import append_stages, declare_attn, declare_ffn
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -84,6 +85,19 @@ class LaraMiniSparseMoeBlock(Qwen3MoeSparseMoeBlock):
             params_dtype=torch.float32,
             prefix=add_prefix("gate", prefix),
         )
+        # All-to-all dispatch returns combined rows and skips the TP all-reduce, so the
+        # shared expert is then whole on every rank.
+        a2a_backend = get_moe_a2a_backend()
+        is_replicated = (
+            a2a_backend.is_deepep()
+            or a2a_backend.is_deepep_v2()
+            or a2a_backend.is_mori()
+            or a2a_backend.is_flashinfer()
+            or a2a_backend.is_flashinfer_megamoe()
+            or a2a_backend.is_megamoe()
+            or a2a_backend.is_ascend_ops()
+            or a2a_backend.is_ascend_fuseep()
+        )
         self.shared_expert = Qwen2MoeMLP(
             hidden_size=config.hidden_size,
             intermediate_size=config.shared_expert_intermediate_size,
@@ -91,6 +105,7 @@ class LaraMiniSparseMoeBlock(Qwen3MoeSparseMoeBlock):
             quant_config=quant_config,
             reduce_results=False,
             prefix=add_prefix("shared_expert", prefix),
+            **(dict(parallel_group="replicated") if is_replicated else {}),
         )
 
     def _make_topk(
