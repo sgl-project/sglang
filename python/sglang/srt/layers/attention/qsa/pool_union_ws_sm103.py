@@ -71,9 +71,8 @@ ENABLED = _env_flag("SGLANG_QSA_FP8_POOL_VERIFY_WS")
 SPLITS = _env_num("SGLANG_QSA_FP8_POOL_VERIFY_WS_SPLITS", None, int)
 # PDL into this kernel (gdc_wait after its setup); off by default until measured in the engine.
 PDL = _env_flag("SGLANG_QSA_FP8_POOL_VERIFY_WS_PDL")
-# "ns,nbv" (FP8 K and V rings of ns stages each, BF16 V ring of nbv) or "nsk,nsv,nbv" (separate FP8 K and V ring
-# depths); None: the first of (2, 2, 2), (1, 2, 1), (1, 1, 1) that fits the device's shared memory (2 + 2 is 328 KB,
-# over SM103's 227 KB; 1 K + 2 V + 1 BF16 V is 225 KB and lets the V gathers run a tile ahead of the PV chain).
+# "nsk,nsv,nbv": FP8 K tiles, FP8 V 64-token slots, BF16 V 64-token slots; None: the first of (1, 3, 3), (1, 2, 3),
+# (1, 2, 2) that fits the device's shared memory ((1, 3, 3) is 225 KB of SM103's 227 KB).
 def _parse_stages(v):
     t = tuple(int(x) for x in v.split(","))
     return (t[0], t[0], t[1]) if len(t) == 2 else t
@@ -130,9 +129,9 @@ def choose_ws_splits(requests, kv_heads, sms):
     return min(range(1, 5), key=lambda s: (cost(s), s))
 
 
-def ws_smem_bytes(nsk, nsv, nbv, bn=128, dim=256, qp=64, lm=64):
-    """The kernel's shared memory: FP8 K and V rings, the BF16 V ring, P^T, Q, the ones operand, alpha, barriers."""
-    return (nsk + nsv) * bn * dim + 2 * nbv * bn * dim + 2 * bn * qp + 2 * qp * dim + 2 * lm * bn + 4 * qp + 1024
+def ws_smem_bytes(nsk, nsv, nbv, bn=128, dim=256, qp=64):
+    """The kernel's shared memory: FP8 K tiles, FP8 and BF16 V 64-token slots, P^T, Q, alpha, barriers."""
+    return nsk * bn * dim + nsv * (bn // 2) * dim + nbv * bn * dim + 2 * bn * qp + 2 * qp * dim + 4 * qp + 1024
 
 
 @functools.lru_cache(maxsize=None)
@@ -145,13 +144,14 @@ _STAGES_REFUSED: dict = {}
 
 
 def ws_stages(device):
+    """(FP8 K tiles, FP8 V 64-token slots, BF16 V 64-token slots): BF16 V depth first, then FP8 V depth."""
     if STAGES is not None:
         return STAGES
     index = device.index or 0
     smem = _max_smem(index)
     refused = _STAGES_REFUSED.get(index, ())
     return next(
-        (s for s in ((2, 2, 2), (1, 2, 1), (1, 1, 1)) if s not in refused and ws_smem_bytes(*s) <= smem), (1, 1, 1)
+        (s for s in ((1, 3, 3), (1, 2, 3), (1, 2, 2)) if s not in refused and ws_smem_bytes(*s) <= smem), (1, 2, 2)
     )
 
 
@@ -210,28 +210,41 @@ if _GLUON:
         t = start + gl.arange(0, HB, flat)
         ra = _ws_rows(TS, TM, base, t, end, oob)
         rb = _ws_rows(TS, TM, base, t + HB, end, oob)
+        # K of tile i + 1 is issued before V of tile i: the converter takes K one tile ahead of V
+        if n_tiles > 0:
+            _ws_load_k(k_desc, k8, k8_ready, k8_empty, ra, rb, col, 0, BN, NSK, rows_layout)
         for i in range(n_tiles):
-            sk = i % NSK
-            sv = i % NSV
             cur_a = ra
             cur_b = rb
             t = start + (i + 1) * BN + gl.arange(0, HB, flat)
             ra = _ws_rows(TS, TM, base, t, end, oob)
             rb = _ws_rows(TS, TM, base, t + HB, end, oob)
-            # K and V have their own rings: a deeper V ring keeps the V gathers off the PV chain
-            mbarrier.wait(k8_empty.index(sk), ((i // NSK) & 1) ^ 1)
-            kbar = k8_ready.index(sk)
-            mbarrier.expect(kbar, BN * k_desc.block_type.nbytes)
-            mbarrier.wait(v8_empty.index(sv), ((i // NSV) & 1) ^ 1)
-            vbar = v8_ready.index(sv)
-            mbarrier.expect(vbar, BN * v_desc.block_type.nbytes)
-            # half tiles keep the offsets, replicated in every lane, within the loader's registers
-            rows = gl.convert_layout(cur_a, rows_layout)
-            tma.async_gather(k_desc, rows, col, kbar, k8.index(sk).slice(0, HB))
-            tma.async_gather(v_desc, rows, col, vbar, v8.index(sv).slice(0, HB))
-            rows = gl.convert_layout(cur_b, rows_layout)
-            tma.async_gather(k_desc, rows, col, kbar, k8.index(sk).slice(HB, HB))
-            tma.async_gather(v_desc, rows, col, vbar, v8.index(sv).slice(HB, HB))
+            if i + 1 < n_tiles:
+                _ws_load_k(k_desc, k8, k8_ready, k8_empty, ra, rb, col, i + 1, BN, NSK, rows_layout)
+            rows_a = gl.convert_layout(cur_a, rows_layout)
+            rows_b = gl.convert_layout(cur_b, rows_layout)
+            # V in 64-token slots: each half of the tile takes the next slot of the V ring
+            c0 = 2 * i
+            sv0 = c0 % NSV
+            mbarrier.wait(v8_empty.index(sv0), ((c0 // NSV) & 1) ^ 1)
+            mbarrier.expect(v8_ready.index(sv0), HB * v_desc.block_type.nbytes)
+            tma.async_gather(v_desc, rows_a, col, v8_ready.index(sv0), v8.index(sv0))
+            c1 = 2 * i + 1
+            sv1 = c1 % NSV
+            mbarrier.wait(v8_empty.index(sv1), ((c1 // NSV) & 1) ^ 1)
+            mbarrier.expect(v8_ready.index(sv1), HB * v_desc.block_type.nbytes)
+            tma.async_gather(v_desc, rows_b, col, v8_ready.index(sv1), v8.index(sv1))
+
+    @gluon.jit
+    def _ws_load_k(k_desc, k8, k8_ready, k8_empty, ra, rb, col, i, BN: gl.constexpr,
+                   NSK: gl.constexpr, rows_layout: gl.constexpr):
+        HB: gl.constexpr = BN // 2
+        sk = i % NSK
+        mbarrier.wait(k8_empty.index(sk), ((i // NSK) & 1) ^ 1)
+        kbar = k8_ready.index(sk)
+        mbarrier.expect(kbar, BN * k_desc.block_type.nbytes)
+        tma.async_gather(k_desc, gl.convert_layout(ra, rows_layout), col, kbar, k8.index(sk).slice(0, HB))
+        tma.async_gather(k_desc, gl.convert_layout(rb, rows_layout), col, kbar, k8.index(sk).slice(HB, HB))
 
     @gluon.jit
     def _ws_convert(k8, v8, k_tmem, vb, k8_ready, k8_empty, v8_ready, v8_empty, k_ready, k_empty, v_ready, v_empty,
@@ -240,42 +253,62 @@ if _GLUON:
         # One token row per thread: the layout TMEM stores take, and conflict-free on the swizzled rows.
         k_tl: gl.constexpr = TensorMemoryLayout((BN, KC), col_stride=1)
         row_reg: gl.constexpr = _tmem_reg_layout(gl.bfloat16, [BN, KC], k_tl, [BN, D], gl.num_warps())
+        HB: gl.constexpr = BN // 2
+        # a 64-token V slot: one token row per thread, two threads per row
+        v_reg: gl.constexpr = gl.BlockedLayout([1, KC // 2], [32, 1], [2, 2], [1, 0])
+        # K of tile i + 1 is converted before V of tile i, so QK(i + 1) does not wait on PV(i) freeing a V slot
+        if n_tiles > 0:
+            _ws_conv_k(k8, k_tmem, k8_ready, k8_empty, k_ready, k_empty, 0, D, NSK, KC, row_reg)
         for i in range(n_tiles):
-            sk = i % NSK
-            sv = i % NSV
-            bv = i % NBV
-            mbarrier.wait(k8_ready.index(sk), (i // NSK) & 1)
-            # one K buffer: tile i's K overwrites tile i - 1's once its QK completed
-            mbarrier.wait(k_empty.index(0), (i & 1) ^ 1)
-            for c in gl.static_range(D // KC):
-                x = k8.index(sk).slice(c * KC, KC, dim=1).load(row_reg)
-                k_tmem.slice(c * KC, KC).store(x.to(gl.bfloat16))
-            mbarrier.arrive(k_ready.index(0))
-            # order the generic-proxy reads of the K stage with its TMA refill
-            fence_async_shared()
-            mbarrier.arrive(k8_empty.index(sk))
-            mbarrier.wait(v8_ready.index(sv), (i // NSV) & 1)
-            mbarrier.wait(v_empty.index(bv), ((i // NBV) & 1) ^ 1)
-            for c in gl.static_range(D // KC):
-                y = v8.index(sv).slice(c * KC, KC, dim=1).load(row_reg)
-                vb.index(bv).slice(c * KC, KC, dim=1).store(y.to(gl.bfloat16))
-            # order the generic-proxy shared reads/writes with the TMA refill and the MMA reads
-            fence_async_shared()
-            mbarrier.arrive(v8_empty.index(sv))
-            mbarrier.arrive(v_ready.index(bv))
+            if i + 1 < n_tiles:
+                _ws_conv_k(k8, k_tmem, k8_ready, k8_empty, k_ready, k_empty, i + 1, D, NSK, KC, row_reg)
+            for h in gl.static_range(2):
+                cv = 2 * i + h
+                sv = cv % NSV
+                bv = cv % NBV
+                mbarrier.wait(v8_ready.index(sv), (cv // NSV) & 1)
+                mbarrier.wait(v_empty.index(bv), ((cv // NBV) & 1) ^ 1)
+                for c in gl.static_range(D // KC):
+                    y = v8.index(sv).slice(c * KC, KC, dim=1).load(v_reg)
+                    vb.index(bv).slice(c * KC, KC, dim=1).store(y.to(gl.bfloat16))
+                # order the generic-proxy shared reads/writes with the TMA refill and the MMA reads
+                fence_async_shared()
+                mbarrier.arrive(v8_empty.index(sv))
+                mbarrier.arrive(v_ready.index(bv))
 
     @gluon.jit
-    def _ws_pv(vb, p_smem, ones_smem, o_tmem, l_tmem, v_ready, v_empty, p_ready, p_free, j, NBV: gl.constexpr):
-        bv = j % NBV
-        mbarrier.wait(v_ready.index(bv), (j // NBV) & 1)
+    def _ws_conv_k(k8, k_tmem, k8_ready, k8_empty, k_ready, k_empty, i, D: gl.constexpr,
+                   NSK: gl.constexpr, KC: gl.constexpr, row_reg: gl.constexpr):
+        sk = i % NSK
+        mbarrier.wait(k8_ready.index(sk), (i // NSK) & 1)
+        # one K buffer: tile i's K overwrites tile i - 1's once its QK completed
+        mbarrier.wait(k_empty.index(0), (i & 1) ^ 1)
+        for c in gl.static_range(D // KC):
+            x = k8.index(sk).slice(c * KC, KC, dim=1).load(row_reg)
+            k_tmem.slice(c * KC, KC).store(x.to(gl.bfloat16))
+        mbarrier.arrive(k_ready.index(0))
+        # order the generic-proxy reads of the K stage with its TMA refill
+        fence_async_shared()
+        mbarrier.arrive(k8_empty.index(sk))
+
+    @gluon.jit
+    def _ws_pv(vb, p_smem, ones_tmem, o_tmem, l_tmem, v_ready, v_empty, p_ready, p_free, j, NBV: gl.constexpr):
         mbarrier.wait(p_ready.index(0), j & 1)
-        # O^T [D, QP] += V^T [D, BN] @ P^T [BN, QP]
-        tcgen05_mma(vb.index(bv).permute((1, 0)), p_smem, o_tmem, use_acc=j > 0)
-        # row sums on the tensor core: every row of L [LM, QP] += ones [LM, BN] @ P^T, P^T's column sums
-        tcgen05_mma(ones_smem, p_smem, l_tmem, use_acc=j > 0, mbarriers=[p_free.index(0), v_empty.index(bv)])
+        HB: gl.constexpr = 64
+        # O^T [D, QP] += V_h^T [D, 64] @ P^T[64 h rows, QP], the tile's two 64-token halves in order
+        c0 = 2 * j
+        mbarrier.wait(v_ready.index(c0 % NBV), (c0 // NBV) & 1)
+        tcgen05_mma(vb.index(c0 % NBV).permute((1, 0)), p_smem.slice(0, HB), o_tmem, use_acc=j > 0,
+                    mbarriers=[v_empty.index(c0 % NBV)])
+        c1 = 2 * j + 1
+        mbarrier.wait(v_ready.index(c1 % NBV), (c1 // NBV) & 1)
+        tcgen05_mma(vb.index(c1 % NBV).permute((1, 0)), p_smem.slice(HB, HB), o_tmem, use_acc=True,
+                    mbarriers=[v_empty.index(c1 % NBV)])
+        # row sums on the tensor core: every row of L [128, QP] += ones [128, BN] (tensor memory) @ P^T
+        tcgen05_mma(ones_tmem, p_smem, l_tmem, use_acc=j > 0, mbarriers=[p_free.index(0)])
 
     @gluon.jit
-    def _ws_mma(k_tmem, q_smem, vb, p_smem, ones_smem, s_tmem, o_tmem, l_tmem, k_ready, k_empty, v_ready, v_empty,
+    def _ws_mma(k_tmem, q_smem, vb, p_smem, ones_tmem, s_tmem, o_tmem, l_tmem, k_ready, k_empty, v_ready, v_empty,
                 s_ready, p_ready, p_free, n_tiles, NBV: gl.constexpr):
         # QK of tile i is issued before PV of tile i - 1, so the softmax of tile i - 1 overlaps QK of tile i.
         # S buffer i % 2 last held tile i - 2, whose P this warp waited for before PV of tile i - 2.
@@ -286,9 +319,9 @@ if _GLUON:
             tcgen05_mma(k_tmem, q_smem.permute((1, 0)), s_tmem.index(b), use_acc=False,
                         mbarriers=[s_ready.index(b), k_empty.index(0)])
             if i > 0:
-                _ws_pv(vb, p_smem, ones_smem, o_tmem, l_tmem, v_ready, v_empty, p_ready, p_free, i - 1, NBV)
+                _ws_pv(vb, p_smem, ones_tmem, o_tmem, l_tmem, v_ready, v_empty, p_ready, p_free, i - 1, NBV)
         if n_tiles > 0:
-            _ws_pv(vb, p_smem, ones_smem, o_tmem, l_tmem, v_ready, v_empty, p_ready, p_free, n_tiles - 1, NBV)
+            _ws_pv(vb, p_smem, ones_tmem, o_tmem, l_tmem, v_ready, v_empty, p_ready, p_free, n_tiles - 1, NBV)
 
     @gluon.jit
     def _ws_scale_o(o_tmem, a_smem, alpha, QP: gl.constexpr, OC: gl.constexpr, o_layout: gl.constexpr):
@@ -308,6 +341,8 @@ if _GLUON:
         s_tl: gl.constexpr = TensorMemoryLayout((BN, QP), col_stride=1)
         s_layout: gl.constexpr = _tmem_reg_layout(gl.float32, [BN, QP], s_tl, [BN, QP], gl.num_warps())
         o_layout: gl.constexpr = _tmem_reg_layout(gl.float32, [D, OC], s_tl, [D, QP], gl.num_warps())
+        lc_layout: gl.constexpr = _tmem_reg_layout(gl.float32, [LM, OC], TensorMemoryLayout((LM, QP), col_stride=1),
+                                                   [LM, QP], gl.num_warps())
         l_layout: gl.constexpr = _tmem_reg_layout(gl.float32, [LM, QP], TensorMemoryLayout((LM, QP), col_stride=1),
                                                   [LM, QP], gl.num_warps())
         tok_l: gl.constexpr = gl.SliceLayout(1, s_layout)
@@ -339,7 +374,11 @@ if _GLUON:
                     mbarrier.wait(p_free.index(0), (i - 1) & 1)  # PV of tile i - 1 has landed in O and L
                     alpha = gl.where(grow, gl.exp2(m_i - m_new), 1.0)
                     _ws_scale_o(o_tmem, a_smem, alpha, QP, OC, o_layout)
-                    l_tmem.store(l_tmem.load(l_layout) * gl.convert_layout(alpha, gl.SliceLayout(0, l_layout))[None, :])
+                    # L in OC-column chunks (alpha is in a_smem from _ws_scale_o): keeps the softmax's registers low
+                    for c in gl.static_range(QP // OC):
+                        l_ref = l_tmem.slice(c * OC, OC)
+                        a_c = a_smem.slice(c * OC, OC).load(gl.SliceLayout(0, lc_layout))
+                        l_ref.store(l_ref.load(lc_layout) * a_c[None, :])
                 m_i = gl.where(grow | (m_i == float("-inf")), m_new, m_i)
             m_safe = gl.where(m_i == float("-inf"), 0.0, m_i)
             p = gl.exp2(s - m_safe[None, :])
@@ -352,7 +391,10 @@ if _GLUON:
         if n_tiles > 0:
             mbarrier.wait(p_free.index(0), (n_tiles - 1) & 1)  # the last PV (and row sums) landed in TMEM
             # every row of L holds the same sums
-            l_i = gl.convert_layout(gl.max(l_tmem.load(l_layout), 0), q_l)
+            # every row of L holds the same sums: reduce each OC-column chunk over rows, gather the chunks in shared
+            for c in gl.static_range(QP // OC):
+                a_smem.slice(c * OC, OC).store(gl.max(l_tmem.slice(c * OC, OC).load(lc_layout), 0))
+            l_i = a_smem.load(q_l)
         else:
             l_i = gl.zeros([QP], gl.float32, q_l)
         # split 0 folds in the counted-but-invalid entries: score q . 0 = 0, V 0 (kernel 2's epilogue)
@@ -408,23 +450,18 @@ if _GLUON:
         NBV: gl.constexpr,  # BF16 V stages (64 KB each)
     ):
         BN: gl.constexpr = 128  # tokens per tile: the MMA's M
-        LM: gl.constexpr = 64  # rows of the row-sum MMA
+        LM: gl.constexpr = 128  # rows of the row-sum MMA (ones from tensor memory)
         KC: gl.constexpr = 128  # columns converted per step
         OC: gl.constexpr = 16  # O^T columns per TMEM load in the rescale and epilogue
 
         # Shared and tensor memory and barriers first: none of it reads the previous kernels' outputs.
         k8 = gl.allocate_shared_memory(gl.float8e4nv, [NSK, BN, D], k_desc.layout)
-        v8 = gl.allocate_shared_memory(gl.float8e4nv, [NSV, BN, D], k_desc.layout)
-        vb = gl.allocate_shared_memory(gl.bfloat16, [NBV, BN, D], gl.NVMMASharedLayout.get_default_for([BN, D], gl.bfloat16))
+        v8 = gl.allocate_shared_memory(gl.float8e4nv, [NSV, BN // 2, D], k_desc.layout)
+        vb = gl.allocate_shared_memory(gl.bfloat16, [NBV, BN // 2, D],
+                                       gl.NVMMASharedLayout.get_default_for([BN // 2, D], gl.bfloat16))
         p_smem = gl.allocate_shared_memory(gl.bfloat16, [BN, QP], gl.NVMMASharedLayout.get_default_for([BN, QP], gl.bfloat16))
         q_smem = gl.allocate_shared_memory(gl.bfloat16, [QP, D], gl.NVMMASharedLayout.get_default_for([QP, D], gl.bfloat16))
         a_smem = gl.allocate_shared_memory(gl.float32, [QP], gl.SwizzledSharedLayout(1, 1, 1, [0]))
-        ones_smem = gl.allocate_shared_memory(
-            gl.bfloat16,
-            [LM, BN],
-            gl.NVMMASharedLayout.get_default_for([LM, BN], gl.bfloat16),
-            gl.full([LM, BN], 1.0, gl.bfloat16, gl.BlockedLayout([1, 8], [2, 16], [gl.num_warps(), 1], [1, 0])),
-        )
 
         k8_ready = gl.allocate_shared_memory(gl.int64, [NSK, 1], mbarrier.MBarrierLayout())
         k8_empty = gl.allocate_shared_memory(gl.int64, [NSK, 1], mbarrier.MBarrierLayout())
@@ -457,6 +494,10 @@ if _GLUON:
         s_tmem = allocate_tensor_memory(gl.float32, [2, BN, QP], TensorMemoryLayout((BN, QP), col_stride=1))
         o_tmem = allocate_tensor_memory(gl.float32, [D, QP], TensorMemoryLayout((BN, QP), col_stride=1))
         l_tmem = allocate_tensor_memory(gl.float32, [LM, QP], TensorMemoryLayout((LM, QP), col_stride=1))
+        ones_tl: gl.constexpr = TensorMemoryLayout((BN, KC), col_stride=1)
+        ones_tmem = allocate_tensor_memory(gl.bfloat16, [LM, BN], ones_tl)
+        ones_tmem.store(gl.full([LM, BN], 1.0, gl.bfloat16,
+                                _tmem_reg_layout(gl.bfloat16, [LM, BN], ones_tl, [LM, BN], gl.num_warps())))
 
         if USE_PDL:
             triton.language.extra.cuda.gdc_wait()
@@ -492,7 +533,7 @@ if _GLUON:
                                v_empty, n_tiles, BN, D, NSK, NSV, NBV, KC)),
                 (_ws_load, (k_desc, v_desc, TS, TM, k8, v8, k8_ready, k8_empty, v8_ready, v8_empty, r, head, start,
                             end, n_tiles, NT, D, BN, NSK, NSV)),
-                (_ws_mma, (k_tmem, q_smem, vb, p_smem, ones_smem, s_tmem, o_tmem, l_tmem, k_ready, k_empty, v_ready,
+                (_ws_mma, (k_tmem, q_smem, vb, p_smem, ones_tmem, s_tmem, o_tmem, l_tmem, k_ready, k_empty, v_ready,
                            v_empty, s_ready, p_ready, p_free, n_tiles, NBV)),
             ],
             [4, 4, 1],
@@ -502,8 +543,6 @@ if _GLUON:
 
 
 _DESC_CACHE: dict = {}
-
-
 def _pool_desc(cache):
     """The pool as [slots, H * D] FP8 with gather4 rows of D bytes; built once per pool."""
     key = (cache.data_ptr(), tuple(cache.shape))
@@ -536,7 +575,7 @@ def union_ws_attend(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, out,
         LAST_KERNEL["union_ws"] = _launch_ws(q3, k_cache, v_cache, tok_slots, tok_masks, ntok, ninv, m_buf, l_buf, acc_buf,
                                              scale, splits, kv_heads, dim, gq, qp, width, nt, pdl, requests, stages)
     except triton.runtime.errors.OutOfResources:
-        if STAGES is not None or stages == (1, 1, 1):
+        if STAGES is not None or stages == (1, 2, 2):
             raise
         # compile-time refusal (nothing launched): the auto ring overran shared memory with the compiler's scratch
         _STAGES_REFUSED.setdefault(dev.index or 0, set()).add(stages)
