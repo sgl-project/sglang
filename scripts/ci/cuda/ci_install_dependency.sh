@@ -913,16 +913,16 @@ install_msa() {
         return
     fi
     # MiniMax MSA sparse-attention kernels: MiniMax-M3.1 imports them at startup on
-    # Blackwell. Same commit and layout as docker/Dockerfile.cu134; editable because
+    # Blackwell. Same commit and layout as docker/Dockerfile; editable because
     # prefill JIT-compiles against its CUTLASS submodule.
     if [ "$IS_BLACKWELL" != "1" ]; then
         mark_step_done "${FUNCNAME[0]}"
         return
     fi
     local msa_commit msa_dir
-    msa_commit=$(sed -n 's/^ARG MSA_COMMIT=\([0-9a-f]\{40\}\)$/\1/p' "${REPO_ROOT}/docker/Dockerfile.cu134")
+    msa_commit=$(sed -n 's/^ARG MSA_COMMIT=\([0-9a-f]\{40\}\)$/\1/p' "${REPO_ROOT}/docker/Dockerfile")
     if [ -z "$msa_commit" ]; then
-        echo "FATAL: no MSA_COMMIT default in docker/Dockerfile.cu134"
+        echo "FATAL: no MSA_COMMIT default in docker/Dockerfile"
         exit 1
     fi
     msa_dir="${CI_CACHE_DIR}/sglang-ci/minimax-msa/${msa_commit}"
