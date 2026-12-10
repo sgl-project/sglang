@@ -1,5 +1,9 @@
 """DSA sparse MLA prefill for fp8_ds_mla KV on gfx950: same contract as
-`triton_sparse_mla_fwd` for H <= 16 heads and 656-byte KV rows."""
+`triton_sparse_mla_fwd` for H <= 16 heads and 656-byte KV rows.
+
+Set SGLANG_OPT_K31_SPARSE_MLA_PREFILL_SINGLE_TILE=1 to try a single LDS tile
+for non-split prefill with T >= 1024, H = 12, d_v = 512 and topk = 2048.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +11,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -16,12 +22,18 @@ _ROW_BYTES = 656
 
 
 @cache_once
-def _jit_module() -> Module:
+def _jit_module(single_tile: bool) -> Module:
+    if single_tile:
+        return load_jit(
+            "sparse_mla_prefill_gfx950_single_tile",
+            cuda_files=["attention/sparse_mla_prefill_gfx950.cuh"],
+            cuda_wrappers=[("run", "SparseMlaPrefillGfx950Kernel::run<true>")],
+        )
     return load_jit(
         "sparse_mla_prefill_gfx950",
         cuda_files=["attention/sparse_mla_prefill_gfx950.cuh"],
         cuda_wrappers=[
-            ("run", "SparseMlaPrefillGfx950Kernel::run"),
+            ("run", "SparseMlaPrefillGfx950Kernel::run<false>"),
             ("run_split", "SparseMlaPrefillGfx950Kernel::run_split"),
         ],
     )
@@ -67,7 +79,17 @@ def sparse_mla_prefill_gfx950(
     kv_rows = kv.view(torch.uint8).reshape(kv.shape[0], _ROW_BYTES)
     out = torch.empty(seq, H, d_v, device=q_nope.device, dtype=torch.bfloat16)
     lse = torch.empty(seq, H, device=q_nope.device, dtype=torch.float32)
-    _jit_module().run(
+    # The single-tile schedule was measured on the Kimi-K3.1 TP8 prefill shape.
+    single_tile = (
+        seq >= 1024
+        and H == 12
+        and d_v == 512
+        and idx.shape[1] == 2048
+        and envs.SGLANG_OPT_K31_SPARSE_MLA_PREFILL_SINGLE_TILE.get()
+        and (hip := current_arch().hip) is not None
+        and hip.gcn_arch == "gfx950"
+    )
+    _jit_module(single_tile).run(
         q_nope, q_rope, kv_rows, idx, out, lse, float(sm_scale), int(return_lse)
     )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
@@ -111,7 +133,7 @@ def sparse_mla_split_gfx950(
         seq, splits, H, d_v, device=q_nope.device, dtype=torch.float32
     )
     part_ml = torch.empty(2, seq, splits, H, device=q_nope.device, dtype=torch.float32)
-    _jit_module().run_split(
+    _jit_module(False).run_split(
         q_nope,
         q_rope,
         kv_rows,

@@ -42,7 +42,6 @@ constexpr int kThreads = 64 * kWaves;
 constexpr int kTileBytes = kKeys * kRow;
 constexpr int kRowChunks = kRow / 16;  // 41 16-B chunks per row
 constexpr int kRowsPerWave = kKeys / kWaves;
-constexpr int kStages = 2;  // KV tiles in flight
 
 struct Params {
   const __bf16* q_nope;
@@ -106,8 +105,10 @@ SGL_DEVICE float xsum16(float x) {
 
 // kStages tiles of KV rows live in LDS; wave w fetches rows [8w, 8w + 8) of each tile with
 // LDS DMA (lanes 0..40 move one 16-B chunk each), addressed from wave-uniform indices.
-template <bool kSplit>
-__global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Params p) {
+template <bool kSplit, bool kSingleTile = false>
+__global__ __launch_bounds__(kThreads, kSingleTile ? 4 : 0) void sparse_mla_prefill_kernel(const Params p) {
+  static_assert(!(kSplit && kSingleTile));
+  constexpr int kStages = kSingleTile ? 1 : 2;
   __shared__ __attribute__((aligned(16))) uint8_t s_kv[kStages][kTileBytes];
   __shared__ __attribute__((aligned(16))) float s_mask[kStages][kKeys];  // 0 or -inf per key
   __shared__ floatx4 s_red[kWaves][2][64];
@@ -180,16 +181,21 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Para
     }
   };
 
-  // VMEM order per iteration i: 8 DMAs of tile i+S-1, then the index load of tile i+2S-1.
+  // Two-stage VMEM order per iteration i: 8 DMAs of tile i+S-1, then the index load of tile i+2S-1.
   // vq[r] = indices of tile j+S-1+r at the top of iteration j, so the indices a DMA needs
   // were loaded before the DMAs of the tile we wait for.
   int vq[kStages];
+  if constexpr (kSingleTile) {
+    issue_kv(0, load_idx(0));
+    vq[0] = load_idx(1);
+  } else {
 #pragma unroll
-  for (int j = 0; j < kStages - 1; ++j)
-    if (j < ntiles) issue_kv(j, load_idx(j));
+    for (int j = 0; j < kStages - 1; ++j)
+      if (j < ntiles) issue_kv(j, load_idx(j));
 #pragma unroll
-  for (int r = 0; r < kStages; ++r)
-    vq[r] = load_idx(kStages - 1 + r);
+    for (int r = 0; r < kStages; ++r)
+      vq[r] = load_idx(kStages - 1 + r);
+  }
 
   // Online softmax state for head n (identical in all 4 waves), log2 domain.
   float m_i = -INFINITY;
@@ -209,16 +215,33 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Para
 
   for (int j = 0; j < ntiles; ++j) {
     const int stage = j % kStages;
-    // Tile j's DMAs must have landed; only one index load was issued after them.
-    asm volatile("s_waitcnt vmcnt(1)" ::: "memory");
+    if constexpr (kSingleTile) {
+      asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    } else {
+      // Tile j's DMAs must have landed; only one index load was issued after them.
+      asm volatile("s_waitcnt vmcnt(1)" ::: "memory");
+    }
     lds_barrier();  // tile j visible to all waves; everyone is done with tile j-1
-    if (j + kStages - 1 < ntiles) issue_kv((j + kStages - 1) % kStages, vq[0]);
+    if constexpr (!kSingleTile) {
+      if (j + kStages - 1 < ntiles) issue_kv((j + kStages - 1) % kStages, vq[0]);
 #pragma unroll
-    for (int r = 0; r + 1 < kStages; ++r)
-      vq[r] = vq[r + 1];
-    vq[kStages - 1] = load_idx(j + 2 * kStages - 1);
+      for (int r = 0; r + 1 < kStages; ++r)
+        vq[r] = vq[r + 1];
+      vq[kStages - 1] = load_idx(j + 2 * kStages - 1);
+    }
 
     const uint8_t* kvs = s_kv[stage];
+    intx2 pv[8];
+    floatx4 saved_mk0, saved_mk1;
+    if constexpr (kSingleTile) {
+      // QK's reduction barrier can also release the KV tile if PV and the
+      // softmax mask no longer need to read it. Keep raw fp8 packed for PV.
+#pragma unroll
+      for (int nb = 0; nb < 8; ++nb)
+        pv[nb] = __builtin_amdgcn_ds_read_tr8_b64_v2i32((lds_intx2*)(kvs + v_off + nb * 16));
+      saved_mk0 = *reinterpret_cast<const floatx4*>(&s_mask[stage][g * 4]);
+      saved_mk1 = *reinterpret_cast<const floatx4*>(&s_mask[stage][16 + g * 4]);
+    }
 
     // ---- QK partial over this wave's 128 NoPE dims: S^T[key, head] ----
     floatx4 c0 = {0, 0, 0, 0}, c1 = {0, 0, 0, 0};
@@ -250,6 +273,12 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Para
     s_red[w][0][l] = c0;
     s_red[w][1][l] = c1;
     lds_barrier();
+    if constexpr (kSingleTile) {
+      // Every wave has finished its reads from s_kv and s_mask. Overlap the
+      // next tile's DMA with the rest of softmax and the register-resident PV.
+      if (j + 1 < ntiles) issue_kv(0, vq[0]);
+      vq[0] = load_idx(j + 2);
+    }
     floatx4 s0 = s_red[0][0][l], s1 = s_red[0][1][l];
 #pragma unroll
     for (int ww = 1; ww < kWaves; ++ww) {
@@ -258,8 +287,8 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Para
     }
 
     // ---- online softmax over the tile's 32 keys for head n ----
-    const floatx4 mk0 = *reinterpret_cast<const floatx4*>(&s_mask[stage][g * 4]);
-    const floatx4 mk1 = *reinterpret_cast<const floatx4*>(&s_mask[stage][16 + g * 4]);
+    const floatx4 mk0 = kSingleTile ? saved_mk0 : *reinterpret_cast<const floatx4*>(&s_mask[stage][g * 4]);
+    const floatx4 mk1 = kSingleTile ? saved_mk1 : *reinterpret_cast<const floatx4*>(&s_mask[stage][16 + g * 4]);
     float sv[8];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -296,7 +325,8 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_kernel(const Para
     // ---- PV over this wave's 128 output dims: O^T[dim, head] ----
 #pragma unroll
     for (int nb = 0; nb < 8; ++nb) {
-      const intx2 v = __builtin_amdgcn_ds_read_tr8_b64_v2i32((lds_intx2*)(kvs + v_off + nb * 16));
+      const intx2 v =
+          kSingleTile ? pv[nb] : __builtin_amdgcn_ds_read_tr8_b64_v2i32((lds_intx2*)(kvs + v_off + nb * 16));
       acc[nb] = mfma(cvt_fp8x8(v), pb, acc[nb]);
     }
   }
@@ -366,6 +396,7 @@ __global__ __launch_bounds__(128) void sparse_mla_split_combine_kernel(const Par
 }  // namespace sparse_mla_prefill_gfx950
 
 struct SparseMlaPrefillGfx950Kernel {
+  template <bool kSingleTile>
   static void
   run(const tvm::ffi::TensorView q_nope,   // [T, H, 512] bf16, unit inner stride
       const tvm::ffi::TensorView q_rope,   // [T, H, 64] bf16, unit inner stride
@@ -409,7 +440,8 @@ struct SparseMlaPrefillGfx950Kernel {
     p.topk = static_cast<int>(indices.size(1));
     p.qk_scale = static_cast<float>(sm_scale * 1.4426950408889634);
     p.store_lse = static_cast<int>(store_lse);
-    LaunchKernel(static_cast<uint32_t>(T), k::kThreads, q_nope.device())(k::sparse_mla_prefill_kernel<false>, p);
+    LaunchKernel(static_cast<uint32_t>(T), k::kThreads, q_nope.device())(
+        k::sparse_mla_prefill_kernel<false, kSingleTile>, p);
   }
 
   // The same attention with each row's key tiles split over `splits` CTAs, then combined

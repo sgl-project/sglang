@@ -2,12 +2,14 @@
 
 import math
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import sglang.kernels.ops.attention.dsa.sparse_mla_decode_gfx950 as mla_gfx950
 import sglang.kernels.ops.attention.dsa.triton_sparse_mla as tsm
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.dsa import sparse_mla_prefill_gfx950
 from sglang.kernels.ops.attention.dsa.transform_index import (
     transform_index_page_table_dcp,
@@ -29,6 +31,7 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
     triton_sparse_mla_decode_splitk,
 )
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa import dsa_backend_hip
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
@@ -501,6 +504,58 @@ def test_sparse_mla_prefill_gfx950():
     o, r = out[0, keep].float(), ref_out[keep]
     assert ((o - r).norm() / r.norm()).item() < 4e-3
     torch.testing.assert_close(lse[keep], ref_lse[keep], rtol=0, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "seq,heads,topk,eligible",
+    [
+        (512, 12, 2048, False),  # split-K
+        (1023, 12, 2048, False),
+        (1024, 12, 2048, True),
+        (1025, 8, 2048, False),
+        (1025, 12, 2049, False),
+    ],
+)
+def test_gfx950_single_tile_sparse_prefill(seq, heads, topk, eligible):
+    """Reusing LDS must not mix masks or PV operands from consecutive tiles."""
+    hip = current_arch().hip
+    if hip is None or hip.gcn_arch != "gfx950":
+        pytest.skip("gfx950 kernel")
+
+    kv, keys, qn, qr, idx = _scaled_kv_case(seq, heads, topk, _PREFILL_POOL, seed=seq)
+    idx[0] = -1
+    idx[1] = -1
+    idx[1, 32] = 7
+    idx[2, ::2] = -1
+    qn, qr = (q.transpose(0, 1).contiguous().transpose(0, 1) for q in (qn, qr))
+    args = qn, qr, kv, idx.long().T.contiguous().T.unsqueeze(1), 576**-0.5
+    flag = envs.SGLANG_OPT_K31_SPARSE_MLA_PREFILL_SINGLE_TILE
+    with patch.object(
+        sparse_mla_prefill_gfx950,
+        "_jit_module",
+        wraps=sparse_mla_prefill_gfx950._jit_module,
+    ) as module:
+        with flag.override(False):
+            baseline, base_lse = triton_sparse_mla_fwd(*args, return_lse=True)
+            module.assert_called_once_with(False)
+        module.reset_mock()
+        with flag.override(True):
+            out, lse = triton_sparse_mla_fwd(*args, return_lse=True)
+            module.assert_called_once_with(eligible)
+            if eligible:
+                out_only = triton_sparse_mla_fwd(*args)
+                assert torch.equal(
+                    out_only.view(torch.int16), baseline.view(torch.int16)
+                )
+    assert torch.equal(out.view(torch.int16), baseline.view(torch.int16))
+    assert torch.equal(lse.view(torch.int32), base_lse.view(torch.int32))
+
+    if eligible:
+        q = torch.cat((qn[:4].float(), qr[:4].float()), -1)
+        ref_out, ref_lse = _keys_reference(q, keys, idx[:4], args[-1])
+        assert torch.all(out[0, 0] == 0) and torch.isneginf(lse[0]).all()
+        assert _rel_err(out[0, :4], ref_out) < 4e-3
+        torch.testing.assert_close(lse[:4], ref_lse, rtol=0, atol=1e-4)
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
