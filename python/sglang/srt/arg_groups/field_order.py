@@ -606,5 +606,6 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_radix_cache_prompt_only",
     "checkpoint_prepare_on_startup",
     "lm_head_vp_size",
+    "enable_flashindexer",
 )
 # fmt: on

@@ -845,7 +845,7 @@ def _run_prefill_split_op(monkeypatch, indexer, positions, x, q_lora):
     monkeypatch.setattr(
         indexer,
         "_get_topk_ragged",
-        lambda _batch, _layer, q_fp8, weights, *rest: seen.topk_inputs.append(
+        lambda _batch, _layer, q_fp8, weights, *rest, **kwargs: seen.topk_inputs.append(
             (q_fp8, weights)
         ),
     )
