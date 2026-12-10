@@ -605,6 +605,8 @@ POSITIONAL_FIELD_ORDER = (
     "allowed_local_media_paths",
     "disaggregation_decode_radix_cache_prompt_only",
     "checkpoint_prepare_on_startup",
+    "lm_head_vp_size",
+    "enable_flashindexer",
     "hicache_mamba_full_memory_ratio",
 )
 # fmt: on

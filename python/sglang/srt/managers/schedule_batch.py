@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Tuple, Union
 import msgspec
 import torch
 
+from sglang.kernels.ops.mamba.sconv_tracking import exact_track_seqlen
 from sglang.srt.beam_search.batch_tail import (
     BeamTail,
     append_beam_tail,
@@ -60,7 +61,6 @@ from sglang.srt.beam_search.batch_tail import (
     num_beam_member_rows,
     strip_beam_tail,
 )
-from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
@@ -81,7 +81,6 @@ from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
-from sglang.srt.mem_cache.common import evict_from_tree_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.kv.alloc.demand import windows_retire_by_forward
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -231,40 +230,10 @@ def unresumable_abort_message(*, is_bidir: bool = False) -> str:
     )
 
 
-def release_req(
-    *,
-    req: Req,
-    remaing_req_count: int,
-    tree_cache: BasePrefixCache,
-    request_retirer: RequestRetirer,
-    offload_kv: bool = True,
-) -> bool:
-    """Returns whether the request can be resumed."""
-    resumable = request_retirer.retract(req, offload_kv=offload_kv)
-    # NOTE(lsyin): we should use the newly evictable memory instantly.
-    num_tokens = remaing_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
-    evict_from_tree_cache(tree_cache, num_tokens)
-
-    req.reset_for_retract()
-    return resumable
-
-
-def free_beam_member_rows(
-    req: Req, req_to_token_pool, token_to_kv_pool_allocator
-) -> None:
-    """Free a beam leader's member rows. Call before releasing the leader:
-    the member rows are found through its lockstep allocated length."""
-    free_member_rows(
-        req.beam_group, kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator)
-    )
-
-
 def retract_all(
     *,
     reqs: List[Req],
-    tree_cache: BasePrefixCache,
     request_retirer: RequestRetirer,
-    offload_kv: bool = True,
 ) -> List[Req]:
     """Returns the requests to abort, each with its abort reason recorded: those
     that cannot be resumed, and beam leaders, since beam groups cannot be
@@ -272,31 +241,22 @@ def retract_all(
     reqs_to_abort = []
     for idx, req in enumerate(reqs):
         if req.beam_group is not None:
-            req.request_finish(
+            _retract_to_abort(
+                req,
                 FINISH_ABORT(
                     "Beam search group aborted: beam groups cannot be retracted, "
                     "so they are aborted instead of being requeued.",
                     status_code=HTTPStatus.SERVICE_UNAVAILABLE,
-                )
-            )
-            free_beam_member_rows(
-                req, tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator
-            )
-            release_req(
-                req=req,
-                remaing_req_count=len(reqs) - idx,
-                tree_cache=tree_cache,
+                ),
                 request_retirer=request_retirer,
-                offload_kv=False,
+                evict_for_req_count=len(reqs) - idx,
             )
             reqs_to_abort.append(req)
             continue
-        if not release_req(
-            req=req,
-            remaing_req_count=len(reqs) - idx,
-            tree_cache=tree_cache,
-            request_retirer=request_retirer,
-            offload_kv=offload_kv,
+        # Decode-side retract rebootstraps or aborts, so a host backup would be
+        # discarded; non-decode modes never offload.
+        if not request_retirer.retract(
+            req, evict_for_req_count=len(reqs) - idx, offload_kv=False
         ):
             req.request_finish(
                 FINISH_ABORT(
@@ -306,6 +266,162 @@ def retract_all(
             )
             reqs_to_abort.append(req)
     return reqs_to_abort
+
+
+def _retract_to_abort(
+    req: Req,
+    reason: FINISH_ABORT,
+    *,
+    request_retirer: RequestRetirer,
+    evict_for_req_count: int,
+) -> None:
+    """Record `reason` and retract without a host backup; the caller ends the
+    request with `RequestRetirer.abort_retracted`."""
+    req.request_finish(reason)
+    request_retirer.retract(
+        req, evict_for_req_count=evict_for_req_count, offload_kv=False
+    )
+
+
+def _retract_victim(
+    req: Req,
+    *,
+    request_retirer: RequestRetirer,
+    evict_for_req_count: int,
+) -> bool:
+    """Retract one victim; return whether it can resume, else it is aborted
+    with its reason recorded."""
+    if req.beam_group is not None:
+        _retract_to_abort(
+            req,
+            FINISH_ABORT(
+                "Beam search group aborted: KV cache pool is full. Beam "
+                "groups cannot be retracted, so they are aborted instead "
+                "of being requeued.",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            ),
+            request_retirer=request_retirer,
+            evict_for_req_count=evict_for_req_count,
+        )
+        return False
+    if request_retirer.retract(
+        req, evict_for_req_count=evict_for_req_count, offload_kv=True
+    ):
+        return True
+    # No backup or rebuild exists and the device KV is already freed.
+    if get_disagg().disaggregation_mode != "decode":
+        message = unresumable_abort_message()
+        status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    elif get_disagg().disaggregation_decode_retraction_backup == "host_pool":
+        message = "Retraction host KV pool exhausted. Aborting the request."
+        status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+    else:
+        message = (
+            "Retracted under decode memory pressure without a KV backup. Retry later."
+        )
+        status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    req.request_finish(FINISH_ABORT(message, status_code=status_code))
+    logger.warning("retract_decode: aborted request %s: %s", req.rid, message)
+    return False
+
+
+def decode_retraction_order(reqs: List[Req]) -> List[int]:
+    """Return indices ordered from most-preferred to least-preferred to keep.
+
+    The retraction loop pops from the end of this list, so the least-preferred
+    request is retracted first.
+    """
+    sorted_indices = list(range(len(reqs)))
+
+    # TODO(lsyin): improve retraction policy for radix cache
+
+    def length_key(req: Req) -> Tuple[int, int]:
+        return (len(req.output_ids), -len(req.origin_input_ids))
+
+    if get_schedule().retraction_policy == "priority":
+        priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
+
+        def retraction_key(req: Req) -> Tuple[int, int, int]:
+            priority = req.priority
+            if priority is None:
+                priority = (
+                    sys.maxsize
+                    if get_schedule().schedule_low_priority_values_first
+                    else -sys.maxsize - 1
+                )
+            return (priority * (-priority_sign), *length_key(req))
+
+        sorted_indices.sort(
+            key=lambda i: retraction_key(reqs[i]),
+            reverse=True,
+        )
+        return sorted_indices
+
+    sorted_indices.sort(
+        key=lambda i: length_key(reqs[i]),
+        reverse=True,
+    )
+    return sorted_indices
+
+
+@capacity_decision
+def retract_decode(
+    *, batch: ScheduleBatch, request_retirer: RequestRetirer
+) -> Tuple[List[Req], float, List[Req]]:
+    """Retract the decoding requests when there is not enough memory."""
+    sorted_indices = decode_retraction_order(batch.reqs)
+    sorted_indices = beam_retraction_order(sorted_indices, batch.reqs)
+
+    retracted_reqs = []
+    reqs_to_abort: List[Req] = []
+    first_iter = True
+    while first_iter or (not batch.check_decode_mem(selected_indices=sorted_indices)):
+        if len(sorted_indices) == 1:
+            # Always keep at least one request
+            break
+
+        first_iter = False
+        idx = sorted_indices.pop()
+        req = batch.reqs[idx]
+        if _retract_victim(
+            req,
+            request_retirer=request_retirer,
+            evict_for_req_count=len(sorted_indices),
+        ):
+            retracted_reqs.append(req)
+        else:
+            reqs_to_abort.append(req)
+
+    if len(sorted_indices) <= 1 and not batch.check_decode_mem(
+        selected_indices=sorted_indices
+    ):
+        # Even the last remaining request cannot fit in memory.
+        # Instead of crashing the scheduler, gracefully abort it.
+        last_idx = sorted_indices.pop()
+        last_req = batch.reqs[last_idx]
+        _retract_to_abort(
+            last_req,
+            FINISH_ABORT(
+                "Out of memory even after retracting all other requests "
+                "in the decode batch. Aborting the last request.",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            ),
+            request_retirer=request_retirer,
+            evict_for_req_count=0,
+        )
+        reqs_to_abort.append(last_req)
+        logger.warning(
+            "retract_decode: aborted last request %s due to OOM", last_req.rid
+        )
+
+    batch.filter_batch(keep_indices=sorted_indices)
+
+    # Reqs in batch are filtered
+    new_estimate_ratio = NewTokenRatioTracker.estimate_new_token_ratio_after_retract(
+        batch.reqs
+    )
+
+    return retracted_reqs, new_estimate_ratio, reqs_to_abort
 
 
 def token_id_rows_for_extend(
@@ -536,6 +652,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Full-DP metadata from the existing scheduler gather.
     dp_spec_prefill_coordination_metadata: Optional[tuple] = None
     dp_spec_prefill_coordination_applied: bool = False
+    dp_spec_prefill_coordination_prefills: Optional[List[bool]] = None
 
     # For DP attention
     is_extend_in_batch: bool = False
@@ -1168,6 +1285,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             min(seq_end, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else seq_end
         )
         track_extend_len = max(0, track_end - prefix_len)
+        if req.shares_history and prefix_len % checkpoint_grid != 0:
+            return self._streaming_turn_track_entry(
+                req=req,
+                checkpoint_grid=checkpoint_grid,
+                state_chunk_size=state_chunk_size,
+            )
         if get_parallel().dcp_enabled:
             # DCP widens radix pages beyond scheduler chunk boundaries. Pick an
             # absolute page depth only when the kernel produced an h snapshot.
@@ -1224,25 +1347,53 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # See _force_track_h() for more details.
                 mamba_track_seqlen = _force_track_h(branch)
                 mamba_track_seqlen_aligned = branch
-            kv_storage_of(
-                self.req_to_token_pool, self.token_to_kv_pool_allocator
-            ).advance(
-                req,
-                tracking=TrackingAdvance(
-                    boundary=mamba_track_seqlen_aligned,
-                    last_position=track_position,
-                    next_position=track_position
-                    if get_exec().mamba.enable_mamba_extra_buffer_lazy
-                    else self.req_to_token_pool.get_mamba_ping_pong_other_idx(
-                        track_position
-                    ),
-                ),
+            self._advance_state_tracking(
+                req, boundary=mamba_track_seqlen_aligned, track_position=track_position
             )
 
         return _MambaRadixCacheV2TrackEntry(
             track_mask=mask,
             track_position=track_position,
             track_seqlen=mamba_track_seqlen,
+        )
+
+    def _streaming_turn_track_entry(
+        self, *, req: Req, checkpoint_grid: int, state_chunk_size: int
+    ) -> _MambaRadixCacheV2TrackEntry:
+        """A streaming turn resumes off the page grid, so a checkpoint counted from
+        its prefix names no radix page: track the last page boundary the extend
+        crosses at an exact depth, which must leave a full state chunk inside it."""
+        boundary = req.extend_end // checkpoint_grid * checkpoint_grid
+        track_position = req.kv.mamba_next_track_idx
+        if boundary - req.prefix_len < state_chunk_size:
+            return _MambaRadixCacheV2TrackEntry(
+                track_mask=False, track_position=track_position, track_seqlen=-1
+            )
+        self._advance_state_tracking(
+            req, boundary=boundary, track_position=track_position
+        )
+        return _MambaRadixCacheV2TrackEntry(
+            track_mask=True,
+            track_position=track_position,
+            track_seqlen=exact_track_seqlen(boundary),
+        )
+
+    def _advance_state_tracking(
+        self, req: Req, *, boundary: int, track_position: int
+    ) -> None:
+        kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator).advance(
+            req,
+            tracking=TrackingAdvance(
+                boundary=boundary,
+                last_position=track_position,
+                next_position=(
+                    track_position
+                    if get_exec().mamba.enable_mamba_extra_buffer_lazy
+                    else self.req_to_token_pool.get_mamba_ping_pong_other_idx(
+                        track_position
+                    )
+                ),
+            ),
         )
 
     def _collect_deferred_mamba_cow_and_clear(self, reqs):
@@ -1447,159 +1598,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             num_tokens=num_tokens,
             requests=requests,
             spec_algorithm=self.spec_algorithm,
-        )
-
-    @capacity_decision
-    def retract_decode(
-        self, request_retirer: RequestRetirer
-    ) -> Tuple[List[Req], float, List[Req]]:
-        """Retract the decoding requests when there is not enough memory."""
-        sorted_indices = self._get_decode_retraction_order(self.reqs)
-        sorted_indices = beam_retraction_order(sorted_indices, self.reqs)
-
-        retracted_reqs = []
-        reqs_to_abort: List[Req] = []
-        first_iter = True
-        while first_iter or (
-            not self.check_decode_mem(selected_indices=sorted_indices)
-        ):
-            if len(sorted_indices) == 1:
-                # Always keep at least one request
-                break
-
-            first_iter = False
-            idx = sorted_indices.pop()
-            req = self.reqs[idx]
-            if req.beam_group is not None:
-                req.request_finish(
-                    FINISH_ABORT(
-                        "Beam search group aborted: KV cache pool is full. Beam "
-                        "groups cannot be retracted, so they are aborted instead "
-                        "of being requeued.",
-                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                    )
-                )
-                reqs_to_abort.append(req)
-                free_beam_member_rows(
-                    req, self.req_to_token_pool, self.token_to_kv_pool_allocator
-                )
-                # Aborting, so a host backup to resume from would be wasted.
-                self.release_req(
-                    idx, len(sorted_indices), request_retirer, offload_kv=False
-                )
-                continue
-            # release memory and don't insert into the tree because we need the space instantly
-            if self.release_req(idx, len(sorted_indices), request_retirer):
-                retracted_reqs.append(req)
-            else:
-                # No backup or rebuild exists and the device KV is already freed.
-                if get_disagg().disaggregation_mode != "decode":
-                    message = unresumable_abort_message()
-                    status_code = HTTPStatus.SERVICE_UNAVAILABLE
-                elif (
-                    get_disagg().disaggregation_decode_retraction_backup == "host_pool"
-                ):
-                    message = "Retraction host KV pool exhausted. Aborting the request."
-                    status_code = HTTPStatus.INTERNAL_SERVER_ERROR
-                else:
-                    message = (
-                        "Retracted under decode memory pressure without a KV "
-                        "backup. Retry later."
-                    )
-                    status_code = HTTPStatus.SERVICE_UNAVAILABLE
-                req.request_finish(FINISH_ABORT(message, status_code=status_code))
-                reqs_to_abort.append(req)
-                logger.warning(
-                    "retract_decode: aborted request %s: %s", req.rid, message
-                )
-
-        if len(sorted_indices) <= 1 and not self.check_decode_mem(
-            selected_indices=sorted_indices
-        ):
-            # Even the last remaining request cannot fit in memory.
-            # Instead of crashing the scheduler, gracefully abort it.
-            last_idx = sorted_indices.pop()
-            last_req = self.reqs[last_idx]
-            last_req.request_finish(
-                FINISH_ABORT(
-                    "Out of memory even after retracting all other requests "
-                    "in the decode batch. Aborting the last request.",
-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                )
-            )
-            reqs_to_abort.append(last_req)
-            if last_req.beam_group is not None:
-                free_beam_member_rows(
-                    last_req, self.req_to_token_pool, self.token_to_kv_pool_allocator
-                )
-            self.release_req(last_idx, 0, request_retirer, offload_kv=False)
-            logger.warning(
-                "retract_decode: aborted last request %s due to OOM", last_req.rid
-            )
-
-        self.filter_batch(keep_indices=sorted_indices)
-
-        # Reqs in batch are filtered
-        new_estimate_ratio = (
-            NewTokenRatioTracker.estimate_new_token_ratio_after_retract(self.reqs)
-        )
-
-        return retracted_reqs, new_estimate_ratio, reqs_to_abort
-
-    @staticmethod
-    def _get_decode_retraction_order(reqs: List[Req]) -> List[int]:
-        """Return indices ordered from most-preferred to least-preferred to keep.
-
-        The retraction loop pops from the end of this list, so the least-preferred
-        request is retracted first.
-        """
-        sorted_indices = list(range(len(reqs)))
-
-        # TODO(lsyin): improve retraction policy for radix cache
-
-        def length_key(req: Req) -> Tuple[int, int]:
-            return (len(req.output_ids), -len(req.origin_input_ids))
-
-        if get_schedule().retraction_policy == "priority":
-            priority_sign = (
-                1 if get_schedule().schedule_low_priority_values_first else -1
-            )
-
-            def retraction_key(req: Req) -> Tuple[int, int, int]:
-                priority = req.priority
-                if priority is None:
-                    priority = (
-                        sys.maxsize
-                        if get_schedule().schedule_low_priority_values_first
-                        else -sys.maxsize - 1
-                    )
-                return (priority * (-priority_sign), *length_key(req))
-
-            sorted_indices.sort(
-                key=lambda i: retraction_key(reqs[i]),
-                reverse=True,
-            )
-            return sorted_indices
-
-        sorted_indices.sort(
-            key=lambda i: length_key(reqs[i]),
-            reverse=True,
-        )
-        return sorted_indices
-
-    def release_req(
-        self,
-        idx: int,
-        remaing_req_count: int,
-        request_retirer: RequestRetirer,
-        offload_kv: bool = True,
-    ) -> bool:
-        return release_req(
-            req=self.reqs[idx],
-            remaing_req_count=remaing_req_count,
-            tree_cache=self.tree_cache,
-            request_retirer=request_retirer,
-            offload_kv=offload_kv,
         )
 
     def prepare_encoder_info_decode(self):
@@ -2018,6 +2016,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             spec_info=self.spec_info,
             dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,
             dp_spec_prefill_coordination_applied=self.dp_spec_prefill_coordination_applied,
+            dp_spec_prefill_coordination_prefills=self.dp_spec_prefill_coordination_prefills,
             global_num_tokens=self.global_num_tokens,
             global_num_tokens_for_logprob=self.global_num_tokens_for_logprob,
             can_run_decode_cuda_graph=self.can_run_decode_cuda_graph,

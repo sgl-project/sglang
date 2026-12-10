@@ -32,6 +32,7 @@ from sglang.kernels.ops.activation.multimax import multimax
 from sglang.kernels.ops.attention.dsv4 import fused_rope_inplace
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
+from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -177,6 +178,9 @@ class Ernie5_5DSparkStage(Ernie5_5DecoderLayer):
 
 
 class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
+    draft_parallel_spec = DraftParallelSpec(
+        tp_execution=DraftTPExecution.TARGET_LAYOUT, dp_deepep=True
+    )
     # The draft embeds and projects through the target's vocabulary modules.
     uses_own_vocab_modules = False
 
