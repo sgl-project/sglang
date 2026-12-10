@@ -93,7 +93,7 @@ from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_VALUES
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     check_lora_marlin_fp8_moe_layer,
     prepare_fp8_layer_for_marlin,
-    repack_moe_fp8_layer_for_marlin,
+    prepare_moe_fp8_layer_for_marlin,
 )
 from sglang.srt.layers.quantization.mxfp8_block_convert import (
     mxfp8_block_convert_required,
@@ -148,7 +148,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.aiter import AiterMoeQuantInfo
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
     from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config
-    from sglang.srt.models.utils import WeightsMapper
+    from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
@@ -2523,6 +2523,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         )
                 layer.w13_weight.is_shuffled = is_shuffled
                 layer.w2_weight.is_shuffled = is_shuffled
+                if is_shuffled:
+                    layer._aiter_gate_up_interleaved = bool(gu_intv)
                 if get_moe_a2a_backend().is_megamoe():
                     from sglang.srt.layers.moe.mega_moe import (
                         build_mega_moe_experts_weights,
@@ -3150,7 +3152,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             self.process_weights_hip_scale_padding(layer)
 
     def _process_weights_for_marlin(self, layer: Module) -> None:
-        if self.use_mxfp8 and not self.quant_config.is_checkpoint_fp8_serialized:
+        if not self.use_mxfp8:
+            prepare_moe_fp8_layer_for_marlin(
+                layer, self.weight_block_size, torch.bfloat16
+            )
+            return
+        if not self.quant_config.is_checkpoint_fp8_serialized:
             # Online MXFP8 uses the serialized checkpoint layout before repacking.
             for name in ("w13", "w2"):
                 weight = getattr(layer, f"{name}_weight").data
@@ -3168,12 +3175,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     f"{name}_weight_scale_inv",
                     Parameter(scale.view(experts, rows, k // 32), requires_grad=False),
                 )
-        repack_moe_fp8_layer_for_marlin(
-            layer,
-            "mxfp8" if self.use_mxfp8 else "block",
-            scales="weight_scale_inv",
-            block_n=None if self.use_mxfp8 else self.weight_block_size[0],
-        )
+        # BF16 Marlin scales are faster than the E8M0-scale kernel.
+        prepare_moe_fp8_layer_for_marlin(layer, [1, 32], torch.bfloat16)
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if self.use_marlin:
@@ -4064,10 +4067,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         fused_moe_kwargs = None
         gate_up_interleaved = getattr(layer, "_aiter_gate_up_interleaved", None)
-        if (
-            gate_up_interleaved is not None
-            and (self.moe_runner_config.swiglu_limit or 0.0) > 0
-        ):
+        swiglu_limit = self.moe_runner_config.swiglu_limit or 0.0
+        if gate_up_interleaved is not None and (self.is_fp4_expert or swiglu_limit > 0):
             from aiter.ops.flydsl.moe_common import GateMode
 
             fused_moe_kwargs = {
@@ -4078,6 +4079,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 )
             }
 
+        fp8_activations = getattr(layer, "fp8_activations", None)
+        if fp8_activations is None:
+            fp8_activations = (
+                _is_shuffle_moe_mxfp4
+                and gate_up_interleaved is True
+                and swiglu_limit == 0.0
+            )
+
         return AiterMoeQuantInfo(
             w13_weight=w13_weight,
             w2_weight=w2_weight,
@@ -4085,12 +4094,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             w13_scale=w13_scale,
             w2_scale=w2_scale,
             expert_mask=layer.dispatcher.expert_mask_gpu if _use_aiter else None,
-            swiglu_limit=self.moe_runner_config.swiglu_limit or 0.0,
+            swiglu_limit=swiglu_limit,
             hidden_pad=getattr(layer, "hidden_pad", 0),
             intermediate_pad=getattr(layer, "intermediate_pad", 0),
-            fp8_activations=(
-                self.is_fp4_expert and getattr(layer, "fp8_activations", False)
-            ),
+            fp8_activations=self.is_fp4_expert and fp8_activations,
             fused_moe_kwargs=fused_moe_kwargs,
         )
 

@@ -15,8 +15,8 @@ ARG SGL_WHEELS_SOURCE=source
 ARG SGL_KERNEL_VERSION=0.4.11
 # Wheel build args
 ARG MANYLINUX_IMAGE=pytorch/manylinuxaarch64-builder:cuda13.4
-ARG DEEPGEMM_REF=v0.2.9
-ARG SGL_DEEP_GEMM_VERSION=0.2.9
+ARG DEEPGEMM_REF=v0.3.0
+ARG SGL_DEEP_GEMM_VERSION=0.3.0
 ARG DEEPEP_SOURCE_REF=sgl-deepep
 ARG SGL_DEEP_EP_VERSION=0.1.3
 ARG SGL_NCCL_VERSION=2.31.2
@@ -578,10 +578,11 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 FROM torch_deps AS halops_wheel
 
 # HALOps (https://github.com/PaddlePaddle/HALOps): MXFP8 w8a8 dense GEMM kernels
-# for the opt-in --fp8-gemm-backend=halops. Only prebuilt wheels are published,
-# so fetch the one matching this image's Python and platform. A missing or
-# mismatched wheel leaves /wheels empty and the install step skips it.
-ARG HALOPS_VERSION=0.1.0
+# for the opt-in --fp8-gemm-backend=halops and the DSA prefill top-k. Only
+# prebuilt wheels are published, so fetch the one matching this image's Python
+# and platform. A missing or mismatched wheel leaves /wheels empty and the
+# install step skips it.
+ARG HALOPS_VERSION=0.2.0
 ARG HALOPS_INDEX_URL=https://www.paddlepaddle.org.cn/packages/stable/cu132/halops/
 
 WORKDIR /build
@@ -1080,7 +1081,8 @@ ARG GDRCOPY_VERSION=2.5.1
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda \
-    GDRCOPY_HOME=/usr/src/gdrdrv-${GDRCOPY_VERSION}/
+    GDRCOPY_HOME=/usr/src/gdrdrv-${GDRCOPY_VERSION}/ \
+    SGLANG_RUST_BUILD_MODE=never
 
 # Point Triton at the CUDA 13.4 toolkit's ptxas instead of its bundled copy.
 ENV TRITON_PTXAS_PATH=/usr/local/cuda-13.4/bin/ptxas \
