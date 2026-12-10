@@ -11,6 +11,7 @@ import json
 import struct
 from typing import Callable, List, Optional, Sequence, Union
 
+import msgspec
 import numpy as np
 import numpy.typing as npt
 
@@ -36,6 +37,7 @@ from sglang.srt.disaggregation.common.messages import (
 from sglang.srt.disaggregation.common.utils import pack_int_lists, unpack_int_lists
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo,
+    LocalShmDescriptor,
     TransferInfo,
     normalize_kv_mem_kinds,
 )
@@ -132,6 +134,28 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
             "dst_kv_item_lens length mismatch: "
             f"got {len(dst_kv_item_lens)}, expected {len(dst_kv_ptrs)}"
         )
+    local_shm = None
+    if _has(msg, 27):
+        try:
+            local_shm = msgspec.json.decode(msg[27], type=LocalShmDescriptor)
+        except msgspec.DecodeError as exc:
+            raise WireError("Invalid SHM descriptor") from exc
+        offsets, lengths, items = (
+            local_shm["offsets"],
+            local_shm["lengths"],
+            local_shm["items"],
+        )
+        if (
+            items != dst_kv_item_lens
+            or not (len(offsets) == len(lengths) == len(items))
+            or any(
+                offset < 0
+                or not 0 < item <= length
+                or offset + length > local_shm["size"]
+                for offset, length, item in zip(offsets, lengths, items)
+            )
+        ):
+            raise WireError("Invalid SHM region geometry")
     return KVArgsRegisterInfo(
         room=msg[0].decode("ascii"),
         endpoint=msg[1].decode("ascii"),
@@ -161,7 +185,7 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
         dst_dcp_rank=int(msg[23].decode("ascii")) if _has(msg, 23) else 0,
         dst_draft_rows_dcp_collapsed=len(msg) > 25 and msg[25] == b"1",
         dst_unified_layout=json.loads(msg[26]) if _has(msg, 26) else None,
-        local_shm=json.loads(msg[27]) if _has(msg, 27) else None,
+        local_shm=local_shm,
         dst_num_slots=int(msg[17].decode("ascii")) if _has(msg, 17) else None,
         dst_state_item_lens=unpack_int_lists(msg[13], "I") if _has(msg, 13) else [],
         dst_state_dim_per_tensor=(

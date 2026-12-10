@@ -5,7 +5,7 @@ produce and consume these; handlers never see frames."""
 from __future__ import annotations
 
 import dataclasses
-from typing import List, Optional
+from typing import Annotated, List, Literal, Optional, TypedDict
 
 import msgspec
 import numpy as np
@@ -14,6 +14,17 @@ import numpy.typing as npt
 from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
 
 KV_MEM_KINDS = {"VRAM", "DRAM"}
+
+
+class LocalShmDescriptor(TypedDict):
+    version: Literal[1]
+    host: Annotated[list[str], msgspec.Meta(min_length=2, max_length=2)]
+    endpoint: Annotated[str, msgspec.Meta(min_length=1)]
+    token: Annotated[str, msgspec.Meta(pattern="^[0-9a-f]{64}$")]
+    size: Annotated[int, msgspec.Meta(gt=0)]
+    offsets: list[int]
+    lengths: list[int]
+    items: Annotated[list[int], msgspec.Meta(min_length=1)]
 
 
 def normalize_kv_mem_kinds(kinds: Optional[List[str]], expected_len: int) -> List[str]:
@@ -95,4 +106,4 @@ class KVArgsRegisterInfo:
     dst_aux_item_lens: Optional[List[int]] = None
     dst_unified_layout: Optional[dict] = None
     layout_error: Optional[str] = None
-    local_shm: Optional[dict] = None
+    local_shm: Optional[LocalShmDescriptor] = None
