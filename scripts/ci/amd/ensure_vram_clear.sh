@@ -157,7 +157,9 @@ dump_gpu_diagnostics() {
     timeout 30 rocm-smi --showmemuse 2>&1 || echo "rocm-smi --showmemuse timed out"
 }
 
+# ensure_vram_clear [rocm [EXPECTED_GPU_COUNT]]
 ensure_vram_clear() {
+    local expected_gpu_count="${2:-}"
     local max_retries=3
     local retry_count=0
     local vram_status=0
@@ -173,7 +175,7 @@ ensure_vram_clear() {
 
     # Unknown telemetry must not authorize container or process cleanup.
     echo "=== Initial GPU Memory Status ==="
-    check_vram_clear || vram_status=$?
+    check_vram_clear "$expected_gpu_count" || vram_status=$?
     if [ "$vram_status" -ne 0 ] && [ "$vram_status" -ne 1 ]; then
         return "$vram_status"
     fi
@@ -186,7 +188,7 @@ ensure_vram_clear() {
 
     # Fast path: if the runner is already clean, skip the cleanup loop
     # entirely so healthy jobs don't pay the ~35s/attempt cleanup cost.
-    if check_vram_clear; then
+    if check_vram_clear "$expected_gpu_count"; then
         echo "✓ VRAM is already clear; skipping cleanup."
         return 0
     else
@@ -241,7 +243,7 @@ ensure_vram_clear() {
 
         # Step 3: re-check.
         echo "Checking VRAM status..."
-        if check_vram_clear; then
+        if check_vram_clear "$expected_gpu_count"; then
             echo "✓ VRAM cleanup successful after $((retry_count + 1)) attempts"
             return 0
         else

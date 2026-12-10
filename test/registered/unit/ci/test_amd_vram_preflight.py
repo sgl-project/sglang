@@ -16,7 +16,7 @@ BUSY = "GPU[0] : GPU Memory Allocated (VRAM%): 6\n"
 
 
 class TestAMDVramPreflight(CustomTestCase):
-    def run_script(self, script, readings, *, sourced=False, gpu_count=1):
+    def run_script(self, script, readings, *, sourced=False, gpu_count=1, args=()):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             commands = root / "bin"
@@ -59,7 +59,7 @@ class TestAMDVramPreflight(CustomTestCase):
                     'exit "$(cat "$FAKE_ROOT/$index.status")"\n'
                 )
                 command.chmod(0o755)
-            argv = ["/bin/bash", str(AMD_SCRIPTS / script)]
+            argv = ["/bin/bash", str(AMD_SCRIPTS / script), *args]
             if sourced:
                 # A caller's condition disables errexit within a sourced function.
                 function = script.removesuffix(".sh")
@@ -111,6 +111,23 @@ class TestAMDVramPreflight(CustomTestCase):
                     "check_vram_clear.sh", [(report, 0)], gpu_count=2
                 )
                 self.assertEqual(completed.returncode, expected, completed.stdout)
+
+    def test_expected_gpu_count_must_match(self):
+        """A GPU missing from rocm-smi is unverified, even if every listed one is clear."""
+        clear_two = CLEAR + CLEAR.replace("GPU[0]", "GPU[1]")
+        for script, args, report, gpu_count, expected in (
+            ("check_vram_clear.sh", ["2"], clear_two, 2, 0),
+            ("check_vram_clear.sh", ["2"], CLEAR, 1, 2),
+            ("check_vram_clear.sh", ["x"], clear_two, 2, 2),
+            ("ensure_vram_clear.sh", ["rocm", "2"], clear_two, 2, 0),
+            ("ensure_vram_clear.sh", ["rocm", "2"], CLEAR, 1, 2),
+        ):
+            with self.subTest(script=script, args=args, gpu_count=gpu_count):
+                completed, actions = self.run_script(
+                    script, [(report, 0)], gpu_count=gpu_count, args=args
+                )
+                self.assertEqual(completed.returncode, expected, completed.stdout)
+                self.assertNotIn("pgrep ", actions)
 
     def test_partial_telemetry_never_starts_cleanup(self):
         completed, actions = self.run_script(

@@ -1,9 +1,16 @@
 #!/bin/bash
 
 # Return 0 for clear, 1 for verified busy, and 2 for unavailable telemetry.
+# An optional expected GPU count also returns 2 when rocm-smi lists another number.
 check_vram_clear() {
+    local expected_gpu_count="${1:-}"
     local vram_threshold_percent=5  # Allow up to 5% VRAM usage
     local memory_usage usage_status=0
+
+    if [[ -n "$expected_gpu_count" && ! "$expected_gpu_count" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: expected GPU count must be a positive integer, got '$expected_gpu_count'."
+        return 2
+    fi
 
     if ! command -v rocm-smi >/dev/null 2>&1; then
         echo "ERROR: rocm-smi is unavailable; cannot verify GPU VRAM usage."
@@ -16,7 +23,7 @@ check_vram_clear() {
         return 2
     fi
     printf '%s\n' "$memory_usage"
-    awk -v threshold="$vram_threshold_percent" '
+    awk -v threshold="$vram_threshold_percent" -v expected="$expected_gpu_count" '
         /PCI Bus:|GPU Memory Allocated \(VRAM%\):/ {
             if (!match($0, /^[[:space:]]*GPU\[[0-9]+\]/)) {
                 invalid = 1
@@ -43,6 +50,10 @@ check_vram_clear() {
             readings[gpu] = 1
         }
         END {
+            if (expected != "" && device_count != expected) {
+                print "ERROR: rocm-smi listed " (device_count + 0) " GPUs, expected " expected "."
+                exit 2
+            }
             if (!count || invalid || count != device_count) exit 2
             for (gpu in devices) {
                 if (!(gpu in readings)) exit 2
@@ -63,5 +74,5 @@ check_vram_clear() {
 # If this script is run directly (not sourced), run the check
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     set -e
-    check_vram_clear
+    check_vram_clear "$@"
 fi
