@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
+    PrefetchStatus,
     UnifiedCacheLinker,
 )
 from sglang.srt.runtime_context import (
@@ -141,6 +142,9 @@ def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> lis
 
 class MooncakeDirectLinker(UnifiedCacheLinker):
     supports_batched_lookup = True
+    pending_prefetches: dict[str, list[str]] | None = None
+    pp_stage_suffixes: list[dict] | None = None
+    pp_rank: int = 0
 
     def __init__(
         self,
@@ -299,6 +303,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self._broadcast_loaded_layers if self.mla_broadcaster else None,
         )
         self.pending_loads: dict[str, list[PoolTransfer]] = {}
+        self.pending_prefetches = {}
         self.gc_frozen = False
         self.lookup_queue: Queue[
             tuple[Future[list[int]], str, list[PoolTransfer]] | None
@@ -431,7 +436,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self._record_lookup(requests[index][0], results[index])
         return results
 
-    def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+    def lookup(
+        self, rid: str, transfers: list[PoolTransfer], prefetch: bool = False
+    ) -> list[int]:
         if self.pp_stage_suffixes is not None and self.pp_rank == 0:
             return self.lookup_many([(rid, transfers)])[0]
         expanded = self.pool_group.resolve_transfers(transfers)
@@ -441,8 +448,25 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         page_keys = list(kv.keys)
         if not page_keys:
             return []
-        result = self.storage.batch_exists_v2(page_keys, expanded)
+        should_prefetch = prefetch and self.load_mode == "layer_wise"
+        native_prefetch = (
+            should_prefetch
+            and getattr(self.storage, "_prefetch_exist_options", None) is not None
+        )
+        result = (
+            self.storage.batch_exists_v2(page_keys, expanded, prefetch_to_memory=True)
+            if native_prefetch
+            else self.storage.batch_exists_v2(page_keys, expanded)
+        )
         restorable = result.restorable_prefix_pages or []
+        if should_prefetch:
+            if (
+                restorable
+                and getattr(self.storage, "_prefetch_exist_options", None) is not None
+            ):
+                self._track_prefetch_keys(rid, page_keys, expanded, restorable[-1])
+            else:
+                self.cancel_prefetch(rid)
         self._record_lookup(rid, restorable)
         return restorable
 
@@ -455,7 +479,48 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.lookup_queue.put((future, rid, list(transfers)))
         return future
 
+    def _track_prefetch_keys(
+        self,
+        rid: str,
+        page_keys: list[str],
+        expanded: list[PoolTransfer],
+        pages: int,
+    ) -> None:
+        target_keys: list[str] = []
+        for transfer in expanded:
+            if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
+                selected = page_keys[max(0, pages - trailing) : pages]
+            else:
+                selected = page_keys[:pages]
+            component_keys, _ = self.storage._get_hybrid_page_component_keys(
+                selected, transfer
+            )
+            target_keys.extend(self.storage._tag_keys(component_keys))
+        if self.pending_prefetches is None:
+            self.pending_prefetches = {}
+        self.pending_prefetches[rid] = list(dict.fromkeys(target_keys))
+
+    def prefetch_status(self, rid: str) -> PrefetchStatus:
+        if not self.pending_prefetches:
+            return PrefetchStatus.READY
+        keys = self.pending_prefetches.get(rid)
+        if not keys:
+            self.pending_prefetches.pop(rid, None)
+            return PrefetchStatus.READY
+        remaining = self.storage.filter_pending_memory_keys(keys)
+        if not remaining:
+            self.pending_prefetches.pop(rid, None)
+            return PrefetchStatus.READY
+        self.pending_prefetches[rid] = remaining
+        return PrefetchStatus.PENDING
+
+    def cancel_prefetch(self, rid: str) -> None:
+        if self.pending_prefetches is not None:
+            self.pending_prefetches.pop(rid, None)
+
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
+        self.cancel_prefetch(rid)
         # Query establishes a boundary at which every component is restorable;
         # insert then removes pages already resident in L1. Loading is therefore
         # intentionally partial and may contain only a side pool such as SWA.
@@ -979,6 +1044,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
     def reset(self) -> None:
         self.pending_loads.clear()
+        if self.pending_prefetches is not None:
+            self.pending_prefetches.clear()
         # Both load modes must stop writing before any destination is recycled.
         self.lookup_queue.join()
         self.load_queue.join()
