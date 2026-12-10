@@ -53,13 +53,8 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
-from sglang.multimodal_gen.runtime.platforms import (
-    AttentionBackendEnum,
-    current_platform,
-)
+from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-
-_is_cuda = current_platform.is_cuda()
 
 logger = init_logger(__name__)
 
@@ -105,8 +100,8 @@ def _ideogram_rope(
 
 
 def _ideogram_swiglu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """``silu(a) * b`` in one kernel, bit-exact vs the eager pair."""
-    if _is_cuda and a.is_cuda and a.dtype is torch.bfloat16:
+    """``silu(a) * b`` in one kernel, bit-exact vs the eager pair (CUDA and ROCm)."""
+    if a.is_cuda and a.dtype is torch.bfloat16:
         return _IDEOGRAM_SWIGLU.run(
             lambda: fused_silu_mul_bitexact(a, b),
             lambda: F.silu(a) * b,
