@@ -498,6 +498,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             A_log=self.A_log,
             dt_bias=self.dt_bias,
         )
+        orig_conv_loader = getattr(self.conv1d.weight, "weight_loader", None)
+
+        def _conv_weight_loader_with_refresh(
+            param: torch.Tensor, loaded_weight: torch.Tensor, *args, **kwargs
+        ):
+            if orig_conv_loader is not None:
+                res = orig_conv_loader(param, loaded_weight, *args, **kwargs)
+            else:
+                assert param.size() == loaded_weight.size()
+                param.data.copy_(loaded_weight)
+                res = None
+            self.attn.refresh_conv_weights(param)
+            return res
+
+        self.conv1d.weight.weight_loader = _conv_weight_loader_with_refresh
 
         self.norm = RMSNormGated(
             self.head_v_dim,
@@ -1024,21 +1039,24 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             tilelang_fused_gdn_verify_enabled,
         )
 
+        logical_mode = getattr(
+            forward_batch, "logical_forward_mode", forward_batch.forward_mode
+        )
         if (
-            forward_batch.forward_mode.is_decode()
+            logical_mode.is_decode()
             and self.conv_kernel_size == 4
             and tilelang_fused_gdn_decode_enabled()
         ):
             return ("decode", fused_norm_act)
         if (
-            forward_batch.forward_mode.is_target_verify()
+            logical_mode.is_target_verify()
             and self.conv_kernel_size == 4
             and tilelang_fused_gdn_verify_enabled()
         ):
             return ("verify", fused_norm_act)
         if (
-            forward_batch.forward_mode.is_prefill()
-            and not forward_batch.forward_mode.is_target_verify()
+            logical_mode.is_prefill()
+            and not logical_mode.is_target_verify()
             and fused_norm_act is not None
             and tilelang_fused_gdn_prefill_enabled()
             and (

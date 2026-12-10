@@ -85,6 +85,28 @@ class RadixLinearAttention(nn.Module):
             self.conv_weights = weight.view(weight.size(0), weight.size(2))
         else:
             self.conv_weights = weight.squeeze() if weight.dim() > 2 else weight
+        w_t = getattr(self, "_conv_weights_t", None)
+        if w_t is not None:
+            cw = self.conv_weights
+            if (
+                cw.ndim == 2
+                and w_t.shape == (cw.shape[1], cw.shape[0])
+                and w_t.dtype == cw.dtype
+                and w_t.device == cw.device
+            ):
+                with torch.no_grad():
+                    w_t.copy_(cw.transpose(0, 1))
+                self._conv_weights_t_key = (
+                    cw.data_ptr(),
+                    cw._version,
+                    cw.shape,
+                    cw.stride(),
+                    cw.dtype,
+                    cw.device,
+                )
+            else:
+                self._conv_weights_t = None
+                self._conv_weights_t_key = None
 
     def forward(
         self,

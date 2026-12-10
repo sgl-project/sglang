@@ -8,9 +8,11 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.test.ascend.test_ascend_utils import maybe_stub_modules
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=5, suite="extra-a-test-npu")
+maybe_stub_modules("torch_npu", "sgl_kernel_npu")
 
 
 class TestNpuTileLangGdnWiring(unittest.TestCase):
@@ -498,6 +500,139 @@ class TestNpuTileLangGdnWiring(unittest.TestCase):
             )
             self.assertEqual(qsl_buf.tolist(), [0, 3, 3])
             self.assertEqual(copy_counts["gdn"], 1)
+
+    def test_qwen3_5_fused_gdn_mode_uses_logical_forward_mode(self):
+        from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as mod
+        from sglang.srt.models.qwen3_5 import Qwen3_5GatedDeltaNet
+
+        layer = Qwen3_5GatedDeltaNet.__new__(Qwen3_5GatedDeltaNet)
+        layer.conv_kernel_size = 4
+        layer.head_k_dim = 128
+        layer.head_v_dim = 128
+        layer.num_k_heads = 4
+        layer.num_v_heads = 8
+        layer.attn_tp_size = 1
+        layer._fused_npu_gdn_norm_act = lambda: "silu"
+
+        qkvz = torch.zeros(4, 3072, dtype=torch.bfloat16)
+        ba = torch.zeros(4, 16, dtype=torch.bfloat16)
+        # DP relabels decode batch as EXTEND physically, but logical_forward_mode is DECODE.
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            logical_forward_mode=ForwardMode.DECODE,
+            global_num_token_non_padded_cpu=4,
+        )
+        with (
+            patch("sglang.srt.models.qwen3_5._is_npu", True),
+            patch.object(mod, "tilelang_fused_gdn_decode_enabled", return_value=True),
+            patch.object(mod, "tilelang_fused_gdn_prefill_enabled", return_value=True),
+        ):
+            mode = layer._can_use_npu_fused_gdn_rmsnorm(fb, qkvz, ba)
+        self.assertEqual(mode, ("decode", "silu"))
+
+    def test_conv_weights_t_cache_refreshes_in_place_on_reload(self):
+        from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as mod
+        from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+
+        backend = mod.AscendGDNAttnBackend.__new__(mod.AscendGDNAttnBackend)
+        conv_param = torch.nn.Parameter(torch.randn(16, 1, 4), requires_grad=False)
+        attn = RadixLinearAttention(
+            layer_id=0,
+            num_q_heads=1,
+            num_k_heads=1,
+            num_v_heads=1,
+            head_q_dim=4,
+            head_k_dim=4,
+            head_v_dim=4,
+            conv_weights=conv_param.view(16, 4),
+            bias=None,
+            activation="silu",
+            A_log=torch.zeros(1),
+            dt_bias=torch.zeros(1),
+        )
+        w_t1 = backend._get_conv_weights_t(attn)
+        orig_ptr = w_t1.data_ptr()
+        torch.testing.assert_close(w_t1, conv_param.view(16, 4).transpose(0, 1))
+
+        # Simulate online weight update via param.data.copy_() + refresh_conv_weights().
+        new_w = torch.randn(16, 1, 4)
+        conv_param.data.copy_(new_w)
+        attn.refresh_conv_weights(conv_param)
+        w_t2 = backend._get_conv_weights_t(attn)
+        self.assertIs(w_t2, w_t1)
+        self.assertEqual(w_t2.data_ptr(), orig_ptr)
+        torch.testing.assert_close(w_t2, new_w.view(16, 4).transpose(0, 1))
+
+    def test_prefill_can_run_omits_norm_kwargs_on_legacy_wheel(self):
+        from sglang.srt.hardware_backend.npu.attention import ascend_gdn_backend as mod
+
+        seen_kwargs = []
+
+        def legacy_can_run(
+            mixed_qkv, a, b, A_log, dt_bias, ssm, cache_idx, qsl, nk, nv
+        ):
+            seen_kwargs.append((nk, nv))
+            return False
+
+        backend = mod.AscendGDNAttnBackend.__new__(mod.AscendGDNAttnBackend)
+        backend.graph_mode = False
+        backend._gdn_tl_chunk_meta = (torch.zeros(1), torch.zeros(1), 1, 2)
+        backend.state_layer_indices = {0: 0}
+        backend.forward_metadata = SimpleNamespace(
+            mamba_cache_indices=torch.tensor([0], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+            has_mamba_track_mask=False,
+        )
+        ssm_states = torch.zeros(2, 2, 128, 128, dtype=torch.float32)
+        conv_states = torch.zeros(2, 4, 512, dtype=torch.bfloat16)
+        backend.state_layer_cache = lambda _lid: SimpleNamespace(
+            conv=[conv_states], temporal=ssm_states
+        )
+        layer = SimpleNamespace(
+            layer_id=0,
+            num_q_heads=1,
+            num_k_heads=1,
+            num_v_heads=2,
+            head_q_dim=128,
+            head_k_dim=128,
+            head_v_dim=128,
+            q_dim=128,
+            k_dim=128,
+            v_dim=256,
+            conv_weights=torch.zeros(512, 4, dtype=torch.bfloat16),
+            bias=None,
+            activation="silu",
+            A_log=torch.zeros(2, dtype=torch.float32),
+            dt_bias=torch.zeros(2, dtype=torch.bfloat16),
+        )
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            num_token_non_padded=None,
+            extend_prefix_lens=torch.zeros(1, dtype=torch.int32),
+        )
+        mixed_qkv = torch.zeros(2, 512, dtype=torch.bfloat16)
+        a = torch.zeros(2, 2, dtype=torch.bfloat16)
+        b = torch.zeros(2, 2, dtype=torch.bfloat16)
+
+        with (
+            patch.object(mod, "tilelang_fused_gdn_prefill_enabled", return_value=True),
+            patch.object(mod, "_PREFILL_SUPPORTS_NORM", False),
+            patch.object(mod, "_PREFILL_CAN_RUN_SUPPORTS_NORM", False),
+            patch.object(mod, "_can_run_fused_gdn_prefill", legacy_can_run),
+            patch.object(mod, "causal_conv1d", return_value=mixed_qkv),
+            patch.object(
+                mod,
+                "fused_gdn_gating",
+                return_value=(torch.zeros(2, 2), torch.zeros(2, 2)),
+            ),
+            patch.object(
+                backend,
+                "chunk_gdn",
+                return_value=(torch.zeros(2, 2, 128), None, None),
+            ),
+        ):
+            backend.forward_extend(layer, fb, mixed_qkv, a, b)
+        self.assertEqual(seen_kwargs, [(1, 2)])
 
 
 if __name__ == "__main__":

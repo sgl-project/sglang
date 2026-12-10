@@ -63,17 +63,27 @@ except ImportError:
     _can_run_fused_gdn_prefill = None
     _sgl_fused_gdn_prefill = None
 
-_DECODE_SUPPORTS_CONV_BIAS = (
-    _can_run_fused_gdn_decode_rmsnorm is not None
-    and "conv_bias" in inspect.signature(_can_run_fused_gdn_decode_rmsnorm).parameters
+def _callable_has_param(fn, param_name: str) -> bool:
+    if fn is None:
+        return False
+    try:
+        return param_name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+_DECODE_SUPPORTS_CONV_BIAS = _callable_has_param(
+    _can_run_fused_gdn_decode_rmsnorm, "conv_bias"
 )
-_VERIFY_SUPPORTS_CONV_BIAS = (
-    _can_run_fused_gdn_verify_rmsnorm is not None
-    and "conv_bias" in inspect.signature(_can_run_fused_gdn_verify_rmsnorm).parameters
+_VERIFY_SUPPORTS_CONV_BIAS = _callable_has_param(
+    _can_run_fused_gdn_verify_rmsnorm, "conv_bias"
+)
+_PREFILL_CAN_RUN_SUPPORTS_NORM = _callable_has_param(
+    _can_run_fused_gdn_prefill, "norm_weight"
 )
 _PREFILL_SUPPORTS_NORM = (
-    _sgl_fused_gdn_prefill is not None
-    and "norm_weight" in inspect.signature(_sgl_fused_gdn_prefill).parameters
+    _callable_has_param(_sgl_fused_gdn_prefill, "norm_weight")
+    and _PREFILL_CAN_RUN_SUPPORTS_NORM
 )
 
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
@@ -333,10 +343,31 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         self.forward_metadata.fused_verify_active = False
 
     def _get_conv_weights_t(self, layer: RadixLinearAttention) -> torch.Tensor:
+        cw = layer.conv_weights
+        key = (
+            cw.data_ptr(),
+            cw._version,
+            cw.shape,
+            cw.stride(),
+            cw.dtype,
+            cw.device,
+        )
         w = getattr(layer, "_conv_weights_t", None)
-        if w is None:
-            w = layer.conv_weights.transpose(0, 1).contiguous()
+        if w is not None and getattr(layer, "_conv_weights_t_key", None) == key:
+            return w
+        if (
+            w is not None
+            and cw.ndim == 2
+            and w.shape == (cw.shape[1], cw.shape[0])
+            and w.dtype == cw.dtype
+            and w.device == cw.device
+        ):
+            with torch.no_grad():
+                w.copy_(cw.transpose(0, 1))
+        else:
+            w = cw.transpose(0, 1).contiguous()
             layer._conv_weights_t = w
+        layer._conv_weights_t_key = key
         return w
 
     def forward_decode(
@@ -777,6 +808,16 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 is not None
                 and forward_metadata.track_ssm_recompute_dst.numel() > 0
             )
+            can_run_prefill_kwargs = (
+                {
+                    "norm_weight": tl_norm_weight,
+                    "activation": prefill_norm_act,
+                    "z_source": prefill_z_source,
+                    "z_offset": qkv_dim,
+                }
+                if _PREFILL_CAN_RUN_SUPPORTS_NORM
+                else {}
+            )
             if (
                 tilelang_fused_gdn_prefill_enabled()
                 and chunk_meta is not None
@@ -800,10 +841,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     query_start_loc,
                     layer.num_k_heads,
                     layer.num_v_heads,
-                    norm_weight=tl_norm_weight,
-                    activation=prefill_norm_act,
-                    z_source=prefill_z_source,
-                    z_offset=qkv_dim,
+                    **can_run_prefill_kwargs,
                 )
             ):
                 chunk_indices, chunk_offsets, _, total_valid = chunk_meta
