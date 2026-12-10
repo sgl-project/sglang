@@ -98,23 +98,27 @@ class TestGemma4Renoise(unittest.TestCase):
         logits = torch.zeros(2, 16, 65536, dtype=torch.float32)
         temperatures = torch.ones(2, dtype=torch.float32)
         for capability in ((8, 0), (8, 9), (9, 0), (10, 0), (12, 0)):
-            with self.subTest(capability=capability), patch.object(
-                gemma4_renoise, "_is_cuda", True
-            ), patch.object(
-                gemma4_renoise.torch.cuda,
-                "get_device_capability",
-                return_value=capability,
+            with (
+                self.subTest(capability=capability),
+                patch.object(gemma4_renoise, "_is_cuda", True),
+                patch.object(
+                    gemma4_renoise.torch.cuda,
+                    "get_device_capability",
+                    return_value=capability,
+                ),
             ):
                 self.assertTrue(
                     gemma4_renoise._use_split_denoiser_statistics(logits, temperatures)
                 )
         for cuda, capability in ((True, (7, 5)), (False, (9, 4))):
-            with self.subTest(cuda=cuda, capability=capability), patch.object(
-                gemma4_renoise, "_is_cuda", cuda
-            ), patch.object(
-                gemma4_renoise.torch.cuda,
-                "get_device_capability",
-                return_value=capability,
+            with (
+                self.subTest(cuda=cuda, capability=capability),
+                patch.object(gemma4_renoise, "_is_cuda", cuda),
+                patch.object(
+                    gemma4_renoise.torch.cuda,
+                    "get_device_capability",
+                    return_value=capability,
+                ),
             ):
                 self.assertFalse(
                     gemma4_renoise._use_split_denoiser_statistics(logits, temperatures)
