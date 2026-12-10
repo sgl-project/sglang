@@ -52,8 +52,8 @@ impl Engine {
         } else {
             ("host", "eviction_priority", "storage", "host")
         };
-        let public = json!({"actions":{PIN:["1.0"],READ:["1.0"],"sglang.demote":["1.0"]},
-            "paths":{READ:[[from,to]],"sglang.demote":[[tier,"storage"]]},
+        let public = json!({"actions":{PIN:["1.0"],READ:["1.0"]},
+            "paths":{READ:[[from,to]]},
             "pin_protections":[{"tier":tier,"condition":condition}],
             "storage_backend":"mooncake","backend_namespace":"pool",
             "prefix":{"layout_id":"full","page_size":1,"components":["full"],"hash_scheme":"sglang.sha256.u32le.i64.v1"}});
@@ -194,10 +194,8 @@ async fn passive_association_and_mixed_worker_admission() {
     assert_eq!(payload["target"]["compatibility"]["cache_salt"], "raw");
     assert_eq!(payload["source"]["tier"], "storage_ssd");
     assert_eq!(payload["destination"]["tier"], "storage_dram");
-    let mut demote = event("tool_wait", 3);
-    demote["pressure"] = json!(true);
-    f.api(demote).await;
-    assert_eq!(f.completed("tool_wait").await["action"], "sglang.demote");
+    f.api(event("resume", 3)).await;
+    assert_eq!(f.completed("resume").await["action"], READ);
     let mut rejected = pin("unsupported", "priority");
     rejected["worker_url"] = json!(linker.server.0);
     let gap = f.api(rejected).await;

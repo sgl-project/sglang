@@ -42,7 +42,6 @@ on Router KV control and lifecycle requests.
 | --- | --- |
 | `sglang.pin` | Acquire, renew, or release eviction protection for a host prefix. |
 | `sglang.prefetch` | Prepare a storage prefix in host memory. |
-| `sglang.demote` | Preserve a host prefix in storage and reclaim eligible host pages. |
 
 Send lifecycle events to `POST /v1/kv/session/events`. Each event carries a
 `task` with `session_id` and `incarnation`, an `event_id`, and a monotonic
@@ -55,8 +54,7 @@ Send lifecycle events to `POST /v1/kv/session/events`. Each event carries a
    `session_id`, `incarnation`, `branch_id`, `revision`, `branch_revision`,
    `request_id`, and `request_incarnation`. The Router strips it before
    forwarding inference. Association records a logical prefix.
-3. Send `tool_wait` with `pressure: true` to request host-to-storage DEMOTE.
-   Send `prepare` or `resume` to request storage-to-host PREFETCH.
+3. Send `prepare` or `resume` to prefetch the prefix along a path the worker advertises.
 4. Send `request_finished` with its request ID and incarnation to unbind the
    request and retain the latest branch prefix.
 5. Send `task_finished` or `task_cancelled` to remove the active task and start

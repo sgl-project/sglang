@@ -3,7 +3,7 @@ use crate::{
     engine_job::Job,
     ingress::{KvContext, Message},
     models::{PrefixTarget, SessionIdentity},
-    protocol::{valid_tier, validate_action_payload, ReclaimMode, MAX_INTEGER, MAX_SCOPE_TOKENS},
+    protocol::{valid_tier, validate_action_payload, MAX_INTEGER, MAX_SCOPE_TOKENS},
     session_index::{Association, RequestIdentity, SessionIndex},
     OrchestrationConfig,
 };
@@ -286,10 +286,10 @@ impl Actor {
                 }
                 let discover = value["kind"] == "submit"
                     || value["kind"] == "session_event"
-                        && (matches!(
+                        && matches!(
                             value["event"].as_str(),
                             Some("request_observed" | "prepare" | "resume")
-                        ) || value["event"] == "tool_wait" && value["pressure"] == true);
+                        );
                 let new_intent = self.task(value).is_ok_and(|task| {
                     let id = value["message_id"]
                         .as_str()
@@ -855,7 +855,7 @@ impl Actor {
                     .map_err(index_error)?;
                 json!({"state":"request_unbound","task_state":"active"})
             }
-            "tool_wait" | "prepare" | "resume" => {
+            "prepare" | "resume" => {
                 if self
                     .index
                     .session_revision(task)
@@ -863,19 +863,10 @@ impl Actor {
                 {
                     return Err("stale lifecycle revision".into());
                 }
-                let data = if event == "tool_wait" && value["pressure"] != true {
-                    json!({"state":"skipped","reason":"pressure not asserted"})
-                } else {
-                    let action = if event == "tool_wait" {
-                        "sglang.demote"
-                    } else {
-                        "sglang.prefetch"
-                    };
-                    let mut command = value.clone();
-                    command["action"] = json!(action);
-                    intent = true;
-                    self.submit(&command, key, None)?
-                };
+                let mut command = value.clone();
+                command["action"] = json!("sglang.prefetch");
+                intent = true;
+                let data = self.submit(&command, key, None)?;
                 self.index
                     .advance_revision(task, revision)
                     .map_err(index_error)?;
@@ -932,7 +923,7 @@ impl Actor {
         }
         let action = required_text(value, "action")?;
         let pin = action == "sglang.pin";
-        if !pin && !matches!(action, "sglang.prefetch" | "sglang.demote") {
+        if !pin && action != "sglang.prefetch" {
             return Err("unsupported action".into());
         }
         if pin {
@@ -940,14 +931,6 @@ impl Actor {
             if claim.is_empty() || claim.len() > self.config.limits.max_identifier_bytes {
                 return Err("invalid PIN claim".into());
             }
-        }
-        if !value["reclaim_mode"].is_null()
-            && (action != "sglang.demote"
-                || ReclaimMode::deserialize(&value["reclaim_mode"]).is_err())
-        {
-            return Err(
-                "reclaim_mode must be lazy or immediate and is only valid for sglang.demote".into(),
-            );
         }
         for &field in if pin {
             &["location"][..]
@@ -1106,17 +1089,14 @@ impl Actor {
             }
             Some(payload)
         } else {
-            let (source, destination) = caps.transfer_path(
-                value["action"].as_str()?,
+            let (source, destination) = caps.prefetch_path(
                 value["source"]["tier"].as_str(),
                 value["destination"]["tier"].as_str(),
             )?;
-            let mut payload = json!({"target":prefix,"source":location("source",source),"destination":location("destination",destination),
-                "allow_partial":value["allow_partial"].as_bool().unwrap_or(false),"timeout_ms":self.config.operation_ttl_ms});
-            if !value["reclaim_mode"].is_null() {
-                payload["reclaim_mode"] = value["reclaim_mode"].clone();
-            }
-            Some(payload)
+            Some(
+                json!({"target":prefix,"source":location("source",source),"destination":location("destination",destination),
+                "allow_partial":value["allow_partial"].as_bool().unwrap_or(false),"timeout_ms":self.config.operation_ttl_ms}),
+            )
         }
     }
 

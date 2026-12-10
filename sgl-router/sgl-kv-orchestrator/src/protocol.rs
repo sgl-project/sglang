@@ -28,13 +28,6 @@ struct Transfer {
     #[serde(default, rename = "allow_partial")]
     _allow_partial: bool,
     pub timeout_ms: Option<u64>,
-    pub reclaim_mode: Option<ReclaimMode>,
-}
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReclaimMode {
-    Lazy,
-    Immediate,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,7 +49,7 @@ pub enum Error {
 
 pub(crate) fn validate_action_payload(kind: &str, payload: &Value) -> Result<(), Error> {
     use Error::{InvalidPayload, Unsupported};
-    if !matches!(kind, "sglang.pin" | "sglang.prefetch" | "sglang.demote") {
+    if !matches!(kind, "sglang.pin" | "sglang.prefetch") {
         return Err(Unsupported);
     }
     let decode_error = |_| InvalidPayload;
@@ -89,7 +82,6 @@ pub(crate) fn validate_action_payload(kind: &str, payload: &Value) -> Result<(),
     if transfer
         .timeout_ms
         .is_some_and(|ms| !(1..=86_400_000).contains(&ms))
-        || (transfer.reclaim_mode.is_some() && kind != "sglang.demote")
     {
         return Err(InvalidPayload);
     }
@@ -174,23 +166,17 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn tier_fields_and_reclaim_modes() {
+    fn prefetch_and_pin_tier_fields() {
         let target = json!({"kind":"prefix","start_token":0,"end_token":1,"token_ids":[1],
             "compatibility":{"namespace":"w","cache_salt":null,"layout_id":"full","page_size":1,
             "components":["full"],"hash_scheme":HASH_SCHEME}});
-        let mut transfer = json!({"target":target,"source":{"tier":"gpu","engine_id":"a"},
-            "destination":{"tier":"storage_dram","backend":"store","backend_namespace":"pool"}});
+        let mut transfer = json!({"target":target,"destination":{"tier":"gpu","engine_id":"a"},
+            "source":{"tier":"storage_dram","backend":"store","backend_namespace":"pool"}});
         let check = validate_action_payload;
         let invalid = Err(Error::InvalidPayload);
-        assert_eq!(check("sglang.demote", &transfer), Ok(()));
-        for mode in ["lazy", "immediate", "eager"] {
-            transfer["reclaim_mode"] = json!(mode);
-            assert_eq!(check("sglang.demote", &transfer).is_ok(), mode != "eager");
-            assert_eq!(check("sglang.prefetch", &transfer), invalid);
-        }
-        transfer.as_object_mut().unwrap().remove("reclaim_mode");
-        transfer["destination"]["engine_id"] = json!("a");
-        assert_eq!(check("sglang.demote", &transfer), invalid);
+        assert_eq!(check("sglang.prefetch", &transfer), Ok(()));
+        transfer["source"]["engine_id"] = json!("a");
+        assert_eq!(check("sglang.prefetch", &transfer), invalid);
         for location in [
             json!({"tier":"gpu","engine_id":"a"}),
             json!({"tier":"gpu","backend":"s"}),

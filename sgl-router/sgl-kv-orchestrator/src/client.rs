@@ -90,18 +90,17 @@ impl Capabilities {
             .is_some_and(|a| a.iter().any(|v| v == ACTION_VERSION))
     }
 
-    pub fn transfer_path(
+    pub fn prefetch_path(
         &self,
-        action: &str,
         source: Option<&str>,
         destination: Option<&str>,
     ) -> Option<(&str, &str)> {
-        if !self.supports(action) {
+        if !self.supports("sglang.prefetch") {
             return None;
         }
         self.public
             .get("transfer_paths")
-            .unwrap_or(&self.public["paths"])[action]
+            .unwrap_or(&self.public["paths"])["sglang.prefetch"]
             .as_array()?
             .iter()
             .find_map(|path| {
@@ -218,20 +217,22 @@ pub(crate) mod tests {
     fn match_advertised_path_version_and_pin_conditions() {
         let prefetch = "sglang.prefetch";
         for field in ["paths", "transfer_paths"] {
-            let mut public = json!({"actions":{prefetch:["1.0"],"sglang.demote":["2.0"],"sglang.pin":["1.0"]},
+            let mut public = json!({"actions":{prefetch:["1.0"],"sglang.pin":["1.0"]},
                 "pin_protections":[{"tier":"gpu","condition":"eviction_exclusion"},
                 {"tier":"host","condition":"eviction_priority"}]});
-            public[field] = json!({prefetch:[["storage_ssd","storage_dram"],["host","gpu"]],"sglang.demote":[["gpu","host"]]});
+            public[field] = json!({prefetch:[["storage_ssd","storage_dram"],["host","gpu"]]});
+            let mut unsupported = public.clone();
+            unsupported["actions"][prefetch] = json!(["2.0"]);
+            assert_eq!(caps(unsupported).prefetch_path(None, None), None);
             let caps = caps(public);
             let context = caps.context("router");
             let cancel = caps.cancel(&context, &json!({"context":context}));
             assert_eq!(cancel["ref"]["context"], context);
             assert_eq!(cancel.get("context").is_some(), field == "transfer_paths");
-            let path = |s, d| caps.transfer_path(prefetch, s, d);
+            let path = |s, d| caps.prefetch_path(s, d);
             assert_eq!(path(None, None), Some(("storage_ssd", "storage_dram")));
             assert_eq!(path(None, Some("gpu")), Some(("host", "gpu")));
             assert_eq!(path(Some("storage_ssd"), Some("gpu")), None);
-            assert_eq!(caps.transfer_path("sglang.demote", None, None), None);
             let priority = Some("eviction_priority");
             assert_eq!(caps.pin_tier(None, &[priority]), Some("host"));
             assert_eq!(caps.pin_tier(Some("gpu"), &[priority]), None);
