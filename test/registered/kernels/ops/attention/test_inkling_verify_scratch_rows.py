@@ -12,6 +12,8 @@ holds.
 import math
 from types import SimpleNamespace
 
+import sys
+
 import pytest
 import torch
 
@@ -368,3 +370,7 @@ def test_inkling2_prologue_writer(monkeypatch, cuda, far):
         _assert_rows(s, c)
     if cuda:
         assert taken == [True, True]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v", "-s"]))

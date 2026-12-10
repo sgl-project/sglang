@@ -2,6 +2,8 @@
 larger than CUDA's grid-Y limit of 65535 blocks, such as a request entry that
 holds many layers' verify scratch."""
 
+import sys
+
 import pytest
 import torch
 
@@ -69,3 +71,7 @@ def test_bind_zero_pages(raw):
     assert v2p.tolist() == [2, -1, -1, 1]
     assert p2v.tolist() == [-1, 3, 0]
     assert torch.equal(pages, expected)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v", "-s"]))
