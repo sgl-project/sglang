@@ -566,5 +566,6 @@ POSITIONAL_FIELD_ORDER = (
     "enable_gdn_replayssm_ucache",
     "ple_offload_shared_name",
     "ple_offload_shared_role",
+    "hicache_mamba_size_gb",
 )
 # fmt: on

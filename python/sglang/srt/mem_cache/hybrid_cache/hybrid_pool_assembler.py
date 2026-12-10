@@ -404,15 +404,17 @@ def _compressed_host_capacity(
 
 
 def _pinned_mamba_host_gb(hicache_size: float) -> Optional[float]:
-    """SGLANG_HICACHE_MAMBA_SIZE_GB (sglang#47867's --hicache-mamba-size-gb), validated."""
+    """--hicache-mamba-size-gb (or SGLANG_HICACHE_MAMBA_SIZE_GB), validated."""
     from sglang.srt.environ import envs
 
-    pinned = envs.SGLANG_HICACHE_MAMBA_SIZE_GB.get()
+    pinned = get_memory().hicache_mamba_size_gb
+    if pinned is None:
+        pinned = envs.SGLANG_HICACHE_MAMBA_SIZE_GB.get()
     if pinned is None:
         return None
     if not 0 < pinned < hicache_size:
         raise ValueError(
-            f"SGLANG_HICACHE_MAMBA_SIZE_GB={pinned} must lie in (0, --hicache-size "
+            f"--hicache-mamba-size-gb {pinned} must lie in (0, --hicache-size "
             f"{hicache_size})"
         )
     return float(pinned)
