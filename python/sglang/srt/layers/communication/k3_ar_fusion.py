@@ -73,10 +73,8 @@ _PULL_LARGE_NUM_BLOCKS = 24
 _LOW_SM_PULL_BLOCKS = 4
 _LOW_SM_PULL_UNROLL = 8
 
-# :class:`SymmBuffer` names: o_proj's [rows, hidden_size] output, and the MoE
-# [latent | shared] pair flattened to rows x (moe_hidden_size + hidden_size).
+# :class:`SymmBuffer` name of o_proj's [rows, hidden_size] output.
 ATTN_O_PROJ = "attn_o_proj"
-MOE_LATENT_SHARED = "moe_latent_shared"
 
 
 class _State(NamedTuple):

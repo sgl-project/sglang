@@ -859,10 +859,8 @@ class KimiK3MoE(nn.Module):
         self._sp_gather_buffer: k3_ar_fusion.SymmBuffer = (
             k3_sp_collective.request_all_gather(hidden_size)
         )
-        # Requested by _merge_front_weights once the fused front is decided.
-        self._latent_shared_buffer: Optional[k3_ar_fusion.SymmBuffer] = None
-        self._sp_latent_buffer: Optional[k3_ar_fusion.SymmBuffer] = None
-        self._sp_shared_buffer: Optional[k3_ar_fusion.SymmBuffer] = None
+        # Set by _merge_front_weights once the fused front is decided.
+        self._front_partials: Optional[k3_sp_collective.MoeFrontPartials] = None
 
         # Static eligibility for fusing the latent all-reduce with the RMSNorm
         # epilogue (SGLANG_K3_AR_FUSION): kernel needs latent == NORM_DIM and
@@ -965,17 +963,9 @@ class KimiK3MoE(nn.Module):
                 "to allow online updates."
             )
         if self._eligible_for_fused_front:
-            latent = self.moe_hidden_size
-            hidden = self.routed_expert_up_proj.output_size
-            if k3_ar_fusion.enabled():
-                self._latent_shared_buffer = k3_ar_fusion.request_buffer(
-                    k3_ar_fusion.MOE_LATENT_SHARED, latent + hidden
-                )
-            self._sp_latent_buffer = k3_sp_collective.request_partial(
-                "moe_latent", latent
-            )
-            self._sp_shared_buffer = k3_sp_collective.request_partial(
-                "moe_shared", hidden
+            self._front_partials = k3_sp_collective.MoeFrontPartials(
+                latent_size=self.moe_hidden_size,
+                hidden_size=self.routed_expert_up_proj.output_size,
             )
 
     @cached_property
@@ -1776,35 +1766,19 @@ class KimiK3MoE(nn.Module):
                 and self.routed_expert_up_proj is not None
             )
 
-        num_tokens, hidden_size = hidden_states.shape
+        num_tokens = hidden_states.shape[0]
         sharded = self._sharded_front_covers(num_tokens)
         if sharded:
             gate_up, front_block = self._sharded_front_gemm(hidden_states)
         else:
             gate_up, router_logits, routed_input = self._fused_front(hidden_states)
-        latent_numel = num_tokens * self.moe_hidden_size
+        partials = self._front_partials
         if scatters:
             buf = None
-        elif self._latent_shared_buffer is not None:
-            # the shared-expert AR is pull-only, so its input must be a
-            # SymmBuffer slice for every rank to resolve the same offset
-            buf = self._latent_shared_buffer.rows(num_tokens).view(-1)
+            latent, shared_output = partials.scattered(hidden_states)
         else:
-            with use_symmetric_memory(
-                get_parallel().tp_group, disabled=not is_allocation_symmetric()
-            ):
-                buf = hidden_states.new_empty(latent_numel + num_tokens * hidden_size)
-
-        if buf is None:
-            latent = k3_sp_collective.sp_partial_rows(
-                self._sp_latent_buffer, hidden_states
-            )
-            shared_output = k3_sp_collective.sp_partial_rows(
-                self._sp_shared_buffer, hidden_states
-            )
-        else:
-            latent = buf[:latent_numel].view(num_tokens, self.moe_hidden_size)
-            shared_output = buf[latent_numel:].view(num_tokens, hidden_size)
+            buf = partials.flat(hidden_states)
+            latent, shared_output = partials.split(buf, num_tokens)
         fused_norm = False
         if self.alt_stream is not None and k3_ar_fusion.enabled():
             defer_finalize = (
@@ -1905,8 +1879,7 @@ class KimiK3MoE(nn.Module):
                 buf = self._reduce_latent_and_shared(buf)
 
         if buf is not None:
-            latent = buf[:latent_numel].view(num_tokens, self.moe_hidden_size)
-            shared_output = buf[latent_numel:].view(num_tokens, hidden_size)
+            latent, shared_output = partials.split(buf, num_tokens)
         if not fused_norm:
             latent = self._latent_norm(latent)
         out, _ = self.routed_expert_up_proj(latent)

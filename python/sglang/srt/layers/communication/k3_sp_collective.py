@@ -14,9 +14,13 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    use_symmetric_memory,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.communication import k3_ar_fusion
+from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils.common import ceil_align
 
@@ -544,11 +548,6 @@ def request_all_gather(width: int) -> k3_ar_fusion.SymmBuffer:
     return k3_ar_fusion.request_buffer(f"sp_gather_{width}", width, fallback=True)
 
 
-def request_partial(name: str, width: int) -> k3_ar_fusion.SymmBuffer:
-    """Storage of :func:`sp_partial_rows` for one TP-partial output."""
-    return k3_ar_fusion.request_buffer(f"sp_partial_{name}", width, fallback=True)
-
-
 def finalize_buffers() -> None:
     """Under LayerNorm SP, bind the requested K3 buffers before the KV cache is
     sized; the SP ones only when they would be read."""
@@ -582,11 +581,51 @@ def sp_all_gather(
     return output[:total_rows]
 
 
-def sp_partial_rows(
-    buffer: k3_ar_fusion.SymmBuffer, like: torch.Tensor
-) -> torch.Tensor:
-    """``[like.shape[0], buffer.width]`` storage for a TP-partial output that
-    sp_reduce_scatter can read in place."""
+class MoeFrontPartials:
+    """Storage for the fused MoE front's TP-partial latent and shared-expert sums,
+    laid out for the collective that reduces them."""
+
+    def __init__(self, *, latent_size: int, hidden_size: int):
+        self.latent_size = latent_size
+        self.hidden_size = hidden_size
+        width = latent_size + hidden_size
+        self._all_reduce_buffer = (
+            k3_ar_fusion.request_buffer("moe_latent_shared", width)
+            if k3_ar_fusion.enabled()
+            else None
+        )
+        self._latent_buffer = k3_ar_fusion.request_buffer(
+            "sp_partial_moe_latent", latent_size, fallback=True
+        )
+        self._shared_buffer = k3_ar_fusion.request_buffer(
+            "sp_partial_moe_shared", hidden_size, fallback=True
+        )
+
+    def flat(self, like: torch.Tensor) -> torch.Tensor:
+        """``[latent | shared]`` flattened for one all-reduce over the pair."""
+        rows = like.shape[0]
+        if self._all_reduce_buffer is not None:
+            # The fused AR is pull-only: every rank must resolve the same offset.
+            return self._all_reduce_buffer.rows(rows).view(-1)
+        group = get_parallel().tp_group
+        with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
+            return like.new_empty(rows * (self.latent_size + self.hidden_size))
+
+    def split(self, flat: torch.Tensor, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """The ``(latent, shared)`` views of a :meth:`flat` buffer."""
+        latent_numel = rows * self.latent_size
+        return (
+            flat[:latent_numel].view(rows, self.latent_size),
+            flat[latent_numel:].view(rows, self.hidden_size),
+        )
+
+    def scattered(self, like: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(latent, shared)`` that sp_reduce_scatter can read in place."""
+        latent = _partial_rows(self._latent_buffer, like)
+        return latent, _partial_rows(self._shared_buffer, like)
+
+
+def _partial_rows(buffer: k3_ar_fusion.SymmBuffer, like: torch.Tensor) -> torch.Tensor:
     rows = like.shape[0]
     padded = ceil_align(rows, get_parallel().tp_group.world_size)
     if _sp_multicast() and buffer.fits(padded):
