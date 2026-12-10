@@ -263,13 +263,19 @@ def _host_preprocess_frames(
 
 
 def _preprocess_k3_video(
-    video: VideoDecoderWrapper, media_proc_cfg: dict, config: KimiK3PreprocessConfig
+    video: VideoDecoderWrapper,
+    media_proc_cfg: dict,
+    config: KimiK3PreprocessConfig,
+    pixel_values_dtype: Optional[torch.dtype],
 ) -> tuple[tuple[int, int], list[str], int, list]:
     height, width = video.frame_shape
     indices, resize_config = _plan_k3_video(
         len(video), video.avg_fps, width, height, media_proc_cfg, config
     )
     lut = normalization_lut(config.image_mean, config.image_std)
+    if pixel_values_dtype is not None:
+        # Each gathered value is cast alike, so the gather writes the transport dtype.
+        lut = lut.to(pixel_values_dtype)
     _, grid_h, grid_w = _grid_thw_from_resize_config(resize_config, config.patch_size)
     chunk_size = media_proc_cfg["temporal_merge_kernel_size"]
     timestamps, chunks = [], []
@@ -511,6 +517,7 @@ class KimiK3ImageProcessor(
     SGLangBaseProcessor,
 ):
     models = [KimiK3ForConditionalGeneration, KimiK31ForConditionalGeneration]
+    pixel_values_in_model_dtype = True
     causal_media_prefix_models = (KimiK3ForConditionalGeneration,)
     artifact_modality = Modality.IMAGE
     # Preserve alpha for checkpoint-configured compositing after resize.
@@ -660,6 +667,7 @@ class KimiK3ImageProcessor(
         deferred: Optional[KimiK3DeferredPreprocessing] = None,
     ) -> KimiK3ImagePreprocessArtifact:
         """Freeze one image's prompt-independent preprocessing result."""
+        feature = self._cast_pixel_values(feature)
         # Use the same feature-hash contract as MultimodalDataItem.
         feature_hash = resolve_multimodal_item_hash(
             feature=feature, namespace=artifact_key
@@ -906,6 +914,7 @@ class KimiK3ImageProcessor(
                 video,
                 self.media_proc_cfg,
                 self._processor.preprocess_config,
+                self._pixel_values_dtype,
             )
             for video in base_output.videos
         ]
@@ -986,7 +995,8 @@ class KimiK3ImageProcessor(
 
     def _prepare_image_features(self, images, *, processor=None):
         processor = processor or self._processor
-        return processor.prepare_image_features(unwrap_kimi_images(images))
+        features, *rest = processor.prepare_image_features(unwrap_kimi_images(images))
+        return [self._cast_pixel_values(feature) for feature in features], *rest
 
     async def process_mm_data_async(
         self,
