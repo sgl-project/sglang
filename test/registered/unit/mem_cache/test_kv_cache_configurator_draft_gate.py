@@ -47,13 +47,14 @@ from sglang.srt.mem_cache.base_prefix_cache import DecLockRefParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
-from sglang.srt.mem_cache.kv.layout.base import _store_dtype_for
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
     FusedDraftPlacement,
 )
+from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.pure_swa_radix_cache import PureSWARadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -82,6 +83,9 @@ from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
     MultiLayerEagleWorkerV2,
 )
 from sglang.test.tree_slots import tree_slots_of
+
+# The window these pools' `swa` sub-pool holds; it names no sub-pool here.
+_SWA_WINDOW = 128
 
 
 class _CapturedSizes(Exception):
@@ -162,7 +166,7 @@ class TestDraftBindingDispatch(CustomTestCase):
         kv_dtype=torch.bfloat16,
         window_draft=False,
     ):
-        store_dtype = _store_dtype_for(kv_dtype)
+        store_dtype = store_dtype_for(kv_dtype)
         region = (
             DenseDraftRegion(
                 lane_num=1,
@@ -201,6 +205,7 @@ class TestDraftBindingDispatch(CustomTestCase):
                 regions={host: region},
                 # These pools name their window sub-pool `swa`.
                 hosted={"swa": "window"} if host == "swa" else None,
+                lifetimes={"swa": WindowLifetime(window=_SWA_WINDOW)},
             )
             if region is not None
             else None

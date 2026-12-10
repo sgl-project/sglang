@@ -2891,15 +2891,15 @@ class TestDeclaredParts(CustomTestCase):
         region = DenseDraftRegion(
             lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
         )
-        placement = FusedDraftPlacement.from_counts(
-            counts={"full": [1]}, regions={"full": region}
-        )
         tags = []
         for source, width in (("draft-a", 8), ("draft-b", 8), ("draft-a", 16)):
+            # A wider region is another placement: its declared part widens too.
             candidate = msgspec.structs.replace(
-                placement,
+                FusedDraftPlacement.from_counts(
+                    counts={"full": [1]},
+                    regions={"full": msgspec.structs.replace(region, head_dim=width)},
+                ),
                 source=(source, "revision"),
-                regions={"full": msgspec.structs.replace(region, head_dim=width)},
             )
             _, plan, _ = _build(fused_draft=candidate)
             tags.append(plan.storage_format_tag())

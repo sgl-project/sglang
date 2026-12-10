@@ -34,7 +34,7 @@ from sglang.srt.mem_cache.kv.decl import (
     primary_window,
     sub_pool_name,
 )
-from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec, _store_dtype_for
+from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec
 from sglang.srt.mem_cache.kv.layout.composite import (
     CompositeSubPoolSpec,
     LayerMajorRows,
@@ -46,14 +46,8 @@ from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
-from sglang.srt.mem_cache.layout.fused_draft import (
-    LAYER_STATE,
-    LAYER_WINDOW,
-    DenseDraftRegion,
-    DraftStateRegion,
-    FusedDraftPlacement,
-    MLADraftRegion,
-)
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
+from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 
 
 class SubPoolExternal(msgspec.Struct, frozen=True, kw_only=True):
@@ -580,7 +574,7 @@ def _spec_for(
             head_num=geometry.head_num,
             head_dim=geometry.head_dim,
             v_head_dim=geometry.v_head_dim,
-            store_dtype=_store_dtype_for(geometry.kv_cache_dtype),
+            store_dtype=store_dtype_for(geometry.kv_cache_dtype),
             kv_cache_dtype=geometry.kv_cache_dtype,
             is_mxfp8=geometry.is_mxfp8,
             grow_direction=grow_direction,
@@ -592,7 +586,7 @@ def _spec_for(
             layer_num=layer_num,
             kv_lora_rank=geometry.kv_lora_rank,
             qk_rope_head_dim=geometry.qk_rope_head_dim,
-            store_dtype=_store_dtype_for(geometry.kv_cache_dtype),
+            store_dtype=store_dtype_for(geometry.kv_cache_dtype),
             grow_direction=grow_direction,
             draft_region=draft_region,
         )
@@ -636,34 +630,9 @@ def plan_kv_storage(
         raise ValueError("unified storage needs a FULL virtual-id owner")
     names_by_key = {key: sub_pool_name(key[0]) for key in groups}
     if fused_draft is not None:
-        for name, band in fused_draft.new_bands.items():
-            region = fused_draft.region(name)
-            if band.kind == LAYER_WINDOW:
-                lifetime = WindowLifetime(window=band.window)
-                assert isinstance(region, (DenseDraftRegion, MLADraftRegion))
-                geometry = (
-                    MLAGeometry(
-                        kv_lora_rank=region.kv_lora_rank,
-                        qk_rope_head_dim=region.qk_rope_head_dim,
-                        kv_cache_dtype=region.resolved_kv_dtype(),
-                    )
-                    if isinstance(region, MLADraftRegion)
-                    else MHAGeometry(
-                        head_num=region.head_num,
-                        head_dim=region.head_dim,
-                        v_head_dim=region.resolved_v_head_dim(),
-                        kv_cache_dtype=region.resolved_kv_dtype(),
-                    )
-                )
-            else:
-                assert band.kind == LAYER_STATE and isinstance(region, DraftStateRegion)
-                lifetime = StateLifetime()
-                geometry = StateGeometry(
-                    conv_state_shapes=region.state.conv_state_shapes,
-                    conv_dtype=region.state.conv_dtype,
-                    temporal_state_shape=region.state.temporal_state_shape,
-                    temporal_dtype=region.state.temporal_dtype,
-                )
+        for name in fused_draft.new_bands:
+            part = fused_draft.parts[name]
+            lifetime, geometry = part.lifetime, part.geometry
             key = (lifetime, _unit(lifetime, page_size))
             if key in groups:
                 raise ValueError(f"draft band {name!r} duplicates a target lifetime")

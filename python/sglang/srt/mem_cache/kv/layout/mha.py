@@ -17,7 +17,6 @@ from sglang.srt.mem_cache.kv.layout.base import (
     HostPoolOptions,
     SubPoolSpec,
     _check_row_alignment,
-    _store_dtype_for,
     check_physical_id_bound,
     dense_rows,
 )
@@ -31,6 +30,7 @@ from sglang.srt.mem_cache.layout.token_major import (
     align_part_offset,
     build_dense_views,
     replicated_token_layout,
+    store_dtype_for,
 )
 from sglang.srt.mem_cache.memory_pool import (
     KVWriteLoc,
@@ -81,7 +81,7 @@ class MHASubPoolSpec(SubPoolSpec):
         assert self.head_dim > 0, f"head_dim must be positive; got {self.head_dim}"
         if self.kv_cache_dtype is None:
             object.__setattr__(self, "kv_cache_dtype", self.store_dtype)
-        expected_store_dtype = _store_dtype_for(self.kv_cache_dtype)
+        expected_store_dtype = store_dtype_for(self.kv_cache_dtype)
         assert self.store_dtype == expected_store_dtype, (
             "MHASubPoolSpec.store_dtype must match the storage dtype required by "
             f"kv_cache_dtype; got kv_cache_dtype={self.kv_cache_dtype}, "
@@ -337,7 +337,7 @@ class MHAView(MHAKVView):
         self.size = self.num_pages * page_size - page_size
         self.page_size = page_size
         self.dtype = dtype
-        self.store_dtype = _store_dtype_for(dtype)
+        self.store_dtype = store_dtype_for(dtype)
         self.device = arena.device
         self.head_num = head_num
         self.head_dim = head_dim

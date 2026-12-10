@@ -18,7 +18,6 @@ from sglang.srt.mem_cache.kv.layout.base import (
     HostPoolOptions,
     SubPoolSpec,
     _check_row_alignment,
-    _store_dtype_for,
     check_physical_id_bound,
     dense_rows,
 )
@@ -32,6 +31,7 @@ from sglang.srt.mem_cache.layout.token_major import (
     align_part_offset,
     build_dense_views,
     replicated_token_layout,
+    store_dtype_for,
 )
 from sglang.srt.mem_cache.memory_pool import (
     _prefix_valid_mla_write_loc,
@@ -207,7 +207,7 @@ class MLAView(MLAKVView):
         page_size: int,
         model_layer_ids: Optional[Tuple[int, ...]] = None,
     ):
-        assert spec.store_dtype == _store_dtype_for(kv_cache_dtype), (
+        assert spec.store_dtype == store_dtype_for(kv_cache_dtype), (
             f"sub-pool {spec.name!r} store dtype {spec.store_dtype} does not "
             f"match kv cache dtype {kv_cache_dtype}"
         )
