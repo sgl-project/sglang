@@ -235,13 +235,13 @@ class _FakeArch:
     "capability,expected",
     [
         # The SM90-only gate used to reject every one of these but (9, 0).
-        ((7, 5), False),   # Volta/Turing have no bf16 iHC kernels.
-        ((8, 0), True),    # A100.
-        ((8, 6), True),    # RTX 30 / A40.
-        ((8, 9), True),    # L4 / RTX 4090.
-        ((9, 0), True),    # H100 / H200 (baseline).
-        ((10, 0), True),   # B200 / GB300.
-        ((10, 3), True),   # B300 / SM103.
+        ((7, 5), False),  # Volta/Turing have no bf16 iHC kernels.
+        ((8, 0), True),  # A100.
+        ((8, 6), True),  # RTX 30 / A40.
+        ((8, 9), True),  # L4 / RTX 4090.
+        ((9, 0), True),  # H100 / H200 (baseline).
+        ((10, 0), True),  # B200 / GB300.
+        ((10, 3), True),  # B300 / SM103.
     ],
 )
 def test_supported_archs_unlock_sm80_plus(monkeypatch, capability, expected):
