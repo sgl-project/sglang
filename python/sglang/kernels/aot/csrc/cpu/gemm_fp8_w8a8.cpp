@@ -35,9 +35,9 @@ static void cvt_f8e4m3_to_bf16(
     // A contiguous buffer
     size_t len = rows * cols;
     size_t i = 0;
-    for (; i < len; i += 32) {
+    for (; i + 32 <= len; i += 32) {
       __m256i fp8_vec = _mm256_loadu_si256((__m256i*)&in[i]);
-      __m512bh bf16_vec = cvt_e4m3_bf16_intrinsic_no_nan(fp8_vec);
+      __m512bh bf16_vec = CVT_FP8_TO_BF16(fp8_vec);
       _mm512_storeu_si512((__m512i*)(out + i), (__m512i)bf16_vec);
     }
     for (; i < len; ++i) {
@@ -51,7 +51,7 @@ static void cvt_f8e4m3_to_bf16(
       size_t vec_len = cols / 32 * 32;
       for (; i < vec_len; i += 32) {
         __m256i fp8_vec = _mm256_loadu_si256((__m256i*)&in[r * stride + i]);
-        __m512bh bf16_vec = cvt_e4m3_bf16_intrinsic_no_nan(fp8_vec);
+        __m512bh bf16_vec = CVT_FP8_TO_BF16(fp8_vec);
         _mm512_storeu_si512((__m512i*)(out + r * cols + i), (__m512i)bf16_vec);
       }
       for (; i < cols; ++i) {
@@ -417,8 +417,9 @@ void _float8_linear_impl(
 
 // W8A8 FP8 is only a win with native AMX-FP8; emulated FP8 on other Xeons is slower and less accurate than W8A16.
 bool fp8_w8a8_supported_cpu() {
-#if defined(__x86_64__) && defined(CPU_CAPABILITY_AVX512) && defined(CPUBLAS_BRGEMM_F8F8F32)
-  static const bool supported = __builtin_cpu_supports("amx-fp8") && cpublas_could_pack();
+#if defined(__x86_64__) && defined(CPU_CAPABILITY_AVX512) && defined(CPU_CAPABILITY_AMX_FP8) && \
+    defined(CPUBLAS_BRGEMM_F8F8F32)
+  static const bool supported = has_amx_fp8() && cpublas_could_pack();
   return supported;
 #else
   return false;
@@ -538,198 +539,6 @@ std::tuple<at::Tensor, at::Tensor> float8_linear_prepack_impl(const at::Tensor& 
   return std::make_tuple(std::move(blocked_weight), std::move(blocked_scales));
 }
 
-// AVX512 optimized channel-wise max computation
-inline void
-compute_channel_max_avx512(const float* data, float* max_vals, int64_t num_channels, int64_t elements_per_channel) {
-  at::parallel_for(0, num_channels, 1, [&](int64_t start, int64_t end) {
-    for (int64_t c = start; c < end; ++c) {
-      const float* channel_data = data + c * elements_per_channel;
-      float max_val = 0.0f;
-
-      int64_t i = 0;
-      // Process 16 elements at a time
-      __m512 max_vec = _mm512_setzero_ps();
-
-      for (; i <= elements_per_channel - 16; i += 16) {
-        __m512 data_vec = _mm512_loadu_ps(&channel_data[i]);
-        __m512 abs_vec = _mm512_abs_ps(data_vec);
-        max_vec = _mm512_max_ps(max_vec, abs_vec);
-      }
-
-      // Horizontal max of the vector
-      float hmax = _mm512_reduce_max_ps(max_vec);
-      max_val = std::max(max_val, hmax);
-
-      // Handle remaining elements
-      for (; i < elements_per_channel; ++i) {
-        max_val = std::max(max_val, std::abs(channel_data[i]));
-      }
-
-      max_vals[c] = max_val;
-    }
-  });
-}
-
-// AVX512 optimized scaling and clamping for channel-wise quantization
-inline void scale_clamp_channelwise_avx512(
-    const float* src,
-    float* dst,
-    const float* scales,
-    int64_t num_channels,
-    int64_t elements_per_channel,
-    float quant_max,
-    float neg_quant_max) {
-  at::parallel_for(0, num_channels, 1, [&](int64_t start, int64_t end) {
-    for (int64_t c = start; c < end; ++c) {
-      float scale_val = scales[c];
-      float scale_reciprocal = 1.0f / scale_val;
-
-      const float* channel_src = src + c * elements_per_channel;
-      float* channel_dst = dst + c * elements_per_channel;
-
-      int64_t i = 0;
-      const __m512 scale_recip_vec = _mm512_set1_ps(scale_reciprocal);
-      const __m512 quant_max_vec = _mm512_set1_ps(quant_max);
-      const __m512 neg_quant_max_vec = _mm512_set1_ps(neg_quant_max);
-
-      for (; i <= elements_per_channel - 16; i += 16) {
-        __m512 src_vec = _mm512_loadu_ps(&channel_src[i]);
-        __m512 scaled_vec = _mm512_mul_ps(src_vec, scale_recip_vec);
-        __m512 clamped_vec = _mm512_min_ps(_mm512_max_ps(scaled_vec, neg_quant_max_vec), quant_max_vec);
-        _mm512_storeu_ps(&channel_dst[i], clamped_vec);
-      }
-
-      // Handle remaining elements
-      for (; i < elements_per_channel; ++i) {
-        float scaled = channel_src[i] * scale_reciprocal;
-        channel_dst[i] = std::clamp(scaled, neg_quant_max, quant_max);
-      }
-    }
-  });
-}
-
-// AVX512 optimized scaling and clamping for global quantization
-inline void scale_clamp_global_avx512(
-    const float* src, float* dst, int64_t size, float scale_reciprocal, float quant_max, float neg_quant_max) {
-  if (size <= 0) return;
-
-  const __m512 scale_recip_vec = _mm512_set1_ps(scale_reciprocal);
-  const __m512 quant_max_vec = _mm512_set1_ps(quant_max);
-  const __m512 neg_quant_max_vec = _mm512_set1_ps(neg_quant_max);
-
-  at::parallel_for(0, size, 4096, [&](int64_t start, int64_t end) {
-    int64_t block_size = end - start;
-    const float* block_src = src + start;
-    float* block_dst = dst + start;
-
-    int64_t i = 0;
-    for (; i <= block_size - 16; i += 16) {
-      __m512 src_vec = _mm512_loadu_ps(&block_src[i]);
-      __m512 scaled_vec = _mm512_mul_ps(src_vec, scale_recip_vec);
-      __m512 clamped_vec = _mm512_min_ps(_mm512_max_ps(scaled_vec, neg_quant_max_vec), quant_max_vec);
-      _mm512_storeu_ps(&block_dst[i], clamped_vec);
-    }
-
-    // Handle remaining elements in block
-    for (; i < block_size; ++i) {
-      float scaled = block_src[i] * scale_reciprocal;
-      block_dst[i] = std::clamp(scaled, neg_quant_max, quant_max);
-    }
-  });
-}
-
-std::tuple<at::Tensor, at::Tensor>
-_quantize_fp8e4m3(const at::Tensor& t, bool channelwise, c10::optional<at::Tensor> scale_opt = c10::nullopt) {
-  constexpr float quant_max = 448.0f;  // torch.finfo(torch.float8_e4m3fn).max
-  constexpr float eps = std::numeric_limits<float>::epsilon();
-
-  // Ensure input is contiguous and in float32
-  auto t_float = t.to(at::ScalarType::Float).contiguous();
-  at::Tensor qt;
-  at::Tensor scale_tensor;
-
-  if (channelwise) {
-    // Channel-wise quantization with AVX512 optimization
-    int64_t num_channels = t_float.size(0);
-    int64_t elements_per_channel = t_float.numel() / num_channels;
-
-    if (elements_per_channel * num_channels != t_float.numel()) {
-      throw std::runtime_error("Tensor must be divisible by number of channels for channel-wise quantization");
-    }
-
-    // Allocate scale tensor
-    scale_tensor = at::empty({num_channels}, t_float.options());
-    float* scale_data = scale_tensor.data_ptr<float>();
-
-    // Compute channel-wise max using AVX512
-    compute_channel_max_avx512(t_float.data_ptr<float>(), scale_data, num_channels, elements_per_channel);
-
-    // Apply quant_max and EPS
-    at::parallel_for(0, num_channels, 1, [&](int64_t start, int64_t end) {
-      for (int64_t c = start; c < end; ++c) {
-        scale_data[c] = std::max(scale_data[c] / quant_max, eps);
-      }
-    });
-
-    // Create output tensor for quantized values
-    qt = at::empty_like(t_float);
-
-    // Scale and clamp using AVX512
-    scale_clamp_channelwise_avx512(
-        t_float.data_ptr<float>(),
-        qt.data_ptr<float>(),
-        scale_data,
-        num_channels,
-        elements_per_channel,
-        quant_max,
-        -quant_max);
-  } else {
-    // Global quantization with AVX512 optimization
-    if (!scale_opt.has_value()) {
-      throw std::runtime_error("Scale must be provided for non-channelwise quantization in AVX512 version");
-    }
-
-    scale_tensor = scale_opt.value().to(at::ScalarType::Float).contiguous();
-
-    // Handle scalar scale case
-    float scale_val;
-    if (scale_tensor.numel() == 1) {
-      scale_val = std::max(scale_tensor.item<float>(), eps);
-    } else {
-      // Compute max of scale tensor if it's not scalar
-      float* scale_data = scale_tensor.data_ptr<float>();
-      __m512 max_vec = _mm512_set1_ps(eps);
-
-      int64_t i = 0;
-      for (; i <= scale_tensor.numel() - 16; i += 16) {
-        __m512 scale_vec = _mm512_loadu_ps(&scale_data[i]);
-        max_vec = _mm512_max_ps(max_vec, scale_vec);
-      }
-
-      float hmax = _mm512_reduce_max_ps(max_vec);
-      for (; i < scale_tensor.numel(); ++i) {
-        hmax = std::max(hmax, scale_data[i]);
-      }
-      scale_val = std::max(hmax, eps);
-    }
-
-    scale_tensor = at::tensor({scale_val}, scale_tensor.options());
-    float scale_reciprocal = 1.0f / scale_val;
-
-    // Create output tensor
-    qt = at::empty_like(t_float);
-
-    // Scale and clamp using AVX512
-    scale_clamp_global_avx512(
-        t_float.data_ptr<float>(), qt.data_ptr<float>(), t_float.numel(), scale_reciprocal, quant_max, -quant_max);
-  }
-
-  // Final conversion to FP8 E4M3FN using ATen's native conversion
-  qt = at::_to_copy(qt, at::ScalarType::Float8_e4m3fn);
-
-  return std::make_tuple(qt, scale_tensor);
-}
-
 void check_fp8_brgemm_cpu() {
 #if defined(CPU_CAPABILITY_AVX512) && defined(CPUBLAS_BRGEMM_F8F8F32)
   static const bool available = at::native::cpublas::could_pack(at::kFloat8_e4m3fn);
@@ -739,91 +548,72 @@ void check_fp8_brgemm_cpu() {
 #endif
 }
 
-float quantize_fp8_cpu_row(const at::BFloat16* input, at::Float8_e4m3fn* output, int64_t count) {
-  TORCH_CHECK(count > 0 && count % 32 == 0, "FP8 quantization requires a positive multiple of 32 elements per row.");
-  float scale;
-  CPU_DISPATCH_ISA([&] { quantize_row_fp8<isa>(output, scale, input, static_cast<int>(count)); });
-  return scale;
-}
-
-std::tuple<at::Tensor, at::Tensor> _quantize_fp8e4m3_bf16_per_tensor_no_scale(const at::Tensor& t) {
-  // Input validation and preparation
-  assert(t.scalar_type() == at::ScalarType::BFloat16);
-  auto t_bf16 = t.contiguous();
-  int64_t num_channels = t_bf16.size(0);
-  int64_t elements_per_channel = t_bf16.numel() / num_channels;
-  assert(elements_per_channel % 32 == 0);  // do not consider tile currently
-  at::Tensor quant_t = at::empty(t_bf16.sizes(), t_bf16.options().dtype(at::kFloat8_e4m3fn));
-
-  // Allocate output tensors
-  at::Tensor scale_tensor = at::empty({num_channels}, t_bf16.options().dtype(at::ScalarType::Float));
+// Dynamic per-row quantization; shares quantize_row_fp8 with per_token_quant_fp8_cpu.
+template <typename scalar_t>
+std::tuple<at::Tensor, at::Tensor> quantize_fp8e4m3_per_row(const at::Tensor& t) {
+  auto t_contig = t.contiguous();
+  int64_t num_rows = t_contig.size(0);
+  int64_t row_size = t_contig.numel() / num_rows;
+  at::Tensor quant_t = at::empty(t_contig.sizes(), t_contig.options().dtype(at::kFloat8_e4m3fn));
+  at::Tensor scale_tensor = at::empty({num_rows}, t_contig.options().dtype(at::kFloat));
   float* scale_data = scale_tensor.data_ptr<float>();
+  const scalar_t* src = t_contig.data_ptr<scalar_t>();
+  at::Float8_e4m3fn* dst = quant_t.data_ptr<at::Float8_e4m3fn>();
 
-  // Unified processing: compute max, apply scale, and quantize in single pass
-  at::parallel_for(0, num_channels, 1, [&](int64_t start, int64_t end) {
-    for (int64_t c = start; c < end; ++c) {
-      const at::BFloat16* channel_src = t_bf16.data_ptr<at::BFloat16>() + c * elements_per_channel;
-      at::Float8_e4m3fn* quant_dst = quant_t.data_ptr<at::Float8_e4m3fn>() + c * elements_per_channel;
-
-      scale_data[c] = quantize_fp8_cpu_row(channel_src, quant_dst, elements_per_channel);
-    }
+  CPU_DISPATCH_ISA([&] {
+    at::parallel_for(0, num_rows, 1, [&](int64_t start, int64_t end) {
+      for (int64_t c = start; c < end; ++c) {
+        quantize_row_fp8<isa>(dst + c * row_size, scale_data[c], src + c * row_size, static_cast<int>(row_size));
+      }
+    });
   });
-
   return std::make_tuple(quant_t, scale_tensor);
 }
 
-std::tuple<at::Tensor, at::Tensor>
-_quantize_fp8e4m3_bf16_per_tensor_with_scale(const at::Tensor& t, at::Tensor& scale_tensor) {
-  constexpr float eps = std::numeric_limits<float>::epsilon();
+// Static per-tensor quantization with a given scale (max is taken if it is a tensor).
+template <typename scalar_t>
+std::tuple<at::Tensor, at::Tensor> quantize_fp8e4m3_with_scale(const at::Tensor& t, const at::Tensor& scale_tensor) {
+  auto t_contig = t.contiguous();
+  auto scale_contig = scale_tensor.contiguous().to(at::kFloat);
+  float scale_val = scale_contig.numel() == 1 ? scale_contig.item<float>() : scale_contig.max().item<float>();
+  float scale_reciprocal = scale_val == 0.f ? 0.f : 1.0f / scale_val;
+  at::Tensor scale_output = at::tensor({scale_val}, scale_contig.options());
 
-  // Input validation
-  assert(t.scalar_type() == at::ScalarType::BFloat16);
+  int64_t num_rows = t_contig.size(0);
+  int64_t row_size = t_contig.numel() / num_rows;
+  at::Tensor quant_t = at::empty(t_contig.sizes(), t_contig.options().dtype(at::kFloat8_e4m3fn));
+  const scalar_t* src = t_contig.data_ptr<scalar_t>();
+  at::Float8_e4m3fn* dst = quant_t.data_ptr<at::Float8_e4m3fn>();
 
-  auto t_bf16 = t.contiguous();
-  auto scale_tensor_contig = scale_tensor.contiguous().to(at::ScalarType::Float);
-
-  // Get scale value (handle scalar or tensor)
-  float scale_val;
-  if (scale_tensor_contig.numel() == 1) {
-    scale_val = scale_tensor_contig.item<float>();
-  } else {
-    // Take max if scale is a tensor (though should be scalar for global quantization)
-    scale_val = scale_tensor_contig.max().item<float>();
-  }
-
-  // Apply EPS to scale
-  scale_val = std::max(scale_val, eps);
-  float scale_reciprocal = 1.0f / scale_val;
-
-  at::Tensor scale_output = at::tensor({scale_val}, scale_tensor_contig.options());
-
-  at::Tensor quant_t = at::empty(t_bf16.sizes(), t_bf16.options().dtype(at::kFloat8_e4m3fn));
-  int64_t total_elements = t_bf16.numel();
-  int64_t num_channels = t_bf16.size(0);
-  int64_t elements_per_channel = total_elements / num_channels;
-  assert(elements_per_channel % 32 == 0);  // do not consider tile currently
-  // Process in parallel blocks
-  at::parallel_for(0, num_channels, 1, [&](int64_t start, int64_t end) {
-    for (int64_t c = start; c < end; ++c) {
-      const at::BFloat16* src_data = t_bf16.data_ptr<at::BFloat16>() + c * elements_per_channel;
-      at::Float8_e4m3fn* quant_t_data = quant_t.data_ptr<at::Float8_e4m3fn>() + c * elements_per_channel;
-
-      CPU_DISPATCH_ISA([&] {
-        quantize_row_fp8_scaled<isa>(quant_t_data, scale_reciprocal, src_data, static_cast<int>(elements_per_channel));
-      });
-    }
+  CPU_DISPATCH_ISA([&] {
+    at::parallel_for(0, num_rows, 1, [&](int64_t start, int64_t end) {
+      for (int64_t c = start; c < end; ++c) {
+        quantize_row_fp8_scaled<isa>(
+            dst + c * row_size, scale_reciprocal, src + c * row_size, static_cast<int>(row_size));
+      }
+    });
   });
-
   return std::make_tuple(quant_t, scale_output);
 }
 
 std::tuple<at::Tensor, at::Tensor>
 _quantize_fp8e4m3_vec(const at::Tensor& t, bool channelwise, c10::optional<at::Tensor> scale_opt) {
-  if (channelwise) {
-    return _quantize_fp8e4m3_bf16_per_tensor_no_scale(t);
-  } else {
-    assert(scale_opt.has_value());
-    return _quantize_fp8e4m3_bf16_per_tensor_with_scale(t, scale_opt.value());
+  TORCH_CHECK(t.numel() > 0 && t.dim() >= 1, "FP8 quantization requires a non-empty input.");
+  if (!channelwise) {
+    TORCH_CHECK(scale_opt.has_value(), "FP8 quantization with a fixed scale requires a scale tensor.");
+  }
+  switch (t.scalar_type()) {
+    case at::kBFloat16:
+      return channelwise ? quantize_fp8e4m3_per_row<at::BFloat16>(t)
+                         : quantize_fp8e4m3_with_scale<at::BFloat16>(t, scale_opt.value());
+    case at::kHalf:
+      return channelwise ? quantize_fp8e4m3_per_row<at::Half>(t)
+                         : quantize_fp8e4m3_with_scale<at::Half>(t, scale_opt.value());
+    case at::kFloat:
+      return channelwise ? quantize_fp8e4m3_per_row<float>(t)
+                         : quantize_fp8e4m3_with_scale<float>(t, scale_opt.value());
+    default:
+      TORCH_CHECK(false, "FP8 quantization supports BF16, FP16 and FP32 inputs, got ", t.scalar_type());
   }
 }
 
@@ -843,9 +633,7 @@ at::Tensor fp8_scaled_mm_with_quant(
     return at::empty(sizes, act.options().dtype(output_dtype));
   }
   // TODO: refine here to use tensor ptr and in below dispatch api.
-  std::tuple<at::Tensor, at::Tensor> quant_act = act.scalar_type() == at::ScalarType::BFloat16
-                                                     ? _quantize_fp8e4m3_vec(act, channelwise, act_scales)
-                                                     : _quantize_fp8e4m3(act, channelwise, act_scales);
+  std::tuple<at::Tensor, at::Tensor> quant_act = _quantize_fp8e4m3_vec(act, channelwise, act_scales);
   auto input = std::get<0>(quant_act);
   auto input_scales = std::get<1>(quant_act);
   int64_t N = weight.dim() == 4 ? weight.size(0) * weight.size(-1) : weight.size(0);

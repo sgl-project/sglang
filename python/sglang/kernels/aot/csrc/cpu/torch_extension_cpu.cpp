@@ -550,11 +550,6 @@ void shm_reduce_scatter_tensor(at::Tensor& output_tensor, at::Tensor& data, int6
 at::Tensor pack_qkv_destination_major_cpu(
     const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, int64_t world_size, at::Tensor& out);
 
-#if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
-std::tuple<at::Tensor, at::Tensor>
-_quantize_fp8e4m3(const at::Tensor& t, bool channelwise, c10::optional<at::Tensor> scale_opt = c10::nullopt);
-#endif
-
 // rope
 void rotary_embedding_cpu(
     at::Tensor& positions,
@@ -721,7 +716,7 @@ _quantize_fp8e4m3_vec(const at::Tensor& t, bool channelwise, c10::optional<at::T
 TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
   m.def("quantize_fp8e4m3(Tensor input, bool channelwise, Tensor? scale_opt) -> (Tensor,Tensor)");
-  m.impl("quantize_fp8e4m3", torch::kCPU, &_quantize_fp8e4m3);
+  m.impl("quantize_fp8e4m3", torch::kCPU, &_quantize_fp8e4m3_vec);
   m.def("_quantize_fp8e4m3_vec(Tensor input, bool channelwise, Tensor? scale_opt) -> (Tensor,Tensor)");
   m.impl("_quantize_fp8e4m3_vec", torch::kCPU, &_quantize_fp8e4m3_vec);
 #endif
