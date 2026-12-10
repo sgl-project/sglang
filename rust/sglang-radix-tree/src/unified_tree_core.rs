@@ -2159,10 +2159,12 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
 
     /// Insert only the suffix after a retained prefix node.
     ///
-    /// The anchor must be the terminal node for `prefix_len`, must still hold
-    /// Full KV on device, and `params.value` holds only the atoms past
-    /// `prefix_len`. Only the suffix key and value enter the resumable walk, so
-    /// decode or chunked-prefill growth skips a second root walk.
+    /// The anchor must be the terminal node for the key's first `prefix_len`
+    /// atoms, must still hold Full KV on device, and `params.value` holds only
+    /// the atoms past `prefix_len`. Only the suffix key and value enter the
+    /// resumable walk, so decode or chunked-prefill growth skips a second root
+    /// walk. A key that ends at the anchor inserts nothing but still commits
+    /// component data there, as a root insert ending at an existing node does.
     ///
     /// The insert replays what a root walk does to the retained prefix,
     /// root first: access tick and LRU refresh, priority floor, hit count, and the
@@ -2370,19 +2372,10 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             pending_actions: Vec::new(),
             backup_chain_tail: None,
         };
+        // An empty suffix still walks: like a root insert whose key ends at an
+        // existing node, it commits component data on the anchor (a donated
+        // Mamba checkpoint, the SWA branch report) and runs the tail backup.
         self.visit_retained_prefix_(&mut state);
-        if aligned_key_len == prefix_len {
-            // An empty suffix still visited its retained boundary above.
-            return Ok(InsertWalkStart::Complete(InsertResult {
-                prefix_len,
-                last_device_node_id: Some(self.arena.node(prefix_node_idx).id),
-                // Nothing was inserted, so a donated Mamba slot was not
-                // adopted and the caller keeps (and frees) it.
-                mamba_exist: true,
-                cache_actions: state.pending_actions,
-                ..state.result.take().expect("set above")
-            }));
-        }
         Ok(InsertWalkStart::Walk(state))
     }
 
@@ -2402,14 +2395,25 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
             return Err(TreeCoreRuntimeError::InsertAnchorNotDeviceResident { node_id: anchor.id });
         }
 
+        // A handle alone does not bind the anchor to the supplied key, so one
+        // upward walk checks both the path's length and its atoms.
         let mut cursor = prefix_node_idx;
         let mut node_prefix_len = 0;
+        let mut key_matches = true;
         loop {
             let node = self.arena.node(cursor);
             if node.is_root() {
                 break;
             }
-            node_prefix_len += node.key.atom_len();
+            let node_len = node.key.atom_len();
+            node_prefix_len += node_len;
+            if key_matches && node_prefix_len <= prefix_len {
+                let start = prefix_len - node_prefix_len;
+                key_matches = params
+                    .key
+                    .common_prefix_len(start, &node.key, self.page_size)
+                    == node_len;
+            }
             cursor = node.parent();
         }
         if node_prefix_len != prefix_len {
@@ -2419,31 +2423,8 @@ impl<K: ChildKeyType, V: RadixValue> UnifiedTreeCore<K, V> {
                 prefix_len,
             });
         }
-
-        // Release builds trust the retained match handle and avoid rereading the
-        // complete prefix. Debug builds verify that the handle is on this key's
-        // path, walking upward from the anchor so no path buffer is needed.
-        #[cfg(debug_assertions)]
-        {
-            let mut end = prefix_len;
-            let mut cursor = prefix_node_idx;
-            loop {
-                let node = self.arena.node(cursor);
-                if node.is_root() {
-                    break;
-                }
-                let node_len = node.key.atom_len();
-                let start = end - node_len;
-                debug_assert!(
-                    params
-                        .key
-                        .common_prefix_len(start, &node.key, self.page_size)
-                        == node_len,
-                    "insert continuation anchor is not on the supplied key path"
-                );
-                end = start;
-                cursor = node.parent();
-            }
+        if !key_matches {
+            return Err(TreeCoreRuntimeError::InsertAnchorKeyMismatch { node_id: anchor.id });
         }
         Ok(())
     }

@@ -944,6 +944,9 @@ pub enum TreeCoreRuntimeError {
         node_prefix_len: usize,
         prefix_len: usize,
     },
+    /// The retained node's root path must spell the key's first `prefix_len` atoms.
+    #[error("insert continuation anchor {node_id} is not on the supplied key's path")]
+    InsertAnchorKeyMismatch { node_id: NodeId },
     /// A non-root continuation stays inside the anchor's namespace.
     #[error("insert continuation namespace does not match non-root anchor {node_id}")]
     InsertContinuationNamespaceMismatch { node_id: NodeId },

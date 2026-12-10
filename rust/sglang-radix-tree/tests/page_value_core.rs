@@ -429,8 +429,174 @@ fn empty_suffix_continuation_reports_the_replayed_backup() {
     let result = continuation(&mut tree, anchor, &[10, 20], &[], 0);
     assert_eq!((result.prefix_len, result.total_len), (2, 2));
     assert_eq!(result.last_device_node_id, Some(anchor));
-    assert!(result.mamba_exist);
     assert_eq!(backups(&result)[0].node_ids, vec![anchor]);
+}
+
+#[test]
+fn continuation_insert_rejects_a_key_off_the_anchor_path() {
+    let mut tree = core("lru");
+    let anchor = insert(&mut tree, &[10, 20], &[1, 2])
+        .last_device_node_id
+        .unwrap();
+    // The handle alone does not bind the anchor to the key: [30, 40] is not its path.
+    let key = vec![30, 40, 50];
+    let error = tree
+        .try_insert_suffix_from_node(
+            anchor,
+            2,
+            &InsertParams {
+                rotation_base: None,
+                key: &key,
+                namespace: KeyNamespaceRef::default(),
+                session_id: None,
+                swa_branching_seqlen: None,
+                value: PageValue::from_vec(vec![3]),
+                prev_prefix_len: 2,
+                swa_evicted_seqlen: 0,
+                mamba_value: None,
+                mamba_host_value: None,
+                allow_missing_mamba: false,
+                inserted_len: 0,
+                priority: 0,
+                track_adopted_ranges: false,
+            },
+        )
+        .err()
+        .expect("a key off the anchor's path must be rejected");
+    assert!(matches!(
+        error,
+        TreeCoreRuntimeError::InsertAnchorKeyMismatch { node_id } if node_id == anchor
+    ));
+    assert_eq!(tree.evictable_size(), 2);
+    assert_eq!(tree.full_kv_prefix_len(&key, Default::default()), 0);
+    tree.try_sanity_check(&[], &[]).unwrap();
+}
+
+/// A continuation whose key ends exactly at the retained anchor.
+fn empty_continuation(
+    tree: &mut TestCore,
+    anchor: sglang_radix_tree::NodeId,
+    key: &Vec<i64>,
+    mamba_value: Option<u32>,
+    swa_branching_seqlen: Option<usize>,
+) -> InsertResult {
+    tree.insert_suffix_from_node(
+        anchor,
+        key.len(),
+        &InsertParams {
+            rotation_base: None,
+            key,
+            namespace: KeyNamespaceRef::default(),
+            session_id: None,
+            swa_branching_seqlen,
+            value: PageValue::from_vec(vec![]),
+            prev_prefix_len: key.len(),
+            swa_evicted_seqlen: key.len(),
+            mamba_value: mamba_value.map(|slot| PageValue::from_vec(vec![slot])),
+            mamba_host_value: None,
+            allow_missing_mamba: false,
+            inserted_len: key.len(),
+            priority: 0,
+            track_adopted_ranges: false,
+        },
+    )
+}
+
+/// A Full/Mamba tree holding `[10, 20]` without a checkpoint, as a root
+/// insert with `allow_missing_mamba` leaves it.
+fn mamba_tree_without_checkpoint(enable_hicache: bool) -> (TestCore, sglang_radix_tree::NodeId) {
+    let mut tree = TestCore::new(
+        CacheInitParams {
+            enable_hicache,
+            mamba_cache_chunk_size: Some(1),
+            ..Default::default()
+        },
+        vec![FULL, MAMBA],
+    );
+    let anchor = tree
+        .insert(&InsertParams {
+            rotation_base: None,
+            key: &vec![10, 20],
+            namespace: KeyNamespaceRef::default(),
+            session_id: None,
+            swa_branching_seqlen: None,
+            value: PageValue::from_vec(vec![1, 2]),
+            prev_prefix_len: 0,
+            swa_evicted_seqlen: 0,
+            mamba_value: None,
+            mamba_host_value: None,
+            allow_missing_mamba: true,
+            inserted_len: 0,
+            priority: 0,
+            track_adopted_ranges: false,
+        })
+        .last_device_node_id
+        .unwrap();
+    (tree, anchor)
+}
+
+#[test]
+fn empty_suffix_continuation_adopts_a_donated_mamba_checkpoint_once() {
+    let (mut tree, anchor) = mamba_tree_without_checkpoint(false);
+    let key = vec![10, 20];
+    // The anchor has no checkpoint, so the tree keeps the donated slot ...
+    let adopted = empty_continuation(&mut tree, anchor, &key, Some(7), None);
+    assert!(!adopted.mamba_exist);
+    assert_eq!(tree.all_mamba_values_flatten().as_slice(), &[7]);
+    // ... and a second donation stays with the caller.
+    let kept = empty_continuation(&mut tree, anchor, &key, Some(8), None);
+    assert!(kept.mamba_exist);
+    assert_eq!(tree.all_mamba_values_flatten().as_slice(), &[7]);
+    tree.try_sanity_check(&[], &[]).unwrap();
+}
+
+#[test]
+fn empty_suffix_continuation_backs_up_a_newly_adopted_checkpoint() {
+    let (mut tree, anchor) = mamba_tree_without_checkpoint(true);
+    tree.commit_backup(anchor, PageValue::from_vec(vec![101, 102]), HashMap::new())
+        .unwrap();
+    // The anchor's Full KV is on host; the adopted checkpoint is not yet.
+    let result = empty_continuation(&mut tree, anchor, &vec![10, 20], Some(7), None);
+    assert_eq!(
+        backups(&result)
+            .iter()
+            .map(|backup| backup.node_ids.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![anchor]]
+    );
+}
+
+#[test]
+fn empty_suffix_continuation_reports_the_swa_branch() {
+    let mut tree = TestCore::new(
+        CacheInitParams {
+            swa_sliding_window_size: Some(4),
+            ..Default::default()
+        },
+        vec![FULL, SWA],
+    );
+    let key = vec![10, 20];
+    let anchor = tree
+        .insert(&InsertParams {
+            rotation_base: None,
+            key: &key,
+            namespace: KeyNamespaceRef::default(),
+            session_id: None,
+            swa_branching_seqlen: None,
+            value: PageValue::from_vec(vec![1, 2]),
+            prev_prefix_len: 0,
+            swa_evicted_seqlen: 2,
+            mamba_value: None,
+            mamba_host_value: None,
+            allow_missing_mamba: false,
+            inserted_len: 0,
+            priority: 0,
+            track_adopted_ranges: false,
+        })
+        .last_device_node_id
+        .unwrap();
+    assert!(empty_continuation(&mut tree, anchor, &key, None, Some(2)).swa_branch_inserted);
+    assert!(!empty_continuation(&mut tree, anchor, &key, None, Some(4)).swa_branch_inserted);
 }
 
 #[test]
