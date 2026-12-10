@@ -138,15 +138,41 @@ class TestFrontSwitches(CustomTestCase):
                 forward_core(layer, (None, batch, (*rows, *idx, None, batch)))
                 self.assertEqual(seen.get("save_kv_cache") is False, skipped)
 
-    def test_more_than_128_rows_keep_the_stock_front(self):
+    def test_larger_batches_keep_the_stock_front(self):
         batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
         x = SimpleNamespace(data=torch.zeros(129, HIDDEN))
         self.assertIsNone(qkv_fused.try_run(None, x, None, batch))
-        self.assertFalse(
-            qknorm_store.try_run(
-                None, torch.zeros(129, HIDDEN), None, None, batch, 0, 0
-            )
+        rows = torch.zeros(qknorm_store.MAX_ROWS + 1, HIDDEN)
+        self.assertFalse(qknorm_store.try_run(None, rows, None, None, batch, 0, 0))
+
+    def test_shared_addend_is_never_dropped(self):
+        norm, stock = norm_mxfp8.DepInputNorm(HIDDEN), GemmaRMSNorm(HIDDEN)
+        g = torch.Generator().manual_seed(2)
+        routed, shared, residual = (
+            torch.randn(3, HIDDEN, generator=g) for _ in range(3)
         )
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        # The kernel takes the rows, the norm call then does not: stock math
+        # on routed + shared.
+        kernel = SimpleNamespace(supports=lambda a, b: True)
+        with patch.object(norm_mxfp8, "_kernel", return_value=kernel):
+            self.assertTrue(norm.defer_shared(routed, shared, batch))
+        want = stock(routed + shared, residual.clone())
+        got = norm(routed, residual.clone())
+        for a, b in zip(got, want):
+            self.assertTrue(torch.equal(a, b))
+        self.assertIsNone(norm._deferred)
+        # Prefill batches, and a missing kernel, leave the add to the MoE block.
+        with patch.object(norm_mxfp8, "_kernel", return_value=kernel):
+            prefill = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+            self.assertFalse(norm.defer_shared(routed, shared, prefill))
+        with patch.object(norm_mxfp8, "_kernel", return_value=None):
+            self.assertFalse(norm.defer_shared(routed, shared, batch))
+        # Any tensor but the MoE output itself is refused, not silently normed.
+        with patch.object(norm_mxfp8, "_kernel", return_value=kernel):
+            self.assertTrue(norm.defer_shared(routed, shared, batch))
+        with self.assertRaises(RuntimeError):
+            norm(routed.clone(), residual.clone())
 
 
 if __name__ == "__main__":

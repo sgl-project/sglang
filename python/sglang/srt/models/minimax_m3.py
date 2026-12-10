@@ -657,7 +657,11 @@ class MiniMaxM3MoE(nn.Module):
             if y_sf is not None:
                 output = deepgemm_mxfp8_linear_input(output, y_sf)
             return output, residual
-        return self._add_shared(output, shared, fork_shared), None
+        return self._add_shared(output, shared, fork_shared, forward_batch), None
+
+    # SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED: the next layer's input norm, when it
+    # can add the shared expert's output in its own launch (set by the model).
+    _shared_defer_norm = None
 
     def _build_combine_epilogue(
         self,
@@ -729,10 +733,21 @@ class MiniMaxM3MoE(nn.Module):
         output: torch.Tensor,
         shared: Optional[torch.Tensor],
         forked: bool,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
         if forked:
             torch.cuda.current_stream().wait_stream(self.alt_stream)
-        return output + shared if shared is not None else output
+        if shared is None:
+            return output
+        norm = self._shared_defer_norm
+        if (
+            norm is not None
+            and forward_batch is not None
+            and norm.defer_shared(output, shared, forward_batch)
+        ):
+            # The norm reads both and stores bf16(output + shared) + residual.
+            return output
+        return output + shared
 
     def _forward_trtllm_decode(
         self,
@@ -2156,6 +2171,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
             finally:
                 if arm:
                     self.input_layernorm.arm(None)
+            if self._dep_norm_mxfp8 and self.input_layernorm._deferred is not None:
+                raise RuntimeError(
+                    "MiniMax-M3 DEP norm: the input norm did not run on the previous "
+                    "MoE output; unset SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED"
+                )
 
         if _input_rows(hidden_states) != 0:
             hidden_states = self.self_attn(
@@ -2258,6 +2278,20 @@ class MiniMaxM3Model(nn.Module):
                 layer.bind_next_for_mega_moe(self.norm, None)
 
         self.layers_to_capture = []
+        if _is_cuda and envs.SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED.get():
+            # A MegaMoE block whose output goes straight to the next layer's
+            # MXFP8-writing input norm leaves its shared-expert add to that norm.
+            for i in range(self.start_layer, self.end_layer - 1):
+                mlp = getattr(self.layers[i], "mlp", None)
+                following = self.layers[i + 1]
+                if (
+                    isinstance(mlp, MiniMaxM3MoE)
+                    and getattr(following, "_dep_norm_mxfp8", False)
+                    and get_moe_a2a_backend().is_megamoe()
+                ):
+                    object.__setattr__(
+                        mlp, "_shared_defer_norm", following.input_layernorm
+                    )
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens

@@ -458,6 +458,19 @@ def _emit_nvfp4(v, global_scale, payload, scale, live):
         cute.arch.store(scale, scales.load(), **_NO_L1_ALLOC)
 
 
+def _tma_prefetch(atom, gmem, smem):
+    """TMA prefetch (into L2) of the global box a :func:`simple_tma_copy` of
+    ``gmem`` into ``smem`` would load; nothing lands in shared memory."""
+    _, g_part = cpasync.tma_partition(
+        atom,
+        0,
+        cute.make_layout(1),
+        cute.group_modes(smem, 0),
+        cute.group_modes(gmem, 0),
+    )
+    cute.prefetch(atom, g_part)
+
+
 class QkvFusedEpilogueKernel:
     """``nq`` / ``nkv`` / ``niq`` query, KV and index-query heads on this rank
     (one index-K head). ``f32``: the epilogue works on the f32 accumulator
@@ -472,9 +485,13 @@ class QkvFusedEpilogueKernel:
         use_pdl: bool = True,
         raw: bool = False,
         f32: bool = False,
+        prefetch: int = 0,
     ) -> None:
         self.nq, self.nkv, self.niq = nq, nkv, niq
         self.f32 = f32
+        # K blocks ahead of the load loop whose weight (and weight scale) boxes
+        # get a TMA prefetch, so they are in L2 when their stage frees; 0 = none.
+        self.prefetch = prefetch
         self.k_start = nq
         self.v_start = nq + nkv
         self.iq_start = nq + 2 * nkv
@@ -687,6 +704,20 @@ class QkvFusedEpilogueKernel:
             cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
 
+        if cutlass.const_expr(self.prefetch > 0 and not self.small_m):
+            # Above the small-M rows every warp waits (PDL) before the first
+            # load: prefetch the first weight boxes while it waits.
+            if warp_id == TMA_WARP:
+                pB = cute.zipped_divide(B_tma.tma_tensor, (BN, BK))
+                pSFB = cute.zipped_divide(SFB_tma.tma_tensor, (64, 1))
+                for pf_k in cutlass.range(
+                    0, cutlass.min(self.prefetch, num_k), unroll=1
+                ):
+                    _tma_prefetch(B_tma.atom, pB[None, (head, pf_k)], sB[None, None, 0])
+                    _tma_prefetch(
+                        SFB_tma.atom, pSFB[None, (pf_k, head)], sSFB[None, None, 0]
+                    )
+
         if cutlass.const_expr(self.use_pdl):
             if cutlass.const_expr(self.small_m):
                 # the TMA warp waits once the weights are in flight
@@ -721,6 +752,19 @@ class QkvFusedEpilogueKernel:
                         sSFB[None, None, iter_k],
                         mbar,
                     )
+                if cutlass.const_expr(self.prefetch > 0):
+                    # the weight is a model constant: before the PDL wait too
+                    for pf_k in cutlass.range(
+                        num_prefetch,
+                        cutlass.min(num_prefetch + self.prefetch, num_k),
+                        unroll=1,
+                    ):
+                        _tma_prefetch(
+                            B_tma.atom, gB[None, (head, pf_k)], sB[None, None, 0]
+                        )
+                        _tma_prefetch(
+                            SFB_tma.atom, gSFB[None, (pf_k, head)], sSFB[None, None, 0]
+                        )
                 if cutlass.const_expr(self.use_pdl):
                     cute.arch.griddepcontrol_wait()
 
@@ -752,6 +796,16 @@ class QkvFusedEpilogueKernel:
                         sSFB[None, None, stage],
                         mbar,
                     )
+                if cutlass.const_expr(self.prefetch > 0):
+                    # rolling prefetch of the block this many loads ahead
+                    ahead = iter_k + self.prefetch
+                    if ahead < num_k:
+                        _tma_prefetch(
+                            B_tma.atom, gB[None, (head, ahead)], sB[None, None, 0]
+                        )
+                        _tma_prefetch(
+                            SFB_tma.atom, gSFB[None, (ahead, head)], sSFB[None, None, 0]
+                        )
                 stage = (stage + 1) % num_stages
                 if stage == 0:
                     empty_parity ^= 1
@@ -1005,9 +1059,16 @@ def _fake(dtype, shape, stride, align=16):
 
 @functools.cache
 def _compiled(
-    nq: int, nkv: int, niq: int, small_m: bool, use_pdl: bool, raw: bool, f32: bool
+    nq: int,
+    nkv: int,
+    niq: int,
+    small_m: bool,
+    use_pdl: bool,
+    raw: bool,
+    f32: bool,
+    prefetch: int = 0,
 ):
-    kernel = QkvFusedEpilogueKernel(nq, nkv, niq, small_m, use_pdl, raw, f32)
+    kernel = QkvFusedEpilogueKernel(nq, nkv, niq, small_m, use_pdl, raw, f32, prefetch)
     M, N, K, P = (cute.sym_int() for _ in range(4))
     row = lambda: cute.sym_int64(divisibility=16)  # noqa: E731
     page = lambda: cute.sym_int64(divisibility=32)  # noqa: E731
@@ -1048,11 +1109,16 @@ def _compiled(
 
 
 def precompile(
-    nq: int, nkv: int, niq: int, f32: bool = False, use_pdl: bool = True
+    nq: int,
+    nkv: int,
+    niq: int,
+    f32: bool = False,
+    use_pdl: bool = True,
+    prefetch: int = 0,
 ) -> None:
     """Build both tile configurations; raises when they cannot be."""
     for small_m in (False, True):
-        _compiled(nq, nkv, niq, small_m, use_pdl, False, f32)
+        _compiled(nq, nkv, niq, small_m, use_pdl, False, f32, prefetch)
 
 
 def _pages(buf: torch.Tensor, nbytes: int) -> torch.Tensor:
@@ -1106,6 +1172,7 @@ def minimax_qkv_fused_epilogue(
     use_pdl: bool = True,
     raw_out: torch.Tensor | None = None,
     f32: bool = False,
+    prefetch: int = 0,
 ) -> None:
     """Project 1-128 MXFP8 rows ``x`` (E4M3 ``[M, K]`` with 128x4-swizzled
     UE8M0 ``x_scales``) through the fused ``[Q | K | V | index-Q | index-K]``
@@ -1135,7 +1202,7 @@ def minimax_qkv_fused_epilogue(
     assert positions.dtype == indices.dtype == torch.int64
     assert cos_sin_cache.dtype == torch.float32 and cos_sin_cache.shape[1] == 64
     raw = raw_out is not None
-    kernel = _compiled(nq, nkv, niq, M <= SMALL_M_ROWS, use_pdl, raw, f32)
+    kernel = _compiled(nq, nkv, niq, M <= SMALL_M_ROWS, use_pdl, raw, f32, prefetch)
     u8 = torch.uint8
     kernel(
         x.view(u8),

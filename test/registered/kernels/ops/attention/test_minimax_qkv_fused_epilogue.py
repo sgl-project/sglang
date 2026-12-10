@@ -134,7 +134,9 @@ def _stock(m, xq, xsf, positions, slots, gs: float):
     return raw, q8, iq8, pool
 
 
-def _fused(m, xq, xsf, positions, slots, gs: float, f32: bool = False):
+def _fused(
+    m, xq, xsf, positions, slots, gs: float, f32: bool = False, prefetch: int = 0
+):
     from sglang.kernels.ops.attention.minimax_qkv_fused_epilogue import (
         cache_layout_ok,
         minimax_qkv_fused_epilogue,
@@ -154,7 +156,7 @@ def _fused(m, xq, xsf, positions, slots, gs: float, f32: bool = False):
         k_payload=k, k_scale=ks, v_payload=v, v_scale=vs,
         idx_k_payload=ik, idx_k_scale=iks, indices=slots,
         global_scale=torch.full((1,), gs, device="cuda"),
-        raw_out=raw, f32=f32,
+        raw_out=raw, f32=f32, prefetch=prefetch,
     )  # fmt: skip
     return raw, q8, iq8, pool
 
@@ -254,6 +256,26 @@ def test_f32_epilogue_is_close(model, rows: int):
         sf_share, sf_step, code_share, code_step = stats[name]
         assert sf_step <= 1 and sf_share < 0.1, (name, stats[name])
         assert code_step <= 1 and code_share < 0.03, (name, stats[name])
+
+
+@pytest.mark.parametrize("rows", [8, 64, 65, 96, 128])
+@pytest.mark.parametrize("f32", [False, True])
+def test_weight_prefetch_keeps_bytes(model, rows: int, f32: bool):
+    """SGLANG_MINIMAX_M3_QKV_FUSED_PREFETCH only moves when the weights arrive:
+    every output byte is that of the kernel without it."""
+    xq, xsf, positions, slots = _rows(rows, 300 * rows + model["nq"])
+    want = _fused(model, xq, xsf, positions, slots, 1.0, f32=f32)
+    for dist in (2, 6):
+        got = _fused(model, xq, xsf, positions, slots, 1.0, f32=f32, prefetch=dist)
+        torch.cuda.synchronize()
+        parts = {
+            "projection": _diff(got[0], want[0]),
+            "Q": _diff(got[1], want[1]),
+            "index-Q": _diff(got[2], want[2]),
+            "main cache": _diff(got[3].main, want[3].main),
+            "index cache": _diff(got[3].index, want[3].index),
+        }
+        assert not any(parts.values()), (dist, parts)
 
 
 if __name__ == "__main__":

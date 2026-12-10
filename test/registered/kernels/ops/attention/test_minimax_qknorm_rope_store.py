@@ -145,7 +145,7 @@ class _Case:
 
     def test_rows(self):
         dev = "cuda"
-        for rows in (1, 3, 8, 16, 33, 128):
+        for rows in (1, 3, 8, 16, 33, 128, 129, 144, 192, 256, 384):
             with self.subTest(rows=rows):
                 qkv = (torch.randn(rows, self.heads * D, device=dev) * 2).bfloat16()
                 # Blocks whose scale underflows or is zero, and large values.

@@ -100,7 +100,13 @@ def _setup(attn, pool):
     if any(n.weight.dtype != torch.bfloat16 for n in norms):
         return "head norm weights are not BF16"
     try:
-        kernel.precompile(nq, nkv, niq, f32=fused_mode() == "f32")
+        kernel.precompile(
+            nq,
+            nkv,
+            niq,
+            f32=fused_mode() == "f32",
+            prefetch=envs.SGLANG_MINIMAX_M3_QKV_FUSED_PREFETCH.get(),
+        )
     except Exception as e:  # noqa: BLE001 - any build failure declines
         return f"kernel build failed: {e!r}"
     return dict(
@@ -175,6 +181,7 @@ def try_run(attn, x, positions, forward_batch):
         indices=slots,
         global_scale=state["global_scale"],
         f32=fused_mode() == "f32",
+        prefetch=envs.SGLANG_MINIMAX_M3_QKV_FUSED_PREFETCH.get(),
         **geometry,
         **state["caches"],
     )
@@ -184,8 +191,9 @@ def try_run(attn, x, positions, forward_batch):
         _announced = True
         logger.info(
             "MiniMax-M3 QKV + index GEMM runs with the fused epilogue "
-            "(%s; first: layer %s, %d rows)",
+            "(%s, weight prefetch %d; first: layer %s, %d rows)",
             fused_mode(),
+            envs.SGLANG_MINIMAX_M3_QKV_FUSED_PREFETCH.get(),
             state["layer_id"],
             rows,
         )

@@ -21,8 +21,8 @@ register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="4-gpu-b
 H = 6144
 EPS = 1e-6
 # One row, both rows of a CTA, an odd tail, each scale row group (32, 64, 96)
-# and the 128-row ceiling.
-ROWS = [1, 2, 3, 8, 31, 32, 33, 64, 65, 97, 127, 128]
+# a full 128-row scale tile, and two and three tiles.
+ROWS = [1, 2, 3, 8, 31, 32, 33, 64, 65, 97, 127, 128, 129, 192, 300, 384]
 # FlashInfer's own geometry, then one row per CTA.
 WIDTHS = [0, 128, 256]
 
@@ -140,3 +140,37 @@ def test_bf16_norm_matches_stock(rows: int, spread: float, width: int):
         add_rmsnorm(got_x, got_res, weight, EPS, weight_bias=1.0, threads_per_row=width)
         assert torch.equal(_u8(got_res), _u8(want_res)), "residual"
         assert torch.equal(_u8(got_x), _u8(want_x)), "norm"
+
+
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("rows", [1, 2, 33, 96, 128, 129, 144, 192, 256, 384])
+@pytest.mark.parametrize("spread", [0.0, 3.0])
+def test_shared_addend_matches_separate_add(rows: int, spread: float, width: int):
+    """SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED: one launch for
+    ``bf16(x + shared) + residual`` gives the bytes of the BF16 add followed
+    by the MXFP8-writing norm."""
+    from sglang.kernels.ops.layernorm.add_rmsnorm_mxfp8_cute import add_rmsnorm_mxfp8
+
+    for seed in range(3):
+        x, residual, weight = _inputs(rows, 3000 * rows + seed, spread)
+        shared, _, _ = _inputs(rows, 5000 * rows + seed, spread)
+        if seed == 1:
+            # Sums that round: addends many binades apart, and near-cancelling.
+            shared = shared * 257.0
+            shared[:, ::7] = -x[:, ::7] * 1.0078125
+        want_res, want_q, want_sf = _stock(x + shared, residual, weight)
+        x_in, shared_in, got_res = x.clone(), shared.clone(), residual.clone()
+        got_q, got_sf = add_rmsnorm_mxfp8(
+            x_in,
+            got_res,
+            weight,
+            EPS,
+            weight_bias=1.0,
+            threads_per_row=width,
+            shared=shared_in,
+        )
+        assert torch.equal(_u8(x_in), _u8(x)), "x was written"
+        assert torch.equal(_u8(shared_in), _u8(shared)), "shared was written"
+        assert torch.equal(_u8(got_res), _u8(want_res)), "residual"
+        assert torch.equal(_u8(got_q), _u8(want_q)), "E4M3 values"
+        assert torch.equal(_u8(got_sf), _u8(want_sf)), "UE8M0 scales"

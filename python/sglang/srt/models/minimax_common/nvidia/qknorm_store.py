@@ -29,7 +29,9 @@ from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
-MAX_ROWS = 128
+# 48 requests (the decode CUDA graph limit of the recipes) x 8 target-verify rows;
+# the kernel itself has no row limit.
+MAX_ROWS = 384
 _declined: set = set()
 _compare_calls = 0
 _announced = False
@@ -175,7 +177,7 @@ def try_run(attn, fused_out, groups, positions, forward_batch, fp8_q, fp8_idx_q)
 
 def reference(attn, qkv, groups, positions, global_scale, page_size):
     """The two stock kernels on ``qkv`` (in place), storing row i at slot i of
-    one scratch page: (fp8 Q, fp8 index-Q, the six scratch cache buffers)."""
+    scratch pages: (fp8 Q, fp8 index-Q, the six scratch cache buffers)."""
     from sglang.kernels.ops.attention.minimax_qknorm_rope import (
         minimax_qknorm_rope_grouped_fp8,
     )
@@ -202,13 +204,14 @@ def reference(attn, qkv, groups, positions, global_scale, page_size):
     def u8(*shape):
         return torch.zeros(*shape, dtype=torch.uint8, device=dev)
 
+    pages = -(-rows // page_size)
     bufs = (
-        u8(1, nkv, page_size, d // 2),
-        u8(1, nkv, page_size, d // 16),
-        u8(1, nkv, page_size, d // 2),
-        u8(1, nkv, page_size, d // 16),
-        u8(1, page_size, d // 2),
-        u8(1, page_size, d // 16),
+        u8(pages, nkv, page_size, d // 2),
+        u8(pages, nkv, page_size, d // 16),
+        u8(pages, nkv, page_size, d // 2),
+        u8(pages, nkv, page_size, d // 16),
+        u8(pages, page_size, d // 2),
+        u8(pages, page_size, d // 16),
     )
     nq = attn.num_heads
     nvfp4_store_kv_index(
@@ -243,7 +246,9 @@ def _log_compare(
     ref_q, ref_iq, ref = reference(
         attn, before, groups, positions, main.global_scale, main.page_size
     )
-    page, row = slots // main.page_size, slots % main.page_size
+    ps = main.page_size
+    page, row = slots // ps, slots % ps
+    at = torch.arange(rows, device=slots.device)  # the reference's slots
 
     def same(a, b):
         return (a.view(torch.uint8) == b.view(torch.uint8)).float().mean().item()
@@ -256,9 +261,9 @@ def _log_compare(
     names = ("K", "K_sf", "V", "V_sf", "iK", "iK_sf")
     for name, got, want in zip(names, caches, ref):
         if got.dim() == 4:  # [rows, kv heads, bytes]
-            g, w = got[page, :, row], want[0, :, :rows].transpose(0, 1)
+            g, w = got[page, :, row], want[at // ps, :, at % ps]
         else:
-            g, w = got[page, row], want[0, :rows]
+            g, w = got[page, row], want[at // ps, at % ps]
         parts.append(f"{name}={same(g, w):.6f}")
     logger.info(
         "m3_qknorm_store compare layer=%s rows=%d bytes same: %s",

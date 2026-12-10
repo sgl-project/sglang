@@ -2741,8 +2741,12 @@ class Envs:
     # MiniMax-M3 decode under attention DP with the MegaMoE all-to-all, where no boundary
     # kernel runs: a sparse-attention layer's input norm (residual add + Gemma RMSNorm)
     # also writes the QKV + index GEMM's MXFP8 input, so that GEMM skips its quantize
-    # launch. Decode and target-verify, 1-128 rows. Same bytes as the two launches.
+    # launch. Decode and target-verify, 1-384 rows. Same bytes as the two launches.
     SGLANG_MINIMAX_M3_DEP_NORM_MXFP8 = EnvBool(False)
+    # That norm adds the MegaMoE output, the shared expert's output and the residual
+    # in one launch (no separate routed + shared add), at 1-384 rows. Same bytes.
+    # Needs SGLANG_MINIMAX_M3_DEP_NORM_MXFP8.
+    SGLANG_MINIMAX_M3_DEP_NORM_ADD_SHARED = EnvBool(False)
     # That kernel releases its PDL dependent (the QKV + index GEMM, which waits before
     # it reads its input) when it starts, not after its last store.
     SGLANG_MINIMAX_M3_DEP_NORM_MXFP8_EARLY_RELEASE = EnvBool(False)
@@ -2754,7 +2758,7 @@ class Envs:
     # Debug: also run the stock norm and mxfp8_quantize on eager calls and log the
     # byte agreement.
     SGLANG_MINIMAX_M3_DEP_NORM_MXFP8_COMPARE = EnvBool(False)
-    # MiniMax-M3 decode at 1-128 rows: the Q / K / index-Q / index-K head norms and
+    # MiniMax-M3 decode at 1-384 rows: the Q / K / index-Q / index-K head norms and
     # RoPE and the NVFP4 K / V / index-K store in one launch instead of two.
     SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE = EnvBool(False)
     # The combined kernel triggers the next launch when it starts, not after its
@@ -2774,6 +2778,13 @@ class Envs:
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE = EnvStr("off")
     # Debug: also run the unfused chain on eager calls and log the byte agreement.
     SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE_COMPARE = EnvBool(False)
+    # K blocks of the fused QKV kernel's weight that a TMA prefetch requests ahead of
+    # its load loop; 0 (default) disables. Same bytes.
+    SGLANG_MINIMAX_M3_QKV_FUSED_PREFETCH = EnvInt(0)
+    # The MSA-v1 decode indexer's top-k writes its ids in the [row, head, 16] order
+    # the attention kernel reads (same ids, same slots), instead of [head, row, 16]
+    # followed by a strided copy.
+    SGLANG_MINIMAX_M3_TOPK_ROW_LAYOUT = EnvBool(False)
 
     # MiniMax-M3 sparse-attention toggles for ROCm.
     # Share one index top-k across every N sparse layers; 1 (default) disables
