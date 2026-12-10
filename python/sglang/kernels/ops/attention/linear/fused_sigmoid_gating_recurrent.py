@@ -304,11 +304,14 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             tl.load(cu_seqlens + i_n).to(tl.int64),
             tl.load(cu_seqlens + i_n + 1).to(tl.int64),
         )
-        all = T
+        all = tl.cast(T, tl.int64)
         T = eos - bos
     else:
-        bos, eos = i_n * T, i_n * T + T
-        all = B * T
+        # Scalar int64 base offsets prevent 32-bit overflow when B * T * HV * V >= 2^31
+        # while keeping 1D o_k / o_v vector offsets in int32.
+        bos = i_n.to(tl.int64) * T
+        eos = bos + T
+        all = tl.cast(B, tl.int64) * T
 
     o_k = i_k * BK + tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -388,7 +391,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 parent_step_idx = tl.sum(
                     tl.where(token_indices == step_idx, parent_idx_tokens, 0)
                 )
-                step_offset = parent_step_idx * HV * K * V
+                step_offset = parent_step_idx.to(tl.int64) * HV * K * V
                 cache_ptr = (
                     intermediate_states_buffer
                     + cache_idx * cache_steps * HV * K * V
@@ -577,7 +580,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         # Cache intermediate states if enabled
         if CACHE_INTERMEDIATE_STATES:
             if cache_idx >= 0:
-                step_offset = step_idx * HV * K * V
+                step_offset = tl.cast(step_idx, tl.int64) * HV * K * V
                 cache_ptr = (
                     intermediate_states_buffer
                     + cache_idx * cache_steps * HV * K * V
@@ -711,6 +714,11 @@ def fused_sigmoid_gating_delta_rule_update(
         raise ValueError(
             "match_cutedsl_decode is defined for the KDA softplus gate only "
             "(is_kda=True, lower_bound=None)."
+        )
+    if u_states_buffer is not None and is_kda:
+        raise ValueError(
+            "u_states_buffer (lossless GDN tuple verify) is only supported for "
+            "GDN (is_kda=False); KDA uses per-K vector gates."
         )
     if match_cutedsl_decode and _is_hip:
         # The parity branch emits PTX (ex2/lg2.approx) to reproduce FlashInfer's
