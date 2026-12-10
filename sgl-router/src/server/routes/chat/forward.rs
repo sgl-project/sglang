@@ -128,7 +128,7 @@ pub(super) async fn forward_request_grpc(
             }
         }
         let workers = match routing
-            .select_workers(ctx, request, &headers, &excluded)
+            .select_workers(ctx, request, &headers, &excluded, attempt)
             .await
         {
             Ok(workers) => workers,
@@ -227,7 +227,8 @@ async fn dispatch<T: Transport>(
 }
 
 /// One attempt on `workers`, under a span naming the worker that answers. In PD
-/// mode the worker's span and the prefill span are siblings.
+/// mode the worker's span and the prefill span are siblings. The span ends
+/// with the worker's answer, so its status says whether that attempt failed.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_once<T: Transport>(
     transport: T,
@@ -239,15 +240,19 @@ async fn dispatch_once<T: Transport>(
     duration: &Arc<RequestDurationGuard>,
     pd_closed: ClosedConnection,
 ) -> Result<Dispatched<T::Response>, ApiError> {
-    let span = stage_span!("router.dispatch");
+    let span = stage_span!("router.dispatch", "client", 1);
+    // `dispatch` runs directly under the request's root span: the spans of
+    // the stages before it are entered only inside their own futures.
+    let request_span = tracing::Span::current();
     let response_worker = workers.decode.as_ref().unwrap_or(&workers.prefill);
-    let prefill_worker = workers.decode.as_ref().map(|_| workers.prefill.url.clone());
-    span.set_attribute("gen_ai.request.model", request.model.0.clone());
-    span.set_attribute("sgl_router.worker.url", response_worker.url.clone());
-    if let Some(prefill_worker) = prefill_worker {
-        span.set_attribute("sgl_router.prefill.worker.url", prefill_worker);
+    if !span.is_none() {
+        span.set_attribute("gen_ai.request.model", request.model.0.clone());
+        span.set_attribute("sgl_router.worker.url", response_worker.url.clone());
+        if workers.decode.is_some() {
+            span.set_attribute("sgl_router.prefill.worker.url", workers.prefill.url.clone());
+        }
     }
-    let dispatched = dispatch_attempt(
+    let dispatched = match dispatch_attempt(
         transport,
         ctx,
         request,
@@ -256,25 +261,23 @@ async fn dispatch_once<T: Transport>(
         request_started_at,
         duration,
         pd_closed,
+        &request_span,
     )
     .instrument(span.clone())
-    .await?;
-    match &dispatched.result {
-        Ok(response) => {
-            crate::server::spans::set_response_status(
-                &span,
-                "http.response.status_code",
-                T::status(response),
-            );
-        }
+    .await
+    {
+        Ok(dispatched) => dispatched,
         Err(error) => {
-            crate::server::spans::set_response_status(
-                &span,
-                "http.response.status_code",
-                error.status_code().as_u16(),
-            );
+            let status = error.status_code().as_u16();
+            crate::server::spans::set_response_status(&span, "http.response.status_code", status);
+            return Err(error);
         }
-    }
+    };
+    let status = match &dispatched.result {
+        Ok(response) => T::status(response),
+        Err(error) => error.status_code().as_u16(),
+    };
+    crate::server::spans::set_response_status(&span, "http.response.status_code", status);
     Ok(dispatched)
 }
 
@@ -290,6 +293,7 @@ async fn dispatch_attempt<T: Transport>(
     request_started_at: Instant,
     duration: &Arc<RequestDurationGuard>,
     pd_closed: ClosedConnection,
+    request_span: &tracing::Span,
 ) -> Result<Dispatched<T::Response>, ApiError> {
     let SelectedWorkers {
         cold_prefill_dp_rank,
@@ -351,6 +355,7 @@ async fn dispatch_attempt<T: Transport>(
         decode.as_deref().unwrap_or(&prefill),
         request_started_at,
         duration,
+        request_span,
     );
     let pd_prefill = decode.is_some().then(|| prefill.id.clone());
     // Both PD workers receive the same bootstrap room to coordinate KV transfer.
@@ -415,7 +420,13 @@ async fn dispatch_attempt<T: Transport>(
             // Counted from arrival, so decode selection sees requests waiting here.
             let decode_load = decode.pending_decode_load_guard();
             if let Some(slot) = &decode_slot {
-                admit_decode(
+                // Admitted under the dispatch span: a separate task would not
+                // see it as its parent.
+                let span = stage_span!("router.decode_admit", "internal", 1);
+                if !span.is_none() {
+                    span.set_attribute("sgl_router.worker.url", decode.url.clone());
+                }
+                let outcome = admit_decode(
                     ctx,
                     request,
                     &prefill,
@@ -424,7 +435,25 @@ async fn dispatch_attempt<T: Transport>(
                     slot,
                     &stream_abort,
                 )
-                .await?;
+                .instrument(span.clone())
+                .await;
+                if !span.is_none() {
+                    let admitted = match &outcome {
+                        Ok(true) => "admitted",
+                        Ok(false) => "prefill_failed",
+                        Err(_) => "expired",
+                    };
+                    span.set_attribute("sgl_router.decode_admit.outcome", admitted);
+                    if let Err(error) = &outcome {
+                        let status = error.status_code().as_u16();
+                        crate::server::spans::set_response_status(
+                            &span,
+                            "http.response.status_code",
+                            status,
+                        );
+                    }
+                }
+                outcome?;
             }
             let decode_policy = ctx.config.model.decode_dp_rank_policy();
             let (decode_rank, decode_rank_guard) = dp_aware
@@ -567,21 +596,22 @@ async fn admit_decode(
     request_started_at: Instant,
     slot: &DecodeSlot,
     prefill_failed: &CancellationToken,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let budget = ctx
         .router_inflight_load
         .stale_request_timeout()
         .saturating_sub(request_started_at.elapsed());
     let admit = ctx.decode_gate.admit(&prefill.id, rank, slot);
     tokio::select! {
-        admitted = tokio::time::timeout(budget, admit) => admitted.map_err(|_| {
+        admitted = tokio::time::timeout(budget, admit) => admitted.map(|()| true).map_err(|_| {
             ctx.metrics
                 .record_stale_request(StaleRequestOutcome::Expired);
             ApiError::StaleRequestExpired {
                 model: request.model.0.clone(),
             }
         }),
-        () = prefill_failed.cancelled() => Ok(()),
+        // Admission no longer matters once prefill has failed.
+        () = prefill_failed.cancelled() => Ok(false),
     }
 }
 
@@ -1254,9 +1284,11 @@ fn spawn_prefill_request<T: Transport>(
 ) -> tokio::task::JoinHandle<PrefillOutcome<T::Response>> {
     let proxy = Arc::clone(&ctx.proxy);
     let (registry, model) = (Arc::clone(&metrics.registry), metrics.model.clone());
-    let span = stage_span!("router.prefill");
-    span.set_attribute("sgl_router.worker.url", prefill_worker.url.clone());
-    span.set_attribute("sgl_router.pd.bootstrap_room", bootstrap_room.to_string());
+    let span = stage_span!("router.prefill", "client", 1);
+    if !span.is_none() {
+        span.set_attribute("sgl_router.worker.url", prefill_worker.url.clone());
+        span.set_attribute("sgl_router.pd.bootstrap_room", bootstrap_room.to_string());
+    }
     tokio::spawn(
         async move {
             let _load_guards = load_guards;
@@ -1475,6 +1507,8 @@ struct DispatchMetrics {
     media: MediaCounts,
     request_started_at: Instant,
     duration: Arc<RequestDurationGuard>,
+    /// The request's root span, which gets the time to the first token.
+    request_span: tracing::Span,
 }
 
 impl DispatchMetrics {
@@ -1484,6 +1518,7 @@ impl DispatchMetrics {
         response_worker: &Worker,
         request_started_at: Instant,
         duration: &Arc<RequestDurationGuard>,
+        request_span: &tracing::Span,
     ) -> Self {
         Self {
             registry: Arc::clone(&ctx.metrics),
@@ -1498,6 +1533,7 @@ impl DispatchMetrics {
             media: request.media,
             request_started_at,
             duration: Arc::clone(duration),
+            request_span: request_span.clone(),
         }
     }
 
@@ -1506,7 +1542,11 @@ impl DispatchMetrics {
         let metrics = Arc::clone(&self.registry);
         let model = self.model.clone();
         let request_started_at = self.request_started_at;
-        Box::new(move || metrics.observe_ttft(&model, request_started_at.elapsed().as_secs_f64()))
+        let request_span = self.request_span.clone();
+        Box::new(move || {
+            crate::server::spans::record_time_to_first_token(&request_span, request_started_at);
+            metrics.observe_ttft(&model, request_started_at.elapsed().as_secs_f64())
+        })
     }
 
     fn stream_duration_guard(&self) -> Arc<RequestDurationGuard> {
@@ -1519,11 +1559,14 @@ impl DispatchMetrics {
     ) -> Box<dyn FnOnce(StreamEnd) + Send + 'static> {
         let metrics = Arc::clone(&self.registry);
         let model = self.model.clone();
+        let request_span = self.request_span.clone();
         Box::new(move |end| {
             if end.reason == StreamEndReason::Expired {
                 metrics.record_stale_request(StaleRequestOutcome::Expired);
             }
-            metrics.record_stream_outcome(&response_worker_url, &model, classify_stream_end(end));
+            let outcome = classify_stream_end(end);
+            crate::server::spans::set_stream_outcome(&request_span, outcome.as_str());
+            metrics.record_stream_outcome(&response_worker_url, &model, outcome);
         })
     }
 

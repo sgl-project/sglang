@@ -296,7 +296,7 @@ impl Proxy {
     ) -> AbortOnDrop {
         Url::parse(worker_url).map_or_else(
             |_| AbortOnDrop::default(),
-            |worker| AbortOnDrop::new(self.client_for(protocol), &worker, headers, rid),
+            |worker| AbortOnDrop::new(self.client_for(protocol), worker_url, &worker, headers, rid),
         )
     }
 
@@ -388,8 +388,13 @@ impl Proxy {
         req = req
             .header("content-type", "application/json")
             .timeout(self.request_timeout);
-        let mut abort =
-            AbortOnDrop::new(self.client_for(protocol), &worker_url, headers, abort_rid);
+        let mut abort = AbortOnDrop::new(
+            self.client_for(protocol),
+            worker,
+            &worker_url,
+            headers,
+            abort_rid,
+        );
         let resp = self
             .send_handling_closed_connection(req, worker, protocol, on_closed)
             .await
@@ -503,8 +508,13 @@ impl Proxy {
         req = req
             .header("content-type", "application/json")
             .header("accept", "text/event-stream");
-        let mut abort =
-            AbortOnDrop::new(self.client_for(protocol), &worker_url, headers, abort_rid);
+        let mut abort = AbortOnDrop::new(
+            self.client_for(protocol),
+            worker,
+            &worker_url,
+            headers,
+            abort_rid,
+        );
         // A worker that never answers is a fault, unlike a long stream once it answers.
         let resp = match tokio::time::timeout(
             self.request_timeout,
