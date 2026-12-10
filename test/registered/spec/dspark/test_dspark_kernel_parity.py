@@ -228,6 +228,14 @@ def _case_accept_sampling_split_gate(tc):
             num_logits=many,
         )
     )
+    tc.assertFalse(
+        gate(
+            group=group,
+            sampling_info=dense,
+            num_logits=many,
+            has_predrawn_coins=True,
+        )
+    )
 
 
 def _case_build_block_seq_lens_causal(tc):
