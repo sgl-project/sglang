@@ -104,5 +104,56 @@ def test_gate_uses_triton_recovery_for_empty_torch_arch(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("tp,dp", [(1, 2), (2, 1)])
+def test_encoder_gate_matches_consecutive_devices(monkeypatch, tp, dp):
+    seen = []
+
+    def probe(device):
+        seen.append(device)
+        if device not in (1, 2):
+            raise AssertionError("encoder does not launch on this device")
+        return "gfx942"
+
+    monkeypatch.setattr(inkling_hip, "_hip_gpu_arch_name", probe)
+    inkling_hip.validate(
+        SimpleNamespace(
+            base_gpu_id=1,
+            gpu_id_step=2,
+            encoder_only=True,
+            tp_size=tp,
+            dp_size=dp,
+            moe_a2a_backend="none",
+            moe_runner_backend="auto",
+        )
+    )
+    assert seen == [1, 2]
+
+
+def test_ray_driver_does_not_probe_unassigned_local_devices(monkeypatch):
+    def probe(device):
+        raise AssertionError("the driver has no scheduler GPU assignment")
+
+    monkeypatch.setattr(inkling_hip, "_hip_gpu_arch_name", probe)
+    inkling_hip.validate(
+        SimpleNamespace(
+            use_ray=True,
+            tp_size=4,
+            moe_a2a_backend="none",
+            moe_runner_backend="auto",
+        )
+    )
+
+
+def test_ray_driver_still_refuses_megamoe(monkeypatch):
+    with pytest.raises(ValueError, match="MegaMoE"):
+        _validate(
+            monkeypatch,
+            gfx95=False,
+            gfx942=True,
+            use_ray=True,
+            moe_a2a_backend="megamoe",
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
