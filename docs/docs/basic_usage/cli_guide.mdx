@@ -3,46 +3,99 @@ title: "CLI Guide"
 description: "Launch a model with its Cookbook command by running sglang serve with only the model name."
 ---
 
-The right launch flags are different for every model and every GPU setup. The CLI Guide finds them for you: run `sglang serve` with only the model name, and it starts the server with the command the model's [Cookbook](/cookbook/intro) page recommends for your GPUs.
-
-## Start a server
-
-Replace `MODEL_PATH` with a Hugging Face model ID:
+One command starts a server for a model, with the flags its [Cookbook](/cookbook/intro) page recommends for your GPUs:
 
 ```bash
 sglang serve MODEL_PATH
 ```
 
-The Guide detects your GPUs and prints the matching Cookbook command. For example, `sglang serve deepseek-ai/DeepSeek-V4-Flash` on 8 NVIDIA H100 GPUs prints:
+Serving a model well takes a long command. The memory settings, the parsers, and the speculative decoding settings all depend on the model and on your GPUs. Without the CLI Guide, you find the model's Cookbook page, select your hardware, and copy the command. The CLI Guide detects your GPUs and does this for you.
+
+## Start a server
+
+Install SGLang first (see [Installation](/docs/get-started/install)). Then run `sglang serve` with a Hugging Face model ID and no other arguments.
+
+For example, on a host with one NVIDIA GB300 GPU:
+
+```bash
+sglang serve RadixArk/DaisyRose-27B
+```
+
+The Guide prints the Cookbook command for this model on this GPU and waits:
 
 ```text
-Cookbook recipe: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
+Mode: low-latency (default; available: low-latency, high-throughput)
+Cookbook recipe: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=gb300&variant=default&quant=bf16&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
 sglang serve \
   --trust-remote-code \
-  --model-path deepseek-ai/DeepSeek-V4-Flash \
-  --tp 8 \
-  --moe-runner-backend marlin \
-  --speculative-algorithm EAGLE \
-  --speculative-num-steps 1 \
-  --speculative-eagle-topk 1 \
-  --speculative-num-draft-tokens 2 \
+  --model-path RadixArk/DaisyRose-27B \
+  --kv-cache-dtype fp8_e4m3 \
+  --mem-fraction-static 0.85 \
+  --chunked-prefill-size 2048 \
+  --reasoning-parser qwen3 \
+  --tool-call-parser qwen3_coder \
   --host 0.0.0.0 \
-  --port 30000
+  --port 30000 \
+  --speculative-algorithm DSPARK \
+  --speculative-draft-model-path RadixArk/Qwen3.8-27B-DSpark \
+  --speculative-draft-attention-backend flashinfer \
+  --mamba-radix-cache-strategy extra_buffer \
+  --mamba-ssm-dtype float32
 Change a flag ("--port 8000"), remove one ("!--port"), edit the whole command in your editor ("e"), or press Enter to launch:
 ```
 
-Press Enter to start the server. The `Cookbook recipe` link opens the Cookbook page the command comes from.
+The output has four parts:
+
+- `Mode` is the Cookbook mode of the command. The Guide uses the default one.
+- `Cookbook recipe` links to the Cookbook page with your hardware selected, so you can see where the command comes from.
+- The command is what the server starts with.
+- The last line is a prompt. The Guide waits for you here.
+
+Press Enter, and the server starts with the printed command. When it logs `The server is fired up and ready to roll!`, it serves the OpenAI-compatible API on the printed port. See [Sending a request](/docs/basic_usage/send_request).
+
+To quit without launching, press `Ctrl+C` at the prompt.
 
 ## Change flags
 
-You can change the command before it launches, in two ways:
+The printed command is a starting point. Before you press Enter, you can change it in two ways:
 
-- **At the prompt.** Type a flag with its value to set or add it, or `!` followed by a flag to remove it. The Guide prints the updated command and asks again.
+- **At the prompt.** Type a flag with its new value, and the Guide sets it, or adds it when the command does not have it. Type `!` before a flag to remove it. Any server argument works, and you can put several changes on one line. For example, `--port 8000 --max-running-requests 32 !--host` changes the port, adds `--max-running-requests`, and removes `--host`.
 - **In your editor.** Type `e` to open the whole command in your editor (`$EDITOR`). Save and quit to return to the prompt.
 
-## Other cases
+After each change, the Guide prints the updated command and asks again. Press Enter when the command is what you want.
 
-- **Preview only.** `sglang serve MODEL_PATH --dry-run` prints the command without starting a server.
-- **No Cookbook command.** If the Cookbook has no command for the model or for your GPUs, the Guide says so and starts the server with the default flags.
-- **No terminal.** In a script, the Guide does not ask. It prints the command and launches it.
-- **Your own flags.** Any argument besides the model name skips the Guide, and the server starts with the flags you pass. See [Server Arguments](/docs/advanced_features/server_arguments).
+## Preview the command
+
+Add `--dry-run` to print the command without starting a server:
+
+```bash
+sglang serve RadixArk/DaisyRose-27B --dry-run
+```
+
+On the same host, this prints the command and exits:
+
+```text
+Mode: low-latency (default; available: low-latency, high-throughput)
+Cookbook recipe: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=gb300&variant=default&quant=bf16&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
+sglang serve \
+  --trust-remote-code \
+  --model-path RadixArk/DaisyRose-27B \
+  --kv-cache-dtype fp8_e4m3 \
+  --mem-fraction-static 0.85 \
+  --chunked-prefill-size 2048 \
+  --reasoning-parser qwen3 \
+  --tool-call-parser qwen3_coder \
+  --host 0.0.0.0 \
+  --port 30000 \
+  --speculative-algorithm DSPARK \
+  --speculative-draft-model-path RadixArk/Qwen3.8-27B-DSpark \
+  --speculative-draft-attention-backend flashinfer \
+  --mamba-radix-cache-strategy extra_buffer \
+  --mamba-ssm-dtype float32
+```
+
+## When the Cookbook has no command
+
+If the Cookbook has no command for the model, or none for your GPU model and count, the Guide says so, lists the GPU setups that do have a command, and starts the server with the default flags.
+
+The Cookbook commands ship inside the SGLang package. A model added to the Cookbook after your version was released needs a newer SGLang.
