@@ -526,6 +526,14 @@ void topk_sigmoid(
   const int num_tokens = static_cast<int>(gating_output.size(0));
   const int topk = static_cast<int>(topk_weights.size(-1));
 
+  // No tokens on this DP rank, no need to do anything
+  if (num_tokens == 0) {
+    return;
+  }
+
+  TORCH_CHECK(num_experts > 0, "num_experts must be greater than 0");
+  TORCH_CHECK(topk > 0, "topk must be greater than 0");
+
   const bool is_pow_2 = (num_experts != 0) && ((num_experts & (num_experts - 1)) == 0);
   const bool needs_workspace = !is_pow_2 || num_experts > 256;
   const int64_t workspace_size = needs_workspace ? num_tokens * num_experts : 0;
@@ -589,4 +597,7 @@ void topk_sigmoid(
   } else {
     TORCH_CHECK(false, "Unsupported gating_output dtype: ", dtype);
   }
+
+  auto launch_error = cudaGetLastError();
+  TORCH_CHECK(launch_error == cudaSuccess, "topk_sigmoid launch error: ", cudaGetErrorString(launch_error));
 }
