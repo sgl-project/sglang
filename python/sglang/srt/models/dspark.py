@@ -724,18 +724,15 @@ class DSparkDraftMixin:
         # that convention for dense DSpark drafts.
         self.num_stages = int(config.num_hidden_layers)
 
-    # Where _stacked_ctx_kv_params caches the stacked projection.
-    _stacked_ctx_kv_cache_attr = "_stacked_ctx_kv_cache"
-
     @property
     def _direct_weight_update_error(self) -> Optional[str]:
         """The fused KV-write bundle and the stacked context-KV projection snapshot
         the projection weights and are captured by CUDA graphs; only load_weights
-        rebuilds them, which a direct update skips. A draft that built neither
-        (an MLA draft, or one both paths declined) keeps direct updates."""
-        fused = getattr(self, "_fused_kv_write_cache", None)
-        stacked = getattr(self, self._stacked_ctx_kv_cache_attr, False)
-        if (fused is None or fused[1] is None) and not isinstance(stacked, dict):
+        rebuilds them, which a direct update skips. Decided from the draft's
+        layers, not from whether a commit has built a snapshot yet, so every
+        rank refuses alike. MLA layers write their latent rows from their own
+        modules and keep direct updates."""
+        if _has_mla_layers(self.layers):
             return None
         return (
             "load_format='direct' does not refresh the DSpark draft's fused "

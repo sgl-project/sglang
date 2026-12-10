@@ -200,8 +200,6 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
             pool, project=lambda x: method.apply(projection, x)
         )
 
-    _stacked_ctx_kv_cache_attr = "_mxfp8_ctx_kv_cache"
-
     def _stacked_ctx_kv_params(self):
         if not envs.SGLANG_DSPARK_STACKED_CTX_KV.get():
             return None

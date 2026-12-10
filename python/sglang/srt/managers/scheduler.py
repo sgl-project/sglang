@@ -234,7 +234,6 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
-    UpdateWeightsFromTensorReqOutput,
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
 )
@@ -2675,22 +2674,13 @@ class Scheduler(
         if output is None:
             output = self._rust_control_ack(recv_req)
         if output is not None:
-            self._answer_control_request(output, recv_req)
-
-    # Under PP, answered by the first stage once every stage has run the request:
-    # a later stage can refuse what the first accepted (a draft-only weight
-    # update runs only on the stage that hosts the draft).
-    _PP_VERDICT_OUTPUTS = (
-        ReleaseMemoryOccupationReqOutput,
-        RpcReqOutput,
-        UpdateWeightsFromTensorReqOutput,
-    )
-
-    def _answer_control_request(self, output, recv_req) -> None:
-        if get_parallel().pp_size > 1 and isinstance(output, self._PP_VERDICT_OUTPUTS):
-            self._pp_pass_verdict(output, recv_req)
-        else:
-            self.send_control_output(output, recv_req)
+            if get_parallel().pp_size > 1 and isinstance(
+                output, (ReleaseMemoryOccupationReqOutput, RpcReqOutput)
+            ):
+                # Answered by the first stage once every stage has run it.
+                self._pp_pass_verdict(output, recv_req)
+            else:
+                self.send_control_output(output, recv_req)
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
     def process_input_requests(self, recv_reqs: List):
