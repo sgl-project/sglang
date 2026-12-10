@@ -227,6 +227,8 @@ def fp8_prefill():
     backend = SimpleNamespace(
         graph_mode=False,
         sparse_kv_manager=manager,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
         forward_metadata=SimpleNamespace(
             actual_seq_lengths_q=torch.tensor([1, 2, 999]),
             block_tables=torch.tensor([[7, 8], [9, 10]], dtype=torch.int32),

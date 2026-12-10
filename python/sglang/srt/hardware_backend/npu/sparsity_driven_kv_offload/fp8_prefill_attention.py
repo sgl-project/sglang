@@ -98,8 +98,8 @@ def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices
         visible_lengths = batch.seq_lens[:batch_size].to(torch.int32)
     heads = layer.tp_q_head_num
     return backend._forward_fp8_sparse(
-        q.reshape(-1, heads, 512),
-        q_rope.reshape(-1, heads, 64),
+        q.reshape(-1, heads, backend.kv_lora_rank),
+        q_rope.reshape(-1, heads, backend.qk_rope_head_dim),
         packed.view(torch.float8_e4m3fn),
         topk_indices.reshape(-1, 1, manager.sparse_topk),
         layer,
