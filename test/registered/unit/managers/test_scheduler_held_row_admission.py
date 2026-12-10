@@ -551,6 +551,38 @@ class TestHeldRowAdmission(CustomTestCase):
             ],
         )
 
+    def test_bounded_lpm_generator_exhausts_without_len(self):
+        """Admitting the last bounded-LPM generator candidate with budget left
+        must not call len() on the candidate generator."""
+        first = _Req(holds_row=False, rid="B1", input_len=64)
+        second = _Req(holds_row=False, rid="B2", input_len=64)
+        s = self._scheduler([], _Req(holds_row=True, rid="C"), [first, second])
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        s.req_to_token_pool = SimpleNamespace(available_size=lambda: NUM_ROWS)
+        s.policy = Mock(
+            _bounded_active=True,
+            calc_priority=lambda waiting, *args, **kwargs: list(waiting),
+            admission_candidates=lambda waiting: (req for req in list(waiting)),
+            allows_admission=lambda req: True,
+            mark_admission_skipped=lambda req: None,
+        )
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
+                )
+
+        self.assertEqual([r.rid for r in built.exception.args[0]], ["B1", "B2"])
+
 
 if __name__ == "__main__":
     unittest.main()

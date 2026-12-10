@@ -5414,10 +5414,12 @@ class Scheduler(
         held_chunk: Optional[Req] = resumed_req if chunk_held else None
         cand_list = ahead_candidates if chunk_held else behind_candidates
         while True:
-            next_idx = 0
+            ahead_resume_idx = 0
             stop_after_chunk = False
             try:
-                for next_idx, req in enumerate(cand_list):
+                for idx, req in enumerate(cand_list):
+                    if held_chunk is not None:
+                        ahead_resume_idx = idx
                     if bounded_active and not self.policy.allows_admission(req):
                         break
                     # A spent pass budget admits no one, even before the first
@@ -5577,10 +5579,12 @@ class Scheduler(
                             # keep the request queued forever.
                             unschedulable.append(req)
                             continue
-                        next_idx += 1
+                        if held_chunk is not None:
+                            ahead_resume_idx = idx + 1
                         break
                 else:
-                    next_idx = len(cand_list)
+                    if held_chunk is not None:
+                        ahead_resume_idx = len(ahead_candidates)
             finally:
                 if held_chunk is not None:
                     adder.release_chunked_req_hold()
@@ -5588,7 +5592,7 @@ class Scheduler(
             if held_chunk is None:
                 break
             held_chunk = None
-            remaining_ahead = ahead_candidates[next_idx:]
+            remaining_ahead = ahead_candidates[ahead_resume_idx:]
             if (
                 adder.add_chunked_req(
                     resumed_req,
