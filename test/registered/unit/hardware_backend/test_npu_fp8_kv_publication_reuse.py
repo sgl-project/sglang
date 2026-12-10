@@ -240,11 +240,9 @@ def fp8_prefill(monkeypatch):
     return module, backend, copy_fp8_kv_rows, shard
 
 
-@pytest.mark.parametrize(("heads", "kernel_heads"), [(4, 4), (12, 16), (48, 48)])
+@pytest.mark.parametrize("heads", [4, 8, 48])
 def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
-    fp8_prefill,
-    heads,
-    kernel_heads,
+    fp8_prefill, heads
 ):
     module, backend, copy_fp8_kv_rows, _ = fp8_prefill
     batch = SimpleNamespace(
@@ -269,11 +267,10 @@ def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
     copy_fp8_kv_rows.assert_called_once()
     backend._forward_fp8_sparse.assert_called_once()
     args, kwargs = backend._forward_fp8_sparse.call_args
-    assert args[0].shape == (2, kernel_heads, 512)
-    assert args[1].shape == (2, kernel_heads, 64)
+    torch.testing.assert_close(args[0], q)
+    torch.testing.assert_close(args[1], q_rope)
     assert args[2].shape == (3, 128, 1, PACKED_ROW_BYTES)
-    torch.testing.assert_close(args[1][:, :heads], q_rope)
-    torch.testing.assert_close(result, q)
+    assert result is args[0]
     assert args[5].tolist() == [1, 2]
     assert args[6].tolist() == [1, 129]
     plan = backend.forward_metadata.sparse_kv_fused_prefill_plan

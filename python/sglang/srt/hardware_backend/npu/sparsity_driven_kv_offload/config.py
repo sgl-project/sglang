@@ -322,10 +322,12 @@ def get_sparse_kv_budget(
         prefill_rows = schedule.prefill_max_requests or 1
 
     query_heads = model_config.num_attention_heads // get_parallel().attn_tp_size
-    # Native SFA accepts 1..64 or 128 query heads per KV head.
-    copy_sfa_query_heads = 128 if 64 < query_heads < 128 else query_heads
     if kv_dtype == torch.float8_e4m3fn:
+        # FP8 CopySFA accepts powers of two from 8 to 128.
         copy_sfa_query_heads = max(8, 1 << (query_heads - 1).bit_length())
+    else:
+        # BF16 CopySFA accepts 1..64 or 128 query heads per KV head.
+        copy_sfa_query_heads = 128 if 64 < query_heads < 128 else query_heads
     return resolve_sparse_kv_budget(
         model_config=model_config,
         page_size=page_size,

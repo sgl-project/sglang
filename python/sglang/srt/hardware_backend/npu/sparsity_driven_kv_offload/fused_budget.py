@@ -252,12 +252,9 @@ class BudgetPlan:
         if self.uses_fp8_kv and index_k_pool.kv_cache_dim != self.kv_bytes_per_token:
             raise ValueError("Packed FP8 KV row width does not match the budget plan.")
         key = index_k_pool.get_index_k_buffer(indexer_layer_ids[0])
-        if (
-            key.dtype != (torch.float8_e4m3fn if self.uses_fp8_kv else torch.bfloat16)
-            or key.ndim != 4
-            or tuple(key.shape[1:])
-            != (self.page_size, self.kv_head_num, self.index_head_dim)
-        ):
+        expected_dtype = torch.float8_e4m3fn if self.uses_fp8_kv else torch.bfloat16
+        expected_shape = (self.page_size, self.kv_head_num, self.index_head_dim)
+        if key.dtype != expected_dtype or tuple(key.shape[1:]) != expected_shape:
             raise ValueError(
                 "Indexer K pool layout does not match the model budget plan."
             )
@@ -302,8 +299,6 @@ def resolve_sparse_kv_budget(
     uses_fp8_kv = kv_dtype == torch.float8_e4m3fn
     if context_len > 2**21:
         raise ValueError("Native LIM requires context length <= 2**21.")
-    if not (1 <= copy_sfa_query_heads <= 64 or copy_sfa_query_heads == 128):
-        raise ValueError("Invalid native LIM query geometry.")
     if uses_fp8_kv:
         from sgl_kernel_npu.operators.attention.fused_quant_scatter_copy_sparse_flash_attention_v2 import (
             validate_fused_fp8_kv_layout,
@@ -328,6 +323,8 @@ def resolve_sparse_kv_budget(
         != MLA_KV_HEAD_NUM * (kv_lora_rank + qk_rope_head_dim) * kv_dtype.itemsize
     ):
         raise ValueError("Native LIM requires BF16 MLA KV storage.")
+    elif not (1 <= copy_sfa_query_heads <= 64 or copy_sfa_query_heads == 128):
+        raise ValueError("Invalid native LIM query geometry.")
     cache_tokens = get_sparse_kv_cache_tokens(cache_tokens, max_query_width, top_k)
     if (
         cache_tokens < max_query_width * top_k

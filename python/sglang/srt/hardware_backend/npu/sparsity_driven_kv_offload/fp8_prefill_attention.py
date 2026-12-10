@@ -95,17 +95,9 @@ def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices
             ends = ends[:batch_size]
         visible_lengths = batch.seq_lens[:batch_size].to(torch.int32)
     heads = layer.tp_q_head_num
-    q = q.reshape(-1, heads, backend.kv_lora_rank)
-    q_rope = q_rope.reshape(-1, heads, backend.qk_rope_head_dim)
-    # Quantized SFA accepts powers of two through 128, plus 48 heads.
-    kernel_heads = heads if heads == 48 else 1 << (heads - 1).bit_length()
-    if heads != kernel_heads:
-        padding = (0, 0, 0, kernel_heads - heads)
-        q = torch.nn.functional.pad(q, padding)
-        q_rope = torch.nn.functional.pad(q_rope, padding)
-    output = backend._forward_fp8_sparse(
-        q,
-        q_rope,
+    return backend._forward_fp8_sparse(
+        q.reshape(-1, heads, backend.kv_lora_rank),
+        q_rope.reshape(-1, heads, backend.qk_rope_head_dim),
         packed.view(torch.float8_e4m3fn),
         topk_indices.reshape(-1, 1, manager.sparse_topk),
         layer,
@@ -114,4 +106,3 @@ def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices
         block_table=plan.block_table,
         tile_size=DSA_KV_QUANT_BLOCK_SIZE,
     )
-    return output[:, :heads].contiguous() if heads != kernel_heads else output
