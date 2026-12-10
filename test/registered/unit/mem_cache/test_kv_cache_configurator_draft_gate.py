@@ -53,6 +53,7 @@ from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
     FusedDraftPlacement,
+    MLADraftRegion,
 )
 from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -380,6 +381,28 @@ class TestDraftBindingDispatch(CustomTestCase):
                 max_total_num_tokens=alloc.size_full,
                 kv_dtype=torch.float8_e5m2,
             )
+
+    def test_a_draft_kv_dtype_unlike_its_latent_part_refuses_to_bind(self):
+        """A latent part is checked like a dense one: binding compares the
+        draft's resolved KV dtype with the dtype the part declares."""
+        region = MLADraftRegion(
+            lane_num=1,
+            kv_lora_rank=16,
+            qk_rope_head_dim=8,
+            store_dtype=torch.uint8,
+            kv_dtype=torch.float8_e4m3fn,
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1]}, regions={"full": region}
+        )
+        alloc = SimpleNamespace(plan=SimpleNamespace(fused_draft=placement))
+        cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
+        cfg.spec_algorithm = SpeculativeAlgorithm.EAGLE3
+        cfg.kv_cache_dtype = torch.float8_e4m3fn
+        self.assertIs(cfg._fused_draft_from_target_buffer(alloc), placement)
+        cfg.kv_cache_dtype = torch.bfloat16
+        with self.assertRaisesRegex(ValueError, "speculative-draft-kv-cache-dtype"):
+            cfg._fused_draft_from_target_buffer(alloc)
 
     def test_compact_dflash_draft_fuses_with_a_private_req_table(self):
         """Compact-window DFLASH passes req_to_token_pool=None (it keeps a
