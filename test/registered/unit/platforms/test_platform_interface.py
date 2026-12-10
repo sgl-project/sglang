@@ -25,7 +25,7 @@ from sglang.srt.platforms.mps import MpsSRTPlatform
 from sglang.srt.platforms.npu import NPUSRTPlatform
 from sglang.srt.platforms.sail import SailSRTPlatform, is_sail_available
 from sglang.srt.platforms.xpu import XpuSRTPlatform
-from sglang.srt.utils.device import is_sail
+from sglang.srt.utils.device import is_npu, is_sail
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -130,6 +130,34 @@ class TestDeviceMixin(CustomTestCase):
         self.assertTrue(oot.is_out_of_tree())
         cuda = _make_device_mixin(PlatformEnum.CUDA, "cuda", "cuda")
         self.assertFalse(cuda.is_out_of_tree())
+
+    def test_npu_probe_skips_compatibility_module_for_other_oot_devices(self):
+        oot = _make_device_mixin(PlatformEnum.OOT, "custom", "custom")
+        with (
+            patch("sglang.srt.utils.device.current_platform", oot),
+            patch.object(torch, "npu", create=True) as npu,
+        ):
+            npu.is_available.return_value = False
+            self.assertFalse(is_npu.__wrapped__())
+            npu.is_available.assert_not_called()
+
+    def test_npu_probe_checks_availability_for_npu_platforms(self):
+        for platform_enum in (PlatformEnum.NPU, PlatformEnum.OOT):
+            with (
+                self.subTest(platform=platform_enum.name),
+                patch(
+                    "sglang.srt.utils.device.current_platform",
+                    _make_device_mixin(platform_enum, "npu", "npu"),
+                ),
+                patch.object(torch, "npu", create=True) as npu,
+            ):
+                npu.is_available.return_value = True
+                self.assertTrue(is_npu.__wrapped__())
+                npu.is_available.return_value = False
+                with self.assertRaisesRegex(
+                    RuntimeError, "NPU device is not available"
+                ):
+                    is_npu.__wrapped__()
 
     @patch("platform.machine")
     def test_get_cpu_architecture(self, mock_machine):

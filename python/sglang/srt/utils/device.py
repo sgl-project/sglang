@@ -181,6 +181,10 @@ def is_npu() -> bool:
     if not hasattr(torch, "npu"):
         return False
 
+    # Other out-of-tree devices may expose torch.npu as a compatibility shim.
+    if current_platform.is_out_of_tree() and current_platform.device_type != "npu":
+        return False
+
     if not torch.npu.is_available():
         raise RuntimeError(
             "torch_npu detected, but NPU device is not available or visible."
