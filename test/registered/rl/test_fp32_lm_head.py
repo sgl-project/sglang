@@ -27,6 +27,7 @@ class LMHeadStub(nn.Module):
 class DummyMeta:
     gathered_buffer = None
     next_token_logits_buffer = None
+    logits_in_lm_head_dtype = False
 
     def compute_dp_attention_metadata(self): ...
 

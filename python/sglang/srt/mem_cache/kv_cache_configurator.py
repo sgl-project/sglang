@@ -2998,7 +2998,10 @@ class KVCacheConfigurator:
         full_max_total_num_tokens: Optional[int],
         swa_max_total_num_tokens: Optional[int],
         mha_pool_class: type,
+        hybrid_pool_class: Optional[type] = None,
     ) -> KVCache:
+        """``hybrid_pool_class`` replaces ``SWAKVPool``, e.g. with a subclass
+        that picks its own full and SWA sub-pool classes."""
         kwargs = {}
         if self.is_hybrid_swa_compress:
             kwargs = {
@@ -3024,7 +3027,7 @@ class KVCacheConfigurator:
             if self.draft_swa_full_capacity
             else swa_max_total_num_tokens
         )
-        token_to_kv_pool = SWAKVPool(
+        token_to_kv_pool = (hybrid_pool_class or SWAKVPool)(
             size=full_max_total_num_tokens,
             size_swa=size_swa,
             page_size=self.pool_page_size,
@@ -3256,6 +3259,7 @@ class KVCacheConfigurator:
                 qsa_token_topk=qsa_profile.budget,
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
+                qsa_max_rows_per_request=max_speculative_num_draft_tokens() or 1,
             )
         if self.modelslim_cache_layout is not None:
             full_pool_class = partial(
