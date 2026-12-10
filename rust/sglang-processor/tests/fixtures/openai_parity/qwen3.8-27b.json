@@ -1404,6 +1404,166 @@
         "max_tokens": 50
       },
       "unsupported": true
+    },
+    {
+      "name": "thinking_object_effort_off",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "What is 2+3? Answer in one word."}],
+        "max_tokens": 400,
+        "thinking": {"effort": "off"}
+      },
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "The user asks for the result of 2+3 and wants a one-word answer.\n</think>\n\nFive",
+          "output_ids": [
+            760, 1156, 16561, 364, 279, 1067, 314, 220, 17, 10, 18, 321, 6587, 264, 799, 36093,
+            4087, 13, 198, 248069, 271, 35792, 248046
+          ],
+          "meta_info": {
+            "id": "2aead69bed7645aab5f37ba857afcb3a",
+            "finish_reason": {"type": "stop", "matched": 248046},
+            "prompt_tokens": 64,
+            "weight_version": "default",
+            "reasoning_tokens": 20,
+            "completion_tokens": 23,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 23}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "synthetic": true,
+      "generate": {
+        "input_ids": [
+          248045, 846, 198, 3710, 369, 220, 17, 10, 18, 30, 21134, 303, 799, 3299, 13, 248046, 198,
+          248045, 74455, 198, 248068, 271, 248069, 271
+        ],
+        "sampling_params": {"temperature": 0.0, "max_new_tokens": 400},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "2aead69bed7645aab5f37ba857afcb3a",
+          "object": "chat.completion",
+          "created": 1796920725,
+          "model": "Qwen/Qwen3.8-27B",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "The user asks for the result of 2+3 and wants a one-word answer.\n</think>\n\nFive",
+                "reasoning_content": null
+              },
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 248046
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 64,
+            "total_tokens": 87,
+            "completion_tokens": 23,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 20,
+            "completion_tokens_details": {"reasoning_tokens": 20}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 23}]
+          }
+        }
+      }
+    },
+    {
+      "name": "reasoning_effort_off",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "What is 2+3? Answer in one word."}],
+        "max_tokens": 400,
+        "reasoning_effort": "off"
+      },
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "The user asks for the result of 2+3 and wants a one-word answer.\n</think>\n\nFive",
+          "output_ids": [
+            760, 1156, 16561, 364, 279, 1067, 314, 220, 17, 10, 18, 321, 6587, 264, 799, 36093,
+            4087, 13, 198, 248069, 271, 35792, 248046
+          ],
+          "meta_info": {
+            "id": "2aead69bed7645aab5f37ba857afcb3a",
+            "finish_reason": {"type": "stop", "matched": 248046},
+            "prompt_tokens": 64,
+            "weight_version": "default",
+            "reasoning_tokens": 20,
+            "completion_tokens": 23,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 23}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "synthetic": true,
+      "generate": {
+        "input_ids": [
+          248045, 846, 198, 3710, 369, 220, 17, 10, 18, 30, 21134, 303, 799, 3299, 13, 248046, 198,
+          248045, 74455, 198, 248068, 271, 248069, 271
+        ],
+        "sampling_params": {"temperature": 0.0, "max_new_tokens": 400},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "2aead69bed7645aab5f37ba857afcb3a",
+          "object": "chat.completion",
+          "created": 1796920725,
+          "model": "Qwen/Qwen3.8-27B",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "The user asks for the result of 2+3 and wants a one-word answer.\n</think>\n\nFive",
+                "reasoning_content": null
+              },
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 248046
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 64,
+            "total_tokens": 87,
+            "completion_tokens": 23,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 20,
+            "completion_tokens_details": {"reasoning_tokens": 20}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 23}]
+          }
+        }
+      }
     }
   ],
   "chat_model": {
