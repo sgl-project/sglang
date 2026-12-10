@@ -2197,8 +2197,12 @@ class DeepseekV2AttentionMLA(
     DeepseekMLAFusedRopeRocmForwardMixin,
     DeepseekMLACpuForwardMixin,
 ):
-    # ModelRunner gathers full-head Q weights for --dcp-replicate-q-proj.
-    supports_dcp_replicated_q_proj = True
+    @property
+    def supports_dcp_replicated_q_proj(self) -> bool:
+        """Whether ModelRunner gathers full-head Q weights for
+        --dcp-replicate-q-proj. A module whose MLA runs without DCP (a rank-local
+        DFLASH window draft) never takes the q-replicate path."""
+        return self.dcp_size > 1
 
     def __init__(
         self,
