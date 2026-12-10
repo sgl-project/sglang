@@ -1618,6 +1618,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             mamba_steps_to_track=mamba_steps_to_track,
             model=self.target_worker.model_runner.model,
             req_pool_indices=batch.req_pool_indices,
+            # Views of the verify's metadata: no forward has run since.
+            state_slots=attn_backend.forward_state_slots(
+                accept_lens.shape[0], mamba_track_indices
+            ),
         )
 
     def get_confidence_budget_prepare(self):

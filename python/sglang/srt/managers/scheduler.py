@@ -268,6 +268,7 @@ from sglang.srt.managers.schedule_batch import (
     NextBatchPlan,
     ScheduleBatch,
     retract_all,
+    retract_decode,
     schedule_batch_field_names,
     schedule_batch_field_values,
 )
@@ -3487,6 +3488,7 @@ class Scheduler(
             decode_retire_lag=retirement.decode_retire_lag,
             eviction_interval=retirement.eviction_interval,
             checkpoint_interval=self.tree_cache.window_checkpoint_interval(),
+            reprefill_tail_tokens=self.tree_cache.window_reprefill_tail_tokens(),
             # Admission cuts a chunk on this alignment, so no smaller chunk runs.
             chunk_align=self.truncation_align_size,
             shares_prefixes=retirement.shares_prefixes,
@@ -5221,7 +5223,7 @@ class Scheduler(
         for req in self.waiting_queue:
             if pending >= budget:
                 break
-            pending += SchedulePolicy._shortest_prefill_work(req)
+            pending += self.policy._shortest_prefill_work(req)
         return min(pending, budget)
 
     def _get_new_batch_prefill_raw(
@@ -5914,8 +5916,8 @@ class Scheduler(
                 if mamba_allocator is not None
                 else None
             )
-            retracted_reqs, new_token_ratio, reqs_to_abort = batch.retract_decode(
-                self.request_retirer
+            retracted_reqs, new_token_ratio, reqs_to_abort = retract_decode(
+                batch=batch, request_retirer=self.request_retirer
             )
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
             new_token_gained = new_available_tokens - old_available_tokens
@@ -6624,6 +6626,10 @@ class Scheduler(
         self.maybe_send_health_check_signal()
         self.metrics_reporter.update_device_timer()
 
+    def _prefill_step_end_ts(self, batch: ScheduleBatch) -> float:
+        """When a prefill step ends for busy time: now, as its result is processed."""
+        return time.monotonic()
+
     def _record_step_counters(
         self, batch: ScheduleBatch, result: GenerationBatchResult
     ) -> None:
@@ -6648,7 +6654,7 @@ class Scheduler(
         if is_prefill:
             # Completion boundaries include the burst tail and scheduling overhead
             # without double-counting overlapping launch-to-result spans.
-            end_ts = time.monotonic()
+            end_ts = self._prefill_step_end_ts(batch)
             prev_end_ts = self._prev_prefill_end_ts
             self._prev_prefill_end_ts = end_ts
             if prev_end_ts is not None:
@@ -7493,13 +7499,8 @@ class Scheduler(
             self.decode_offload_manager.drain_before_retraction()
         reqs_to_abort = []
         if retract_reqs:
-            # Decode-side retract rebootstraps or aborts, so a host backup would
-            # be discarded; non-decode modes never offload.
             reqs_to_abort = retract_all(
-                reqs=retract_reqs,
-                tree_cache=self.tree_cache,
-                request_retirer=self.request_retirer,
-                offload_kv=False,
+                reqs=retract_reqs, request_retirer=self.request_retirer
             )
         for running_batch, _ in batches:
             # Empties the batch through filter_batch so a beam tail goes with the reqs.
