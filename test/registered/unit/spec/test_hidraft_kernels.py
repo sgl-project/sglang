@@ -10,6 +10,8 @@ import torch
 from sglang.kernels.ops.speculative.hidraft import (
     PAGE_SIZE,
     PageSelection,
+    ScanWorkspace,
+    build_sparse_indices,
     hidraft_attend,
     keep_prefill_queries,
     keep_verify_queries,
@@ -313,6 +315,91 @@ def test_hidraft_attend_matches_dense_reference(
         assert err < 2e-2, (
             f"ring={ring_mode} causal={causal} compact={compact_rope} b={b_idx} err={err}"
         )
+
+
+def test_build_sparse_indices_and_cuda_graph_capture():
+    dev = "cuda"
+    R = 4
+    far_n = torch.tensor([0, 2, 0, 0], dtype=torch.int32, device=dev)
+    far_tok = torch.tensor([0, 128, 0, 0], dtype=torch.int32, device=dev)
+    far_page = torch.full((R, 24), -1, dtype=torch.int32, device=dev)
+    far_size = torch.zeros((R, 24), dtype=torch.int32, device=dev)
+    far_start = torch.zeros((R, 24), dtype=torch.int32, device=dev)
+    far_page[1, :2] = torch.tensor([1, 4], dtype=torch.int32, device=dev)
+    far_size[1, :2] = torch.tensor([64, 64], dtype=torch.int32, device=dev)
+    far_start[1, :2] = torch.tensor([0, 64], dtype=torch.int32, device=dev)
+
+    lp = torch.tensor([100, 3000], dtype=torch.int32, device=dev)
+    t2b = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    rpi = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    idx = build_sparse_indices(
+        lp,
+        t2b,
+        rpi,
+        rows=3,
+        width=2048,
+        window=2048,
+        recent=512,
+        sel=PageSelection(far_n, far_n, far_tok, far_page, far_size, far_start),
+    )
+    # Row 0 (short, no pick): 0..100 then -1
+    assert idx[0, :101].tolist() == list(range(101))
+    assert int(idx[0, 101]) == -1
+    # Row 1 (picked pages 1 & 4 + recent 512): 64..127, 256..319, 2489..3000
+    assert idx[1, :64].tolist() == list(range(64, 128))
+    assert idx[1, 64:128].tolist() == list(range(256, 320))
+    assert idx[1, 128:640].tolist() == list(range(3000 - 511, 3001))
+    assert int(idx[1, 640]) == -1
+    # Row 2 (padding): token 0 then -1
+    assert int(idx[2, 0]) == 0 and int(idx[2, 1]) == -1
+
+    # Verify full CUDA graph capture + replay of keep -> page_mass -> select_pages
+    B, NQ, HQ, KVH, D, CTX = 8, 8, 8, 2, 64, 4096
+    qb = torch.randn(2, B, HQ, D, dtype=torch.bfloat16, device=dev)
+    qprev = torch.zeros(R, B, HQ, D, dtype=torch.bfloat16, device=dev)
+    tq = torch.zeros(R, NQ, HQ, D, dtype=torch.bfloat16, device=dev)
+    qpos = torch.full((R, NQ), -1, dtype=torch.int32, device=dev)
+    prev_n = torch.full((R,), -1, dtype=torch.int32, device=dev)
+    pos = (
+        torch.tensor([500, 3000], dtype=torch.int32, device=dev)[:, None]
+        + torch.arange(B, dtype=torch.int32, device=dev)
+    ).reshape(-1)
+    nk = torch.zeros(2, dtype=torch.int32, device=dev)
+    cut = torch.zeros(2, dtype=torch.int32, device=dev)
+    act = torch.zeros(2, dtype=torch.int8, device=dev)
+    r2t = torch.arange(R * CTX, dtype=torch.int32, device=dev).view(R, CTX)
+    kc = torch.randn(R * CTX, KVH, D, dtype=torch.bfloat16, device=dev)
+    min_pos = torch.zeros(R, dtype=torch.int32, device=dev)
+    mass = torch.zeros(2, CTX // 64, dtype=torch.float32, device=dev)
+    ws = ScanWorkspace(2, KVH, 32, CTX // 64, 2 * KVH * 64, dev)
+
+    def step():
+        keep_verify_queries(
+            qb, qprev, tq, qpos, prev_n, rpi, pos, nk, cut, act, budget=2047, recent=512
+        )
+        page_mass(tq, qpos, rpi, nk, cut, r2t, kc, 1.0 / math.sqrt(D), out=mass, ws=ws)
+        select_pages(
+            mass,
+            cut,
+            min_pos,
+            rpi,
+            act,
+            far_n,
+            far_tok,
+            far_page,
+            far_size,
+            far_start,
+            far=1535,
+        )
+
+    step()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        step()
+    g.replay()
+    torch.cuda.synchronize()
+    assert int(far_n[0]) == 0 and int(far_n[1]) > 0
 
 
 def test_mla_non_pow2_head_dim_page_mass():

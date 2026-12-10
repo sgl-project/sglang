@@ -11,6 +11,7 @@ from sglang.kernels.ops.speculative.hidraft.keep import (
     keep_prefill_queries,
     keep_verify_queries,
 )
+from sglang.kernels.ops.speculative.hidraft.mtp_rows import build_sparse_indices
 from sglang.kernels.ops.speculative.hidraft.pages import (
     GATHER_PROGRAMS,
     PooledPageCache,
@@ -33,6 +34,7 @@ __all__ = [
     "PooledPageCache",
     "ScanWorkspace",
     "alloc_host_pool",
+    "build_sparse_indices",
     "hidraft_attend",
     "keep_prefill_queries",
     "keep_verify_queries",

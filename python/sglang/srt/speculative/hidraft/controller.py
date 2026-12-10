@@ -5,9 +5,12 @@ Works uniformly across SGLang speculative workers without per-model patches:
     (or resident GPU pool when no ring is enabled), non-causal block attention.
   - DSpark (``attach_dspark``): non-causal block attention over resident/tiered
     draft KV.
-  - EAGLE / EAGLE3 / MultiLayerEagle / Standalone / MTP (``attach_eagle``):
-    causal extend + decode attention via ``hidraft_attend``, with prefill
-    last-row re-read.
+  - EAGLE / EAGLE3 / MultiLayerEagle / Standalone / QSA MTP (``attach_eagle``):
+    - MHA/GQA drafters: causal extend + decode attention via ``hidraft_attend``,
+      with prefill last-row re-read.
+    - Sparse-index drafters (e.g. Qwen4-Exp QSA MTP): converts target-selected
+      pages directly into ``topk_indices`` via ``build_sparse_indices``, leaving
+      the native sparse attention kernel untouched.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from sglang.kernels.ops.speculative.hidraft.attn import (
     hidraft_attend,
     rope_tables_from_module,
 )
+from sglang.kernels.ops.speculative.hidraft.mtp_rows import build_sparse_indices
 from sglang.kernels.ops.speculative.hidraft.scan import PAGE_SIZE as HIDRAFT_PAGE_SIZE
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
@@ -28,6 +32,7 @@ from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.runtime_context import get_memory, get_parallel, get_spec
 from sglang.srt.speculative.hidraft.config import (
     HIDRAFT_DEFAULT_BUDGET,
+    HIDRAFT_MAX_PICKED_PAGES,
     HiDraftConfig,
     get_hidraft_config,
 )
@@ -109,7 +114,7 @@ class HiDraftController:
         self,
         *,
         cfg: HiDraftConfig,
-        mode: str,  # "dflash" | "dspark" | "eagle_mha"
+        mode: str,  # "dflash" | "dspark" | "eagle_mha" | "sparse_index"
         target_model_runner,
         draft_model_runner,
         verify_width: int,
@@ -173,7 +178,7 @@ class HiDraftController:
         # RoPE compaction tables (needed only for MHA/GQA modes with compact_rope=True).
         self.cos: Optional[torch.Tensor] = None
         self.sin: Optional[torch.Tensor] = None
-        if self.compact_rope:
+        if mode != "sparse_index" and self.compact_rope:
             parent0, attn0 = draft_pairs[0]
             rot = getattr(parent0, "rotary_emb", None)
             if rot is None or not getattr(rot, "is_neox_style", True):
@@ -240,6 +245,21 @@ class HiDraftController:
         if self.tier is not None:
             self.ring.restore_floors = self._restore_floors
 
+        # Sparse-index MTP helpers.
+        self._sparse_width = 0
+        self._sparse_cols: Optional[torch.Tensor] = None
+        self._sparse_j64: Optional[torch.Tensor] = None
+        if mode == "sparse_index":
+            self._sparse_width = int(
+                self.d_pool.qsa_token_topk + self.d_pool.qsa_compress_ratio - 1
+            )
+            self._sparse_cols = torch.arange(
+                self._sparse_width, dtype=torch.int64, device=self.device
+            )
+            self._sparse_j64 = torch.arange(
+                HIDRAFT_PAGE_SIZE, dtype=torch.int64, device=self.device
+            )
+
         # Active prefill slot mapping (used during DFlash context KV materialization).
         self._prefill_slot: Optional[torch.Tensor] = None
 
@@ -251,6 +271,7 @@ class HiDraftController:
             "dflash": self._draft_block_attend,
             "dspark": self._draft_block_attend,
             "eagle_mha": self._draft_eagle_attend,
+            "sparse_index": self._draft_sparse_index,
         }[mode]
 
         logger.info(
@@ -338,32 +359,35 @@ class HiDraftController:
         if dmr is None:
             return None
         cfg = get_hidraft_config(spec.hidraft_config)
-        if getattr(dmr.token_to_kv_pool, "qsa_token_topk", None) is not None:
-            raise ValueError(
-                "--enable-hidraft does not support sparse-index (QSA/DSA) MTP "
-                "drafts yet."
-            )
+        is_qsa = getattr(dmr.token_to_kv_pool, "qsa_token_topk", None) is not None
         verify_width = int(worker.speculative_num_draft_tokens)
         budget = cfg.budget or HIDRAFT_DEFAULT_BUDGET
-        algo = (spec.speculative_algorithm or "").upper()
-        if cfg.compact_rope == "auto":
-            # EAGLE / EAGLE3 checkpoints are typically short-window trained (2K);
-            # NEXTN / MTP / STANDALONE models are full-context trained unless
-            # overridden. NEXTN resolves to EAGLE before we get here, so the
-            # bundled MTP head is detected from the draft model itself.
-            compact_rope = algo in ("EAGLE", "EAGLE3") and not _is_mtp_draft(
-                worker.target_worker.model_runner, dmr
-            )
+        if is_qsa:
+            mode = "sparse_index"
+            compact_rope = False
+            window = budget + 1
         else:
-            compact_rope = bool(cfg.compact_rope)
+            mode = "eagle_mha"
+            algo = (spec.speculative_algorithm or "").upper()
+            if cfg.compact_rope == "auto":
+                # EAGLE / EAGLE3 checkpoints are typically short-window trained (2K);
+                # NEXTN / MTP / STANDALONE models are full-context trained unless
+                # overridden. NEXTN resolves to EAGLE before we get here, so the
+                # bundled MTP head is detected from the draft model itself.
+                compact_rope = algo in ("EAGLE", "EAGLE3") and not _is_mtp_draft(
+                    worker.target_worker.model_runner, dmr
+                )
+            else:
+                compact_rope = bool(cfg.compact_rope)
+            window = budget + verify_width
         return cls(
             cfg=cfg,
-            mode="eagle_mha",
+            mode=mode,
             target_model_runner=worker.target_worker.model_runner,
             draft_model_runner=dmr,
             verify_width=verify_width,
             budget=budget,
-            window=budget + verify_width,
+            window=window,
             compact_rope=compact_rope,
             causal_block=True,
             draft_kv_ring=None,
@@ -629,3 +653,82 @@ class HiDraftController:
             causal=causal,
             req_to_token=self.d_r2t,
         )
+
+    def _draft_sparse_index(
+        self, attn: RadixAttention, q, k, v, fb, save_kv_cache, kwargs
+    ) -> Optional[torch.Tensor]:
+        topk = kwargs.get("topk_indices")
+        if topk is None:
+            return None
+        from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        md = get_qsa_indexer_metadata(get_attn_backend(), attn.layer_id, fb)
+        fm = fb.forward_mode
+        t2b = md.get_token_to_batch_idx().long()
+        n = int(t2b.numel())
+        if (
+            fm.is_decode()
+            or fm.is_target_verify()
+            or getattr(fm, "is_draft_extend_v2", lambda: False)()
+        ):
+            lp = md.decode_logical_positions
+            if lp is None:
+                lp = md.get_seqlens_expanded() - 1
+            if md.req_pool_indices is not None:
+                kwargs["topk_indices"] = build_sparse_indices(
+                    lp,
+                    t2b,
+                    md.req_pool_indices,
+                    int(topk.shape[0]),
+                    width=self._sparse_width,
+                    window=self.window,
+                    recent=self.recent,
+                    sel=self.sel,
+                )
+                return None
+
+        # Prefill / extend fallback: causal positions + picked far pages below q - recent.
+        lp = fb.positions
+        lp = (lp[0] if lp.dim() == 2 else lp).flatten()
+        q = lp[:n].long()
+        W = self.window
+        start = (q - (W - 1)).clamp(min=0)
+        sel = start[:, None] + self._sparse_cols[None, :W]
+        sel = torch.where(sel <= q[:, None], sel, -1)
+        rpi = (
+            md.req_pool_indices
+            if md.req_pool_indices is not None
+            else fb.req_pool_indices
+        )
+        slot = rpi.long().index_select(0, t2b)
+        fp = self.sel.far_page.index_select(0, slot).long()
+        fs = self.sel.far_size.index_select(0, slot)
+        far_pos = fp[:, :, None] * HIDRAFT_PAGE_SIZE + self._sparse_j64[None, None, :]
+        ok = (
+            (self._sparse_j64[None, None, :] < fs[:, :, None])
+            & (fp[:, :, None] >= 0)
+            & (far_pos <= (q - self.recent)[:, None, None])
+        )
+        far_flat = torch.where(ok, far_pos, -1).reshape(
+            n, HIDRAFT_MAX_PICKED_PAGES * HIDRAFT_PAGE_SIZE
+        )
+        rec = q[:, None] - (self.recent - 1) + self._sparse_cols[None, : self.recent]
+        ds = torch.cat([far_flat, rec], dim=1)
+        use = self.sel.far_n.index_select(0, slot) > 0
+        wd = max(W, ds.shape[1])
+        if ds.shape[1] < wd:
+            ds = torch.nn.functional.pad(ds, (0, wd - ds.shape[1]), value=-1)
+        if W < wd:
+            sel = torch.nn.functional.pad(sel, (0, wd - W), value=-1)
+        ds = torch.where(ds >= 0, ds, -1).sort(dim=1, descending=True).values
+        sel = torch.where(use[:, None], ds, sel)
+        rows = int(topk.shape[0])
+        out = torch.full(
+            (rows, self._sparse_width), -1, dtype=torch.int32, device=sel.device
+        )
+        out[:n, : sel.shape[1]] = sel.to(torch.int32)
+        if rows > n:
+            out[n:, 0] = 0
+        kwargs["topk_indices"] = out
+        return None
