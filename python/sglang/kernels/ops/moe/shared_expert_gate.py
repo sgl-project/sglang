@@ -11,7 +11,7 @@ def shared_expert_gate(
     hidden: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
 ) -> torch.Tensor:
     assert hidden.is_cuda and weight.device == hidden.device
-    assert hidden.shape == (1, 2560) and hidden.is_contiguous()
+    assert 1 <= hidden.shape[0] <= 16 and hidden.shape[1] == 2560 and hidden.is_contiguous()
     assert hidden.dtype == weight.dtype == torch.bfloat16
     assert weight.numel() == 2560 and weight.is_contiguous()
     gate = out

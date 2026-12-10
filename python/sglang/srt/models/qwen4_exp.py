@@ -2247,7 +2247,10 @@ class Qwen4ExpLayerExtensionMixin:
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         if (
             self._decode_moe_comm is not None
-            and hidden_states.shape[0] == 1
+            and (
+                hidden_states.shape[0] == 1
+                or (is_sm103_tep() and 1 <= hidden_states.shape[0] <= 16)
+            )
             and hidden_states.dtype == torch.bfloat16
             and not get_attn_tp_context().input_scattered
             and not torch.compiler.is_compiling()
