@@ -587,6 +587,7 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
     _compile_conditions = [is_layer]
     _supported_attention_backends = {
         AttentionBackendEnum.FA,
+        AttentionBackendEnum.AITER,
         AttentionBackendEnum.TORCH_SDPA,
         AttentionBackendEnum.AMX_ATTN,
     }
