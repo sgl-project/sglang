@@ -3,6 +3,8 @@ the torch implementations are the fallback and the reference."""
 
 import functools
 import math
+import functools
+import inspect
 from typing import Optional
 
 import torch
@@ -865,6 +867,14 @@ def qsa_mqa_prefill_relative(
     )
 
 
+@functools.lru_cache(maxsize=16)
+def _qsa_mqa_paged_supports_min_scored_len(fn) -> bool:
+    try:
+        return "min_scored_len" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def qsa_mqa_decode(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -882,13 +892,21 @@ def qsa_mqa_decode(
             raise ValueError("Custom MQA scale is outside the model contract")
         from sgl_kernel_npu.operators.indexer import qsa_mqa_paged
 
+        if _qsa_mqa_paged_supports_min_scored_len(qsa_mqa_paged):
+            return qsa_mqa_paged(
+                q,
+                k_cache,
+                page_table,
+                context_lens,
+                max_model_len,
+                min_scored_len=min_scored_len,
+            )
         return qsa_mqa_paged(
             q,
             k_cache,
             page_table,
             context_lens,
             max_model_len,
-            min_scored_len=min_scored_len,
         )
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_decode(

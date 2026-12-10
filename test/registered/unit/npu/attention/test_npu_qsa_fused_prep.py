@@ -55,7 +55,7 @@ class TestNpuQsaFusedPrep(unittest.TestCase):
         from sglang.kernels.ops.quantization import fp4_fake_quant as fq_mod
 
         fake_npu_x = MagicMock()
-        fake_npu_x.device = torch.device("npu:0")
+        fake_npu_x.device = SimpleNamespace(type="npu", index=0)
         fake_npu_x.dtype = torch.bfloat16
         fake_npu_x.ndim = 2
         fake_npu_x.shape = (4, 32)
@@ -90,7 +90,7 @@ class TestNpuQsaFusedPrep(unittest.TestCase):
         from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_mod
 
         fake_indices = MagicMock()
-        fake_indices.device = torch.device("npu:0")
+        fake_indices.device = SimpleNamespace(type="npu", index=0)
         fake_indices.shape = (2, 8)
         seq_ids = torch.tensor([0, 1], dtype=torch.int32)
         seq_lens = torch.tensor([16, 20], dtype=torch.int32)
@@ -236,7 +236,7 @@ class TestNpuQsaFusedPrep(unittest.TestCase):
         from sglang.srt.layers.attention.qsa import mqa as mqa_mod
 
         fake_q = MagicMock()
-        fake_q.device = torch.device("npu:0")
+        fake_q.device = SimpleNamespace(type="npu", index=0)
         fake_q.is_cuda = False
         fake_q.shape = (2, 4, 128)
         fake_q.ndim = 3
@@ -266,6 +266,29 @@ class TestNpuQsaFusedPrep(unittest.TestCase):
 
         self.assertIs(out, expected)
         self.assertEqual(calls, [(64, 512)])
+
+        # Legacy sgl-kernel-npu wheel without min_scored_len kwarg must not raise TypeError.
+        legacy_calls = []
+
+        def legacy_mqa_paged(q, k, t, l, w):
+            legacy_calls.append(w)
+            return expected
+
+        fake_legacy_mod = types.ModuleType("sgl_kernel_npu.operators.indexer")
+        fake_legacy_mod.qsa_mqa_paged = legacy_mqa_paged
+        with (
+            patch.object(mqa_mod, "_is_npu", True),
+            patch.object(mqa_mod, "_validate_q", return_value=None),
+            patch.dict(
+                sys.modules, {"sgl_kernel_npu.operators.indexer": fake_legacy_mod}
+            ),
+        ):
+            out_legacy = mqa_mod.qsa_mqa_decode(
+                fake_q, fake_k, fake_table, fake_lens, 64, min_scored_len=512
+            )
+
+        self.assertIs(out_legacy, expected)
+        self.assertEqual(legacy_calls, [64])
 
 
 if __name__ == "__main__":
