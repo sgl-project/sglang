@@ -11,15 +11,29 @@ from transformers import PretrainedConfig
 
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
+from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.layernorm import GemmaRMSNorm
-from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
+    LogitsProcessor,
+    LogitsProcessorOutput,
+)
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_full_prefill_graph,
+)
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
-from sglang.srt.models.qwen4_exp import Qwen4ExpModel
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.models.qwen4_exp import Qwen4ExpAttentionDecoderLayer, Qwen4ExpModel
+from sglang.srt.runtime_context import get_forward, get_model, get_parallel
 from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
@@ -161,31 +175,152 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             input_embeds = self.model.embed_tokens(input_ids)
         return input_embeds
 
+    def _query_select_index(
+        self,
+        forward_batch: ForwardBatch,
+        num_tokens: int,
+    ) -> Optional[torch.Tensor]:
+        """Return the row indices whose post-KV outputs are needed, or None.
+
+        For a single-layer QSA MTP model, tokens outside the returned indices
+        only need their KV cache and QSA indexer key-state/compressed-K writes;
+        scoring, sparse attention, output projection, hyper-connection updates,
+        and MoE FFN run solely on the selected rows. Shared by both decode
+        ``DRAFT_EXTEND_V2`` and prefill ``EXTEND``/``MIXED``.
+        """
+        mode = forward_batch.forward_mode
+        if (
+            num_tokens <= 1
+            or mode.is_idle()
+            or getattr(forward_batch, "_original_forward_mode", None) is not None
+        ):
+            return None
+        if (
+            not self.pp_group.is_first_rank
+            or not self.pp_group.is_last_rank
+            or len(self.model.layers) != 1
+            or self.model.start_layer != 0
+            or self.model.end_layer != 1
+        ):
+            return None
+        layer = self.model.layers[0]
+        if (
+            not isinstance(layer, Qwen4ExpAttentionDecoderLayer)
+            or not layer.is_qsa
+            or layer.ple is not None
+        ):
+            return None
+
+        parallel = get_parallel()
+        global_non_padded = getattr(
+            forward_batch, "global_num_token_non_padded_cpu", None
+        )
+        if (
+            parallel.attn_dp_size != 1
+            or parallel.attn_cp_size != 1
+            or parallel.moe_ep_size != 1
+            or get_attn_tp_context().input_scattered
+            or get_forward().sp_active
+            or getattr(forward_batch, "attn_tp_sequence_sharded", False)
+            or not get_moe_a2a_backend().is_none()
+            or getattr(layer.mlp, "_use_mega_moe", False)
+            or (global_non_padded is not None and int(global_non_padded) != num_tokens)
+            or is_in_breakable_cuda_graph()
+            or is_in_full_prefill_graph()
+        ):
+            return None
+
+        spec_info = forward_batch.spec_info
+        if (
+            getattr(layer, "_is_layer_to_capture", False)
+            or self.model.capture_final_mix
+            or getattr(spec_info, "dsa_seed_topk_capture", None) is not None
+        ):
+            return None
+
+        sparse_backend = resolve_qsa_sparse_backend(get_attn_backend())
+        if (
+            sparse_backend is None
+            or getattr(sparse_backend, "_kv_shard_pool", None) is not None
+            or sparse_backend.should_capture_mtp_sparse_indices(forward_batch)
+            or sparse_backend.should_reuse_mtp_sparse_indices(forward_batch)
+        ):
+            return None
+
+        skips_logits = self.draft_extend_hidden_only and mode.is_draft_extend_v2()
+        if not skips_logits:
+            capture_mode = forward_batch.capture_hidden_mode
+            if (
+                forward_batch.return_logprob
+                or (capture_mode is not None and capture_mode.is_full())
+                or forward_batch.token_indices_to_pool is not None
+                or forward_batch.multi_item_delimiter_indices is not None
+                or forward_batch.is_prefill_only
+            ):
+                return None
+
+        if mode.is_draft_extend_v2():
+            select_index = getattr(spec_info, "select_index", None)
+            if select_index is None or not 0 < select_index.numel() < num_tokens:
+                return None
+            return select_index
+
+        if mode.is_extend_or_draft_extend_or_mixed(
+            include_draft_extend_v2=False
+        ) and not (mode.is_mixed() and is_npu()):
+            extend_seq_lens = forward_batch.extend_seq_lens
+            if (
+                extend_seq_lens is None
+                or extend_seq_lens.ndim != 1
+                or not 0 < extend_seq_lens.numel() < num_tokens
+            ):
+                return None
+            extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
+            if extend_seq_lens_cpu is not None:
+                if (
+                    len(extend_seq_lens_cpu) != extend_seq_lens.numel()
+                    or any(int(length) <= 0 for length in extend_seq_lens_cpu)
+                    or sum(int(length) for length in extend_seq_lens_cpu) != num_tokens
+                ):
+                    return None
+            elif (
+                not bool((extend_seq_lens > 0).all())
+                or int(extend_seq_lens.sum()) != num_tokens
+            ):
+                return None
+            return torch.cumsum(extend_seq_lens.to(torch.int64), dim=0) - 1
+
+        return None
+
     def _set_hc_logits_hidden_states(
         self,
         logits_output,
         hc_hidden_states: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
+        *,
+        already_selected: bool = False,
     ) -> None:
         if hc_hidden_states is None:
             return
 
-        # The EAGLE v2 future map holds one hidden state per request;
-        # reduce a token-shaped draft-extend HC tensor to its last token per request.
-        if forward_batch.forward_mode.is_draft_extend_v2():
-            # Mirror LogitsProcessor: the graph path selects rows via
-            # spec_info.select_index and the worker no longer re-indexes them.
-            select_index = forward_batch.spec_info.select_index
-            if select_index is not None:
-                hc_hidden_states = hc_hidden_states[select_index]
-        elif (
-            forward_batch.extend_seq_lens is not None
-            and hc_hidden_states.shape[0] != forward_batch.extend_seq_lens.shape[0]
-        ):
-            last_index = (
-                torch.cumsum(forward_batch.extend_seq_lens.to(torch.int64), dim=0) - 1
-            )
-            hc_hidden_states = hc_hidden_states[last_index]
+        if not already_selected:
+            # The EAGLE v2 future map holds one hidden state per request;
+            # reduce a token-shaped draft-extend HC tensor to its last token per request.
+            if forward_batch.forward_mode.is_draft_extend_v2():
+                # Mirror LogitsProcessor: the graph path selects rows via
+                # spec_info.select_index and the worker no longer re-indexes them.
+                select_index = forward_batch.spec_info.select_index
+                if select_index is not None:
+                    hc_hidden_states = hc_hidden_states[select_index]
+            elif (
+                forward_batch.extend_seq_lens is not None
+                and hc_hidden_states.shape[0] != forward_batch.extend_seq_lens.shape[0]
+            ):
+                last_index = (
+                    torch.cumsum(forward_batch.extend_seq_lens.to(torch.int64), dim=0)
+                    - 1
+                )
+                hc_hidden_states = hc_hidden_states[last_index]
 
         assert hc_hidden_states.shape[-1] == self.hc_count * self.hidden_size
         logits_output.hidden_states = hc_hidden_states
@@ -207,12 +342,16 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             if not forward_batch.forward_mode.is_idle():
                 hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
 
+            query_select_index = self._query_select_index(
+                forward_batch, hidden_states.shape[0]
+            )
             with get_global_expert_distribution_recorder().disable_this_region():
                 model_output = self.model(
                     input_ids,
                     positions,
                     forward_batch,
                     hidden_states,
+                    query_select_index=query_select_index,
                 )
 
             hc_hidden_states = None
@@ -228,11 +367,18 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         ):
             logits_output = LogitsProcessorOutput(next_token_logits=None)
         else:
+            logits_metadata = forward_batch
+            if query_select_index is not None:
+                logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
+                logits_metadata.rows_already_pruned = True
             logits_output = self.logits_processor(
-                input_ids, hidden_states, self.lm_head, forward_batch
+                input_ids, hidden_states, self.lm_head, logits_metadata
             )
         self._set_hc_logits_hidden_states(
-            logits_output, hc_hidden_states, forward_batch
+            logits_output,
+            hc_hidden_states,
+            forward_batch,
+            already_selected=query_select_index is not None,
         )
         return logits_output
 

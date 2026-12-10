@@ -90,6 +90,29 @@ class GatedResidualState:
         self.normed = None
         self.gate_partials = None
 
+    def select_rows(
+        self, indices: torch.Tensor, residual: Optional[torch.Tensor] = None
+    ) -> Optional[torch.Tensor]:
+        if (
+            residual is not None
+            and self.normed is not None
+            and residual.is_cuda
+            and self.normed.is_cuda
+            and residual.shape == self.normed.shape
+            and residual.dtype == self.normed.dtype
+        ):
+            from sglang.srt.layers.attention.qsa.kernel import gather_qsa_rows_pair
+
+            residual, self.normed = gather_qsa_rows_pair(residual, self.normed, indices)
+        else:
+            if residual is not None:
+                residual = residual.index_select(0, indices)
+            if self.normed is not None:
+                self.normed = self.normed.index_select(0, indices)
+        if self.gate_partials is not None:
+            self.gate_partials = self.gate_partials.index_select(0, indices)
+        return residual
+
     def slice_residual_attn_tp(self, residual):
         parallel = get_parallel()
         rank, size = parallel.attn_tp_rank, parallel.attn_tp_size
