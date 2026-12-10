@@ -46,3 +46,35 @@ An experimental stack reached 78.74 req/s. Its fused MLP, score-row pruning,
 scatter/RMSNorm fusion, and MPS thread cap are not part of this default. The
 published backend changes do not alter the replica count or require an MPS
 tuning change. Neither variant reached the 2x throughput target.
+
+## QKVZ projection and convolution experiment
+
+The [manual benchmark](test/manual/kernels/gemm/bench_mis_qkvz_conv.py) compares
+the current cuBLAS FP16 QKVZ projection plus gather-free convolution against a
+Triton kernel that projects and convolves in one tile. It writes compact
+convolved Q/K/V rows and the original-order Z rows, without storing the raw
+Q/K/V matrix. Each tile reprojects up to three history rows, and the first
+tile of a candidate rounds shared-query history through BF16 as the cache
+does. B/A gating and downstream QKV preparation are unchanged.
+
+In the recorded three-replica H200 profile of the experimental stack, the
+`[M, 1024] @ [1024, 8192]` QKVZ projections accounted for 81.89 ms (15.4%)
+and convolution kernels for another 45.42 ms (8.5%) of summed GPU kernel
+time. The profiled batches had roughly 25,000 tokens. These are component
+times, not end-to-end speedup estimates. The fused prototype trades memory
+traffic for additional tensor-core work: at five requests, its tile sweep
+issues 1.26–1.35× as many projected rows after including halos and tail padding.
+
+```bash
+# Check the host model of the tile schedule against dense projection and
+# independent candidate convolutions (no GPU needed).
+python test/manual/kernels/gemm/bench_mis_qkvz_conv.py --check-cpu
+
+# Test parity and time projection alone and both projection-to-convolution
+# paths over the same Hopper inputs with cold L2.
+CUDA_VISIBLE_DEVICES=0 python test/manual/kernels/gemm/bench_mis_qkvz_conv.py \
+  --batch 1 2 3 5
+```
+
+The CPU checks cover empty and short queries, sibling isolation, and ragged
+tile tails. The prototype is not dispatched during serving.
