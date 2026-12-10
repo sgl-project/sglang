@@ -38,8 +38,8 @@ export const config = (() => {
     hardware: [
       { id: "a2", label: "Ascend A2", vram: "", vendor: "npu" },
       { id: "a3", label: "Ascend A3", vram: "2 NPUs / card", vendor: "npu" },
-      { id: "arc_b", label: "Intel BMG", vram: "", vendor: "intel" },
-      { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+      { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
+      { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
     ],
     groupHardware: false,
     matchDims: [],

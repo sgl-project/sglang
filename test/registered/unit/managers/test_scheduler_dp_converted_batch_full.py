@@ -5,15 +5,22 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.managers.schedule_batch import NextBatchPlan
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+)
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class _RunningBatch:
@@ -47,15 +54,16 @@ class _RunningBatch:
 
 class TestDpConvertedBatchFull(unittest.TestCase):
     def _scheduler(self, seen):
+        enter_scope(self, published_topology())
         s = Scheduler.__new__(Scheduler)
         s.scheduler_stage_metrics = None
-        s.disaggregation_mode = DisaggregationMode.NULL
         s.process_pending_chunked_abort = Mock()
         s._process_hicache_events = Mock()
         s.enable_fpm = False
         s.dllm_config = None
-        s.chunked_req = None
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         s.enable_hisparse = False
+        s.invariant_checker = Mock()
         s.require_mlp_sync = False
         s._should_defer_prefill = Mock(return_value=False)
         s.dp_attn_adapter = Mock()

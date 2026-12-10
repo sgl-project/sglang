@@ -4,7 +4,7 @@ from typing import Any, Optional
 import msgspec
 import torch
 
-from sglang.srt.utils.common import async_h2d, is_pin_memory_available
+from sglang.srt.utils.device import async_h2d, is_pin_memory_available
 
 
 class FoldedExtend(msgspec.Struct, frozen=True):
@@ -38,18 +38,24 @@ def resets_swa_window(req) -> bool:
 
 def replay_len(prefix_len: int) -> int:
     """Cached tokens replayed in front of a hit's extend: the last SWA window.
-    The prefill budget, the MLP-sync row count and the fold all read this."""
+    The prefill budget, the MLP-sync row count, the backend's DP prefill-graph
+    vote and the fold all read this."""
     return min(prefix_len, 128)
 
 
-def folded_replay_rows(batch) -> int:
+def folded_replay_lens(batch) -> list[int]:
+    """Replay rows the fold prepends to each request's extend: the last SWA
+    window of every hit whose window this step resets."""
     if not batch.forward_mode.is_extend_without_speculative():
-        return 0
-    return sum(
-        replay_len(end)
+        return [0] * len(batch.prefix_lens)
+    return [
+        replay_len(end) if reset else 0
         for reset, end in zip(batch.encoder_swa_reset, batch.prefix_lens)
-        if reset
-    )
+    ]
+
+
+def folded_replay_rows(batch) -> int:
+    return sum(folded_replay_lens(batch))
 
 
 def apply_folded_extend(folded: FoldedExtend, forward_batch) -> None:
@@ -74,9 +80,17 @@ def drop_folded_rows(
         ]
         if hidden is not None:
             logits_output.hidden_states = hidden[keep]
+            if logits_output.last_hidden_states is not None:
+                logits_output.last_hidden_states = logits_output.last_hidden_states[
+                    keep
+                ]
     elif hidden is not None and hidden.shape[0] >= folded.num_rows:
         # MLP-sync padding rows, if any, follow the real rows and are dropped too.
         logits_output.hidden_states = hidden[folded.keep_rows]
+        if logits_output.last_hidden_states is not None:
+            logits_output.last_hidden_states = logits_output.last_hidden_states[
+                folded.keep_rows
+            ]
 
 
 def _tail_rows_on_original(
@@ -91,10 +105,8 @@ def _tail_rows_on_original(
 
 
 def run_encoder_swa_replay(worker, batch):
-    from sglang.srt.model_executor.forward_batch_info import (
-        CaptureHiddenMode,
-        ForwardBatch,
-    )
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 
     runner = worker.model_runner
     window = runner.token_to_kv_pool.request_window

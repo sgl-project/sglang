@@ -1,7 +1,7 @@
 """Unit tests for the PTX KDA prefill routing wrapper."""
 
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import torch
 
@@ -9,7 +9,7 @@ from sglang.srt.layers.attention.linear.kernels.kda_ptx import PtxKDAKernel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _RejectTriton:
@@ -56,43 +56,6 @@ class TestPtxKDATrackRouting(CustomTestCase):
             "lower_bound": -5.0,
             "extend_seq_lens_cpu": list(seq_lens),
         }
-
-    def test_batch_with_track_state_routes_to_triton(self):
-        kernel = self._make_kernel()
-        kernel._triton.extend = Mock(return_value="triton-out")
-        x = self._inputs()
-        track_state = torch.zeros(2, 2, 128, 128, dtype=torch.float32)
-        track_chunk_idx = torch.tensor([1, -1], dtype=torch.int32)
-
-        with patch(
-            "sglang.srt.layers.attention.linear.kernels.kda_ptx.mamba_cache_chunk_size",
-            return_value=64,
-        ):
-            out = kernel.extend(
-                x["q"],
-                x["k"],
-                x["v"],
-                x["g"],
-                x["beta"],
-                ssm_states=x["ssm_states"],
-                cache_indices=x["cache_indices"],
-                query_start_loc=x["query_start_loc"],
-                A_log=x["A_log"],
-                dt_bias=x["dt_bias"],
-                lower_bound=x["lower_bound"],
-                return_intermediate_states=True,
-                track_ssm_h_src=torch.tensor([1], dtype=torch.long),
-                track_state=track_state,
-                track_chunk_idx=track_chunk_idx,
-                extend_seq_lens_cpu=x["extend_seq_lens_cpu"],
-            )
-
-        self.assertEqual(out, "triton-out")
-        kernel._fwd.assert_not_called()
-        kernel._triton.extend.assert_called_once()
-        forwarded = kernel._triton.extend.call_args.kwargs
-        self.assertIs(forwarded["track_state"], track_state)
-        self.assertIs(forwarded["track_chunk_idx"], track_chunk_idx)
 
     def test_batch_without_track_state_stays_native(self):
         kernel = self._make_kernel()

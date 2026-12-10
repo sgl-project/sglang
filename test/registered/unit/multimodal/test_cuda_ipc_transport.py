@@ -10,16 +10,17 @@ import multiprocessing as mp
 import queue
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import (
-    Modality,
+from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
 )
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import (
     CudaIpcTensorTransportProxy,
     MmItemMemoryPool,
@@ -28,7 +29,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=37, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=54, stage="base-b", runner_config="1-gpu-small")
 
 
 def _produce_pooled_tensor(proxy_queue, consumer_done, result_queue):
@@ -267,9 +268,10 @@ class TestCudaIpcTransport(CustomTestCase):
         self.assertIsNone(proxy._pool_storage)
 
     def test_failed_item_batch_releases_undispatched_pool_slice(self):
-        from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
-        from sglang.srt.multimodal.processors.base_processor import (
-            BaseMultimodalProcessor,
+        from sglang.srt.managers.req_types import MultimodalDataItem
+        from sglang.srt.multimodal.modality import Modality
+        from sglang.srt.multimodal.transport.feature_transport import (
+            MultimodalFeatureTransport,
         )
 
         pool = MmItemMemoryPool(
@@ -278,11 +280,11 @@ class TestCudaIpcTransport(CustomTestCase):
             base_gpu_id=0,
             consumer_count=4,
         )
-        with patch.object(BaseMultimodalProcessor, "__abstractmethods__", set()):
-            processor = BaseMultimodalProcessor.__new__(BaseMultimodalProcessor)
-        processor.use_cuda_ipc = True
-        processor.use_ipc_pool_handle_cache = True
-        processor.cudaipc_mmfeature_pool = pool
+        transport = MultimodalFeatureTransport(
+            "cuda_ipc", base_gpu_id=0, skip_mm_pool=True
+        )
+        transport.use_ipc_pool_handle_cache = True
+        transport.cudaipc_mmfeature_pool = pool
         features = [
             torch.ones(16, device="cuda"),
             torch.empty(0, device="cuda"),
@@ -294,7 +296,7 @@ class TestCudaIpcTransport(CustomTestCase):
 
         try:
             with self.assertRaisesRegex(ValueError, "empty tensor"):
-                processor._prepare_mm_items_for_transport(items)
+                transport.prepare_mm_items_for_transport(items)
 
             deadline = time.monotonic() + 5
             while pool.active_lease_count and time.monotonic() < deadline:
@@ -302,6 +304,35 @@ class TestCudaIpcTransport(CustomTestCase):
             self.assertEqual(pool.active_lease_count, 0)
             self.assertIs(items[0].feature, features[0])
             self.assertIs(items[1].feature, features[1])
+        finally:
+            pool.shutdown()
+
+    def test_host_copy_in_new_thread_waits_for_producer_and_returns_lease(self):
+        pool = MmItemMemoryPool(
+            memory_size=1 << 20,
+            recycle_interval=0.01,
+            base_gpu_id=0,
+            consumer_count=1,
+        )
+        try:
+            source = torch.randn(64, 64, device="cuda")
+            producer = torch.cuda.Stream()
+            producer.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(producer):
+                # Delay the producer; a copy without the ready wait reads stale bytes.
+                torch.cuda._sleep(200_000_000)
+                proxy = pool.wrap_tensor(source, use_pool_handle_cache=True)
+
+            # The tokenizer copies in an executor thread, which has no CUDA context.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                host = executor.submit(pool.move_proxy_to_host, proxy).result()
+
+            self.assertFalse(host.is_cuda)
+            self.assertTrue(torch.equal(host, source.cpu()))
+            deadline = time.monotonic() + 5
+            while pool.active_lease_count and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(pool.active_lease_count, 0)
         finally:
             pool.shutdown()
 

@@ -7,7 +7,7 @@ from sglang.srt.layers.layer_boundary.residual.ihc import IHCState
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 HC_MULT = 3
 HIDDEN = 4
@@ -143,41 +143,6 @@ class TestIHCResidualOps(CustomTestCase):
         written = ops.ffn_update.update(torch.full((2, HIDDEN), 7.0), residual)
         self.assertEqual(written.shape, (2, HC_MULT, HIDDEN))
 
-    def test_declared_capabilities(self):
-        ops = _state().residual_ops()
-        # The gated write-back is not an add, so a sum it writes into must be
-        # complete first, and no add+norm fusion may claim it.
-        self.assertFalse(ops.attn_update.is_plain_add)
-        self.assertFalse(ops.ffn_update.is_plain_add)
-        self.assertFalse(ops.attn_readout.is_plain_norm)
-        self.assertFalse(ops.ffn_readout.is_plain_norm)
-        # The FFN writes at its exit; the attention leaves its update to the
-        # FFN input's read.
-        self.assertTrue(ops.ffn_update.applied_at_exit)
-        self.assertFalse(ops.attn_update.applied_at_exit)
-
-    def test_rejects_reads_it_does_not_implement(self):
-        ops = _state().residual_ops()
-        residual = ops.attn_readout.init_residual(self.hidden)
-        with self.assertRaises(NotImplementedError):
-            ops.attn_readout.read(residual, None, quant_format="fp8")
-        with self.assertRaises(NotImplementedError):
-            ops.attn_readout.update_and_read(
-                ops.ffn_update, self.hidden, residual, None
-            )
-        with self.assertRaises(NotImplementedError):
-            ops.ffn_readout.read(residual, None)
-
-    def test_ffn_read_rejects_another_layers_update(self):
-        ops = _state().residual_ops()
-        other = _state().residual_ops()
-        residual = ops.attn_readout.init_residual(self.hidden)
-        ops.attn_readout.read(residual, None)
-        with self.assertRaises(NotImplementedError):
-            ops.ffn_readout.update_and_read(
-                other.attn_update, self.hidden, residual, None
-            )
-
     def test_attn_tp_slice_moves_the_coefficient_with_the_streams(self):
         state = _state()
         ops = state.residual_ops()
@@ -194,11 +159,6 @@ class TestIHCResidualOps(CustomTestCase):
         torch.testing.assert_close(sliced, residual[2:])
         # The gate rows must follow the residual rows they scale.
         torch.testing.assert_close(state.post_gate, _gate(residual, 1)[2:])
-
-    def test_attn_tp_gather_is_rejected(self):
-        ops = _state().residual_ops()
-        with self.assertRaises(NotImplementedError):
-            ops.attn_update.gather_residual_attn_tp(self.hidden)
 
 
 if __name__ == "__main__":

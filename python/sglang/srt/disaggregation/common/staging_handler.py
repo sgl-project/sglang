@@ -10,13 +10,19 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import struct
 import threading
 import time
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from collections import deque
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.disaggregation.common import legacy
+from sglang.srt.disaggregation.common.messages import (
+    StagingReq,
+    StagingRsp,
+    Watermark,
+)
 from sglang.srt.runtime_context import (
     get_schedule,
 )
@@ -27,6 +33,8 @@ from sglang.srt.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+STAGING_COPY_BUFFERS_ALIGNED_16_KEY = "staging_copy_buffers_aligned_16"
 
 # Bounded wait for a watermark advance before re-enqueueing a deferred staging
 # chunk, so the re-enqueue retry does not busy-spin a core.
@@ -65,6 +73,39 @@ class PrefillStagingContext:
     # to short-circuit per-room prefetch entry on every chunk after the first.
     prefetched_rooms: set = dataclasses.field(default_factory=set)
     prefetch_sockets: dict = dataclasses.field(default_factory=dict)
+
+
+def build_staging_kv_buffer_info(
+    k_buffers: list,
+    v_buffers: list,
+    page_size: int,
+    slot_layer_ids: Optional[List[int]] = None,
+) -> dict:
+    """Store KV buffer info for staging, and check buffer alignment once here."""
+    from sglang.srt.disaggregation.common.staging_buffer import (
+        kv_buffers_preserve_16_byte_alignment,
+    )
+
+    k_buffers = list(k_buffers)
+    v_buffers = list(v_buffers)
+    buffers = k_buffers + v_buffers
+    buffers_aligned_16 = False
+    if buffers:
+        head_dim = buffers[0].shape[-1]
+        stride_pool_token = buffers[0].shape[1] * head_dim
+        buffers_aligned_16 = kv_buffers_preserve_16_byte_alignment(
+            buffers,
+            stride_pool_token=stride_pool_token,
+            head_dim=head_dim,
+        )
+
+    return {
+        "k_buffers": k_buffers,
+        "v_buffers": v_buffers,
+        "page_size": page_size,
+        "slot_layer_ids": list(slot_layer_ids or []),
+        STAGING_COPY_BUFFERS_ALIGNED_16_KEY: buffers_aligned_16,
+    }
 
 
 class DecodeStagingHandler:
@@ -107,6 +148,14 @@ class DecodeStagingHandler:
         # room -> chunk_idx -> [(page_start, num_pages, writer_id)] fan-in
         # arrivals; handler-owned so room teardown can purge them.
         self._writer_counts: dict = {}
+        self._staging_lifecycle = threading.Condition()
+        self._room_tokens: dict[int, object] = {}
+        self._inflight_submits: dict[object, int] = {}
+        self._claimed_chunks: set[tuple[object, int]] = set()
+        self._closing_rooms: set[int] = set()
+        self._defer_scatter = envs.SGLANG_PLB_SCATTER_DEFER.get()
+        # Keep each queued chunk tied to its original room generation.
+        self._pending_scatters: deque[tuple[object, int, int, int, int]] = deque()
 
         k_buffers = kv_buffer_info["k_buffers"]
         assert k_buffers, "k_buffers must not be empty"
@@ -183,20 +232,23 @@ class DecodeStagingHandler:
     # ------------------------------------------------------------------
 
     def register_decode_req(self, room: int, decode_req: DecodeRequest) -> None:
-        # Called once per room from pop_preallocated, before send_metadata.
+        # Called once per room from move_preallocated, before send_metadata.
         decode_req._staging_all_success = False
         decode_req._staging_success_ts = 0.0
         decode_req._staging_failed = False
         decode_req._staging_scatter_done = False
         decode_req._chunk_events = []
-        # XPU only: the scatter reads this room's req_to_token row, which
-        # pre-alloc has just written on schedule_stream.
+        # Cross-stream scatters must wait for the new req_to_token row.
         decode_req._req_to_token_ready = None
-        if self.device.type == "xpu":
+        if self.device.type == "xpu" or self._defer_scatter:
             decode_req._req_to_token_ready = create_device_event(self.device)
             decode_req._req_to_token_ready.record(self.scheduler.schedule_stream)
-        self._room_to_decode_req[room] = decode_req
-        self._room_to_receiver[room] = decode_req.kv_receiver
+        with self._staging_lifecycle:
+            while room in self._closing_rooms:
+                self._staging_lifecycle.wait()
+            self._room_tokens[room] = object()
+            self._room_to_decode_req[room] = decode_req
+            self._room_to_receiver[room] = decode_req.kv_receiver
         # Scatter offsets shift suffix-relative page_start by the decode prefix,
         # exact only when the prefix is page-aligned. Fail just this request on a
         # mismatch instead of raising, which would kill the prefill scheduler.
@@ -213,25 +265,41 @@ class DecodeStagingHandler:
             decode_req._staging_failed = True
 
     def unregister_decode_req(self, room: int) -> None:
-        # Pop before release_room so no new arrival can start consuming the slots.
-        decode_req = self._room_to_decode_req.pop(room, None)
-        receiver = self._room_to_receiver.pop(room, None)
-        self._writer_counts.pop(room, None)
-        if decode_req is not None:
-            self.release_room(room, decode_req, receiver)
-        self.kv_manager._staging_ctx.room_receivers.pop(room, None)
-        self.kv_manager._staging_ctx.room_bootstrap.pop(room, None)
+        with self._staging_lifecycle:
+            while room in self._closing_rooms:
+                self._staging_lifecycle.wait()
+            self._closing_rooms.add(room)
+            token = self._room_tokens.pop(room, None)
+            decode_req = self._room_to_decode_req.pop(room, None)
+            receiver = self._room_to_receiver.pop(room, None)
+            self._writer_counts.pop(room, None)
+            self._pending_scatters = deque(
+                entry for entry in self._pending_scatters if entry[1] != room
+            )
+            while token is not None and self._inflight_submits.get(token, 0):
+                self._staging_lifecycle.wait()
+
+        try:
+            if decode_req is not None:
+                self.release_room(room, decode_req, receiver)
+            self.kv_manager._staging_ctx.room_receivers.pop(room, None)
+            self.kv_manager._staging_ctx.room_bootstrap.pop(room, None)
+        finally:
+            with self._staging_lifecycle:
+                self._closing_rooms.remove(room)
+                self._staging_lifecycle.notify_all()
 
     def release_room(self, room: int, decode_req: DecodeRequest, receiver) -> None:
         """Free outstanding staging allocations of a room; no-op after a
         clean Success, releases watermark-pinning leaks on failure/abort."""
-        # Drain in-flight scatters before freeing anything, including one whose
-        # event is not yet in _chunk_events (submit_chunk_scatter records it
-        # after launching the kernel), so no scatter reads a freed staging slot
-        # or writes into KV-pool pages the failure path frees for reuse.
+        # submit_chunk_scatter publishes its event before teardown reaches here.
+        # Drain those scatters before freeing their staging and KV-pool slots.
         stream = self.staging_allocator._scatter_stream
         if stream is not None:
             stream.synchronize()
+        if self._defer_scatter:
+            for event, _ in decode_req._chunk_events:
+                event.synchronize()
         chunk_infos = receiver.chunk_staging_infos if receiver is not None else []
         unscattered_allocs = []
         for chunk_idx, info in enumerate(chunk_infos):
@@ -255,50 +323,103 @@ class DecodeStagingHandler:
     # Scatter submission: called from decode_thread (background)
     # ------------------------------------------------------------------
 
+    def flush_pending_scatters(self, stream) -> None:
+        """Submit ready chunks between consecutive forwards on ``stream``."""
+        while True:
+            with self._staging_lifecycle:
+                if not self._pending_scatters:
+                    return
+                room_token, room, chunk_idx, page_start, num_pages = (
+                    self._pending_scatters.popleft()
+                )
+                if self._room_tokens.get(room) is not room_token:
+                    continue
+            self.submit_chunk_scatter(
+                room,
+                chunk_idx,
+                page_start,
+                num_pages,
+                stream=stream,
+                room_token=room_token,
+            )
+
     def submit_chunk_scatter(
-        self, room: int, chunk_idx: int, page_start: int, num_pages: int
+        self,
+        room: int,
+        chunk_idx: int,
+        page_start: int,
+        num_pages: int,
+        stream=None,
+        room_token: object | None = None,
     ) -> bool:
-        """Submit scatter for an intermediate chunk whose writers all arrived.
+        """Submit a claimed chunk and publish its completion event."""
+        from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
 
-        Called from decode_thread.  Records a device event on decode_req so
-        the main thread can later check completion and free the allocation.
-        """
-        decode_req = self._room_to_decode_req.get(room)
-        if decode_req is None:
-            logger.warning(
-                "[STAGING] submit_chunk_scatter: room=%s not registered, "
-                "chunk_idx=%s. This should not happen if register_decode_req "
-                "is called at kv_receiver.init() time.",
-                room,
-                chunk_idx,
-            )
-            return False
-        receiver = self._room_to_receiver.get(room)
-        chunk_infos = receiver.chunk_staging_infos if receiver is not None else []
-        if chunk_idx >= len(chunk_infos):
-            return False
-        alloc_id, staging_offset, _, _, _ = chunk_infos[chunk_idx]
-        if staging_offset < 0 or alloc_id < 0:
-            return False
+        with self._staging_lifecycle:
+            decode_req = self._room_to_decode_req.get(room)
+            if decode_req is None:
+                logger.warning(
+                    "[STAGING] submit_chunk_scatter: room=%s not registered, "
+                    "chunk_idx=%s. This should not happen if register_decode_req "
+                    "is called at kv_receiver.init() time.",
+                    room,
+                    chunk_idx,
+                )
+                return False
+            receiver = self._room_to_receiver.get(room)
+            token = self._room_tokens.get(room)
+            chunk_infos = receiver.chunk_staging_infos if receiver is not None else []
+            if (
+                token is None
+                or (room_token is not None and token is not room_token)
+                or chunk_idx >= len(chunk_infos)
+            ):
+                return False
+            alloc_id, staging_offset, _, _, _ = chunk_infos[chunk_idx]
+            claim = (token, chunk_idx)
+            if staging_offset < 0 or alloc_id < 0 or claim in self._claimed_chunks:
+                return False
+            self._claimed_chunks.add(claim)
+            self._inflight_submits[token] = self._inflight_submits.get(token, 0) + 1
 
-        ok = self._scatter_region(
-            staging_offset, page_start, num_pages, decode_req, receiver
-        )
-        if ok:
-            event = create_device_event(self.device)
-            event.record(self.staging_allocator._scatter_stream)
-            # Append before zeroing so the completion check always sees either
-            # the slot or the event.
-            decode_req._chunk_events.append((event, alloc_id))
-            chunk_infos[chunk_idx] = (-1, -1, 0, -1, 0)
-        else:
-            logger.warning(
-                "submit_chunk_scatter failed room=%s chunk_idx=%s tp_rank=%s",
-                room,
-                chunk_idx,
-                self.tp_rank,
+        try:
+            ok = self._scatter_region(
+                staging_offset, page_start, num_pages, decode_req, receiver, stream
             )
-        return ok
+            if ok:
+                event = create_device_event(self.device)
+                event.record(
+                    stream
+                    if stream is not None
+                    else self.staging_allocator._scatter_stream
+                )
+                # Append before zeroing so the completion check always sees either
+                # the slot or the event.
+                decode_req._chunk_events.append((event, alloc_id))
+                chunk_infos[chunk_idx] = (
+                    -1,
+                    StagingAllocator.CHUNK_SCATTERED,
+                    0,
+                    -1,
+                    0,
+                )
+            else:
+                logger.warning(
+                    "submit_chunk_scatter failed room=%s chunk_idx=%s tp_rank=%s",
+                    room,
+                    chunk_idx,
+                    self.tp_rank,
+                )
+            return ok
+        finally:
+            with self._staging_lifecycle:
+                self._claimed_chunks.remove(claim)
+                remaining = self._inflight_submits[token] - 1
+                if remaining:
+                    self._inflight_submits[token] = remaining
+                else:
+                    del self._inflight_submits[token]
+                    self._staging_lifecycle.notify_all()
 
     def is_staging_room(self, room: int) -> bool:
         """Check if a room is registered for staging scatter."""
@@ -312,30 +433,43 @@ class DecodeStagingHandler:
         num_pages: int,
         writer_id: str,
     ) -> bool:
-        """Process a staging chunk arrival from any transport (NIXL RDMA notif or ZMQ CHUNK_READY).
+        """Fan in all writers, then submit or queue a complete chunk."""
+        submit_now = False
+        with self._staging_lifecycle:
+            # Read from the stash, not decode_req.kv_receiver: a concurrent
+            # teardown nulls the latter before unregister removes the room.
+            receiver = self._room_to_receiver.get(room)
+            room_token = self._room_tokens.get(room)
+            if receiver is None or room_token is None:
+                logger.warning(
+                    "Staging chunk arrived for unregistered room=%s chunk=%d, skipping",
+                    room,
+                    chunk_idx,
+                )
+                return False
+            room_counts = self._writer_counts.setdefault(room, {})
+            arrivals = room_counts.setdefault(chunk_idx, [])
+            arrivals.append((page_start, num_pages, writer_id))
+            num_writers = self.num_writers_for(receiver)
+            if len(arrivals) < num_writers:
+                return False
+            if self._defer_scatter:
+                self._pending_scatters.append(
+                    (room_token, room, chunk_idx, page_start, num_pages)
+                )
+            else:
+                submit_now = True
+            del room_counts[chunk_idx]
 
-        Accumulates writer arrivals and submits scatter once all writers for
-        this chunk have reported in. Returns True if scatter was submitted.
-        """
-        # Read from the stash, not decode_req.kv_receiver: a concurrent teardown
-        # nulls the latter before unregister removes the room.
-        receiver = self._room_to_receiver.get(room)
-        if receiver is None:
-            logger.warning(
-                "Staging chunk arrived for unregistered room=%s chunk=%d, skipping",
+        if submit_now:
+            self.submit_chunk_scatter(
                 room,
                 chunk_idx,
+                page_start,
+                num_pages,
+                room_token=room_token,
             )
-            return False
-        room_counts = self._writer_counts.setdefault(room, {})
-        arrivals = room_counts.setdefault(chunk_idx, [])
-        arrivals.append((page_start, num_pages, writer_id))
-        num_writers = self.num_writers_for(receiver)
-        if len(arrivals) >= num_writers:
-            self.submit_chunk_scatter(room, chunk_idx, page_start, num_pages)
-            del room_counts[chunk_idx]
-            return True
-        return False
+        return True
 
     def submit_last_scatter_async(self, room: int) -> bool:
         """Record all-ranks Success. Scatter is fully arrival-driven (every
@@ -358,7 +492,7 @@ class DecodeStagingHandler:
         return True
 
     # ------------------------------------------------------------------
-    # Event check + free: called from main thread (pop_transferred)
+    # Event check + free: called from main thread (move_transferred)
     # ------------------------------------------------------------------
 
     def is_done(self, decode_req: DecodeRequest) -> bool:
@@ -415,11 +549,9 @@ class DecodeStagingHandler:
         num_pages: int,
         decode_req: DecodeRequest,
         receiver,
+        stream=None,
     ) -> bool:
-        """Submit scatter kernels for a staging region to scatter_stream.
-
-        May be called from the decode_thread (background).
-        """
+        """Scatter on the supplied forward stream or the background stream."""
         from sglang.srt.disaggregation.common.staging_buffer import (
             scatter_staging_to_kv,
         )
@@ -431,10 +563,14 @@ class DecodeStagingHandler:
 
         self.device_module.set_device(self.gpu_id)
 
-        if self.staging_allocator._scatter_stream is None:
-            self.staging_allocator._scatter_stream = create_device_stream(self.device)
-
-        scatter_stream = self.staging_allocator._scatter_stream
+        if stream is None:
+            if self.staging_allocator._scatter_stream is None:
+                self.staging_allocator._scatter_stream = create_device_stream(
+                    self.device
+                )
+            scatter_stream = self.staging_allocator._scatter_stream
+        else:
+            scatter_stream = stream
         if decode_req._req_to_token_ready is not None:
             scatter_stream.wait_event(decode_req._req_to_token_ready)
 
@@ -467,6 +603,9 @@ class DecodeStagingHandler:
                 self.decode_tp,
                 dst_tp_rank,
                 self.total_kv_heads,
+                buffers_aligned_16=self.kv_buffer_info.get(
+                    STAGING_COPY_BUFFERS_ALIGNED_16_KEY, False
+                ),
             )
 
         return True
@@ -484,14 +623,14 @@ class DecodeStagingHandler:
     def _send_watermark(receiver, session_id: str, watermark) -> None:
         """Send one allocator watermark to a registered prefill session."""
         wm_round, wm_tail = watermark
-        wm_round_b = str(wm_round).encode("ascii")
-        wm_tail_b = str(wm_tail).encode("ascii")
-        sid_b = session_id.encode("ascii")
+        frames = receiver.encode_to_prefill(
+            Watermark(round=wm_round, tail=wm_tail, session_id=session_id)
+        )
         for bootstrap_info in receiver.bootstrap_infos:
             try:
                 sock, lock = receiver._connect_to_bootstrap_server(bootstrap_info)
                 with lock:
-                    sock.send_multipart([b"WATERMARK", wm_round_b, wm_tail_b, sid_b])
+                    sock.send_multipart(frames)
             except Exception:
                 pass
 
@@ -507,41 +646,31 @@ def is_watermark_ready(
     return prev_round < wm_round or (prev_round == wm_round and alloc_end <= wm_tail)
 
 
-def handle_watermark_msg(staging_ctx, msg_parts) -> None:
-    """Process a WATERMARK message and update remote watermark tracking."""
-    wm_round = int(msg_parts[1].decode("ascii"))
-    wm_tail = int(msg_parts[2].decode("ascii"))
-    wm_session = msg_parts[3].decode("ascii") if len(msg_parts) > 3 else ""
+def handle_watermark_msg(staging_ctx, watermark: Watermark) -> None:
+    """Update remote watermark tracking from a WATERMARK message."""
     with staging_ctx.watermark_cv:
-        prev = staging_ctx.remote_watermarks.get(wm_session, (0, 0))
-        if (wm_round, wm_tail) > prev:
-            staging_ctx.remote_watermarks[wm_session] = (
-                wm_round,
-                wm_tail,
+        prev = staging_ctx.remote_watermarks.get(watermark.session_id, (0, 0))
+        if (watermark.round, watermark.tail) > prev:
+            staging_ctx.remote_watermarks[watermark.session_id] = (
+                watermark.round,
+                watermark.tail,
             )
         staging_ctx.watermark_cv.notify_all()
 
 
-def handle_staging_rsp(msg_parts, transfer_infos: dict) -> None:
-    """Process a STAGING_RSP message and update transfer info with allocation."""
-    stg_room = int(msg_parts[1].decode("ascii"))
-    stg_chunk_idx = int(msg_parts[2].decode("ascii"))
-    stg_offset = int(msg_parts[3].decode("ascii"))
-    stg_round = int(msg_parts[4].decode("ascii"))
-    stg_end = int(msg_parts[5].decode("ascii"))
-    stg_session = msg_parts[6].decode("ascii")
-    room_infos = transfer_infos.get(stg_room, {})
-    tinfo = room_infos.get(stg_session)
+def handle_staging_rsp(rsp: StagingRsp, transfer_infos: dict) -> None:
+    """Update transfer info with a STAGING_RSP allocation."""
+    tinfo = transfer_infos.get(rsp.room, {}).get(rsp.session_id)
     if tinfo is not None:
         if tinfo.staging is None:
             tinfo.staging = StagingTransferInfo()
-        tinfo.staging.set_chunk(stg_chunk_idx, stg_offset, stg_round, stg_end)
+        tinfo.staging.set_chunk(rsp.chunk_idx, rsp.offset, rsp.round, rsp.end)
     else:
         logger.warning(
             "STAGING_RSP RECV but tinfo=None room=%s chunk=%d session=%s",
-            stg_room,
-            stg_chunk_idx,
-            stg_session,
+            rsp.room,
+            rsp.chunk_idx,
+            rsp.session_id,
         )
 
 
@@ -577,33 +706,6 @@ class StagingRegisterInfo:
     # Staging slots stay [all K, all V] after draft buffers alter kv_data_ptrs order;
     # older peers leave this empty and callers fall back to kv_layer_ids.
     slot_layer_ids: List[int] = dataclasses.field(default_factory=list)
-
-    @classmethod
-    def from_zmq_fields(
-        cls, msg: list, msg_start_offset: int, slot_ids_index: Optional[int] = None
-    ) -> Optional[StagingRegisterInfo]:
-        i = msg_start_offset
-        base_ptr = (
-            struct.unpack("Q", msg[i])[0] if len(msg) > i and len(msg[i]) == 8 else 0
-        )
-        total_size = (
-            int(msg[i + 1].decode("ascii"))
-            if len(msg) > i + 1 and len(msg[i + 1]) > 0
-            else 0
-        )
-        if base_ptr == 0 and total_size == 0:
-            return None
-        slot_layer_ids: List[int] = []
-        if (
-            slot_ids_index is not None
-            and len(msg) > slot_ids_index
-            and len(msg[slot_ids_index]) > 0
-        ):
-            raw = msg[slot_ids_index]
-            slot_layer_ids = list(struct.unpack(f"{len(raw) // 8}Q", raw))
-        return cls(
-            base_ptr=base_ptr, total_size=total_size, slot_layer_ids=slot_layer_ids
-        )
 
 
 class PrefillStagingStrategy:
@@ -790,12 +892,11 @@ def init_staging_allocator(register_fn, kv_args, *, device_type: str):
 
 
 def handle_staging_req(
-    msg,
+    req: StagingReq,
     staging_allocator,
     kv_args,
     attn_tp_size: int,
     prefill_attn_tp_size: int,
-    kv_buffer_tensors,
     room_receivers: dict,
     room_bootstrap: dict,
 ):
@@ -806,11 +907,11 @@ def handle_staging_req(
     """
     from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
 
-    room = int(msg[1].decode("ascii"))
-    chunk_idx = int(msg[2].decode("ascii"))
-    chunk_num_pages = int(msg[3].decode("ascii"))
-    session_id = msg[4].decode("ascii")
-    requester_pp_rank = int(msg[5].decode("ascii")) if len(msg) > 5 else None
+    room = req.room
+    chunk_idx = req.chunk_idx
+    chunk_num_pages = req.num_pages
+    session_id = req.session_id
+    requester_pp_rank = req.pp_rank
 
     if staging_allocator is None:
         logger.warning(
@@ -833,6 +934,14 @@ def handle_staging_req(
 
     if chunk_idx < len(infos) and infos[chunk_idx][0] >= 0:
         _, offset, rnd, end, _ = infos[chunk_idx]
+    elif (
+        chunk_idx < len(infos)
+        and infos[chunk_idx][1] == StagingAllocator.CHUNK_SCATTERED
+    ):
+        # Another prefill writer's request (sent on a separate socket) can land
+        # after this chunk already scattered; a fresh allocation would never be
+        # scattered and would pin the ring until the room times out.
+        return
     elif (
         chunk_idx < len(infos)
         and infos[chunk_idx][1] == StagingAllocator.ALLOC_OVERSIZED
@@ -892,23 +1001,23 @@ def handle_staging_req(
 
     bootstrap_infos = room_bootstrap.get(room)
     if bootstrap_infos:
+        frames = receiver.encode_to_prefill(
+            StagingRsp(
+                room=room,
+                chunk_idx=chunk_idx,
+                offset=offset,
+                round=rnd,
+                end=end,
+                session_id=session_id,
+            )
+        )
         for bi in bootstrap_infos:
             if requester_pp_rank is not None and bi["pp_rank"] != requester_pp_rank:
                 continue
             try:
                 sock, lock = receiver._connect_to_bootstrap_server(bi)
                 with lock:
-                    sock.send_multipart(
-                        [
-                            b"STAGING_RSP",
-                            str(room).encode("ascii"),
-                            str(chunk_idx).encode("ascii"),
-                            str(offset).encode("ascii"),
-                            str(rnd).encode("ascii"),
-                            str(end).encode("ascii"),
-                            session_id.encode("ascii"),
-                        ]
-                    )
+                    sock.send_multipart(frames)
             except Exception:
                 pass
 
@@ -918,18 +1027,33 @@ class StagingManagerMixin:
 
     Mixed into the managers whose decode thread receives STAGING_REQ messages
     (currently Mooncake and NIXL). Expects the concrete manager to provide
-    ``_staging_handler``, ``_staging_ctx``, ``kv_args``, ``attn_tp_size`` and
-    optionally ``kv_buffer_tensors``.
+    ``_staging_handler``, ``_staging_ctx``, ``kv_args`` and ``attn_tp_size``.
     """
+
+    def set_kv_buffer_tensors(
+        self,
+        k_buffers: list,
+        v_buffers: list,
+        page_size: int,
+        slot_layer_ids: Optional[List[int]] = None,
+    ):
+        # slot_layer_ids follows the staging slot order (every k_buffer, then
+        # every v_buffer), which is not kv_args.kv_layer_ids once a draft exists.
+        self.kv_buffer_tensors = build_staging_kv_buffer_info(
+            k_buffers=k_buffers,
+            v_buffers=v_buffers,
+            page_size=page_size,
+            slot_layer_ids=slot_layer_ids,
+        )
 
     def _is_watermark_ready(
         self, session_id: str, alloc_round: int, alloc_end: int
     ) -> bool:
         return is_watermark_ready(self._staging_ctx, session_id, alloc_round, alloc_end)
 
-    def _handle_staging_req(self, msg):
-        room = int(msg[1].decode("ascii"))
-        session_id = msg[4].decode("ascii")
+    def _handle_staging_req(self, req: StagingReq):
+        room = req.room
+        session_id = req.session_id
         handler = self._staging_handler
         assert handler is not None, (
             "STAGING_REQ received before staging handler initialized"
@@ -943,12 +1067,11 @@ class StagingManagerMixin:
             return
         prefill_tp = decode_req.kv_receiver.prefill_info.attn_tp_size
         handle_staging_req(
-            msg,
+            req,
             self._staging_ctx.allocator,
             self.kv_args,
             self.attn_tp_size,
             prefill_tp,
-            getattr(self, "kv_buffer_tensors", None),
             self._staging_ctx.room_receivers,
             self._staging_ctx.room_bootstrap,
         )
@@ -966,11 +1089,16 @@ def prefetch_staging_reqs(
     staging_requested: set,
     prefetch_sockets: dict,
     requester_pp_rank: Optional[int] = None,
+    upto_tokens: Optional[int] = None,
+    encode_request: Optional[Callable[..., List[bytes]]] = None,
 ) -> None:
     """Send STAGING_REQ for all chunks before the prefill forward starts.
 
     Called from the scheduler right after batch formation, so that decode
-    allocates staging during the GPU forward pass.
+    allocates staging during the GPU forward pass. With upto_tokens, only the
+    chunks covering the first upto_tokens tokens are requested: the decode ring
+    frees in FIFO order, so a long prefill that reserves all of its chunks up
+    front holds back every later transfer until its last chunk is written.
     """
     import zmq
 
@@ -987,6 +1115,11 @@ def prefetch_staging_reqs(
         if total_pages == 0:
             continue
         num_chunks = (total_pages + full_chunk_pages - 1) // full_chunk_pages
+        if upto_tokens is not None:
+            upto_pages = (upto_tokens + page_size - 1) // page_size
+            num_chunks = min(
+                num_chunks, (upto_pages + full_chunk_pages - 1) // full_chunk_pages
+            )
 
         for chunk_idx in range(num_chunks):
             stg_key = (room, chunk_idx, session_id)
@@ -1000,20 +1133,24 @@ def prefetch_staging_reqs(
                 na = NetworkAddress(tinfo.endpoint, tinfo.dst_port)
                 ep = na.to_tcp()
                 if ep not in prefetch_sockets:
-                    sock = zmq.Context().socket(zmq.PUSH)
+                    sock = zmq.Context.instance().socket(zmq.PUSH)
                     if na.is_ipv6:
                         sock.setsockopt(zmq.IPV6, 1)
                     sock.connect(ep)
                     prefetch_sockets[ep] = sock
-                request = [
-                    b"STAGING_REQ",
-                    str(room).encode("ascii"),
-                    str(chunk_idx).encode("ascii"),
-                    str(chunk_pages).encode("ascii"),
-                    session_id.encode("ascii"),
-                ]
-                if requester_pp_rank is not None:
-                    request.append(str(requester_pp_rank).encode("ascii"))
-                prefetch_sockets[ep].send_multipart(request)
+                request = StagingReq(
+                    room=room,
+                    chunk_idx=chunk_idx,
+                    num_pages=chunk_pages,
+                    session_id=session_id,
+                    pp_rank=requester_pp_rank,
+                )
+                prefetch_sockets[ep].send_multipart(
+                    legacy.encode(request)
+                    if encode_request is None
+                    else encode_request(
+                        request, host=tinfo.endpoint, port=tinfo.dst_port
+                    )
+                )
             except Exception:
                 staging_requested.discard(stg_key)

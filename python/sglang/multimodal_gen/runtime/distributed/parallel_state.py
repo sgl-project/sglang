@@ -19,8 +19,9 @@ It takes over the control of the distributed environment from PyTorch.
 The typical workflow is:
 
 - call `init_distributed_environment` to initialize the distributed environment.
-- call `initialize_model_parallel` or `ensure_model_parallel_initialized` to
- initialize the model parallel groups.
+- call `initialize_model_parallel` or
+ `maybe_init_distributed_environment_and_model_parallel` to initialize the
+ model parallel groups.
 
 - any code dealing with the distributed stuff
 
@@ -68,6 +69,9 @@ _REPLICA: GroupCoordinator | None = None
 _ENCODER_DP: GroupCoordinator | None = None
 _SRT_MOE_EP = None
 _VAE_DECODE: GroupCoordinator | None = None
+# the CFG ranks as one Ulysses group for stages that run without CFG; a view
+# over _CFG's communicators, built only when cfg > 1 and sp == 1
+_CFG_SP: SequenceParallelGroupCoordinator | None = None
 _DIT: ProcessGroup | None = None
 _VAE: ProcessGroup | None = None
 _VAE_DECODE_PARALLEL_AXES = "tp-sp-pp-cfg"
@@ -158,7 +162,7 @@ def _sync_srt_tp_group() -> None:
         and srt_parallel_state._MOE_TP is _TP
         and srt_parallel_state._MOE_EP is None
     ):
-        _SRT_MOE_EP = _init_srt_moe_ep_group()
+        _SRT_MOE_EP = _WORLD if _TP is _WORLD else _init_srt_moe_ep_group()
         srt_parallel_state._MOE_EP = _SRT_MOE_EP
     if srt_parallel_state._ATTN_TP is _TP:
         get_parallel().override_permanently(
@@ -199,7 +203,8 @@ def _clear_srt_tp_group() -> None:
     if srt_parallel_state._MOE_TP is _TP:
         srt_parallel_state._MOE_TP = None
     if _SRT_MOE_EP is not None:
-        _SRT_MOE_EP.destroy()
+        if _SRT_MOE_EP is not _WORLD:
+            _SRT_MOE_EP.destroy()
         if srt_parallel_state._MOE_EP is _SRT_MOE_EP:
             srt_parallel_state._MOE_EP = None
         _SRT_MOE_EP = None
@@ -271,7 +276,7 @@ def get_tp_group() -> GroupCoordinator:
 def init_distributed_environment(
     world_size: int = 1,
     rank: int = 0,
-    distributed_init_method: str = "env://",
+    distributed_init_method: str | None = "env://",
     local_rank: int = 0,
     backend: str | None = None,
     device_id: torch.device | None = None,
@@ -297,16 +302,21 @@ def init_distributed_environment(
         timeout,
     )
     if not torch.distributed.is_initialized():
-        assert distributed_init_method is not None, (
-            "distributed_init_method must be provided when initializing "
-            "distributed environment"
-        )
+        extra_args = {}
+        if distributed_init_method is None:
+            if world_size != 1 or rank != 0:
+                raise ValueError(
+                    "A multi-rank process group requires a rendezvous method"
+                )
+            # a standalone worker needs a process group, but has no peers to discover
+            extra_args["store"] = torch.distributed.HashStore()
 
-        extra_args = (
-            dict(device_id=device_id)
-            if current_platform.supports_distributed_device_id()
-            else {}
-        )
+        # Binding a CUDA device here eagerly creates the NCCL communicator. Let
+        # standalone workers initialize it on their first explicit CUDA collective.
+        if current_platform.supports_distributed_device_id() and (
+            distributed_init_method is not None or backend != "nccl"
+        ):
+            extra_args["device_id"] = device_id
 
         if timeout is not None:
             extra_args["timeout"] = datetime.timedelta(seconds=timeout)
@@ -378,6 +388,19 @@ def get_encoder_data_parallel_group() -> GroupCoordinator | None:
     if not model_parallel_is_initialized():
         return get_world_group()
     return None
+
+
+def _init_single_rank_model_parallel() -> None:
+    """Every parallel axis spans the same worker and borrows the world's groups."""
+    global _DP, _CFG, _PP, _SP, _TP, _REPLICA, _ENCODER_DP, _VAE_DECODE, _DIT
+    from .parallel_groups import PROCESS_GROUP
+
+    world = get_world_group()
+    assert _DP is None, "data parallel group is already initialized"
+    _DP = _CFG = _PP = _TP = _REPLICA = _ENCODER_DP = _VAE_DECODE = world
+    _DIT = PROCESS_GROUP.ULYSSES_PG = PROCESS_GROUP.RING_PG = world.device_group
+    _SP = SequenceParallelGroupCoordinator.over_group(world, world.device_group)
+    _sync_srt_tp_group()
 
 
 # xDiT
@@ -460,6 +483,14 @@ def initialize_model_parallel(
             f"data_parallel_degree ({data_parallel_size})"
         )
 
+    if (
+        world_size == dit_parallel_size == 1
+        and ulysses_degree == ring_degree == 1
+        and vae_parallel_size == 0
+    ):
+        _init_single_rank_model_parallel()
+        return
+
     rank_generator: RankGenerator = RankGenerator(
         tensor_parallel_degree,
         sequence_parallel_degree,
@@ -497,31 +528,18 @@ def initialize_model_parallel(
     global _SP
     assert _SP is None, "sequence parallel group is already initialized"
 
-    try:
-        from .parallel_groups import PROCESS_GROUP as _YC_PROCESS_GROUP
-        from .parallel_groups import (
-            set_seq_parallel_pg_by_sp_groups as _set_seq_parallel_pg_by_sp_groups,
-        )
-    except ImportError:
-        _set_seq_parallel_pg_by_sp_groups = None
+    from .parallel_groups import PROCESS_GROUP, set_seq_parallel_pg_by_sp_groups
 
-        class _DummyProcessGroup:
-            ULYSSES_PG = torch.distributed.group.WORLD
-            RING_PG = torch.distributed.group.WORLD
-
-        PROCESS_GROUP = _DummyProcessGroup()
-    else:
-        # Build SGLang Diffusion SP sub-groups based on the true SP groups. This is
-        # critical when TP>1, because SP groups may be strided in global ranks
-        # (e.g., tp-sp order).
-        sp_groups = rank_generator.get_ranks("sp")
-        _set_seq_parallel_pg_by_sp_groups(
-            sp_ulysses_degree=ulysses_degree,
-            sp_ring_degree=ring_degree,
-            rank=get_world_group().rank,
-            sp_groups=sp_groups,
-        )
-        PROCESS_GROUP = _YC_PROCESS_GROUP
+    # Build SGLang Diffusion SP sub-groups based on the true SP groups. This is
+    # critical when TP>1, because SP groups may be strided in global ranks
+    # (e.g., tp-sp order).
+    sp_groups = rank_generator.get_ranks("sp")
+    set_seq_parallel_pg_by_sp_groups(
+        sp_ulysses_degree=ulysses_degree,
+        sp_ring_degree=ring_degree,
+        rank=get_world_group().rank,
+        sp_groups=sp_groups,
+    )
 
     _SP = init_parallel_group_coordinator(
         group_ranks=rank_generator.get_ranks("sp"),
@@ -531,6 +549,11 @@ def initialize_model_parallel(
         ulysses_group=PROCESS_GROUP.ULYSSES_PG,
         ring_group=PROCESS_GROUP.RING_PG,
     )
+
+    global _CFG_SP
+    assert _CFG_SP is None, "CFG sequence parallel group is already initialized"
+    if classifier_free_guidance_degree > 1 and sequence_parallel_degree == 1:
+        _CFG_SP = SequenceParallelGroupCoordinator.over_group(_CFG, _SP.ring_group)
 
     global _TP
     assert _TP is None, "Tensor parallel group is already initialized"
@@ -614,6 +637,26 @@ def initialize_model_parallel(
     init_dit_group(dit_parallel_size, backend)
 
 
+def get_cfg_sequence_parallel_group() -> SequenceParallelGroupCoordinator | None:
+    return _CFG_SP
+
+
+@contextmanager
+def use_sequence_parallel_group(sp_group: SequenceParallelGroupCoordinator):
+    """Route every SP accessor in the scope to ``sp_group``.
+
+    Latent shards, RoPE offsets and the Ulysses all-to-alls all read the group
+    through these accessors, so a stage runs entirely on one topology.
+    """
+    global _SP
+    old_sp_group = _SP
+    _SP = sp_group
+    try:
+        yield
+    finally:
+        _SP = old_sp_group
+
+
 def get_sp_world_size() -> int:
     """Return world size for the sequence model parallel group."""
     return get_sp_group().world_size
@@ -651,8 +694,9 @@ def maybe_init_distributed_environment_and_model_parallel(
     ulysses_degree: int = 1,
     ring_degree: int = 1,
     dp_size: int = 1,
-    distributed_init_method: str = "env://",
+    distributed_init_method: str | None = "env://",
     dist_timeout: int | None = None,
+    pp_size: int = 1,
 ):
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
@@ -694,6 +738,7 @@ def maybe_init_distributed_environment_and_model_parallel(
         ulysses_degree=ulysses_degree,
         ring_degree=ring_degree,
         sequence_parallel_degree=sp_size,
+        pipeline_parallel_degree=pp_size,
     )
 
 
@@ -840,6 +885,11 @@ def get_ring_ctx() -> tuple[int, int]:
     return get_ring_parallel_world_size(), get_ring_parallel_rank()
 
 
+def get_pp_group() -> GroupCoordinator:
+    assert _PP is not None, "pipeline model parallel group is not initialized"
+    return _PP
+
+
 # CFG
 def get_cfg_group() -> GroupCoordinator:
     assert _CFG is not None, (
@@ -905,16 +955,30 @@ def init_vae_group(
 def destroy_model_parallel() -> None:
     """Set the groups to none and destroy them."""
     global _TP, _SP, _DP, _CFG, _PP, _VAE_DECODE, _DIT, _VAE, _REPLICA, _ENCODER_DP
+    global _CFG_SP
 
     _clear_srt_tp_group()
     # The IPC transport keeps CUDA mappings associated with the current
     # Ulysses group. Drop them before tearing down the process groups.
+    from .device_communicators.flashinfer_ulysses import close_all
     from .device_communicators.ipc_a2a import IPC_A2A
     from .device_communicators.ipc_a2a_multi import IPC_A2A_MULTI
     from .parallel_groups import PROCESS_GROUP
 
+    close_all()
     IPC_A2A.reset()
     IPC_A2A_MULTI.reset()
+    import sys
+
+    prepared_sage = sys.modules.get(
+        "sglang.multimodal_gen.runtime.distributed.sage_ulysses"
+    )
+    if prepared_sage is not None:
+        prepared_sage.shutdown_prepared_sage_ulysses()
+
+    if _WORLD is not None and _TP is _WORLD:
+        # The standalone topology owns no model-parallel process groups.
+        _SP = _DIT = PROCESS_GROUP.ULYSSES_PG = PROCESS_GROUP.RING_PG = None
 
     destroyed_groups = []
     for group in (
@@ -959,3 +1023,5 @@ def destroy_model_parallel() -> None:
     _TP, _SP, _DP, _CFG, _PP, _VAE_DECODE, _DIT, _VAE, _REPLICA, _ENCODER_DP = (
         None,
     ) * 10
+    # a view over _CFG's communicators, released with it
+    _CFG_SP = None

@@ -26,6 +26,8 @@ from sglang.srt.layers.attention.graph_utils import (
     _zero_padded_tokens,
     allocate_attention_outputs,
     attention_input_scope,
+    attention_output_tokens,
+    attention_query_tokens,
     padded_extend_real_tokens,
 )
 from sglang.srt.model_executor.forward_context import (
@@ -74,8 +76,22 @@ class RadixAttention(nn.Module):
         use_irope: bool = False,
         prefix: str = "",
         use_prefill_attention_wrapper: bool = True,
+        graph_layer_id: Optional[int] = None,
+        out_dtype: Optional[torch.dtype] = None,
+        num_splits: Optional[int] = None,
+        pack_gqa: Optional[bool] = None,
+        window_anchor_at_start: bool = False,
+        strided_lse: bool = False,
+        rotary_emb: Optional[nn.Module] = None,
+        allow_fused_kv_store: bool = True,
+        rope_output_dtype: Optional[torch.dtype] = None,
     ):
         super().__init__()
+        self.set_rope(
+            rotary_emb,
+            allow_fused_kv_store=allow_fused_kv_store,
+            rope_output_dtype=rope_output_dtype,
+        )
         self.tp_q_head_num = num_heads
         self.tp_k_head_num = num_kv_heads
         self.tp_v_head_num = num_kv_heads
@@ -83,7 +99,13 @@ class RadixAttention(nn.Module):
         self.qk_head_dim = head_dim
         self.v_head_dim = v_head_dim if v_head_dim != -1 else head_dim
         self.scaling = scaling
+        self.out_dtype = out_dtype
+        self.num_splits = num_splits
+        self.pack_gqa = pack_gqa
+        self.window_anchor_at_start = window_anchor_at_start
+        self.strided_lse = strided_lse
         self.layer_id = layer_id
+        self._graph_layer_id = graph_layer_id
         self.logit_cap = logit_cap
         self.sliding_window_size = sliding_window_size or -1
         self.is_cross_attention = is_cross_attention
@@ -109,6 +131,28 @@ class RadixAttention(nn.Module):
         self.logit_capping_method = logit_capping_method
         self.xai_temperature_len = -1
 
+    def set_rope(
+        self,
+        rotary_emb: Optional[nn.Module],
+        *,
+        allow_fused_kv_store: bool = True,
+        rope_output_dtype: Optional[torch.dtype] = None,
+    ) -> None:
+        """The RoPE forward() applies to q and k when given positions.
+
+        allow_fused_kv_store=False keeps the K/V store out of the RoPE kernel;
+        rope_output_dtype casts q and k after RoPE.
+        """
+        # Unregistered: the model owns the RoPE module and its state_dict entries.
+        object.__setattr__(self, "rotary_emb", rotary_emb)
+        self.allow_fused_kv_store = allow_fused_kv_store
+        self.rope_output_dtype = rope_output_dtype
+
+    @property
+    def graph_layer_id(self) -> int:
+        # Shared KV cache does not make two decoder layers the same graph layer.
+        return self.layer_id if self._graph_layer_id is None else self._graph_layer_id
+
     def forward(
         self,
         q,
@@ -117,8 +161,35 @@ class RadixAttention(nn.Module):
         forward_batch: ForwardBatch,
         save_kv_cache: bool = True,
         key_value_num_tokens: Optional[int] = None,
+        positions: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        if positions is not None:
+            # Deferred: the fused-store module imports quantization, which imports this one.
+            from sglang.srt.layers.attention.fused_set_kv_buffer import (
+                create_fused_set_kv_buffer_arg,
+                enable_fused_set_kv_buffer,
+            )
+
+            if (
+                self.allow_fused_kv_store
+                and self.rotary_emb.can_fuse_kv_store(self.head_dim)
+                and enable_fused_set_kv_buffer(forward_batch)
+            ):
+                q, k = self.rotary_emb(
+                    positions,
+                    q,
+                    k,
+                    fused_set_kv_buffer_arg=create_fused_set_kv_buffer_arg(
+                        v, self, forward_batch
+                    ),
+                )
+                save_kv_cache = False
+            else:
+                q, k = self.rotary_emb(positions, q, k)
+            if self.rope_output_dtype is not None:
+                q = q.to(self.rope_output_dtype)
+                k = k.to(self.rope_output_dtype)
         if k is not None:
             assert v is not None
             k = k.view(
@@ -137,11 +208,23 @@ class RadixAttention(nn.Module):
             and (breakable_cg or full_cg)
         )
         if use_eager_attention:
-            is_sparse = kwargs.get("idx_q") is not None
-            output, idx_output = allocate_attention_outputs(
-                self, q, v, kwargs.get("idx_q")
+            # `head_cls` identifies DASH: its 2D router inputs return one
+            # tensor, unlike MiniMax-M3's 3D dual-output path.
+            is_sparse = (
+                kwargs.get("idx_q") is not None and kwargs.get("head_cls") is None
             )
-            lse = self._eager_attention(
+            output, idx_output = allocate_attention_outputs(
+                self, q, v, kwargs.get("idx_q") if is_sparse else None
+            )
+            return_lse = not is_sparse and bool(
+                kwargs.get("return_lse") or forward_batch.mha_return_lse
+            )
+            lse = (
+                q.new_empty((q.shape[0], self.tp_q_head_num), dtype=torch.float32)
+                if return_lse
+                else None
+            )
+            self._eager_attention(
                 q,
                 k,
                 v,
@@ -149,14 +232,15 @@ class RadixAttention(nn.Module):
                 save_kv_cache,
                 key_value_num_tokens,
                 idx_output,
+                lse,
                 **kwargs,
             )
             if is_sparse:
                 return idx_output, output
-            if kwargs.get("return_lse") or forward_batch.mha_return_lse:
+            if return_lse:
                 return output.view(-1, self.tp_q_head_num, self.v_head_dim), lse
             return output
-        real_num_tokens = padded_extend_real_tokens(q, forward_batch)
+        real_num_tokens = padded_extend_real_tokens(q.shape[0], forward_batch)
         if real_num_tokens is not None:
             return _attention_on_real_rows(
                 self,
@@ -183,24 +267,28 @@ class RadixAttention(nn.Module):
         save_kv_cache: bool = True,
         key_value_num_tokens: Optional[int] = None,
         idx_output=None,
+        lse_output=None,
         **kwargs,
-    ):
+    ) -> None:
         """Run real tokens, retaining padded outputs for the next graph segment."""
         forward_batch = get_forward_batch()
-        rows = output.shape[0]
         n = forward_batch.global_num_token_non_padded_cpu
         kv_n = n if key_value_num_tokens is None else key_value_num_tokens
+        cache_n = n
+        n = attention_query_tokens(forward_batch, n)
         return_lse = bool(kwargs.get("return_lse") or forward_batch.mha_return_lse)
-        lse = None
+        if not return_lse:
+            # A buffer from a capture that wanted an LSE keeps what it holds.
+            lse_output = None
         if n == 0:
             output.zero_()
             if idx_output is not None:
                 idx_output.zero_()
-            if return_lse:
-                lse = q.new_zeros((rows, q.shape[1]), dtype=torch.float32)
+            if lse_output is not None:
+                lse_output.zero_()
         else:
             with attention_input_scope(
-                forward_batch, output, n, kv_n, kwargs
+                forward_batch, output, n, kv_n, kwargs, cache_tokens=cache_n
             ) as kwargs:
                 result = get_attn_backend().forward(
                     q[:n],
@@ -220,11 +308,10 @@ class RadixAttention(nn.Module):
             if result.data_ptr() != output.data_ptr():
                 output[:n].view(result.shape).copy_(result)
             raw = get_prefill_raw_num_tokens()
+            raw = attention_output_tokens(forward_batch, raw)
             _zero_padded_tokens(output, raw)
             if idx_output is not None:
                 _zero_padded_tokens(idx_output, raw)
-            if lse is not None and lse.shape[0] != rows:
-                padded = lse.new_zeros((rows, *lse.shape[1:]))
-                padded[:n].copy_(lse)
-                lse = padded
-        return lse
+            if lse_output is not None:
+                lse_output[: lse.shape[0]].copy_(lse)
+                lse_output[lse.shape[0] :].zero_()

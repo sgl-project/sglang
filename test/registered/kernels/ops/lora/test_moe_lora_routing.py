@@ -6,12 +6,13 @@ from collections import defaultdict
 import torch
 
 from sglang.kernels.ops.lora.common import routing as routing_module
+from sglang.kernels.ops.lora.common.lora_a import grouped_lora_a
 from sglang.kernels.ops.lora.common.routing import build_route
 from sglang.srt.lora.workspace import LoraWorkspace
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 def _tensors(route):
@@ -24,6 +25,43 @@ class TestMoeLoraRouting(CustomTestCase):
         if not torch.cuda.is_available():
             raise unittest.SkipTest("CUDA required")
         cls.device = torch.device("cuda", torch.cuda.current_device())
+
+    def test_mapped_lora_a_preserves_sentinel_row(self):
+        """A dropped mapped row must leave the preceding storage row intact."""
+        slots = torch.zeros(2, dtype=torch.int32, device=self.device)
+        route = build_route(slots, max_loras=1, block_size=16)
+        row_map = torch.tensor([-1, 1], dtype=torch.int32, device=self.device)
+        x = torch.ones((2, 64), dtype=torch.bfloat16, device=self.device)
+        weight = x.new_ones((1, 16, 64))
+        storage = x.new_full((3, 16), -7)
+        out = storage[1:].unsqueeze(0)
+        expected = storage.clone()
+        expected[2].fill_(64)
+        partial = torch.empty((2, 2, 16), dtype=torch.float32, device=self.device)
+        counters = torch.zeros_like(route.block_bucket_ids)
+
+        for split_k in (1, 2):
+            with self.subTest(split_k=split_k):
+                storage.fill_(-7)
+                grouped_lora_a(
+                    x,
+                    weight,
+                    out,
+                    route,
+                    config={
+                        "BLOCK_SIZE_N": 16,
+                        "BLOCK_SIZE_K": 32,
+                        "GROUP_SIZE_M": 1,
+                        "SPLIT_K": split_k,
+                        "num_warps": 4,
+                        "num_stages": 2,
+                    },
+                    pair_to_row=row_map,
+                    place_rows=True,
+                    partial=partial,
+                    counters=counters,
+                )
+                torch.testing.assert_close(storage, expected, rtol=0, atol=0)
 
     @staticmethod
     def _inputs(rows, width, groups_per_slot, max_loras, dtype, shift=0):
@@ -251,6 +289,68 @@ class TestMoeLoraRouting(CustomTestCase):
                 self._assert_layout(result, expected, block_size, sentinel_last=True)
             for count in counts:
                 self.assertEqual(torch.count_nonzero(count).item(), 0)
+
+    def test_full_width_route_domains_across_builders_and_graph_replay(self):
+        """Wide signed IDs retain their validity through every aligned route builder."""
+        wide = 2**40
+        base_slots = torch.tensor([0, -wide, wide, 1, 0, 0, 1], dtype=torch.int64)
+        base_groups = torch.tensor(
+            [
+                [0, 1],
+                [0, 1],
+                [0, 1],
+                [-wide, wide],
+                [2**31, -1],
+                [torch.iinfo(torch.int64).min, torch.iinfo(torch.int64).max],
+                [2, 3],
+            ],
+            dtype=torch.int64,
+        )
+        for groups_per_slot in (1, 4):
+            for builder, repeats in (("small", 1), ("jit", 64), ("large", 1)):
+                with self.subTest(groups_per_slot=groups_per_slot, builder=builder):
+                    host_slots = base_slots.repeat(repeats)
+                    host_groups = base_groups.repeat(repeats, 1)
+                    slots = host_slots.to(self.device)
+                    groups = host_groups.to(self.device)
+                    workspace = LoraWorkspace()
+                    workspace.begin_forward(graph_mode=True)
+                    capacity = 256 if builder == "large" else None
+
+                    def build():
+                        return _tensors(
+                            build_route(
+                                slots,
+                                group_ids=groups,
+                                groups_per_slot=groups_per_slot,
+                                max_loras=2,
+                                block_size=16,
+                                workspace=workspace,
+                                tensor_prefix=f"fullwidth:{builder}",
+                                capacity=capacity,
+                            )
+                        )
+
+                    graph, result = self._capture(build)
+                    for state in ("initial", "inactive", "recovery"):
+                        next_slots = host_slots.clone()
+                        next_groups = host_groups.clone()
+                        if state == "inactive":
+                            next_slots.fill_(-wide)
+                            next_groups.fill_(-wide)
+                        slots.copy_(next_slots)
+                        groups.copy_(next_groups)
+                        for tensor in result:
+                            tensor.fill_(-7)
+                        graph.replay()
+                        expected = self._expected(
+                            next_slots, next_groups, groups_per_slot, 2
+                        )
+                        self._assert_layout(
+                            result, expected, 16, sentinel_last=builder == "large"
+                        )
+                        self.assertEqual(slots.cpu().tolist(), next_slots.tolist())
+                        self.assertEqual(groups.cpu().tolist(), next_groups.tolist())
 
     def test_parallel_workspace_joins_reused_graph_regions(self):
         workspace = LoraWorkspace()

@@ -3,15 +3,19 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
+from sglang.multimodal_gen.configs.models.dits.sana import SanaConfig
 from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
     SanaVideoPipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.sana_video import SanaVideoSamplingParams
 from sglang.multimodal_gen.registry import get_model_info
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.models.dits.sana import SanaTransformer2DModel
 from sglang.multimodal_gen.runtime.models.dits.sana_video import (
     GLUMBTempConv,
     SanaVideoModulatedNorm,
     SanaVideoRotaryPosEmbed,
+    _positive_and_rotated_qk,
     apply_interleaved_rotary_emb,
     apply_interleaved_rotary_emb_pair,
 )
@@ -21,6 +25,10 @@ from sglang.multimodal_gen.runtime.pipelines.sana_video import (
 from sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation import (
     LatentPreparationStage,
 )
+from sglang.multimodal_gen.test.unit.host_sync_guard import RecordOps
+
+# the DiT's fused kernels need a GPU on a GPU platform; elsewhere run on the CPU
+_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def test_sana_video_registry_resolution(monkeypatch):
@@ -75,6 +83,21 @@ def test_select_sana_video_prompt_window_keeps_first_and_tail_tokens():
     selected = select_sana_video_prompt_window(tensor, max_sequence_length=4)
 
     assert selected.flatten().tolist() == [0, 7, 8, 9]
+
+
+def test_positive_and_rotated_qk_preserves_strided_cpu_and_gradients():
+    base = torch.randn(2, 7, 6, 12, requires_grad=True)
+    query, key = base[:, :, ::2], base[:, :, 1::2]
+    cos = torch.randn(1, 7, 1, 12, dtype=torch.float64)
+    sin = torch.randn_like(cos)
+    actual = _positive_and_rotated_qk(query, key, cos, sin)
+    positive = (F.relu(query), F.relu(key))
+    expected = (*positive, *apply_interleaved_rotary_emb_pair(*positive, cos, sin))
+    for observed, reference in zip(actual, expected, strict=True):
+        assert torch.equal(observed, reference)
+    observed_grad = torch.autograd.grad(sum(t.sum() for t in actual), base)[0]
+    expected_grad = torch.autograd.grad(sum(t.sum() for t in expected), base)[0]
+    assert torch.equal(observed_grad, expected_grad)
 
 
 def test_sana_video_rotary_embeddings_follow_video_token_order():
@@ -146,3 +169,40 @@ def test_sana_video_modulated_norm_shared_fast_path_preserves_reference():
     expected = module.norm(hidden_states) * (1 + scale) + shift
 
     assert torch.equal(actual, expected)
+
+
+@torch.no_grad()
+def test_sana_prompt_mask_is_cast_once_per_forward(single_process_model_parallel):
+    """SANA is launch-bound in eager mode: the int64 prompt mask is cast to
+    bool once per forward instead of once in every block's cross-attention."""
+    config = SanaConfig()
+    for key, value in dict(
+        in_channels=4,
+        out_channels=4,
+        num_layers=3,
+        attention_head_dim=8,
+        num_attention_heads=2,
+        num_cross_attention_heads=2,
+        cross_attention_head_dim=8,
+        cross_attention_dim=16,
+        caption_channels=12,
+    ).items():
+        setattr(config.arch_config, key, value)
+    model = SanaTransformer2DModel(config, {})
+    generator = torch.Generator().manual_seed(0)
+    for param in model.parameters():
+        param.copy_(0.2 * torch.randn(param.shape, generator=generator))
+    model.to(_DEVICE)
+    inputs = dict(
+        hidden_states=torch.randn(1, 4, 4, 4, generator=generator),
+        encoder_hidden_states=torch.randn(1, 5, 12, generator=generator),
+        timestep=torch.tensor([500.0]),
+    )
+    inputs = {key: value.to(_DEVICE) for key, value in inputs.items()}
+    mask = torch.tensor([[1, 1, 1, 0, 0]], device=_DEVICE)
+    with set_forward_context(current_timestep=0, attn_metadata=None):
+        with RecordOps() as ops:
+            out = model(**inputs, encoder_attention_mask=mask)
+        reference = model(**inputs, encoder_attention_mask=mask.bool())
+    assert ops.casts(torch.bool) == 1
+    torch.testing.assert_close(out, reference, atol=0, rtol=0)

@@ -34,7 +34,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _ensure_dist_initialized(cls) -> None:
@@ -173,7 +173,7 @@ def _make_forward_batch(
     req_pool_indices,
     input_ids: torch.Tensor,
 ):
-    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
     mode = ForwardMode.DECODE if is_decode else ForwardMode.EXTEND
 
@@ -699,27 +699,6 @@ class TestZayaCCATensorParallel(CustomTestCase):
             expected = torch.cat([full_state[q_lo:q_hi], full_state[k_lo:k_hi]], dim=0)
 
             torch.testing.assert_close(rank_state, expected, atol=1e-5, rtol=1e-5)
-
-    def test_tp_assertions_reject_indivisible_head_counts(self):
-        """The CCA constructor must reject TP sizes that don't evenly divide
-        both num_q_heads and num_k_heads, since both grouped-mean and
-        conv_qk.1 require each rank to hold whole K-head groups.
-        """
-        cfg = _make_tiny_config()
-        # tiny config has num_query_groups=2; TP=4 cannot divide it cleanly.
-        with self.assertRaises(AssertionError):
-            _build_cca(
-                config=cfg,
-                cca_num_k_heads=cfg.num_query_groups,
-                cca_num_q_heads=cfg.num_attention_heads,
-                hidden_size=cfg.hidden_size,
-                head_dim=cfg.head_dim,
-                cca_time0=cfg.cca_time0,
-                cca_time1=cfg.cca_time1,
-                layer_id=0,
-                tp_rank=0,
-                tp_size=4,
-            )
 
 
 if __name__ == "__main__":

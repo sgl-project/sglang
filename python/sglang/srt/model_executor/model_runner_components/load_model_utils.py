@@ -27,6 +27,7 @@ from sglang.srt.debug_utils.tensor_dump_forward_hook import (
     register_forward_hook_for_model,
 )
 from sglang.srt.distributed.parallel_state import monkey_patch_vllm_parallel_state
+from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_loader.loader import get_model_loader
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -39,8 +40,9 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_spec,
 )
-from sglang.srt.utils.common import is_npu
+from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
 
 if TYPE_CHECKING:
@@ -54,6 +56,48 @@ _is_npu = is_npu()
 
 
 UNBALANCED_MODEL_LOADING_TIMEOUT_S = 480  # leave more time for post data processing
+
+
+def reserve_rope_cache_for_long_sequences(model, model_config):
+    """Pre-expand RoPE cache for long sequences and speculative decoding.
+
+    Runs inside `ModelRunner`, past publish, so the three config inputs come
+    from the bags: the context length and the two speculative counts are
+    resolution's answers.
+    """
+    from sglang.srt.environ import envs
+
+    SAFETY_FACTOR = envs.SGLANG_SPEC_EXPANSION_SAFETY_FACTOR.get()
+    MARGIN = envs.SGLANG_ROPE_CACHE_SAFETY_MARGIN.get()
+    ALIGN = envs.SGLANG_ROPE_CACHE_ALIGN.get()
+
+    # 1) Estimate base context upper bound
+    base_ctx = (
+        get_model().context_length
+        or getattr(model_config, "context_len", None)
+        or getattr(model_config.hf_text_config, "max_position_embeddings", None)
+        or 2048
+    )
+
+    # 2) Speculative decoding expansion
+    steps = int(get_spec().speculative_num_steps or 0)
+    draft = int(get_spec().speculative_num_draft_tokens or 0)
+    reserve = base_ctx + steps * draft * SAFETY_FACTOR + MARGIN
+
+    # 3) Align to reduce reallocation frequency
+    reserve = (reserve + ALIGN - 1) // ALIGN * ALIGN
+
+    # Recursively expand all RoPE layers
+    def reserve_rope_cache_recursive(module):
+        for child in module.children():
+            if hasattr(child, "_ensure_cos_sin_cache_length") and hasattr(
+                child, "cos_sin_cache"
+            ):
+                child._ensure_cos_sin_cache_length(reserve - 1)
+            else:
+                reserve_rope_cache_recursive(child)
+
+    reserve_rope_cache_recursive(model)
 
 
 def maybe_precompile_model_kernels_after_loading(model, device: str) -> None:
@@ -77,8 +121,16 @@ class LoadedModel(msgspec.Struct, frozen=True, kw_only=True):
     startup_weight_load: Any | None = None
 
 
+def legacy_gpu_dtype(device: str) -> torch.dtype | None:
+    """float16 on a CUDA device below sm80, which lacks bfloat16; None where the
+    model keeps its configured dtype."""
+    if device == "cuda" and torch.cuda.get_device_capability()[0] < 8:
+        return torch.float16
+    return None
+
+
 def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
-    if torch.cuda.get_device_capability()[0] < 8:
+    if legacy_gpu_dtype("cuda") is not None:
         logger.info(
             "Compute capability below sm80. Use float16 due to lack of bfloat16 support."
         )
@@ -116,14 +168,39 @@ def maybe_trigger_remote_instance_nccl_send_group(
             t.start()
 
 
-def load_kv_cache_scales(*, model, kv_cache_dtype: str) -> None:
+def _kv_cache_scales_to_tensors(model, device: str) -> None:
+    """The models' ``load_kv_cache_scales`` assign float scales, while attention
+    backends read a device tensor plus its host copy, the way
+    ``BaseKVCacheMethod`` stores checkpoint scales."""
+    for module in model.modules():
+        if not isinstance(module, RadixAttention):
+            continue
+        for name in ("k_scale", "v_scale"):
+            scale = getattr(module, name)
+            if isinstance(scale, float):
+                setattr(module, f"{name}_float", scale)
+                setattr(
+                    module,
+                    name,
+                    torch.tensor(scale, dtype=torch.float32, device=device),
+                )
+
+
+def load_kv_cache_scales(*, model, kv_cache_dtype: str, device: str) -> None:
     """``kv_cache_dtype`` is the caller's resolved value. Required rather than
     defaulted: a fallback to ``server_args`` would be a hidden global read for
     any future caller that forgets to pass one."""
+    quant_config = getattr(model, "quant_config", None)
+    if _is_npu and quant_config is not None and quant_config.get_name() == "modelslim":
+        # This helper loads a separate --quantization-param-path calibration file.
+        # ModelSlim loads KV scales from the checkpoint with model weights.
+        return
+
     if kv_cache_dtype == "fp8_e4m3":
         if get_model().quantization_param_path is not None:
             if callable(getattr(model, "load_kv_cache_scales", None)):
                 model.load_kv_cache_scales(get_model().quantization_param_path)
+                _kv_cache_scales_to_tensors(model, device)
                 logger.info(
                     "Loaded KV cache scaling factors from %s",
                     get_model().quantization_param_path,
@@ -155,6 +232,28 @@ def resolve_sliding_window_size(model, model_config: ModelConfig) -> int | None:
             f"Setting sliding_window_size to be attention_chunk_size: {sliding_window_size}"
         )
     return sliding_window_size
+
+
+def resolve_sliding_layer_window_size(
+    model_cls, model_config: ModelConfig
+) -> int | None:
+    """`resolve_sliding_window_size` from the config alone, before the model is
+    built; a class with ``get_attention_sliding_window_size`` must state
+    ``sliding_layer_window_size(config)``, returning the same value."""
+    if hasattr(model_cls, "get_attention_sliding_window_size"):
+        rule = getattr(model_cls, "sliding_layer_window_size", None)
+        if rule is None:
+            raise ValueError(
+                f"{model_cls.__name__} resolves its attention window only once "
+                "built; state it from the config as `sliding_layer_window_size` "
+                "so storage for its window layers can be placed before it loads"
+            )
+        return rule(model_config.hf_config)
+    if model_config.is_hybrid_swa and model_config.sliding_window_size is not None:
+        return model_config.sliding_window_size
+    if model_config.attention_chunk_size is not None:
+        return model_config.attention_chunk_size
+    return None
 
 
 def report_online_quantization(*, model) -> None:
@@ -197,6 +296,30 @@ def maybe_register_debug_tensor_dump_hook(
         )
 
 
+def _model_selection_load_fields(load_format: str | None) -> dict[str, Any]:
+    from sglang.srt.configs.modelopt_config import ModelOptConfig
+
+    return dict(
+        load_format=load_format or get_model().load_format,
+        download_dir=get_model().download_dir,
+        model_loader_extra_config=get_model().model_loader_extra_config,
+        remote_instance_weight_loader_backend=get_model().remote_instance_weight_loader_backend,
+        modelopt_config=ModelOptConfig(
+            quant=get_model().modelopt_quant,
+            checkpoint_restore_path=get_model().modelopt_checkpoint_restore_path,
+            checkpoint_save_path=get_model().modelopt_checkpoint_save_path,
+            export_path=get_model().modelopt_export_path,
+            quantize_and_serve=get_model().quantize_and_serve,
+        ),
+    )
+
+
+def build_model_selection_load_config(load_format: str | None) -> LoadConfig:
+    """The load settings that decide which loader builds a model and the quant
+    config it builds it with, available before any runner exists."""
+    return LoadConfig(**_model_selection_load_fields(load_format))
+
+
 def build_load_config(
     *,
     server_args: ServerArgs,
@@ -207,36 +330,24 @@ def build_load_config(
     draft_model_idx: int | None,
     weight_cache_mode: str,
     weight_cache_socket: str | None,
+    weight_cache_transport: str = "auto",
     load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
 ) -> LoadConfig:
-    from sglang.srt.configs.modelopt_config import ModelOptConfig
-
-    modelopt_config = ModelOptConfig(
-        quant=get_model().modelopt_quant,
-        checkpoint_restore_path=get_model().modelopt_checkpoint_restore_path,
-        checkpoint_save_path=get_model().modelopt_checkpoint_save_path,
-        export_path=get_model().modelopt_export_path,
-        quantize_and_serve=get_model().quantize_and_serve,
-    )
-
     return LoadConfig(
-        load_format=load_format or get_model().load_format,
-        download_dir=get_model().download_dir,
-        model_loader_extra_config=get_model().model_loader_extra_config,
+        **_model_selection_load_fields(load_format),
         tp_rank=tp_rank,
         remote_instance_weight_loader_seed_instance_ip=get_model().remote_instance_weight_loader_seed_instance_ip,
         remote_instance_weight_loader_seed_instance_service_port=get_model().remote_instance_weight_loader_seed_instance_service_port,
         remote_instance_weight_loader_send_weights_group_ports=get_model().remote_instance_weight_loader_send_weights_group_ports,
-        remote_instance_weight_loader_backend=get_model().remote_instance_weight_loader_backend,
         remote_instance_weight_loader_transfer_engine=remote_instance_weight_transporter_engine,
         remote_instance_weight_loader_transfer_engine_session_id=remote_instance_weight_transporter_session_id,
         modelexpress_url=modelexpress_url_of(server_args),
         modelexpress_transport=modelexpress_transport_of(server_args),
-        modelopt_config=modelopt_config,
         rl_quant_profile=get_model().rl_quant_profile,
         draft_model_idx=draft_model_idx,
         weight_cache_mode=weight_cache_mode,
         weight_cache_socket=weight_cache_socket,
+        weight_cache_transport=weight_cache_transport,
         load_group=load_group,
     )
 
@@ -290,7 +401,7 @@ def load_model_with_memory_saver(
                     get_exec().offload.ple_offload_dir
                 )
             else:
-                from sglang.srt.models.qwen4_exp_ple_table import (
+                from sglang.srt.layers.ple_host_table import (
                     check_file_backend_supported,
                     default_ple_table_dir,
                 )

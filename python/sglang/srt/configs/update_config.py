@@ -340,6 +340,7 @@ def adjust_config_with_unaligned_cpu_tp(
             "llama4_vision_model",
             "num_attention_heads",
         ],
+        [model_config.hf_config, "vision_config", "pixtral", "num_attention_heads"],
     ]
     if hasattr(model_config.hf_config, "thinker_config"):
         multimodal_config.append(
@@ -411,5 +412,13 @@ def adjust_config_with_unaligned_cpu_tp(
                         "projector_input_dim",
                         pad_vocab_size(proj_inp_dim, tp_size),
                     )
+
+    if model_config.hf_config.model_type == "glm_ocr":
+        vision_config = model_config.hf_config.vision_config
+        model_config.hf_config.vision_config = update_intermediate_size(
+            vision_config,
+            "intermediate_size",
+            intermediate_padding_size,
+        )
 
     return model_config
