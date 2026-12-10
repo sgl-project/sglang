@@ -127,6 +127,16 @@ class Spec(msgspec.Struct):
         "Use block verification for EAGLE/EAGLE3/NEXTN (requires topk=1) or for "
         "sampled DFLASH/DSPARK drafts, on CUDA or ROCm.",
     ] = False
+    speculative_multi_cta_top_p: A[
+        bool,
+        "Sampled EAGLE/EAGLE3/NEXTN verify on CUDA: split the deterministic AIR "
+        "top-p renorm's apply step over many CTAs per row, with bit-identical "
+        "outputs. Takes effect where the verify uses deterministic top-p (more "
+        "than one rank samples the batch, or --enable-deterministic-inference) "
+        "on fp32 rows of at least 2048 entries. Off by default: faster on GB300 at "
+        "vocabularies of 128k+ entries, but can be slower at small vocabularies with "
+        "many verify rows.",
+    ] = False
     speculative_token_map: A[
         Optional[str],
         "The path of the draft model's small vocab table.",
