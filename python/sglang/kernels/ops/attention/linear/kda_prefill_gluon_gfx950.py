@@ -71,7 +71,7 @@ import torch
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
-from sglang.srt.layers.gfx950._triton_compat import compile_ahead, cumsum
+from sglang.kernels.jit.utils.gluon_gfx950.triton_compat import compile_ahead, cumsum
 
 _CHUNK_SIZE = 64
 _SUBCHUNK_SIZE = 16

@@ -58,8 +58,8 @@ import torch
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
-from sglang.srt.layers.gfx950._triton_compat import compile_ahead, cumsum
-from sglang.srt.layers.gfx950.kda_prefill import (
+from sglang.kernels.jit.utils.gluon_gfx950.triton_compat import compile_ahead, cumsum
+from sglang.kernels.ops.attention.linear.kda_prefill_gluon_gfx950 import (
     _band_index,
     _mm_f32,
     _shift_bands,

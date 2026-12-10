@@ -453,7 +453,7 @@ def _gfx950_gdn_prefill(
     """GDN chunk prefill with the gfx950 Gluon kernel. Returns (output, None, h) like
     chunk_gated_delta_rule, except that h holds only the packed FP32 state checkpoints
     ([1, num_checkpoints, HV, V, K], same layout as FlashInfer) or None."""
-    from sglang.srt.layers.gfx950.gdn_prefill import (
+    from sglang.kernels.ops.attention.linear.gdn_prefill_gluon_gfx950 import (
         launch_gluon_gdn_chunk_prefill_gfx950,
     )
 

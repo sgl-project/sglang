@@ -1,7 +1,7 @@
 """gfx950 Gluon GDN chunk prefill through ``TritonGDNKernel.extend``.
 
 ``TritonGDNKernel.extend`` takes the ported gfx950 Gluon chunk prefill in
-``layers/gfx950/gdn_prefill.py`` (with its KDA helpers) under
+``kernels/ops/attention/linear/gdn_prefill_gluon_gfx950.py`` (with its KDA helpers) under
 ``SGLANG_ROCM_GFX950_GDN_PREFILL`` and serves prefix-cache tracking with packed state
 checkpoints. Each case compares the same inputs against the FLA chunk path (flag off).
 """
