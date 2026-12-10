@@ -29,10 +29,10 @@ from sglang.srt.mem_cache.kv.decl import (
     StateGeometry,
     WindowLayers,
     kv_layer_decls,
+    target_lifetimes,
     with_state_ple,
 )
 from sglang.srt.mem_cache.kv.layout.base import check_physical_id_bound
-from sglang.srt.mem_cache.kv.plan import sub_pool_names
 from sglang.srt.mem_cache.layout.fused_draft import (
     LAYER_FULL,
     LAYER_STATE,
@@ -658,14 +658,11 @@ _FUSED = {
 
 def _place(target: _Target, draft: _Draft) -> FusedDraftPlacement:
     decls = target.decls()
-    windows = target.windows()
     decision = place_fused_draft(
         profile=draft.profile(),
         num_runners=draft.num_runners,
         ctx=PlacementContext(
-            host_names=sub_pool_names(decls),
-            target_windows=windows,
-            dcp_size=draft.dcp_size,
+            target_lifetimes=target_lifetimes(decls), dcp_size=draft.dcp_size
         ),
         store_dtype=_U8 if draft.kv_dtype == _FP8 else draft.kv_dtype,
         kv_dtype=draft.kv_dtype,

@@ -31,6 +31,7 @@ from unittest.mock import patch
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.kv.decl import FullLifetime, StateLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
@@ -185,7 +186,9 @@ def _mla_draft_bundle(
             mc, num_layers=draft_layers, attn_tp_size=1, dcp_size=dcp_size
         ),
         num_runners=1,
-        ctx=PlacementContext(host_names=("full", "mamba"), dcp_size=dcp_size),
+        ctx=PlacementContext(
+            target_lifetimes=(FullLifetime(), StateLifetime()), dcp_size=dcp_size
+        ),
         store_dtype=torch.float16,
     ).placement
     return build_test_unified_pools(
