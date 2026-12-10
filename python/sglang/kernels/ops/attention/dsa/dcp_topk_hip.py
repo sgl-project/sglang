@@ -3,20 +3,30 @@
 One launch picks a rank's local candidates; after the scores alone are all-gathered, one picks
 the global top-2048 and keeps the rank's own winners as KV slots. Positions never leave the
 rank. Row lengths are read on the device, so the logits buffer may be wider than any row.
+
+With the DCP8 IPC communicator of dcp_a2a_hip, the exchange, the global pick and the local
+compaction are one launch (csrc/dsa/dcp_topk_gather_hip.cuh).
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.kernels.ops.attention.dsa.dcp_a2a_hip import (
+    TOPK_DATA_BYTES,
+    TOPK_DATA_OFFSET,
+    WORLD_SIZE,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
+
+    from sglang.kernels.ops.attention.dsa.dcp_a2a_hip import DcpLLComm
 
 TOPK = 2048
 # Scores per thread held in registers (1024 threads); longer rows re-read the excess
@@ -25,6 +35,8 @@ _LOCAL_PER_THREAD = 16
 # A row needing fewer chunks stays in one block: below 3 chunks the merge costs more than
 # the shorter re-reads save on MI355X.
 _LOCAL_MIN_CHUNKS = 3
+# Matches TOPK_MAX_ROWS in dcp_a2a_hip.py (384 covers c48 48x6 and 48x8 verify batches).
+GATHER_MAX_ROWS = 384
 
 
 @cache_once
@@ -57,6 +69,21 @@ def _global_module(world: int) -> Module:
         *args,
         cuda_files=["dsa/dcp_topk_hip.cuh"],
         cuda_wrappers=[("run", f"DcpGlobalSlotsHip<{args}>::run")],
+    )
+
+
+@cache_once
+def _gather_module() -> Module:
+    from aiter.jit.core import AITER_CSRC_DIR
+
+    return load_jit(
+        "dcp_topk_gather_hip",
+        cuda_files=["dsa/dcp_topk_gather_hip.cuh"],
+        cuda_wrappers=[
+            ("run", "DcpTopkGatherHip::run"),
+            ("grid_size", "DcpTopkGatherHip::grid_size"),
+        ],
+        extra_include_paths=[f"{AITER_CSRC_DIR}/include"],
     )
 
 
@@ -123,6 +150,59 @@ def dcp_global_slots_hip(
     ranks' outputs are disjoint and their union is the global top-k."""
     _global_module(world).run(
         gathered, positions, global_lens, page_table, out, span, rank
+    )
+    return out
+
+
+def preload_dcp_topk_gather_hip() -> None:
+    """Compile dcp_topk_gather_hip's kernel; a launch inside graph capture must not."""
+    _gather_module()
+
+
+def supports_dcp_topk_gather_hip(
+    rows: int, topk: int, world: int, comm: Optional[DcpLLComm], device: torch.device
+) -> bool:
+    """Whether dcp_topk_gather_hip serves this batch; the same on every rank, which hold the
+    communicator collectively and see the same row count."""
+    return (
+        comm is not None
+        and comm.topk_state is not None
+        and comm.topk_state.device == device
+        and topk == TOPK
+        and world == WORLD_SIZE
+        and 0 < rows <= min(comm.topk_max_rows, GATHER_MAX_ROWS)
+    )
+
+
+def dcp_topk_gather_hip(
+    scores: torch.Tensor,
+    positions: torch.Tensor,
+    global_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    out: torch.Tensor,
+    out_len: torch.Tensor,
+    span: int,
+    comm: DcpLLComm,
+) -> torch.Tensor:
+    """The global top-2048 of the ranks' dcp_local_candidates_hip scores, exchanged inside the
+    launch: this rank's winners as local KV slots (slot // world) compacted to the front of
+    out [rows, 2048], -1 after, and their counts in out_len [rows].
+
+    Equal to dcp_global_slots_hip over the all-gathered scores followed by
+    dcp_localize_compact. Every rank of the group must run it in the same order."""
+    _gather_module().run(
+        scores,
+        positions,
+        global_lens,
+        page_table,
+        out,
+        out_len,
+        int(comm.comm._ptr),
+        comm.data_ptrs,
+        TOPK_DATA_OFFSET,
+        TOPK_DATA_BYTES,
+        comm.topk_state,
+        span,
     )
     return out
 
