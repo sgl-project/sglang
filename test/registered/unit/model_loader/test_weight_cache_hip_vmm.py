@@ -58,6 +58,26 @@ class HipDriverTest(unittest.TestCase):
             getattr(self.lib, name).return_value = 0
         self.lib.hipGetErrorString.return_value = b"test failure"
         self.enterContext(mock.patch.object(hip, "_hip", return_value=self.lib))
+        # The transport resolves the device and reads free memory through the
+        # platform, which on ROCm is torch.cuda. Stating it here keeps these
+        # cases off the host's own platform, which need not be an AMD one and
+        # on a GPU-less runner implements neither.
+        self.enterContext(
+            mock.patch.object(
+                transport,
+                "current_platform",
+                SimpleNamespace(
+                    device_type="rocm",
+                    is_cuda_alike=lambda: True,
+                    get_device=lambda device_id=0: torch.device("cpu"),
+                    get_available_memory=lambda device_id=0: torch.cuda.mem_get_info(
+                        device_id
+                    ),
+                    empty_cache=lambda: torch.cuda.empty_cache(),
+                    synchronize=lambda: torch.cuda.synchronize(),
+                ),
+            )
+        )
         self.fds = [os.memfd_create("mock-hip-native") for _ in range(2)]
         for fd in self.fds:
             self.addCleanup(os.close, fd)
@@ -142,21 +162,8 @@ class HipDriverTest(unittest.TestCase):
             return tensor
 
         free = [(768, 2048), (768, 2048), (256, 2048), (768, 2048)]
-        # The transport reads free memory and drops caches through the
-        # platform, which on ROCm is torch.cuda. Stating that here keeps the
-        # recorded sequence of readings from depending on the host this runs
-        # on, which need not be an AMD one.
-        rocm = SimpleNamespace(
-            device_type="rocm",
-            is_cuda_alike=lambda: True,
-            get_device=lambda device_id=0: torch.device("cpu"),
-            get_available_memory=lambda device_id=0: torch.cuda.mem_get_info(device_id),
-            empty_cache=lambda: torch.cuda.empty_cache(),
-            synchronize=lambda: torch.cuda.synchronize(),
-        )
         try:
             with (
-                mock.patch.object(transport, "current_platform", rocm),
                 mock.patch("torch.accelerator.current_device_index", return_value=0),
                 mock.patch("torch.cuda.mem_get_info", side_effect=free),
                 mock.patch("torch.cuda.synchronize"),
