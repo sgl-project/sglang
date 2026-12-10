@@ -127,6 +127,8 @@ def codec(type_name):
 # Schema-only sampling inputs the Rust server lowers before the scheduler
 # (choice -> regex); Python's SamplingParams never receives them.
 SCHEMA_ONLY_SAMPLING_FIELDS = frozenset({"choice"})
+# The Python frontend resolves reasoning delimiters before IPC.
+PYTHON_ONLY_SAMPLING_FIELDS = frozenset({"thinking_temperature"})
 
 
 class TestCrossLanguageFixtures(CustomTestCase):
@@ -187,15 +189,14 @@ class TestRequestFieldParity(CustomTestCase):
         self.assertEqual(dataclass_fields - schema, PYTHON_ONLY_REQUEST_FIELDS)
 
     def test_schema_sampling_fields_match_the_python_api(self):
-        """The schema's SamplingParams is the Python struct minus the fields
-        `normalize()` derives, in the same order."""
+        """The schema matches the Python struct's shared public sampling fields."""
         python_api = [
             name
             for name in PySamplingParams.__struct_fields__
             if name not in DERIVED_SAMPLING_FIELDS
         ]
         self.assertEqual(
-            set(python_api),
+            set(python_api) - PYTHON_ONLY_SAMPLING_FIELDS,
             set(SamplingParams.__struct_fields__) - SCHEMA_ONLY_SAMPLING_FIELDS,
         )
         self.assertEqual(

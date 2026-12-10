@@ -26,6 +26,7 @@ from sglang.srt.sampling.logit_bias import LogitBiasRows, LogitBiasStore
 from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.sampling.thinking_temperature import normalize_phase_temperature
 from sglang.srt.sampling.watermarking.runtime import (
     build_watermark_rows,
     num_watermark_fields,
@@ -58,6 +59,7 @@ class SamplingRows(NamedTuple):
     watermark: Optional[WatermarkRows]
     # The rows' logit_bias entries, None unless some row has a logit_bias.
     logit_bias: Optional[LogitBiasRows]
+    has_thinking_temperature: bool = False
 
     @classmethod
     def empty(cls, device) -> SamplingRows:
@@ -159,6 +161,7 @@ class SamplingParamsPool:
         self.has_seed_host = np.zeros(num_rows, dtype=bool)
         self.penalty_indices_host = np.full(num_rows, -1, dtype=np.int64)
         self.watermark_candidates_host = np.zeros(num_rows, dtype=bool)
+        self.thinking_slots: set[int] = set()
 
     def admit(self, reqs: Sequence[Req]) -> None:
         self.penalty_state_pool.alloc(reqs)
@@ -168,11 +171,20 @@ class SamplingParamsPool:
     def release(self, req: Req) -> None:
         """Free the penalty index `admit` gave an ended request."""
         self.penalty_state_pool.free(req)
+        self.forget_thinking_slot(req)
+
+    def forget_thinking_slot(self, req: Req) -> None:
+        self.thinking_slots.discard(req.kv.req_pool_idx)
 
     def write(self, reqs: Sequence[Req]) -> None:
         """Fill each request's entry; runs after its penalty index is allocated."""
         slots = [r.kv.req_pool_idx for r in reqs]
         params = [r.sampling_params for r in reqs]
+        for slot, p in zip(slots, params):
+            if getattr(p, "thinking_temperature", None) is not None:
+                self.thinking_slots.add(slot)
+            else:
+                self.thinking_slots.discard(slot)
         top_ks = [p.top_k for p in params]
         penalty_indices = [
             -1 if r.penalty_index is None else r.penalty_index for r in reqs
@@ -200,7 +212,11 @@ class SamplingParamsPool:
         )
         host_values[-1] = slots
         host_floats = host_values.view(np.float32)
-        host_floats[self.table.TEMPERATURE] = [p.temperature for p in params]
+        # Keep the original top_k in the table so gather can preserve seeds
+        # even when the output phase is greedy. Launch overrides both fields.
+        host_floats[self.table.TEMPERATURE] = [
+            normalize_phase_temperature(p.temperature, p.top_k)[0] for p in params
+        ]
         host_floats[self.table.TOP_P] = [p.top_p for p in params]
         host_values[self.table.TOP_K] = top_ks
         host_floats[self.table.MIN_P] = [p.min_p for p in params]
@@ -261,6 +277,9 @@ class SamplingParamsPool:
                 slots,
                 values[self.table.LOGIT_BIAS_OFFSET],
                 values[self.table.LOGIT_BIAS_COUNT],
+            ),
+            has_thinking_temperature=bool(
+                self.thinking_slots and not self.thinking_slots.isdisjoint(slots)
             ),
         )
 

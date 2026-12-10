@@ -173,6 +173,8 @@ class OpenAIServingCompletion(OpenAIServingBase):
             "sampling_seed": request.seed,
             "watermark": request.watermark,
         }
+        if request.thinking_temperature is not None:
+            sampling_params["thinking_temperature"] = request.thinking_temperature
 
         # Handle response_format constraints
         if request.response_format and request.response_format.type == "json_schema":
