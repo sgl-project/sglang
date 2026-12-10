@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import logging
 import os
+import threading
 import time
 import types
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import fields, is_dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, Callable
 
 import torch
@@ -26,6 +28,10 @@ _IN_CPU_COMPILE_CONTEXT: ContextVar[bool] = ContextVar(
     "_IN_CPU_COMPILE_CONTEXT", default=False
 )
 _COMPILE_WRAPPER_COUNTER = itertools.count()
+_REGIONAL_HOOK_LOCK = threading.Lock()
+_REGIONAL_CLASS_ORIG_FORWARDS: dict[type[nn.Module], Callable[..., Any]] = {}
+_REGIONAL_ORIG_FORWARD_ATTR = "_sglang_cpu_regional_orig_forward"
+_REGIONAL_PARAM_NAMES_ATTR = "_sglang_cpu_regional_param_names"
 
 _CONDITIONING_SEQ_KEYS = frozenset(
     {
@@ -110,6 +116,39 @@ def _without_request_context():
         yield
 
 
+@dataclass(frozen=True)
+class _RegionalDispatchState:
+    runner: DiffusionCPUCompileRunner
+    top_key: tuple[Any, ...]
+
+
+_ACTIVE_REGIONAL_STATE: ContextVar[_RegionalDispatchState | None] = ContextVar(
+    "_ACTIVE_REGIONAL_STATE", default=None
+)
+
+
+@contextmanager
+def _regional_dispatch_context(
+    runner: DiffusionCPUCompileRunner, top_key: tuple[Any, ...]
+):
+    token = _ACTIVE_REGIONAL_STATE.set(
+        _RegionalDispatchState(runner=runner, top_key=top_key)
+    )
+    try:
+        yield
+    finally:
+        _ACTIVE_REGIONAL_STATE.reset(token)
+
+
+@contextmanager
+def _pause_regional_dispatch():
+    token = _ACTIVE_REGIONAL_STATE.set(None)
+    try:
+        yield
+    finally:
+        _ACTIVE_REGIONAL_STATE.reset(token)
+
+
 def _in_warmup_or_prewarm() -> bool:
     try:
         from sglang.multimodal_gen.runtime.managers.forward_context import (
@@ -161,6 +200,112 @@ def _make_compile_wrapper(model: nn.Module) -> nn.Module:
     return wrapper
 
 
+def _make_regional_compile_wrapper(
+    block: nn.Module, orig_forward: Callable[..., Any]
+) -> nn.Module:
+    """Create a wrapper with a distinct code object for each compiled block."""
+    wrapper_id = next(_COMPILE_WRAPPER_COUNTER)
+
+    def _regional_wrapper_forward(self, *args, **kwargs):
+        with torch.no_grad():
+            return self._orig_forward(*args, **kwargs)
+
+    forward_code = _regional_wrapper_forward.__code__.replace(
+        co_firstlineno=wrapper_id + 1
+    )
+    forward = types.FunctionType(
+        forward_code,
+        globals(),
+        f"diffusion_cpu_regional_compile_forward_{wrapper_id}",
+    )
+    wrapper_type = type(
+        f"DiffusionCPURegionalCompileWrapper{wrapper_id}",
+        (nn.Module,),
+        {"forward": forward},
+    )
+    wrapper = wrapper_type()
+    wrapper.model = block
+    wrapper._orig_forward = orig_forward
+    return wrapper
+
+
+def _find_regional_targets(transformer: nn.Module) -> list[nn.Module]:
+    conditions = getattr(transformer, "_compile_conditions", None)
+    if not conditions:
+        return []
+
+    matches: list[nn.Module] = []
+    matched_names: list[str] = []
+    for name, submodule in transformer.named_modules():
+        if not name or any(
+            name.startswith(f"{matched_name}.") for matched_name in matched_names
+        ):
+            continue
+        if any(condition(name, submodule) for condition in conditions):
+            matches.append(submodule)
+            matched_names.append(name)
+    return matches
+
+
+def _ensure_regional_hook(
+    block: nn.Module,
+) -> tuple[Callable[..., Any], tuple[str, ...]]:
+    orig_forward = getattr(block, _REGIONAL_ORIG_FORWARD_ATTR, None)
+    param_names = getattr(block, _REGIONAL_PARAM_NAMES_ATTR, None)
+    if orig_forward is not None and param_names is not None:
+        return orig_forward, param_names
+
+    block_type = type(block)
+    with _REGIONAL_HOOK_LOCK:
+        orig_forward_fn = _REGIONAL_CLASS_ORIG_FORWARDS.get(block_type)
+        if orig_forward_fn is None:
+            if "forward" not in block_type.__dict__:
+                # An inherited dispatcher already handles this instance type.
+                orig_forward_fn = next(
+                    (
+                        _REGIONAL_CLASS_ORIG_FORWARDS[parent]
+                        for parent in block_type.__mro__[1:]
+                        if parent in _REGIONAL_CLASS_ORIG_FORWARDS
+                    ),
+                    None,
+                )
+
+            if orig_forward_fn is None:
+                orig_forward_fn = block_type.__dict__.get("forward", block_type.forward)
+
+                def _regional_forward(
+                    self: nn.Module, *args: Any, **kwargs: Any
+                ) -> Any:
+                    original = getattr(self, _REGIONAL_ORIG_FORWARD_ATTR, None)
+                    if original is None:
+                        return orig_forward_fn(self, *args, **kwargs)
+                    state = _ACTIVE_REGIONAL_STATE.get()
+                    if state is None:
+                        return original(*args, **kwargs)
+                    return state.runner._run_regional_block(
+                        self,
+                        original,
+                        getattr(self, _REGIONAL_PARAM_NAMES_ATTR, ()),
+                        state.top_key,
+                        args,
+                        kwargs,
+                    )
+
+                block_type.forward = _regional_forward
+
+            _REGIONAL_CLASS_ORIG_FORWARDS[block_type] = orig_forward_fn
+
+        orig_forward = orig_forward_fn.__get__(block, block_type)
+        try:
+            param_names = tuple(inspect.signature(orig_forward).parameters.keys())
+        except (TypeError, ValueError):
+            param_names = ()
+
+        setattr(block, _REGIONAL_ORIG_FORWARD_ATTR, orig_forward)
+        setattr(block, _REGIONAL_PARAM_NAMES_ATTR, param_names)
+    return orig_forward, param_names
+
+
 def _mark_dynamic_dim(tensor: torch.Tensor, dim: int) -> None:
     if tensor.ndim == 0 or dim >= tensor.ndim:
         return
@@ -170,6 +315,12 @@ def _mark_dynamic_dim(tensor: torch.Tensor, dim: int) -> None:
 def _dynamic_dims(name: str, tensor: torch.Tensor) -> tuple[int, ...]:
     if tensor.ndim == 0:
         return ()
+    if name in {"text_kv", "context_kv"}:
+        return (0, 1) if tensor.ndim >= 2 else (0,)
+    if name in {"timestep_proj", "temb"}:
+        return (0, 1) if tensor.ndim >= 4 else (0,)
+    if name in {"freqs_cis", "rope_cos_sin_cache", "complex_freqs"}:
+        return tuple(range(max(1, tensor.ndim - 1)))
     if name == "hidden_states":
         if tensor.ndim >= 4:
             return (0, *range(2, tensor.ndim))
@@ -407,6 +558,15 @@ class DiffusionCPUCompileRunner:
         self.transformer = transformer
         self._register_cpu_compile_ops(tp_size)
         self._compiled_graphs: dict[tuple[Any, ...], Callable[..., Any]] = {}
+        self._captured_top_keys: set[tuple[Any, ...]] = set()
+        self._compiled_blocks: dict[
+            tuple[int, tuple[Any, ...], tuple[Any, ...]], Callable[..., Any]
+        ] = {}
+        self._regional_targets = _find_regional_targets(transformer)
+        self.is_regional = len(self._regional_targets) > 0
+        if self.is_regional:
+            for block in self._regional_targets:
+                _ensure_regional_hook(block)
         self.compile_failed = False
         self._disabled_reason: str | None = None
         self._static_miss_logged = False
@@ -442,10 +602,6 @@ class DiffusionCPUCompileRunner:
             from sglang.srt.utils.patch_torch import monkey_patch_torch_compile
 
             inductor_config.fx_graph_cache = True
-            if hasattr(inductor_config, "cpp") and hasattr(
-                inductor_config.cpp, "dynamic_threads"
-            ):
-                inductor_config.cpp.dynamic_threads = True
             inductor_config.freezing = True
             dynamo_config.accumulated_cache_size_limit = max(
                 dynamo_config.accumulated_cache_size_limit, 1024
@@ -535,11 +691,13 @@ class DiffusionCPUCompileRunner:
     def reset(self, *, disabled_reason: str | None = None) -> None:
         """Drop compiled callables (e.g. after LoRA weight mutation)."""
         self._compiled_graphs.clear()
+        self._compiled_blocks.clear()
+        self._captured_top_keys.clear()
         if disabled_reason is not None:
             self._disabled_reason = disabled_reason
 
     def _should_compile_static_miss(self) -> bool:
-        if not self._compiled_graphs:
+        if not self._captured_top_keys:
             return True
         return _in_warmup_or_prewarm()
 
@@ -559,7 +717,7 @@ class DiffusionCPUCompileRunner:
                     "recompilation. Use SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC=1 "
                     "(default) or pass matching --warmup-resolutions / "
                     "--warmup-num-frames.",
-                    len(self._compiled_graphs),
+                    len(self._captured_top_keys),
                 )
             return None
 
@@ -586,6 +744,8 @@ class DiffusionCPUCompileRunner:
         except Exception:
             self.compile_failed = True
             self._compiled_graphs.clear()
+            self._compiled_blocks.clear()
+            self._captured_top_keys.clear()
             logger.exception(
                 "CPU diffusion torch.compile failed for %s; using eager execution",
                 type(self.transformer).__name__,
@@ -603,15 +763,91 @@ class DiffusionCPUCompileRunner:
         return call_kwargs, key
 
     def has_compiled_signature(self, kwargs: dict[str, Any]) -> bool:
-        """Return True if a compiled graph already exists for kwargs."""
+        """Return True if kwargs has completed a compiled warmup/signature."""
         _, key = self._prepare_and_sign(kwargs)
-        return key in self._compiled_graphs
+        return key in self._captured_top_keys
+
+    def _run_regional_block(
+        self,
+        block: nn.Module,
+        orig_forward: Callable[..., Any],
+        param_names: tuple[str, ...],
+        top_key: tuple[Any, ...],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        norm_args = tuple(
+            _normalize_value(arg, detach_sliced_views=self.dynamic) for arg in args
+        )
+        norm_kwargs = {
+            name: _normalize_value(value, detach_sliced_views=self.dynamic)
+            for name, value in kwargs.items()
+        }
+        named_inputs = {
+            (param_names[index] if index < len(param_names) else f"arg_{index}"): arg
+            for index, arg in enumerate(norm_args)
+        }
+        named_inputs.update(norm_kwargs)
+        block_sig = _signature_kwargs(named_inputs, dynamic=self.dynamic)
+        block_key = (id(block), top_key, block_sig)
+        compiled_block = self._compiled_blocks.get(block_key)
+        if compiled_block is None:
+            compile_kwargs = build_torch_compile_kwargs(mode=self.mode)
+            compile_kwargs["dynamic"] = self.dynamic
+            wrapper = _make_regional_compile_wrapper(block, orig_forward)
+            compiled_block = torch.compile(wrapper, **compile_kwargs)
+            self._compiled_blocks[block_key] = compiled_block
+
+        if self.dynamic:
+            _mark_dynamic_inputs(named_inputs)
+        with (
+            _pause_regional_dispatch(),
+            _cpu_compile_context(),
+            _disable_duck_shape(),
+            _without_request_context(),
+        ):
+            return compiled_block(*norm_args, **norm_kwargs)
 
     def run_verified(self, **kwargs: Any) -> Any:
         if self.compile_failed or self._disabled_reason is not None:
             return self.transformer(**kwargs)
 
         call_kwargs, key = self._prepare_and_sign(kwargs)
+        if self.is_regional:
+            if (
+                not self.dynamic
+                and key not in self._captured_top_keys
+                and not self._should_compile_static_miss()
+            ):
+                if not self._static_miss_logged:
+                    self._static_miss_logged = True
+                    logger.warning(
+                        "[Diffusion CPU Compile] static shape signature missed %d "
+                        "captured graph(s); running eager to avoid runtime static "
+                        "recompilation. Use SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC=1 "
+                        "(default) or pass matching --warmup-resolutions / "
+                        "--warmup-num-frames.",
+                        len(self._captured_top_keys),
+                    )
+                return self.transformer(**kwargs)
+
+            try:
+                with _regional_dispatch_context(self, key):
+                    output = self.transformer(**kwargs)
+                self._captured_top_keys.add(key)
+                return output
+            except Exception:
+                self.compile_failed = True
+                self._compiled_graphs.clear()
+                self._compiled_blocks.clear()
+                self._captured_top_keys.clear()
+                logger.exception(
+                    "CPU diffusion regional compiled forward failed for %s; "
+                    "using eager execution",
+                    type(self.transformer).__name__,
+                )
+                return self.transformer(**kwargs)
+
         compiled_callable = self._compile_for_key(key)
         if compiled_callable is None:
             return self.transformer(**kwargs)
@@ -624,10 +860,14 @@ class DiffusionCPUCompileRunner:
                 _disable_duck_shape(),
                 _without_request_context(),
             ):
-                return compiled_callable(**call_kwargs)
+                output = compiled_callable(**call_kwargs)
+            self._captured_top_keys.add(key)
+            return output
         except Exception:
             self.compile_failed = True
             self._compiled_graphs.clear()
+            self._compiled_blocks.clear()
+            self._captured_top_keys.clear()
             logger.exception(
                 "CPU diffusion compiled forward failed for %s; using eager execution",
                 type(self.transformer).__name__,

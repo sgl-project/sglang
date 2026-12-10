@@ -20,6 +20,100 @@ class _ToyTransformer(nn.Module):
         return hidden_states + timestep
 
 
+class _ToyRegionalBlock(nn.Module):
+    def __init__(self, *, fail_when_compiled=False):
+        super().__init__()
+        self.fail_when_compiled = fail_when_compiled
+        self.execution_modes = []
+        self.forward_batches = []
+
+    def forward(self, hidden_states, timestep, text_kv=None):
+        compiled = in_cpu_compile_context()
+        self.execution_modes.append(compiled)
+        try:
+            self.forward_batches.append(get_forward_context().forward_batch)
+        except AssertionError:
+            self.forward_batches.append(None)
+        if self.fail_when_compiled and compiled:
+            raise RuntimeError("compile error")
+
+        output = hidden_states + timestep
+        if text_kv is not None:
+            output = output + text_kv[0].mean() + text_kv[1].mean()
+        return output
+
+
+class _ToyRegionalTransformer(nn.Module):
+    _compile_conditions = [lambda name, module: isinstance(module, _ToyRegionalBlock)]
+
+    def __init__(self, *, num_blocks=1, fail_when_compiled_block=None):
+        super().__init__()
+        self.blocks = nn.ModuleList(
+            [
+                _ToyRegionalBlock(fail_when_compiled=index == fail_when_compiled_block)
+                for index in range(num_blocks)
+            ]
+        )
+        self.projection_calls = 0
+        self.outer_forward_batches = []
+
+    def forward(
+        self,
+        hidden_states,
+        timestep,
+        encoder_hidden_states=None,
+        text_kv=None,
+    ):
+        try:
+            request = get_forward_context().forward_batch
+        except AssertionError:
+            request = None
+        self.outer_forward_batches.append(request)
+
+        if text_kv is None and encoder_hidden_states is not None:
+            if request is None:
+                text_kv = (encoder_hidden_states, encoder_hidden_states * 2)
+            else:
+                cache = request.extra.setdefault("toy_text_kv", {})
+                key = id(encoder_hidden_states)
+                text_kv = cache.get(key)
+                if text_kv is None:
+                    self.projection_calls += 1
+                    text_kv = (encoder_hidden_states, encoder_hidden_states * 2)
+                    cache[key] = text_kv
+
+        for block in self.blocks:
+            hidden_states = block(hidden_states, timestep, text_kv=text_kv)
+        return hidden_states
+
+
+def _toy_request(*, is_warmup=False):
+    return SimpleNamespace(
+        is_warmup=is_warmup,
+        extra={},
+        enable_teacache=False,
+        enable_spectrum=False,
+    )
+
+
+def _run_with_request(runner, request, **kwargs):
+    with set_forward_context(
+        current_timestep=0,
+        attn_metadata=None,
+        forward_batch=request,
+    ):
+        return runner(**kwargs)
+
+
+def _expected_regional_output(hidden_states, timestep, text_kv, num_blocks):
+    output = hidden_states
+    for _ in range(num_blocks):
+        output = output + timestep
+        if text_kv is not None:
+            output = output + text_kv[0].mean() + text_kv[1].mean()
+    return output
+
+
 def test_cpu_compile_runner_compiles_once_and_reuses_callable(monkeypatch):
     transformer = _ToyTransformer()
     compiled_calls = []
@@ -405,3 +499,198 @@ def test_cpu_compile_runner_real_dynamo_dynamic_smoke(monkeypatch):
     assert len(runner._compiled_graphs) == 1
     assert torch.equal(out1, torch.full((1, 4, 2, 4, 4), 3.0))
     assert torch.equal(out2, torch.full((1, 4, 3, 6, 6), 4.0))
+
+
+def test_regional_compile_keeps_outer_request_context_and_text_kv_cache(monkeypatch):
+    compiled_calls = []
+
+    def fake_compile(module, **kwargs):
+        compiled_calls.append(kwargs)
+        return module
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    transformer = _ToyRegionalTransformer(num_blocks=2)
+    runner = DiffusionCPUCompileRunner(transformer, mode="default")
+    request = _toy_request()
+    hidden_states = torch.ones(1, 4, 8)
+    timestep = torch.full((1, 1, 1), 2.0)
+    encoder_hidden_states = torch.full((1, 4, 8), 3.0)
+    text_kv = (encoder_hidden_states, encoder_hidden_states * 2)
+    kwargs = {
+        "hidden_states": hidden_states,
+        "timestep": timestep,
+        "encoder_hidden_states": encoder_hidden_states,
+    }
+
+    first = _run_with_request(runner, request, **kwargs)
+    second = _run_with_request(runner, request, **kwargs)
+
+    expected = _expected_regional_output(hidden_states, timestep, text_kv, num_blocks=2)
+    assert torch.equal(first, expected)
+    assert torch.equal(second, expected)
+    assert transformer.projection_calls == 1
+    assert transformer.outer_forward_batches == [request, request]
+    assert all("forward" not in vars(block) for block in transformer.blocks)
+    assert all(
+        block.execution_modes == [True, True] and block.forward_batches == [None, None]
+        for block in transformer.blocks
+    )
+    assert len(compiled_calls) == 2
+    assert len(runner._compiled_blocks) == 2
+
+
+def test_regional_compile_static_miss_runs_full_eager_without_compiling_blocks(
+    monkeypatch,
+):
+    compile_calls = []
+
+    def fake_compile(module, **kwargs):
+        compile_calls.append(kwargs)
+        return module
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "0")
+    transformer = _ToyRegionalTransformer(num_blocks=2)
+    runner = DiffusionCPUCompileRunner(transformer, mode="default")
+    warm_kwargs = {
+        "hidden_states": torch.ones(1, 4, 8),
+        "timestep": torch.ones(1, 1, 1),
+        "encoder_hidden_states": torch.ones(1, 4, 8),
+    }
+    warm_request = _toy_request(is_warmup=True)
+    _run_with_request(runner, warm_request, **warm_kwargs)
+
+    assert runner.has_compiled_signature(warm_kwargs)
+    assert len(runner._compiled_blocks) == 2
+    compiled_block_count = len(runner._compiled_blocks)
+
+    serving_request = _toy_request()
+    _run_with_request(runner, serving_request, **warm_kwargs)
+    assert len(runner._compiled_blocks) == compiled_block_count
+
+    unseen_kwargs = {
+        "hidden_states": torch.ones(1, 6, 8),
+        "timestep": torch.ones(1, 1, 1),
+        "encoder_hidden_states": torch.ones(1, 6, 8),
+    }
+    assert not runner.has_compiled_signature(unseen_kwargs)
+    output = _run_with_request(runner, serving_request, **unseen_kwargs)
+
+    assert output.shape == (1, 6, 8)
+    assert len(compile_calls) == compiled_block_count
+    assert len(runner._compiled_blocks) == compiled_block_count
+    assert transformer.blocks[0].execution_modes == [True, True, False]
+    assert transformer.blocks[1].execution_modes == [True, True, False]
+
+
+def test_regional_compile_atomic_fallback_on_block_failure(monkeypatch):
+    compile_calls = []
+
+    def fake_compile(module, **kwargs):
+        compile_calls.append(module)
+        return module
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    transformer = _ToyRegionalTransformer(num_blocks=2, fail_when_compiled_block=1)
+    runner = DiffusionCPUCompileRunner(transformer, mode="default")
+    request = _toy_request()
+    hidden_states = torch.ones(1, 4, 8)
+    timestep = torch.ones(1, 1, 1)
+    encoder_hidden_states = torch.ones(1, 4, 8)
+    kwargs = {
+        "hidden_states": hidden_states,
+        "timestep": timestep,
+        "encoder_hidden_states": encoder_hidden_states,
+    }
+
+    output = _run_with_request(runner, request, **kwargs)
+
+    assert runner.compile_failed
+    assert not runner._compiled_blocks
+    assert not runner._captured_top_keys
+    assert torch.equal(
+        output,
+        _expected_regional_output(
+            hidden_states,
+            timestep,
+            (encoder_hidden_states, encoder_hidden_states * 2),
+            num_blocks=2,
+        ),
+    )
+    assert transformer.blocks[0].execution_modes == [True, False]
+    assert transformer.blocks[1].execution_modes == [True, False]
+
+    subsequent = _run_with_request(runner, request, **kwargs)
+    assert torch.equal(subsequent, output)
+    assert len(compile_calls) == 2
+    assert transformer.blocks[0].execution_modes[-1] is False
+    assert transformer.blocks[1].execution_modes[-1] is False
+
+
+def test_regional_compile_reset_disables_without_breaking_eager(monkeypatch):
+    compile_calls = []
+
+    def fake_compile(module, **kwargs):
+        compile_calls.append(module)
+        return module
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    transformer = _ToyRegionalTransformer(num_blocks=2)
+    runner = DiffusionCPUCompileRunner(transformer, mode="default")
+    request = _toy_request(is_warmup=True)
+    kwargs = {
+        "hidden_states": torch.ones(1, 4, 8),
+        "timestep": torch.ones(1, 1, 1),
+        "encoder_hidden_states": torch.ones(1, 4, 8),
+    }
+    first = _run_with_request(runner, request, **kwargs)
+    assert runner._compiled_blocks
+    compile_count = len(compile_calls)
+
+    runner.reset(disabled_reason="LoRA changed")
+    second = _run_with_request(runner, request, **kwargs)
+
+    assert not runner._compiled_blocks
+    assert not runner._captured_top_keys
+    assert torch.equal(second, first)
+    assert len(compile_calls) == compile_count
+    assert transformer.blocks[0].execution_modes == [True, False]
+    assert transformer.blocks[1].execution_modes == [True, False]
+
+
+def test_regional_compile_real_dynamo_dynamic_smoke(monkeypatch):
+    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.utils.cpu_compile.build_torch_compile_kwargs",
+        lambda mode=None: {"backend": "eager"},
+    )
+    transformer = _ToyRegionalTransformer()
+    runner = DiffusionCPUCompileRunner(transformer, mode="default")
+    outputs = []
+    inputs = []
+    for seq_len in (4, 7):
+        hidden_states = torch.ones(1, seq_len, 8)
+        timestep = torch.full((1, 1, 1), 2.0)
+        text_kv = (
+            torch.ones(1, seq_len, 2, 4),
+            torch.full((1, seq_len, 2, 4), 2.0),
+        )
+        inputs.append((hidden_states, timestep, text_kv))
+        outputs.append(
+            runner(
+                hidden_states=hidden_states,
+                timestep=timestep,
+                text_kv=text_kv,
+            )
+        )
+
+    assert not runner.compile_failed
+    assert len(runner._compiled_blocks) == 1
+    for output, (hidden_states, timestep, text_kv) in zip(outputs, inputs):
+        assert torch.equal(
+            output,
+            _expected_regional_output(hidden_states, timestep, text_kv, num_blocks=1),
+        )
