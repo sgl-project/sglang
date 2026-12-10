@@ -26,7 +26,7 @@ from sglang.srt.layers.quantization.unquant import (
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_parallel, get_platform, get_spec
 from sglang.srt.speculative.dflash_utils import can_dflash_slice_qkv_weight
 from sglang.srt.speculative.dspark_components.dspark_config import (
     builds_confidence_head,
@@ -35,6 +35,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
 )
 from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.invariants import Bucket, InClosedRange, Invariant, expect
+from sglang.srt.utils.log_utils import print_warning_once
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.vocab_gather import VocabGather
@@ -74,7 +75,21 @@ def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tenso
     )
 
 
-def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+def _mxfp8_lm_head_backend(*, num_rows: int, hidden_size: int) -> Optional[str]:
+    """FlashInfer mm_mxfp8 backend for a [num_rows, hidden_size] lm_head slice,
+    or None when no backend on this device takes that shape."""
+    if get_platform().is_sm120:
+        # FlashInfer has no cute-dsl/trtllm mm_mxfp8 on SM12x; "auto" picks its
+        # small-M b12x kernel, which needs K % 128 and takes any N.
+        return "auto" if hidden_size % 128 == 0 else None
+    if hidden_size % 32 == 0 and num_rows % 128 == 0:
+        return "cute-dsl"
+    return None
+
+
+def _mxfp8_lm_head_matmul(
+    hidden: torch.Tensor, lm_head: nn.Module, *, backend: str
+) -> torch.Tensor:
     from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
 
     from sglang.srt.layers.quantization.batch_invariant_quant import (
@@ -105,7 +120,7 @@ def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Ten
         cache[0].t(),
         h_sf,
         cache[1],
-        backend="auto" if batch_invariant else "cute-dsl",
+        backend="auto" if batch_invariant else backend,
         batch_invariant=batch_invariant,
     )
     return logits if logits.dtype == hidden.dtype else logits.to(hidden.dtype)
@@ -154,13 +169,16 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
     if dtype is not None and weight.is_floating_point() and hidden.shape[0] > 0:
         if dtype == "fp8" and weight.shape[-1] % 16 == 0:
             return _fp8_lm_head_matmul(hidden, lm_head)
-        if (
-            dtype == "mxfp8"
-            and hidden.is_cuda
-            and weight.shape[-1] % 32 == 0
-            and weight.shape[0] % 128 == 0
-        ):
-            return _mxfp8_lm_head_matmul(hidden, lm_head)
+        if dtype == "mxfp8" and hidden.is_cuda:
+            num_rows, hidden_size = weight.shape
+            backend = _mxfp8_lm_head_backend(num_rows=num_rows, hidden_size=hidden_size)
+            if backend is not None:
+                return _mxfp8_lm_head_matmul(hidden, lm_head, backend=backend)
+            print_warning_once(
+                "--speculative-dspark-lm-head-dtype mxfp8: no mm_mxfp8 backend "
+                f"takes the lm_head shape {tuple(weight.shape)} on this device; "
+                f"projecting in {weight.dtype} instead."
+            )
     hidden = hidden.to(weight.dtype)
     if sm12x_bf16_lm_head_applies(x=hidden, weight=weight):
         return sm12x_bf16_lm_head(x=hidden, weight=weight)
