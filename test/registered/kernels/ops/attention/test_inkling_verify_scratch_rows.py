@@ -10,6 +10,7 @@ holds.
 """
 
 import math
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -183,6 +184,39 @@ def test_v1_prologue_rejects_unaligned_windows():
         _v1_prologue_verify(*windows, inter_rows=_rows())
 
 
+def test_window_alignment_predicate():
+    from sglang.srt.layers.attention.linear.inkling_sconv_backend import (
+        InklingShortConvAttnBackend,
+    )
+
+    inner = (4, W - 1, 256)
+    aligned = _scratch(inner, torch.bfloat16, far=False)
+    raw = torch.zeros(2 * SCRATCH_ROWS * math.prod(inner), device="cuda").bfloat16()
+    cases = {
+        "aligned": (aligned, True),
+        "offset base": (
+            raw[4 : 4 + SCRATCH_ROWS * math.prod(inner)].view(SCRATCH_ROWS, *inner),
+            False,
+        ),
+        "odd pitch": (
+            raw.as_strided(
+                (SCRATCH_ROWS, *inner),
+                (math.prod(inner) + 4, *torch.empty(inner).stride()),
+            ),
+            False,
+        ),
+    }
+    for name, (window, expected) in cases.items():
+        backend = InklingShortConvAttnBackend.__new__(InklingShortConvAttnBackend)
+        backend._mamba_alignment_cache = {}
+        # One stream holding an aligned layer, then the case's layer.
+        backend._mamba_cache = SimpleNamespace(
+            intermediate_conv_window=[[aligned, window]]
+        )
+        assert backend.sconv_intermediate_windows_aligned(16) is expected, name
+        assert backend.sconv_intermediate_windows_aligned(2) is True, name
+
+
 # --- Inkling2: the routed sconv epilogue and the attention prologue -----------
 
 
@@ -335,3 +369,7 @@ def test_inkling2_prologue_writer(monkeypatch, cuda, far):
         _assert_rows(s, c)
     if cuda:
         assert taken == [True, True]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v", "-s"]))
