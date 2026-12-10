@@ -481,6 +481,7 @@ class TestSchedulerPreemptGlue(CustomTestCase):
         sched.logical_page_size = PAGE
         sched.decode_offload_manager = None
         sched.chunked_reqs = []
+        sched.is_mixed_chunk = False
         sched.request_retirer = Mock()
         requeued = []
         sched._add_request_to_queue = lambda req, is_retracted=False: requeued.append(
@@ -496,6 +497,8 @@ class TestSchedulerPreemptGlue(CustomTestCase):
             batch.preempt_decode.assert_not_called()
             self.assertEqual(requeued, [])
 
+        # The rejected attempt starts the cooldown like any other.
+        with patch("time.perf_counter", return_value=100.0 + PREEMPT_COOLDOWN_S):
             sched.max_queued_requests = 2
             sched._preempt_for_starving_waiters(batch)
         batch.preempt_decode.assert_called_once_with((0,), sched.request_retirer)

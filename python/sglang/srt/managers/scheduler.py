@@ -5926,6 +5926,7 @@ class Scheduler(
             new_token_ratio=self.new_token_ratio_tracker.current,
             page_size=self.logical_page_size,
             chunked_req=self.chunked_req,
+            num_mixed_decode_tokens=len(batch.reqs) if self.is_mixed_chunk else 0,
         )
         if plan is None:
             return
