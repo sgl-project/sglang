@@ -117,7 +117,10 @@ class RocmNoPEPrologue:
         # a monokernel plugin that already ran wk, weights_proj and wq_b hands
         # their outputs in (_mono_pre)
         pre = indexer.__dict__.get("_mono_pre")
-        front, self.front_key_gate = self.front_key_gate, None
+        # run_front sets it in decode / target verify only; consumed by this forward
+        front = self.front_key_gate
+        if front is not None:
+            self.front_key_gate = None
         if pre is not None:
             key, gate, query = pre["k"], pre["w"], pre["q"]
         elif front is not None:
@@ -136,7 +139,11 @@ class RocmNoPEPrologue:
                     [indexer.head_dim, indexer.n_heads], dim=-1
                 )
             query = indexer.wq_b(q_lora)[0]
-        if self.fused_index_prep:
+        # the fused index prep takes decode / target verify only, never draft extend
+        if (
+            self.fused_index_prep
+            and not forward_batch.forward_mode.is_draft_extend_v2()
+        ):
             if self.index_layer is None:
                 self.index_layer = dsa_prologue_hip.index_layer(indexer)
                 self.fused_index_prep = self.index_layer is not None
