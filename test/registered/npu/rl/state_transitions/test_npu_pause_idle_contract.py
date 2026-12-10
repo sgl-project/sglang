@@ -1,17 +1,4 @@
-"""NPU: ``pause()`` must leave the device idle, so the unmap cannot land under it.
-
-``TorchMemorySaverAdapter.pause()`` hands the region to the memory saver, whose
-``aclrtUnmapMem`` does not wait for the device. This case asserts the contract
-behind that: once ``pause()`` returns, the device is idle.
-
-The work is queued before the region is entered, so nothing is allocated inside
-it — not the matmul outputs, and not the scratch an aclnn op may take from the
-current pool. The region therefore wraps only ``pause()``/``resume()``, and a
-missing drain leaves the stream busy instead of faulting on unmapped pages.
-
-Both the current stream and a separate stream are covered: an idle current stream
-says nothing about work queued elsewhere, which is where HCCL collectives run.
-"""
+"""NPU: ``pause()`` must return with the device idle, not just the current stream."""
 
 import time
 import unittest
@@ -27,14 +14,12 @@ register_npu_ci(est_time=120, suite="nightly-test-1-npu-a3", nightly=True)
 
 TAG = "pause_idle"
 MATMUL = 4096
-# A 4096^2 fp16 matmul drains in ~0.4 ms on Atlas A2/A3, so this queues far more
-# than the few ms an unmap needs and the queue is still busy when pause() runs.
+# ~110 ms of work, far more than the few ms an unmap needs.
 ITERATIONS = 256
 
 
 def _saver_available():
-    # create(enable=True) raises when the package is missing, so availability has
-    # to be decided before the adapter is built.
+    # create(enable=True) raises when the package is missing, so check first.
     try:
         import torch_memory_saver  # noqa: F401
     except ImportError:
@@ -101,9 +86,7 @@ class TestPauseLeavesIdleDevice(CustomTestCase):
         self._assert_pause_drains(stream, "current stream")
 
     def test_pause_waits_for_side_stream_work(self):
-        # An idle current stream says nothing about a stream this thread never
-        # touched -- HCCL collectives run on their own streams. The drain has to
-        # be device-wide to cover them.
+        # HCCL runs on its own streams, which the current stream cannot see.
         device_module = torch.get_device_module()
         stream = torch.npu.Stream()
         self._queue(device_module, stream)

@@ -1,8 +1,4 @@
-"""Check that each memory-saver unmap follows a device drain.
-
-The weights export enqueues on-device buffer clones that must finish before
-their source pages are unmapped.
-"""
+"""Check that each memory-saver unmap follows a device drain."""
 
 import unittest
 from types import SimpleNamespace
@@ -39,9 +35,8 @@ ALL_TAGS = [
 class TestReleaseMemoryOccupationSynchronize(CustomTestCase):
     def _release(self, tags):
         events = []
-        # spec keeps the capability probe in torch_memory_saver_adapter from
-        # seeing private attributes a bare MagicMock would invent: this fake
-        # provides no drain, so the adapter must synchronize before pausing.
+        # spec hides the private attributes a bare MagicMock would invent, so the
+        # capability probe reports no drain and the adapter must synchronize.
         memory_saver = MagicMock(spec=["enabled", "pause"])
         memory_saver.enabled = True
         memory_saver.pause.side_effect = lambda tag: events.append(("pause", tag))
@@ -121,10 +116,11 @@ class TestReleaseMemoryOccupationSynchronize(CustomTestCase):
                 self.assertEqual(events, expected + [sync, barrier])
 
     def test_backend_that_drains_itself_is_not_synchronized(self):
-        # v0.0.10+ XPU synchronizes the affected devices inside tms_pause, so the
-        # adapter must not add a device-wide drain on top of it.
+        # XPU drains inside tms_pause (v0.0.10+); the adapter must not add another.
         adapter = adapter_module._TorchMemorySaverAdapterReal()
-        memory_saver = MagicMock(spec=["enabled", "pause", "_xpu_sync_affected_devices"])
+        memory_saver = MagicMock(
+            spec=["enabled", "pause", "_xpu_sync_affected_devices"]
+        )
         memory_saver.enabled = True
         with (
             patch.object(adapter_module, "_memory_saver", memory_saver, create=True),
