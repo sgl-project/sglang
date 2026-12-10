@@ -2,6 +2,7 @@ import functools
 import logging
 import sys
 from enum import IntEnum
+from inspect import signature
 from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
@@ -69,6 +70,35 @@ def is_npu_arch22() -> bool:
 def is_npu_arch35() -> bool:
     """Whether the runtime is on NPU architecture 35."""
     return _is_npu_arch(3510)
+
+
+@functools.lru_cache(maxsize=2)
+def get_grouped_matmul_swiglu_quant(*, require_w4a8: bool) -> Optional[Callable]:
+    """Find the opted-in fused GMM operator for the requested weight format."""
+    if not envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get() or not is_npu_arch22():
+        return None
+    try:
+        import sgl_kernel_npu
+    except ImportError:
+        return None
+
+    manifest = getattr(sgl_kernel_npu, "_manifest", {})
+    native_ops = manifest.get("operators_by_type", {}).get("cann", ())
+    if "grouped_matmul_swiglu_quant" not in native_ops and not any(
+        "sgl_grouped_matmul_swiglu_quant" in item.get("ops", ())
+        for item in manifest.get("third_party", ())
+    ):
+        return None
+    from sgl_kernel_npu.operators.moe import grouped_matmul_swiglu_quant
+
+    # The first version of this operator only supports W8A8.
+    if (
+        require_w4a8
+        and "weight_assist_matrix"
+        not in signature(grouped_matmul_swiglu_quant).parameters
+    ):
+        return None
+    return grouped_matmul_swiglu_quant
 
 
 # SoC version reported by Ascend 950 (Atlas A5) devices; later aclnn-only
@@ -335,6 +365,7 @@ def init_npu_backend():
 
     # The A3 bundle registers overlapping Torch schemas (e.g. sparse_flash_mla).
     # Don't register them again through the standalone CANN wheel.
+    # Select A5's vendor bindings after device selection. A3 uses sgl-kernel-npu.
     torch_npu.npu._lazy_call(register_dsv41_vendor_ops)
 
     # These imports lead to unpredictable behavior in diffusion models
