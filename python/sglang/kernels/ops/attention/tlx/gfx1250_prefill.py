@@ -12,6 +12,8 @@ possible left-edge window pages. Q descriptor bounds cover ragged tails. Windows
 keys including self; window 0 means global. Cached prefixes use bottom-right causal alignment.
 """
 
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -66,13 +68,13 @@ def _dot(a, b, c):
 
 
 @triton.jit
-def _scale_online(scores):
+def _scale_online(scores, SCORE_SCALE: tl.constexpr):
     # The max and exponent must use the same rounded FP32 scores. Prevent
     # fusion into score*scale-center after the maximum has been rounded.
     return tl.inline_asm_elementwise(
-        "v_mul_f32 $0, 0x3e38aa3b, $1;",
-        constraints="=v,v",
-        args=[scores],
+        "v_mul_f32 $0, $2, $1;",
+        constraints="=v,v,v",
+        args=[scores, tl.full((), SCORE_SCALE, tl.float32)],
         dtype=tl.float32,
         is_pure=True,
         pack=1,
@@ -107,13 +109,14 @@ def _consume(
     WINDOW: tl.constexpr,
     BM: tl.constexpr,
     FIXED: tl.constexpr,
+    SCORE_SCALE: tl.constexpr,
     MASK: tl.constexpr = True,
 ):
     scores = _dot(q, k, tl.zeros((q.shape[0], k.shape[1]), tl.float32))
     if FIXED:
-        scores *= 0.125 * 1.4426950408889634
+        scores *= SCORE_SCALE
     else:
-        scores = _scale_online(scores)
+        scores = _scale_online(scores, SCORE_SCALE)
     if MASK:
         keys = key_start + tl.arange(0, 64)
         valid = (keys[None, :] <= rows[:, None] + SK - SQ) & (keys[None, :] < SK)
@@ -155,10 +158,9 @@ def _scores(
     WINDOW: tl.constexpr,
     BM: tl.constexpr,
     SPLIT: tl.constexpr,
+    SCORE_SCALE: tl.constexpr,
 ):
-    scores = _dot(q, k, tl.zeros((q.shape[0], k.shape[1]), tl.float32)) * (
-        0.125 * 1.4426950408889634
-    )
+    scores = _dot(q, k, tl.zeros((q.shape[0], k.shape[1]), tl.float32)) * SCORE_SCALE
     partial = True
     if SPLIT:
         full = page * 64 + 63 <= first_q
@@ -195,10 +197,13 @@ def _prob(
     WINDOW: tl.constexpr,
     BM: tl.constexpr,
     SPLIT: tl.constexpr,
+    SCORE_SCALE: tl.constexpr,
 ):
     # This helper consumes only the final two pages. They are entirely
     # above a 2048-token window's lower edge; only causality can mask them.
-    scores = _scores(q, k, rows, page, first_q, last_q, SQ, SK, 0, BM, SPLIT)
+    scores = _scores(
+        q, k, rows, page, first_q, last_q, SQ, SK, 0, BM, SPLIT, SCORE_SCALE=SCORE_SCALE
+    )
     return _finish(scores, denom, maximum, BM, q.dtype)
 
 
@@ -314,6 +319,7 @@ def _pass(
     DEEP: tl.constexpr,
     PAGE: tl.constexpr,
     HAS_SCALE: tl.constexpr,
+    SCORE_SCALE: tl.constexpr,
     FACTOR: tl.constexpr = 1,
     CHUNK=0,
     Q_START=0,
@@ -431,12 +437,34 @@ def _pass(
         q = _load_q(qb, BM, GROUP, k_scale, HAS_SCALE)
         k_first = _get_k(kb, k16, 0, 1, SUB, FP8)
         first_scores = _scores(
-            q, k_first, rows, reference_first, first_q, last_q, SQ, SK, WINDOW, BM, True
+            q,
+            k_first,
+            rows,
+            reference_first,
+            first_q,
+            last_q,
+            SQ,
+            SK,
+            WINDOW,
+            BM,
+            True,
+            SCORE_SCALE=SCORE_SCALE,
         )
         first_max = tl.max(first_scores, 1)
         k_last = _get_k(kb, k16, 1, 0, SUB, FP8)
         last_scores = _scores(
-            q, k_last, rows, reference_page, first_q, last_q, SQ, SK, WINDOW, BM, True
+            q,
+            k_last,
+            rows,
+            reference_page,
+            first_q,
+            last_q,
+            SQ,
+            SK,
+            WINDOW,
+            BM,
+            True,
+            SCORE_SCALE=SCORE_SCALE,
         )
         maximum = tl.maximum(first_max, tl.max(last_scores, 1))
         maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
@@ -461,9 +489,7 @@ def _pass(
         k = _get_k(kb, k16, 0, 2, SUB, FP8)
         tlx.workgroup_barrier()
         if BM // GROUP <= 64:
-            first_scores = _dot(q, k, tl.zeros((BM, 64), tl.float32)) * (
-                0.125 * 1.4426950408889634
-            )
+            first_scores = _dot(q, k, tl.zeros((BM, 64), tl.float32)) * SCORE_SCALE
             if WINDOW:
                 keys = first_page * 64 + tl.arange(0, 64)
                 first_scores = tl.where(
@@ -473,7 +499,18 @@ def _pass(
                 )
         else:
             first_scores = _scores(
-                q, k, rows, first_page, first_q, last_q, SQ, SK, WINDOW, BM, SPLIT_MASK
+                q,
+                k,
+                rows,
+                first_page,
+                first_q,
+                last_q,
+                SQ,
+                SK,
+                WINDOW,
+                BM,
+                SPLIT_MASK,
+                SCORE_SCALE=SCORE_SCALE,
             )
         if SAMPLED:
             first_max = tl.max(first_scores, 1)
@@ -487,9 +524,9 @@ def _pass(
                 _put(Kh, kp, 0, Table, reference_page, NPAGES, KH, PAGE)
                 reference_k = _get_k(kb, k16, 0, 0, SUB, FP8)
             if BM // GROUP <= 64:
-                reference_scores = _dot(
-                    q, reference_k, tl.zeros((BM, 64), tl.float32)
-                ) * (0.125 * 1.4426950408889634)
+                reference_scores = (
+                    _dot(q, reference_k, tl.zeros((BM, 64), tl.float32)) * SCORE_SCALE
+                )
             else:
                 reference_scores = _scores(
                     q,
@@ -503,6 +540,7 @@ def _pass(
                     WINDOW,
                     BM,
                     True,
+                    SCORE_SCALE=SCORE_SCALE,
                 )
             if WINDOW:
                 keys = reference_page * 64 + tl.arange(0, 64)
@@ -530,8 +568,8 @@ def _pass(
             # when runtime lengths place a query tile across a page boundary.
             if not SAMPLED:
                 if BM // GROUP <= 64:
-                    next_scores = _dot(q, k, tl.zeros((BM, 64), tl.float32)) * (
-                        0.125 * 1.4426950408889634
+                    next_scores = (
+                        _dot(q, k, tl.zeros((BM, 64), tl.float32)) * SCORE_SCALE
                     )
                     keys = (first_page + 1) * 64 + tl.arange(0, 64)
                     next_scores = tl.where(
@@ -552,6 +590,7 @@ def _pass(
                         WINDOW,
                         BM,
                         True,
+                        SCORE_SCALE=SCORE_SCALE,
                     )
             v = _get_v(vb, v16, 0, 2, SUB, FP8)
             _put(Kh, kp, 1, Table, first_page + 3, NPAGES, KH, PAGE)
@@ -570,9 +609,10 @@ def _pass(
             # when a runtime prefix places the query tile across a page.
             # The prologue and peeled step covered both lower-edge pages.
             if BM // GROUP <= 64:
-                next_scores = _dot(
-                    q, k, tl.zeros((q.shape[0], k.shape[1]), tl.float32)
-                ) * (0.125 * 1.4426950408889634)
+                next_scores = (
+                    _dot(q, k, tl.zeros((q.shape[0], k.shape[1]), tl.float32))
+                    * SCORE_SCALE
+                )
             else:
                 next_scores = _scores(
                     q,
@@ -586,6 +626,7 @@ def _pass(
                     WINDOW,
                     BM,
                     SPLIT_MASK,
+                    SCORE_SCALE=SCORE_SCALE,
                 )
             v = _get_v(vb, v16, slot, 2, SUB, FP8)
             _put(Kh, kp, 1 - slot, Table, page + 3, NPAGES, KH, PAGE)
@@ -613,6 +654,7 @@ def _pass(
             WINDOW,
             BM,
             SPLIT_MASK,
+            SCORE_SCALE=SCORE_SCALE,
         )
         k = _get_k(kb, k16, slot, 1, SUB, FP8)
         _put(Vh, vp, slot, Table, v_tile, NPAGES, KH, PAGE)
@@ -633,6 +675,7 @@ def _pass(
             WINDOW,
             BM,
             SPLIT_MASK,
+            SCORE_SCALE=SCORE_SCALE,
         )
         v = _get_v(vb, v16, slot, 0, SUB, FP8)
         if SK % 64:
@@ -675,7 +718,8 @@ def _pass(
                         WINDOW,
                         BM,
                         FIXED,
-                        False,
+                        SCORE_SCALE=SCORE_SCALE,
+                        MASK=False,
                     )
                 else:
                     acc, maximum, denom = _consume(
@@ -692,6 +736,7 @@ def _pass(
                         WINDOW,
                         BM,
                         FIXED,
+                        SCORE_SCALE=SCORE_SCALE,
                     )
             else:
                 acc, maximum, denom = _consume(
@@ -708,6 +753,7 @@ def _pass(
                     WINDOW,
                     BM,
                     FIXED,
+                    SCORE_SCALE=SCORE_SCALE,
                 )
         tlx.tdm_async_wait(0)
     if FIXED:
@@ -741,6 +787,7 @@ def _prefill_kernel(
     BM: tl.constexpr,
     PAGE: tl.constexpr,
     HAS_SCALE: tl.constexpr,
+    SCORE_SCALE: tl.constexpr,
 ):
     batch = tl.program_id(2)
     q_start = tl.load(CuQ + batch)
@@ -752,12 +799,14 @@ def _prefill_kernel(
         retry = _pass(
             Q, K, V, Tables, Out, sq, sk, NPAGES, KScale, VScale, KH, TABLE_STRIDE, WINDOW,
             BM, 8, True, True, True, True, PAGE, HAS_SCALE, Q_START=q_start,
+            SCORE_SCALE=SCORE_SCALE,
         )  # fmt: skip
         if retry:
             for chunk in tl.range(2, loop_unroll_factor=1):
                 _pass(
                     Q, K, V, Tables, Out, sq, sk, NPAGES, KScale, VScale, KH, TABLE_STRIDE, WINDOW,
-                    BM // 2, 8, True, True, False, False, PAGE, HAS_SCALE, 2, chunk, q_start,
+                    BM // 2, 8, True, True, False, False, PAGE, HAS_SCALE,
+                    SCORE_SCALE=SCORE_SCALE, FACTOR=2, CHUNK=chunk, Q_START=q_start,
                 )  # fmt: skip
 
 
@@ -815,8 +864,8 @@ def unsupported_reason(
         s.numel() != 1 or s.dtype != torch.float32 for s in (k_scale, v_scale)
     ):
         return "needs scalar FP32 K/V scales"
-    if softmax_scale != HEAD_DIM**-0.5:
-        return "needs softmax scale 1/sqrt(64)"
+    if not math.isfinite(softmax_scale) or softmax_scale <= 0:
+        return "needs a positive finite softmax scale"
     if window not in (0, *WINDOWS):
         return f"needs a global window or one of {WINDOWS} keys"
     if not all(t.is_contiguous() for t in (q, k, v, out)):
@@ -843,6 +892,8 @@ def paged_prefill(
     window=0,
     k_scale=None,
     v_scale=None,
+    *,
+    softmax_scale=HEAD_DIM**-0.5,
 ):
     """Causal paged prefill into out; arguments must pass unsupported_reason.
 
@@ -862,6 +913,7 @@ def paged_prefill(
         q, k, v, block_table, out, cu_seqlens_q, seqused_k,
         k_scale if has_scale else cu_seqlens_q, v_scale if has_scale else cu_seqlens_q,
         k.shape[0], block_table.stride(0), kv_heads, window, bm, k.shape[1], has_scale,
+        SCORE_SCALE=softmax_scale * math.log2(math.e),
         num_warps=4 if bm >= 256 else 2, waves_per_eu=1, reverse_local_assignment=True,
         llvm_fn_attrs="amdgpu-sched-strategy=coexec",
     )  # fmt: skip

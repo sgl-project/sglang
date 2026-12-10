@@ -245,6 +245,7 @@ class TlxAttnBackend(AiterAttnBackend):
                     cu_seqlens_q=args["cu_seqlens_q"],
                     seqused_k=args["seqused_k"],
                     max_seqlen_q=args["max_seqlen_q"],
+                    softmax_scale=args["softmax_scale"],
                 )
                 return "paged_prefill"
         return None

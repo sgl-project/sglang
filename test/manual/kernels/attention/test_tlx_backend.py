@@ -56,9 +56,13 @@ class TestTlxBackend(CustomTestCase):
         ):
             raise unittest.SkipTest("requires gfx1250 and the uTLX TDM extension")
 
-    def case(self, qlens, klens, window=-1):
+    def case(self, qlens, klens, window=-1, *, softmax_scale=0.125):
         args, reference = make_paged_case(
-            fp8=True, qlens=qlens, klens=klens, window=window, softmax_scale=0.125
+            fp8=True,
+            qlens=qlens,
+            klens=klens,
+            window=window,
+            softmax_scale=softmax_scale,
         )
         backend = object.__new__(TlxAttnBackend)
         backend._tlx_attention = unified_attention
@@ -162,7 +166,7 @@ class TestTlxBackend(CustomTestCase):
         for window in (-1, 31, 2047):
             with self.subTest(window=window):
                 backend, batch, layer, args, reference = self.case(
-                    (17, 129), (17, 2048), window
+                    (17, 129), (17, 2048), window, softmax_scale=5.4730064863875 / 8
                 )
                 output = backend.forward_extend(
                     args["q"], None, None, layer, batch, save_kv_cache=False

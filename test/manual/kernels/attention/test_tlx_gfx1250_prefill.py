@@ -18,7 +18,9 @@ class TestGfx1250Prefill(CustomTestCase):
         ):
             raise unittest.SkipTest("requires gfx1250 and the uTLX TDM extension")
 
-    def run_case(self, page, fp8, window, qlens, klens, q_gain=1.0):
+    def run_case(
+        self, page, fp8, window, qlens, klens, q_gain=1.0, softmax_scale=0.125
+    ):
         from sglang.kernels.ops.attention.tlx import gfx1250_prefill as prefill
 
         args, _ = make_paged_case(
@@ -27,7 +29,7 @@ class TestGfx1250Prefill(CustomTestCase):
             qlens=qlens,
             klens=klens,
             window=window,
-            softmax_scale=0.125,
+            softmax_scale=softmax_scale,
         )
         # Large logits push the fixed-center pass into its online-softmax replay.
         args["q"].mul_(q_gain)
@@ -42,7 +44,7 @@ class TestGfx1250Prefill(CustomTestCase):
                 args["out"],
                 args["block_table"],
                 args["max_seqlen_k"],
-                0.125,
+                softmax_scale,
                 window,
                 **scales,
             )
@@ -58,6 +60,7 @@ class TestGfx1250Prefill(CustomTestCase):
             args["max_seqlen_q"],
             args["max_seqlen_k"],
             window,
+            softmax_scale=softmax_scale,
             **scales,
         )
         self.assertTrue(torch.isfinite(actual).all().item())
@@ -92,6 +95,21 @@ class TestGfx1250Prefill(CustomTestCase):
                     self.run_case(
                         page, fp8, -1, qlens=(900, 300), klens=(900, 4000), q_gain=40.0
                     )
+
+    def test_muse_spark_softmax_scale(self):
+        scale = 5.4730064863875 / 8
+        for window in (-1, 2046):
+            with self.subTest(window=window):
+                self.run_case(16, True, window, (512,), (2048,), softmax_scale=scale)
+                self.run_case(
+                    16,
+                    True,
+                    window,
+                    (129, 17),
+                    (512, 2048),
+                    q_gain=40.0,
+                    softmax_scale=scale,
+                )
 
 
 if __name__ == "__main__":
