@@ -93,6 +93,302 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         sail_mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
         super().tearDown()
 
+    def test_fp4_scale_override_preserves_non_sail_lora(self):
+        from sglang.srt.layers.quantization import fp8
+
+        method = object.__new__(fp8.Fp8MoEMethod)
+        method.is_fp4_expert = True
+        method.use_marlin = False
+        method.use_mxfp8 = False
+        method.block_quant = True
+        method.quant_config = SimpleNamespace(is_checkpoint_fp8_serialized=True)
+        method._tp_weight_block_sizes = MagicMock(return_value=([128, 128], None))
+        method._supports_blockwise_fp8_tail = MagicMock(return_value=False)
+        with (
+            patch.object(fp8, "_is_sail", False),
+            patch.object(fp8, "_block_fp8_experts_on_triton", return_value=False),
+            patch.object(
+                fp8, "get_moe_runner_backend", return_value=MoeRunnerBackend.LORA_TRITON
+            ),
+            patch.object(fp8.Fp8MoEMethod, "create_fp8_moe_weight_") as create,
+            patch.object(sail_mxfp4, "mixed_fp4_scale_kwargs") as sail_policy,
+        ):
+            method.create_weights(SimpleNamespace(), 1, 128, 128, torch.bfloat16)
+        create.assert_called_once()
+        self.assertEqual(
+            create.call_args.kwargs["fp4_scale_dtype"], torch.float8_e8m0fnu
+        )
+        sail_policy.assert_not_called()
+
+    def test_sail_buffer_collection_owns_stream_scope_and_deduplicates(self):
+        buffer = SimpleNamespace(buffer=SimpleNamespace(nbytes=16))
+        events = []
+
+        def allocate():
+            events.append("allocate")
+            return buffer
+
+        model = SimpleNamespace(
+            modules=lambda: [
+                SimpleNamespace(experts=object(), mega_moe_buffer=allocate),
+                SimpleNamespace(experts=object(), mega_moe_buffer=allocate),
+                SimpleNamespace(),
+            ]
+        )
+        forward = MagicMock()
+        forward.wait_stream.side_effect = lambda stream: events.append("forward.wait")
+        current = MagicMock()
+        current.wait_stream.side_effect = lambda stream: events.append("current.wait")
+
+        @contextmanager
+        def stream_scope(stream):
+            self.assertIs(stream, forward)
+            events.append("enter")
+            yield
+            events.append("exit")
+
+        for sail in (False, True):
+            events.clear()
+            with (
+                self.subTest(sail=sail),
+                patch.object(mega_moe, "_is_sail", sail),
+                patch.object(
+                    mega_moe,
+                    "get_moe_a2a_backend",
+                    return_value=SimpleNamespace(is_megamoe=lambda: True),
+                ),
+                patch.object(mega_moe, "_use_amd_flydsl_mega_moe", return_value=False),
+                patch.object(mega_moe, "is_mega_moe_experts_ready", return_value=True),
+                patch.object(
+                    mega_moe, "_is_mega_moe_localization_enabled", return_value=False
+                ),
+                patch.object(mega_moe.logger, "info") as log,
+                patch.object(
+                    torch.cuda, "current_stream", return_value=current
+                ) as get_stream,
+                patch.object(torch.cuda, "stream", side_effect=stream_scope),
+            ):
+                mega_moe.allocate_mega_moe_buffers(model, forward_stream=forward)
+                self.assertIn("1,", log.call_args.args[0])
+                if sail:
+                    self.assertEqual(
+                        events,
+                        [
+                            "forward.wait",
+                            "enter",
+                            "allocate",
+                            "allocate",
+                            "exit",
+                            "current.wait",
+                        ],
+                    )
+                    get_stream.assert_called_once()
+                else:
+                    self.assertEqual(events, ["allocate", "allocate"])
+                    get_stream.assert_not_called()
+
+    def test_isolation_expands_shared_helper_bodies_without_hiding_changes(self):
+        import ast
+        import runpy
+        from pathlib import Path
+
+        verifier = runpy.run_path(
+            str(
+                Path(__file__).resolve().parents[5]
+                / "test/manual/moe/verify_sail_megamoe_isolation.py"
+            )
+        )
+
+        def project(source):
+            return ast.dump(
+                verifier["migration_ast"](ast.parse(source).body[0], source)
+            )
+
+        cases = (
+            (
+                "def run(model):\n    buffers = {}\n    buffers['x'] = model\n    return buffers\n",
+                "def run(model):\n    buffers = _collect_mega_moe_buffers(model)\n    return buffers\n"
+                "def _collect_mega_moe_buffers(model):\n    buffers = {}\n    buffers['x'] = model\n    return buffers\n",
+                "buffers['x'] = model",
+                "buffers['x'] = wrong_model",
+            ),
+            (
+                "def run(cfg, model_label, max_tokens_per_rank):\n    check(cfg)\n",
+                "def run(cfg, model_label, max_tokens_per_rank):\n    validate_mega_moe_prefill_token_budget(cfg, model_label, max_tokens_per_rank)\n"
+                "def validate_mega_moe_prefill_token_budget(cfg, model_label, max_tokens_per_rank, *, include_prefill_max_tokens=False):\n    check(cfg)\n",
+                "check(cfg)",
+                "wrong_check(cfg)",
+            ),
+            (
+                "def run(moe, hidden_states, forward_batch, input_ids_global):\n    return _run_mega_routed(moe)\n",
+                "def run(moe, hidden_states, forward_batch, input_ids_global):\n    return _forward_mega_moe(moe, hidden_states, forward_batch, input_ids_global, routed_forward=_run_mega_routed)\n"
+                "def _forward_mega_moe(moe, hidden_states, forward_batch, input_ids_global, *, routed_forward):\n    return routed_forward(moe)\n",
+                "return routed_forward(moe)",
+                "return wrong_forward(moe)",
+            ),
+            (
+                "def run():\n    return _device_sm // 10 != 10\n",
+                "def run():\n    return not _mega_gate_platform_supported()\n"
+                "def _mega_gate_platform_supported():\n    if _is_sail:\n        return ppu_gate()\n    return _device_sm // 10 == 10\n",
+                "== 10",
+                "== 9",
+            ),
+        )
+        for original, extracted, old, new in cases:
+            with self.subTest(helper=old):
+                self.assertEqual(project(original), project(extracted))
+                self.assertNotEqual(
+                    project(original), project(extracted.replace(old, new))
+                )
+        with self.assertRaises(AssertionError):
+            project(
+                cases[1][1].replace(
+                    "max_tokens_per_rank)\n",
+                    "max_tokens_per_rank, unexpected=True)\n",
+                    1,
+                )
+            )
+
+    def test_compressed_fp8_deepgemm_stays_in_sail_dispatch(self):
+        from compressed_tensors.quantization import QuantizationStrategy
+
+        from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            compressed_tensors_w8a8_fp8_moe as scheme_module,
+        )
+
+        layer = SimpleNamespace(
+            w13_weight=object(),
+            w2_weight=object(),
+            w13_weight_scale=object(),
+            w2_weight_scale=object(),
+        )
+        dispatch = SimpleNamespace(hidden_states=torch.ones(1, 2))
+        for strategy in (
+            QuantizationStrategy.CHANNEL,
+            QuantizationStrategy.TENSOR,
+            QuantizationStrategy.BLOCK,
+        ):
+            method = object.__new__(scheme_module.CompressedTensorsW8A8Fp8MoE)
+            method.weight_quant = SimpleNamespace(strategy=strategy)
+            method.block_quant = strategy == QuantizationStrategy.BLOCK
+            method.weight_block_size = [128, 128] if method.block_quant else None
+            method.use_flashinfer_trtllm = True
+            method.get_triton_quant_info = MagicMock(return_value=object())
+            runner = SimpleNamespace(
+                runner_backend=MoeRunnerBackend.DEEP_GEMM,
+                run=MagicMock(side_effect=lambda dispatch, info: info),
+            )
+            with (
+                self.subTest(strategy=strategy),
+                patch.object(scheme_module, "_is_xpu", False),
+                patch.object(
+                    scheme_module,
+                    "get_moe_runner_backend",
+                    return_value=MoeRunnerBackend.DEEP_GEMM,
+                ),
+                patch("sglang.srt.layers.moe.MoeRunner", return_value=runner) as create,
+                patch(
+                    "sglang.srt.hardware_backend.sail.moe.deepgemm_moe.deepgemm_moe_selected_for_a2a",
+                    return_value=False,
+                ),
+                patch(
+                    "sglang.srt.hardware_backend.sail.moe.deepgemm_moe.deepgemm_moe_selected_for_auto",
+                    return_value=False,
+                ),
+            ):
+                with patch.object(scheme_module, "_is_sail", False):
+                    with self.assertRaisesRegex(ValueError, "got deep_gemm"):
+                        method.create_moe_runner(layer, SimpleNamespace())
+                    create.assert_not_called()
+                with patch.object(scheme_module, "_is_sail", True):
+                    method.create_moe_runner(layer, SimpleNamespace())
+                    info = method.apply_weights(layer, dispatch)
+                    self.assertIsInstance(info, DeepGemmMoeQuantInfo)
+                    self.assertEqual(info.block_shape, method.weight_block_size)
+                    self.assertEqual(
+                        info.per_channel_quant, strategy == QuantizationStrategy.CHANNEL
+                    )
+                    self.assertFalse(method.use_flashinfer_trtllm)
+                    method.get_triton_quant_info.assert_not_called()
+                    runner.run.assert_called_once_with(dispatch, info)
+                with patch.object(scheme_module, "_is_sail", False):
+                    runner.runner_backend = MoeRunnerBackend.TRITON
+                    method.apply_weights(layer, dispatch)
+                    method.get_triton_quant_info.assert_called_once_with(layer)
+                    self.assertIs(
+                        runner.run.call_args.args[1],
+                        method.get_triton_quant_info.return_value,
+                    )
+
+    def test_isolation_allows_only_exact_legacy_compressed_fp8_tail_removal(self):
+        import ast
+        import runpy
+        import textwrap
+        from pathlib import Path
+
+        verifier = runpy.run_path(
+            str(
+                Path(__file__).resolve().parents[5]
+                / "test/manual/moe/verify_sail_megamoe_isolation.py"
+            )
+        )
+        prefix = (
+            "class CompressedTensorsW8A8Fp8MoE:\n"
+            "    def apply_weights(self, layer, dispatch_output):\n"
+            "        if self.runner.runner_backend.is_aiter():\n"
+            "            return aiter_output\n"
+            "        elif self.weight_quant.strategy == QuantizationStrategy.BLOCK:\n"
+            "            return block_output\n"
+            "        else:\n"
+        )
+        tail = """if self.runner.runner_backend.is_deep_gemm():
+    from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
+    quant_info = DeepGemmMoeQuantInfo(
+        w13_weight=layer.w13_weight,
+        w2_weight=layer.w2_weight,
+        use_fp8=True,
+        per_channel_quant=self.weight_quant.strategy == QuantizationStrategy.CHANNEL,
+        w13_scale=layer.w13_weight_scale,
+        w2_scale=layer.w2_weight_scale,
+        block_shape=None,
+    )
+else:
+    quant_info = self.get_triton_quant_info(layer)
+return self.runner.run(dispatch_output, quant_info)
+"""
+        original = prefix + textwrap.indent(tail, "            ")
+        cleaned = prefix + textwrap.indent(
+            "quant_info = self.get_triton_quant_info(layer)\n"
+            "return self.runner.run(dispatch_output, quant_info)\n",
+            "            ",
+        )
+        normalize = verifier["normalize_legacy_compressed_fp8_tail"]
+        expected = normalize(ast.parse(original).body[0])
+
+        def project(source):
+            return verifier["migration_ast"](ast.parse(source).body[0], source)
+
+        self.assertEqual(ast.dump(expected), ast.dump(project(cleaned)))
+        self.assertNotEqual(ast.dump(expected), ast.dump(project(original)))
+        for old, new in (
+            ("use_fp8=True", "use_fp8=False"),
+            ("block_shape=None", "block_shape=[128, 128]"),
+            ("self.get_triton_quant_info(layer)", "self.other_quant_info(layer)"),
+            (
+                "self.runner.run(dispatch_output, quant_info)",
+                "self.runner.run(dispatch_output, wrong_info)",
+            ),
+            ("CompressedTensorsW8A8Fp8MoE", "OtherScheme"),
+        ):
+            with self.subTest(change=old), self.assertRaises(AssertionError):
+                normalize(ast.parse(original.replace(old, new)).body[0])
+        changed = cleaned.replace(
+            "self.runner.run(dispatch_output, quant_info)",
+            "self.runner.run(dispatch_output, wrong_info)",
+        )
+        self.assertNotEqual(ast.dump(expected), ast.dump(project(changed)))
+
     def test_sail_precision_aliases_share_a_workspace(self):
         self.deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(
             side_effect=lambda *args, **kwargs: object()

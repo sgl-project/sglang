@@ -258,13 +258,7 @@ def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
     return rows
 
 
-def validate_mega_moe_token_budget(
-    server_args: ServerArgs,
-    model_label: str,
-    *,
-    require_eager_decode_bound: bool = False,
-    ppu_channelwise_fp8: bool = False,
-) -> None:
+def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
         return
@@ -275,12 +269,7 @@ def validate_mega_moe_token_budget(
             validate_mega_moe_token_budget as validate_sail_token_budget,
         )
 
-        return validate_sail_token_budget(
-            cfg,
-            model_label,
-            require_eager_decode_bound=require_eager_decode_bound,
-            ppu_channelwise_fp8=ppu_channelwise_fp8,
-        )
+        return validate_sail_token_budget(cfg, model_label)
 
     max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()

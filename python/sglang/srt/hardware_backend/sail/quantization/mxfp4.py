@@ -113,6 +113,58 @@ def mega_moe_precision() -> str:
     return "fp8xmxfp4" if w4a8 else "bf16xmxfp4" if w4a16 else "mxf4xmxf4"
 
 
+def mixed_fp4_scale_kwargs(method) -> dict:
+    """Keep raw E8M0 bytes for mixed MegaMoE checkpoints only."""
+    if method.is_fp4_expert and get_moe_a2a_backend().is_megamoe():
+        return {"fp4_scale_dtype": torch.uint8}
+    return {}
+
+
+def configure_moe_method(method) -> None:
+    """MegaMoE owns precision selection instead of the ordinary W4A16 runner."""
+    if method.use_mega_moe:
+        method._mega_moe_mma_type = mega_moe_precision()
+        method.use_deepgemm_mxfp4_w4a16_valu = False
+        method.use_deepgemm_mxfp4_w4a16_mma = False
+    else:
+        (
+            method.use_deepgemm_mxfp4_w4a16_valu,
+            method.use_deepgemm_mxfp4_w4a16_mma,
+        ) = resolved_w4a16_modes()
+
+
+def prepare_moe_layer(method, layer) -> None:
+    if method.use_mega_moe:
+        layer._mega_moe_mma_type = method._mega_moe_mma_type
+
+
+def process_mixed_mega_moe_weights(method, layer) -> bool:
+    """Claim packed FP4 experts before the shared FP8 post-load processors."""
+    if not (method.is_fp4_expert and get_moe_a2a_backend().is_megamoe()):
+        return False
+    if method.dequant_fp4_to_fp8:
+        raise ValueError(
+            "SAIL mixed FP8/MXFP4 MegaMoE requires packed FP4 experts; "
+            "unset SGLANG_DSV4_FP4_DEQUANT."
+        )
+    process_mega_moe_weights(
+        layer,
+        mma_type=mega_moe_precision(),
+        with_bias=method.with_bias,
+        scale_names=("w13_weight_scale_inv", "w2_weight_scale_inv"),
+    )
+    return True
+
+
+def process_moe_weights(method, layer) -> bool:
+    if not method.use_mega_moe:
+        return False
+    process_mega_moe_weights(
+        layer, mma_type=method._mega_moe_mma_type, with_bias=method.with_bias
+    )
+    return True
+
+
 def validate_mega_moe_eplb(mma_type: str, enable_eplb: bool) -> None:
     if mma_type == "fp8xmxfp4" and enable_eplb:
         raise ValueError(

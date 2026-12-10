@@ -168,6 +168,24 @@ def checkpoint_validator(model, params_dict):
     return None
 
 
+def defer_expert_layout() -> bool:
+    """SM80 decides INT8 versus FP4 after quantization and load-format resolution."""
+    from sglang.srt.utils import get_device_sm
+
+    return get_device_sm() == 80
+
+
+def finalize_expert_layout(model_config, quantization_config, routed_quant_method):
+    from sglang.srt.configs.model_config import is_deepseek_v4
+
+    if (
+        is_deepseek_v4(model_config.hf_config)
+        and routed_quant_method is None
+        and defer_expert_layout()
+    ):
+        infer_expert_layout(model_config, quantization_config)
+
+
 def infer_expert_layout(model_config, quantization_config):
     import logging
 

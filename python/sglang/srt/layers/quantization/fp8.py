@@ -2268,6 +2268,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         )
         if self.is_fp4_expert and get_moe_runner_backend().is_lora():
             extra_weight_attrs["fp4_scale_dtype"] = torch.float8_e8m0fnu
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                mixed_fp4_scale_kwargs,
+            )
+
+            extra_weight_attrs.update(mixed_fp4_scale_kwargs(self))
         global _rocm_triton_expert_layout
         triton_layout = _block_fp8_experts_on_triton(
             block_quant=self.block_quant,
@@ -2293,13 +2299,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             is_fp4_expert=self.is_fp4_expert,
             params_dtype=params_dtype,
             with_bias=with_bias,
-            fp4_scale_dtype=(
-                torch.uint8
-                if _is_sail
-                and self.is_fp4_expert
-                and get_moe_a2a_backend().is_megamoe()
-                else None
-            ),
             weight_block_size=self.weight_block_size,
             w2_weight_block_size=self.w2_weight_block_size,
             allow_fp8_blockwise_tail=self._supports_blockwise_fp8_tail(layer),
@@ -2379,24 +2378,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         logger.warning_once("Dequantized FP4 MoE expert weights to FP8.")
 
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
-        if _is_sail and self.is_fp4_expert and get_moe_a2a_backend().is_megamoe():
+        if _is_sail:
             from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
-                mega_moe_precision,
-                process_mega_moe_weights,
+                process_mixed_mega_moe_weights,
             )
 
-            if self.dequant_fp4_to_fp8:
-                raise ValueError(
-                    "SAIL mixed FP8/MXFP4 MegaMoE requires packed FP4 experts; "
-                    "unset SGLANG_DSV4_FP4_DEQUANT."
-                )
-            process_mega_moe_weights(
-                layer,
-                mma_type=mega_moe_precision(),
-                with_bias=self.with_bias,
-                scale_names=("w13_weight_scale_inv", "w2_weight_scale_inv"),
-            )
-            return
+            if process_mixed_mega_moe_weights(self, layer):
+                return
         if _use_aiter and self.is_fp4_expert:
             if get_moe_a2a_backend().is_megamoe() and self.dequant_fp4_to_fp8:
                 raise ValueError(

@@ -192,12 +192,12 @@ def test_inventory(source):
     return inventory, registrations
 
 
-def check_tests(ported):
+def check_tests(ported, extra_paths=()):
     for path in (
         "test/registered/unit/layers/moe/test_mega_moe_deepgemm_api.py",
         "test/registered/unit/server_args/test_server_args.py",
         "test/registered/unit/layers/attention/test_pla_kda_dispatch.py",
-    ):
+    ) + extra_paths:
         before, old_reg = test_inventory(git_source(ported, path))
         after, new_reg = test_inventory(working_source(path))
         assert before.keys() <= after.keys(), f"Lost test methods: {path}"
@@ -232,6 +232,7 @@ class MigrationProjection(CudaProjection):
         },
         "_run_mega_routed": {"valid_rows": None},
         "run_mega_routed_experts": {"activation_alpha": None},
+        "allocate_mega_moe_buffers": {"forward_stream": None},
     }
     remote = ast.parse(
         "parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE", mode="eval"
@@ -273,6 +274,21 @@ class MigrationProjection(CudaProjection):
         ):
             same = node.left.value is node.comparators[0].value
             return ast.Constant(same if isinstance(node.ops[0], ast.Is) else not same)
+        return node
+
+    def visit_UnaryOp(self, node):
+        node = super().visit_UnaryOp(node)
+        if (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, ast.Not)
+            and isinstance(node.operand, ast.Compare)
+            and len(node.operand.ops) == 1
+            and isinstance(node.operand.ops[0], ast.Eq)
+            and ast.unparse(node.operand.left) == "_device_sm // 10"
+            and ast.unparse(node.operand.comparators[0]) == "10"
+        ):
+            node.operand.ops = [ast.NotEq()]
+            return node.operand
         return node
 
     def visit_Call(self, node):
@@ -380,6 +396,141 @@ class MigrationProjection(CudaProjection):
         return node
 
 
+class ExpandSharedHelpers(ast.NodeTransformer):
+    """Inline only known shared helpers; compare their actual bodies with upstream."""
+
+    def __init__(self, source):
+        self.helpers = definitions(source)
+
+    def body(self, call):
+        name = ast.unparse(call.func)
+        helper = copy.deepcopy(self.helpers[name])
+        params = [arg.arg for arg in helper.args.args]
+        assert not helper.args.vararg and not helper.args.kwarg
+        assert len(call.args) <= len(params)
+        values = dict(zip(params, call.args))
+        defaults = dict(zip(params[-len(helper.args.defaults) :], helper.args.defaults))
+        defaults.update(
+            zip(
+                (arg.arg for arg in helper.args.kwonlyargs),
+                helper.args.kw_defaults,
+            )
+        )
+        allowed = set(params) | {arg.arg for arg in helper.args.kwonlyargs}
+        for keyword in call.keywords:
+            assert keyword.arg in allowed and keyword.arg not in values
+            values[keyword.arg] = keyword.value
+        for param in allowed - values.keys():
+            assert param in defaults and defaults[param] is not None
+            values[param] = defaults[param]
+
+        class Substitute(ast.NodeTransformer):
+            def visit_Name(self, node):
+                if isinstance(node.ctx, ast.Load) and node.id in values:
+                    return copy.deepcopy(values[node.id])
+                return node
+
+        helper = Substitute().visit(helper)
+        helper = MigrationProjection().visit(CudaProjection().visit(helper))
+        return [
+            node
+            for node in helper.body
+            if not (
+                isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            )
+        ]
+
+    def visit_Expr(self, node):
+        if (
+            isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == "validate_mega_moe_prefill_token_budget"
+        ):
+            return self.body(node.value)
+        return self.generic_visit(node)
+
+    def visit_Assign(self, node):
+        if (
+            isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == "_collect_mega_moe_buffers"
+        ):
+            body = self.body(node.value)
+            assert [ast.unparse(t) for t in node.targets] == ["buffers"]
+            assert isinstance(body[-1], ast.Return)
+            assert ast.unparse(body[-1].value) == "buffers"
+            return body[:-1]
+        return self.generic_visit(node)
+
+    def visit_Return(self, node):
+        if (
+            isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == "_forward_mega_moe"
+        ):
+            return self.body(node.value)
+        return self.generic_visit(node)
+
+    def visit_Call(self, node):
+        if ast.unparse(node.func) == "_mega_gate_platform_supported":
+            body = self.body(node)
+            assert len(body) == 1 and isinstance(body[0], ast.Return)
+            return body[0].value
+        return self.generic_visit(node)
+
+
+def migration_ast(node, source):
+    node = MigrationProjection().visit(CudaProjection().visit(copy.deepcopy(node)))
+    node = ExpandSharedHelpers(source).visit(node)
+    helpers = definitions(source)
+    if "_log_platform_fallback" in helpers:
+        noop = CudaProjection().visit(copy.deepcopy(helpers["_log_platform_fallback"]))
+        assert not noop.body, "Fallback logger is no longer a CUDA no-op"
+        node = RemoveNoopFallback().visit(node)
+    return MigrationProjection().visit(node)
+
+
+def normalize_legacy_compressed_fp8_tail(node):
+    """Allow only the exact PLA tail that is unreachable after SAIL dispatch."""
+    assert isinstance(node, ast.ClassDef) and node.name == "CompressedTensorsW8A8Fp8MoE"
+    methods = [
+        method
+        for method in node.body
+        if isinstance(method, ast.FunctionDef) and method.name == "apply_weights"
+    ]
+    assert len(methods) == 1
+    dispatch = methods[0].body[-1]
+    assert isinstance(dispatch, ast.If)
+    assert ast.unparse(dispatch.test) == "self.runner.runner_backend.is_aiter()"
+    assert len(dispatch.orelse) == 1 and isinstance(dispatch.orelse[0], ast.If)
+    block_dispatch = dispatch.orelse[0]
+    assert (
+        ast.unparse(block_dispatch.test)
+        == "self.weight_quant.strategy == QuantizationStrategy.BLOCK"
+    )
+    legacy = ast.parse(
+        """if self.runner.runner_backend.is_deep_gemm():
+    from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
+    quant_info = DeepGemmMoeQuantInfo(
+        w13_weight=layer.w13_weight,
+        w2_weight=layer.w2_weight,
+        use_fp8=True,
+        per_channel_quant=self.weight_quant.strategy == QuantizationStrategy.CHANNEL,
+        w13_scale=layer.w13_weight_scale,
+        w2_scale=layer.w2_weight_scale,
+        block_shape=None,
+    )
+else:
+    quant_info = self.get_triton_quant_info(layer)
+return self.runner.run(dispatch_output, quant_info)
+"""
+    ).body
+    assert [dump(statement) for statement in block_dispatch.orelse] == [
+        dump(statement) for statement in legacy
+    ], "Unexpected PLA compressed-tensors FP8 tail; do not mask its changes"
+    block_dispatch.orelse = copy.deepcopy(legacy[0].orelse + legacy[1:])
+    return node
+
+
 def check_migration(base):
     """Compare pre-existing shared definitions, not vendor kernel numerics or performance."""
     total = 0
@@ -387,23 +538,37 @@ def check_migration(base):
         "arg_groups/mega_moe_hook.py",
         "configs/model_config.py",
         "layers/moe/mega_moe.py",
+        "layers/moe/mega_gate.py",
+        "layers/quantization/fp8.py",
+        "layers/quantization/mxfp4.py",
         "layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a8_fp8_moe.py",
         "layers/quantization/w8a8_int8.py",
         "lora/layers.py",
         "models/deepseek_v4.py",
+        "models/kimi_k3.py",
         "models/minimax_m3.py",
     ):
         path = SRT + relative
-        before = definitions(git_source(base, path))
-        after = definitions(working_source(path))
+        before_source = git_source(base, path)
+        after_source = working_source(path)
+        before = definitions(before_source)
+        after = definitions(after_source)
         for name, original in before.items():
             assert name in after, f"Removed definition: {path}:{name}"
-            expected = MigrationProjection().visit(
-                CudaProjection().visit(copy.deepcopy(original))
-            )
-            actual = MigrationProjection().visit(
-                CudaProjection().visit(copy.deepcopy(after[name]))
-            )
+            if relative == "models/kimi_k3.py":
+                # Kimi has real non-SAIL locals named valid_rows; do not fold them.
+                expected = CudaProjection().visit(copy.deepcopy(original))
+                actual = CudaProjection().visit(copy.deepcopy(after[name]))
+            else:
+                expected = migration_ast(original, before_source)
+                actual = migration_ast(after[name], after_source)
+                if (
+                    relative
+                    == "layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a8_fp8_moe.py"
+                    and name == "CompressedTensorsW8A8Fp8MoE"
+                ):
+                    # Normalize the baseline only: reintroducing the tail must fail.
+                    expected = normalize_legacy_compressed_fp8_tail(expected)
             if isinstance(actual, ast.ClassDef):
                 old_methods = {
                     n.name for n in expected.body if isinstance(n, ast.FunctionDef)
@@ -440,13 +605,18 @@ def check_migration(base):
                 )
                 raise AssertionError(f"Non-SAIL AST residual: {path}:{name}")
             total += 1
-    print(f"PASS: {total} pre-existing shared definition non-SAIL ASTs match {base}")
+    print(
+        f"PASS: {total} pre-existing shared definition non-SAIL ASTs match {base} "
+        "after checked normalizations (including the exact unreachable FP8 tail)"
+    )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", required=True)
-    parser.add_argument("--ported", default="12139ac8e79f2693a8e35654d61598696821cf53")
+    parser.add_argument(
+        "--ported", help="Pre-extraction ref for helper and test preservation checks"
+    )
     parser.add_argument(
         "--migration",
         action="store_true",
@@ -455,8 +625,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.migration:
         check_migration(args.base)
-        check_tests(args.base)
+        check_tests(
+            args.ported or "HEAD",
+            extra_paths=("test/registered/ppu/test_sail_mega_moe_quantization.py",),
+        )
     else:
+        ported = args.ported or "12139ac8e79f2693a8e35654d61598696821cf53"
         check_cuda(args.base)
-        check_relocations(args.ported)
-        check_tests(args.ported)
+        check_relocations(ported)
+        check_tests(ported)

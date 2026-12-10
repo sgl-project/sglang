@@ -174,6 +174,13 @@ def mega_moe_allocation_stream(forward_stream):
     current_stream.wait_stream(forward_stream)
 
 
+def collect_mega_moe_buffers(model, forward_stream):
+    from sglang.srt.layers.moe.mega_moe import _collect_mega_moe_buffers
+
+    with mega_moe_allocation_stream(forward_stream):
+        return _collect_mega_moe_buffers(model)
+
+
 def is_mega_moe_experts_ready(experts) -> bool:
     if not getattr(experts, "_mega_moe_weights_built", False):
         return False

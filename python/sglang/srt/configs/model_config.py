@@ -996,11 +996,16 @@ class ModelConfig:
             logger.info("Detected MiMo-V2 mxfp4 routed-expert layout.")
 
         # DSV4 mxfp4 layout applies only when the ckpt does not opt in above.
-        from sglang.srt.utils import get_device_sm, is_sail
+        from sglang.srt.utils import is_sail
 
         defer_sail_expert_layout = False
         if is_deepseek_v4(self.hf_config) and routed_experts_quant_method is None:
-            defer_sail_expert_layout = is_sail() and get_device_sm() == 80
+            if is_sail():
+                from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+                    defer_expert_layout,
+                )
+
+                defer_sail_expert_layout = defer_expert_layout()
             if not defer_sail_expert_layout:
                 self.is_fp4_experts = envs.SGLANG_DSV4_FP4_EXPERTS.get()
                 if (
@@ -1161,12 +1166,14 @@ class ModelConfig:
         # Verify quantization
         self._verify_quantization()
         self._apply_load_format_quantization(load_format)
-        if defer_sail_expert_layout:
+        if is_sail():
             from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
-                infer_expert_layout,
+                finalize_expert_layout,
             )
 
-            infer_expert_layout(self, quantization_config)
+            finalize_expert_layout(
+                self, quantization_config, routed_experts_quant_method
+            )
 
         if getattr(self.hf_config, "dual_chunk_attention_config", None) is not None:
             logger.warning(

@@ -40,16 +40,19 @@ def _log_platform_fallback() -> None:
         log_fallback()
 
 
-def mega_gate_supported(moe) -> bool:
+def _mega_gate_platform_supported() -> bool:
     if _is_sail:
         from sglang.srt.hardware_backend.sail.moe.mega_gate import (
             _sail_mega_gate_available,
         )
 
-        if not _sail_mega_gate_available():
-            return False
+        return _sail_mega_gate_available()
+    return _device_sm // 10 == 10
+
+
+def mega_gate_supported(moe) -> bool:
     if (
-        (not _is_sail and _device_sm // 10 != 10)
+        not _mega_gate_platform_supported()
         or moe.config.model_type != "deepseek_v41"
         or moe.topk.enable_waterfill
         or moe.num_fused_shared_experts

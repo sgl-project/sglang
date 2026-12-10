@@ -722,9 +722,8 @@ class TestSailMegaMoEQuantization(CustomTestCase):
                 patch.object(fp8_scheme, "_is_sail", True),
                 patch.object(fp8_scheme, "_is_xpu", False),
                 patch.object(deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
-                patch.object(
-                    fp8_scheme,
-                    "MoeRunner",
+                patch(
+                    "sglang.srt.layers.moe.MoeRunner",
                     side_effect=lambda backend, cfg: NS(
                         runner_backend=backend, run=lambda dispatch, info: info
                     ),
@@ -989,19 +988,19 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         cfg = args(max_running_requests=128)
         with patch.object(hook, "resolving_view", return_value=cfg):
             with self.assertRaisesRegex(ValueError, "128"):
-                hook.validate_mega_moe_token_budget(
-                    None, "DeepseekV4ForCausalLM", require_eager_decode_bound=True
+                config.validate_mega_moe_token_budget(
+                    cfg, "DeepseekV4ForCausalLM", require_eager_decode_bound=True
                 )
             cfg.max_running_requests = 64
-            hook.validate_mega_moe_token_budget(
-                None, "DeepseekV4ForCausalLM", require_eager_decode_bound=True
+            config.validate_mega_moe_token_budget(
+                cfg, "DeepseekV4ForCausalLM", require_eager_decode_bound=True
             )
             cfg.speculative_algorithm = "EAGLE"
             cfg.speculative_num_draft_tokens = 2
             cfg.speculative_eagle_topk = 4
             with self.assertRaisesRegex(ValueError, "256"):
-                hook.validate_mega_moe_token_budget(
-                    None, "DeepseekV4ForCausalLM", require_eager_decode_bound=True
+                config.validate_mega_moe_token_budget(
+                    cfg, "DeepseekV4ForCausalLM", require_eager_decode_bound=True
                 )
             cfg.max_running_requests = None
             for arch, kwargs in (
@@ -1010,37 +1009,37 @@ class TestSailMegaMoEQuantization(CustomTestCase):
                 ("MiniMaxM3SparseForCausalLM", {}),
             ):
                 with self.assertRaisesRegex(ValueError, "max-running-requests"):
-                    hook.validate_mega_moe_token_budget(None, arch, **kwargs)
+                    config.validate_mega_moe_token_budget(cfg, arch, **kwargs)
 
     def test_prefill_budget_includes_graphs_max_tokens_cp_and_dp(self):
         for arch in fp8.CHANNELWISE_FP8_ARCHS:
             cfg = args(disaggregation_mode="prefill", max_prefill_tokens=128)
             with patch.object(hook, "resolving_view", return_value=cfg):
                 with self.assertRaisesRegex(ValueError, "required_per_rank=128"):
-                    hook.validate_mega_moe_token_budget(
-                        None, arch, ppu_channelwise_fp8=True
+                    config.validate_mega_moe_token_budget(
+                        cfg, arch, ppu_channelwise_fp8=True
                     )
                 cfg.enable_prefill_cp, cfg.attn_cp_size = True, 2
-                hook.validate_mega_moe_token_budget(
-                    None, arch, ppu_channelwise_fp8=True
+                config.validate_mega_moe_token_budget(
+                    cfg, arch, ppu_channelwise_fp8=True
                 )
                 cfg.enable_prefill_cp, cfg.attn_cp_size = False, 1
                 cfg.max_prefill_tokens = 32
                 cfg.cuda_graph_config.prefill = NS(backend="full", max_bs=129, bs=[256])
                 with self.assertRaisesRegex(ValueError, "256"):
-                    hook.validate_mega_moe_token_budget(
-                        None, arch, ppu_channelwise_fp8=True
+                    config.validate_mega_moe_token_budget(
+                        cfg, arch, ppu_channelwise_fp8=True
                     )
                 cfg.cuda_graph_config.prefill = NS(backend="disabled", max_bs=0, bs=[])
                 cfg.attn_dp_size, cfg.tp_size = 2, 4
                 cfg.max_prefill_tokens = 64
-                hook.validate_mega_moe_token_budget(
-                    None, arch, ppu_channelwise_fp8=True
+                config.validate_mega_moe_token_budget(
+                    cfg, arch, ppu_channelwise_fp8=True
                 )
                 cfg.max_prefill_tokens = 65
                 with self.assertRaisesRegex(ValueError, "required_per_rank=66"):
-                    hook.validate_mega_moe_token_budget(
-                        None, arch, ppu_channelwise_fp8=True
+                    config.validate_mega_moe_token_budget(
+                        cfg, arch, ppu_channelwise_fp8=True
                     )
 
     def test_minimax_and_glm_mask_inputs_routes_shared_output_and_idle(self):
@@ -1344,9 +1343,7 @@ class TestSailMegaMoEQuantization(CustomTestCase):
             mega_moe.check_mega_moe_shapes(512, 128, "fp8xfp8")
             cfg = args(max_running_requests=None)
             with patch.object(hook, "resolving_view", return_value=cfg):
-                hook.validate_mega_moe_token_budget(
-                    None, "MiniMaxM3SparseForCausalLM", ppu_channelwise_fp8=True
-                )
+                hook.validate_mega_moe_token_budget(None, "MiniMaxM3SparseForCausalLM")
             with patch.object(fp8_scheme, "_is_sail", False):
                 from compressed_tensors.quantization import QuantizationArgs
 

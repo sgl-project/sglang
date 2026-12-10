@@ -447,22 +447,14 @@ def allocate_mega_moe_buffers(model: torch.nn.Module, *, forward_stream=None) ->
     a2a_backend = get_moe_a2a_backend()
     if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):
         return
-    allocation_scope = nullcontext()
     if _is_sail:
         from sglang.srt.hardware_backend.sail.moe.mega_moe import (
-            mega_moe_allocation_stream,
+            collect_mega_moe_buffers,
         )
 
-        allocation_scope = mega_moe_allocation_stream(forward_stream)
-    buffers = {}
-    with allocation_scope:
-        for module in model.modules():
-            # Each MoE block that can run MegaMoE sizes its own buffer.
-            if callable(getattr(module, "mega_moe_buffer", None)) and (
-                is_mega_moe_experts_ready(module.experts)
-            ):
-                buf = module.mega_moe_buffer()
-                buffers[id(buf)] = buf
+        buffers = collect_mega_moe_buffers(model, forward_stream)
+    else:
+        buffers = _collect_mega_moe_buffers(model)
     if buffers:
         logger.info(
             "MegaMoE symmetric buffers resident before KV cache sizing: "
@@ -473,6 +465,18 @@ def allocate_mega_moe_buffers(model: torch.nn.Module, *, forward_stream=None) ->
         # Localization (re)started the MLOPart helper. The stop on buffer creation
         # misses a reused buffer (MTP draft) and one created at the first forward.
         _destroy_mega_moe_localizer()
+
+
+def _collect_mega_moe_buffers(model):
+    buffers = {}
+    for module in model.modules():
+        # Each MoE block that can run MegaMoE sizes its own buffer.
+        if callable(getattr(module, "mega_moe_buffer", None)) and (
+            is_mega_moe_experts_ready(module.experts)
+        ):
+            buf = module.mega_moe_buffer()
+            buffers[id(buf)] = buf
+    return buffers
 
 
 MEGA_MOE_INPUT_TAG = "_mega_moe_input_in_buffer"

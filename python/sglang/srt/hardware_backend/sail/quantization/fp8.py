@@ -7,6 +7,36 @@ from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.utils import get_device_sm
 
 
+def create_compressed_fp8_runner(method, backend, config) -> bool:
+    """The ordinary SAIL DeepGEMM runner does not use FlashInfer's weight layout."""
+    if not backend.is_deep_gemm():
+        return False
+    from sglang.srt.layers.moe import MoeRunner
+
+    method.use_flashinfer_trtllm = False
+    method.runner = MoeRunner(backend, config)
+    return True
+
+
+def try_run_compressed_fp8_moe(method, layer, dispatch_output):
+    if not method.runner.runner_backend.is_deep_gemm():
+        return None
+    from compressed_tensors.quantization import QuantizationStrategy
+
+    from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
+
+    quant_info = DeepGemmMoeQuantInfo(
+        w13_weight=layer.w13_weight,
+        w2_weight=layer.w2_weight,
+        use_fp8=True,
+        per_channel_quant=method.weight_quant.strategy == QuantizationStrategy.CHANNEL,
+        w13_scale=layer.w13_weight_scale,
+        w2_scale=layer.w2_weight_scale,
+        block_shape=method.weight_block_size if method.block_quant else None,
+    )
+    return method.runner.run(dispatch_output, quant_info)
+
+
 def try_channelwise_fp8_linear(
     qinput,
     x_scale,
