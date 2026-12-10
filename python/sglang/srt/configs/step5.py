@@ -52,9 +52,7 @@ class Step5Config(PretrainedConfig):
         self.rope_theta = rope_theta
         self.rope_scaling = rope_scaling
         self.partial_rotary_factors = partial_rotary_factors
-        self.layer_types = (
-            list(layer_types[:num_hidden_layers]) if layer_types else None
-        )
+        self.layer_types = list(layer_types) if layer_types else None
         self.sliding_window = sliding_window
         self.is_hybrid_swa = True
         self.moe_intermediate_size = moe_intermediate_size
@@ -148,3 +146,7 @@ def parse_step5_attention_profile(config: Step5Config) -> Step5AttentionProfile:
     if unsupported:
         raise ValueError(f"Step5 kernels do not support {unsupported}")
     return profile
+
+
+def step5_ring_capacity(*, region_size: int, tokens_per_forward: int) -> int:
+    return -(-(region_size - 1 + tokens_per_forward) // region_size) * region_size

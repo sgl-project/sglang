@@ -243,7 +243,7 @@ def _compute_model_num_layers(
     )
     if model_config.hf_config.architectures[0] == "MiMoV2MTP":
         model_num_layers = 1
-    elif model_config.hf_config.architectures[0] == "Step3p5MTP":
+    elif model_config.hf_config.architectures[0] in ("Step3p5MTP", "Step5MTP"):
         model_num_layers = 1
     elif (
         model_config.hf_config.architectures[0] == "InklingForConditionalGenerationMTP"

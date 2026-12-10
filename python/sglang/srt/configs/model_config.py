@@ -1477,6 +1477,13 @@ class ModelConfig:
         ):
             self.hf_config = self.hf_text_config
             self.hf_config.architectures = ["Step3p5MTP"]
+        if is_draft_model and self.hf_config.architectures[0] in (
+            "Step5ForCausalLM",
+            "Step5ForConditionalGeneration",
+        ):
+            self.hf_config = copy.deepcopy(self.hf_text_config)
+            self.hf_text_config = self.hf_config
+            self.hf_config.architectures = ["Step5MTP"]
         if is_draft_model and self.hf_config.architectures[0] in [
             "BailingMoeV2ForCausalLM",
             "BailingMoeForCausalLM",
@@ -3357,6 +3364,9 @@ def get_hybrid_layer_ids(
         ]
     elif "Step3p5MTP" in model_architectures:
         swa_attention_layer_ids = [0]
+        full_attention_layer_ids = []
+    elif "Step5MTP" in model_architectures:
+        swa_attention_layer_ids = list(range(hf_text_config.num_nextn_predict_layers))
         full_attention_layer_ids = []
     elif (
         "BeamForCausalLM" in model_architectures

@@ -88,6 +88,7 @@ def _append(plan, state, index_key, logits):
         index_key=index_key,
         compression_logits=logits,
         **state,
+        region_size=REGION,
     )
 
 
@@ -148,6 +149,94 @@ def test_ring_compression_matches_reference():
             torch.testing.assert_close(
                 blocks[address].float(), expected.float(), atol=1e-2, rtol=0.13
             )
+
+
+def _ring_state(num_slots, capacity, num_pages):
+    return dict(
+        index_key_ring=torch.empty(num_slots, capacity, 1, INDEX_DIM).bfloat16().cuda(),
+        compression_logits_ring=torch.empty(num_slots, capacity, 1, INDEX_DIM)
+        .bfloat16()
+        .cuda(),
+        ring_positions=torch.full((num_slots, capacity), -1, device="cuda"),
+        compressed_index_keys=torch.zeros(
+            num_pages, STEP5_PAGE_SIZE // REGION, 1, INDEX_DIM, dtype=torch.uint8
+        ).cuda(),
+    )
+
+
+def test_rejected_verify_tokens_leave_compressed_keys_unchanged():
+    torch.manual_seed(4)
+    width, prefill, length = 4, (21, 30), 120
+    mapping = _request_mapping(len(prefill), 256)
+    num_pages = int(mapping.max()) // STEP5_PAGE_SIZE + 2
+    num_slots = mapping.shape[0]
+    slots = torch.arange(1, len(prefill) + 1, device="cuda")
+    keys = [
+        torch.randn(length, 1, INDEX_DIM, device="cuda").bfloat16() for _ in prefill
+    ]
+    logits = [
+        torch.randn(length, 1, INDEX_DIM, device="cuda").bfloat16() for _ in prefill
+    ]
+
+    def prefill_into(state):
+        plan = _plan(
+            slots=slots,
+            bases=torch.zeros_like(slots),
+            lengths=torch.tensor(prefill, device="cuda"),
+            mapping=mapping,
+        )
+        _append(
+            plan,
+            state,
+            torch.cat([k[:n] for k, n in zip(keys, prefill)]),
+            torch.cat([z[:n] for z, n in zip(logits, prefill)]),
+        )
+
+    decoded = _ring_state(num_slots, REGION, num_pages)
+    prefill_into(decoded)
+    for step in range(length - max(prefill)):
+        plan = _plan(
+            slots=slots,
+            bases=torch.tensor([n + step for n in prefill], device="cuda"),
+            lengths=torch.ones_like(slots),
+            mapping=mapping,
+        )
+        _append(
+            plan,
+            decoded,
+            torch.stack([k[n + step] for k, n in zip(keys, prefill)]).contiguous(),
+            torch.stack([z[n + step] for z, n in zip(logits, prefill)]).contiguous(),
+        )
+
+    verified = _ring_state(num_slots, 16, num_pages)
+    prefill_into(verified)
+    bases = list(prefill)
+    while max(bases) + width <= length:
+        window_keys, window_logits = [], []
+        accepted = torch.randint(1, width + 1, (len(prefill),)).tolist()
+        for request, base in enumerate(bases):
+            k = keys[request][base : base + width].clone()
+            z = logits[request][base : base + width].clone()
+            k[accepted[request] :] = torch.randn_like(k[accepted[request] :])
+            z[accepted[request] :] = torch.randn_like(z[accepted[request] :])
+            window_keys.append(k)
+            window_logits.append(z)
+        plan = _plan(
+            slots=slots,
+            bases=torch.tensor(bases, device="cuda"),
+            lengths=torch.full_like(slots, width),
+            mapping=mapping,
+        )
+        _append(plan, verified, torch.cat(window_keys), torch.cat(window_logits))
+        bases = [base + a for base, a in zip(bases, accepted)]
+
+    decoded_lengths = [n + length - max(prefill) for n in prefill]
+    for request, base in enumerate(bases):
+        for region in range(min(base, decoded_lengths[request]) // REGION):
+            address = int(mapping[request + 1, region * REGION]) // REGION
+            got = verified["compressed_index_keys"].view(-1, INDEX_DIM)[address]
+            want = decoded["compressed_index_keys"].view(-1, INDEX_DIM)[address]
+            assert torch.equal(got, want), (request, region)
 
 
 def test_region_compression_shares_one_shift_across_channels():

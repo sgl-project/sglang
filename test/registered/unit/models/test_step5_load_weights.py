@@ -5,6 +5,7 @@ import torch
 from torch import nn
 
 from sglang.srt.models.step5 import Step5ForCausalLM
+from sglang.srt.models.step5_mtp import Step5MTP
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -80,6 +81,39 @@ class TestStep5LoadWeights(CustomTestCase):
         model.post_load_weights()
         model.load_weights([("model.norm.weight", torch.ones(4))])
         self.assertTrue(torch.equal(model.model.norm.weight, torch.ones(4)))
+
+
+class TestStep5MTPWeightNames(CustomTestCase):
+    def test_checkpoint_names_of_an_mtp_layer(self):
+        model = Step5MTP.__new__(Step5MTP)
+        model.layer_id = 93
+        expected = {
+            "enorm.weight": ("enorm.weight", None),
+            "hnorm.weight": ("hnorm.weight", None),
+            "eh_proj.weight": ("eh_proj.weight", None),
+            "transformer.shared_head.norm.weight": ("norm.weight", None),
+            "transformer.shared_head.output.weight": ("lm_head.weight", None),
+            "input_layernorm.weight": ("decoder.input_layernorm.weight", None),
+            "post_attention_layernorm.weight": (
+                "decoder.post_attention_layernorm.weight",
+                None,
+            ),
+            "self_attn.q_proj.weight": ("decoder.self_attn.qkv_proj.weight", "q"),
+            "self_attn.k_proj.weight": ("decoder.self_attn.qkv_proj.weight", "k"),
+            "self_attn.v_proj.weight": ("decoder.self_attn.qkv_proj.weight", "v"),
+            "self_attn.o_proj.weight": ("decoder.self_attn.o_proj.weight", None),
+            "self_attn.g_proj.weight": ("decoder.self_attn.g_proj.weight", None),
+            "self_attn.q_norm.weight": ("decoder.self_attn.q_norm.weight", None),
+            "self_attn.k_norm.weight": ("decoder.self_attn.k_norm.weight", None),
+            "mlp.gate_proj.weight": ("decoder.mlp.gate_up_proj.weight", 0),
+            "mlp.up_proj.weight": ("decoder.mlp.gate_up_proj.weight", 1),
+            "mlp.down_proj.weight": ("decoder.mlp.down_proj.weight", None),
+        }
+        for local, target in expected.items():
+            with self.subTest(local=local):
+                self.assertEqual(model._target_name(f"model.layers.93.{local}"), target)
+        self.assertIsNone(model._target_name("model.layers.92.enorm.weight"))
+        self.assertIsNone(model._target_name("model.embed_tokens.weight"))
 
 
 if __name__ == "__main__":

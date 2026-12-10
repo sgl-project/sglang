@@ -1781,6 +1781,9 @@ class TestStep5Overrides(CustomTestCase):
             **{
                 "kv_cache_dtype": "auto",
                 "speculative_algorithm": None,
+                "speculative_eagle_topk": None,
+                "speculative_num_steps": None,
+                "speculative_num_draft_tokens": None,
                 "enable_hierarchical_cache": False,
                 "disaggregation_mode": "null",
                 "pp_size": 1,
@@ -1802,7 +1805,11 @@ class TestStep5Overrides(CustomTestCase):
                 **options,
             }
         )
-        hf_config = SimpleNamespace(architectures=["Step5ForConditionalGeneration"])
+        text_config = SimpleNamespace(num_nextn_predict_layers=3)
+        hf_config = SimpleNamespace(
+            architectures=["Step5ForConditionalGeneration"],
+            get_text_config=lambda: text_config,
+        )
         with override_platform(is_cuda=True, device_sm=100, is_sm100=True):
             return _step5_overrides(args, hf_config)
 
@@ -1832,6 +1839,27 @@ class TestStep5Overrides(CustomTestCase):
                     prefill=SimpleNamespace(backend="full")
                 )
             )
+
+    def test_eagle_turns_on_multi_layer_mtp(self):
+        overrides = self._overrides(
+            speculative_algorithm="EAGLE",
+            speculative_eagle_topk=1,
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=4,
+        )
+        self.assertTrue(overrides["enable_multi_layer_eagle"])
+        self.assertNotIn("enable_multi_layer_eagle", self._overrides())
+
+    def test_mtp_rejects_unsupported_draft_shapes(self):
+        for options in (
+            dict(speculative_eagle_topk=2),
+            dict(speculative_num_steps=4, speculative_num_draft_tokens=5),
+            dict(speculative_num_steps=3, speculative_num_draft_tokens=8),
+        ):
+            with self.subTest(**options), self.assertRaises(ValueError):
+                self._overrides(speculative_algorithm="EAGLE", **options)
+        with self.assertRaisesRegex(ValueError, "EAGLE"):
+            self._overrides(speculative_algorithm="NGRAM")
 
     def test_vl_checkpoint_requires_language_model_only(self):
         with self.assertRaisesRegex(ValueError, "--language-model-only"):
