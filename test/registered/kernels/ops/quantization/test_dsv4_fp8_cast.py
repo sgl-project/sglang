@@ -15,9 +15,10 @@ The reference is torch's own cast.
 
 import math
 import unittest
+from unittest.mock import patch
 
 import torch
-
+from sglang.kernels.jit.utils import common
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, fp8_max
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
@@ -27,6 +28,7 @@ from sglang.test.test_utils import CustomTestCase
 # the default amd runner is mi300, where pack_fp8 still takes the software path this
 # does not cover
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
 
 DEVICE = torch.device("cuda")
 
@@ -110,6 +112,46 @@ class TestDsv4Fp8Cast(CustomTestCase):
         got, want = _as_bytes(band.contiguous())
         self.assertTrue(torch.equal(got, want))
         self.assertTrue(bool((got & 0x7F).all()))
+
+
+@unittest.skipUnless(torch.cuda.is_available() and is_hip(), "requires a HIP GPU")
+class TestDsv4RecoveredFp8Cache(CustomTestCase):
+    def test_jit_store_and_triton_reader_roundtrip_with_empty_torch_arch(self):
+        from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
+            dequantize_k_cache_paged_dsv4,
+        )
+
+        properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+
+        class EmptyArch:
+            gcnArchName = ""
+
+            def __getattr__(self, name):
+                return getattr(properties, name)
+
+        values = torch.tensor([1.0, -1.0, 0.5, 2.0], device=DEVICE).repeat(112)
+        with (
+            patch.object(common, "_ROCM_GCN_ARCH", None),
+            patch.object(torch.cuda, "get_device_properties", return_value=EmptyArch()),
+        ):
+            encoded = cvt_fp8_e4m3(values)
+            self.assertTrue(
+                torch.equal(encoded, values.to(fp8_dtype).view(torch.uint8))
+            )
+            # One V4 token: 448 FP8 bytes, 128 rope bytes, seven unit scales.
+            cache = torch.zeros((1, 1152), dtype=torch.uint8, device=DEVICE)
+            cache[0, :448].copy_(encoded)
+            cache[0, 576:583].fill_(127)
+            got = dequantize_k_cache_paged_dsv4(
+                cache, torch.tensor([0], dtype=torch.int32, device=DEVICE), page_size=1
+            )
+            self.assertTrue(torch.equal(got[0, 0, :448], values.to(torch.bfloat16)))
+            self.assertTrue(
+                torch.equal(
+                    got[0, 0, 448:],
+                    torch.zeros(64, dtype=torch.bfloat16, device=DEVICE),
+                )
+            )
 
 
 if __name__ == "__main__":

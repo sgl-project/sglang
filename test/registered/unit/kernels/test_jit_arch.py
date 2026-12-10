@@ -3,6 +3,7 @@
 import subprocess
 import unittest
 from contextlib import ExitStack, contextmanager
+from importlib import reload
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -80,8 +81,8 @@ class TestJitTargetFlags(CustomTestCase):
                 stack.enter_context(
                     patch.object(
                         arch,
-                        "rocm_gcn_arch_name",
-                        return_value="gfx950:sramecc+:xnack-",
+                        "rocm_uses_fp8_fnuz",
+                        return_value=False,
                     )
                 )
                 flags = arch.get_default_target_flags(compile_arch)
@@ -128,7 +129,7 @@ class TestRocmArchFallback(CustomTestCase):
         with (
             patch.object(common, "_ROCM_GCN_ARCH", None),
             patch.object(
-                toolchain, "gpu_arch_name", toolchain.gpu_arch_name.__wrapped__
+                common, "_triton_hip_arch", side_effect=RuntimeError("no HIP driver")
             ),
             patch.object(toolchain, "is_hip_runtime", return_value=True),
             patch.object(toolchain, "is_sail_runtime", return_value=False),
@@ -175,6 +176,108 @@ class TestRocmArchFallback(CustomTestCase):
         with self._failed_device_query([_ROCMINFO_MI300X + gfx950]):
             with self.assertRaisesRegex(RuntimeError, "gfx942.*, gfx950"):
                 toolchain.gpu_arch_name()
+
+
+class TestRecoveredFp8Format(CustomTestCase):
+    def test_empty_torch_arch_uses_one_format_for_jit_and_readers(self):
+        import triton.language as tl
+        from sglang.kernels.ops.attention.dsv4 import dequant_k_cache
+        from sglang.kernels.ops.attention.dsv4.triton_sparse_decode import (
+            triton_mla_kernels_decode_fused as sparse_decode,
+        )
+        from sglang.kernels.ops.quantization import fp8_kernel
+
+        try:
+            for target, dtype, triton_dtype, expected_flag in (
+                (
+                    "gfx942:sramecc+:xnack-",
+                    torch.float8_e4m3fnuz,
+                    tl.float8e4b8,
+                    "FNUZ",
+                ),
+                ("gfx950", torch.float8_e4m3fn, tl.float8e4nv, "E4M3"),
+            ):
+                with (
+                    self.subTest(target=target),
+                    patch.object(common, "_ROCM_GCN_ARCH", None),
+                    patch.object(torch.cuda, "current_device", return_value=3),
+                    patch.object(
+                        torch.cuda,
+                        "get_device_properties",
+                        return_value=SimpleNamespace(gcnArchName=""),
+                    ),
+                    patch.object(
+                        common, "_triton_hip_arch", return_value=target
+                    ) as triton_probe,
+                    patch.object(common.subprocess, "check_output") as rocminfo,
+                    patch.object(arch, "is_hip_runtime", return_value=True),
+                    patch.object(toolchain, "is_hip_runtime", return_value=True),
+                    patch.object(fp8_kernel, "_is_hip", True),
+                ):
+                    self.assertIn(
+                        f"-DHIP_FP8_TYPE_{expected_flag}=1",
+                        arch.get_default_target_flags(),
+                    )
+                    self.assertEqual(toolchain.gpu_arch_name(), target)
+                    reload(dequant_k_cache)
+                    reload(sparse_decode)
+                    self.assertEqual(dequant_k_cache.fp8_dtype, dtype)
+                    self.assertEqual(sparse_decode._KV_FP8_TY, triton_dtype)
+                    encoded_one = torch.tensor([1.0]).to(dtype).view(torch.uint8)
+                    self.assertEqual(
+                        encoded_one.view(dequant_k_cache.fp8_dtype).float().item(), 1.0
+                    )
+                    triton_probe.assert_called_once_with(3)
+                    rocminfo.assert_not_called()
+        finally:
+            reload(dequant_k_cache)
+            reload(sparse_decode)
+
+    def test_target_cache_is_keyed_by_assigned_device(self):
+        with (
+            patch.object(common, "_ROCM_GCN_ARCH", None),
+            patch.object(
+                torch.cuda,
+                "get_device_properties",
+                side_effect=lambda device: SimpleNamespace(
+                    gcnArchName={0: "gfx950", 1: "gfx942"}[device]
+                ),
+            ) as probe,
+        ):
+            for device, expected in (
+                (0, "gfx950"),
+                (1, "gfx942"),
+                (0, "gfx950"),
+                (1, "gfx942"),
+            ):
+                self.assertEqual(common.rocm_gcn_arch_name(device), expected)
+            self.assertEqual(probe.call_count, 2)
+
+    def test_failed_device_does_not_poison_another_device(self):
+        def device_properties(device):
+            if device == 0:
+                raise RuntimeError("device zero unavailable")
+            return SimpleNamespace(gcnArchName="gfx942")
+
+        with (
+            patch.object(common, "_ROCM_GCN_ARCH", None),
+            patch.object(
+                torch.cuda, "get_device_properties", side_effect=device_properties
+            ),
+            patch.object(
+                common,
+                "_triton_hip_arch",
+                side_effect=RuntimeError("HIP driver unavailable"),
+            ),
+            patch.object(
+                common.subprocess,
+                "check_output",
+                side_effect=OSError("rocminfo unavailable"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "device zero unavailable"):
+                common.rocm_gcn_arch_name(0)
+            self.assertEqual(common.rocm_gcn_arch_name(1), "gfx942")
 
 
 if __name__ == "__main__":

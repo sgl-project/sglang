@@ -61,7 +61,7 @@ def cache_once(fn: F) -> F:
 
 # The detected target, or the error detection raised. parallel_compile can reach
 # detection from several worker threads.
-_ROCM_GCN_ARCH: str | RuntimeError | None = None
+_ROCM_GCN_ARCH: dict[int | None, str | RuntimeError] | None = None
 _ROCM_GCN_ARCH_LOCK = threading.Lock()
 
 
@@ -71,29 +71,49 @@ _ROCM_GCN_ARCH_LOCK = threading.Lock()
 _ROCMINFO_TIMEOUT_S = 20
 
 
-def rocm_gcn_arch_name() -> str:
+def rocm_gcn_arch_name(device: int | None = None) -> str:
     """The local GPU's full target ID, e.g. ``gfx942:sramecc+:xnack-``.
 
-    Detection runs once per process, and both the target and a failure are
+    Detection runs once per device, and both the target and a failure are
     cached. Every flag therefore comes from the same answer, and a hung
     ``rocminfo`` delays only the first build; later builds raise at once.
     """
     global _ROCM_GCN_ARCH
-    if _ROCM_GCN_ARCH is None:
-        with _ROCM_GCN_ARCH_LOCK:
-            if _ROCM_GCN_ARCH is None:
-                try:
-                    _ROCM_GCN_ARCH = _detect_rocm_gcn_arch_name()
-                except RuntimeError as error:
-                    _ROCM_GCN_ARCH = error
-    if isinstance(_ROCM_GCN_ARCH, RuntimeError):
-        raise _ROCM_GCN_ARCH
-    return _ROCM_GCN_ARCH
+    if device is None:
+        try:
+            device = torch.cuda.current_device()
+        except Exception:
+            # rocminfo can recover a homogeneous target without a HIP context.
+            pass
+    if _ROCM_GCN_ARCH is not None and device in _ROCM_GCN_ARCH:
+        result = _ROCM_GCN_ARCH[device]
+        if isinstance(result, RuntimeError):
+            raise result
+        return result
+    with _ROCM_GCN_ARCH_LOCK:
+        if _ROCM_GCN_ARCH is None:
+            _ROCM_GCN_ARCH = {}
+        if device not in _ROCM_GCN_ARCH:
+            try:
+                _ROCM_GCN_ARCH[device] = _detect_rocm_gcn_arch_name(device)
+            except RuntimeError as error:
+                _ROCM_GCN_ARCH[device] = error
+        result = _ROCM_GCN_ARCH[device]
+    if isinstance(result, RuntimeError):
+        raise result
+    return result
 
 
-def _detect_rocm_gcn_arch_name() -> str:
+def _triton_hip_arch(device: int) -> str:
+    import triton
+
+    return str(triton.runtime.driver.active.utils.get_device_properties(device)["arch"])
+
+
+def _detect_rocm_gcn_arch_name(device: int | None) -> str:
     try:
-        device = torch.cuda.current_device()
+        if device is None:
+            device = torch.cuda.current_device()
         name = str(torch.cuda.get_device_properties(device).gcnArchName)
         # An empty or non-gfx name would become --offload-arch= with no target.
         if not re.match(r"gfx[0-9a-zA-Z]+", name):
@@ -101,6 +121,14 @@ def _detect_rocm_gcn_arch_name() -> str:
         return name
     except Exception as error:
         device_error = error
+    if device is not None:
+        try:
+            name = _triton_hip_arch(device)
+            if not re.fullmatch(r"gfx[0-9a-f]+(?::(?:sramecc|xnack)[+-])*", name):
+                raise ValueError(f"Triton HIP target is {name!r}")
+            return name
+        except Exception as error:
+            device_error = RuntimeError(f"{device_error}; Triton: {error}")
     try:
         output = subprocess.check_output(
             ["rocminfo"],
@@ -130,6 +158,11 @@ def _detect_rocm_gcn_arch_name() -> str:
         targets[0],
     )
     return targets[0]
+
+
+def rocm_uses_fp8_fnuz() -> bool:
+    """The FP8 storage format shared by HIP JIT writers and runtime readers."""
+    return rocm_gcn_arch_name().split(":", 1)[0] in ("gfx940", "gfx941", "gfx942")
 
 
 def _rocminfo_gpu_targets(output: str) -> List[str]:
