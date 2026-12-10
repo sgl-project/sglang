@@ -115,6 +115,11 @@ GLM_5_3_FLASH_PD_SEP_COMMON_ARGS = [
     128,
     "--watchdog-timeout",
     9000,
+    # Cap the served context at 400K. Requests longer than this are rejected
+    # by the engine instead of growing the KV cache (and decode cost) without
+    # bound.
+    "--context-length",
+    409600,
     # NPU DSA KPool widens the logical page to 512, so the mamba track
     # interval must be a multiple of 512 to land on the radix grid.
     "--mamba-track-interval",
@@ -221,6 +226,11 @@ DEEPSWE_DATASET_ARGS = {
                 # OPENAI_BASE_URL (the router's /v1).
                 "model_class": "litellm",
                 "provider": "openai",
+                # The agent samples through LiteLLM inside the trial, not
+                # through evalscope's model wrapper, so set the sampling
+                # parameters here (pier forwards them as
+                # -c model.model_kwargs.<key>).
+                "model_kwargs": {"temperature": 0.95, "top_p": 1.0},
             }
         }
     }
@@ -235,25 +245,19 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_DeepSWE(
     model_config = None
     datasets = ["deep_swe"]
     dataset_args = DEEPSWE_DATASET_ARGS
-    # Evaluate this many DeepSWE tasks concurrently; each one runs its own
-    # Docker environment inside the eval pod's dind sidecar (the dind CPU and
-    # memory limits scale with this value).
-    eval_batch_size = 2
-    # Two waves of 2 tasks: ~2h per wave (the agent budget alone is 5400s),
-    # which fits the multi-node "Run test" step (timeout-minutes: 300) with
-    # limited slack. Raise together with eval_batch_size only after measuring
-    # the per-task build + agent time.
-    limit = 4
-    # dataset-level timeout forwarded to evalscope (task verifier 1800s + agent
-    # 5400s, plus image pulls).
+    # Serial evaluation: agents share one deployment and the wall-clock budget
+    # is fixed (6h), so parallelism would change the throughput each agent
+    # sees. Measure accuracy one task at a time.
+    eval_batch_size = 1
+    # One 6h task per run (deployment + build + verifier lands around 7h),
+    # which fits the multi-node "Run test" step (540 min). Four tasks in
+    # series would take ~24h, so raise this only together with the step/job
+    # timeout (and split across runs if needed).
+    limit = 1
+    # Per-request generation timeout forwarded to evalscope; 
     timeout = 7200
-    # A single attempt: retrying the whole agent suite would blow the step
-    # budget.
     max_retries = 1
-    # Placeholder: no calibrated baseline yet. The measured accuracy is still
-    # recorded in metrics.json; once the first real run lands, set this to the
-    # measured value to gate on it.
-    accuracy = None
+    accuracy = 63.4
 
     @classmethod
     def setUpClass(cls):

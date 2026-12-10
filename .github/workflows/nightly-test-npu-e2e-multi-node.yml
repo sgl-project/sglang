@@ -99,6 +99,9 @@ jobs:
   e2e:
     name: ${{ inputs.test_config_name }}
     runs-on: ${{ inputs.runner }}
+    # DeepSWE's agent budget is 6h; keep the whole job above Run test's step
+    # timeout so setup/finalize steps are not cut by the default 360 min job cap.
+    timeout-minutes: 600
     container:
       image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/sglang:main-x86
       env:
@@ -267,7 +270,7 @@ jobs:
 
       - name: Run test
         id: run_test
-        timeout-minutes: 300
+        timeout-minutes: 540
         env:
           CONTAINER_PATCH_DIRS: ${{ steps.container_patches.outputs.dirs }}
         run: |
