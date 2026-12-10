@@ -254,6 +254,70 @@ class TestFlashInferDCPGQA(unittest.TestCase):
                 total += local
             torch.testing.assert_close(total, seq_lens_cpu)
 
+    def test_attention_dcp_size_keeps_flashinfer_draft_at_one(self):
+        """Non-MLA FlashInfer draft workers keep ordinary TP sharding (dcp_size=1),
+        while non-MLA target workers use the configured dcp_size."""
+        from sglang.srt.configs.attention_execution import attention_dcp_size
+        from sglang.srt.configs.model_config import AttentionArch
+
+        gqa_cfg = SimpleNamespace(attention_arch=AttentionArch.MHA, hf_config=None)
+        self.assertEqual(
+            attention_dcp_size(
+                backend="flashinfer",
+                model_config=gqa_cfg,
+                dcp_size=4,
+                is_draft_worker=False,
+                is_dspark=False,
+                is_hip=False,
+            ),
+            4,
+        )
+        self.assertEqual(
+            attention_dcp_size(
+                backend="flashinfer",
+                model_config=gqa_cfg,
+                dcp_size=4,
+                is_draft_worker=True,
+                is_dspark=False,
+                is_hip=False,
+            ),
+            1,
+        )
+
+    def test_flashinfer_dcp_rejects_non_ragged_extend(self):
+        """Non-ragged paged extend (such as target verification) must raise
+        NotImplementedError under FlashInfer GQA DCP rather than silently
+        bypassing DCP KV masking and Q gather."""
+        from sglang.srt.layers.attention.flashinfer_backend import (
+            FlashInferAttnBackend,
+            PrefillMetadata,
+        )
+
+        backend = object.__new__(FlashInferAttnBackend)
+        backend.dcp_size = 2
+        backend.dcp_rank = 0
+        backend.num_wrappers = 1
+        backend.dispatch_reason = None
+        backend.prefill_uses_dequant_workspace = False
+        backend.forward_metadata = PrefillMetadata(
+            prefill_wrappers=[MagicMock()],
+            use_ragged=False,
+            extend_no_prefix=False,
+        )
+        kv_layers = MagicMock()
+        kv_layers.read.return_value.kv.return_value = (None, None)
+        backend.token_to_kv_pool = SimpleNamespace(layer_router=kv_layers)
+
+        layer = SimpleNamespace(
+            layer_id=0,
+            sliding_window_size=-1,
+            logit_cap=0.0,
+            is_cross_attention=False,
+        )
+        q = torch.randn(2, 16)
+        with self.assertRaises(NotImplementedError):
+            backend.forward_extend(q, None, None, layer, SimpleNamespace())
+
 
 if __name__ == "__main__":
     unittest.main()

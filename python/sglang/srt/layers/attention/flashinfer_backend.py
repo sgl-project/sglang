@@ -461,6 +461,10 @@ class FlashInferAttnBackend(AttentionBackend):
             raise NotImplementedError(
                 "FlashInfer DCP does not support sliding window or cross attention yet"
             )
+        if self.dcp_size > 1 and not model_runner.spec_algorithm.is_none():
+            raise NotImplementedError(
+                "FlashInfer GQA DCP does not support speculative decoding / target verification yet"
+            )
 
         self.decode_use_tensor_cores = should_use_tensor_core(
             kv_cache_dtype=self.flashinfer_kv_cache_dtype,
@@ -1230,6 +1234,10 @@ class FlashInferAttnBackend(AttentionBackend):
                 self.decode_wrappers, swa_out_cache_loc=swa_out_cache_loc
             )
         elif forward_batch.forward_mode.is_target_verify():
+            if self.dcp_size > 1:
+                raise NotImplementedError(
+                    "FlashInfer GQA DCP does not support speculative target verification yet"
+                )
             self.indices_updater_prefill.update(
                 forward_batch.req_pool_indices,
                 forward_batch.seq_lens,
@@ -1789,6 +1797,11 @@ class FlashInferAttnBackend(AttentionBackend):
 
         # use paged attention
         if not self.forward_metadata.use_ragged:
+            if self.dcp_size > 1:
+                raise NotImplementedError(
+                    "FlashInfer GQA DCP requires ragged+paged extend and does not support "
+                    "non-ragged paged extend (e.g. target verification)"
+                )
             if k is not None and save_kv_cache:
                 assert v is not None
                 self.kv_layers.layer(layer.layer_id).store(
