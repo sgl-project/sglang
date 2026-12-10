@@ -153,7 +153,7 @@ def _apply_weight_only_fp8_linear(
     return F.linear(x, dequant_weight, bias)
 
 
-def w8a8_shared_input_rows(
+def w8a8_shared_input_gemm(
     linears: list[nn.Module], x: torch.Tensor
 ) -> torch.Tensor | None:
     """The concatenated outputs of FP8 linears that read the same ``x``, from

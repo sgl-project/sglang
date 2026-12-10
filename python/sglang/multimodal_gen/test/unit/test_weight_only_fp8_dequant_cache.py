@@ -131,21 +131,21 @@ class TestRocmRowwiseW8A8(CustomTestCase):
         rel = (out.float() - expected.float()).abs().max() / expected.abs().max()
         self.assertLess(rel.item(), 0.05)  # FP8 activation rounding
 
-    def test_shared_input_rows_match_separate_linears(self):
+    def test_shared_input_gemm_matches_separate_linears(self):
         from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
-            w8a8_shared_input_rows,
+            w8a8_shared_input_gemm,
         )
 
         torch.manual_seed(0)
         first, second = self._linear(512, bias=False), self._linear(768, bias=False)
         x = torch.randn(1, 129, 256, device="cuda", dtype=torch.bfloat16)
         separate = torch.cat([first(x), second(x)], dim=-1)
-        merged = w8a8_shared_input_rows([first, second], x)
+        merged = w8a8_shared_input_gemm([first, second], x)
         self.assertIsNotNone(merged)
         torch.testing.assert_close(merged, separate, atol=2e-2, rtol=2e-2)
         # packed once, then reused without another copy
         storage = first.weight.untyped_storage().data_ptr()
-        w8a8_shared_input_rows([first, second], x)
+        w8a8_shared_input_gemm([first, second], x)
         self.assertEqual(first.weight.untyped_storage().data_ptr(), storage)
         self.assertEqual(second.weight.untyped_storage().data_ptr(), storage)
 

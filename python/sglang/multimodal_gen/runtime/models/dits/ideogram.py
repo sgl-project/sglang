@@ -47,7 +47,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
     WeightOnlyFP8Linear,
     WeightOnlyFP8MergedColumnParallelLinear,
     WeightOnlyFP8RowParallelLinear,
-    w8a8_shared_input_rows,
+    w8a8_shared_input_gemm,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     Qwen3VLTextRotaryEmbedding,
@@ -390,7 +390,7 @@ class Ideogram4MLP(nn.Module):
         )
 
     def forward(self, x):
-        gate_up = w8a8_shared_input_rows([self.w1, self.w3], x)
+        gate_up = w8a8_shared_input_gemm([self.w1, self.w3], x)
         if gate_up is not None:
             return self.w2(fused_packed_silu_mul_bitexact(gate_up))
         return self.w2(_ideogram_swiglu(self.w1(x), self.w3(x)))
