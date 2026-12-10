@@ -119,7 +119,7 @@ class PrefillBudget:
 
         self.allocator = allocator
         self.tree_cache = tree_cache
-        self._state = getattr(allocator, "state", None)
+        self._state = allocator.state
         # Fixed pools only need admission-time state-slot accounting when an
         # external linker can pin and defer releasing evicted state slots.
         self.has_state_slots = (
@@ -785,7 +785,7 @@ class ChainPrefillBudget(PrefillBudget):
             or self.pending_request_rows > 0
         ):
             return True
-        steps = getattr(self.allocator, "forward_steps", None)
+        steps = self.allocator.forward_steps
         if steps is not None and steps.in_flight():
             return True
         if self.tree_cache.transfers_in_flight():
