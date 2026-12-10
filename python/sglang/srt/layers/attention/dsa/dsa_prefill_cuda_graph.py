@@ -18,6 +18,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 from sglang.srt.utils import is_cuda, is_gfx1250_supported, is_hip
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -86,7 +87,7 @@ def pcg_dsa_indexer_prefill_split(
     # The K-only path stores the local K without the CP all-gather, so a
     # top-k-reuse layer under CP takes the gathered store below instead.
     if k_only and not in_cp:
-        indexer._forward_cuda_k_only(
+        _, raw_topk = indexer._forward_cuda_k_only(
             x,
             positions,
             forward_batch,
@@ -97,6 +98,7 @@ def pcg_dsa_indexer_prefill_split(
             num_tokens=extend_num_tokens,
             topk_result=topk_result,
         )
+        maybe_capture_indexer_topk(layer_id, raw_topk)
         return
 
     # Same fused Q/K writer as the eager ROCm path, sliced to the unpadded count.
@@ -109,7 +111,7 @@ def pcg_dsa_indexer_prefill_split(
             layer_id,
             num_tokens=extend_num_tokens,
         )
-        indexer._get_topk_ragged(
+        _, raw_topk = indexer._get_topk_ragged(
             False,
             forward_batch,
             layer_id,
@@ -118,6 +120,7 @@ def pcg_dsa_indexer_prefill_split(
             metadata,
             topk_result,
         )
+        maybe_capture_indexer_topk(layer_id, raw_topk)
         return
 
     # Fused path stores K and computes q_fp8 + head gate in the
@@ -134,7 +137,7 @@ def pcg_dsa_indexer_prefill_split(
             num_tokens=extend_num_tokens,
             enable_dual_stream=False,
         )
-        indexer._get_topk_ragged(
+        _, raw_topk = indexer._get_topk_ragged(
             False,
             forward_batch,
             layer_id,
@@ -143,6 +146,7 @@ def pcg_dsa_indexer_prefill_split(
             metadata,
             topk_result,
         )
+        maybe_capture_indexer_topk(layer_id, raw_topk)
         return
 
     query, key, weights_raw = indexer._get_q_k_bf16(
@@ -201,7 +205,7 @@ def pcg_dsa_indexer_prefill_split(
     )
     if not return_indices:
         return
-    indexer._get_topk_ragged(
+    _, raw_topk = indexer._get_topk_ragged(
         False,
         forward_batch,
         layer_id,
@@ -210,6 +214,7 @@ def pcg_dsa_indexer_prefill_split(
         metadata,
         topk_result,
     )
+    maybe_capture_indexer_topk(layer_id, raw_topk)
     if is_interleave_extend(forward_batch):
         # Interleave BCG replays a bucket-sized local shard: the top-k rows
         # past this rank's logical tokens stay -1.

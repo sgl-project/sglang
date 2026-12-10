@@ -5,14 +5,22 @@ import numpy as np
 import pybase64
 import torch
 
-from sglang.srt.configs.model_config import ModelConfig, get_num_indexer_layers
+from sglang.srt.configs.model_config import (
+    ModelConfig,
+    get_dsa_index_kpool,
+    get_num_indexer_layers,
+    is_deepseek_dsa,
+    kimi_indexer_layer_ids,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_resources,
     get_schedule,
+    is_scheduler_io_rank,
 )
 from sglang.srt.state_capturer.base import BaseTopkCapturer
+from sglang.srt.utils.device import is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -25,16 +33,45 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         index_topk: int,
         max_running_requests: int,
         device: str,
+        layer_ids: Optional[list[int]] = None,
+        supports_tp_broadcast: bool = True,
     ):
         self.num_indexer_layers = num_indexer_layers
         self.index_topk = index_topk
+        # None: stream i is layer i; otherwise stream i is layer_ids[i].
+        self._stream_of_layer = (
+            None
+            if layer_ids is None
+            else {layer: i for i, layer in enumerate(layer_ids)}
+        )
 
-        attn_tp_size = get_parallel().attn_tp_size
-        assert attn_tp_size == 1, "IndexerTopkCapturer now only supports DP attention"
+        # Plain TP attention runs the replicated indexer over the whole batch on every
+        # rank and broadcasts rank 0's top-k; attention TP inside DP attention and
+        # attention CP (interleaved token rows across ranks) would need gathers that
+        # are not implemented.
+        parallel = get_parallel()
+        assert parallel.attn_cp_size == 1 and (
+            parallel.attn_tp_size == 1
+            or (
+                supports_tp_broadcast
+                and device == "cuda"
+                and not is_hip()
+                and not parallel.attn_dp_enabled
+                and parallel.attn_dcp_size == 1
+            )
+        ), (
+            "IndexerTopkCapturer supports attn_cp_size 1 with DP attention (attn_tp_size 1) "
+            "or plain CUDA TP attention on DSA models with rank-0 top-k broadcast"
+        )
 
-        # DP-attention capture is per-rank-local: each rank writes [:local_batch, ...]
-        # to its own device_cache, so the buffer only needs to fit one rank's batch.
-        max_batch_size = max(get_schedule().chunked_prefill_size, max_running_requests)
+        # The output rank stores one local batch. Other ranks still participate in the top-k broadcast.
+        chunked_prefill_size = get_schedule().chunked_prefill_size
+        if chunked_prefill_size <= 0:
+            raise ValueError(
+                "IndexerTopkCapturer requires chunked prefill (chunked_prefill_size > 0) "
+                "to bound the device capture buffer."
+            )
+        max_batch_size = max(chunked_prefill_size, max_running_requests)
 
         super().__init__(
             num_tokens=num_tokens,
@@ -43,7 +80,21 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             topk_size=self.index_topk,
             device=device,
             name="indexer_topk",
+            # Every attention-TP rank attends rank 0's broadcast top-k; only rank 0's rows
+            # reach the client.
+            allocate_host_cache=is_scheduler_io_rank(),
+            allocate_device_cache=is_scheduler_io_rank(),
         )
+
+    def capture(self, layer_id: int, topk_indices: torch.Tensor):
+        if self.device_cache is None:
+            return
+        stream = (
+            layer_id
+            if self._stream_of_layer is None
+            else self._stream_of_layer[layer_id]
+        )
+        super().capture(layer_id=stream, topk_indices=topk_indices)
 
 
 def get_global_indexer_capturer() -> Optional[IndexerTopkCapturer]:
@@ -107,7 +158,13 @@ def create_indexer_capturer(
         return None
 
     hf_text_config = model_config.hf_text_config
+    if enable and get_dsa_index_kpool(hf_text_config) > 1:
+        raise ValueError(
+            "enable_return_indexer_topk is not supported with DSA IndexerKPool (index_kpool > 1)."
+        )
     num_indexer_layers = get_num_indexer_layers(hf_text_config)
+    layer_ids = kimi_indexer_layer_ids(hf_text_config)
+    supports_tp_broadcast = layer_ids is not None or is_deepseek_dsa(hf_text_config)
     index_topk = getattr(hf_text_config, "index_topk", 0)
     return _create_indexer_capturer_raw(
         enable=enable,
@@ -116,6 +173,8 @@ def create_indexer_capturer(
         num_tokens=num_tokens,
         max_running_requests=max_running_requests,
         device=device,
+        layer_ids=layer_ids,
+        supports_tp_broadcast=supports_tp_broadcast,
     )
 
 
@@ -126,6 +185,8 @@ def _create_indexer_capturer_raw(
     num_tokens: int,
     max_running_requests: int,
     device: str,
+    layer_ids: Optional[list[int]] = None,
+    supports_tp_broadcast: bool = True,
 ) -> Optional[IndexerTopkCapturer]:
     if not enable:
         return None
@@ -143,4 +204,6 @@ def _create_indexer_capturer_raw(
         index_topk=index_topk,
         max_running_requests=max_running_requests,
         device=device,
+        layer_ids=layer_ids,
+        supports_tp_broadcast=supports_tp_broadcast,
     )

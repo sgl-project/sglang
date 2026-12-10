@@ -7,6 +7,7 @@
 import collections
 import concurrent.futures
 import contextlib
+import contextvars
 import fnmatch
 import glob
 import hashlib
@@ -1965,6 +1966,26 @@ def initialize_capture_safe_weights(
     for param in model.parameters():
         if torch.is_floating_point(param):
             param.fill_(value)
+
+
+_IN_PARTIAL_WEIGHT_UPDATE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "sglang_in_partial_weight_update", default=False
+)
+
+
+def is_in_partial_weight_update() -> bool:
+    """True inside an online partial-bucket weight update where only a subset of parameters is loaded."""
+    return _IN_PARTIAL_WEIGHT_UPDATE.get()
+
+
+@contextlib.contextmanager
+def partial_weight_update():
+    """Mark a `model.load_weights()` call as a partial online update rather than a full checkpoint load."""
+    token = _IN_PARTIAL_WEIGHT_UPDATE.set(True)
+    try:
+        yield
+    finally:
+        _IN_PARTIAL_WEIGHT_UPDATE.reset(token)
 
 
 def initialize_dummy_weights(

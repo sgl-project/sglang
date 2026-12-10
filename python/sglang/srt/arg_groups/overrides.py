@@ -677,8 +677,17 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     import torch
 
     major, _ = torch.cuda.get_device_capability()
-    if kimi_k31:
+    if kimi_k31 and view.kv_cache_dtype != "bfloat16":
         return _kimi_k31_dsa_backends(view)
+    if kimi_k31:
+        if view.enable_hisparse:
+            raise ValueError("Kimi-K3.1 BF16 KV does not support --enable-hisparse.")
+        if (getattr(view, "dcp_size", 1) or 1) > 1:
+            raise ValueError("Kimi-K3.1 BF16 KV does not support DCP (dcp_size > 1).")
+        if "flashmla_kv" in (view.dsa_prefill_backend, view.dsa_decode_backend):
+            raise ValueError(
+                "Kimi-K3.1 flashmla_kv requires --kv-cache-dtype fp8_e4m3."
+            )
 
     kv_cache_dtype = view.kv_cache_dtype
     user_set_prefill = view.dsa_prefill_backend is not None
@@ -810,10 +819,12 @@ _KIMI_K31_DSA_BACKEND_HIP = "triton"
 
 
 def _kimi_k31_kv_cache_dtype(view: Any) -> dict:
+    if get_platform().is_cuda and view.kv_cache_dtype in ("bf16", "bfloat16"):
+        return {"kv_cache_dtype": "bfloat16"} if view.kv_cache_dtype == "bf16" else {}
     if view.kv_cache_dtype not in ("auto", "fp8_e4m3"):
         raise ValueError(
             "Kimi-K3.1 requires --kv-cache-dtype fp8_e4m3 (the reference "
-            f"fp8_ds_mla format); got {view.kv_cache_dtype!r}."
+            f"fp8_ds_mla format) or bfloat16 on CUDA; got {view.kv_cache_dtype!r}."
         )
     if view.kv_cache_dtype != "fp8_e4m3":
         logger.warning("Setting KV cache dtype to fp8_e4m3 for Kimi-K3.1.")
