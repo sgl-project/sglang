@@ -247,6 +247,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
     SM90 and SM100; prefill and MTP verify are supported on both.
     """
 
+    supports_request_scratch = True
+
     uses_state_checkpoints = True
     # extend() gathers each request's state by pool index and scatters the
     # final state back the same way, so any slot pitch works.

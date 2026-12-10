@@ -10,9 +10,8 @@ holds.
 """
 
 import math
-from types import SimpleNamespace
-
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch

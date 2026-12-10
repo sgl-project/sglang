@@ -536,7 +536,7 @@ class MegakernelBinding:
     def _check_verify_ownership(self) -> None:
         if (
             pp_spec_stable_rows_enabled()
-            or self._verify_backend.accept_lens_pool is not None
+            or self._verify_backend.accept_count is not None
         ):
             raise ValueError(
                 "megakernel hybrid verify does not support PP-stable rows or fused acceptance"

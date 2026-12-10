@@ -83,7 +83,7 @@ class _Forward:
         backend.req_to_token_pool = self.req
         backend.token_to_kv_pool = pool
         backend.state_pool = alloc.state.pool
-        backend.accept_lens_pool = None
+        backend.accept_count = None
         backend._state_ids = self.reader.state_ids(self.req.state_sub_pool)
         backend._request_ids = self.reader.request_ids()
         backend._fused_state_indices_ok = False

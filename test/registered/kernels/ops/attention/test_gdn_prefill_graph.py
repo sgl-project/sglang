@@ -89,7 +89,7 @@ def _backend(conv_pool, ssm_pool):
     backend.device = torch.device("cuda")
     backend._mamba_chunk_size = CHUNK
     backend.conv_states_shape = conv_pool.shape
-    backend.accept_lens_pool = None
+    backend.accept_count = None
     backend.prefill_graph_metadata = None
     backend.kernel_dispatcher = GDNKernelDispatcher(
         LinearAttnKernelBackend.TRITON,

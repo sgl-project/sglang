@@ -176,7 +176,7 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
         backend.verify_intermediate_state_indices = torch.arange(
             slots.numel(), device="cuda", dtype=torch.int32
         )
-        backend.accept_lens_pool = None
+        backend.accept_count = None
         backend.kernel_dispatcher = KDAKernelDispatcher(
             LinearAttnKernelBackend.TRITON,
             LinearAttnKernelBackend.TRITON,
