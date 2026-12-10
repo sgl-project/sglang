@@ -9,6 +9,8 @@ import resource
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Union
 
+import torch
+
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.pool_host import base
 from sglang.srt.mem_cache.pool_host.common import (
@@ -85,15 +87,51 @@ def mamba_host_ratio(hicache_ratio: float) -> float:
     return hicache_ratio if ratio is None else ratio
 
 
+def _sync_pp_min_available_bytes(available_bytes: int) -> int:
+    """Sync a ratio-sized Mamba host pool's pinnable budget across PP ranks.
+
+    ``available_bytes`` comes from this host's local GTT/TTM limits (see
+    ``rocm_pinnable_share_bytes``), which can legitimately differ host to host,
+    but UnifiedRadixCache assumes every rank exposes the same host-cache token
+    capacity. Take the PP-group minimum so every stage clamps to the same size,
+    mirroring ``sync_fixed_hicache_size``'s PP-group sync for the fixed-size
+    path on this same pool.
+    """
+    if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+        return available_bytes
+
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        pp_group = get_parallel().pp_group
+    except RuntimeError:
+        return available_bytes
+
+    if pp_group.world_size <= 1:
+        return available_bytes
+
+    tensor = torch.tensor(available_bytes, dtype=torch.int64)
+    torch.distributed.all_reduce(
+        tensor, op=torch.distributed.ReduceOp.MIN, group=pp_group.cpu_group
+    )
+    return int(tensor.item())
+
+
 def clamp_mamba_pool(
     pool: MambaPoolHost, host_size: float, allocation_bytes: int, available_bytes: int
 ) -> tuple[int, int]:
     """On gfx950 a ratio-sized Mamba host pool that does not fit takes what the
-    pinnable budget left rather than failing: shrink it to ``available_bytes`` and
-    return its new preflight. Any other pool's preflight is returned unchanged."""
-    if not (
-        is_gfx95_supported() and allocation_bytes > available_bytes and host_size <= 0
-    ):
+    pinnable budget left rather than failing: shrink it to ``available_bytes``
+    (synced to the PP-group minimum, so every stage ends up with the same
+    capacity) and return its new preflight. Any other pool's preflight is
+    returned unchanged."""
+    if not (is_gfx95_supported() and host_size <= 0):
+        return allocation_bytes, available_bytes
+    # Sync unconditionally, before checking this rank's own allocation vs.
+    # available bytes: the trigger below is rank-local data, so gating the
+    # collective on it would make some ranks call it and others skip it.
+    available_bytes = _sync_pp_min_available_bytes(available_bytes)
+    if allocation_bytes <= available_bytes:
         return allocation_bytes, available_bytes
     page_bytes = pool.size_per_token * pool.page_size
     pool.page_num = max(available_bytes // page_bytes, 1)

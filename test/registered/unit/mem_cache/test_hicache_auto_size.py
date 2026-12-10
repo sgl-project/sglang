@@ -20,7 +20,7 @@ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context, get_memory
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, run_distributed_test
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -42,6 +42,61 @@ def _windowed(pool, full_layers=None, swa_layers=None):
         ],
     )
     return pool
+
+
+def _pp_sync_worker(rank):
+    """Two PP ranks with different local pinnable budgets must still clamp the
+    ratio-sized Mamba host pool to the same page_num/size (the PP-group
+    minimum), not each rank's own local headroom."""
+    pool = Mock(size_per_token=10, page_size=1)
+    # Rank 0's host has plenty of free GTT; rank 1's host is nearly exhausted.
+    available_bytes = 2000 if rank == 0 else 100
+    allocation_bytes = 1000
+    fake_parallel = Mock(
+        pp_group=Mock(world_size=2, cpu_group=torch.distributed.group.WORLD)
+    )
+
+    with (
+        patch.object(rocm_budget, "is_gfx95_supported", return_value=True),
+        patch("sglang.srt.runtime_context.get_parallel", return_value=fake_parallel),
+        patch.object(rocm_budget.base, "host_memory_preflight", return_value=(42, 777)),
+    ):
+        new_alloc, new_avail = rocm_budget.clamp_mamba_pool(
+            pool, 0, allocation_bytes, available_bytes
+        )
+
+    assert pool.page_num == 10, (rank, pool.page_num)
+    assert pool.size == 10, (rank, pool.size)
+    assert (new_alloc, new_avail) == (42, 777), (rank, new_alloc, new_avail)
+
+
+def _pp_size_one_worker(rank):
+    """pp_group.world_size <= 1 must skip the collective entirely (no hang)
+    and clamp against only this rank's own local available_bytes."""
+    pool = Mock(size_per_token=10, page_size=1)
+    available_bytes = 2000 if rank == 0 else 100
+    allocation_bytes = 3000
+    expected_page_num = available_bytes // 10
+    fake_parallel = Mock(
+        pp_group=Mock(world_size=1, cpu_group=torch.distributed.group.WORLD)
+    )
+
+    def _fail_if_called(*args, **kwargs):
+        raise AssertionError("all_reduce must not run when pp_group.world_size <= 1")
+
+    with (
+        patch.object(rocm_budget, "is_gfx95_supported", return_value=True),
+        patch("sglang.srt.runtime_context.get_parallel", return_value=fake_parallel),
+        patch.object(torch.distributed, "all_reduce", side_effect=_fail_if_called),
+        patch.object(
+            rocm_budget.base,
+            "host_memory_preflight",
+            return_value=(42, available_bytes),
+        ),
+    ):
+        rocm_budget.clamp_mamba_pool(pool, 0, allocation_bytes, available_bytes)
+
+    assert pool.page_num == expected_page_num, (rank, pool.page_num)
 
 
 class TestHiCacheAutoSize(CustomTestCase):
@@ -265,6 +320,49 @@ class TestRocmPinnableShare(CustomTestCase):
                 self.assertEqual(
                     rocm_budget.rocm_pinnable_share_bytes(allocator), share(limit_gib)
                 )
+
+    def test_clamp_is_a_no_op_without_torch_distributed(self):
+        """Single-process/unit-test usage (torch.distributed uninitialized) must
+        not crash and must not sync: the local available_bytes is used as-is."""
+        pool = Mock(size_per_token=10, page_size=1)
+        with (
+            patch.object(rocm_budget, "is_gfx95_supported", return_value=True),
+            patch.object(
+                rocm_budget.base, "host_memory_preflight", return_value=(10, 100)
+            ),
+        ):
+            allocation_bytes, available_bytes = rocm_budget.clamp_mamba_pool(
+                pool, 0, allocation_bytes=1000, available_bytes=100
+            )
+        self.assertEqual(pool.page_num, 10)
+        self.assertEqual(pool.size, 10)
+        self.assertEqual((allocation_bytes, available_bytes), (10, 100))
+
+    def test_fixed_host_size_and_other_hardware_are_left_unchanged(self):
+        """Not the ratio-sized gfx950 path: no sync, no clamp, preflight as-is."""
+        pool = Mock(size_per_token=10, page_size=1)
+        with patch.object(rocm_budget, "is_gfx95_supported", return_value=True):
+            # host_size > 0 selects the already-synced sync_fixed_hicache_size
+            # path in mamba.py, not this one.
+            self.assertEqual(
+                rocm_budget.clamp_mamba_pool(pool, 5, 1000, 100), (1000, 100)
+            )
+        with patch.object(rocm_budget, "is_gfx95_supported", return_value=False):
+            self.assertEqual(
+                rocm_budget.clamp_mamba_pool(pool, 0, 1000, 100), (1000, 100)
+            )
+
+    def test_ratio_sized_pool_syncs_to_the_pp_group_minimum(self):
+        """Two PP ranks whose local ROCm-pinnable budgets differ (e.g. different
+        free GTT on different hosts) must clamp the Mamba host pool to the same
+        page_num/size, or UnifiedRadixCache would see different host-cache
+        capacity per rank and evict a shared prefix inconsistently."""
+        run_distributed_test(_pp_sync_worker, world_size=2, backend="gloo")
+
+    def test_ratio_sized_pool_with_pp_size_one_is_unaffected(self):
+        """A single-rank PP group (pp_group.world_size == 1) must not sync and
+        must not hang: clamp_mamba_pool uses only the local available_bytes."""
+        run_distributed_test(_pp_size_one_worker, world_size=2, backend="gloo")
 
     def test_hip_host_malloc_pools_get_no_hugetlb_credit(self):
         """hipHostMalloc ignores the hugepage policy, so free hugepages must not let
