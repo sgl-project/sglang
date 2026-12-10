@@ -467,8 +467,10 @@ def check_server_args(server_args: Any):
             "fcfs",
             "lof",
             "lpm",
+            "routing-key",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof' or 'lpm'. '{cfg.schedule_policy}' is not supported."
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm' or 'routing-key'. "
+            f"'{cfg.schedule_policy}' is not supported."
         )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(
