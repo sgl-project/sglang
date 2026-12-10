@@ -289,7 +289,9 @@ def _migrate_removed_options(args: dict, env: dict) -> None:
     if env.pop("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", "0").lower() in _TRUTHY:
         engram["placement"] = "cpu"
     layout = env.pop("SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT", None)
-    if engram and layout == "per_node":
+    # Legacy LAYOUT=shared (pre-1.0) meant replication per_node; any other
+    # value (including per_node, which was never valid) kept per_rank tables.
+    if engram and layout == "shared":
         engram["replication"] = "per_node"
     # Before 1.0 this took effect only on CUDA.
     env.pop("SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS", None)
