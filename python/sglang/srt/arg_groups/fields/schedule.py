@@ -12,6 +12,7 @@ import msgspec
 from sglang.srt.arg_groups.arg_utils import (
     A,
     Arg,
+    Derived,
 )
 from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 from sglang.srt.utils.common import human_readable_int
@@ -21,6 +22,19 @@ class Schedule(msgspec.Struct):
     """Namespace ``schedule``."""
 
     _NS_PATH = "schedule"
+
+    # ---- derived: computed at publish from the leaves below.
+    launches_before_result = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.launches_before_result_of",
+        doc="Whether a request's previous step may still be in flight when it is "
+        "scheduled again (the torch overlap loop), so a finished request may still "
+        "have a forward in flight.",
+    )
+    runs_ahead_of_forwards = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.runs_ahead_of_forwards_of",
+        doc="Whether launched steps may still be in flight while the scheduler "
+        "builds the next batch (the torch overlap and PP loops).",
+    )
 
     # -------------------------------------------------------------------------
     # Memory and scheduling
@@ -76,7 +90,7 @@ class Schedule(msgspec.Struct):
         "Enable dynamic chunk size adjustment for pipeline parallelism. When enabled, chunk sizes are dynamically calculated based on fitted function to maintain consistent execution time across chunks.",
     ] = False
     max_prefill_tokens: A[
-        int,
+        Optional[int],
         Arg(
             help=(
                 "The maximum number of tokens in a prefill batch. Automatically "
@@ -84,9 +98,10 @@ class Schedule(msgspec.Struct):
                 + f"\n\n{human_readable_int.__doc__}"
             ),
             type_parser=human_readable_int,
+            fallback=16384,
             resolvable=True,
         ),
-    ] = 16384
+    ] = None
     prefill_max_requests: A[
         Optional[int],
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
@@ -101,7 +116,6 @@ class Schedule(msgspec.Struct):
                 "fcfs",
                 "dfs-weight",
                 "lof",
-                "priority",
                 "routing-key",
                 "hrrn",
                 "shortest-prefill-first",
@@ -121,25 +135,9 @@ class Schedule(msgspec.Struct):
         bool,
         "Adapt --uniboost-gamma online to the observed latency tail (gamma-Ada): a heavy tail lowers gamma, a flat tail raises it.",
     ] = False
-    shortest_prefill_boundary_halving_chunks: A[
-        float,
-        "With --schedule-policy shortest-prefill-first, scale the order and the prefill batches with the backlog B: the uncached waiting tokens plus the continuing chunk's remainder. Requests with at least boundary = chunk * 2 ** (-max(0, B - decay_start) / (halving_chunks * chunk)) uncached tokens go in arrival order after the shorter ones and never join a continuing chunk, so they are not passed indefinitely; the --shortest-prefill-budget-* token budget caps each prefill batch. In units of the chunked prefill size per DP attention rank, so the policy keeps its shape when the chunk size changes. Requires chunked prefill. 0 disables.",
-    ] = 0.0
-    shortest_prefill_boundary_decay_start_chunks: A[
-        Optional[float],
-        "With --shortest-prefill-boundary-halving-chunks, the backlog, in chunks, up to which the class boundary stays at the chunked prefill size; beyond it the boundary halves every halving_chunks. 0 halves from an empty queue. Unset: 2 * halving_chunks.",
-    ] = None
-    shortest_prefill_budget_min_ratio: A[
-        Optional[float],
-        "With --shortest-prefill-boundary-halving-chunks, cap each prefill batch at budget = min_ratio * chunk * 2 ** (B / (doubling_chunks * chunk)) prefill tokens, rounded down to the page and the chunk alignment; no cap once the budget reaches the chunked prefill size. Small batches on a short queue lower time to first token. A fraction of the chunked prefill size per DP attention rank, at most 1. 0 disables the budget. Unset: 1/8.",
-    ] = None
-    shortest_prefill_budget_doubling_chunks: A[
-        Optional[float],
-        "With the --shortest-prefill-budget-min-ratio budget, the backlog, in chunks, over which the budget doubles. Unset: halving_chunks.",
-    ] = None
     enable_priority_scheduling: A[
         bool,
-        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default.",
+        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof and lpm.",
     ] = False
     disable_priority_preemption: A[
         bool,
@@ -175,7 +173,7 @@ class Schedule(msgspec.Struct):
     ] = "length"
     schedule_conservativeness: A[
         float,
-        "How conservative the schedule policy is. A larger value means more conservative scheduling. Use a larger value if you see requests being retracted frequently.",
+        "How conservative the schedule policy is. A larger value means more conservative scheduling. Use a larger value if you see requests being retracted frequently. With --enable-dp-attention the value is multiplied by 0.3 at startup.",
     ] = 1.0
     page_size: A[
         Optional[int], Arg(help="The number of tokens in a page.", resolvable=True)

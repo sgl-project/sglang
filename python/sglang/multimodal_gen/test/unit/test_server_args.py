@@ -19,6 +19,9 @@ from sglang.multimodal_gen.configs.models.fsdp import (
 )
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
+from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
+    DiffusersGenericPipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2PipelineConfig,
     FluxPipelineConfig,
@@ -1150,6 +1153,27 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
             )
 
         self.assertEqual(server_args.warmup_mode, "request")
+
+
+class TestRocmDefaultAttentionBackend(unittest.TestCase):
+    def _default_backend(self, *, gfx1151: bool) -> str | None:
+        platform = "sglang.multimodal_gen.runtime.platforms.current_platform"
+        with (
+            patch.object(PipelineConfig, "from_kwargs", return_value=PipelineConfig()),
+            mock_cuda_platform(),
+            patch(f"{platform}.is_cuda", return_value=False),
+            patch(f"{platform}.is_rocm", return_value=True),
+            patch(f"{platform}.is_gfx1151", return_value=gfx1151),
+        ):
+            return ServerArgs.from_dict(
+                {"model_path": "/data/my-model"}
+            ).attention_backend
+
+    def test_gfx1151_sets_no_global_default(self):
+        self.assertIsNone(self._default_backend(gfx1151=True))
+
+    def test_other_rocm_archs_keep_aiter(self):
+        self.assertEqual(self._default_backend(gfx1151=False), "aiter")
 
 
 class TestWarmupModeNormalization(unittest.TestCase):
@@ -2503,6 +2527,27 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         )
         self.assertEqual(set(self._residency(args).values()), {RESIDENT})
 
+    def test_auto_tier_sizes_diffusers_fallback_in_its_load_dtype(self):
+        # diffusers loads the whole fallback pipeline in one dtype, so a checkpoint
+        # with a second text encoder needs no per-encoder precision
+        args = self._from_dict_with_pipeline_config(
+            DiffusersGenericPipelineConfig(),
+            memory_gb=141,
+            available_memory_gb=139,
+            checkpoint_sizes={
+                "transformer": (8_331_115_584, 16_662_231_168),
+                "text_encoder": (7_070_619_136, 14_141_238_272),
+                "text_encoder_2": (219_315_968, 877_263_872),
+                "vae": (1_215_016_515, 2_430_033_030),
+            },
+            kwargs={
+                "model_path": "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+                "performance_mode": "auto",
+            },
+        )
+        self.assertFalse(args.text_encoder_cpu_offload)
+        self.assertEqual(set(self._residency(args).values()), {RESIDENT})
+
     def test_auto_tier_leaves_consumer_gpus_on_their_policy(self):
         for memory_gb, available_gb in ((32, 31), (24, 23)):
             with self.subTest(memory_gb=memory_gb):
@@ -2891,6 +2936,49 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 )
 
                 self.assertEqual(args.residency_mode("transformer"), mode)
+
+    def test_auto_ltx2_streams_a_dit_that_does_not_fit_the_card(self):
+        """Flagless, every LTX-2 request OOMed with 40 or 24 GiB free."""
+        for memory_gb in (40, 24):
+            with self.subTest(memory_gb=memory_gb):
+                args = self._from_dict_with_pipeline_config(
+                    LTX2PipelineConfig(),
+                    memory_gb=memory_gb,
+                    dit_parameter_count=19_000_000_000,
+                    kwargs={
+                        "model_path": "Lightricks/LTX-2",
+                        "performance_mode": "auto",
+                    },
+                )
+
+                self.assertEqual(args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+
+    def test_ltx2_dit_stays_off_layerwise_when_it_fits_in_auto_mode(self):
+        for memory_gb in (50, 76):
+            with self.subTest(memory_gb=memory_gb):
+                args = self._from_dict_with_pipeline_config(
+                    LTX2PipelineConfig(),
+                    memory_gb=memory_gb,
+                    dit_parameter_count=19_000_000_000,
+                    kwargs={
+                        "model_path": "Lightricks/LTX-2",
+                        "performance_mode": "auto",
+                    },
+                )
+
+                self.assertNotEqual(
+                    args.residency_mode("transformer"), LAYERWISE_OFFLOAD
+                )
+
+    def test_ltx2_memory_mode_streams_the_dit_whatever_the_free_memory(self):
+        args = self._from_dict_with_pipeline_config(
+            LTX2PipelineConfig(),
+            memory_gb=130,
+            dit_parameter_count=19_000_000_000,
+            kwargs={"model_path": "Lightricks/LTX-2", "performance_mode": "memory"},
+        )
+
+        self.assertEqual(args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
 
     def test_auto_sizes_the_dit_at_the_precision_it_loads_in(self):
         # 16B parameters fit a 48 GB card in BF16 but not in FP32
@@ -3432,6 +3520,35 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             ["text_encoder", "image_encoder"],
         )
         self.assertFalse(args.vae_cpu_offload)
+
+    def test_explicit_kv_gather_degree_limits_auto_cfg_parallel(self):
+        # kv_gather_degree must equal the SP group left after CFG parallel.
+        qwen = (QwenImagePipelineConfig, "Qwen/Qwen-Image")
+        # SANA-WM also takes the automatic FSDP policy
+        sana_wm = (SanaWMPipelineConfig, "Efficient-Large-Model/SANA-WM_bidirectional")
+        cases = (
+            (*qwen, 4, 4, False, False),
+            (*qwen, 4, 2, True, False),
+            (*sana_wm, 2, 2, False, True),
+            (*sana_wm, 4, 2, True, True),
+        )
+        for config_cls, model_path, num_gpus, kv_gather_degree, cfg, fsdp in cases:
+            with self.subTest(
+                model_path=model_path, num_gpus=num_gpus, kv_gather=kv_gather_degree
+            ):
+                args = self._from_dict_with_pipeline_config(
+                    config_cls(),
+                    kwargs={
+                        "model_path": model_path,
+                        "num_gpus": num_gpus,
+                        "kv_gather_degree": kv_gather_degree,
+                        "performance_mode": "auto",
+                    },
+                )
+
+                self.assertEqual(args.enable_cfg_parallel, cfg)
+                self.assertEqual(args.use_fsdp_inference, fsdp)
+                self.assertEqual(args.sp_degree, kv_gather_degree)
 
     def test_auto_multi_gpu_zimage_base_prefers_fsdp(self):
         args = self._from_dict_with_pipeline_config(

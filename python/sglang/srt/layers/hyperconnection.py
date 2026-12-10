@@ -6,6 +6,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.ops.elementwise.hc_triton import (
+    hc_combine_norm,
+    hc_combine_norm_supported,
+    hc_mix_prefill,
+    hc_mix_prefill_supported,
+)
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
 from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
@@ -15,9 +21,17 @@ from sglang.srt.layers.hc_mix_flydsl import (
     weight_cache_key,
 )
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils.aiter import use_aiter
 
-_use_aiter = envs.SGLANG_USE_AITER.get() and is_hip()
+_use_aiter = use_aiter()
 _is_npu = is_npu()
+_is_hip = is_hip()
+# Past this the fused kernel's one-program-per-branch gate loses to the JIT
+# combine plus a separate norm (41 vs 29 us at 2048 rows on MI355X).
+_HIP_COMBINE_NORM_MAX_ROWS = 512
+# From here the BLAS + fused-epilogue mix beats the torch.compile one on MI355X
+# (87 vs 129 us at 4096 rows; 44 vs 39 us at 1024).
+_HIP_PREFILL_MIX_MIN_ROWS = 2048
 
 
 @lru_cache(None)
@@ -396,6 +410,24 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
+        elif (
+            _is_hip
+            and hyper_input_normed.shape[0] >= _HIP_PREFILL_MIX_MIN_ROWS
+            and hc_mix_prefill_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            )
+        ):
+            mixed_input = hc_mix_prefill(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            ).to(self.params_dtype)
         else:
             mixed_input = self._mix_compute(
                 hyper_input_normed,
@@ -465,6 +497,27 @@ class GatedResidual(nn.Module):
                 partials,
                 next_norm.weight,
                 next_norm.variance_epsilon,
+            )
+        hyper_input_normed = residuals[1]
+        if (
+            _is_hip
+            and partials is None
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and 0 < hyper_input.shape[0] <= _HIP_COMBINE_NORM_MAX_ROWS
+            and hc_combine_norm_supported(
+                block_output, hyper_input, hyper_input_normed, self.hidden_size
+            )
+        ):
+            return hc_combine_norm(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                next_norm.weight,
+                next_norm.variance_epsilon,
+                self.hc_count,
+                self.hidden_size,
             )
         return self.combine(block_output, residuals), None
 

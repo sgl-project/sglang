@@ -96,6 +96,7 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -112,7 +113,7 @@ from sglang.srt.models.deepseek_v4 import (
     make_hc_head_params,
     make_hc_mixing_params,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 from sglang.srt.utils import BumpAllocator, is_cuda
 
 
@@ -498,6 +499,7 @@ class Ernie5_5Moe(nn.Module):
         alt_stream: Optional[torch.cuda.Stream] = None,
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.alt_stream = alt_stream
         self.layer_id = layer_id
         self.num_experts = config.n_routed_experts
@@ -630,7 +632,7 @@ class Ernie5_5Moe(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
-            if get_moe_a2a_backend().is_none():
+            if self.moe_a2a_backend.is_none():
                 # Every TP rank sees the same (DP-gathered) tokens: all skip together.
                 return hidden_states
             # An all-to-all dispatch still needs this rank, tokens or not.
@@ -656,7 +658,7 @@ class Ernie5_5Moe(nn.Module):
         elif (
             not get_is_capture_mode()
             and not is_in_breakable_cuda_graph()
-            and get_moe_a2a_backend().is_deepep()
+            and self.moe_a2a_backend.is_deepep()
             and get_is_extend_in_batch()
         ):
             in_dispatch = self._shared_experts_in_dispatch(hidden_states)
@@ -667,7 +669,7 @@ class Ernie5_5Moe(nn.Module):
         routed = self._run_experts(latent, topk_output)
         # An all-to-all combine already returns the complete sum, so all-reducing
         # it again would multiply by tp_size.
-        if get_parallel().tp_size > 1 and get_moe_a2a_backend().is_none():
+        if get_parallel().tp_size > 1 and self.moe_a2a_backend.is_none():
             routed = tensor_model_parallel_all_reduce(routed)
         routed, _ = self.fc2_latent_proj(self.latent_norm(routed))
         if in_dispatch:
@@ -704,6 +706,7 @@ class Ernie5_5DecoderLayer(nn.Module):
         alt_streams: Optional[list] = None,
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
         self.self_attn = self._build_self_attn(
             config, layer_id, quant_config, add_prefix("self_attn", prefix), alt_streams
@@ -794,13 +797,12 @@ class Ernie5_5DecoderLayer(nn.Module):
             self._dense_replicated
             or get_parallel().attn_dp_size == 1
             or (
-                isinstance(self.mlp, Ernie5_5Moe)
-                and not get_moe_a2a_backend().is_none()
+                isinstance(self.mlp, Ernie5_5Moe) and not self.moe_a2a_backend.is_none()
             )
         )
 
     def _forward_ffn(self, x: torch.Tensor, forward_batch: ForwardBatch):
-        if isinstance(self.mlp, Ernie5_5Moe) and not get_moe_a2a_backend().is_none():
+        if isinstance(self.mlp, Ernie5_5Moe) and not self.moe_a2a_backend.is_none():
             if not _heads_are_split():
                 return self.mlp(x)
             if forward_batch.attn_tp_sequence_sharded:
@@ -928,6 +930,11 @@ class Ernie5_5Model(nn.Module):
             ),
             prefix=add_prefix("layers", prefix),
         )
+        # FlashIndexer gates only the target's MLA indexers; the MTP draft keeps all heads.
+        if get_exec().kernel.enable_flashindexer:
+            for layer in self.layers[self.start_layer : self.end_layer]:
+                if isinstance(layer.self_attn, Ernie5_5MlaAttention):
+                    layer.self_attn.indexer.enable_flashindexer()
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.hc_head = Ernie5_5HcHead(config)
@@ -1032,6 +1039,18 @@ class Ernie5_5_MoeForCausalLM(nn.Module):
         self.logits_processor = Ernie5_5LogitsProcessor(config)
         self.capture_aux_hidden_states = False
         get_attn_tp_context().init_context(config.hybrid_mla_q_lora_rank, is_dsa=True)
+        # The FlashIndexer gate tensors sit in a checkpoint subfolder, outside the
+        # main weight index.
+        self.secondary_weights = []
+        if get_exec().kernel.enable_flashindexer:
+            self.secondary_weights.append(
+                DefaultModelLoader.Source(
+                    model_or_path=get_model().model_path,
+                    revision=get_model().revision,
+                    allow_patterns_overrides=["flashindexer/*.safetensors"],
+                    safetensors_index_file=None,
+                )
+            )
 
     @torch.no_grad()
     def forward(

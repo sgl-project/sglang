@@ -33,12 +33,14 @@ class StateType(str, enum.Enum):
     # DFLASH draft KV ring: one item per ring row, the last window in position
     # order; row 0 marks a position a rank does not own under DCP.
     DRAFT_RING = "draft_ring"
+    CORRECTOR_RING = "corrector_ring"
     # DeepSeek-V4 request-scoped compression state; preserve the legacy wire value.
     DSV4_REQUEST_STATE = "c128_state"
     # DeepSeek-V4 compressed KV pages on NPU.
     DSV4_C128 = "dsv4_c128"
     # One item per request row (req_pool_idx), sent row to row: the DeepSeek-V4
-    # DSpark draft's SWA valid-from, and the DFLASH draft KV ring's floor.
+    # DSpark draft's SWA valid-from, and the DFLASH draft KV ring's and
+    # corrector window's floors.
     REQUEST_ROW = "request_row"
     # A block-scaled KV dtype keeps its per-block scales in buffers parallel to
     # K/V, one component per sub-pool so each carries the index payload of the
@@ -143,7 +145,7 @@ class KVArgs:
     mla_compression_ratios: Optional[List[int]]
     # Only used of npu, for kv buf groups
     kv_buf_groups: int
-    # Only used of npu, for decode total kv layers
+    # Target layers of the whole model, across every PP stage
     hidden_kv_layers: int
     # Only used of npu, for decode total kv layers
     draft_kv_layers: int
@@ -234,10 +236,6 @@ class BaseKVSender(ABC):
 
     def pop_decode_prefix_len(self) -> int:
         return 0
-
-    def get_max_transfer_tokens(self) -> Optional[int]:
-        """Optional page-aligned limit for one scheduler KV send."""
-        return None
 
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:
