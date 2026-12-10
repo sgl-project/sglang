@@ -220,18 +220,12 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
 
             with get_global_expert_distribution_recorder().disable_this_region():
-                model_output = self.model(
+                hidden_states, hc_hidden_states, _ = self.model(
                     input_ids,
                     positions,
                     forward_batch,
                     hidden_states,
                 )
-
-            hc_hidden_states = None
-            if isinstance(model_output, tuple):
-                hidden_states, hc_hidden_states = model_output
-            else:
-                hidden_states = model_output
 
         logits_output = self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch
@@ -290,17 +284,12 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             spec_info.kv_cached_rows = hidden_states.shape[0]
             try:
                 with get_global_expert_distribution_recorder().disable_this_region():
-                    model_output = self.model(
+                    hidden_states, hc_hidden_states, _ = self.model(
                         input_ids[selected_rows],
                         selected_positions,
                         forward_batch,
                         hidden_states[selected_rows],
                     )
-                hc_hidden_states = None
-                if isinstance(model_output, tuple):
-                    hidden_states, hc_hidden_states = model_output
-                else:
-                    hidden_states = model_output
             finally:
                 spec_info.kv_cached_rows = 0
         logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)

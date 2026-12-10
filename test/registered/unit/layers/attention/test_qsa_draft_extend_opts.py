@@ -128,7 +128,7 @@ class TestQSADraftExtendOpts(CustomTestCase):
 
             def __call__(self, ids, positions, forward_batch, hidden_states):
                 seen_positions.append(positions.clone())
-                return hidden_states
+                return hidden_states, None, []
 
         mtp.model = FakeModel()
         select_idx = torch.tensor([1, 3], dtype=torch.int64)
