@@ -67,6 +67,12 @@ DEEPSEEK_V3_2_W8A8_WEIGHTS_PATH = os.path.join(
 DEEPSEEK_V4_FLASH_BF16_MODEL_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "deepseek-ai/DeepSeek-V4-Flash-BF16"
 )
+DEEPSEEK_V4_FLASH_VISION_EXP_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp"
+)
+DEEPSEEK_V4_FLASH_VISION_EXP_W8A8_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "Eco-Tech/DeepSeek-V4-Flash-Vision-Exp-w8a8"
+)
 DEEPSEEK_CODER_V2_LITE_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct"
 )

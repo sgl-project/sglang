@@ -1,0 +1,172 @@
+---
+title: "DeepSeek-V4-Flash-Vision-Exp"
+metatags:
+  description: "Deploy DeepSeek-V4-Flash-Vision-Exp with SGLang on Ascend 910B3 (A2) and A3 Series NPUs, including multimodal image inputs and NPU vision optimizations."
+tag: NEW
+---
+
+## Introduction
+
+DeepSeek-V4-Flash-Vision-Exp is the experimental multimodal variant of DeepSeek-V4-Flash developed by DeepSeek. It adds a
+32-layer Vision Transformer (ViT) with an Aligner projection on top of the MoE language backbone, so the served model
+accepts interleaved text and image inputs. Images are represented in the prompt by the dedicated image token ID
+`129264`, and chat requests are rendered with the `dsv41` chat recipe shared with DeepSeek-V4.1-Flash.
+
+This guide covers deployment on Ascend 910B3 (A2) and A3 Series NPUs with SGLang. The language backbone uses the
+`dsv4` attention backend (`--attention-backend dsv4`), while the vision tower uses the Ascend multimodal attention
+backend (`--mm-attention-backend ascend_attn`). Prefill and decode run in one service; PD disaggregation is not
+configured.
+
+## Supported features
+
+| Feature | Example usage |
+|---------|---------------|
+| Attention backend | `--attention-backend dsv4` |
+| Multimodal attention backend | `--mm-attention-backend ascend_attn` |
+| Multimodal inputs | `--enable-multimodal` |
+| Tensor parallelism | `--tp-size 8` |
+| MoE communication | `--moe-a2a-backend deepep` |
+| Quantization | `--quantization modelslim` (W8A8 checkpoint) |
+| On-device image preprocessing | `export SGLANG_NPU_DSV4_ON_DEVICE_PREPROCESS=1` (default) |
+
+For parameter details, see the Ascend
+[Parameter Reference](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#parameter-reference) and
+[Feature Compatibility](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#feature-compatibility).
+
+## Prerequisites
+
+### Environment
+
+Prepare an Ascend 910B3 (A2) or A3 Series host with 8 NPUs available to the service. Install a compatible Ascend
+driver, CANN, TorchNPU, ATB, and custom operators, then run the setup and launch commands inside the prepared Ascend
+environment. For host setup and container options, see the
+[SGLang Installation with NPU Support](/docs/hardware-platforms/ascend-npus/getting-started/installation) guide and the
+[Ascend NPU Quickstart](/docs/hardware-platforms/ascend-npus/getting-started/quick_start). Use an SGLang checkout that
+supports DeepSeek-V4-Flash-Vision-Exp, the `dsv4` NPU attention backend, and the `ascend_attn` multimodal attention
+backend.
+
+### Model weights
+
+Select the checkpoint for your deployment:
+
+- [deepseek-ai/DeepSeek-V4-Flash-Vision-Exp](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp) — the
+  original checkpoint.
+- [Eco-Tech/DeepSeek-V4-Flash-Vision-Exp-w8a8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-Vision-Exp-w8a8)
+  — the ModelSlim W8A8 quantized checkpoint, recommended for 8 × 64GB deployments. Launch it with
+  `--quantization modelslim`.
+
+Set `MODEL_PATH` to the directory containing the selected checkpoint. Replace the placeholder path in the launch
+commands with the checkpoint directory available in your environment.
+
+## Online service deployment
+
+Launch the server inside the prepared Ascend environment. Both hardware variants use the same core flags; only the
+checkpoint selection differs.
+
+<Tabs>
+  <Tab title="8 x Ascend 910B3 (A2)">
+
+```bash
+export MODEL_PATH=/path/to/DeepSeek-V4-Flash-Vision-Exp-w8a8
+
+python -m sglang.launch_server \
+    --model-path "$MODEL_PATH" \
+    --quantization modelslim \
+    --attention-backend dsv4 \
+    --mm-attention-backend ascend_attn \
+    --enable-multimodal \
+    --tp-size 8 \
+    --moe-a2a-backend deepep \
+    --host 0.0.0.0 \
+    --port 30000
+```
+
+  </Tab>
+  <Tab title="8 x Ascend A3 Series">
+
+```bash
+export MODEL_PATH=/path/to/DeepSeek-V4-Flash-Vision-Exp-w8a8
+
+python -m sglang.launch_server \
+    --model-path "$MODEL_PATH" \
+    --quantization modelslim \
+    --attention-backend dsv4 \
+    --mm-attention-backend ascend_attn \
+    --enable-multimodal \
+    --tp-size 8 \
+    --moe-a2a-backend deepep \
+    --host 0.0.0.0 \
+    --port 30000
+```
+
+  </Tab>
+</Tabs>
+
+<Tip>
+To serve the original unquantized checkpoint, point `MODEL_PATH` at
+`deepseek-ai/DeepSeek-V4-Flash-Vision-Exp` and remove `--quantization modelslim`.
+</Tip>
+
+## Performance and environment guide
+
+### On-device NPU image preprocessing
+
+Set `SGLANG_NPU_DSV4_ON_DEVICE_PREPROCESS=1` (the default) to run bicubic image resizing and padding on the NPU instead
+of PIL on the host CPU. The device path matches the reference PIL pipeline within bounded FP32-versus-uint8 bicubic
+tolerance (maximum absolute difference 0.015625, cosine similarity >= 0.999999 on 910B3) while moving the resize work
+off the tokenizer process. On 910B3, this delivers a **4.75x end-to-end** speedup (`25.08 ms` to `5.62 ms`) and a
+**59.98x device-side preprocessing** speedup (`0.42 ms`) versus the PIL path. Set the variable to `0` to fall back to
+host-side PIL preprocessing for debugging.
+
+```bash
+export SGLANG_NPU_DSV4_ON_DEVICE_PREPROCESS=1
+```
+
+### Packed TND multi-image ViT
+
+When a request contains multiple images, the vision tower batches them into a single packed TND (total-tokens, heads,
+head-dim) call via `ViT.forward_packed` instead of encoding each image sequentially. This yields a **3.75x ViT
+speedup** (`325.18 ms` to `86.76 ms` across four heterogeneous images, or **3.54x** end-to-end including the Aligner)
+over sequential per-image encoding on multi-image requests. No extra flags are required; the packed path is used
+automatically when more than one image is present.
+
+<Warning>
+Packed multi-image encoding raises peak activation memory in proportion to the total number of vision tokens across
+all images in a request. When serving many large images per request, size the memory budget accordingly (for example,
+lower `--mem-fraction-static` or limit the number and resolution of images per request) to avoid out-of-memory errors
+in the vision tower.
+</Warning>
+
+### ModelSlim W8A8 compatibility
+
+The ViT RMSNorm layers keep FP32 weights with BF16 activations. The fused NPU RMSNorm kernel does not accept this
+mixed-dtype combination, so the vision tower constructs its norms with `force_native=True`, which selects the native
+implementation. This guard makes the ModelSlim W8A8 checkpoint
+(`Eco-Tech/DeepSeek-V4-Flash-Vision-Exp-w8a8`) run correctly with `--quantization modelslim`; no user action is needed.
+
+## Send a multimodal request
+
+After the server reports ready, send an OpenAI-compatible `/v1/chat/completions` request with an `image_url` content
+part:
+
+```bash
+curl http://127.0.0.1:30000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "/path/to/DeepSeek-V4-Flash-Vision-Exp-w8a8",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {"type": "text", "text": "Describe this image."},
+          {"type": "image_url", "image_url": {"url": "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png"}}
+        ]
+      }
+    ],
+    "max_tokens": 256
+  }'
+```
+
+The `"model"` field should match the `--model-path` you used when launching the server (or the `--served-model-name`
+value if you set one). You can also pass a local image as a base64 data URL (`data:image/jpeg;base64,...`) in the
+`image_url` field. Multiple `image_url` parts in one message exercise the packed multi-image ViT path described above.

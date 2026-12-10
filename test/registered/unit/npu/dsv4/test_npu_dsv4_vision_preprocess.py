@@ -114,6 +114,64 @@ class TestNpuDsv4VisionPreprocess(CustomTestCase):
                 with self.assertRaises(ValueError):
                     materialize_image_npu(invalid, plan)
 
+    def test_materialize_image_npu_single_pixel_dimensions(self):
+        height, width = 3, 4
+        for shape in ((3, height, 1), (3, 1, width)):
+            with self.subTest(shape=shape):
+                pixels = torch.arange(
+                    3 * height * width, dtype=torch.float32
+                ).reshape(3, height, width)[:, : shape[1], : shape[2]]
+                plan = {
+                    "resize_h": height,
+                    "resize_w": width,
+                    "height": height,
+                    "width": width,
+                    "top": 0,
+                    "left": 0,
+                    "patch_size": 1,
+                }
+                patches = materialize_image_npu(pixels, plan, dtype=torch.float32)
+                expected = (
+                    pixels.expand(3, height, width).mul(1.0 / 127.5).sub(1.0)
+                )
+                self.assertEqual(patches.shape, (height * width, 3, 1, 1))
+                torch.testing.assert_close(
+                    patches,
+                    expected.reshape(3, height, 1, width, 1)
+                    .permute(1, 3, 0, 2, 4)
+                    .reshape(height * width, 3, 1, 1),
+                    rtol=0,
+                    atol=0,
+                )
+
+    def test_get_processor_non_dsv4_vision_uses_auto_tokenizer(self):
+        config = SimpleNamespace(
+            model_type="deepseek_v4",
+            vision_n_layers=0,
+            language_model_only=True,
+        )
+        sentinel = object()
+        with (
+            patch.object(hf_processor, "is_mistral_model", return_value=False),
+            patch.object(
+                hf_processor.AutoConfig,
+                "from_pretrained",
+                return_value=config,
+            ),
+            patch.object(
+                hf_processor.AutoTokenizer,
+                "from_pretrained",
+                return_value=sentinel,
+            ) as auto_tokenizer,
+            patch.object(hf_processor, "get_tokenizer") as get_tokenizer,
+            patch.object(hf_processor.AutoProcessor, "from_pretrained") as auto_processor,
+        ):
+            result = hf_processor._get_processor("deepseek-ai/DeepSeek-V4")
+        self.assertIs(result, sentinel)
+        auto_tokenizer.assert_called_once()
+        get_tokenizer.assert_not_called()
+        auto_processor.assert_not_called()
+
     def test_processor_selects_npu_backend_and_respects_env_disable(self):
         tokenizer = SimpleNamespace(
             convert_ids_to_tokens=lambda ids: "<image>" if isinstance(ids, int) else ["<image>" for _ in ids],
