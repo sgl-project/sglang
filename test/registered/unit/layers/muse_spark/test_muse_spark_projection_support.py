@@ -7,10 +7,10 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.kernels.ops.communication import muse_spark_all_gather as gather
-from sglang.srt.layers.communication import muse_spark_gemm_ag
 from sglang.srt.distributed.device_communicators.symm_workspace import (
     WorkspaceLease,
 )
+from sglang.srt.layers.communication import muse_spark_gemm_ag
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
