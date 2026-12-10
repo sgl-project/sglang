@@ -1502,6 +1502,8 @@ class Envs:
     SGLANG_NPU_DSV41_FP8_WQ_B = EnvBool(True)
     # Engram WKV projection before attention (Flash layers 1 and 14).
     SGLANG_NPU_DSV41_FP8_ENGRAM = EnvBool(True)
+    # DSpark stage-0 target-hidden projection (Flash: 15360 -> 5120).
+    SGLANG_NPU_DSV41_FP8_DSPARK_MAIN_PROJ = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the

@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 
 
 def projection_enabled(
-    config, *, projection: Literal["lm_head", "wq_b", "engram"]
+    config, *, projection: Literal["lm_head", "wq_b", "engram", "dspark_main"]
 ) -> bool:
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
@@ -19,6 +19,7 @@ def projection_enabled(
         "lm_head": envs.SGLANG_NPU_DSV41_BF16_LM_HEAD,
         "wq_b": envs.SGLANG_NPU_DSV41_FP8_WQ_B,
         "engram": envs.SGLANG_NPU_DSV41_FP8_ENGRAM,
+        "dspark_main": envs.SGLANG_NPU_DSV41_FP8_DSPARK_MAIN_PROJ,
     }[projection]
     if not (
         flag.get()

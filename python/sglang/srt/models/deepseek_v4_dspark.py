@@ -835,11 +835,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.lm_head: Optional[nn.Module] = None
         self._use_fp32_lm_head = envs.SGLANG_DSPARK_FP32_LM_HEAD.get()
         self._use_npu_bf16_lm_head = False
+        self._use_npu_fp8_main_proj = False
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dsv4.gemm import projection_enabled
 
             self._use_npu_bf16_lm_head = projection_enabled(
                 config, projection="lm_head"
+            )
+            self._use_npu_fp8_main_proj = projection_enabled(
+                config, projection="dspark_main"
             )
         self.markov_head._use_npu_bf16_lm_head = self._use_npu_bf16_lm_head
         self._opt_markov_w2_tp_shard = envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
@@ -863,6 +867,30 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
 
+    def setup_npu_main_proj(self) -> None:
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_fp8_projection
+
+        layer = self.stages[0].main_proj
+        layer._npu_deepgemm_weight = (
+            prepare_fp8_projection(
+                layer, input_size=layer.input_size, output_size=layer.output_size
+            )
+            if self._use_npu_fp8_main_proj
+            else None
+        )
+        if self._use_npu_fp8_main_proj:
+            if layer._npu_deepgemm_weight is None:
+                logger.warning(
+                    "DSpark main_proj DeepGEMM unsupported weight layout: shape=%s dtype=%s",
+                    tuple(layer.weight.shape),
+                    layer.weight.dtype,
+                )
+            else:
+                logger.info(
+                    "DSpark main_proj DeepGEMM enabled: N=%s K=%s",
+                    layer.output_size,
+                    layer.input_size,
+                )
     def write_target_hidden_kv(
         self,
         *,
@@ -905,6 +933,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
         proj = self.stages[0].main_proj
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
+
+            projected, _ = apply_fp8_projection(proj, main_hidden)
+            return projected
         method = proj.quant_method
         if (
             use_low_latency
@@ -1202,6 +1235,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        if _is_npu:
+            self.setup_npu_main_proj()
         for stage in self.stages:
             if _is_npu:
                 stage.self_attn.setup_npu_wq_b()

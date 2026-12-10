@@ -181,7 +181,13 @@ class TestDSV41DeepGemm(CustomTestCase):
     def test_wq_b_runtime_geometries_pack_per_row_scales(self):
         from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_fp8_projection
 
-        for n, k in ((4096, 1280), (32768, 1280), (36864, 1280), (25600, 6144)):
+        for n, k in (
+            (4096, 1280),
+            (32768, 1280),
+            (36864, 1280),
+            (25600, 6144),
+            (5120, 15360),
+        ):
             with self.subTest(n=n, k=k):
                 exponents = (
                     torch.arange(n)[:, None] % 7
@@ -191,7 +197,9 @@ class TestDSV41DeepGemm(CustomTestCase):
                 layer = SimpleNamespace(
                     weight=torch.empty(n, k, dtype=torch.float8_e4m3fn),
                     weight_scale_inv=(
-                        exponents.reshape(n, k // 64, 2) if n == 25600 else exponents
+                        exponents.reshape(n, k // 64, 2)
+                        if n in (25600, 5120)
+                        else exponents
                     ),
                 )
                 _, packed = prepare_fp8_projection(layer, input_size=k, output_size=n)
@@ -263,6 +271,29 @@ class TestDSV41DeepGemm(CustomTestCase):
                     self.assertTrue(projection_enabled(config, projection="engram"))
                 with envs.SGLANG_NPU_DSV41_FP8_ENGRAM.override(False):
                     self.assertFalse(projection_enabled(config, projection="engram"))
+
+    def test_dspark_main_projection_switch_and_model_gate(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import projection_enabled
+
+        hardware = ModuleType("sglang.srt.hardware_backend.npu.utils")
+        hardware.is_npu_arch35 = lambda: True
+        config = SimpleNamespace(model_type="deepseek_v41", hidden_size=5120)
+        with patch.dict(sys.modules, {hardware.__name__: hardware}):
+            with envs.SGLANG_NPU_DSV41_FP8_WQ_B.override(False):
+                with envs.SGLANG_NPU_DSV41_FP8_DSPARK_MAIN_PROJ.override(True):
+                    self.assertTrue(
+                        projection_enabled(config, projection="dspark_main")
+                    )
+                    config.hidden_size = 7168
+                    self.assertFalse(
+                        projection_enabled(config, projection="dspark_main")
+                    )
+                    config.hidden_size = 5120
+                with envs.SGLANG_NPU_DSV41_FP8_DSPARK_MAIN_PROJ.override(False):
+                    self.assertFalse(
+                        projection_enabled(config, projection="dspark_main")
+                    )
 
     def test_bf16_head_gate_keeps_other_formats_on_original_path(self):
         from sglang.srt.hardware_backend.npu.dsv4.gemm import can_use_bf16_head
