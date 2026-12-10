@@ -83,10 +83,9 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.platforms.device_mixin import DeviceCapability
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_sail, is_xpu
+from sglang.srt.utils import is_cpu, is_hip, is_npu, is_sail, is_xpu
 
 _is_cpu = is_cpu()
-_is_cuda = is_cuda()
 _is_npu = is_npu()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
