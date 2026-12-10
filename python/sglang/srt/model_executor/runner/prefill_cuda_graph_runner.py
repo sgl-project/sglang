@@ -65,6 +65,7 @@ from sglang.srt.configs.model_config import is_kimi_k31, is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
+from sglang.srt.layers.attention.graph_utils import pad_with_zero_rows
 from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
 from sglang.srt.layers.cp.bcg.bcg import (
     PrefillCPBCGInput,
@@ -467,7 +468,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             model_runner.model_config.hf_config
         )
         self._qwen_bcg_hc_sidechannel = qwen_bcg and not model_runner.is_draft_worker
-        self._qwen_bcg_mtp_draft = qwen_bcg and model_runner.is_draft_worker
         self.prefer_eager_mixed_prefill = (
             self.prefill_backend_name == Backend.BREAKABLE
             and get_parallel().attn_dp_enabled
@@ -1580,10 +1580,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             batch_size, num_tokens, prefix_lens, contains_mm_inputs
         ):
             return False
-        # The Qwen MTP draft receives the target's composed embeddings at the raw
-        # token count, not the padded bucket; its multimodal prefill stays eager.
-        if contains_mm_inputs and self._qwen_bcg_mtp_draft:
-            return False
         # Full replay bypasses forward_extend's Python image-mask guard.
         # Keep FA4 multimodal prefill eager until its full-graph path is
         # supported; both forward dispatch and the DP vote use this policy.
@@ -2598,9 +2594,15 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             # already the serving batch and already holds the body's verdict.
             tail_batch = static_forward_batch
         if not full_path:
-            # MTP consumes the target model's live multimodal embeddings in its
-            # eager wrapper before the captured transformer body is replayed.
-            tail_batch.mm_input_embeds = forward_batch.mm_input_embeds
+            # The MTP eager wrapper fuses the target's live multimodal embeddings
+            # with draft hidden states padded to the bucket, before the body replays.
+            mm_input_embeds = forward_batch.mm_input_embeds
+            if (
+                mm_input_embeds is not None
+                and mm_input_embeds.shape[0] < static_num_tokens
+            ):
+                mm_input_embeds = pad_with_zero_rows(mm_input_embeds, static_num_tokens)
+            tail_batch.mm_input_embeds = mm_input_embeds
         model_kwargs = kwargs
         if self._use_draft_input_embeds:
             # Draft forwards that accept `input_embeds` (all current EAGLE
