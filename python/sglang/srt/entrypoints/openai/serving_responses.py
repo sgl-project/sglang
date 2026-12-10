@@ -917,6 +917,11 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
         )
 
+        chat_template_kwargs = request.chat_template_kwargs
+        if self.uses_qwen4_thinking_kwargs and request._enable_thinking_from_effort:
+            # Let Chat resolve the toggle from the original thinking inputs.
+            chat_template_kwargs = dict(chat_template_kwargs or {})
+            chat_template_kwargs.pop("enable_thinking", None)
         chat_tools = self._response_tools_to_chat_tools(request)
         chat_request = ChatCompletionRequest(
             model=request.model,
@@ -935,7 +940,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             ),
             stop=request.stop,
             reasoning_effort=(request.reasoning.effort if request.reasoning else None),
-            chat_template_kwargs=request.chat_template_kwargs,
+            chat_template_kwargs=chat_template_kwargs,
             # Only for a frame whose template states the format: other renderers
             # and parsers read response_format, which /v1/responses never set.
             response_format=(
@@ -968,6 +973,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             if chat_request.chat_template_kwargs is not None
             else None
         )
+        if self.uses_qwen4_thinking_kwargs:
+            request._enable_thinking_from_effort = False
 
         _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
         request_prompts = [engine_prompt]
