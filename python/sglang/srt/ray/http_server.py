@@ -37,6 +37,7 @@ def launch_server(
     """
     from sglang.srt.entrypoints.http_server import (
         _execute_server_warmup,
+        _limit_tokenizer_intra_op_threads,
         _reserve_http_socket,
         _setup_and_run_http_server,
     )
@@ -49,6 +50,7 @@ def launch_server(
         declare_resolution(server_args, "ray.http_server", use_ray=True)
 
     reserved_socket = _reserve_http_socket(server_args)
+    _limit_tokenizer_intra_op_threads()
     try:
         (
             tokenizer_manager,

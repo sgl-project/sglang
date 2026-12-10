@@ -20,6 +20,7 @@ from sglang.srt.utils import (
     is_hip,
     round_up,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -34,7 +35,7 @@ _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 __all__ = ["QuarkW4A8MXFp4MoE"]
 
 _is_hip = is_hip()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 # gfx1250 (RDNA / gfx12): the aiter CK/ASM fused_moe MXFP4 W4A8 path produces
 # incorrect results, so route through aiter's triton ``moe_gemm_a8w4`` kernel
 # instead. This uses an unpadded, contraction-major weight layout (no aiter

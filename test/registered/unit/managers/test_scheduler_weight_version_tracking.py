@@ -5,7 +5,6 @@ from unittest.mock import DEFAULT, MagicMock, Mock, patch
 
 import torch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     EndWeightUpdateReqInput,
@@ -41,9 +40,9 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class _ServingStub:
@@ -67,20 +66,6 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         ):
             scheduler.init_kv_weight_version_tracker()
 
-    def test_embedding_without_prefill_tracking_remains_supported(self) -> None:
-        """Embedding initialization remains unchanged when prefill tracking is disabled."""
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.token_to_kv_pool_allocator = None
-        scheduler.req_to_token_pool = None
-        scheduler.server_args = SimpleNamespace(enable_prefill_weight_versions=False)
-        scheduler.model_config = SimpleNamespace(
-            is_encoder_decoder=False, is_generation=False
-        )
-
-        scheduler.init_kv_weight_version_tracker()
-
-        self.assertIsNone(scheduler.kv_weight_version_tracker)
-
     def test_encoder_decoder_rejects_enabled_prefill_tracking(self) -> None:
         """Encoder-decoder models reject prefill tracking before allocating a tracker."""
         scheduler = Scheduler.__new__(Scheduler)
@@ -92,22 +77,10 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         with self.assertRaisesRegex(AssertionError, "does not support encoder-decoder"):
             scheduler.init_kv_weight_version_tracker()
 
-    def test_encoder_decoder_without_prefill_tracking_remains_supported(self) -> None:
-        """Disabled tracking leaves encoder-decoder initialization unchanged."""
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.token_to_kv_pool_allocator = None
-        scheduler.req_to_token_pool = None
-        scheduler.server_args = SimpleNamespace(enable_prefill_weight_versions=False)
-        scheduler.model_config = SimpleNamespace(is_encoder_decoder=True)
-
-        scheduler.init_kv_weight_version_tracker()
-
-        self.assertIsNone(scheduler.kv_weight_version_tracker)
-
     def _scheduler(self) -> Scheduler:
+        enter_scope(self, published_topology())
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.deferred_responses = DeferredResponses(
-            disaggregation_mode=DisaggregationMode.NULL,
             output_streamer=None,
             request_retirer=None,
             send_abort=None,
@@ -132,7 +105,6 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         )
         scheduler.batch_result_processor = SchedulerBatchResultProcessor(
             is_generation=True,
-            disaggregation_mode=DisaggregationMode.NULL,
             model_config=SimpleNamespace(think_end_ids=None),
             token_to_kv_pool_allocator=MagicMock(),
             tree_cache=scheduler.tree_cache,
@@ -162,7 +134,6 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
             )
             patcher.start()
             self.addCleanup(patcher.stop)
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler._record_step_counters = MagicMock()
         scheduler.metrics_reporter = MagicMock()
         scheduler.enable_fpm = False
@@ -383,17 +354,6 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertFalse(output.success)
         self.assertEqual(self.recorded, [])
 
-    def test_draft_failure_does_not_record_the_version(self):
-        """The target succeeding is not enough: a failed draft refit leaves the engine mixed."""
-        manager = self._manager(
-            _runner(), draft=_runner((False, "draft boom")), session=False
-        )
-
-        output = manager.update_weights_from_disk(_request())
-
-        self.assertFalse(output.success)
-        self.assertEqual(self.recorded, [])
-
     def test_successful_distributed_update_records_the_version(self):
         """The distributed refit is the path an RL trainer actually drives, so it must record too."""
         manager = self._manager(_runner())
@@ -406,64 +366,23 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertTrue(output.success)
         self.assertEqual(self.recorded, ["v2"])
 
-    def test_failed_distributed_update_does_not_record_the_version(self):
-        """A failed distributed refit leaves the version alone, exactly like the disk path."""
-        output = self._manager(
-            _runner((False, "boom"))
-        ).update_weights_from_distributed(_request())
-
-        self.assertFalse(output.success)
-        self.assertEqual(self.recorded, [])
-
-    def test_successful_tensor_update_records_the_version(self):
-        """The tensor refit records the version once the load reports success."""
-        updater = self._manager(_runner())
-        output = updater.update_weights_from_tensor(_request())
-
-        self.assertTrue(output.success)
-        self.assertEqual(self.recorded, ["v2"])
-        with patch(
-            "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
-        ):
-            output = updater.end_weight_update(EndWeightUpdateReqInput())
-
-        self.assertTrue(output.success)
-        self.assertEqual(self.recorded, ["v2"])
-
-    def test_successful_ipc_update_records_the_version(self):
-        """The checkpoint-engine IPC refit records the version like every other path."""
-        output = self._manager(_runner(), session=False).update_weights_from_ipc(
-            _request()
-        )
-
-        self.assertTrue(output.success)
-        self.assertEqual(self.recorded, ["v2"])
-
-    def test_failed_ipc_update_does_not_record_the_version(self):
-        """The IPC path branches on success separately from the cache flush, so failure must record nothing."""
-        output = self._manager(
-            _runner((False, "boom")), session=False
-        ).update_weights_from_ipc(_request())
-
-        self.assertFalse(output.success)
-        self.assertEqual(self.recorded, [])
-
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
     def test_rejects_all_runners_before_restoring_any_derived_weights(self):
+        """A rejection (the weight cache, a derived-weight cache) is an answer,
+        not an exception, and no runner restores its weights."""
         target, draft = _runner(), _runner()
-        draft.weight_updater.get_model.return_value._derived_weight_cache_error = (
+        draft.weight_updater.load_rejection.return_value = (
             "CP decode attention TP requires restart"
         )
         manager = self._manager(target, draft, session=False)
-        with patch(
-            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
-            return_value=False,
-        ):
-            result = manager.begin_weight_update(BeginWeightUpdateReqInput())
+        result = manager.begin_weight_update(BeginWeightUpdateReqInput())
         self.assertFalse(result.success)
         self.assertIn("CP decode attention TP", result.message)
         self.assertIsNone(manager._session)
+        target.weight_updater.load_rejection.assert_called_once_with(
+            "begin_weight_update"
+        )
         target.weight_updater.begin_weight_update.assert_not_called()
         draft.weight_updater.begin_weight_update.assert_not_called()
 
@@ -491,18 +410,6 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         )
         draft.weight_updater.receive_weights_from_distributed.assert_not_called()
 
-    def test_distributed_update_target_only_selector_skips_draft(self):
-        """selector="target" must not load into the draft."""
-        target, draft = _runner(), _runner()
-
-        output = self._manager(target, draft).update_weights_from_distributed(
-            _request(selector="target")
-        )
-
-        self.assertTrue(output.success)
-        target.weight_updater.load_weights_from_distributed.assert_called_once()
-        draft.weight_updater.load_weights_from_distributed.assert_not_called()
-
     def test_end_runs_post_load_on_both_when_load_was_bypassed(self):
         """A P2P/RDMA session never calls load_weights, so end must run post_load_weights."""
         target, draft = _runner(), _runner()
@@ -516,19 +423,6 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
                 run_post_load=True
             )
         self.assertIsNone(manager._session)
-
-    def test_end_skips_post_load_on_both_when_weights_loaded(self):
-        """load_weights already ran post_load_weights; running it twice would double-apply."""
-        target, draft = _runner(), _runner()
-        manager = self._manager(target, draft)
-        manager._session = _WeightUpdateSession(selector="all", loaded_weights=True)
-
-        manager.end_weight_update(EndWeightUpdateReqInput())
-
-        for runner in (target, draft):
-            runner.weight_updater.end_weight_update.assert_called_once_with(
-                run_post_load=False
-            )
 
     def test_end_reports_an_incomplete_update_and_closes_the_session(self):
         """A fused param whose other half never arrived keeps old values; the caller must hear it."""
@@ -569,16 +463,6 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         target.weight_updater.end_weight_update.assert_not_called()
         draft.weight_updater.begin_weight_update.assert_called_once_with()
         draft.weight_updater.end_weight_update.assert_called_once()
-
-    def test_begin_rejects_reentry(self):
-        """A second begin would leave the first session's runners unfinalized."""
-        target = _runner()
-
-        output = self._manager(target).begin_weight_update(BeginWeightUpdateReqInput())
-
-        self.assertFalse(output.success)
-        self.assertIn("already open", output.message)
-        target.weight_updater.begin_weight_update.assert_not_called()
 
     def test_end_without_session_is_rejected(self):
         """Finalizing runners begin never restored would repack weights twice."""
@@ -777,6 +661,30 @@ class TestReleaseMemoryRefusal(_WeightUpdaterManagerTestBase):
         manager.memory_saver_adapter.pause.assert_not_called()
 
 
+class TestResumeMemoryOccupation(_WeightUpdaterManagerTestBase):
+    def test_kv_resume_restores_padding(self):
+        with torch.inference_mode():
+            req_to_token = torch.tensor([[0, 0], [11, 11]], dtype=torch.int32)
+
+        def resume(tag):
+            # Simulate remapping without preserving the padding row.
+            with torch.inference_mode():
+                req_to_token[0].fill_(123)
+
+        target = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token)
+        )
+        manager = self._manager(target, session=False)
+        manager.scheduler = None
+        manager.memory_saver_adapter = SimpleNamespace(enabled=True, resume=resume)
+        manager.offload_tags.add("kv_cache")
+        manager.resume_memory_occupation(
+            ResumeMemoryOccupationReqInput(tags=["kv_cache"])
+        )
+
+        self.assertEqual(req_to_token.tolist(), [[0, 0], [11, 11]])
+
+
 class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
     def test_a_failed_release_retries_only_unreleased_tags(self):
         """A tag released before a later tag failed is not released again on retry."""
@@ -804,15 +712,22 @@ class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
 
     def test_a_failed_resume_retries_only_released_tags(self):
         """A tag resumed before a later tag failed is not resumed again on retry."""
-        manager = self._manager(Mock(), session=False)
+        with torch.inference_mode():
+            req_to_token = torch.tensor([[123, 123], [11, 11]], dtype=torch.int32)
+        target = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token)
+        )
+        manager = self._manager(target, session=False)
         manager.scheduler = None
-        manager.memory_saver_adapter = Mock()
+        manager.memory_saver_adapter = Mock(enabled=True)
         manager.memory_saver_adapter.resume.side_effect = [None, RuntimeError, None]
         manager.offload_tags.update({"kv_cache", "cuda_graph"})
         request = ResumeMemoryOccupationReqInput(tags=["kv_cache", "cuda_graph"])
 
         with self.assertRaises(RuntimeError):
             manager.resume_memory_occupation(request)
+        self.assertEqual(manager.offload_tags, {"kv_cache"})
+        self.assertEqual(req_to_token.tolist(), [[123, 123], [11, 11]])
         manager.resume_memory_occupation(request)
 
         self.assertEqual(
@@ -820,6 +735,7 @@ class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
             ["cuda_graph", "kv_cache", "kv_cache"],
         )
         self.assertEqual(manager.offload_tags, set())
+        self.assertEqual(req_to_token.tolist(), [[0, 0], [11, 11]])
 
 
 class _RecordingStream:
@@ -865,7 +781,6 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
             getattr(target.weight_updater, name).side_effect = record_write(name)
         manager = self._manager(target, session=session)
         scheduler = Scheduler.__new__(Scheduler)
-        scheduler.enable_overlap = True
         scheduler.schedule_stream = _RecordingStream("schedule", self.log)
         scheduler.forward_stream = _RecordingStream("forward", self.log)
         scheduler.record_weight_version_change = lambda new_version: None

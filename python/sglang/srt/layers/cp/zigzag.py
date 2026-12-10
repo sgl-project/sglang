@@ -191,17 +191,24 @@ class ZigzagCPStrategy(ContextParallelStrategy):
         if not has_forward_context():
             return True
 
-        from sglang.srt.layers.attention.hybrid_attn_backend import (
-            HybridAttnBackend,
+        from sglang.srt.layers.attention.flashinfer_backend import (
+            FlashInferAttnBackend,
         )
-        from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+            QwenSparseAttnBackend,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
 
-        backend = get_attn_backend()
-        while isinstance(backend, (HybridAttnBackend, TboAttnBackend)):
-            backend = (
-                backend.prefill_backend
-                if isinstance(backend, HybridAttnBackend)
-                else backend.primary
+        backend = get_attn_backend().resolve(ForwardMode.EXTEND)
+        if isinstance(backend, QwenSparseAttnBackend):
+            # QSA replaces FlashInfer as Qwen4-Exp's full-attention backend and
+            # runs zigzag CP itself.
+            self._prefill_backend_supported = True
+            return True
+        if not isinstance(backend, FlashInferAttnBackend):
+            raise ValueError(
+                "Zigzag prefill CP is not validated with "
+                f"{type(backend).__name__} as the full-attention backend."
             )
         reason = backend.prefill_cp_unsupported_reason()
         if reason is not None:

@@ -13,13 +13,12 @@ from sglang.srt.distributed.device_communicators.all_reduce_utils import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils import is_cuda
 
 try:
     import torch.distributed._symmetric_memory as torch_symm_mem
 
     _is_cuda = is_cuda()
-    _is_hip = is_hip()
 
     torch_symm_mem_available = False
     if _is_cuda:

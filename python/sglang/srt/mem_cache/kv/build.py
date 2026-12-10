@@ -77,13 +77,11 @@ class UnifiedBuildContext(msgspec.Struct, frozen=True, kw_only=True):
     head_dim: Optional[int] = None
     # The request table (every plan) and the state storage (a plan with state).
     max_num_reqs: int = 0
-    model_context_len: int = 0
-    extra_max_context_len: int = 0
     state_cache_params: Optional[Any] = None
     enable_mamba_extra_buffer: bool = False
     enable_mamba_extra_buffer_lazy: bool = False
     speculative_num_draft_tokens: Optional[int] = None
-    disable_overlap_schedule: bool = True
+    launches_before_result: bool = False
     decode_pre_alloc_size: int = 0
     # Logged only: the state share governs the total budget, not the split.
     mamba_full_memory_ratio: Optional[float] = None
@@ -108,7 +106,7 @@ def _build_request_table(
         size=sized.max_running_requests,
         reserved_rows=sized.request_rows,
         pre_alloc_size=ctx.decode_pre_alloc_size,
-        max_context_len=ctx.model_context_len + ctx.extra_max_context_len,
+        row_width=sized.req_to_token_row_width,
         state_sub_pool=None if state is None else state.name,
         tracking=(
             None
@@ -290,15 +288,6 @@ def build_kv_storage(
         device=ctx.device,
         enable_memory_saver=ctx.enable_memory_saver,
     )
-    for sub_pool in plan.sub_pools:
-        parts = [d.part for d in plan.derived_parts if d.sub_pool == sub_pool.name]
-        if parts:
-            arena.page_parts[sub_pool.name] = FixedMemory(
-                parts,
-                rows=arena.extent_entries(sub_pool.name) // sub_pool.unit,
-                device=ctx.device,
-                enable_memory_saver=ctx.enable_memory_saver,
-            )
     token_sub_pools = [
         s
         for s in plan.owner_first()
@@ -456,11 +445,10 @@ def build_unified_pools(
         or StateSlotStrategy(
             radix_cache=sizing.radix_cache,
             extra_buffer=ctx.enable_mamba_extra_buffer,
-            overlap=not ctx.disable_overlap_schedule,
+            overlap=ctx.launches_before_result,
             lazy=ctx.enable_mamba_extra_buffer_lazy,
         ),
         pre_alloc_rows=ctx.decode_pre_alloc_size,
-        extra_context_len=ctx.extra_max_context_len,
     )
     sized = size_plan(plan, sizing)
     return build_kv_storage(plan, sized, ctx)

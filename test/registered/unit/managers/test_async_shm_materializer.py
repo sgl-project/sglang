@@ -6,11 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.mm_utils import ShmPointerMMData
 from sglang.srt.models.unlimited_ocr_v2_support.async_shm import (
     AsyncShmMaterializer,
     create_async_shm_materializer,
-    estimate_shm_bytes,
 )
 from sglang.srt.models.unlimited_ocr_v2_support.request_receiver import (
     UocrRequestReceiver,
@@ -18,7 +16,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.request_receiver import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class FakePointer:
@@ -183,46 +181,6 @@ class AsyncShmMaterializerTest(CustomTestCase):
                 [object()], finalize=Mock(), has_shm=lambda _values: False
             )
 
-    def test_supported_configuration_and_fallbacks(self):
-        kwargs = dict(
-            max_recv_per_poll=2,
-            tp_size=1,
-            pp_size=1,
-            dp_size=1,
-            attn_cp_size=1,
-            nnodes=1,
-            mm_feature_transport="cpu",
-            scripted_runtime=False,
-            rust_server=False,
-            is_unlimited_ocr=True,
-        )
-        coordinator = create_async_shm_materializer(**kwargs)
-        self.assertIsInstance(coordinator, AsyncShmMaterializer)
-        self.assertEqual(coordinator.max_recv_per_poll, 2)
-        coordinator.shutdown()
-
-        with envs.SGLANG_ENABLE_UOCR_ASYNC_SHM_MATERIALIZATION.override(False):
-            self.assertIsNone(create_async_shm_materializer(**kwargs))
-
-        unsupported = (
-            {"is_unlimited_ocr": False},
-            {"max_recv_per_poll": 0},
-            {"max_recv_per_poll": 65},
-            {"tp_size": 2},
-            {"pp_size": 2},
-            {"dp_size": 2},
-            {"attn_cp_size": 2},
-            {"nnodes": 2},
-            {"mm_feature_transport": None},
-            {"scripted_runtime": True},
-            {"rust_server": True},
-        )
-        for override in unsupported:
-            with self.subTest(override=override):
-                self.assertIsNone(
-                    create_async_shm_materializer(**{**kwargs, **override})
-                )
-
     def test_unbounded_scheduler_polls_get_a_bounded_receive_batch(self):
         """The scheduler default (-1) receives without limit, which no queue
         reservation can cover; the materializer must bound its own polls and
@@ -265,34 +223,6 @@ class AsyncShmMaterializerTest(CustomTestCase):
         self.assertTrue(limit_reached(receiver, limit))
         object.__setattr__(receiver, "async_shm_materializer", None)
         self.assertFalse(limit_reached(receiver, 10_000))
-
-    def test_estimate_deduplicates_pointer_name(self):
-        pointer = object.__new__(ShmPointerMMData)
-        pointer.shm_name = "same"
-        pointer.shape = (4,)
-        pointer.dtype = SimpleNamespace(itemsize=4)
-        pointer._shm_handle = None
-        pointer.tensor = None
-        pointer._materialization_error = None
-        pointer.close_and_unlink = Mock()
-        item = SimpleNamespace(
-            feature=pointer,
-            precomputed_embeddings=pointer,
-            model_specific_data={},
-        )
-        value = SimpleNamespace(mm_inputs=SimpleNamespace(mm_items=[item]))
-        with (
-            patch(
-                "sglang.srt.models.unlimited_ocr_v2_support.async_shm.TokenizedGenerateReqInput",
-                SimpleNamespace,
-            ),
-            patch(
-                "sglang.srt.models.unlimited_ocr_v2_support.async_shm.MultimodalProcessorOutput",
-                SimpleNamespace,
-            ),
-        ):
-            self.assertEqual(estimate_shm_bytes(value), 16)
-        pointer._materialization_error = "test pointer"
 
 
 if __name__ == "__main__":

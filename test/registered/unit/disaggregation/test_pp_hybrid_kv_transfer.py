@@ -1,12 +1,11 @@
 """Unit tests for full-attention KV transfer with prefill pp_size > 1 on
-hybrid-linear models (HybridLinearKVPool)."""
+hybrid-linear models and NPU MLA pools."""
 
 import unittest
 from types import SimpleNamespace
 
-import numpy as np
+import torch
 
-from sglang.srt.disaggregation.ascend.conn import AscendKVManager
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.prefill import _transfer_start_layer
@@ -14,17 +13,17 @@ from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
     build_transfer_entry_pairs,
 )
+from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
-from sglang.srt.runtime_context import get_memory, publish, reset_context
-from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _full_attention_ids(*, num_layers: int, interval: int) -> list:
@@ -84,166 +83,7 @@ class _RecordingKVManager:
         return 0
 
 
-class TestHybridSendUsesLayerIdPairing(CustomTestCase):
-    """Bug regression: a hybrid-linear (non-MLA-flagged) backend fell into the
-    positional MHA slicing path of _send_kvcache_generic even when both peers
-    published layer ids. For a stage with F full-attention layers against a
-    decode peer with N (F < N, F not dividing N), the draft-KV modulo heuristic
-    silently placed the V block at F * (N // F) instead of N — wrong layers
-    transferred, no error. With layer ids published on both sides the pairing
-    must be exact."""
-
-    def _run_case(
-        self, *, model_full_ids: list, stage_full_ids: list, start_offset: int
-    ):
-        num_stage = len(stage_full_ids)
-        num_model = len(model_full_ids)
-        src_ptrs = [1000 + i for i in range(2 * num_stage)]
-        dst_ptrs = [2000 + i for i in range(2 * num_model)]
-        item_lens = [10 + i for i in range(2 * num_stage)]
-        manager = _RecordingKVManager(prefill_start_layer=start_offset, pp_size=2)
-        manager.attach(kv=src_ptrs, peer_kv=dst_ptrs)
-        rc = MooncakeKVManager._send_kvcache_generic(
-            manager,
-            mooncake_session_id="session",
-            item_lens=item_lens,
-            prefill_data_indices=np.array([0], dtype=np.int32),
-            dst_data_indices=np.array([0], dtype=np.int32),
-            executor=None,
-            src_layer_ids=stage_full_ids * 2,
-            dst_layer_ids=model_full_ids * 2,
-            src_keys=manager._local_keys.kv,
-            dst_keys=manager._peers["session"].keys.kv,
-        )
-        self.assertEqual(rc, 0)
-        expected = [
-            (src_ptrs[i], dst_ptrs[start_offset + i], item_lens[i])
-            for i in range(num_stage)
-        ] + [
-            (
-                src_ptrs[num_stage + i],
-                dst_ptrs[num_model + start_offset + i],
-                item_lens[num_stage + i],
-            )
-            for i in range(num_stage)
-        ]
-        self.assertEqual(manager.blocks, expected)
-
-    def test_stage1_f8_of_n15(self):
-        ids = _full_attention_ids(num_layers=60, interval=4)
-        self._run_case(model_full_ids=ids, stage_full_ids=ids[7:], start_offset=7)
-
-
-class TestSingleRegionSWATransfer(CustomTestCase):
-    def test_one_region_full_generates_transfer_block(self):
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-        self.addCleanup(reset_context)
-        manager = _RecordingKVManager(prefill_start_layer=0, pp_size=1)
-        manager.kv_args.kv_data_ptrs = [1000]
-        manager.kv_args.kv_item_lens = [64]
-        manager.kv_args.kv_layer_ids = []
-        manager.attach(kv=[1000], peer_kv=[2000])
-        manager._validate_envelope_kv_layout = (
-            MooncakeKVManager._validate_envelope_kv_layout.__get__(manager)
-        )
-        manager._send_kvcache_generic = MooncakeKVManager._send_kvcache_generic.__get__(
-            manager
-        )
-        with get_memory().override(enable_unified_memory=True):
-            rc = MooncakeKVManager.send_kvcache(
-                manager,
-                mooncake_session_id="session",
-                prefill_kv_indices=np.array([3, 4], dtype=np.int32),
-                dst_kv_ptrs=[2000],
-                dst_kv_indices=np.array([7, 8], dtype=np.int32),
-                dst_kv_item_len=64,
-                executor=None,
-            )
-        self.assertEqual(rc, 0)
-        self.assertEqual(manager.blocks, [(1192, 2448, 128)])
-
-
-class _RecordingAscendManager:
-    def __init__(self):
-        self.is_hybrid_mla_backend = True
-        self.pp_size = 2
-        self.kv_args = SimpleNamespace(
-            kv_data_ptrs=[101, 102, 103, 104],
-            kv_item_lens=[11, 12, 13, 14],
-            kv_layer_ids=[31, 35, 31, 35],
-        )
-        self.generic_call = None
-        attach_mooncake_transport(
-            self,
-            engine_writes(lambda session, blocks: 0),
-            kv=self.kv_args.kv_data_ptrs,
-            peer_kv=range(8),
-        )
-
-    def _validate_envelope_kv_layout(self, *args):
-        pass
-
-    def _send_kvcache_generic(self, **kwargs):
-        self.generic_call = kwargs
-        return 7
-
-
-class TestAscendHybridPpDispatch(CustomTestCase):
-    def test_hybrid_pp_uses_layer_id_pairing_path(self):
-        manager = _RecordingAscendManager()
-        dst_layer_ids = [3, 7, 31, 35, 3, 7, 31, 35]
-        rc = AscendKVManager.send_kvcache(
-            manager,
-            mooncake_session_id="session",
-            prefill_kv_indices=np.array([1], dtype=np.int32),
-            dst_kv_ptrs=list(range(8)),
-            dst_kv_indices=np.array([2], dtype=np.int32),
-            executor=None,
-            dst_layer_ids=dst_layer_ids,
-        )
-
-        self.assertEqual(rc, 7)
-        self.assertEqual(manager.generic_call["src_layer_ids"], [31, 35, 31, 35])
-        self.assertEqual(manager.generic_call["dst_layer_ids"], dst_layer_ids)
-
-    def test_send_kvcache_accepts_transfer_worker_keywords(self):
-        manager = _RecordingAscendManager()
-        rc = AscendKVManager.send_kvcache(
-            manager,
-            mooncake_session_id="session",
-            prefill_kv_indices=np.array([1], dtype=np.int32),
-            dst_kv_ptrs=list(range(8)),
-            dst_kv_indices=np.array([2], dtype=np.int32),
-            executor=None,
-            dst_layer_ids=[3, 7, 31, 35, 3, 7, 31, 35],
-            dst_device_kv_indices=None,
-            dst_kv_item_len=16,
-            dst_attn_tp_size=1,
-            dst_num_draft_entries=None,
-        )
-
-        self.assertEqual(rc, 7)
-        self.assertIsNotNone(manager.generic_call)
-
-
 class TestMambaSlotTransfer(CustomTestCase):
-    def test_stage1_uses_paired_slot_sizes_and_offsets(self):
-        manager = _RecordingKVManager(prefill_start_layer=1, pp_size=2)
-        manager.attach(state=[[1000]], peer_state=[[2000, 3000]])
-        MooncakeKVManager._send_mamba_state(
-            manager,
-            req=SimpleNamespace(mooncake_session_id="session"),
-            prefill_mamba_index=[2],
-            src_state_item_lens=[16],
-            dst_mamba_index=[3],
-            src_layer_ids=[7],
-            dst_layer_ids=[3, 7],
-            dst_state_item_lens=[8, 16],
-            src_keys=manager._local_keys.state[0],
-            dst_keys=manager._peers["session"].keys.state[0],
-        )
-        self.assertEqual(manager.blocks, [(1032, 3048, 16)])
-
     def test_slot_size_mismatch_rejected_before_transfer(self):
         manager = _RecordingKVManager(prefill_start_layer=0, pp_size=1)
         manager.attach(state=[[1000]], peer_state=[[2000]])
@@ -261,25 +101,162 @@ class TestMambaSlotTransfer(CustomTestCase):
         self.assertEqual(manager.blocks, [])
 
 
+def _mha_stage_manager(*, pp_size: int, start_layer: int, model_layers: int):
+    return SimpleNamespace(
+        pp_size=pp_size,
+        kv_args=SimpleNamespace(
+            prefill_start_layer=start_layer, hidden_kv_layers=model_layers
+        ),
+    )
+
+
+def _check_mha_stage_pairing(
+    case, pair, *, stages, model_layers, draft_layers=0, hidden_layers=None
+):
+    """Each prefill stage's K lands on its own layers of a decode holding
+    [K_main, V_main, draft_K, draft_V], and its V on the same layers of V_main.
+    ``model_layers`` is the main list's layer count, ``hidden_layers`` the model's
+    when the list holds only some of them."""
+    if hidden_layers is None:
+        hidden_layers = model_layers
+    dst = list(range(1000, 1000 + 2 * (model_layers + draft_layers)))
+    case.assertEqual(sum(stages), model_layers)
+    start = 0
+    for num_layers in stages:
+        with case.subTest(
+            stages=stages, start=start, model=model_layers, draft=draft_layers
+        ):
+            src = list(range(2 * num_layers))
+            src_k, src_v, dst_k, dst_v, paired_layers = pair(
+                _mha_stage_manager(
+                    pp_size=len(stages), start_layer=start, model_layers=hidden_layers
+                ),
+                src,
+                dst,
+            )
+            end = start + num_layers
+            case.assertEqual(src_k, src[:num_layers])
+            case.assertEqual(src_v, src[num_layers:])
+            case.assertEqual(list(dst_k), dst[start:end])
+            case.assertEqual(
+                list(dst_v), dst[model_layers + start : model_layers + end]
+            )
+            case.assertEqual(paired_layers, num_layers)
+        start += num_layers
+
+
 class TestGetMhaKvPtrsWithPp(CustomTestCase):
-    """Derived property: the modulo heuristic in get_mha_kv_ptrs_with_pp exists
-    for the decode-has-draft-KV layout [K_main, V_main, draft_K, draft_V]. Pin
-    that geometry (15 main + 1 draft layer) so a future rewrite of the
-    heuristic (e.g. to fix the plain-MHA pp>1 F-not-dividing-N case) keeps the
-    draft case intact."""
+    """Plain MHA pools publish no layer ids, so a prefill stage is placed in the
+    decode's list by position."""
+
+    def _check_stages(self, **layout):
+        _check_mha_stage_pairing(
+            self, CommonKVManager.get_mha_kv_ptrs_with_pp, **layout
+        )
 
     def test_draft_kv_geometry_selects_main_v_block(self):
-        manager = SimpleNamespace(kv_args=SimpleNamespace(prefill_start_layer=0))
-        src_kv_ptrs = list(range(30))
-        dst_kv_ptrs = list(range(100, 132))
+        self._check_stages(stages=[15], model_layers=15, draft_layers=1)
+
+    def test_uneven_stages_keep_v_on_their_layers(self):
+        """Bug regression: a stage whose layer count does not divide the decode's
+        was taken for the decode-has-draft layout and wrote V onto other layers,
+        so decode produced a correct first token and garbage after it."""
+        # The default split of 32 layers over pp_size 3.
+        self._check_stages(stages=[10, 11, 11], model_layers=32)
+
+    def test_decode_draft_kv_stays_clear_of_every_stage(self):
+        for model_layers, stages, draft_layers in (
+            # Each 4-layer stage divides 15 + 1 and wrote V one layer late, the
+            # last one onto the draft K.
+            (15, [3, 4, 4, 4], 1),
+            (4, [4], 4),  # a draft as deep as the target
+            (4, [4], 9),
+        ):
+            self._check_stages(
+                stages=stages, model_layers=model_layers, draft_layers=draft_layers
+            )
+
+    def test_main_list_shorter_than_the_model(self):
+        """Derived property: an SWA-hybrid pool's main list holds full-attention
+        layers only, so hidden_kv_layers over-counts the decode's K block. A PP1
+        prefill places V after its own entries, and a PP stage no further than
+        the midpoint of the decode's list."""
+        for model_layers, stages, draft_layers in (
+            (6, [6], 1),  # PP1, 6 of 12 layers full-attention, decode with a draft
+            (10, [6, 4], 0),  # 6/6 split, sliding-window layers 10 and 11
+        ):
+            self._check_stages(
+                stages=stages,
+                model_layers=model_layers,
+                draft_layers=draft_layers,
+                hidden_layers=12,
+            )
+
+    def test_same_pp_layout_pairs_in_place(self):
+        manager = _mha_stage_manager(pp_size=3, start_layer=10, model_layers=32)
+        src, dst = list(range(22)), list(range(1000, 1022))
         src_k, src_v, dst_k, dst_v, num_layers = (
-            CommonKVManager.get_mha_kv_ptrs_with_pp(manager, src_kv_ptrs, dst_kv_ptrs)
+            CommonKVManager.get_mha_kv_ptrs_with_pp(manager, src, dst)
         )
-        self.assertEqual(src_k, src_kv_ptrs[:15])
-        self.assertEqual(src_v, src_kv_ptrs[15:])
-        self.assertEqual(dst_k, dst_kv_ptrs[:15])
-        self.assertEqual(dst_v, dst_kv_ptrs[15:30])
-        self.assertEqual(num_layers, 15)
+        self.assertEqual((src_k, src_v), (src[:11], src[11:]))
+        self.assertEqual((dst_k, dst_v), (dst[:11], dst[11:]))
+        self.assertEqual(num_layers, 11)
+
+    def test_generic_transfer_pairs_an_uneven_stage(self):
+        manager = _RecordingKVManager(prefill_start_layer=10, pp_size=3)
+        manager.kv_args.hidden_kv_layers = 32
+        pairs = manager._generic_entry_pairs(
+            num_src_entries=22,
+            num_dst_entries=64,
+            item_lens=[8] * 22,
+            dst_item_lens=None,
+            state_type=None,
+            force_flat=False,
+            src_layer_ids=[],
+            dst_layer_ids=[],
+        )
+        self.assertEqual(
+            pairs,
+            [(i, 10 + i, 8) for i in range(11)]
+            + [(11 + i, 32 + 10 + i, 8) for i in range(11)],
+        )
+
+
+class TestMoriMhaKvKeySlices(CustomTestCase):
+    """Mori keeps its own copy of the positional MHA pairing."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            cls.addClassCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+
+        cls.manager_cls = MoriKVManager
+
+    def _pair(self, manager, src, dst):
+        manager._local_keys = SimpleNamespace(kv=src)
+        return self.manager_cls._get_mha_kv_key_slices(manager, dst)
+
+    def test_uneven_stages_and_decode_draft_kv(self):
+        for model_layers, stages, draft_layers, hidden_layers in (
+            (32, [10, 11, 11], 0, None),
+            (15, [3, 4, 4, 4], 1, None),
+            (4, [4], 4, None),
+            # A main list shorter than the model, at PP1 and on a PP stage.
+            (6, [6], 1, 12),
+            (10, [6, 4], 0, 12),
+        ):
+            _check_mha_stage_pairing(
+                self,
+                self._pair,
+                stages=stages,
+                model_layers=model_layers,
+                draft_layers=draft_layers,
+                hidden_layers=hidden_layers,
+            )
 
 
 class TestBuildTransferEntryPairsDuplicateIds(CustomTestCase):
@@ -321,6 +298,131 @@ def _static_storage(pool) -> StaticKVStorage:
     """The storage a static pool registers with PD peers through."""
     allocator = SimpleNamespace(storage=None, state=None, get_kvcache=lambda: pool)
     return StaticKVStorage(None, allocator)
+
+
+def _npu_mla_pool(
+    start_layer,
+    layer_num,
+    *,
+    fp8=False,
+    combined=False,
+    indexer_layer_ids=(),
+    indexer_scale=False,
+):
+    # CPU tensors exercise the real registration methods without NPU allocation.
+    pool = NPUMLATokenToKVPool.__new__(NPUMLATokenToKVPool)
+    pool.start_layer, pool.layer_num = start_layer, layer_num
+    pool.use_combined_kv_buffer = combined
+    pool.dsa_kv_cache_store_c8 = fp8
+    pool.is_draft_worker, pool.dcp_size = False, 1
+    pool.index_head_dim = 128 if indexer_layer_ids else None
+    pool.indexer_layer_ids = tuple(indexer_layer_ids)
+
+    def buffers(layer_ids, group):
+        # Distinct contents expose pairing the right layer with the wrong group.
+        return [torch.full((2, 2, 1, 4), group * 16 + lid) for lid in layer_ids]
+
+    layers = range(start_layer, start_layer + layer_num)
+    pool.k_buffer = buffers(layers, 0)
+    pool.v_buffer = buffers(layers, 1)
+    pool.kv_buffer = buffers(layers, 2)
+    pool.index_k_buffer = buffers(indexer_layer_ids, 3)
+    pool.index_k_scale_buffer = (
+        buffers(indexer_layer_ids, 4) if fp8 or indexer_scale else None
+    )
+    return pool
+
+
+class TestNpuMlaLayerMetadata(CustomTestCase):
+    def _ids(self, pool, draft=None):
+        return build_kv_layer_ids(
+            token_to_kv_pool=pool,
+            storage=_static_storage(pool),
+            draft_token_to_kv_pool=draft,
+            num_draft_entries=(
+                len(draft.get_contiguous_buf_infos()[0]) if draft is not None else 0
+            ),
+            num_hidden_layers=8,
+        )
+
+    def test_owner_ids_follow_registered_groups(self):
+        layers, index_layers = [4, 5, 6, 7], [4, 6]
+        cases = [
+            ({}, ("k_buffer", "v_buffer"), layers * 2),
+            (
+                {"indexer_layer_ids": index_layers},
+                ("k_buffer", "v_buffer", "index_k_buffer"),
+                layers * 2 + index_layers,
+            ),
+            (
+                {"fp8": True, "indexer_layer_ids": index_layers},
+                ("k_buffer", "index_k_buffer", "index_k_scale_buffer"),
+                layers + index_layers * 2,
+            ),
+            ({"combined": True}, ("kv_buffer",), layers),
+            (
+                {"combined": True, "indexer_layer_ids": index_layers},
+                ("kv_buffer",),
+                layers,
+            ),
+            (
+                {
+                    "combined": True,
+                    "indexer_layer_ids": index_layers,
+                    "indexer_scale": True,
+                },
+                ("kv_buffer",),
+                layers,
+            ),
+        ]
+        for options, groups, expected_ids in cases:
+            with self.subTest(options=options):
+                pool = _npu_mla_pool(4, 4, **options)
+                buffers = [
+                    buffer for group in groups for buffer in getattr(pool, group)
+                ]
+                ptrs, lens, strides = pool.get_contiguous_buf_infos()
+                self.assertEqual(ptrs, [buffer.data_ptr() for buffer in buffers])
+                self.assertEqual(lens, [buffer.nbytes for buffer in buffers])
+                self.assertEqual(strides, [buffer[0].nbytes for buffer in buffers])
+                self.assertEqual(self._ids(pool), expected_ids)
+                self.assertEqual(len(expected_ids), len(ptrs))
+
+    def test_pipeline_pairing_preserves_layer_and_tensor_group(self):
+        layouts = [
+            ((0, 8), (0, 8)),
+            ((0, 4), (0, 8)),
+            ((4, 4), (0, 8)),
+            ((4, 4), (4, 4)),
+        ]
+        for fp8 in (False, True):
+            for source, destination in layouts:
+                with self.subTest(fp8=fp8, source=source, destination=destination):
+                    pools = [
+                        _npu_mla_pool(
+                            start,
+                            count,
+                            fp8=fp8,
+                            indexer_layer_ids=[
+                                lid
+                                for lid in range(start, start + count)
+                                if lid % 3 == 0
+                            ],
+                        )
+                        for start, count in (source, destination)
+                    ]
+                    src, dst = pools
+                    src_buffers = [b for b, _, _ in src._get_disagg_buffer_entries()]
+                    dst_buffers = [b for b, _, _ in dst._get_disagg_buffer_entries()]
+                    pairs = build_transfer_entry_pairs(
+                        self._ids(src),
+                        self._ids(dst),
+                        len(src_buffers),
+                        len(dst_buffers),
+                    )
+                    self.assertEqual(len(pairs), len(src_buffers))
+                    for i, j in pairs:
+                        self.assertTrue(torch.equal(src_buffers[i], dst_buffers[j]))
 
 
 class TestBuildKvLayerIds(CustomTestCase):
