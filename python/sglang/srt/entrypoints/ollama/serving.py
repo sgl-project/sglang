@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timezone
 from typing import AsyncIterator, Union
 
-import orjson
+from sglang import json_codec as orjson
 from fastapi import Request
 from fastapi.responses import StreamingResponse
 

@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, List, Optional, Union
 
-import orjson
+from sglang import json_codec as orjson
 
 from sglang.srt.configs.modelopt_config import ModelOptConfig
 from sglang.srt.utils import is_hip

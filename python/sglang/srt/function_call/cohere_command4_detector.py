@@ -2,7 +2,7 @@ import json
 import logging
 from typing import List
 
-import orjson
+from sglang import json_codec as orjson
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 

@@ -3,7 +3,7 @@ import logging
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
-import orjson
+from sglang import json_codec as orjson
 
 from sglang.srt.entrypoints.search.exa_client import (
     ExaClient,

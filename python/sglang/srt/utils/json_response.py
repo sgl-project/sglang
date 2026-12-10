@@ -2,7 +2,7 @@
 
 from typing import Any
 
-import orjson
+from sglang import json_codec as orjson
 from fastapi.responses import Response
 from pydantic import BaseModel
 
@@ -15,6 +15,15 @@ ORJSON_RESPONSE_OPTIONS = orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY
 def dumps_json(content: Any) -> bytes:
     """Serialize content to JSON bytes using SGLang's ORJSON options."""
     return orjson.dumps(content, option=ORJSON_RESPONSE_OPTIONS)
+
+
+class ORJSONResponse(Response):
+    """Stand-in for FastAPI's ORJSONResponse, which needs orjson."""
+
+    media_type = "application/json"
+
+    def render(self, content: Any) -> bytes:
+        return dumps_json(content)
 
 
 class SGLangORJSONResponse(Response):

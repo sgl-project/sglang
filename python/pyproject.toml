@@ -60,7 +60,6 @@ dependencies = [
   "nvshmem4py-cu13",
   "openai==2.8.0",
   "openai-harmony==0.0.4",
-  "orjson",
   "outlines==0.1.11",
   "packaging",
   "partial_json_parser",

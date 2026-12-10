@@ -29,7 +29,7 @@ class ThinkingMode(str, Enum):
 
 
 import jinja2
-import orjson
+from sglang import json_codec as orjson
 from fastapi import Request
 
 try:
@@ -43,7 +43,8 @@ _CHAT_TEMPLATE_CLIENT_ERRORS: tuple[type[BaseException], ...] = (
     jinja2.TemplateError,
     TypeError,
 ) + _MISTRAL_COMMON_ERRORS
-from fastapi.responses import ORJSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+from sglang.srt.utils.json_response import ORJSONResponse
 from jsonschema import Draft202012Validator, SchemaError
 
 from sglang.srt.entrypoints.openai import (

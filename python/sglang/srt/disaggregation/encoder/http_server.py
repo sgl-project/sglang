@@ -21,7 +21,8 @@ import requests as http_requests
 import uvicorn
 import zmq
 from fastapi import Body, FastAPI
-from fastapi.responses import ORJSONResponse, Response
+from fastapi.responses import Response
+from sglang.srt.utils.json_response import ORJSONResponse
 
 import sglang.srt.disaggregation.encoder.server as server_module
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX

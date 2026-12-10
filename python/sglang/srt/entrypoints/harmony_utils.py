@@ -6,7 +6,7 @@ import datetime
 import logging
 from typing import Optional, Union
 
-import orjson
+from sglang import json_codec as orjson
 from openai.types.responses import (
     ResponseCodeInterpreterToolCall,
     ResponseOutputItem,

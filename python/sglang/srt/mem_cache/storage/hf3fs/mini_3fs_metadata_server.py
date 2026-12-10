@@ -7,10 +7,10 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import orjson
+from sglang import json_codec as orjson
 import requests
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import ORJSONResponse
+from sglang.srt.utils.json_response import ORJSONResponse
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 

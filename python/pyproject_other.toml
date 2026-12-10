@@ -46,7 +46,6 @@ runtime_base = [
   "numpy",
   "openai==2.6.1",
   "openai-harmony==0.0.4",
-  "orjson",
   "packaging",
   "partial_json_parser",
   # The Rust image pipeline (dynamo-multimodal) reproduces Pillow 12.x bicubic.
