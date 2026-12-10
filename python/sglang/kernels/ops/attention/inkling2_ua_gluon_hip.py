@@ -2823,6 +2823,26 @@ def find_seq_idx(
 
 
 @gluon.jit
+def _rank_major_slots(query_start_len_ptr, num_seqs, n_rows, BLOCK_Q: gl.constexpr):
+    """Inkling2: the request slots that the rank-major order runs over (through the last one
+    with queries), or 0 when their ranks do not fit in the grid's n_rows rows."""
+    NUM_WARPS: gl.constexpr = gl.num_warps()
+    s_layout: gl.constexpr = gl.SliceLayout(
+        0, gl.BlockedLayout([1, 1], [1, 64], [NUM_WARPS, 1], [1, 0])
+    )
+    n_slots: gl.int32 = 1
+    max_nb: gl.int32 = 0
+    for c in range(0, num_seqs, 64):
+        s = c + gl.arange(0, 64, layout=s_layout)
+        ok = s < num_seqs
+        lo = gl.load(query_start_len_ptr + s, mask=ok, other=0).to(gl.int32)
+        hi = gl.load(query_start_len_ptr + s + 1, mask=ok, other=0).to(gl.int32)
+        n_slots = gl.maximum(n_slots, gl.max(gl.where(hi > lo, s + 1, 0), axis=0))
+        max_nb = gl.maximum(max_nb, gl.max((hi - lo + BLOCK_Q - 1) // BLOCK_Q, axis=0))
+    return gl.where(n_slots * max_nb <= n_rows, n_slots, 0)
+
+
+@gluon.jit
 def _ua_block(
     query_ptr,  # [num_tokens, num_query_heads, head_size]
     key_cache_ptr,  # [num_blks, blk_size, num_kv_heads, head_size]
@@ -2931,9 +2951,10 @@ def _ua_block(
     piece=0,
     split_tau=0,
     ws_ptr=None,
+    RANK_MAJOR: gl.constexpr = False,
 ):
-    """One query block: (KV head x head group) p_ax0, rank-major block p_ax1 (the grid
-    position of the non-persistent launch)."""
+    """One query block: (KV head x head group) p_ax0, block position p_ax1 (the grid row of
+    the non-persistent launch), ordered as the launch order below says."""
     NUM_WARPS: gl.constexpr = gl.num_warps()
     QPK: gl.constexpr = NUM_QUERY_HEADS // NUM_KV_HEADS
     gl.static_assert(HEADS_PER_PROG > 0 and QPK % HEADS_PER_PROG == 0)
@@ -2992,10 +3013,10 @@ def _ua_block(
         output_stride_1 = output_stride_1.to(gl.int64)
 
     if not ALL_DECODE:
-        # Inkling2 launch order: program p takes rank p // num_seqs (0 = a request's last, so
-        # heaviest, block) of request p % num_seqs, so the requests' heavy blocks are issued
-        # first together and their light (early-position) blocks last; ranks past a request's
-        # block count exit at once (the grid is num_seqs * (T // BLOCK_Q + 1)).
+        # Inkling2 launch order: rank-major, so position p is rank p // n (0 = the request's
+        # last, heaviest, block) of request p % n, with n = num_seqs (RANK_MAJOR) or the slots
+        # through the last with queries, leaving a prefill graph's empty slots out; when those
+        # ranks overflow the grid, p is a row of AITER's block index space instead.
         pid = p_ax1
         # Inkling2: rows past the batch's last query (a graph's bucket padding) are never
         # stored by an attention program; program p zeroes those of rows [p*BQ, p*BQ + BQ).
@@ -3008,8 +3029,19 @@ def _ua_block(
                 output_stride_1, lse_ptr, stride_lse, cfg.BLOCK_Q, NUM_QUERY_HEADS,
                 HEAD_SIZE, ZERO_ROWS, ZERO_COLS, WRITE_O, head_grp,
             )  # fmt: skip
-        seq_idx = pid % num_seqs
-        q_block_rank = pid // num_seqs
+        if RANK_MAJOR:
+            seq_idx = pid % num_seqs
+        else:
+            if num_seqs == 1:
+                n_rm: gl.int32 = 1
+            else:
+                n_rm = _rank_major_slots(
+                    query_start_len_ptr, num_seqs, gl.num_programs(1), cfg.BLOCK_Q
+                )
+            if n_rm > 0:
+                seq_idx = pid % n_rm
+            else:
+                seq_idx = find_seq_idx(query_start_len_ptr, pid, num_seqs, cfg.BLOCK_Q)
 
         if RAIL_KV:
             # issued with the request's query extent, not after it
@@ -3031,6 +3063,12 @@ def _ua_block(
             gl.int32
         )
         cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
+        if RANK_MAJOR:
+            q_block_rank = pid // num_seqs
+        elif n_rm > 0:
+            q_block_rank = pid // n_rm
+        else:
+            q_block_rank = pid - (cur_batch_in_all_start_index // cfg.BLOCK_Q + seq_idx)
         q_block_local_idx = (
             (cur_batch_query_len + cfg.BLOCK_Q - 1) // cfg.BLOCK_Q - 1 - q_block_rank
         )
@@ -3772,7 +3810,7 @@ def _unified_attention_gluon_kernel(
                 stride_lse, WRITE_O, FOLD, r_ptr, stride_r_t, stride_r_h, wt_ptr, D_REL, REL_E,
                 num_tokens, ZERO_ROWS, ZERO_COLS, CONTIG_KV, ZERO_PAD,
                 RAIL_KV, kpool_ptr, vpool_ptr, kv_indptr_ptr, kv_indices_ptr, HEADS_PER_PROG,
-                pos % N_AX0, pos // N_AX0, True, spiece, tau, ws_ptr,
+                pos % N_AX0, pos // N_AX0, True, spiece, tau, ws_ptr, RANK_MAJOR=True,
             )  # fmt: skip
     elif PERSIST:
         c = gl.program_id(1)
@@ -3813,7 +3851,7 @@ def _unified_attention_gluon_kernel(
                 stride_lse, WRITE_O, FOLD, r_ptr, stride_r_t, stride_r_h, wt_ptr, D_REL, REL_E,
                 num_tokens, ZERO_ROWS, ZERO_COLS, CONTIG_KV, ZERO_PAD,
                 RAIL_KV, kpool_ptr, vpool_ptr, kv_indptr_ptr, kv_indices_ptr, HEADS_PER_PROG,
-                pos % N_AX0, pos // N_AX0,
+                pos % N_AX0, pos // N_AX0, RANK_MAJOR=True,
             )  # fmt: skip
     else:
         _ua_block(

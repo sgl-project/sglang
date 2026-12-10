@@ -316,19 +316,22 @@ def _launch(
     block_q = _BLOCK_M // hpp
     num_warps = _NUM_WARPS_LOCAL if local else _NUM_WARPS
     mfma_dim = _MFMA_DIM_LOCAL if local else _MFMA_DIM
-    # rank-major grid: program p runs block rank p // bs (from the end) of request p % bs; a
-    # request holds at most T // block_q + 1 blocks, and the grid covers every row of y.
+    # Axis 1: T // block_q + bs rows, AITER's bound on a batch's query blocks, which holds them for
+    # any request lengths and empty request slots, and covers every row of y.
     # Axis 0: KV head x head group (the groups of one token block are issued together)
     n_ax0 = HKV * (qpk // hpp)
     n_ranks = T // block_q + 1
-    grid = (n_ax0, bs * n_ranks)
+    grid = (n_ax0, T // block_q + bs)
     # Inkling2 persistent launch for a global layer whose requests (if of equal length) split
     # into about 3 blocks per compute unit: one program per unit, each with three blocks of
     # balanced total cost, instead of the dispatcher's heavy-first order, whose last round
     # leaves units idle (and whose units waited on it between blocks)
     persist = False
     n_cu = _num_cus(q.device) // 2 * 2
-    if not local and n_cu >= 2 and T % bs == 0:
+    # Under graph capture bs counts request slots, which a replay can leave empty: rank-major
+    # positions over empty slots would leave most programs without work.
+    capture_slots = bs > 1 and torch.cuda.is_current_stream_capturing()
+    if not local and n_cu >= 2 and T % bs == 0 and not capture_slots:
         p_guess = n_ax0 * bs * triton.cdiv(T // bs, block_q)
         if 3 * n_cu <= p_guess <= 3 * n_cu + n_cu // 4:
             persist = True
