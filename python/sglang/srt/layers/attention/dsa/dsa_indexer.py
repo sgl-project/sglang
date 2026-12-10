@@ -323,6 +323,15 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     return hadamard_transform(x, scale=hidden_size**-0.5)
 
 
+def _megakernel_indexer_paged_topk(**kwargs) -> Optional[torch.Tensor]:
+    """A covered megakernel step's top-k of every row in place of
+    Indexer.paged_topk (e.g. split over attention TP), or None."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.indexer_paged_topk is None:
+        return None
+    return slots.indexer_paged_topk(**kwargs)
+
+
 def _megakernel_topk_v2_paged_kernel() -> Optional[Callable[..., None]]:
     """A covered megakernel step's paged top-k v2 kernel, or None."""
     slots = get_forward().megakernel_slots
@@ -1552,7 +1561,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             logits.scatter_(dim=1, index=local_idxs, value=float("inf"))
         return logits
 
-    def _get_topk_paged(
+    def paged_topk(
         self,
         forward_batch: ForwardBatch,
         layer_id: int,
@@ -3032,9 +3041,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 or forward_batch.forward_mode.is_target_verify()
                 or forward_batch.forward_mode.is_draft_extend_v2()
             ):
-                topk_result = self._get_topk_paged(
-                    forward_batch, layer_id, q_fp8, weights, metadata
+                topk_result = _megakernel_indexer_paged_topk(
+                    indexer=self,
+                    forward_batch=forward_batch,
+                    layer_id=layer_id,
+                    q_fp8=q_fp8,
+                    weights=weights,
+                    metadata=metadata,
                 )
+                if topk_result is None:
+                    topk_result = self.paged_topk(
+                        forward_batch, layer_id, q_fp8, weights, metadata
+                    )
             else:
                 # In-graph (PCG/BCG) non-CP prefill is handled earlier by the
                 # graph DSA split-op dispatch, so only the eager path reaches

@@ -176,7 +176,7 @@ class TestNoPEPrologueHip(CustomTestCase):
         generic = patch.object(indexer, "rocm_nope_prologue", None)
         with forward_context(ForwardContext(attn_backend=backend)), spy as fused:
             with (
-                patch.object(indexer, "_get_topk_paged", capture_topk),
+                patch.object(indexer, "paged_topk", capture_topk),
                 contextlib.nullcontext() if rocm_prologue else generic,
             ):
                 indexer.forward_cuda(

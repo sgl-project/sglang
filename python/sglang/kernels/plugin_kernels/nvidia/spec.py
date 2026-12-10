@@ -224,11 +224,17 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     # Indexer._fused_k_weights, in place of the merged wk / weights_proj GEMM:
     # (indexer, x) -> [rows, head_dim + n_heads], the [key | head gate] of every row.
     indexer_key_gate: Optional[Callable[[Any, Any], Optional[torch.Tensor]]] = None
-    # The DSA indexer's paged top-k (Indexer._get_topk_paged), in place of
+    # The DSA indexer's paged top-k (Indexer.paged_topk), in place of
     # topk_transform_paged_v2 with its signature, where SGLang's top-k takes the v2
     # PAGED route; nothing reads the scores after it. Build it with
     # topk_v2_jit_flags() to match SGLang's kernel.
     topk_v2_paged_kernel: Optional[Callable[..., None]] = None
+    # Indexer.forward_cuda on a decode, verify or draft-extend step, in place of
+    # Indexer.paged_topk: (*, indexer, forward_batch, layer_id, q_fp8, weights,
+    # metadata) -> the [rows, index_topk] int32 top-k of every row, as paged_topk
+    # returns it, alike on every attention-TP rank (e.g. each rank runs paged_topk on
+    # metadata.select_requests(...) and the ranks gather the rows).
+    indexer_paged_topk: Optional[Callable[..., Optional[torch.Tensor]]] = None
     # LogitsProcessor.forward of a decode step whose LM head is vocabulary-parallel
     # under DP attention, in place of the vocabulary gather: (logits, *, scatter,
     # sample_indices) -> the speculative.sharded_verify.VocabShard the logits cover,
