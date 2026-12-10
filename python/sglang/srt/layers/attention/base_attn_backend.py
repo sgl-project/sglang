@@ -114,6 +114,9 @@ class AttentionBackend(ABC):
     decode_attention_backend_str: Optional[str] = None
 
     supports_ragged_verify_graph: bool = False
+    # Whether target verify graph metadata can cover trailing token rows that belong to
+    # no request (--speculative-pad-verify-graph-rows).
+    supports_padded_verify_graph_rows: bool = False
     # Bind-time cap on the window sub-pools one runner's layers attend through.
     max_window_sub_pools: int = 1
 
@@ -125,6 +128,14 @@ class AttentionBackend(ABC):
     def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
         """The full-attention backend that serves a forward in this mode."""
         return self
+
+    def pad_verify_graph_rows(self, *, row_alignment: int) -> None:
+        """Before capture: each target verify graph at bs runs
+        ceil_align(bs * draft tokens, row_alignment) token rows, the trailing ones
+        belonging to no request. Called only when supports_padded_verify_graph_rows."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support padded verify graph rows"
+        )
 
     # Whether target verify runs correctly under decode context parallelism:
     # each rank reads its shard of the DCP-widened pages with the global causal

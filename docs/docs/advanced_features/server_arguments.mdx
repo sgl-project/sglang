@@ -1786,6 +1786,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>sgl-kernel</code>, <code>torch</code>, <code>flashinfer</code></td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-pad-verify-graph-rows`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Under DP attention with attention TP > 1, also capture target-verify CUDA graphs at batch sizes whose token rows (batch size x draft tokens) are not a multiple of the attention TP size, padding each graph's token rows up to that multiple. Without it, such a batch replays the next aligned batch size's graph and computes whole dummy requests. Applies to the `dsa` attention backend; the extra graphs cost capture time and graph memory.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-dspark-lm-head-dtype`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DSPARK only. Quantized dtype for the draft's projection through the target lm_head; the weight is quantized once and cached. `fp8` requires gfx95x and `mxfp8` requires Blackwell. Target verify logits are unaffected. Keeps the lm_head's own dtype if unset.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
