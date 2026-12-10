@@ -702,7 +702,7 @@ class QSAIndexer(MultiPlatformOp):
     ) -> torch.Tensor:
         """Block top-k of decode rows with the gfx950 Gluon indexer: the same
         relu head-sum scores and selection, sorted, -1 padded."""
-        from sglang.srt.layers.gfx950.qsa_indexer import (
+        from sglang.kernels.ops.attention.qsa_indexer_gluon_gfx950 import (
             launch_gluon_qsa_block_scores_gfx950,
             launch_gluon_qsa_block_topk_select_gfx950,
         )

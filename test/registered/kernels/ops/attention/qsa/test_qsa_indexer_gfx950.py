@@ -1,7 +1,7 @@
 """gfx950 Gluon QSA indexer through ``QSAIndexer.select_decode_tokens``.
 
 ``QSAIndexer`` takes the ported gfx950 Gluon block scorer and radix top-k in
-``layers/gfx950/qsa_indexer.py`` for decode rows under ``SGLANG_ROCM_GFX950_QSA_INDEXER``.
+``kernels/ops/attention/qsa_indexer_gluon_gfx950.py`` for decode rows under ``SGLANG_ROCM_GFX950_QSA_INDEXER``.
 Each case checks the same block selection as the in-tree TileLang scorer and fast_topk on the
 same inputs.
 """

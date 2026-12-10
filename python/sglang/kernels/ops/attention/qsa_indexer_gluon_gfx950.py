@@ -45,11 +45,11 @@ import triton
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
-from sglang.srt.layers.gfx950._extern import (
+from sglang.kernels.jit.utils.gluon_gfx950.extern import (
     extern_compile_options,
     wave_inclusive_sum_i32,
 )
-from sglang.srt.layers.gfx950._triton_compat import cumsum
+from sglang.kernels.jit.utils.gluon_gfx950.triton_compat import cumsum
 
 cdna4 = gl.amd.cdna4
 
