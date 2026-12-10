@@ -19,6 +19,7 @@ from sglang.srt.disaggregation.kv_events import (
     StorageMedium,
 )
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.events import KVCacheEventRecorder
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
@@ -31,6 +32,7 @@ register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 PAGE = 4
 PREFIX = list(range(1, 2 * PAGE + 1))
 EXTENDED = PREFIX + list(range(101, 101 + 2 * PAGE))
+LONGER = EXTENDED + list(range(201, 201 + 2 * PAGE))
 
 
 def _is_checkpoint(event) -> bool:
@@ -47,7 +49,9 @@ def _split(events):
 class _MambaCheckpointEventsBase(UnifiedRadixCacheFixtures):
     tree_core_backend: str
 
-    def _build(self, *, publish: bool, dynamo_format: bool = False):
+    def _build(
+        self, *, publish: bool, dynamo_format: bool = False, mamba_cache_size: int = 8
+    ):
         # Paged states need the extra-buffer strategy; the checkpoint grid is
         # one page so a state can sit at every node end.
         self.cfg = CacheConfig(
@@ -56,7 +60,7 @@ class _MambaCheckpointEventsBase(UnifiedRadixCacheFixtures):
             enable_mamba_extra_buffer=True,
             kv_size=256,
             max_context_len=256,
-            mamba_cache_size=8,
+            mamba_cache_size=mamba_cache_size,
         )
         self._rid = 0
         with patch(
@@ -179,6 +183,125 @@ class _MambaCheckpointEventsBase(UnifiedRadixCacheFixtures):
         attention, removed = _split(cache.take_events())
         self.assertEqual(attention, [])
         self.assertEqual([h for e in removed for h in e.block_hashes], [prefix_hash])
+
+    def test_adjacent_checkpoint_removals_are_never_merged(self):
+        # Three nested states, each insert holding a request slot: the default
+        # pool of eight state slots runs out at the third insert.
+        cache, allocator, rtp = self._build(publish=True, mamba_cache_size=24)
+        state_hashes = []
+        for tokens in (PREFIX, EXTENDED, LONGER):
+            _, checkpoints = self._insert_state(cache, allocator, rtp, tokens)
+            state_hashes.append(checkpoints[0].block_hashes[0])
+
+        # Two internal nodes lose their state back to back (the prefix and the
+        # middle node, the two least recently used), so their removals are
+        # adjacent in the queue and the attention pages of both stay.
+        cache.evict(EvictParams(mamba_num=2))
+        attention, checkpoints = _split(cache.take_events())
+        self.assertEqual(attention, [])
+        self.assertEqual([len(e.block_hashes) for e in checkpoints], [1, 1])
+        self.assertEqual(
+            {e.block_hashes[0] for e in checkpoints}, set(state_hashes[:2])
+        )
+        self.assertTrue(all(isinstance(e, BlockRemoved) for e in checkpoints))
+
+    def test_attention_pages_of_one_insert_still_coalesce(self):
+        cache, allocator, rtp = self._build(publish=True)
+        attention, checkpoints = self._insert_state(cache, allocator, rtp, EXTENDED)
+        # One insert stores four pages: one attention event carries all four
+        # hashes, as it always did, and the checkpoint stays one event, one hash.
+        self.assertEqual(
+            [len(e.block_hashes) for e in attention], [len(EXTENDED) // PAGE]
+        )
+        self.assertEqual([len(e.block_hashes) for e in checkpoints], [1])
+
+
+class TestRecorderCheckpointCoalescing(CustomTestCase):
+    """The Python recorder merges adjacent attention events into one multi-hash
+    event but never merges a recurrent-state checkpoint event, which names one
+    hash: not as the incoming event, not as the queue tail."""
+
+    @staticmethod
+    def _recorder():
+        return KVCacheEventRecorder(
+            enabled=True, page_size=PAGE, recurrent_checkpoints=True
+        )
+
+    @staticmethod
+    def _store(block_hash, parent, *, checkpoint, medium=StorageMedium.GPU):
+        tag = (
+            dict(
+                group_idx=RECURRENT_CHECKPOINT_GROUP_IDX,
+                kv_cache_spec_kind=RECURRENT_CHECKPOINT_SPEC_KIND,
+            )
+            if checkpoint
+            else {}
+        )
+        return BlockStored(
+            block_hashes=[block_hash],
+            parent_block_hash=parent,
+            token_ids=[] if checkpoint else list(range(PAGE)),
+            block_size=PAGE,
+            lora_id=None,
+            medium=medium,
+            **tag,
+        )
+
+    @staticmethod
+    def _removal(block_hash, *, checkpoint, medium=StorageMedium.GPU):
+        tag = (
+            dict(
+                group_idx=RECURRENT_CHECKPOINT_GROUP_IDX,
+                kv_cache_spec_kind=RECURRENT_CHECKPOINT_SPEC_KIND,
+            )
+            if checkpoint
+            else {}
+        )
+        return BlockRemoved(block_hashes=[block_hash], medium=medium, **tag)
+
+    def _hashes(self, events):
+        return [e.block_hashes for e in events]
+
+    def test_adjacent_checkpoint_stores_stay_separate(self):
+        # A checkpoint on a parent node and one on its child: the child's parent
+        # hash is the parent's checkpoint hash, which is what used to merge them.
+        recorder = self._recorder()
+        recorder.enqueue(self._store(11, None, checkpoint=True))
+        recorder.enqueue(self._store(22, 11, checkpoint=True))
+        self.assertEqual(self._hashes(recorder.take()), [[11], [22]])
+
+    def test_adjacent_checkpoint_removals_stay_separate(self):
+        recorder = self._recorder()
+        recorder.enqueue(self._removal(11, checkpoint=True))
+        recorder.enqueue(self._removal(22, checkpoint=True))
+        self.assertEqual(self._hashes(recorder.take()), [[11], [22]])
+
+    def test_checkpoints_of_either_tier_stay_separate(self):
+        recorder = self._recorder()
+        for medium in (StorageMedium.GPU, StorageMedium.CPU):
+            recorder.enqueue(self._store(11, None, checkpoint=True, medium=medium))
+            recorder.enqueue(self._store(22, 11, checkpoint=True, medium=medium))
+        self.assertEqual(self._hashes(recorder.take()), [[11], [22], [11], [22]])
+
+    def test_a_checkpoint_never_merges_with_an_attention_neighbour(self):
+        recorder = self._recorder()
+        # Attention page, then the checkpoint chained on it, then an attention
+        # page chained on the checkpoint: three events, as the tagged one is
+        # neither merged into the tail nor merged into by the next event.
+        recorder.enqueue(self._store(11, None, checkpoint=False))
+        recorder.enqueue(self._store(22, 11, checkpoint=True))
+        recorder.enqueue(self._store(33, 22, checkpoint=False))
+        self.assertEqual(self._hashes(recorder.take()), [[11], [22], [33]])
+
+    def test_adjacent_attention_events_still_coalesce(self):
+        recorder = self._recorder()
+        recorder.enqueue(self._store(11, None, checkpoint=False))
+        recorder.enqueue(self._store(22, 11, checkpoint=False))
+        recorder.enqueue(self._removal(11, checkpoint=False))
+        recorder.enqueue(self._removal(22, checkpoint=False))
+        events = recorder.take()
+        self.assertEqual(self._hashes(events), [[11, 22], [11, 22]])
+        self.assertEqual(len(events[0].token_ids), 2 * PAGE)
 
 
 class TestMambaCheckpointKVEventsPython(_MambaCheckpointEventsBase, CustomTestCase):

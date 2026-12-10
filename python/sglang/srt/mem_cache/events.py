@@ -364,6 +364,10 @@ class KVCacheEventRecorder:
         KV event batches already support multiple block hashes.  Combining them
         here avoids emitting one event per page while preserving ordering and
         the parent-linked store chains consumers use to rebuild the cache tree.
+
+        A recurrent-state checkpoint event (``kv_cache_spec_kind`` set) names
+        exactly one hash, and a consumer reads it as one checkpoint, so it is
+        never merged: not as the incoming event and not as the queue tail.
         """
         if self._queue:
             tail = self._queue[-1]
@@ -372,8 +376,8 @@ class KVCacheEventRecorder:
                 if (
                     tail.medium == event.medium
                     and tail.ownership == event.ownership
-                    and tail.group_idx == event.group_idx
-                    and tail.kv_cache_spec_kind == event.kv_cache_spec_kind
+                    and tail.kv_cache_spec_kind is None
+                    and event.kv_cache_spec_kind is None
                 ):
                     tail.block_hashes.extend(event.block_hashes)
                     return
@@ -382,8 +386,8 @@ class KVCacheEventRecorder:
                 if (
                     tail.medium == event.medium
                     and tail.ownership == event.ownership
-                    and tail.group_idx == event.group_idx
-                    and tail.kv_cache_spec_kind == event.kv_cache_spec_kind
+                    and tail.kv_cache_spec_kind is None
+                    and event.kv_cache_spec_kind is None
                     and tail.lora_id == event.lora_id
                     and tail.block_size == event.block_size
                     and tail.cache_salt == event.cache_salt
