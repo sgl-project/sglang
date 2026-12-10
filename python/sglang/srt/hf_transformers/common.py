@@ -105,7 +105,10 @@ from sglang.srt.configs.all_configs import (
     Xing4_0Config,
     XllmConfig,
 )
-from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
+from sglang.srt.configs.deepseek_ocr import (
+    DeepseekVLV2Config,
+    is_unlimited_svg_config,
+)
 from sglang.srt.configs.deepseek_v41 import DEEPSEEK_V41_CONFIG_CLASSES
 from sglang.srt.configs.inkling2 import (
     Inkling2LoopMMConfig,
@@ -678,7 +681,10 @@ def _is_deepseek_ocr_model(config: PretrainedConfig) -> bool:
     # TODO: Remove this workaround once AutoConfig correctly identifies deepseek-ocr.
     # Hugging Face's AutoConfig currently misidentifies it as deepseekvl2.
     auto_map = getattr(config, "auto_map", None) or {}
-    return auto_map.get("AutoModel") == "modeling_deepseekocr.DeepseekOCRForCausalLM"
+    is_deepseek_ocr = (
+        auto_map.get("AutoModel") == "modeling_deepseekocr.DeepseekOCRForCausalLM"
+    )
+    return is_deepseek_ocr or is_unlimited_svg_config(config)
 
 
 def _is_deepseek_ocr2_model(config: PretrainedConfig) -> bool:
