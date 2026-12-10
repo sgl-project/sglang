@@ -18,6 +18,7 @@ register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-large")
 if not torch.cuda.is_available():
     pytest.skip("requires CUDA", allow_module_level=True)
 
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.models import pixtral  # noqa: E402
 from sglang.srt.runtime_context import reset_context  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
@@ -195,37 +196,83 @@ def test_native_tower_rejects_an_image_past_its_rope_table(native_tower):
         native_tower([torch.randn(1, 3, 32, 72, device="cuda")])
 
 
-def test_rope_takes_a_model_dtype_table():
-    """RL on-policy mode casts the cos/sin table to the model dtype (ids stay integers);
-    RoPE must then run unfused and match the fp32-table result."""
+def test_fallback_rope_matches_the_fused_kernel():
+    """Without the in-place kernel (fp32 model, ROCm, torch.compile), RoPE runs from
+    complex frequencies prepared once per forward and must match the fused result."""
     torch.manual_seed(0)
     tokens, heads, head_dim = 12, 4, 16
     table = torch.randn(64, head_dim, device="cuda")
     ids = torch.randint(0, 64, (tokens,), device="cuda")
     q = torch.randn(tokens, heads, head_dim, device="cuda", dtype=torch.bfloat16)
     k = torch.randn_like(q)
-    want = pixtral._apply_pixtral_rotary_emb(
-        q.clone(), k.clone(), (table, ids), q.shape
-    )
-    got = pixtral._apply_pixtral_rotary_emb(
-        q.clone(), k.clone(), (table.to(torch.bfloat16), ids), q.shape
-    )
+    fused = pixtral._prepare_pixtral_rope(table, ids, dtype=torch.bfloat16)
+    fallback = pixtral._prepare_pixtral_rope(table, ids, dtype=torch.float32)
+    assert not fused[0].is_complex() and fallback[0].is_complex()
+    want = pixtral._apply_pixtral_rotary_emb(q.clone(), k.clone(), fused, q.shape)
+    got = pixtral._apply_pixtral_rotary_emb(q.float(), k.float(), fallback, q.shape)
     for g, w in zip(got, want):
-        torch.testing.assert_close(g, w, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(g, w.float(), atol=3e-2, rtol=3e-2)
 
 
-def test_native_tower_keeps_sdpa_for_an_fp32_model(request):
-    """FA4 and FA3 reject fp32 inputs, so an fp32 model's native tower must pick SDPA."""
+def test_native_tower_prepares_rope_once_under_rl_on_policy(request, monkeypatch):
+    """RL on-policy mode rotates with fp32 complex frequencies (training parity) that are
+    built once per forward and reach every block uncast, not per-block copies."""
+    reset_context()
+    request.addfinalizer(reset_context)
+    with (
+        envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(
+            envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+        ),
+        envs.SGLANG_VLM_CACHE_SIZE_MB.override(envs.SGLANG_VLM_CACHE_SIZE_MB.get()),
+    ):
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                device="cuda",
+                tp_size=1,
+                mm_attention_backend="sdpa",
+                rl_on_policy_target="fsdp",
+            ),
+            role="test",
+        )
+    torch.manual_seed(0)
+    with torch.device("cuda"):
+        tower = _randomize(pixtral.VisionTransformer(_native_args()))
+    seen = []
+
+    def spy(q, k, freqs_cis):
+        seen.append(freqs_cis)
+        return rotate(q, k, freqs_cis=freqs_cis)
+
+    rotate = pixtral.apply_rotary_emb_vit
+    monkeypatch.setattr(pixtral, "apply_rotary_emb_vit", spy)
+    with torch.inference_mode():
+        tower([torch.randn(1, 3, 16, 16, device="cuda")])
+    assert len(seen) == len(tower.transformer.layers)
+    assert all(f is seen[0] for f in seen) and seen[0].dtype == torch.complex64
+
+
+def test_native_tower_keeps_sdpa_for_an_fp32_model(request, monkeypatch):
+    """FA4, FA3 and aiter reject fp32 inputs, so an fp32 model's native tower picks SDPA
+    where one of them is the default, and keeps a Triton default (A100) as is."""
     _publish_backend(request, None)
-    for dtype, want_sdpa in ((torch.float32, True), (torch.bfloat16, False)):
-        prev = torch.get_default_dtype()
+    prev = torch.get_default_dtype()
+    for default, dtype, want_sdpa in (
+        ("fa4", torch.float32, True),
+        ("aiter_attn", torch.float32, True),
+        ("fa4", torch.bfloat16, False),
+        ("triton_attn", torch.float32, False),
+    ):
+        monkeypatch.setattr(pixtral, "default_mm_attention_backend", lambda: default)
         torch.set_default_dtype(dtype)
         try:
-            with torch.device("cuda"):
-                block = pixtral.TransformerBlock(_native_args())
+            assert (pixtral._native_qkv_backend() == "sdpa") == want_sdpa
+            if want_sdpa:
+                with torch.device("cuda"):
+                    block = pixtral.TransformerBlock(_native_args())
+                assert block.attention.qkv_backend_name == "sdpa"
         finally:
             torch.set_default_dtype(prev)
-        assert (block.attention.qkv_backend_name == "sdpa") == want_sdpa
 
 
 if __name__ == "__main__":
