@@ -3933,19 +3933,22 @@ class OpenAIServingChat(OpenAIServingBase):
                     logger.warning("Request %s: %s", content["meta_info"]["id"], e)
                     raise
 
-        # A call first seen in the terminal chunk can still be dropped by the
-        # flush; emitting its name and prefix would leave an unusable call.
-        incomplete = (
-            _incomplete_tool_call_indices(parser)
-            if flush and self.tool_call_parser == "qwen4"
-            else set()
+        # A call first seen in the terminal chunk can be dropped by the flush or
+        # cut off by an abort; its name and prefix would describe no usable call.
+        finish_reason = content["meta_info"].get("finish_reason")
+        terminal = flush or (
+            finish_reason is not None and finish_reason.get("type") == "abort"
         )
-        unseen_incomplete = {
-            call.tool_index
-            for _, calls in segments
-            for call in calls
-            if call.name and call.tool_index in incomplete
-        }
+        unseen_incomplete: set[int] = set()
+        if terminal and self.tool_call_parser == "qwen4":
+            incomplete = _incomplete_tool_call_indices(parser)
+            if incomplete:
+                unseen_incomplete = {
+                    call.tool_index
+                    for _, calls in segments
+                    for call in calls
+                    if call.name and call.tool_index in incomplete
+                }
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
         for normal_text, calls in segments:
             # Yield normal text
@@ -3983,6 +3986,15 @@ class OpenAIServingChat(OpenAIServingBase):
             for call_item in calls:
                 if call_item.tool_index in unseen_incomplete:
                     continue
+                visible_index = call_item.tool_index
+                if unseen_incomplete:
+                    # Hidden calls never reached the client, so later calls close
+                    # the gap they leave in the visible numbering.
+                    visible_index -= sum(
+                        1
+                        for hidden in unseen_incomplete
+                        if hidden < call_item.tool_index
+                    )
                 # Mark that this choice has tool calls
                 has_tool_calls[index] = True
 
@@ -4004,7 +4016,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 tool_call = ToolCall(
                     id=tool_call_id,
-                    index=call_item.tool_index,
+                    index=visible_index,
                     function=FunctionResponse(
                         name=function_name,
                         arguments=call_item.parameters,
@@ -4015,14 +4027,14 @@ class OpenAIServingChat(OpenAIServingBase):
                     tool_call_deltas = [
                         ToolCall(
                             id=tool_call_id,
-                            index=call_item.tool_index,
+                            index=visible_index,
                             function=FunctionResponse(name=function_name, arguments=""),
                         )
                     ]
                     if call_item.parameters:
                         tool_call_deltas.append(
                             ToolCall(
-                                index=call_item.tool_index,
+                                index=visible_index,
                                 function=FunctionResponse(
                                     arguments=call_item.parameters
                                 ),
