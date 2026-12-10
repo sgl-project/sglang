@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.kernels.ops.communication import muse_spark_all_gather as gather
+from sglang.srt.layers.communication import muse_spark_gemm_ag
 from sglang.srt.distributed.device_communicators.symm_workspace import (
     WorkspaceLease,
 )
@@ -43,10 +44,11 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
         self.assertFalse(self.supported(0))
 
     def test_existing_hardware_and_small_projection_paths(self):
-        for tp, cap in ((4, gather.TP4_MAX_TOKENS), (8, gather.MAX_TOKENS)):
-            self.comm.world_size = tp
-            self.assertTrue(self.supported(cap, capability=(10, 3)))
-            self.assertFalse(self.supported(cap + 1, capability=(10, 3)))
+        for capability in ((10, 3), (10, 7)):
+            for tp, cap in ((4, gather.TP4_MAX_TOKENS), (8, gather.MAX_TOKENS)):
+                self.comm.world_size = tp
+                self.assertTrue(self.supported(cap, capability=capability))
+                self.assertFalse(self.supported(cap + 1, capability=capability))
         for tp in (2, 4):
             self.comm.world_size = tp
             self.assertFalse(self.supported(9))
@@ -54,6 +56,26 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
         self.comm.world_size = 8
         for capability in ((10, 1), (12, 0)):  # SM90 has its own Hopper path
             self.assertFalse(self.supported(9, capability=capability))
+
+    def test_ag_norm_quant_arch_width_and_availability(self):
+        def supported(n, capability=(10, 7), available=True):
+            with (
+                patch.object(muse_spark_gemm_ag, "current_arch") as arch,
+                patch.object(
+                    muse_spark_gemm_ag, "_norm_quant_available", return_value=available
+                ),
+            ):
+                arch.return_value.is_sm.side_effect = lambda *sm: sm == capability
+                return muse_spark_gemm_ag.gemm_ag_norm_fp4_quant_supported(n)
+
+        for capability in ((10, 3), (10, 7)):
+            for n in (1024, 4096, 8192):
+                self.assertTrue(supported(n, capability))
+        for n in (512, 1536, 9216):
+            self.assertFalse(supported(n))
+        for capability in ((10, 0), (9, 0)):
+            self.assertFalse(supported(4096, capability))
+        self.assertFalse(supported(4096, available=False))
 
     def test_dtype_shape_and_layout_fallbacks(self):
         self.assertFalse(self.supported(x=torch.empty(16, 64, dtype=torch.float16)))

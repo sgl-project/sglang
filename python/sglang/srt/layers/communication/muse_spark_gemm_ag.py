@@ -10,10 +10,12 @@ the full rows together. Any TP world size; needs the plane's multicast mapping.
 
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
     all_gather,
@@ -115,14 +117,26 @@ def gemm_ag(
     return all_gather(comm, local, out, b, c)
 
 
-def gemm_ag_norm_fp4_quant_supported(x: torch.Tensor, n: int) -> bool:
-    """Whether :func:`gemm_ag_norm_fp4_quant` serves an ``n``-wide projection on ``x``'s GPU.
+@cache
+def _norm_quant_available() -> bool:
+    """FlashInfer's push-plane gather + norm + quant is importable and CuTe DSL is installed."""
+    try:
+        from flashinfer.comm.mnnvl_cutedsl_ag import PushPlane  # noqa: F401
+        from flashinfer.cute_dsl import is_cute_dsl_available
+    except ImportError:
+        return False
+    return is_cute_dsl_available()
+
+
+def gemm_ag_norm_fp4_quant_supported(n: int) -> bool:
+    """Whether :func:`gemm_ag_norm_fp4_quant` serves an ``n``-wide projection on this GPU.
 
     Measured on SM103 and SM107 only; FlashInfer's restriction: n = 1024 * k, k <= 8."""
     return (
-        torch.cuda.get_device_capability(x.device) in ((10, 3), (10, 7))
+        (current_arch().is_sm(10, 3) or current_arch().is_sm(10, 7))
         and n % 1024 == 0
         and 1024 <= n <= 8192
+        and _norm_quant_available()
     )
 
 

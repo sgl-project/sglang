@@ -775,6 +775,7 @@ class MuseSpark1xMoE(nn.Module):
             and torch.cuda.is_available()
             and (
                 glue.sliced_projection_gpu()
+                or torch.cuda.get_device_capability() == (10, 7)
                 or (self.tp_size == 8 and torch.cuda.get_device_capability() == (10, 0))
             )
         ):
@@ -871,9 +872,7 @@ class MuseSpark1xMoE(nn.Module):
             and not self.experts.use_marlin
             and not self.experts.quant_config.use_per_token_activation
             and self.experts._pre_norm_weight(self.pre_expert_norm) is not None
-            and gemm_ag_norm_fp4_quant_supported(
-                hidden_states, self.pre_expert_proj.weight.shape[0]
-            )
+            and gemm_ag_norm_fp4_quant_supported(self.pre_expert_proj.weight.shape[0])
         )
 
     def _routing_op(self) -> FusedMuseSparkRouting:
