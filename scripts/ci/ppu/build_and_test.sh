@@ -48,6 +48,8 @@ PY
         --wheel-dir "$wheel_dir" \
         'blake3>=1.0.0' sgl-eval==0.1.2 math-verify==0.9.0 latex2sympy2-extended==1.11.0 \
         antlr4-python3-runtime==4.9.3 editdistance==0.8.1
+    python3 -m pip wheel --index-url https://pypi.org/simple --no-build-isolation \
+        --wheel-dir "$wheel_dir" pytest
     python3 -m pip install --no-deps --force-reinstall "$wheel_dir"/sailify-*.whl
 
     work=$(mktemp -d)
@@ -123,6 +125,7 @@ python3 - <<'PY'
 import blake3
 import flashinfer.sampling as sampling
 import flashinfer.topk as topk
+import pytest
 import sailify
 import sgl_kernel
 import torch
@@ -133,6 +136,7 @@ from sglang.srt.platforms import current_platform
 assert torch.cuda.device_count() == 1, "Expected a single visible PPU"
 assert current_platform.is_sail(), "Expected SAIL"
 _ = blake3.blake3
+_ = pytest.__version__
 _ = sgl_kernel.common_ops
 assert get("mmlu").name == "mmlu"
 # The first sampling request must not spend its timeout compiling a cold module.

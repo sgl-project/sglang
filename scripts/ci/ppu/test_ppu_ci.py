@@ -192,7 +192,9 @@ class TestPPUShellScripts(unittest.TestCase):
             ': "${PPU_CI_HF_HUB_DIR:?}" "${PPU_CI_EVAL_CACHE:?}"',
             'export HF_HUB_CACHE="$PPU_CI_HF_HUB_DIR"',
             "--no-deps --no-build-isolation",
+            '--wheel-dir "$wheel_dir" pytest',
             'python3 -m pip install --no-index --no-deps --force-reinstall "${wheels[@]}"',
+            "import pytest",
         ):
             self.assertIn(snippet, build_script)
 
