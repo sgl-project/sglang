@@ -2670,6 +2670,58 @@ class TestFa4MlaDecodeArchGate(CustomTestCase):
         must not decide; build_attention_backends checks the worker's GPU."""
         self._handle(self._make_args("fa4", use_ray=True), {0: 90})
 
+    def test_encoder_only_skipped(self):
+        """An encoder-only server never builds the language model, so it never
+        runs fa4 decode and may start on SM90."""
+        self._handle(self._make_args("fa4", encoder_only=True), {0: 90})
+
+    def test_ray_engine_defers_to_the_worker(self):
+        """RayEngine always places schedulers as Ray actors, so a plain TP1
+        RayEngine(attention_backend="fa4") must resolve as a Ray launch and leave
+        the check to the actor, not reject the driver's SM90 GPU 0."""
+        import importlib.util
+        import types
+
+        from sglang.srt.entrypoints.engine import Engine
+
+        ray_stubs = {}
+        if importlib.util.find_spec("ray") is None:
+            fake_ray = types.ModuleType("ray")
+            fake_ray.remote = lambda obj: obj
+            fake_pg = types.ModuleType("ray.util.placement_group")
+            fake_pg.PlacementGroup = object
+            fake_sched = types.ModuleType("ray.util.scheduling_strategies")
+            fake_sched.PlacementGroupSchedulingStrategy = object
+            ray_stubs = {
+                "ray": fake_ray,
+                "ray.util": types.ModuleType("ray.util"),
+                "ray.util.placement_group": fake_pg,
+                "ray.util.scheduling_strategies": fake_sched,
+            }
+        captured = []
+        try:
+            with (
+                patch.dict(sys.modules, ray_stubs),
+                patch.object(
+                    Engine,
+                    "__init__",
+                    lambda _self, server_args: captured.append(server_args),
+                ),
+            ):
+                from sglang.srt.ray.engine import RayEngine
+
+                RayEngine(model_path="dummy", attention_backend="fa4")
+        finally:
+            if ray_stubs:
+                for name in list(sys.modules):
+                    if name == "sglang.srt.ray" or name.startswith("sglang.srt.ray."):
+                        sys.modules.pop(name, None)
+        (args,) = captured
+        self.assertTrue(args.use_ray)
+        args._model_config = MagicMock()
+        args._model_config.attention_arch = AttentionArch.MLA
+        self._handle(args, {0: 90})
+
 
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):

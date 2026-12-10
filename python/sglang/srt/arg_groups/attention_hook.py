@@ -321,12 +321,17 @@ def handle_attention_backend_compatibility(server_args: Any):
             )
 
     # Ray picks each scheduler's GPU later; build_attention_backends checks it there.
-    if not cfg.use_ray and fa4_mla_decode_runs(
-        decode_backend=decode_backend,
-        is_mla=use_mla_backend(server_args),
-        disaggregation_mode=cfg.disaggregation_mode,
-        enable_pd_role_switch=cfg.enable_pd_role_switch,
-        decode_cuda_graph_disabled=_decode_cuda_graph_disabled(cfg),
+    # An encoder-only server never builds the language model, so it never decodes.
+    if (
+        not cfg.use_ray
+        and not cfg.encoder_only
+        and fa4_mla_decode_runs(
+            decode_backend=decode_backend,
+            is_mla=use_mla_backend(server_args),
+            disaggregation_mode=cfg.disaggregation_mode,
+            enable_pd_role_switch=cfg.enable_pd_role_switch,
+            decode_cuda_graph_disabled=_decode_cuda_graph_disabled(cfg),
+        )
     ):
         check_fa4_mla_decode_gpus(_local_worker_gpu_ids(cfg))
 
