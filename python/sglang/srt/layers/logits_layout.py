@@ -78,6 +78,7 @@ class LogitsLayout(msgspec.Struct, frozen=True):
     vocab: Optional[VocabSlice] = None
     rows: Optional[RowSlice] = None
     softcap: Optional[float] = None
+    valid_vocab_size: Optional[int] = None
 
     def process_group(self):
         """Resolve ``self.group`` to the live ``GroupCoordinator``."""
@@ -97,6 +98,14 @@ class LogitsLayout(msgspec.Struct, frozen=True):
             return logits[: self.rows.local_rows(raw_num_tokens)]
         return logits[:raw_num_tokens]
 
+    def _mask_invalid_columns(self, logits: torch.Tensor) -> torch.Tensor:
+        if (
+            self.valid_vocab_size is not None
+            and self.valid_vocab_size < logits.shape[-1]
+        ):
+            logits[..., self.valid_vocab_size :] = float("-inf")
+        return logits
+
     def to_full(
         self,
         logits: torch.Tensor,
@@ -107,14 +116,17 @@ class LogitsLayout(msgspec.Struct, frozen=True):
         """Materialize full-vocabulary FP32 logits ``[rows, vocab_size]``."""
         if self.kind == "full":
             out = logits if raw_num_tokens is None else logits[:raw_num_tokens]
-            return out if out.dtype == torch.float32 else out.float()
+            out = out if out.dtype == torch.float32 else out.float()
+            return self._mask_invalid_columns(out)
         pg = self.process_group() if group is None else group
         if self.kind == "vocab":
             assert self.vocab is not None
             from sglang.srt.speculative.sharded_verify import gather_full_logits
 
             full = gather_full_logits(logits, self.vocab, pg, softcap=self.softcap)
-            return full if raw_num_tokens is None else full[:raw_num_tokens]
+            if raw_num_tokens is not None:
+                full = full[:raw_num_tokens]
+            return self._mask_invalid_columns(full)
         if self.kind == "rows":
             assert self.rows is not None
             cap_rows = self.rows.requests * self.rows.rows_per_request
@@ -129,7 +141,8 @@ class LogitsLayout(msgspec.Struct, frozen=True):
                 gathered = gathered[:raw_num_tokens]
             if self.vocab is not None and gathered.shape[-1] > self.vocab.vocab_size:
                 gathered = gathered[:, : self.vocab.vocab_size]
-            return gathered if gathered.dtype == torch.float32 else gathered.float()
+            out = gathered if gathered.dtype == torch.float32 else gathered.float()
+            return self._mask_invalid_columns(out)
         raise ValueError(f"Unknown LogitsLayout kind: {self.kind!r}")
 
     def gather_results(
