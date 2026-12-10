@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -100,25 +101,162 @@ class TestMambaSlotTransfer(CustomTestCase):
         self.assertEqual(manager.blocks, [])
 
 
+def _mha_stage_manager(*, pp_size: int, start_layer: int, model_layers: int):
+    return SimpleNamespace(
+        pp_size=pp_size,
+        kv_args=SimpleNamespace(
+            prefill_start_layer=start_layer, hidden_kv_layers=model_layers
+        ),
+    )
+
+
+def _check_mha_stage_pairing(
+    case, pair, *, stages, model_layers, draft_layers=0, hidden_layers=None
+):
+    """Each prefill stage's K lands on its own layers of a decode holding
+    [K_main, V_main, draft_K, draft_V], and its V on the same layers of V_main.
+    ``model_layers`` is the main list's layer count, ``hidden_layers`` the model's
+    when the list holds only some of them."""
+    if hidden_layers is None:
+        hidden_layers = model_layers
+    dst = list(range(1000, 1000 + 2 * (model_layers + draft_layers)))
+    case.assertEqual(sum(stages), model_layers)
+    start = 0
+    for num_layers in stages:
+        with case.subTest(
+            stages=stages, start=start, model=model_layers, draft=draft_layers
+        ):
+            src = list(range(2 * num_layers))
+            src_k, src_v, dst_k, dst_v, paired_layers = pair(
+                _mha_stage_manager(
+                    pp_size=len(stages), start_layer=start, model_layers=hidden_layers
+                ),
+                src,
+                dst,
+            )
+            end = start + num_layers
+            case.assertEqual(src_k, src[:num_layers])
+            case.assertEqual(src_v, src[num_layers:])
+            case.assertEqual(list(dst_k), dst[start:end])
+            case.assertEqual(
+                list(dst_v), dst[model_layers + start : model_layers + end]
+            )
+            case.assertEqual(paired_layers, num_layers)
+        start += num_layers
+
+
 class TestGetMhaKvPtrsWithPp(CustomTestCase):
-    """Derived property: the modulo heuristic in get_mha_kv_ptrs_with_pp exists
-    for the decode-has-draft-KV layout [K_main, V_main, draft_K, draft_V]. Pin
-    that geometry (15 main + 1 draft layer) so a future rewrite of the
-    heuristic (e.g. to fix the plain-MHA pp>1 F-not-dividing-N case) keeps the
-    draft case intact."""
+    """Plain MHA pools publish no layer ids, so a prefill stage is placed in the
+    decode's list by position."""
+
+    def _check_stages(self, **layout):
+        _check_mha_stage_pairing(
+            self, CommonKVManager.get_mha_kv_ptrs_with_pp, **layout
+        )
 
     def test_draft_kv_geometry_selects_main_v_block(self):
-        manager = SimpleNamespace(kv_args=SimpleNamespace(prefill_start_layer=0))
-        src_kv_ptrs = list(range(30))
-        dst_kv_ptrs = list(range(100, 132))
+        self._check_stages(stages=[15], model_layers=15, draft_layers=1)
+
+    def test_uneven_stages_keep_v_on_their_layers(self):
+        """Bug regression: a stage whose layer count does not divide the decode's
+        was taken for the decode-has-draft layout and wrote V onto other layers,
+        so decode produced a correct first token and garbage after it."""
+        # The default split of 32 layers over pp_size 3.
+        self._check_stages(stages=[10, 11, 11], model_layers=32)
+
+    def test_decode_draft_kv_stays_clear_of_every_stage(self):
+        for model_layers, stages, draft_layers in (
+            # Each 4-layer stage divides 15 + 1 and wrote V one layer late, the
+            # last one onto the draft K.
+            (15, [3, 4, 4, 4], 1),
+            (4, [4], 4),  # a draft as deep as the target
+            (4, [4], 9),
+        ):
+            self._check_stages(
+                stages=stages, model_layers=model_layers, draft_layers=draft_layers
+            )
+
+    def test_main_list_shorter_than_the_model(self):
+        """Derived property: an SWA-hybrid pool's main list holds full-attention
+        layers only, so hidden_kv_layers over-counts the decode's K block. A PP1
+        prefill places V after its own entries, and a PP stage no further than
+        the midpoint of the decode's list."""
+        for model_layers, stages, draft_layers in (
+            (6, [6], 1),  # PP1, 6 of 12 layers full-attention, decode with a draft
+            (10, [6, 4], 0),  # 6/6 split, sliding-window layers 10 and 11
+        ):
+            self._check_stages(
+                stages=stages,
+                model_layers=model_layers,
+                draft_layers=draft_layers,
+                hidden_layers=12,
+            )
+
+    def test_same_pp_layout_pairs_in_place(self):
+        manager = _mha_stage_manager(pp_size=3, start_layer=10, model_layers=32)
+        src, dst = list(range(22)), list(range(1000, 1022))
         src_k, src_v, dst_k, dst_v, num_layers = (
-            CommonKVManager.get_mha_kv_ptrs_with_pp(manager, src_kv_ptrs, dst_kv_ptrs)
+            CommonKVManager.get_mha_kv_ptrs_with_pp(manager, src, dst)
         )
-        self.assertEqual(src_k, src_kv_ptrs[:15])
-        self.assertEqual(src_v, src_kv_ptrs[15:])
-        self.assertEqual(dst_k, dst_kv_ptrs[:15])
-        self.assertEqual(dst_v, dst_kv_ptrs[15:30])
-        self.assertEqual(num_layers, 15)
+        self.assertEqual((src_k, src_v), (src[:11], src[11:]))
+        self.assertEqual((dst_k, dst_v), (dst[:11], dst[11:]))
+        self.assertEqual(num_layers, 11)
+
+    def test_generic_transfer_pairs_an_uneven_stage(self):
+        manager = _RecordingKVManager(prefill_start_layer=10, pp_size=3)
+        manager.kv_args.hidden_kv_layers = 32
+        pairs = manager._generic_entry_pairs(
+            num_src_entries=22,
+            num_dst_entries=64,
+            item_lens=[8] * 22,
+            dst_item_lens=None,
+            state_type=None,
+            force_flat=False,
+            src_layer_ids=[],
+            dst_layer_ids=[],
+        )
+        self.assertEqual(
+            pairs,
+            [(i, 10 + i, 8) for i in range(11)]
+            + [(11 + i, 32 + 10 + i, 8) for i in range(11)],
+        )
+
+
+class TestMoriMhaKvKeySlices(CustomTestCase):
+    """Mori keeps its own copy of the positional MHA pairing."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            cls.addClassCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+
+        cls.manager_cls = MoriKVManager
+
+    def _pair(self, manager, src, dst):
+        manager._local_keys = SimpleNamespace(kv=src)
+        return self.manager_cls._get_mha_kv_key_slices(manager, dst)
+
+    def test_uneven_stages_and_decode_draft_kv(self):
+        for model_layers, stages, draft_layers, hidden_layers in (
+            (32, [10, 11, 11], 0, None),
+            (15, [3, 4, 4, 4], 1, None),
+            (4, [4], 4, None),
+            # A main list shorter than the model, at PP1 and on a PP stage.
+            (6, [6], 1, 12),
+            (10, [6, 4], 0, 12),
+        ):
+            _check_mha_stage_pairing(
+                self,
+                self._pair,
+                stages=stages,
+                model_layers=model_layers,
+                draft_layers=draft_layers,
+                hidden_layers=hidden_layers,
+            )
 
 
 class TestBuildTransferEntryPairsDuplicateIds(CustomTestCase):
