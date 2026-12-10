@@ -250,6 +250,91 @@ class TestBlockInt8Linear(_Int8LinearCheck):
                 err_unfused = (c_unfused[0].float() - ref_fp32[0]).abs().max().item()
                 self.assertLessEqual(err_fused, err_unfused)
 
+    def test_compiling_skips_data_ptr_and_uses_triton_quant(self):
+        x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+        w = torch.randint(-64, 64, (128, 256), device="cuda", dtype=torch.int8)
+        ws = torch.ones((1, 2), device="cuda", dtype=torch.float32) * 0.01
+        q_stub = torch.empty((4, 256), device="cuda", dtype=torch.int8)
+        s_stub = torch.ones((4, 2), device="cuda", dtype=torch.float32)
+        out_stub = torch.zeros((4, 128), device="cuda", dtype=torch.bfloat16)
+
+        with (
+            patch.object(torch.compiler, "is_compiling", return_value=True),
+            patch.object(
+                torch.Tensor,
+                "data_ptr",
+                side_effect=AssertionError("data_ptr must not run while compiling"),
+            ),
+            patch.object(
+                int8_utils_mod,
+                "sglang_per_token_group_quant_int8",
+                side_effect=AssertionError("CUDA fast path should be skipped"),
+            ),
+            patch.object(
+                int8_utils_mod,
+                "per_token_group_quant_int8",
+                return_value=(q_stub, s_stub),
+            ) as triton_quant,
+            patch.object(
+                int8_utils_mod,
+                "w8a8_block_int8_matmul",
+                return_value=out_stub,
+            ) as matmul_mock,
+        ):
+            out = int8_utils_mod.apply_w8a8_block_int8_linear(x, w, [128, 128], ws)
+
+        self.assertEqual(triton_quant.call_count, 1)
+        self.assertEqual(matmul_mock.call_count, 1)
+        self.assertEqual(out.data_ptr(), out_stub.data_ptr())
+        self.assertTrue(torch.equal(out, out_stub))
+
+    def test_tuner_int8_kernel_launch(self):
+        from sglang.kernels.ops.gemm.int8_kernel import _w8a8_block_int8_matmul
+
+        m, n, k = 16, 128, 128
+        a = torch.randint(-32, 32, (m, k), device="cuda", dtype=torch.int8)
+        b = torch.randint(-32, 32, (n, k), device="cuda", dtype=torch.int8)
+        a_s = torch.ones((m, 1), device="cuda", dtype=torch.float32) * 0.02
+        b_s = torch.ones((1, 1), device="cuda", dtype=torch.float32) * 0.02
+        c = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+        config = {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 3,
+        }
+        _w8a8_block_int8_matmul[(1,)](
+            a,
+            b,
+            c,
+            a_s,
+            b_s,
+            m,
+            n,
+            k,
+            128,
+            128,
+            a.stride(-2),
+            a.stride(-1),
+            b.stride(1),
+            b.stride(0),
+            c.stride(-2),
+            c.stride(-1),
+            a_s.stride(-2),
+            a_s.stride(-1),
+            b_s.stride(1),
+            b_s.stride(0),
+            **config,
+            bias_ptr=c,
+            USE_INT64_OFFSETS=False,
+        )
+        ref = w8a8_block_int8_matmul(
+            a, b, a_s, b_s, [128, 128], output_dtype=torch.bfloat16
+        )
+        self.assertTrue(torch.equal(c, ref))
+
 
 if __name__ == "__main__":
     unittest.main()
