@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Iterable, Iterator, Optional, Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -20,109 +20,12 @@ logger = logging.getLogger(__name__)
 FLASHINDEXER_GATE_PARAM_SUFFIX = "linear_gate.weight"
 FLASHINDEXER_BIAS_PARAM_SUFFIX = "flashindexer_bias"
 
-# Checkpoint subfolder holding the gate tensors, outside the main weight index.
-FLASHINDEXER_WEIGHTS_SUBFOLDER = "flashindexer"
-
 # Heads kept per token; 8 is a native DeepGEMM head count, so no padding is needed.
 FLASHINDEXER_TOPK_HEADS = 8
 _BLOCK_M = 32
 _BLOCK_K = 64
 
 _logged = False
-
-
-def _gate_weights_error(model_path: str, offline: bool = False) -> RuntimeError:
-    why = (
-        "is not in the local cache, and HF_HUB_OFFLINE forbids fetching it"
-        if offline
-        else f"has no '{FLASHINDEXER_WEIGHTS_SUBFOLDER}/' subfolder"
-    )
-    return RuntimeError(
-        f"--enable-flashindexer needs the FlashIndexer gate tensors, but "
-        f"{model_path!r} {why}. Drop --enable-flashindexer to run all indexer heads."
-    )
-
-
-def _cached_snapshot_roots(
-    model_path: str, revision: Optional[str], download_dir: Optional[str]
-) -> Iterator[str]:
-    """Snapshot dirs already on disk for this repo, the explicit cache first."""
-    # local_files_only: a filesystem lookup, so a cached run never hits the Hub.
-    from huggingface_hub import snapshot_download
-
-    seen = set()
-    for cache_dir in (download_dir, None):
-        try:
-            root = snapshot_download(
-                model_path,
-                revision=revision,
-                cache_dir=cache_dir,
-                allow_patterns=[f"{FLASHINDEXER_WEIGHTS_SUBFOLDER}/*"],
-                local_files_only=True,
-            )
-        except Exception:
-            continue
-        if root not in seen:
-            seen.add(root)
-            yield root
-
-
-def _first_gate_subfolder(roots: Iterable[str]) -> Optional[str]:
-    # Return the subfolder: a local path the main index cannot filter files out of.
-    for root in roots:
-        candidate = os.path.join(root, FLASHINDEXER_WEIGHTS_SUBFOLDER)
-        if os.path.isdir(candidate) and os.listdir(candidate):
-            return candidate
-    return None
-
-
-def resolve_flashindexer_weights_dir() -> str:
-    """Local dir with the gate tensors, since a Hub id cannot be path-joined."""
-    from huggingface_hub import constants as hf_constants
-
-    from sglang.srt.model_loader.weight_utils import get_lock
-    from sglang.srt.runtime_context import get_model
-
-    model_path = get_model().model_path
-    revision = get_model().revision
-    download_dir = get_model().download_dir
-
-    if os.path.isdir(model_path):
-        found = _first_gate_subfolder([model_path])
-        if found is None:
-            raise _gate_weights_error(model_path)
-        return found
-
-    found = _first_gate_subfolder(
-        _cached_snapshot_roots(model_path, revision, download_dir)
-    )
-    if found is not None:
-        return found
-    if hf_constants.HF_HUB_OFFLINE:
-        raise _gate_weights_error(model_path, offline=True)
-
-    # Fetch just the subfolder into the main cache, under the loader's own lock.
-    with get_lock(model_path, download_dir):
-        found = _first_gate_subfolder(
-            _cached_snapshot_roots(model_path, revision, download_dir)
-        )
-        if found is not None:
-            return found
-
-        from huggingface_hub import snapshot_download
-
-        root = snapshot_download(
-            model_path,
-            revision=revision,
-            cache_dir=download_dir,
-            allow_patterns=[f"{FLASHINDEXER_WEIGHTS_SUBFOLDER}/*"],
-        )
-
-    found = _first_gate_subfolder([root])
-    if found is None:
-        raise _gate_weights_error(model_path)
-    logger.info("FlashIndexer gate weights downloaded to %s", found)
-    return found
 
 
 def attach_flashindexer_gate(indexer: nn.Module) -> None:

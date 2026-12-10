@@ -27,7 +27,6 @@ MLA, DSA, VHA, mHC, SiTU, ``wo_a``/``wo_b``).
 
 from __future__ import annotations
 
-from functools import cached_property
 from typing import Iterable, Optional, Tuple, Union
 
 import torch
@@ -48,10 +47,7 @@ from sglang.srt.configs.ernie55 import (
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SituAndMul
-from sglang.srt.layers.attention.dsa.flashindexer import (
-    attach_flashindexer_gate,
-    resolve_flashindexer_weights_dir,
-)
+from sglang.srt.layers.attention.dsa.flashindexer import attach_flashindexer_gate
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_SCALE_UE8M0
 from sglang.srt.layers.dp_attention import (
@@ -1044,18 +1040,18 @@ class Ernie5_5_MoeForCausalLM(nn.Module):
         self.logits_processor = Ernie5_5LogitsProcessor(config)
         self.capture_aux_hidden_states = False
         get_attn_tp_context().init_context(config.hybrid_mla_q_lora_rank, is_dsa=True)
-
-    @cached_property
-    def secondary_weights(self) -> list[DefaultModelLoader.Source]:
-        # Resolved lazily: load formats that never read it must not pay for a download.
-        if not get_exec().kernel.enable_flashindexer:
-            return []
-        return [
-            DefaultModelLoader.Source(
-                model_or_path=resolve_flashindexer_weights_dir(),
-                revision=get_model().revision,
+        # The FlashIndexer gate tensors sit in a checkpoint subfolder, outside the
+        # main weight index.
+        self.secondary_weights = []
+        if get_exec().kernel.enable_flashindexer:
+            self.secondary_weights.append(
+                DefaultModelLoader.Source(
+                    model_or_path=get_model().model_path,
+                    revision=get_model().revision,
+                    allow_patterns_overrides=["flashindexer/*.safetensors"],
+                    safetensors_index_file=None,
+                )
             )
-        ]
 
     @torch.no_grad()
     def forward(
