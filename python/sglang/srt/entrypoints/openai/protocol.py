@@ -2650,6 +2650,8 @@ class MessageProcessingResult:
         Callable[[], Optional[ToolCallConstraint]]
     ] = None
     uses_response_template: bool = False
+    # Mamba tail checkpoint position inferred from the chat template.
+    mamba_checkpoint_pos: Optional[int] = None
 
 
 class ToolCallProcessingResult(NamedTuple):
