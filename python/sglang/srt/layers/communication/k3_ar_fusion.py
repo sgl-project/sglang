@@ -20,7 +20,6 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, List, Literal, NamedTuple, Optional, Tuple, overload
 
-import msgspec
 import torch
 
 import sglang.srt.runtime_context as ctx
@@ -188,7 +187,7 @@ def _max_buffer_rows() -> int:
 
 def _create_buffer(
     name: str, width: int, dtype: torch.dtype, group_name: str
-) -> _Buffer | Literal[False]:
+) -> Optional[_Buffer]:
     """One symmetric buffer, rendezvoused once. ``empty_strided_p2p`` skips the
     caching allocator, so this is right for a persistent buffer only."""
     import torch.distributed as dist
@@ -223,7 +222,7 @@ def _create_buffer(
             width,
             region.numel() * region.element_size() / (1024 * 1024),
         )
-        return False
+        return None
     buf = _Buffer(
         region=region,
         base=int(region.data_ptr()),
@@ -243,7 +242,7 @@ def _create_buffer(
     return buf
 
 
-class SymmBuffer(msgspec.Struct, frozen=True, kw_only=True):
+class SymmBuffer:
     """Handle on a named persistent symmetric buffer, bound by
     :func:`finalize_buffers` or on first use (collective over its group).
 
@@ -257,38 +256,38 @@ class SymmBuffer(msgspec.Struct, frozen=True, kw_only=True):
     its own. Each name belongs to one group, so the name alone identifies it.
     """
 
-    name: str
-    width: int
-    group_name: Optional[str]
-    # Its readers have an NCCL path, so a binding without multicast is not fatal.
-    fallback: bool
+    def __init__(
+        self, *, name: str, width: int, group_name: Optional[str], fallback: bool
+    ):
+        self.name = name
+        self.width = width
+        self.group_name = group_name
+        # Its readers have an NCCL path, so a binding without multicast is not fatal.
+        self.fallback = fallback
+        self._mapped: Optional[bool] = None
+        self._buf: Optional[_Buffer] = None
 
     def bind(self) -> bool:
-        """Rendezvous on first use (collective); False without multicast."""
-        return self._buffer() is not None
+        """Rendezvous once (collective); False without multicast."""
+        if self._mapped is None:
+            group_name = self.group_name
+            if group_name is None:
+                group_name = ctx.get_parallel().tp_group.cpu_group.group_name
+            self._buf = _create_buffer(
+                self.name, self.width, torch.bfloat16, group_name
+            )
+            self._mapped = self._buf is not None
+        if not (self._mapped or self.fallback):
+            raise RuntimeError(f"K3 symm buffer {self.name!r} has no multicast mapping")
+        return self._mapped
 
     def fits(self, n: int) -> bool:
         return n <= _max_buffer_rows() and self.bind()
 
     def rows(self, n: int) -> torch.Tensor:
-        buf = self._buffer()
-        assert buf is not None and 0 < n <= buf.max_rows, (self.name, n)
-        return buf.region[:n]
-
-    def _buffer(self) -> Optional[_Buffer]:
-        # Cached as False without multicast, so the rendezvous runs once per name.
-        buf = ctx.get_buffer(f"k3_symm:{self.name}", self._create)
-        if buf is not False:
-            return buf
-        if not self.fallback:
-            raise RuntimeError(f"K3 symm buffer {self.name!r} has no multicast mapping")
-        return None
-
-    def _create(self) -> _Buffer | Literal[False]:
-        group_name = self.group_name
-        if group_name is None:
-            group_name = ctx.get_parallel().tp_group.cpu_group.group_name
-        return _create_buffer(self.name, self.width, torch.bfloat16, group_name)
+        mapped = self.bind()
+        assert mapped and 0 < n <= self._buf.max_rows, (self.name, n)
+        return self._buf.region[:n]
 
 
 def request_buffer(
@@ -298,15 +297,22 @@ def request_buffer(
     group_name: Optional[str] = None,
     fallback: bool = False,
 ) -> SymmBuffer:
-    """The handle for buffer ``name``, recorded in request order for binding."""
-    requested = ctx.get_resources().k3_symm_buffers
-    buffer = requested.get(name)
+    """The handle for buffer ``name``: one resources entry per name, in request order."""
+    buffers = ctx.get_resources().buffers
+    key = f"k3_symm:{name}"
+    buffer = buffers.get(key)
     if buffer is None:
-        buffer = requested[name] = SymmBuffer(
+        buffer = buffers[key] = SymmBuffer(
             name=name, width=width, group_name=group_name, fallback=fallback
         )
-    assert buffer.width == width, (buffer, width)
+    assert buffer.width == width, (name, width)
     return buffer
+
+
+def _requested() -> List[SymmBuffer]:
+    return [
+        b for b in ctx.get_resources().buffers.values() if isinstance(b, SymmBuffer)
+    ]
 
 
 def finalize_buffers() -> None:
@@ -316,14 +322,14 @@ def finalize_buffers() -> None:
     if state is None:
         return
     state.lease.finalize()
-    for buffer in ctx.get_resources().k3_symm_buffers.values():
+    for buffer in _requested():
         if not buffer.fallback:
             buffer.bind()
 
 
 def bind_fallback_buffers() -> None:
     """Bind the requested buffers whose readers have an NCCL path (collective)."""
-    for buffer in ctx.get_resources().k3_symm_buffers.values():
+    for buffer in _requested():
         if buffer.fallback:
             buffer.bind()
 
