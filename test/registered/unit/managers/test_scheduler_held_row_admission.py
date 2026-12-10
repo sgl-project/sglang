@@ -1,6 +1,6 @@
 """A request that already holds a req_to_token row is not counted twice at admission (#38118, #35537),
-a parked chunked request lets no one be admitted ahead of it, and the shortest-prefill-first
-load scaling reaches admission."""
+a parked chunked request lets no one be admitted ahead of it, and one prefill batch never mixes
+bidirectional and input-embeds requests."""
 
 import unittest
 from types import SimpleNamespace
