@@ -1650,6 +1650,26 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             ]
         return buffers
 
+    def _uses_fia_nz_cpu_offload(self):
+        return (
+            self.use_fia_nz
+            and not self.dsa_kv_cache_store_c8
+            and not self.use_combined_kv_buffer
+        )
+
+    def _cpu_offload_kv_rows(self, indices, buffers):
+        rows = self._copy_indices_for_buffer(indices, self.is_draft_worker)
+        if not self._uses_fia_nz_cpu_offload():
+            return rows, rows
+        return tuple(
+            _mla_fia_nz_scatter_indices(
+                rows, head_dim, self.physical_page_size, 32 // buffer.element_size()
+            ).flatten()
+            for buffer, head_dim in zip(
+                buffers, (self.kv_lora_rank, self.qk_rope_head_dim), strict=True
+            )
+        )
+
     # KV cache: [layer_num, num_pages, page_size, 1, kv_lora_rank]
     def _get_kv_cache_layer_buffers(self, local_layer_id):
         # flatten(page, slot) also works for the zero-width packed V placeholder.
@@ -1663,36 +1683,49 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 buf.view(torch.uint8) if buf.dtype == torch.float8_e4m3fn else buf
                 for buf in buffers
             ]
+        elif self._uses_fia_nz_cpu_offload():
+            # Match the physical tile width used by _set_fia_nz_kv_buffer.
+            buffers = [buf.view(-1, 32 // buf.element_size()) for buf in buffers]
         return buffers
 
     def _get_kv_cache_cpu_copy(self, indices):
         chunk_size = self.cpu_offloading_chunk_size
-        kv_cache_cpu = []
-        for local_layer_id in range(self.layer_num):
-            buffers = self._get_kv_cache_layer_buffers(local_layer_id)
-            layer_chunks = []
-            for i in range(0, len(indices), chunk_size):
-                chunk_indices = indices[i : i + chunk_size]
-                rows = self._copy_indices_for_buffer(
-                    chunk_indices, self.is_draft_worker
-                )
+        layers = [
+            self._get_kv_cache_layer_buffers(layer) for layer in range(self.layer_num)
+        ]
+        if not layers:
+            return []
+        kv_cache_cpu = [[] for _ in layers]
+        for i in range(0, len(indices), chunk_size):
+            # K and RoPE buffers have uniform geometry across the stack.
+            rows_per_buffer = self._cpu_offload_kv_rows(
+                indices[i : i + chunk_size], layers[0]
+            )
+            for buffers, layer_chunks in zip(layers, kv_cache_cpu, strict=True):
                 layer_chunks.append(
-                    [buffer[rows].to("cpu", non_blocking=True) for buffer in buffers]
+                    [
+                        buffer[rows].to("cpu", non_blocking=True)
+                        for buffer, rows in zip(buffers, rows_per_buffer, strict=True)
+                    ]
                 )
-            kv_cache_cpu.append(layer_chunks)
         return kv_cache_cpu
 
     def _load_kv_cache_cpu_copy(self, kv_cpu, indices):
         chunk_size = self.cpu_offloading_chunk_size
-        for local_layer_id in range(self.layer_num):  # each layer
-            buffers = self._get_kv_cache_layer_buffers(local_layer_id)
-            for i in range(0, len(indices), chunk_size):  # a chunk of kv rows
-                chunk_indices = indices[i : i + chunk_size]
+        layers = [
+            self._get_kv_cache_layer_buffers(layer) for layer in range(self.layer_num)
+        ]
+        if not layers:
+            return
+        for i in range(0, len(indices), chunk_size):
+            rows_per_buffer = self._cpu_offload_kv_rows(
+                indices[i : i + chunk_size], layers[0]
+            )
+            for local_layer_id, buffers in enumerate(layers):
                 chunk = kv_cpu[local_layer_id][i // chunk_size]
-                for buffer, cpu in zip(buffers, chunk, strict=True):
-                    rows = self._copy_indices_for_buffer(
-                        chunk_indices, self.is_draft_worker
-                    )
+                for buffer, cpu, rows in zip(
+                    buffers, chunk, rows_per_buffer, strict=True
+                ):
                     assert cpu.shape[0] == len(rows)
                     buffer[rows] = cpu.to(buffer.device, non_blocking=True)
 
