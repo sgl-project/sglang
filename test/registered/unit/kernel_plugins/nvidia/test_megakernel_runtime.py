@@ -11,7 +11,11 @@ import torch
 from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.nvidia import spec as registry
-from sglang.srt.kernel_plugins.nvidia import binding, kimi_k31_dflash_binding
+from sglang.srt.kernel_plugins.nvidia import (
+    binding,
+    dspark_runtime_binding,
+    kimi_k31_dflash_binding,
+)
 from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
 from sglang.srt.runtime_context import get_parallel, publish, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -26,6 +30,7 @@ from _fakes import (  # noqa: E402
     ISA,
     SPEC,
     FakeDFlashRuntime,
+    FakeDSparkRuntime,
     Lm,
     batch,
     server_args,
@@ -294,10 +299,6 @@ class TestMegakernelRuntime(CustomTestCase):
             capture([8, 16], capture_bs=[8, 16])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class _DFlashWorker:
     """The DFLASH worker's guarded fields; like DFlashWorkerV2, an unknown name falls
     back to its target worker."""
@@ -453,10 +454,342 @@ class TestDFlashBinding(CustomTestCase):
             for node in ast.walk(worker)
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
         }
-        missing = {
-            name: member.attr
-            for name, member in kimi_k31_dflash_binding.BINDINGS.items()
-            if member.attr not in assigned
-            and not hasattr(dflash_worker_v2.DFlashWorkerV2, member.attr)
+        # and the members DFlashBinding's round methods read
+        attrs = {member.attr for member in kimi_k31_dflash_binding.BINDINGS.values()}
+        attrs |= {"_accept_block", "_simulated_acc_len_rng", "target_worker"}
+        # what the class or a base defines (methods, properties)
+        defined = {
+            name
+            for cls in dflash_worker_v2.DFlashWorkerV2.__mro__
+            for name in vars(cls)
         }
-        self.assertEqual(missing, {})
+        self.assertEqual(sorted(attrs - assigned - defined), [])
+
+
+class TestDFlashRound(CustomTestCase):
+    """DFlashBinding's round methods: a runtime reads a round's sampling, verify
+    adjustment and accept through them."""
+
+    def _info(self, top_ks=(1, 1), **facts):
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+
+        return SimpleNamespace(
+            facts=SamplingFacts(**facts),
+            sampling_mask_batch_indices=None,
+            temperatures=torch.tensor([[0.5], [1.0], [2.0]]),
+            top_ks=torch.tensor([[k] for k in top_ks] + [[1]]),
+        )
+
+    def _batch(self, info, **flags):
+        fields = dict(sampling_info=info, has_grammar=False, return_logprob=False)
+        fields.update(flags)
+        return SimpleNamespace(**fields)
+
+    def _binding(self, worker=None):
+        return kimi_k31_dflash_binding.DFlashBinding(
+            worker or SimpleNamespace(), frozenset()
+        )
+
+    def test_round_sampling_reads_the_batch_facts(self):
+        sampling = kimi_k31_dflash_binding.DFlashBinding.round_sampling
+        none = sampling(self._batch(None, has_grammar=True))
+        self.assertEqual(
+            (none.sampled, none.grammar, none.edits_logits, none.truncates),
+            (False, True, False, False),
+        )
+        greedy = sampling(self._batch(self._info(all_greedy=True)))
+        self.assertFalse(greedy.sampled or greedy.edits_logits or greedy.truncates)
+        sampled = sampling(
+            self._batch(self._info(need_min_p=True), return_logprob=True)
+        )
+        self.assertTrue(sampled.sampled and sampled.truncates and sampled.logprobs)
+        biased = sampling(self._batch(self._info(logit_bias=True)))
+        self.assertTrue(biased.edits_logits)
+        masked = self._info()
+        masked.sampling_mask_batch_indices = torch.tensor([0])
+        self.assertTrue(sampling(self._batch(masked)).edits_logits)
+
+    def test_bind_verify_binds_the_block_and_adjusts_without_a_host_tree(self):
+        calls = []
+
+        class Step:
+            def adjust(self, logits_output, *, host_tree, barrier):
+                calls.append(("adjust", logits_output, host_tree, barrier))
+                return "logits", "info"
+
+        def bind_verify(batch, rows):
+            calls.append(("bind", batch, rows))
+            return Step()
+
+        pipeline = SimpleNamespace(bind_verify=bind_verify)
+        worker = SimpleNamespace(
+            target_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(sampling_pipeline=pipeline)
+            )
+        )
+        bound = self._binding(worker)
+        tokens = torch.arange(6).view(2, 3)
+        positions = tokens + 10
+        self.assertIsNone(bound.bind_verify(self._batch(None), tokens, positions))
+        batch = self._batch(self._info())
+        verify = bound.bind_verify(batch, tokens, positions)
+        (_, bound_batch, rows) = calls[0]
+        self.assertIs(bound_batch, batch)
+        self.assertTrue(rows.is_block)
+        self.assertIs(rows.draft_tokens, tokens)
+        self.assertIs(rows.positions, positions)
+        self.assertEqual(verify.adjust("out"), ("logits", "info"))
+        self.assertEqual(calls[1], ("adjust", "out", None, None))
+
+    def test_commit_block_commits_as_the_workers_accept(self):
+        candidates = torch.tensor([[5, 6, 7], [5, 6, 7]])
+        bound = self._binding(SimpleNamespace(_simulated_acc_len_rng="rng"))
+        args = dict(
+            candidates=candidates,
+            num_correct_drafts=torch.tensor([2, 0]),
+            bonus_tokens=torch.tensor([9, 4]),
+            prefix_lens=torch.tensor([10, 20]),
+            target_predict=None,
+            next_token_logits=None,
+        )
+        got = bound.commit_block(**args)
+        self.assertEqual(got.commit_lens.tolist(), [3, 1])
+        # a block's first token is the previous bonus; its drafts follow
+        self.assertEqual(got.tokens[0].tolist(), [6, 7, 9])
+        self.assertEqual(got.tokens[1, 0].item(), 4)
+        self.assertEqual(got.new_seq_lens.tolist(), [13, 21])
+
+        simulated = []
+
+        def simulate(**kwargs):
+            simulated.append(kwargs)
+            return torch.tensor([11, 22])
+
+        with (
+            patch.object(kimi_k31_dflash_binding, "SIMULATE_ACC_LEN", 2.0),
+            patch.object(
+                kimi_k31_dflash_binding,
+                "apply_dflash_simulated_acceptance",
+                side_effect=simulate,
+            ),
+        ):
+            got = bound.commit_block(**args)
+        self.assertEqual(simulated[0]["generator"], "rng")
+        self.assertEqual(got.new_seq_lens.tolist(), [11, 22])
+
+
+class _DSparkWorker:
+    """The DSPARK worker's bound fields; like DSparkWorkerV2, an unknown name falls
+    back to its target worker."""
+
+    gamma = 4
+
+    def __getattr__(self, name):
+        return f"target worker's {name}"
+
+
+class TestDSparkBinding(CustomTestCase):
+    """bind_dspark_runtime: the runtime a target build names."""
+
+    def setUp(self):
+        publish(server_args(enable_nvidia_megakernel=True), role="test")
+        self.addCleanup(reset_context)
+        rank = get_parallel().override(tp_rank=0)
+        rank.__enter__()
+        self.addCleanup(rank.__exit__, None, None, None)
+
+    def _bind(self, built, *, runtime=FakeDSparkRuntime, ranks=1, **attrs):
+        worker = _DSparkWorker()
+        worker.__dict__.update(attrs)
+        gathered = lambda value, group=None: [value] * ranks  # noqa: E731
+        with (
+            patch.object(
+                dspark_runtime_binding, "built_megakernel", return_value=built
+            ),
+            patch.object(binding, "_gather_tp", side_effect=gathered),
+            patch.object(_fakes, "FakeDSparkRuntime", runtime),
+        ):
+            return dspark_runtime_binding.bind_dspark_runtime(worker, Lm())
+
+    def test_only_a_build_naming_a_runtime_binds_one(self):
+        names = SimpleNamespace(dspark_runtime="_fakes:FakeDSparkRuntime")
+        with self.assertLogs(dspark_runtime_binding.logger, "INFO") as logs:
+            self.assertIsNone(self._bind(SimpleNamespace()))
+        self.assertIn("offers no DSpark runtime", "".join(logs.output))
+        with (
+            get_parallel().override(tp_rank=1),
+            self.assertNoLogs(dspark_runtime_binding.logger, "WARNING"),
+        ):
+            self.assertIsNone(self._bind(SimpleNamespace()))
+        with self.assertNoLogs(dspark_runtime_binding.logger, "WARNING"):
+            self.assertIsNone(self._bind(None))
+            self.assertIsNone(self._bind(SimpleNamespace(dspark_runtime="")))
+        runtime = self._bind(names, _draft_sampler=None)
+        self.assertIsInstance(runtime, FakeDSparkRuntime)
+        self.assertIs(runtime.built, names)
+        self.assertEqual(runtime.binding.pull("gamma"), 4)
+        self.assertIsNone(runtime.binding.pull("draft_sampler"))
+        with self.assertRaisesRegex(KeyError, "without declaring it"):
+            runtime.binding.pull("draft_model")
+        # an unset binding must fail, not fall back to the target worker
+        runtime = self._bind(names)
+        with self.assertRaises(AttributeError):
+            runtime.binding.pull("draft_sampler")
+        with self.assertRaisesRegex(TypeError, "'gamma' is str"):
+            self._bind(names, gamma="4").binding.pull("gamma")
+        # attention DP ranks hold different batches: no whole round to hand over
+        parallel = SimpleNamespace(attn_dp_enabled=True, tp_rank=0)
+        with patch.object(dspark_runtime_binding, "get_parallel", lambda: parallel):
+            self.assertIsNone(self._bind(names))
+        publish(server_args(enable_nvidia_megakernel=False), role="test")
+        self.assertIsNone(self._bind(names))
+
+    def test_names_sglang_lacks_and_disagreeing_ranks_raise(self):
+        names = SimpleNamespace(dspark_runtime="_fakes:FakeDSparkRuntime")
+        lacks = type(
+            "Runtime", (FakeDSparkRuntime,), {"bindings": frozenset({"draft_kv"})}
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, r"binding has no name \['draft_kv'\]"
+        ):
+            self._bind(names, runtime=lacks)
+
+        def runners_differ_on_rank_1(value, group=None):
+            return [value, "other"] if value == (True, True) else [value, value]
+
+        with (
+            patch.object(
+                dspark_runtime_binding, "built_megakernel", return_value=names
+            ),
+            patch.object(binding, "_gather_tp", side_effect=runners_differ_on_rank_1),
+            self.assertRaisesRegex(RuntimeError, "graph runners differ"),
+        ):
+            dspark_runtime_binding.bind_dspark_runtime(_DSparkWorker(), Lm())
+
+    def test_every_binding_names_a_member_the_worker_defines(self):
+        """A runtime pulls each name from the worker without its target-worker
+        fallback, so a member the worker lost would fail only at a GPU startup."""
+        import ast
+
+        from sglang.srt.speculative.dspark_components import dspark_worker_v2
+
+        tree = ast.parse(Path(dspark_worker_v2.__file__).read_text())
+        (worker,) = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "DSparkWorkerV2"
+        ]
+        # what __init__ and the rest assign on the instance; the class has the others
+        assigned = {
+            node.attr
+            for node in ast.walk(worker)
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
+        }
+        attrs = {member.attr for member in dspark_runtime_binding.BINDINGS.values()}
+        # what the class or a base defines (methods, properties)
+        defined = {
+            name
+            for cls in dspark_worker_v2.DSparkWorkerV2.__mro__
+            for name in vars(cls)
+        }
+        self.assertEqual(sorted(attrs - assigned - defined), [])
+
+
+class TestDSparkWorkerRuntime(CustomTestCase):
+    """What DSparkWorkerV2 hands a bound runtime: its graph runners, the decode
+    round and the cache reset."""
+
+    def _worker(self, runtime=None):
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            DSparkWorkerV2,
+        )
+
+        worker = object.__new__(DSparkWorkerV2)
+        worker._hosts_draft = True
+        worker._runtime = runtime
+        worker._deferred_draft_kv = None
+        worker._verify_epilogue = SimpleNamespace(capture_hook=print)
+        worker.model_runner = SimpleNamespace(
+            model=Lm(), decode_graph_runner_cls=None, capture_tail_hooks=[]
+        )
+        worker.draft_model_runner = SimpleNamespace(decode_graph_runner_cls=None)
+        return worker
+
+    def _bound(self, runtime):
+        from sglang.srt.speculative.dspark_components import dspark_worker_v2
+
+        worker = self._worker()
+        with patch.object(
+            dspark_worker_v2, "bind_dspark_runtime", return_value=runtime
+        ) as bind:
+            worker._bind_runtime()
+        bind.assert_called_once_with(worker, worker.model_runner.model)
+        return worker
+
+    def test_the_runtimes_graph_runners_replace_sglangs(self):
+        class Target:
+            pass
+
+        class Draft:
+            pass
+
+        runtime = SimpleNamespace(target_graph_runner=Target, draft_graph_runner=Draft)
+        worker = self._bound(runtime)
+        self.assertIs(worker._runtime, runtime)
+        self.assertIs(worker.model_runner.decode_graph_runner_cls, Target)
+        self.assertIs(worker.draft_model_runner.decode_graph_runner_cls, Draft)
+        # the runtime's target runner records its own epilogue
+        self.assertEqual(worker.model_runner.capture_tail_hooks, [])
+
+        # a runtime that hands over no runner, or no runtime: SGLang's graphs
+        for runtime in (
+            SimpleNamespace(target_graph_runner=None, draft_graph_runner=None),
+            None,
+        ):
+            worker = self._bound(runtime)
+            self.assertIsNone(worker.model_runner.decode_graph_runner_cls)
+            self.assertIsNone(worker.draft_model_runner.decode_graph_runner_cls)
+            self.assertEqual(worker.model_runner.capture_tail_hooks, [print])
+
+    def test_the_decode_branch_asks_the_runtime_first(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        rounds = []
+
+        def decode_round(batch, *, on_publish):
+            rounds.append((batch, on_publish))
+            return batch.served
+
+        worker = self._worker(SimpleNamespace(decode_round=decode_round))
+        worker._forward_decode = lambda batch, on_publish: ("stock", on_publish)
+        worker._forward_prefill = lambda batch, on_publish, proxy: "prefill"
+        worker._verify_planner = SimpleNamespace(note_non_decode_step=lambda: None)
+        worker._observers = SimpleNamespace(note_prefill_step=lambda: None)
+
+        def batch(mode, served=None):
+            return SimpleNamespace(
+                forward_mode=mode, is_extend_in_batch=False, served=served
+            )
+
+        served = batch(ForwardMode.DECODE, served="round")
+        self.assertEqual(worker.forward_batch_generation(served, print), "round")
+        declined = batch(ForwardMode.DECODE)
+        self.assertEqual(
+            worker.forward_batch_generation(declined, print), ("stock", print)
+        )
+        self.assertEqual(rounds, [(served, print), (declined, print)])
+        self.assertEqual(
+            worker.forward_batch_generation(batch(ForwardMode.EXTEND)), "prefill"
+        )
+        self.assertEqual(len(rounds), 2)
+
+    def test_clearing_the_cache_resets_the_runtime(self):
+        resets = []
+        worker = self._worker(SimpleNamespace(reset_cache=lambda: resets.append(1)))
+        worker.clear_cache_pool()
+        self.assertEqual(resets, [1])
+        self._worker().clear_cache_pool()
+
+
+if __name__ == "__main__":
+    unittest.main()
