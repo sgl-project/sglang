@@ -390,6 +390,152 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         self.assertEqual(runner.top_ks[:2].tolist(), [20, 1])
         self.assertEqual(runner.buffers.sampling_seeds[:2].tolist(), [7, 2**40 + 3])
 
+    def test_shared_logits_rows_cover_eagle_topk_floor(self):
+        """The shared logits buffer must cover the draft graph's
+        ``max(draft_capture_bs) * eagle_topk`` rows for EAGLE without altering
+        verify capture alignment, and leave non-EAGLE algorithms unchanged."""
+        from sglang.srt.model_executor import model_runner as mr
+
+        seen = []
+
+        def record_capture_bs(_runner, tokens_per_req=1, **kwargs):
+            seen.append(tokens_per_req)
+            return [1, 8], [0]
+
+        spec = SimpleNamespace(speculative_adaptive=False, speculative_eagle_topk=4)
+        for is_eagle, expected_seen, expected_rows in (
+            (True, [2, 1], 32),
+            (False, [2], 16),
+        ):
+            seen.clear()
+            runner = SimpleNamespace(
+                decode_num_tokens_per_req=lambda *, num_draft_tokens: 2,
+                decode_graph_gather_requirements=lambda: (False, False),
+                spec_algorithm=SimpleNamespace(is_eagle=lambda v=is_eagle: v),
+            )
+            with (
+                patch.object(mr, "get_spec", return_value=spec),
+                patch.object(mr, "max_speculative_num_draft_tokens", return_value=2),
+                patch.object(
+                    mr, "get_batch_sizes_to_capture", side_effect=record_capture_bs
+                ),
+            ):
+                rows = mr.ModelRunner.max_decode_logits_rows(runner)
+            self.assertEqual(seen, expected_seen)
+            self.assertEqual(rows, expected_rows)
+
+    def test_draft_forward_releases_step_logits_and_probs_before_next_step(self):
+        """Each draft_forward step must drop its logits_output and probs before
+        calling draft_runner.forward for the next step so the CUDA-graph pool
+        does not retain two full-vocab FP32 buffers concurrently."""
+        import gc
+        import weakref
+
+        from sglang.srt.speculative import eagle_worker_v2 as ew
+
+        bs, topk, vocab, hidden_dim = 2, 2, 16, 4
+        logits_refs = []
+        probs_refs = []
+        alive_at_next_forward = []
+
+        class _LogitsOut:
+            def __init__(self, logits, hidden):
+                self.next_token_logits = logits
+                self.hidden_states = hidden
+
+        def fake_forward(fb):
+            gc.collect()
+            if logits_refs:
+                alive_at_next_forward.append(
+                    (logits_refs[-1]() is not None, probs_refs[-1]() is not None)
+                )
+            logits = torch.randn(bs * topk, vocab, dtype=torch.float32)
+            hidden = torch.randn(bs * topk, hidden_dim, dtype=torch.float32)
+            lo = _LogitsOut(logits, hidden)
+            logits_refs.append(weakref.ref(lo))
+            return SimpleNamespace(logits_output=lo)
+
+        def fake_renorm(logits, sampling_info, needs_draft_probs):
+            p = torch.softmax(logits, dim=-1)
+            probs_refs.append(weakref.ref(p))
+            return p
+
+        def fake_select(step, topk_p, topk_index, hidden_states, scores, k):
+            n = bs * k
+            return (
+                torch.zeros(n, dtype=torch.int64),
+                hidden_states,
+                torch.zeros((bs, k), dtype=torch.float32),
+                (
+                    torch.zeros((bs, k), dtype=torch.float32),
+                    torch.zeros((bs, k), dtype=torch.int64),
+                    torch.zeros((bs, k), dtype=torch.int64),
+                ),
+            )
+
+        worker = object.__new__(ew.EagleDraftWorker)
+        worker.topk = topk
+        worker.speculative_num_steps = 3
+        worker.speculative_num_draft_tokens = 4
+        worker.hot_token_id = None
+        worker.index_share_for_mtp_iteration = False
+        worker.seed_dsa_topk_from_draft_extend = False
+        worker.draft_runner = SimpleNamespace(
+            forward=fake_forward,
+            canary_manager=None,
+            model_config=SimpleNamespace(model_is_mrope=False),
+        )
+        worker.draft_attn_backend = SimpleNamespace(attn_backends=[None, None, None])
+        worker._build_verify_draft_probs = lambda draft_probs_list, draft_tokens: None
+
+        spec_info = SimpleNamespace(
+            topk_p=torch.ones((bs, topk), dtype=torch.float32),
+            topk_index=torch.zeros((bs, topk), dtype=torch.int64),
+            hidden_states=torch.zeros((bs, hidden_dim), dtype=torch.float32),
+            accept_length_cpu=[1] * bs,
+        )
+        forward_batch = SimpleNamespace(
+            batch_size=bs,
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+            spec_info=spec_info,
+            positions=torch.zeros(bs * topk, dtype=torch.int64),
+            sampling_info=SimpleNamespace(
+                temperatures=torch.zeros((bs * topk, 1)),
+                top_ks=torch.ones(bs * topk, dtype=torch.int32),
+                sampling_seeds=None,
+            ),
+            out_cache_loc=torch.zeros(3 * bs * topk, dtype=torch.int64),
+            draft_step_fold=None,
+            mm_input_embeds=None,
+            return_logprob=False,
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+        )
+
+        with (
+            patch.object(
+                ew,
+                "get_spec",
+                lambda: SimpleNamespace(speculative_use_rejection_sampling=False),
+            ),
+            patch.object(ew, "select_top_k_tokens", fake_select),
+            patch.object(ew, "renorm_draft_probs", fake_renorm),
+            patch.object(
+                ew,
+                "fast_topk",
+                lambda p, k, dim=-1: torch.topk(p, k, dim=dim),
+            ),
+            patch.object(
+                ew,
+                "organize_draft_results",
+                lambda *a, **kw: (None, None, torch.zeros((bs, 4), dtype=torch.int64)),
+            ),
+        ):
+            worker.draft_forward(forward_batch, greedy=True)
+
+        self.assertEqual(len(logits_refs), 2)
+        self.assertEqual(alive_at_next_forward, [(False, False)])
+
 
 if __name__ == "__main__":
     unittest.main()
