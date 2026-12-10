@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import dataclasses
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -114,6 +115,116 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.attn_metadata.cache_seqlens_int32
+
+    def select_requests(
+        self,
+        req_idx: torch.Tensor,
+        req_pad: torch.Tensor,
+        row_idx: torch.Tensor,
+        row_pad: torch.Tensor,
+        rows_per_req: int,
+        num_sms: int,
+        *,
+        out: Optional[Dict[str, torch.Tensor]] = None,
+    ) -> DSAIndexerMetadata:
+        """This metadata narrowed to some of the batch's requests, for Indexer.paged_topk
+        on the top-k v2 PAGED route: a caller that splits the indexer's requests (e.g.
+        over attention TP) runs SGLang's paged top-k on its share.
+
+        ``req_idx`` (int64) picks requests and ``row_idx`` (int64, ``rows_per_req`` a
+        request, request-major) their rows; ``req_pad`` / ``row_pad`` (bool, the same
+        shapes) mark pad slots, whose lengths become 0. A field is request- or
+        row-indexed by its leading dim. ``cache_seqlens_int32`` [requests] is each
+        request's length (its KV tokens, draft tokens included), the weight a request
+        split balances on; ``dsa_seqlens_expanded`` [rows] holds each row's, from which
+        the top-k v2 plan is rebuilt. The paged MQA schedule is rebuilt for
+        ``num_sms``. ``page_table_1`` is dropped, so a route other than v2 PAGED fails
+        on the result; every other field stays the batch's. Device ops only, fixed
+        shapes per (requests, rows_per_req): safe under CUDA-graph capture. ``out``
+        maps field names to destinations of the selected tensors. The result does
+        not depend on the layer: a caller may select once a step and reuse it while
+        ``attn_metadata`` is the same object.
+        """
+        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+        from sglang.srt.layers.attention.dsa.utils import (
+            resolve_paged_mqa_logits_metadata_fn,
+        )
+
+        attn = self.attn_metadata
+        num_reqs = attn.cache_seqlens_int32.shape[0]
+        num_rows = attn.dsa_seqlens_expanded.shape[0]
+        if (
+            num_rows != num_reqs * rows_per_req
+            or row_idx.shape[0] != req_idx.shape[0] * rows_per_req
+        ):
+            raise ValueError(
+                f"{num_rows} rows of {num_reqs} requests, {row_idx.shape[0]} of "
+                f"{req_idx.shape[0]} selected: not {rows_per_req} rows a request"
+            )
+        out = {} if out is None else out
+
+        def select(name: str, tensor: torch.Tensor, zero_pads: bool) -> torch.Tensor:
+            if tensor.shape[0] == num_rows:
+                idx, pad = row_idx, row_pad
+            elif tensor.shape[0] == num_reqs:
+                idx, pad = req_idx, req_pad
+            else:
+                raise ValueError(
+                    f"{name} has {tensor.shape[0]} rows; the batch has "
+                    f"{num_reqs} requests and {num_rows} rows"
+                )
+            dst = out.get(name)
+            picked = (
+                tensor.index_select(0, idx)
+                if dst is None
+                else torch.index_select(tensor, 0, idx, out=dst)
+            )
+            if zero_pads:
+                picked.masked_fill_(pad.view(-1, *[1] * (tensor.dim() - 1)), 0)
+            return picked
+
+        seqlens_expanded = select(
+            "dsa_seqlens_expanded", attn.dsa_seqlens_expanded, zero_pads=True
+        )
+        ctx_lens_2d = schedule = None
+        if self.paged_mqa_ctx_lens_2d is not None:
+            ctx_lens_2d = select(
+                "paged_mqa_ctx_lens_2d", self.paged_mqa_ctx_lens_2d, zero_pads=True
+            )
+            # 64: DeepGEMM's block_kv, as the backend builds the schedule.
+            schedule = resolve_paged_mqa_logits_metadata_fn()(ctx_lens_2d, 64, num_sms)
+            dst = out.get("paged_mqa_schedule_metadata")
+            if dst is not None:
+                schedule = dst.copy_(schedule)
+        indexer_page_table = (
+            None
+            if self.indexer_page_table is None
+            else select("indexer_page_table", self.indexer_page_table, zero_pads=False)
+        )
+        shared = dict(
+            indexer_page_table=indexer_page_table,
+            paged_mqa_ctx_lens_2d=ctx_lens_2d,
+            paged_mqa_schedule_metadata=schedule,
+        )
+        selected = dataclasses.replace(
+            attn,
+            **shared,
+            cache_seqlens_int32=select(
+                "cache_seqlens_int32", attn.cache_seqlens_int32, zero_pads=True
+            ),
+            dsa_seqlens_expanded=seqlens_expanded,
+            real_page_table=select(
+                "real_page_table", attn.real_page_table, zero_pads=False
+            ),
+            topk_v2_plan=(
+                None
+                if attn.topk_v2_plan is None
+                else plan_topk_v2(seqlens_expanded, out=out.get("topk_v2_plan"))
+            ),
+            dsa_extend_seq_lens_list=[rows_per_req] * req_idx.shape[0],
+            page_table_1=None,
+        )
+        return dataclasses.replace(self, attn_metadata=selected, **shared)
 
     def get_page_table_64(self) -> torch.Tensor:
         if self.indexer_page_table is not None:
