@@ -264,14 +264,9 @@ class RocmPlatform(Platform):
                 maybe_optimize_flux2_vae,
             )
 
-            # quality-gated decoder fast paths (channels_last, Triton
-            # GroupNorm+SiLU, folded upsample conv, folded attention V/proj)
             vae = maybe_optimize_flux2_vae(vae)
             if has_vae_fast_path_gate(vae):
-                # PyTorch runs MIOpen convs in NHWC only under this flag (read
-                # per call); otherwise the channels_last convs return NCHW and
-                # every Triton GroupNorm+SiLU falls back to aten. The exact
-                # tier keeps NCHW tensors, which the flag does not affect.
+                # without it MIOpen returns NCHW, so every fused GroupNorm+SiLU declines
                 os.environ.setdefault("PYTORCH_MIOPEN_SUGGEST_NHWC", "1")
         except Exception:
             logger.warning(
