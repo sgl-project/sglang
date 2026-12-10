@@ -100,10 +100,21 @@ def _validate_xpu_dsa_prefill_cp(cfg: Any) -> None:
 
 def _validate_xpu_prefill_cp(server_args: Any, cfg: Any) -> None:
     """intel_xpu implements zigzag CP for dense attention and interleave CP for
-    DSA; any other combination would ignore the CP split and compute wrong
-    attention."""
-    if is_deepseek_dsa(model_config_of(server_args).hf_config):
+    DSA, and the QSA backend implements CP for Qwen4-Exp; any other combination
+    would ignore the CP split and compute wrong attention."""
+    from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+    hf_config = model_config_of(server_args).hf_config
+    if is_deepseek_dsa(hf_config):
         _validate_xpu_dsa_prefill_cp(cfg)
+        return
+    if is_qwen_qsa(hf_config):
+        # QSA serves the full-attention layers whatever --attention-backend
+        # says; CP-TP group sharing fixes the strategy and the CP width.
+        if cfg.dcp_size > 1:
+            raise ValueError(
+                "Prefill CP on XPU cannot be combined with decode context parallelism."
+            )
         return
     prefill_backend, _ = attention_backends_of(resolved_view(server_args))
     if prefill_backend != "intel_xpu":

@@ -5707,6 +5707,33 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                     with self.assertRaisesRegex(ValueError, error):
                         _validate_xpu_prefill_cp(args, view)
 
+    def test_xpu_prefill_cp_admits_qsa_whatever_the_attention_backend(self):
+        """QSA serves Qwen4-Exp's full-attention layers whatever
+        --attention-backend resolves to, so XPU must not refuse its prefill CP
+        for not being intel_xpu; DCP stays refused."""
+        from sglang.srt.arg_groups.parallel_hook import _validate_xpu_prefill_cp
+
+        for backend, dcp_size, error in (
+            ("triton", 1, None),
+            ("intel_xpu", 1, None),
+            ("triton", 2, "decode context parallelism"),
+        ):
+            with self.subTest(backend=backend, dcp=dcp_size):
+                args = self._args(attention_backend=backend, device="xpu")
+                args._model_config.hf_config = SimpleNamespace(
+                    indexer_n_heads=4,
+                    indexer_kv_heads=1,
+                    indexer_head_dim=128,
+                    indexer_budget=2048,
+                    indexer_compress_ratio=4,
+                )
+                view = SimpleNamespace(cp_strategy="zigzag", dcp_size=dcp_size)
+                if error is None:
+                    _validate_xpu_prefill_cp(args, view)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        _validate_xpu_prefill_cp(args, view)
+
     def test_hisparse_allocator_is_rejected(self):
         args = self._args(enable_hisparse=True)
 
