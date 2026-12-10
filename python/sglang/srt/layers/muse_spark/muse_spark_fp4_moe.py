@@ -674,6 +674,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         if (
             self.use_marlin
+            # Measured with expert-parallel experts only.
+            or self.expert_tp_size != 1
             or min_tokens is None
             or not min_tokens <= num_tokens <= _ROUTING_METADATA_MAX_TOKENS
             or AutoTuner.get().is_tuning_mode

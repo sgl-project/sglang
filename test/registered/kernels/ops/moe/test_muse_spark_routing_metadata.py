@@ -35,6 +35,11 @@ H, I, E, TOP_K = 4096, 4096, 256, 8
 SPLIT_CASES = [(64, m) for m in (8, 16, 128, 512, 1024)] + [
     (32, m) for m in (8, 16, 128, 512, 1024)
 ]
+# Each tuned case runs a full FP4 MoE autotune, so only one per local-expert count.
+CASES = [(local, m, False) for local, m in SPLIT_CASES] + [
+    (64, 128, True),
+    (32, 512, True),
+]
 
 
 @pytest.fixture
@@ -52,9 +57,11 @@ def _populate(
     per_token: bool = False,
     num_experts: int = E,
     offset=None,
+    expert_tp_size: int = 1,
 ):
     experts = SimpleNamespace(
         use_marlin=False,
+        expert_tp_size=expert_tp_size,
         global_num_experts=num_experts,
         local_expert_offset=local if offset is None else offset,
         num_local_experts=local,
@@ -170,9 +177,8 @@ def _ordinary(kwargs, m):
     return _finalize(m, *trtllm_fp4_block_scale_routed_moe(**kwargs)[:3])
 
 
-@pytest.mark.parametrize("tuned", [False, True], ids=["untuned", "tuned"])
 @pytest.mark.parametrize("per_token", [False, True], ids=["static", "per_token"])
-@pytest.mark.parametrize("local, m", SPLIT_CASES)
+@pytest.mark.parametrize("local, m, tuned", CASES)
 def test_routing_metadata_matches_fused_routing(
     weights, this_gpu_enabled, monkeypatch, local, m, per_token, tuned
 ):
@@ -277,6 +283,7 @@ def test_routing_metadata_gate(this_gpu_enabled, monkeypatch):
 
     assert _populate(ids(4), 64) is None  # below the measured minimum
     assert _populate(ids(1025), 64) is None  # above the measured range
+    assert _populate(ids(128), 64, expert_tp_size=2) is None  # tensor-parallel experts
     monkeypatch.setattr(muse_spark_fp4_moe, "_ROUTING_METADATA_MIN_TOKENS", {})
     assert _populate(ids(128), 64) is None  # unlisted GPU and TP
 
