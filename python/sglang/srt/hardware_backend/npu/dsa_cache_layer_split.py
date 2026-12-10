@@ -6,6 +6,10 @@ splits the DSA MLA KV/indexer cache layers across context-parallel (CP) ranks so
 each rank only materializes the layers it owns, reducing per-rank KV memory.
 When a rank needs to read a layer it does not own, the owning rank broadcasts
 that layer's buffer into a full-size per-rank remote scratch tensor.
+
+``NPULayerSplitMixin`` owns the shard math / pairing / per-kind state machine;
+this file holds the buffer layout, broadcast units and the NPU perf pieces
+(row-bound slicing, patch-write scratch stores).
 """
 
 from __future__ import annotations
@@ -84,7 +88,12 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
             layer_id: slot for slot, layer_id in enumerate(self.indexer_layer_ids)
         }
         kv_pages = self.size // self.page_size + self.kv_page_padding
-        index_pages = self.index_size // self.index_page_size + self.index_page_padding
+        # The indexer is replicated and pooled: one index page per KV page,
+        # each holding index_kpool-compressed rows (same count as the base).
+        index_pages = (
+            self.index_size // (self.index_page_size * self.index_kpool)
+            + self.index_page_padding
+        )
 
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             self.k_buffer = torch.zeros(
@@ -107,7 +116,9 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
                     self.kr_cache_dim,
                 ),
                 dtype=(
-                    torch.bfloat16 if self.dsa_kv_cache_store_c8 else self.store_dtype
+                    torch.bfloat16
+                    if self.dsa_kv_cache_store_c8
+                    else self.rope_dtype
                 ),
                 device=self.device,
             )
@@ -121,17 +132,17 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
                         1,
                         self.index_head_dim,
                     ),
-                    dtype=self.store_dtype,
+                    dtype=self.index_k_store_dtype,
                     device=self.device,
                 )
-                if self.dsa_kv_cache_store_c8 and self.num_indexer_layers > 0:
+                if self.indexer_quant and self.num_indexer_layers > 0:
                     from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
                         create_npu_hadamard_128,
                     )
 
                     self.index_k_scale_buffer = torch.zeros(
                         (*self.index_k_buffer.shape[:-2], 1),
-                        dtype=torch.float32,
+                        dtype=self.index_k_scale_dtype,
                         device=self.device,
                     )
                     self.indexer_hadamard_128 = create_npu_hadamard_128(
@@ -140,21 +151,20 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
             # Full-size remote scratch per buffer type, refreshed by the
             # owner-broadcast whenever a non-owned layer is read. K and V
             # live in ONE flat byte allocation (one allocation, two dtype
-            # views).
-            _v_dtype = (
-                torch.bfloat16 if self.dsa_kv_cache_store_c8 else self.store_dtype
-            )
+            # views); dtypes follow the owned buffers, so scratch stays compatible.
+            _k_dtype = self.k_buffer.dtype
+            _v_dtype = self.v_buffer.dtype
             _k_bytes = (
                 kv_pages
                 * self.page_size
                 * self.kv_cache_dim
-                * torch.empty((), dtype=self.store_dtype).element_size()
+                * _k_dtype.itemsize
             )
             _v_bytes = (
                 kv_pages
                 * self.page_size
                 * self.kr_cache_dim
-                * torch.empty((), dtype=_v_dtype).element_size()
+                * _v_dtype.itemsize
             )
             remote_kv_all = torch.empty(
                 _k_bytes + _v_bytes, dtype=torch.uint8, device=self.device
@@ -164,8 +174,6 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
                 .view(self.store_dtype)
                 .view(kv_pages, self.page_size, 1, self.kv_cache_dim)
             )
-            # v_buffer is always materialized (bfloat16 in c8 mode), so the
-            # remote v scratch mirrors that dtype instead of store_dtype.
             self.remote_v_buffer = (
                 remote_kv_all[_k_bytes:]
                 .view(_v_dtype)
@@ -175,16 +183,16 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
             self._kv_capacity_tokens = kv_pages * self.page_size
             remote_index_k = None
             remote_index_scale = None
-            if self.index_head_dim is not None:
+            if self.index_k_buffer is not None:
                 remote_index_k = torch.empty(
                     (index_pages, self.index_page_size, 1, self.index_head_dim),
-                    dtype=self.store_dtype,
+                    dtype=self.index_k_buffer.dtype,
                     device=self.device,
                 )
                 if self.index_k_scale_buffer is not None:
                     remote_index_scale = torch.empty(
                         (index_pages, self.index_page_size, 1),
-                        dtype=torch.float32,
+                        dtype=self.index_k_scale_buffer.dtype,
                         device=self.device,
                     )
             self.remote_index_k_buffer = remote_index_k
@@ -194,6 +202,7 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
         # below the batch's patch-write region.
         self._kv_used_bound = 0
         self._idx_used_bound = 0
+
         self._register_split_kind(KIND_KV, remote_kv_all)
         self._register_split_kind(KIND_INDEX, remote_index_k)
 
@@ -212,6 +221,11 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
         owned_start, _ = self._owned_local_layer_range()
         return layer_id - self.start_layer - owned_start
 
+    def _kv_buffer_layer_num(self) -> int:
+        # Base allocation sizes dim 0 from this hook; keep only the owned layers.
+        owned_start, owned_end = self._owned_local_layer_range()
+        return owned_end - owned_start
+
     def _kv_buffer_layer_ids(self) -> range:
         owned_start, owned_end = self._owned_local_layer_range()
         return range(self.start_layer + owned_start, self.start_layer + owned_end)
@@ -227,39 +241,64 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
     def _split_broadcast_units(
         self, kind: str, layer_id: int, index
     ) -> List[Tuple[Optional[torch.Tensor], torch.Tensor]]:
+        """Tensors carried by one kind broadcast: ``(owner_src, non_owner_dest)``.
+        ``index`` is a token-row bound when given; 0/None keeps the full pool."""
         is_owner = self._is_layer_owned(layer_id)
         if kind == KIND_KV:
             slice_tokens = self._kv_slice_tokens(index)
+            offset = self._kv_local_offset(layer_id)
+            units = []
             if is_owner:
-                offset = self._kv_local_offset(layer_id)
-                return [
+                units.append(
                     (
                         self.k_buffer[offset].view(-1, self.kv_cache_dim)[
                             :slice_tokens
                         ],
                         None,
-                    ),
+                    )
+                )
+            else:
+                units.append(
                     (
-                        self.v_buffer[offset].view(-1, self.kr_cache_dim)[
+                        None,
+                        self.remote_k_buffer.view(-1, self.kv_cache_dim)[
                             :slice_tokens
                         ],
-                        None,
-                    ),
-                ]
-            return [
-                (
-                    None,
-                    self.remote_k_buffer.view(-1, self.kv_cache_dim)[:slice_tokens],
-                ),
-                (
-                    None,
-                    self.remote_v_buffer.view(-1, self.kr_cache_dim)[:slice_tokens],
-                ),
-            ]
+                    )
+                )
+            # Layouts that carry the rope inside the main KV record (e.g. GLM's
+            # modelslim scheme) report qk_rope_head_dim == 0 and keep a 0-width V
+            # buffer; skip it. kr_cache_dim is config-only, so all ranks skip alike.
+            if self.kr_cache_dim > 0:
+                if is_owner:
+                    units.append(
+                        (
+                            self.v_buffer[offset].view(-1, self.kr_cache_dim)[
+                                :slice_tokens
+                            ],
+                            None,
+                        )
+                    )
+                else:
+                    units.append(
+                        (
+                            None,
+                            self.remote_v_buffer.view(-1, self.kr_cache_dim)[
+                                :slice_tokens
+                            ],
+                        )
+                    )
+            return units
         assert kind == KIND_INDEX, kind
+        if self.remote_index_k_buffer is None:
+            # No indexer scratch on this config: return no units (config-only, so
+            # every rank skips identically and stays paired).
+            return []
         cap_elems = self.remote_index_k_buffer.numel()
         cap_tokens = cap_elems // self.index_head_dim
         if index:
+            # ``index`` is already a pool-row count: callers do the token-to-row
+            # rounding, the units just slice it.
             n_tok = min(index, cap_tokens)
         else:
             n_tok = cap_tokens
@@ -295,7 +334,12 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
         ):
             return
         self._idx_used_bound = used_bound or 0
-        self._prefetch_kind(KIND_INDEX, layer_id, self._idx_used_bound)
+        index = None
+        if used_bound:
+            # Round the token bound up to whole index rows (missing index_kpool -> 1).
+            kpool = getattr(self, "index_kpool", 1)
+            index = (used_bound + kpool - 1) // kpool
+        self._prefetch_kind(KIND_INDEX, layer_id, index)
 
     def prefetch_kv_buffer(
         self,
@@ -330,10 +374,10 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
         )
         if self._is_layer_owned(layer_id):
             return super().get_kv_buffer(layer_id)
-        return (
-            self._maybe_view_dtype(self.remote_k_buffer),
-            self._maybe_view_dtype(self.remote_v_buffer),
-        )
+        # The remote scratch mirrors one layer's [pages, page_size, ...] layout:
+        # apply the KPool-compress physical view, no dtype view (base returns bytes).
+        k, v = self._kpool_physical_kv_view(self.remote_k_buffer, self.remote_v_buffer)
+        return k, v
 
     def get_key_buffer(self, layer_id: int):
         self._ensure_remote_kind(
@@ -361,6 +405,10 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
         )
         if self._is_layer_owned(layer_id):
             return super().get_index_k_buffer(layer_id)
+        # Same dtype-view rule as the base get_index_k_buffer: only an indexer
+        # that follows the main KV's byte store is viewed back to the KV dtype.
+        if self.index_k_store_dtype == self.store_dtype != self.dtype:
+            return self.remote_index_k_buffer.view(self.dtype)
         return self._maybe_view_dtype(self.remote_index_k_buffer)
 
     def get_index_k_scale_buffer(self, layer_id: int):
@@ -458,11 +506,14 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
                 loc.view(-1, 1),
                 cache_k.view(-1, 1, self.kv_lora_rank),
             )
-            scatter_nd_update_(
-                self.remote_v_buffer.view(-1, 1, self.qk_rope_head_dim),
-                loc.view(-1, 1),
-                cache_v.view(-1, 1, self.qk_rope_head_dim),
-            )
+            # Same guard as the base _set_kv_buffer_npu: rope-in-KV layouts report
+            # qk_rope_head_dim == 0 and allocate a 0-width v buffer.
+            if self.qk_rope_head_dim > 0:
+                scatter_nd_update_(
+                    self.remote_v_buffer.view(-1, 1, self.qk_rope_head_dim),
+                    loc.view(-1, 1),
+                    cache_v.view(-1, 1, self.qk_rope_head_dim),
+                )
         self._split_state(KIND_KV).remote_layer_id = layer.layer_id
 
     def set_index_k_buffer(
@@ -511,12 +562,16 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
         index_k: torch.Tensor,
     ) -> None:
         """Cache a CP-gathered full-sequence index row copy into the remote
-        scratch, so the follow-up get_index_k_buffer read hits the cached
-        layer instead of issuing a synchronous owner broadcast."""
-        if index_k.dtype != self.dtype:
-            index_k = index_k.to(self.dtype)
-        if self.store_dtype != self.dtype:
-            index_k = index_k.view(self.store_dtype)
+        scratch, so the follow-up get_index_k_buffer read hits
+        ``remote_index_layer_id`` instead of issuing a synchronous owner
+        broadcast."""
+        if self.index_k_store_dtype != self.store_dtype:
+            index_k = index_k.to(self.index_k_store_dtype)
+        else:
+            if index_k.dtype != self.dtype:
+                index_k = index_k.to(self.dtype)
+            if self.store_dtype != self.dtype:
+                index_k = index_k.view(self.store_dtype)
         scatter_nd_update_(
             self.remote_index_k_buffer.view(-1, 1, self.index_head_dim),
             loc.view(-1, 1),
@@ -533,6 +588,17 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
     def invalidate_index_layer(self, layer_id: int) -> None:
         self._invalidate_kind_cache(KIND_INDEX, layer_id)
 
+    def invalidate_index_buffer_for_layer(self, layer_id: int) -> None:
+        # The kpool write paths write the GET'd index buffer in place, bypassing
+        # set_index_k_buffer's invalidation; for a non-owned layer that is the
+        # remote scratch, which goes stale after owner-side moves or slot reuse.
+        st = self._split_state(KIND_INDEX)
+        if st.pending_remote_broadcast:
+            self._finalize_pending_kind(
+                KIND_INDEX, set_remote_layer_id=False, wait_works=True
+            )
+        st.remote_layer_id = None
+
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
         if tgt_loc.numel() == 0:
             return
@@ -542,14 +608,36 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
             self.k_buffer[offset][tgt_flat] = self.k_buffer[offset][src_flat]
             self.v_buffer[offset][tgt_flat] = self.v_buffer[offset][src_flat]
         if self.index_k_buffer is not None:
+            # Index rows are pooled: token loc maps to loc // index_kpool, which
+            # matches the write plan's row space. Dedup like the base cpu-copy paths.
+            index_tgt_flat = torch.unique_consecutive(tgt_flat // self.index_kpool)
+            index_src_flat = torch.unique_consecutive(src_flat // self.index_kpool)
             for slot in range(self.index_k_buffer.shape[0]):
-                self.index_k_buffer[slot][tgt_flat] = self.index_k_buffer[slot][
-                    src_flat
+                self.index_k_buffer[slot][index_tgt_flat] = self.index_k_buffer[slot][
+                    index_src_flat
                 ]
                 if self.index_k_scale_buffer is not None:
-                    self.index_k_scale_buffer[slot][tgt_flat] = (
-                        self.index_k_scale_buffer[slot][src_flat]
+                    self.index_k_scale_buffer[slot][index_tgt_flat] = (
+                        self.index_k_scale_buffer[slot][index_src_flat]
                     )
+
+    def get_compress_tail_buf_infos(self):
+        """Tail buffers, sliced to the owned layers.
+
+        A rank only maintains the tails it owns, and PD pairs entries by
+        position; stale rows must not be reported.
+        """
+        owned_start, owned_end = self._owned_local_layer_range()
+        data_ptrs, data_lens, item_lens = super().get_compress_tail_buf_infos()
+        layer_num = len(data_ptrs) // 2
+
+        def owned(entries: list) -> list:
+            return (
+                entries[owned_start:owned_end]
+                + entries[layer_num + owned_start : layer_num + owned_end]
+            )
+
+        return owned(data_ptrs), owned(data_lens), owned(item_lens)
 
     def get_kv_transfer_layer_span(self, num_entries: int) -> int:
         """Layer count covered by ``num_entries`` contiguous buf entries.

@@ -56,6 +56,17 @@ def _make_pool(**overrides):
     pool.cpu_offloading_chunk_size = 2
     pool.dcp_size = 1
     pool.enable_sparsity_driven_kv_offload = False
+    # Base-pool attributes the split pool now relies on: ``_create_buffers``
+    # delegates to the base allocator and the read paths go through the base
+    # KPool/dtype helpers. The real ``__init__`` sets them; this skeleton
+    # bypasses it, so mirror the base defaults (see NPUMLATokenToKVPool).
+    pool.index_kpool = 1
+    pool.kpool_use_compress = False
+    pool.rope_dtype = pool.store_dtype
+    pool.indexer_kv_store_int8 = False
+    pool.indexer_quant = False
+    pool.index_k_store_dtype = pool.store_dtype
+    pool.index_k_scale_dtype = None
     pool.layer_shard_start = 0
     pool.k_buffer = torch.zeros(OWNED_ROWS, ROWS, 1, pool.kv_cache_dim)
     pool.v_buffer = torch.zeros(OWNED_ROWS, ROWS, 1, pool.kr_cache_dim)
@@ -111,6 +122,11 @@ class TestInitAndBuffers(CustomTestCase):
             pool.__init__(layer_shard_rank=0, layer_shard_size=1)
 
     def _buffer_pool(self, **overrides):
+        if overrides.get("dsa_kv_cache_store_c8"):
+            # ``_create_buffers`` delegates to the base allocator, which creates
+            # the fp32 index-scale rows for a quantized indexer.
+            overrides.setdefault("indexer_quant", True)
+            overrides.setdefault("index_k_scale_dtype", torch.float32)
         pool = _make_pool(
             size=8,
             page_size=2,
