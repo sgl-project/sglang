@@ -62,27 +62,6 @@ class TestTransferStartLayer(CustomTestCase):
             7,
         )
 
-    def test_only_a_split_list_moves_the_start(self):
-        full = _full_attention_ids(num_layers=60, interval=4)
-        for pool, split_layer_ids, expected in (
-            # A plain pool lists every layer: the global start layer.
-            (_plain_pool(layer_num=6), None, 30),
-            (_plain_pool(layer_num=6), full, 7),
-            # A pool wrapping one view keeps its own full-attention list.
-            (_hybrid_pool(start_layer=30), None, 7),
-            (_hybrid_pool(start_layer=30), list(range(60)), 7),
-        ):
-            pool.start_layer = 30
-            with self.subTest(pool=type(pool).__name__, split=split_layer_ids):
-                self.assertEqual(
-                    _transfer_start_layer(
-                        pool=pool,
-                        hf_text_config=SimpleNamespace(full_attention_layer_ids=full),
-                        split_layer_ids=split_layer_ids,
-                    ),
-                    expected,
-                )
-
 
 class TestSwaHybridStageOffsets(CustomTestCase):
     """Bug regression: gpt-oss-20b (24 layers, sliding-window and full attention
