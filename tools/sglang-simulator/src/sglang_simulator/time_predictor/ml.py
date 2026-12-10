@@ -2,6 +2,8 @@
 
 Loads a joblib pickle of a sklearn-compatible regressor and predicts forward latency
 from batch composition features. Train one with `sglang-simulator-train`.
+A bundle can include a separate `decode_model` for the decode feature,
+with `model` continuing to cover the other batches.
 
 Two independent choices pick the regressor:
 
@@ -32,7 +34,9 @@ from sglang_simulator.spec.model import ModelInfo
 from sglang_simulator.time_predictor.base import InferTimePredictor, ScheduleBatch
 from sglang_simulator.time_predictor.ml_features import (
     ML_FEATURE_NAMES,
+    STEP_FEATURE_NAMES,
     extract_ml_features,
+    extract_step_features,
 )
 from sglang_simulator.utils import get_logger
 
@@ -40,7 +44,7 @@ logger = get_logger("sgl_simulator")
 
 
 class MLTimePredictor(InferTimePredictor):
-    """Predict forward latency using the shared 18-feature batch representation."""
+    """Predict forward latency using the batch or synchronized-step representation."""
 
     # Feature order is shared by training and inference, regardless of regressor.
     FEATURE_NAMES = list(ML_FEATURE_NAMES)
@@ -80,13 +84,16 @@ class MLTimePredictor(InferTimePredictor):
                 "MLTimePredictor bundle must contain 'model' or both "
                 "'prefill' and 'decode'"
             )
+        if "decode_model" in bundle:
+            self._decode_model = bundle["decode_model"]
         saved_features = list(bundle["features"])
 
-        if saved_features != self.FEATURE_NAMES:
+        self._uses_step_features = saved_features == list(STEP_FEATURE_NAMES)
+        if not self._uses_step_features and saved_features != self.FEATURE_NAMES:
             raise ValueError(
                 "MLTimePredictor feature contract mismatch: "
-                f"saved={saved_features}, expected={self.FEATURE_NAMES}. "
-                "Retrain or export the model with the exact 18-feature ABI."
+                f"saved={saved_features}. Retrain or export with the ordered "
+                "batch or synchronized-step feature schema."
             )
         for regressor in (self._prefill_model, self._decode_model):
             if not callable(getattr(regressor, "predict", None)):
@@ -98,6 +105,7 @@ class MLTimePredictor(InferTimePredictor):
         # trade accuracy on one phase for the other.
         self._prefill_scale = float(latency_scale) * float(prefill_scale_factor)
         self._decode_scale = float(latency_scale) * float(decode_scale_factor)
+        self._is_decode_index = saved_features.index("is_decode")
         logger.info(
             "MLTimePredictor loaded from %s (prefill=%s, decode=%s, n_features=%d, "
             "prefill_scale=%.4f, decode_scale=%.4f)",
@@ -113,13 +121,34 @@ class MLTimePredictor(InferTimePredictor):
         if batch.is_empty():
             return 0.0
 
-        exts = [req.extend_length for req in batch.reqs]
-        pasts = [req.past_kv_length for req in batch.reqs]
+        if not self._uses_step_features:
+            exts = [req.extend_length for req in batch.reqs]
+            pasts = [req.past_kv_length for req in batch.reqs]
 
-        feats = extract_ml_features(exts, pasts)
+            feats = extract_ml_features(exts, pasts)
 
-        if all(e == 1 for e in exts):
+            return self._predict_features(feats)
+        return self.predict_step((batch,))
+
+    def predict_step(self, batches: tuple[ScheduleBatch, ...]) -> float:
+        if not self._uses_step_features:
+            return super().predict_step(batches)
+        if not any(batch.reqs for batch in batches):
+            return 0.0
+        features = extract_step_features(
+            [
+                (
+                    [req.extend_length for req in batch.reqs],
+                    [req.past_kv_length for req in batch.reqs],
+                )
+                for batch in batches
+            ]
+        )
+        return self._predict_features(features)
+
+    def _predict_features(self, features: list[float]) -> float:
+        if features[self._is_decode_index]:
             regressor, scale = self._decode_model, self._decode_scale
         else:
             regressor, scale = self._prefill_model, self._prefill_scale
-        return float(regressor.predict([feats])[0]) * scale
+        return float(regressor.predict([features])[0]) * scale
