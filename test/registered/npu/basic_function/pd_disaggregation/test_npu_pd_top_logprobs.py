@@ -14,8 +14,8 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
 )
 
-register_npu_ci(est_time=180, suite="base-b-test-2-npu-a3")
-register_npu_ci(est_time=180, suite="nightly-2-npu-a3", nightly=True)
+register_npu_ci(est_time=180, suite="extra-b-test-2-npu-a3")
+register_npu_ci(est_time=180, suite="nightly-test-2-npu-a3", nightly=True)
 
 
 class TestNpuPDTopLogprobs(PDDisaggregationServerBase):
