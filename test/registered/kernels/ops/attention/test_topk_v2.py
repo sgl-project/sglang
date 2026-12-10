@@ -310,6 +310,9 @@ PDL_CONFIGS = [
 ]
 
 
+@pytest.mark.skipif(
+    is_hip(), reason="the producer uses CUDA PDL and the PTX %globaltimer register"
+)
 @pytest.mark.parametrize("entry", [False, True])
 @pytest.mark.parametrize("name,lengths", PDL_CONFIGS)
 @torch.inference_mode()
